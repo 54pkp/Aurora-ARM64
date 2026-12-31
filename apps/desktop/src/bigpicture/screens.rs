@@ -22352,6 +22352,56 @@ fn w51_install_host_measures_long_header_and_warning_before_action_rows() {
     crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
+// The shell, footer and a successful submit all close only the Install
+// visit they actually witnessed. A simultaneous A/outside click cannot pop
+// or dispatch into the parent Game page after this visit retires.
+fn close_install_visit(bp: &mut BigPicture, id: AppId, visit: u64, now: f64) -> bool {
+    if bp.page() != Page::Install(id) || bp.page_focus_epoch != visit { return false; }
+    bp.focus.take_press();
+    bp.install = None;
+    bp.install_plan_cache = None;
+    bp.back(now);
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallModalIntent { None, Cancelled, Submit }
+
+fn install_modal_intent(bp: &mut BigPicture, ui: &Ui, id: AppId, visit: u64,
+    now: f64, cancel: bool, confirm: bool) -> InstallModalIntent
+{
+    if bp.page() != Page::Install(id) || bp.page_focus_epoch != visit || !ui.is_enabled()
+        || !ui.is_visible() || ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0
+    { return InstallModalIntent::None; }
+    if cancel {
+        close_install_visit(bp, id, visit, now);
+        InstallModalIntent::Cancelled
+    } else if confirm {
+        InstallModalIntent::Submit
+    } else {
+        InstallModalIntent::None
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+thread_local! {
+    static INSTALL_DISPATCH_FIXTURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn submit_steam_install(f: &mut Frame, id: AppId, path: std::path::PathBuf, shortcut: bool, platform: &str,
+    picker: &crate::builtin::library::install_storage::Picker,
+    estimate: &crate::builtin::library::CurrentInstallEstimate) -> bool
+{
+    #[cfg(test)]
+    if INSTALL_DISPATCH_FIXTURE.with(|slot| {
+        let Some(n) = slot.get() else { return false; };
+        slot.set(Some(n + 1));
+        true
+    }) { return true; }
+    with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, path, shortcut, platform, picker, estimate)) == Some(true)
+}
+
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -22377,6 +22427,25 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         return 0.0;
     }
     bp.bg_want = Some(id);
+    let steam_skin = is_steam_skin(ui.ctx());
+    let install_visit = bp.page_focus_epoch;
+    let steam_shell = if steam_skin {
+        let vs = steam_views_scale(bp, ui, f);
+        let screen = f.view;
+        let max_w = (screen.width() - 32.0 * vs).max(1.0);
+        let max_h = (screen.height() - 28.0 * vs).max(1.0);
+        let card_w = (720.0 * vs).min(max_w);
+        let card_h = (560.0 * vs).min(max_h);
+        let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+        ui.painter().rect_filled(screen, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
+        let chrome = super::steam_ui::primitives::sp_modal_dialog_shell(ui, screen, card_rect, 1.0, vs);
+        // The outside strip owns this genuine release, even if controller A
+        // arrived with it. No worker, option or body action on a cancelled visit.
+        if install_modal_intent(bp, ui, id, install_visit, f.now, chrome.dismissed_outside, false)
+            == InstallModalIntent::Cancelled
+        { return f.view.height(); }
+        Some((vs, chrome))
+    } else { None };
     let default_platform = apps.get(&id).map(client::download::default_platform).unwrap_or("windows");
     let platform = bp.install.as_ref().filter(|(game, _, _, _)| *game == id).map(|choice| choice.3).unwrap_or(default_platform);
     let plan = match &bp.install_plan_cache {
@@ -22409,14 +22478,11 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let mut plan = {
         let mut next = plan;
         let force_probe_refresh = f.y && super::manage::install::install_probe_force_allowed(bp, ui, f, id, &next.picker);
-        if let Some(choice) = bp.install.as_mut() {
-            next.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, force_probe_refresh);
-        }
+        super::manage::install::refresh_install_probe(bp, ui, f, id, &mut next.picker, force_probe_refresh);
         next
     };
     let (_, chosen, shortcut, platform) = bp.install.clone().expect("just set");
     let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-    let steam_skin = is_steam_skin(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let readout = {
         let estimate = super::manage::install::current_install_estimate(f,id,platform);
@@ -22426,22 +22492,13 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let readout_ready = install_readout_ready(readout.ready, readout.required_bytes, readout.available_bytes);
 
-    if steam_skin {
+    if let Some((vs, chrome)) = steam_shell {
         // Official SteamOS `D01` centered modal card (`680-760 CSS` wide, `#0E141B` surface, `2px #23262E` border).
         use super::steam_skin::{SpPalette, SpTypography};
         use super::steam_ui::primitives::{
-            SpButtonKind, sp_button, sp_modal_dialog_shell, sp_row_action, sp_row_toggle,
+            SpButtonKind, sp_button, sp_row_action, sp_row_toggle,
             sp_section_header, sp_warning_callout,
         };
-        let vs = steam_views_scale(bp, ui, f);
-        let screen = f.view;
-        let max_w = (screen.width() - 32.0 * vs).max(1.0);
-        let max_h = (screen.height() - 28.0 * vs).max(1.0);
-        let card_w = (720.0 * vs).min(max_w);
-        let card_h = (560.0 * vs).min(max_h);
-        let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
-        ui.painter().rect_filled(screen, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
-        let chrome = sp_modal_dialog_shell(ui, screen, card_rect, 1.0, vs);
         let card = chrome.content_rect;
         let card_clip = card.intersect(ui.clip_rect());
         let pad = (24.0 * vs).min(card.width() * 0.10);
@@ -22498,7 +22555,6 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         let activate = |ui: &Ui, r: Rect, clip: Rect| {
             ui.is_enabled() && (!compact || super::recording_full_rect(r, clip))
         };
-        let dismiss_outside = chrome.dismissed_outside;
         let mut draw = |ui: &mut Ui, top: f32| {
             let clip = ui.clip_rect().intersect(card_clip);
             let left = if compact { left.max(clip.left()) } else { left };
@@ -22642,42 +22698,6 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
                 None,
                 vs,
             );
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !f.y && !bp.focus.moved
-                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
-                    *app == id && *path == chosen && *link == shortcut && *os == platform
-                })
-            {
-                if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen.clone(), shortcut, platform, &plan.picker, &readout.estimate)) == Some(true) {
-                    bp.install = None;
-                    bp.install_plan_cache = None;
-                    bp.back(f.now);
-                } else if let Some(choice) = bp.install.as_mut() {
-                    bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
-                    bp.focus.by_pointer = false;
-                    bp.focus.moved = true;
-                    ui.ctx().request_repaint();
-                    plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
-                    bp.install_plan_cache = Some((id, platform, plan.clone()));
-                }
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !bp.focus.moved
-                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
-                    *app == id && *path == chosen && *link == shortcut && *os == platform
-                })
-            {
-                let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
-                if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
-                    with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
-                    bp.install = None;
-                    bp.install_plan_cache = None;
-                    bp.back(f.now);
-                } else {
-                    bp.install_plan_cache = None;
-                    f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
-                }
-            }
             let cancel = sp_button(
                 ui,
                 &mut bp.focus,
@@ -22690,9 +22710,43 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
                 None,
                 vs,
             );
-            if (cancel.activated && activate(ui, cancel_rect, clip)) || dismiss_outside {
-                bp.install = None;
-                bp.back(f.now);
+            let intent = install_modal_intent(bp, ui, id, install_visit, f.now,
+                cancel.activated && activate(ui, cancel_rect, clip),
+                go.activated && activate(ui, go_rect, clip));
+            if intent == InstallModalIntent::Cancelled { return; }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if intent == InstallModalIntent::Submit && enough && !f.x && !f.y && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                if submit_steam_install(f, id, chosen.clone(), shortcut, platform, &plan.picker, &readout.estimate) {
+                    close_install_visit(bp, id, install_visit, f.now);
+                    return;
+                } else if bp.install.as_ref().is_some_and(|choice| choice.0 == id) {
+                    bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
+                    bp.focus.by_pointer = false;
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                    super::manage::install::refresh_install_probe(bp, ui, f, id, &mut plan.picker, true);
+                    bp.install_plan_cache = Some((id, platform, plan.clone()));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if intent == InstallModalIntent::Submit && enough && !f.x && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
+                if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
+                    with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
+                    close_install_visit(bp, id, install_visit, f.now);
+                    return;
+                } else {
+                    bp.install_plan_cache = None;
+                    f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
+                }
             }
             if compact {
                 ui.set_min_height((cancel_rect.bottom() + pad - top).max(0.0));
@@ -22834,46 +22888,405 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { bp.preferred = Some(go_id); }
     let (r, go) = button(bp, ui, f, go_id, pos2(left, y), 280.0 * s, Some(icons::DOWNLOAD), t!("Install"), if enough { Kind::Play } else { Kind::Muted }, None);
+    let (_, cancel) = button(bp, ui, f, Id::unique(("bp-install-cancel", id)), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::X), t!("Cancel"), Kind::Secondary, None);
+    let install_visit = bp.page_focus_epoch;
+    let intent = install_modal_intent(bp, ui, id, install_visit, f.now, cancel.activated, go.activated);
+    if intent == InstallModalIntent::Cancelled { return y - top + 40.0 * s; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if go.activated && enough && !f.x && !f.y && !bp.focus.moved
+    if intent == InstallModalIntent::Submit && enough && !f.x && !f.y && !bp.focus.moved
         && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
             *app == id && *path == chosen && *link == shortcut && *os == platform
         })
     {
         if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker, &readout.estimate)) == Some(true) {
-            bp.install = None;
-            bp.install_plan_cache = None;
-            bp.back(f.now);
-        } else if let Some(choice) = bp.install.as_mut() {
+            close_install_visit(bp,id,install_visit,f.now);
+        } else if bp.install.as_ref().is_some_and(|choice| choice.0 == id) {
             bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
             ui.ctx().request_repaint();
-            plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
+            super::manage::install::refresh_install_probe(bp, ui, f, id, &mut plan.picker, true);
             bp.install_plan_cache = Some((id, platform, plan));
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    if go.activated && enough {
+    if intent == InstallModalIntent::Submit && enough {
         // Revalidate free space on the chosen library right before starting the install.
         let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
         if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
             with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
-            bp.install = None;
-            bp.install_plan_cache = None;
-            bp.back(f.now);
+            close_install_visit(bp,id,install_visit,f.now);
         } else {
             bp.install_plan_cache = None;
             f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
         }
     }
-    let (_, cancel) = button(bp, ui, f, Id::unique(("bp-install-cancel", id)), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::X), t!("Cancel"), Kind::Secondary, None);
-    if cancel.activated {
-        bp.install = None;
-        bp.back(f.now);
-    }
     y += 72.0 * s;
     y - top + 40.0 * s
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod m33j_install_entry_tests {
+    use super::*;
+    use crate::builtin::library::{CurrentInstallEstimate, InstallPlan, install_storage::{Picker, Probe, launcher_fixture}};
+    use crate::bigpicture::manage::install::{fixture_install_target_key, scoped_install_location_readout, with_install_probe_readback};
+    use crate::bigpicture::settings::apply_live_skin_with_path;
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use crate::bigpicture::steam_ui::chrome::top_search_id;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const GAME: AppId = 42;
+    const OWNER: u64 = 71;
+    const LOGIN: u64 = 3;
+
+    fn private_case(run: impl FnOnce()) {
+        const CHILD: &str = "AURORA_W53_M33J_INSTALL_FIXTURE";
+        const DONE: &str = "M33J-INSTALL-FIXTURE-DONE";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let thread = std::thread::current();
+            let test = thread.name().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
+                "XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"] { child.env(key,home.path()); }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { INSTALL_DISPATCH_FIXTURE.with(|s|s.set(None)); } }
+        let _reset = Reset;
+        INSTALL_DISPATCH_FIXTURE.with(|s| s.set(Some(0)));
+        launcher_fixture::run(run);
+        println!("{DONE}");
+    }
+
+    fn synthetic_probe(path: &Path, mount: u64, gib: u64) -> Probe {
+        Ok((serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture", "mount": mount,
+            "unique_mount": mount, "mount_point": path, "device": mount,
+            "root_inode": 2, "apps_inode": 3, "apps_device": mount
+        })).unwrap(), local::odin_storage::Space { available: gib << 30, allocation_unit: 4096 }))
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        app: crate::app::SteamApp,
+        commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        bp: BigPicture,
+        estimate: CurrentInstallEstimate,
+        screen: Rect,
+        view: Rect,
+        scale: f32,
+        tick: u64,
+        clock: Instant,
+    }
+    impl Harness {
+        fn new(scale: f32, lang: i18n::Lang, short: bool) -> Self {
+            i18n::set_language(lang);
+            INSTALL_DISPATCH_FIXTURE.with(|s| s.set(Some(0)));
+            let init = egui::Context::default();
+            let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(init), None);
+            assert!(app.demo);
+            let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.state = client::State::default();
+            app.state.apply(&client::Event::ConnectingScoped { attempt: 1 });
+            app.state.apply(&client::Event::LoggedIn { steam_id: OWNER, account: "fixture".into() });
+            app.state.apply(&client::Event::LaunchEpoch { owner: OWNER, epoch: LOGIN });
+            app.state.apply(&client::Event::Link(client::Link::Online));
+            app.state.apps=Some([(GAME, model::OwnedApp { app_id: GAME, name: "Synthetic install".into(), ..Default::default() })].into_iter().collect());
+            // No synthetic result describes this root: the main-media scanner
+            // therefore cannot walk or resolve any actual library in this test.
+            app.local = Default::default();
+            app.local.steam_root = PathBuf::from("/__aurora_m33j_mock__/never-real-root");
+            app.registry = extensions::Registry::default();
+            app.prefs.bigpicture_instant_menus = true;
+            app.demo = false;
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts_with(&ctx, false);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.stack = vec![Page::Game(GAME), Page::Install(GAME)];
+            bp.page_focus_epoch=1;
+            let estimate = CurrentInstallEstimate {
+                owner:OWNER, login:LOGIN, app:GAME,
+                request: client::download::NewInstallEstimate {
+                    requested_platform:"windows".into(), platform:"windows".into(),
+                    lower_bound:128<<20, total:Some(128<<20), ..Default::default()
+                }
+            };
+            let size=if short { vec2(1100.,660.) } else { vec2(1920.,1080.) };
+            let screen=Rect::from_min_size(pos2(0.,0.),size);
+            let view=Rect::from_min_max(pos2(0.,60.),screen.max-vec2(0.,50.));
+            let mut h=Self { ctx, textures:Default::default(), app, commands, bp, estimate, screen, view, scale, tick:0, clock:Instant::now() };
+            h.seed();
+            h
+        }
+
+        fn seed(&mut self) {
+            self.bp.install = Some((GAME,PathBuf::new(),true,"windows"));
+            self.bp.install_plan_cache=Some((GAME,"windows",InstallPlan {
+                picker:Picker::default(), default:PathBuf::new(), size:128<<20, choose_platform:false
+            }));
+        }
+        fn set_inventory(&mut self, paths: &[PathBuf]) { self.app.local.libraries=paths.to_vec(); }
+        fn picker(&self) -> &Picker { &self.bp.install_plan_cache.as_ref().unwrap().2.picker }
+        fn chosen(&self) -> PathBuf { self.bp.install.as_ref().map(|c| c.1.clone()).unwrap_or_default() }
+        fn ready(&self) -> bool {
+            scoped_install_location_readout(self.estimate.clone(),self.picker(),&self.chosen(),false).ready
+        }
+        fn dispatched(&self) -> usize { INSTALL_DISPATCH_FIXTURE.with(|s|s.get().unwrap()) }
+        fn frame(&mut self, confirm:bool, focus:Option<Id>, events:Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            self.tick+=1;
+            let now=1.+self.tick as f64*0.15;
+            let mut raw=egui::RawInput { screen_rect:Some(self.screen), time:Some(now), focused:true, events, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(self.scale);
+            let mut actions=Vec::new();
+            let shapes=with_install_probe_readback(self.clock,self.estimate.clone(),||{
+                let mut out=self.ctx.run_ui(raw,|ui|{
+                ui.set_clip_rect(self.view);
+                self.bp.preferred=None;
+                self.bp.focus.begin(ui,None,confirm);
+                if let Some(key)=focus { self.bp.focus.current=Some(key); self.bp.focus.by_pointer=false; }
+                self.bp.recording_fresh_a=confirm;
+                let mut f=Frame { app:&mut self.app, actions:&mut actions, t:ui::Theme::default(), s:self.scale,view:self.view,pad:24.,now,
+                    x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0. };
+                if self.bp.page()==Page::Install(GAME) { install_page(&mut self.bp,ui,&mut f,self.view.top(),GAME); }
+                let first=self.bp.preferred.into_iter().collect::<Vec<_>>();
+                self.bp.focus.end(&first,top_search_id());
+                });
+                self.textures.finish(&mut out);
+                out.shapes
+            });
+            assert!(actions.is_empty(), "fixture may not produce a real action");
+            assert!(self.commands.try_recv().is_err(), "no real client command");
+            shapes
+        }
+        fn neutral(&mut self) { self.frame(false,None,vec![]); }
+        fn select_visible(&mut self) {
+            for _ in 0..2 { self.neutral(); }
+            let target=self.app.local.libraries[0].clone();
+            let key=fixture_install_target_key(&self.ctx,OWNER,GAME,&target).expect("real current row key");
+            self.frame(false,Some(key),vec![]);
+            assert!(self.bp.focus.exists(key), "registered real location row");
+            for _ in 0..6 {
+                if self.ready() { break; }
+                self.frame(true,Some(key),vec![]);
+                self.neutral();
+            }
+            assert!(self.ready(), "only a fresh real storage selection authorizes the new batch");
+        }
+        fn footer(&mut self) -> Id {
+            for _ in 0..2 { self.neutral(); }
+            let key=self.bp.preferred.expect("real Install footer");
+            self.frame(false,Some(key),vec![]);
+            let fully_visible=|h:&Self| h.bp.focus.focused().is_some_and(|(full,_)|
+                h.ctx.read_response(key).is_some_and(|response|response.rect.contains_rect(full)));
+            if !fully_visible(self) {
+                self.frame(false,Some(key),vec![egui::Event::PointerMoved(self.view.center()),
+                    egui::Event::MouseWheel { unit:egui::MouseWheelUnit::Point,delta:vec2(0.,-2000.),modifiers:egui::Modifiers::NONE }]);
+                self.neutral();
+                self.frame(false,Some(key),vec![]);
+            }
+            let shapes=self.frame(false,Some(key),vec![]);
+            assert!(fully_visible(self),"the actual Install button is not clipped");
+            let target=self.ctx.read_response(key).expect("the actual footer must be painted before A").rect;
+            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                if t.galley.text()==t!("Install") && target.contains(t.visual_bounding_rect().center()))),
+                "the preferred control must be the actual Install footer, not a Recheck or another row");
+            key
+        }
+        fn outside(&self) -> egui::Pos2 { pos2(self.view.left()+3.,self.view.center().y) }
+        fn touch(pos:egui::Pos2, pressed:bool)->Vec<egui::Event> {
+            vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+            }]
+        }
+    }
+
+    #[test]
+    fn w53_install_inventory_churn_coalesces_latest_probe_without_retaining_consent() {
+        private_case(||{
+            for (scale,lang) in [(1.,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),(1.5,i18n::Lang::English)] {
+                let mut h=Harness::new(scale,lang,false);
+                let target=PathBuf::from("/__aurora_m33j_mock__/target");
+                let flags: Vec<_>=(0..8).map(|i|PathBuf::from(format!("/__aurora_m33j_mock__/inventory-{i}"))).collect();
+                let snapshot=|i:usize|vec![target.clone(),flags[i].clone()];
+                let valid=synthetic_probe(&target,33,64);
+                let rows=||vec![(target.clone(),valid.clone())];
+                h.set_inventory(&snapshot(0));
+                h.neutral();
+                let mut pending=launcher_fixture::take();
+                assert_eq!(pending.len(),1);
+                assert!(pending.pop().unwrap().publish(rows()));
+                h.select_visible();
+                assert_eq!(h.chosen(),target);
+                assert_eq!(h.dispatched(),0);
+
+                for i in [1,2] {
+                    h.set_inventory(&snapshot(i));
+                    h.neutral();
+                    let mut new=launcher_fixture::take();
+                    assert_eq!(new.len(),1);
+                    pending.append(&mut new);
+                    assert!(!h.ready());
+                    assert_eq!(h.chosen(),target);
+                }
+                assert_eq!(pending.len(),2);
+                let mut waiting_cell=None;
+                for i in [3,4,5] {
+                    h.set_inventory(&snapshot(i));
+                    h.clock+=Duration::from_secs(8);
+                    let shapes=h.frame(true,None,vec![]);
+                    assert!(launcher_fixture::take().is_empty());
+                    assert!(h.picker().launcher_waiting());
+                    assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==t!("Busy"))));
+                    assert!(h.picker().checked(&target).is_err());
+                    if let Some(ref old)=waiting_cell { assert!(Arc::ptr_eq(old,&h.picker().rows)); }
+                    else { waiting_cell=Some(h.picker().rows.clone()); }
+                }
+                assert_eq!(h.dispatched(),0);
+                assert!(pending.remove(0).publish(rows())); // old slot returns
+                h.neutral();
+                let mut latest=launcher_fixture::take();
+                assert_eq!(latest.len(),1);
+                assert_eq!(latest[0].known,snapshot(5));
+                assert_eq!(latest[0].choice,target);
+                assert_eq!(latest[0].root,h.app.local.steam_root);
+                assert!(Arc::ptr_eq(&latest[0].rows,&h.picker().rows));
+                pending.append(&mut latest);
+                assert_eq!(pending.len(),2);
+
+                let visit=h.bp.page_focus_epoch;
+                assert!(close_install_visit(&mut h.bp,GAME,visit,5.));
+                assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                h.bp.open(Page::Install(GAME),6.);
+                h.seed();
+                h.set_inventory(&snapshot(6));
+                h.neutral();
+                assert!(h.picker().launcher_waiting());
+                assert!(launcher_fixture::take().is_empty());
+                assert!(!close_install_visit(&mut h.bp,GAME,visit,7.));
+
+                assert!(pending.remove(0).publish(rows()));
+                h.set_inventory(&snapshot(7));
+                h.neutral();
+                let mut latest=launcher_fixture::take();
+                assert_eq!(latest.len(),1);
+                assert_eq!(latest[0].known,snapshot(7));
+                assert!(latest[0].choice.as_os_str().is_empty());
+                assert!(Arc::ptr_eq(&latest[0].rows,&h.picker().rows));
+                assert!(pending.remove(0).publish(rows()));
+                h.frame(true,None,vec![]);
+                assert!(h.picker().rows.get().is_none(),"old receipt is not this visit's sample");
+                assert!(latest.remove(0).publish(rows()));
+                h.neutral();
+                assert!(!h.ready());
+                assert_eq!(h.dispatched(),0);
+                h.select_visible();
+                let go=h.footer();
+                for _ in 0..6 {
+                    if h.bp.page()!=Page::Install(GAME) { break; }
+                    h.frame(true,Some(go),vec![]);
+                    h.neutral();
+                }
+                assert_eq!(h.dispatched(),1);
+                assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                assert!(launcher_fixture::take().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn w53_install_scrim_cancel_blocks_same_frame_pad_commit_and_single_pop() {
+        private_case(||{
+            for (scale,lang,short) in [(1.,i18n::Lang::English,false),(1.42,i18n::Lang::SimplifiedChinese,false),(1.5,i18n::Lang::English,true)] {
+                let mut h=Harness::new(scale,lang,short);
+                let target=PathBuf::from("/__aurora_m33j_mock__/target");
+                h.set_inventory(&[target.clone()]);
+                h.neutral();
+                let mut jobs=launcher_fixture::take();
+                assert_eq!(jobs.len(),1);
+                assert!(jobs.pop().unwrap().publish(vec![(target.clone(),synthetic_probe(&target,33,64))]));
+                h.select_visible();
+                let go=h.footer();
+                // Unpaired outside release must not cancel or submit.
+                let point=h.outside();
+                h.frame(false,Some(go),Harness::touch(point,false));
+                assert_eq!(h.bp.page(),Page::Install(GAME));
+                assert_eq!(h.dispatched(),0);
+                // The actual Focus receives fresh A while the outside strip
+                // receives a real click (the strip is not a Focus item).
+                h.frame(false,Some(go),Harness::touch(point,true));
+                let visited=h.bp.page_focus_epoch;
+                h.frame(true,Some(go),Harness::touch(point,false));
+                assert_eq!(h.dispatched(),0,"Cancel owns the whole terminating frame");
+                assert_eq!(h.bp.stack,vec![Page::Game(GAME)],"exactly one pop");
+                assert!(!close_install_visit(&mut h.bp,GAME,visited,10.));
+
+                // Reopen; actual fresh A is permitted once, only after the
+                // new target and capacity have been independently presented.
+                h.bp.open(Page::Install(GAME),11.);
+                h.seed();
+                h.neutral();
+                let mut jobs=launcher_fixture::take();
+                assert_eq!(jobs.len(),1);
+                assert!(jobs.pop().unwrap().publish(vec![(target.clone(),synthetic_probe(&target,33,0))]));
+                h.frame(true,None,vec![]);
+                assert_eq!(h.dispatched(),0);
+                assert!(!h.ready());
+                h.set_inventory(&[PathBuf::from("/__aurora_m33j_mock__/replacement")]);
+                h.neutral();
+                let mut removed=launcher_fixture::take();
+                assert_eq!(removed.len(),1);
+                assert!(removed.pop().unwrap().publish(vec![(target.clone(),Err(local::odin_storage::StorageError::Unavailable))]));
+                h.frame(true,None,vec![]);
+                assert_eq!(h.dispatched(),0);
+                assert!(!h.ready());
+                h.bp.back(12.);
+                assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+                h.bp.open(Page::Install(GAME),13.);
+                h.seed();
+                h.set_inventory(&[target.clone()]);
+                h.neutral();
+                let mut jobs=launcher_fixture::take();
+                assert_eq!(jobs.len(),1);
+                assert!(jobs.pop().unwrap().publish(vec![(target.clone(),synthetic_probe(&target,33,64))]));
+                h.select_visible();
+                let go=h.footer();
+                // Repeated physical fresh confirms cannot pop or dispatch a
+                // different visit once the first receipt retired this page.
+                if scale==1.42 {
+                    // The true painted button remains a valid fresh pointer
+                    // target, independent of the scrim's retired contact.
+                    let at=h.ctx.read_response(go).unwrap().rect.center();
+                    h.frame(false,Some(go),Harness::touch(at,true));
+                    h.frame(false,Some(go),Harness::touch(at,false));
+                    assert_eq!(h.dispatched(),1);
+                }
+                for _ in 0..8 {
+                    let keyboard=if scale==1.5 { vec![egui::Event::Key { key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,
+                        modifiers:egui::Modifiers::NONE }] } else { vec![] };
+                    h.frame(true,Some(go),keyboard);
+                    h.neutral();
+                }
+                assert_eq!(h.dispatched(),1);
+                assert_eq!(h.bp.stack,vec![Page::Game(GAME)]);
+            }
+        });
+    }
 }
 
 #[derive(Debug)]
