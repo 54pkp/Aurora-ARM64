@@ -9007,6 +9007,22 @@ fn paint_game_info_launch_preview(ui:&Ui,clip:Rect,left:f32,y:f32,width:f32,s:f3
     h
 }
 
+/// A passive metadata row: preserve the stock two-column geometry when the
+/// name fits; otherwise measure and wrap the full list into the body extent.
+fn paint_game_info_developer_row(
+    ui: &Ui,
+    row: Rect,
+    clip: Rect,
+    label: &str,
+    value: &str,
+    s: f32,
+) -> f32 {
+    if value.is_empty() {
+        return 0.0;
+    }
+    draw_photo_meta_row(ui, row, clip.intersect(ui.clip_rect()), label, value, None, s)
+}
+
 fn draw_game_info_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -9148,16 +9164,14 @@ fn draw_game_info_tab(
         );
         y += row_h;
     }
-    if !model.developer_publisher.is_empty() {
-        primitives::sp_row_info(
-            ui.painter(),
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            t!("Developer"),
-            &model.developer_publisher,
-            s,
-        );
-        y += row_h;
-    }
+    y += paint_game_info_developer_row(
+        ui,
+        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+        clip,
+        t!("Developer"),
+        &model.developer_publisher,
+        s,
+    );
     if !model.collections.is_empty() {
         let joined = model.collections.join(", ");
         primitives::sp_row_info(
@@ -16245,6 +16259,78 @@ mod tests {
 
 
     #[test]
+    fn w53_game_info_developer_row_reveals_full_suffix_inside_body_clip() {
+        for (scale, dpr, width, label, studio) in [
+            (1.0_f32, 1.0, 260.0, "Developer", "LongSyntheticStudioName"),
+            (1.25, 1.42, 220.0, "\u{5f00}\u{53d1}\u{8005}", "\u{672c}\u{5730}\u{5408}\u{6210}\u{5f00}\u{53d1}\u{7ec4}"),
+            (1.5, 1.0, 220.0, "Developer", "LongUnbrokenPublisherName"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 220.0));
+            let body = Rect::from_min_max(pos2(12.0, 32.0), pos2(330.0, 208.0));
+            let parent = Rect::from_min_max(pos2(20.0, 44.0), pos2(350.0, 194.0));
+            let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, scale);
+            let value = format!("{}StudioSuffix2026", studio.repeat(40));
+            let mut frame = |top, value: &str| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(dpr);
+                let mut height = 0.0;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.set_clip_rect(parent);
+                    let row = Rect::from_min_size(pos2(24.0, top), vec2(width, row_h));
+                    height = paint_game_info_developer_row(ui, row, body, label, value, scale);
+                });
+                textures.finish(&mut out);
+                (height, out.shapes)
+            };
+
+            let top = 58.0;
+            let (empty_h, empty_shapes) = frame(top, "");
+            assert_eq!(empty_h, 0.0);
+            assert!(!empty_shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(text) if text.galley.text() == label)));
+
+            let (short_h, short_shapes) = frame(top, "Co");
+            assert_eq!(short_h, row_h);
+            let short = short_shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Co" => Some(text),
+                _ => None,
+            }).expect("stock right-aligned short value");
+            assert_eq!(short.galley.rows.len(), 1);
+            assert!(!short.galley.elided);
+            assert!(short.pos.x > 24.0 + width * 0.55);
+
+            let (height, initial) = frame(top, &value);
+            assert!(height > row_h && height > body.height(), "layout must expand to fit the full text");
+            let last_line = |shapes: &[egui::epaint::ClippedShape]| {
+                let shape = shapes.iter().find(|shape| matches!(&shape.shape,
+                    Shape::Text(text) if text.galley.text() == value.as_str()))
+                    .expect("production value galley");
+                let Shape::Text(text) = &shape.shape else { unreachable!() };
+                assert!(!text.galley.elided, "the actual value must not be ellipsized");
+                assert!(text.galley.rows.len() > 1);
+                assert!(body.contains_rect(shape.clip_rect));
+                assert!(parent.contains_rect(shape.clip_rect));
+                let line = text.galley.rows.last().expect("wrapped tail").rect()
+                    .translate(text.pos.to_vec2());
+                assert!(line.left() >= 24.0 && line.right() <= 24.0 + width);
+                (line, shape.clip_rect)
+            };
+            let (last, clip) = last_line(&initial);
+            assert!(!clip.contains_rect(last), "initial viewport must hide the tail");
+
+            let scrolled_top = top - (last.bottom() - parent.bottom() + 4.0);
+            let (scrolled_h, scrolled) = frame(scrolled_top, &value);
+            assert_eq!(scrolled_h, height);
+            let (last, clip) = last_line(&scrolled);
+            assert!(clip.contains_rect(last), "scrolling to the measured tail must reveal it");
+            assert!(last.bottom() < scrolled_top + scrolled_h, "tail must fit before the next row");
+        }
+    }
+
+    #[test]
     fn w53_game_info_features_own_distinct_presented_route_receipts() {
         const CHILD:&str="AURORA_M33K_FEATURES_FIXTURE";
         const DONE:&str="M33K-FEATURES-OK";
@@ -16298,12 +16384,14 @@ mod tests {
             bp.active=true;bp.surface=PictureSurface::Launcher;bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.open(Page::Game(APP),1.0);bp.steam_detail_tab=DetailTab::GameInfo;
             let screen=Rect::from_min_size(Pos2::ZERO,vec2(1100.,1800.));
-            let area=Rect::from_min_size(pos2(40.,50.),vec2(820.,1.));
+            let area=Rect::from_min_size(pos2(40.,50.),vec2(360.,1.));
+            let paint_scale=std::cell::Cell::new(scale);
             let mut model=sample_game_model(DetailTab::GameInfo);
             model.app_id=APP;
             model.game_info_summary=None;
             model.collections.clear();
             model.category_badges.clear();
+            model.developer_publisher="SyntheticStudioWithoutSpaces".repeat(12)+"StudioSuffix2026";
             let id=route.focus_id(APP);
             let expected=match route {
                 GameInfoFeature::Store=>Page::StoreApp(APP),
@@ -16312,6 +16400,7 @@ mod tests {
             };
             let mut frame=|bp:&mut BigPicture,app:&mut crate::app::SteamApp,clip:Rect,press:bool,
                 events:Vec<Event>,late_offline:bool,wrong_route:bool| {
+                let paint_scale=paint_scale.get();
                 let now=2.0+ctx.cumulative_frame_nr() as f64*0.1;
                 let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(now),events,..Default::default()};
                 raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(if scale==1.25{1.42}else{1.0});
@@ -16323,11 +16412,11 @@ mod tests {
                     bp.focus.current=Some(id);
                     bp.focus.by_pointer=false;
                     bp.focus.begin(ui,None,press);
-                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view:screen,pad:24.,now,
+                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:paint_scale,view:screen,pad:24.,now,
                         x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
                     model.game_info_features=GameInfoFeature::ALL.map(|r|game_info_feature_allowed(f.app,APP,false,r));
                     let scope=(bp.steam_detail_tab==DetailTab::GameInfo).then(||detail_tab_view_scope(bp,&f,&model));
-                    let (_,action)=draw_game_info_tab(bp,ui,area,clip,&model,scale,false,scope);
+                    let (_,action)=draw_game_info_tab(bp,ui,area,clip,&model,paint_scale,false,scope);
                     result.0=action.clone();
                     result.1=ui.ctx().read_response(id).map(|r|r.rect);
                     result.2=take_primary_release(ui);
@@ -16360,6 +16449,12 @@ mod tests {
                     phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End}}];
             assert!(frame(&mut bp,&mut app,partial,false,touch(true),false,false).0.is_none());
             assert!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0.is_none());
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+            paint_scale.set(scale+0.20);
+            assert!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0.is_none(),
+                "a touch from before metadata reflow must not reach a Feature");
+            paint_scale.set(scale);
             frame(&mut bp,&mut app,screen,false,vec![],false,false);
             frame(&mut bp,&mut app,screen,false,touch(true),false,false);
             bp.steam_detail_tab=DetailTab::Activity;
