@@ -112,6 +112,57 @@ struct Review {
     parent_scroll: (f32,f32),
     draft: Option<Draft>,
     attempt: Option<Attempt>,
+    read_generation: u64,
+    read_return: Option<ReadReturn>,
+}
+
+// This is solely a navigation witness. ChatPolicyVisit owns the actual
+// ticket and will only observe the single pending request for that visit.
+#[derive(Clone, Copy)]
+struct ReadReturn {
+    turn: Turn,
+    read_generation: u64,
+    opened: f64,
+}
+
+impl ReadReturn {
+    fn poll(
+        slot: &mut Option<Self>,
+        turn: Turn,
+        read_generation: u64,
+        now: f64,
+        observed: ChatPolicyStatus,
+        deliberate: bool,
+        retained: bool,
+    ) -> bool {
+        let Some(saved) = *slot else { return false; };
+        let elapsed = now - saved.opened;
+        let limit = client::chat_policy::REQUEST_TTL.as_secs_f64() + 2.0;
+        if saved.turn != turn || saved.read_generation != read_generation || deliberate
+            || !(0.0..=limit).contains(&elapsed)
+            || matches!(observed, ChatPolicyStatus::Expired | ChatPolicyStatus::SessionChanged
+                | ChatPolicyStatus::NotRequested | ChatPolicyStatus::Offline | ChatPolicyStatus::Restricted)
+        {
+            *slot = None;
+            return false;
+        }
+        if observed == ChatPolicyStatus::Pending || !retained {
+            return false;
+        }
+        *slot = None;
+        can_read(turn.origin, observed, observed)
+    }
+}
+
+impl Review {
+    fn record_queued_read(&mut self, turn: Turn, opened: f64, from_read_row: bool) {
+        self.read_return = None;
+        let Some(read_generation) = self.read_generation.checked_add(1) else { return; };
+        self.read_generation = read_generation;
+        if from_read_row && self.draft.is_none() && self.attempt.is_none() {
+            self.read_return = Some(ReadReturn { turn, read_generation, opened });
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Draft { review: ChatPolicyReview, edit: ChatPolicyEdit }
@@ -279,15 +330,20 @@ fn explicit_read(review:&mut Review,state:&client::State,observed:ChatPolicyStat
     request(&mut review.visit)
 }
 
-fn submit(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,observed:ChatPolicyStatus){
+fn submit(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,observed:ChatPolicyStatus,from_read_row:bool){
+    let Some(origin)=bp.settings.chat_filter.current.as_ref().map(|r|r.origin)else{return;};
+    let turn=bp.settings.chat_filter.turn(origin);
     let Some(review)=bp.settings.chat_filter.current.as_mut()else{return;};
     let wake=ctx.clone();
     // The return is only queue admission. Never infer policy/success from it.
     let queued=explicit_read(review,&f.app.state,observed,|visit|
         f.app.client.try_read_chat_policy(&f.app.state,visit,move||wake.request_repaint()));
-    if queued && let Some(attempt)=review.attempt.as_mut(){
-        attempt.phase=AttemptPhase::Refreshing;
-        refocus_body(bp,BACK);
+    if queued {
+        review.record_queued_read(turn,f.now,from_read_row);
+        if let Some(attempt)=review.attempt.as_mut(){
+            attempt.phase=AttemptPhase::Refreshing;
+            refocus_body(bp,BACK);
+        }
     }
     ctx.request_repaint();
 }
@@ -298,13 +354,13 @@ fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
     let Some(scope)=ChatPolicyScope::new(turn.origin.owner,turn.origin.login,sequence)else{return;};
     let Some(visit)=ChatPolicyVisit::new(scope)else{return;};
     let scroll=bp.scroller("rows");let parent_scroll=(scroll.pos,scroll.target);
-    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll,draft:None,attempt:None});
+    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll,draft:None,attempt:None,read_generation:0,read_return:None});
     let id=visit_id(turn.origin.viewport);
     ctx.data_mut(|d|d.insert_temp(id,sequence));
     set_body_focus(bp,row_id(BACK),(0.0,0.0));
     // Manage is the deliberate Read gesture. Offline/no transport can
     // show the genuine reason, but never send or automatically retry.
-    submit(bp,f,ctx,ChatPolicyStatus::NotRequested);
+    submit(bp,f,ctx,ChatPolicyStatus::NotRequested,false);
 }
 
 pub(in crate::bigpicture::settings) fn back(bp:&mut BigPicture)->bool{
@@ -693,7 +749,7 @@ fn build_review_rows(
             _=>t!("Retry"),
         };
         rows.push(action_row(READ,icons::REFRESH,caption,act(move|bp,f,ctx|{
-            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){submit(bp,f,ctx,observed);}
+            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){submit(bp,f,ctx,observed,true);}
         })));
     }
     rows
@@ -711,6 +767,25 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     } else {
         (status(&mut review.visit, origin, &f.app.state), None)
     };
+    let deliberate = read_return_navigation(bp,ctx) || f.stick_scroll != 0. || f.lt || f.rt || f.lb || f.rb;
+    project_review_rows(bp,ctx,origin,observed,readback,f.now,deliberate)
+}
+
+fn read_return_navigation(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    bp.focus.last_dir.is_some() || bp.focus.direction_source_id().is_some()
+        || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()
+            || i.raw.events.iter().any(|e| matches!(e,
+                egui::Event::Touch { .. } | egui::Event::MouseWheel { .. })))
+}
+
+fn project_review_rows(
+    bp: &mut BigPicture, ctx: &egui::Context, origin: Origin,
+    observed: ChatPolicyStatus, readback: Option<ChatPolicyReview>, now: f64, deliberate: bool,
+) -> Option<Vec<Row>> {
+    let turn = bp.settings.chat_filter.turn(origin);
+    let owns_fallback = bp.focus.current.is_some_and(|id| id == row_id(READ) || id == row_id(BACK));
+    let retained = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let review = bp.settings.chat_filter.current.as_mut()?;
     let mut focus = None;
     if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
         // Expiry/hint retires the proof, not the user's same-visit intent.
@@ -744,8 +819,21 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     }
     let (draft,attempt) = (review.draft,review.attempt);
     let repaint_after=review.visit.repaint_after();
-    if let Some(row)=focus { refocus_body(bp,row); }
+    let restore_read = ReadReturn::poll(&mut review.read_return,turn,review.read_generation,now,observed,
+        deliberate || !owns_fallback || draft.is_some() || attempt.is_some() || focus.is_some(),retained);
+    if restore_read {
+        // This is the same predicate that produces the live READ button
+        // below. Retire the previous edge before its geometry can receive it.
+        refocus_body(bp,READ);
+        bp.focus.redirect_direction(row_id(READ));
+    } else if let Some(row)=focus { refocus_body(bp,row); }
     let turn=arm(bp,ctx,origin);
+    if !retained && observed != ChatPolicyStatus::Pending && bp.settings.chat_filter.current.as_ref()
+        .is_some_and(|review| review.read_return.is_some())
+    {
+        // A discarded pass cannot consume this navigation witness.
+        ctx.request_repaint();
+    }
     if let Some(after)=repaint_after{
         ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
     }
@@ -772,8 +860,150 @@ mod tests {
         s.account="synthetic".into();s
     }
     fn review(o:Origin,id:u64)->Review{
-        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,attempt:None}
+        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,attempt:None,read_generation:0,read_return:None}
     }
+
+    #[test]
+    fn w53_chat_filter_explicit_refresh_restores_retry_focus_only_in_same_visit() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Case { Success, Timeout, Back, Direction, Touch, Expired, Reentered }
+        let fresh = ChatPolicyStatus::Reported(ChatPolicyValues {
+            text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
+            ignore_friends: ChatPolicyField::Value(false),
+        });
+        let retry = ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout);
+        let read = row_id(READ);
+        let back_row = row_id(BACK);
+        // A synthetic policy observation only: production rows, row painter,
+        // Focus::begin/item/end and the same-visit transition are not mocked.
+        for (scale, width) in [(1.0,540.0),(1.42,380.0),(1.5,300.0)] {
+            for case in [Case::Success, Case::Timeout, Case::Back, Case::Direction,
+                         Case::Touch, Case::Expired, Case::Reentered] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.active=true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings,1.0);
+                bp.settings.section=FRIENDS_CHAT;
+                let o=Origin{page:bp.page_focus_epoch,since:bp.page_since.to_bits(),..origin()};
+                bp.settings.chat_filter.current=Some(review(o,31));
+                ctx.data_mut(|d|d.insert_temp(visit_id(o.viewport),31_u64));
+                bp.focus.current=Some(read);
+                let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,580.0));
+                let mut draw = |bp: &mut BigPicture, scope, observed, now, press, dir, touch| {
+                    let mut witnesses = (false, false, false);
+                    let mut input=egui::RawInput {
+                        focused:true, screen_rect:Some(view), time:Some(now), ..Default::default()
+                    };
+                    if touch {
+                        input.events.push(egui::Event::Touch {
+                            device_id:egui::TouchDeviceId(1), id:egui::TouchId(1),
+                            phase:egui::TouchPhase::Start, pos:pos2(12.0,12.0), force:None,
+                        });
+                    }
+                    let mut out=ctx.run_ui(input,|ui|{
+                        bp.focus.begin(ui,dir,press);
+                        let deliberate=read_return_navigation(bp,ui.ctx());
+                        let rows=project_review_rows(bp,ui.ctx(),scope,observed,None,now,deliberate);
+                        let painter=ui.painter().clone();
+                        if let Some(rows)=rows {
+                            for (index,row) in rows.iter().enumerate() {
+                                let Row::Button{key,..}=row else {continue;};
+                                let rect=Rect::from_min_size(pos2(10.0,10.0+index as f32*40.0*scale),
+                                    vec2(width-20.0,36.0*scale));
+                                let id=row_id(key);
+                                let hit=super::super::steam_settings_row_item(
+                                    &mut bp.focus,ui,&painter,id,rect,view,scale,false);
+                                witnesses.0 |= id==read;
+                                witnesses.1 |= id==read && hit.activated;
+                                witnesses.2 |= id==back_row && hit.activated;
+                            }
+                        }
+                        bp.focus.end(&[back_row],row_id(MANAGE));
+                    });
+                    textures.finish(&mut out);
+                    witnesses
+                };
+                assert!(draw(&mut bp,o,fresh,1.0,false,None,false).0);
+                let turn=bp.settings.chat_filter.turn(o);
+                bp.settings.chat_filter.current.as_mut().unwrap().record_queued_read(turn,1.0,true);
+                assert!(!draw(&mut bp,o,ChatPolicyStatus::Pending,2.0,false,None,false).0);
+                assert_eq!(bp.focus.current,Some(back_row));
+                assert!(!draw(&mut bp,o,ChatPolicyStatus::Pending,3.0,false,
+                    (case==Case::Direction).then_some(Dir::Down),case==Case::Touch).0);
+                if case==Case::Back {
+                    assert!(back(&mut bp));
+                    assert_eq!(bp.focus.current,Some(row_id(MANAGE)));
+                    assert!(bp.settings.chat_filter.current.is_none());
+                    continue;
+                }
+                let scope=if case==Case::Reentered {
+                    let changed=Origin{owner:o.owner+1,..o};
+                    prepare_scope(&mut bp,&ctx,Some(changed));
+                    bp.settings.chat_filter.current=Some(review(changed,32));
+                    ctx.data_mut(|d|d.insert_temp(visit_id(o.viewport),32_u64));
+                    bp.focus.current=Some(back_row);
+                    changed
+                }else{o};
+                let (status,when)=match case {
+                    Case::Success => (fresh,4.0),
+                    Case::Timeout => (retry,16.1),
+                    Case::Expired => (ChatPolicyStatus::Expired,18.1),
+                    _ => (retry,4.0),
+                };
+                let (rendered,read_hit,back_hit)=draw(&mut bp,scope,status,when,
+                    matches!(case,Case::Success | Case::Timeout),None,false);
+                assert!(rendered, "the actual READ/Retry row returned");
+                assert!(!read_hit && !back_hit, "arrival must not consume old input as an action");
+                let restored=matches!(case,Case::Success | Case::Timeout);
+                assert_eq!(bp.focus.current,Some(if restored {read}else{back_row}));
+                assert!(bp.settings.chat_filter.current.as_ref().unwrap().read_return.is_none());
+                if restored {
+                    let (_,read_hit,back_hit)=draw(&mut bp,scope,status,when+0.05,true,None,false);
+                    assert!(read_hit && !back_hit, "a subsequent independent A stays on READ");
+                }
+                bp.focus.current=Some(back_row);
+                draw(&mut bp,scope,status,when+0.1,false,None,false);
+                assert_eq!(bp.focus.current,Some(back_row),"return is one-shot");
+            }
+        }
+    }
+
+    #[test]
+    fn w53_chat_filter_read_return_is_bounded_to_request_and_retained_pass() {
+        let o=origin();
+        let turn=Turn{origin:o,ui_generation:2,visit:Some(31)};
+        let saved=ReadReturn{turn,read_generation:8,opened:1.0};
+        let timeout=ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout);
+        let mut slot=Some(saved);
+        assert!(!ReadReturn::poll(&mut slot,turn,8,2.0,ChatPolicyStatus::Pending,false,true));
+        assert!(!ReadReturn::poll(&mut slot,turn,8,2.1,timeout,false,false));
+        assert!(slot.is_some(),"discarded and later passes cannot accept a return");
+        assert!(ReadReturn::poll(&mut slot,turn,8,2.2,timeout,false,true));
+        assert!(slot.is_none());
+        for (scope,generation,now,cancelled,status) in [
+            (Turn{visit:Some(32),..turn},8,2.0,false,timeout),
+            (Turn{origin:Origin{owner:o.owner+1,..o},..turn},8,2.0,false,timeout),
+            (Turn{ui_generation:3,..turn},8,2.0,false,timeout),
+            (turn,9,2.0,false,timeout),
+            (turn,8,19.0,false,timeout),
+            (turn,8,2.0,true,timeout),
+            (turn,8,2.0,false,ChatPolicyStatus::Expired),
+        ] {
+            let mut slot=Some(saved);
+            assert!(!ReadReturn::poll(&mut slot,scope,generation,now,status,cancelled,true));
+            assert!(slot.is_none());
+        }
+
+        let mut r=review(o,31);
+        r.record_queued_read(turn,1.0,false); // Initial Manage read.
+        assert!(r.read_return.is_none());
+        r.attempt=Some(Attempt{edit:ChatPolicyEdit::ExcludeFriends(true),phase:AttemptPhase::RefreshRequired});
+        r.record_queued_read(turn,1.0,true); // Post-write refresh is still attempt-owned.
+        assert!(r.read_return.is_none());
+    }
+
     #[test]
     fn w52_chat_filter_explicit_gate_one_gesture_and_current_visit(){
         let ctx=egui::Context::default();
