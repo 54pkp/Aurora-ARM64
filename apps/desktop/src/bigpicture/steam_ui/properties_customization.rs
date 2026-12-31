@@ -486,17 +486,142 @@ impl Editor {
         let physical_batch = has_physical_sort_edit(ctx);
         let before = self.draft.clone();
         let before_caret = (self.keyboard.caret, self.keyboard.selected_all);
+        let before_composing = self.keyboard.composing();
+        #[cfg(any(test, target_os = "linux"))]
+        let prior_spelling = self.keyboard.draft_spelling();
         osk::edit_template_search_physical(&mut self.keyboard, &mut self.draft, ctx, chinese_ui);
         if normalized(&self.draft).is_none() {
             self.draft = before.clone();
             (self.keyboard.caret, self.keyboard.selected_all) = before_caret;
             self.keyboard.discard_presses();
             self.invalid = true;
-        } else if self.draft != before {
+            #[cfg(any(test, target_os = "linux"))]
+            if before_composing {
+                self.keyboard
+                    .retry_rejected_word(prior_spelling, &[osk::OverlayAction::Char(' ')]);
+            }
+        } else if self.draft != before
+            || (self.invalid && before_composing && !self.keyboard.composing())
+        {
             self.invalid = false;
         }
         physical_batch || self.draft != before
             || (self.keyboard.caret, self.keyboard.selected_all) != before_caret
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_overlay(
+        &mut self,
+        ui: &Ui,
+        theme: &ui::Theme,
+        s: f32,
+        bounds: Rect,
+        now: f64,
+        dir: Option<Dir>,
+        confirm: bool,
+        enter: bool,
+        enter_action: SortNameEnter,
+        native: bool,
+        edit_frame: bool,
+        was_composing: bool,
+        composing: bool,
+        had_popup: bool,
+    ) -> (bool, bool, bool) {
+        let mut overlay = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(self.overlay_id())
+                .max_rect(bounds),
+        );
+        overlay.set_clip_rect(bounds);
+        #[cfg(any(test, target_os = "linux"))]
+        let spelling = self.keyboard.draft_spelling();
+        let mut actions = osk::draw_overlay(
+            &mut self.keyboard,
+            &overlay,
+            theme,
+            s,
+            bounds,
+            now,
+            t!("Apply"),
+            osk::OskInput {
+                dir: if native { None } else { dir },
+                confirm: confirm && dir.is_none() && !enter && !edit_frame,
+                // The existing OSK composer turns a Submit in live
+                // Pinyin into its first word, never a form submit.
+                rt: enter_action == SortNameEnter::Candidate,
+                ..Default::default()
+            },
+        );
+        if native {
+            // The live platform controls this composition. Still let
+            // the owner's physical Back or on-screen Cancel close it.
+            actions.retain(|op| matches!(op, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+        }
+        let caret_idle = actions.is_empty()
+            && !edit_frame && !was_composing && !self.keyboard.composing()
+            && !had_popup && !self.keyboard.has_extended_popup()
+            && !enter && !confirm && dir.is_none();
+        if composing && !actions.is_empty()
+            && actions.iter().all(|op| matches!(op, osk::OverlayAction::Char(_)))
+        {
+            // A picked word is a unit; do not put its first codepoint
+            // into the local field if the remainder cannot fit.
+            let used = if self.keyboard.selected_all { 0 } else { self.draft.chars().count() };
+            if actions.len() > MAX_CHARS.saturating_sub(used) {
+                self.invalid = true;
+                #[cfg(any(test, target_os = "linux"))]
+                self.keyboard.retry_rejected_word(spelling, &actions);
+                actions.clear();
+            }
+        } else if self.invalid && composing && !self.keyboard.composing() && actions.is_empty() {
+            // Cancelling or erasing the rejected Pinyin syllable restores a submittable draft.
+            self.invalid = false;
+        }
+        let mut close = false;
+        let mut apply = false;
+        let explicit_single = actions.len() == 1;
+        let before_overlay = self.draft.clone();
+        for action in actions {
+            let before = self.draft.clone();
+            let cursor = (self.keyboard.caret, self.keyboard.selected_all);
+            let out = osk::apply_overlay_action(
+                &mut self.keyboard,
+                &mut self.draft,
+                action,
+                Some(MAX_CHARS),
+                false,
+            );
+            if normalized(&self.draft).is_none() {
+                self.draft = before.clone();
+                (self.keyboard.caret, self.keyboard.selected_all) = cursor;
+                self.keyboard.discard_presses();
+                self.invalid = true;
+            } else if self.draft != before {
+                self.invalid = false;
+            }
+            if self.draft != before || (self.keyboard.caret, self.keyboard.selected_all) != cursor {
+                self.native_ime.retire_cleared();
+            }
+            if out.hide {
+                close = true;
+                break;
+            }
+            if out.submitted
+                && !self.invalid
+                && explicit_single
+                && !edit_frame
+                && self.native_ime.preedit == SortNamePreedit::None
+                && !was_composing
+                && !composing
+                && !self.keyboard.composing()
+                && !enter
+                && self.draft == before_overlay
+            {
+                apply = true;
+                break;
+            }
+        }
+        (caret_idle, close, apply)
     }
 
     fn native_commit_draft(&mut self, text: &str) {
@@ -956,91 +1081,25 @@ pub(super) fn draw(
             ed.keyboard.field_rect = Some(l.field);
             ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
             if !apply {
-                let mut overlay = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(ed.overlay_id())
-                        .max_rect(bounds),
-                );
-                overlay.set_clip_rect(bounds);
-                let mut actions = osk::draw_overlay(
-                    &mut ed.keyboard,
-                    &overlay,
+                let (idle, should_close, should_apply) = ed.step_overlay(
+                    ui,
                     &f.t,
                     s,
                     bounds,
                     f.now,
-                    t!("Apply"),
-                    osk::OskInput {
-                        dir: if native { None } else { dir },
-                        confirm: confirm && dir.is_none() && !enter && !edit_frame,
-                        // The existing OSK composer turns a Submit in live
-                        // Pinyin into its first word, never a form submit.
-                        rt: enter_action == SortNameEnter::Candidate,
-                        ..Default::default()
-                    },
+                    dir,
+                    confirm,
+                    enter,
+                    enter_action,
+                    native,
+                    edit_frame,
+                    was_composing,
+                    composing,
+                    had_popup,
                 );
-                if native {
-                    // The live platform controls this composition. Still let
-                    // the owner's physical Back or on-screen Cancel close it.
-                    actions.retain(|op| matches!(op, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
-                }
-                caret_idle = actions.is_empty()
-                    && !edit_frame && !was_composing && !ed.keyboard.composing()
-                    && !had_popup && !ed.keyboard.has_extended_popup()
-                    && !enter && !confirm && dir.is_none();
-                if composing && !actions.is_empty()
-                    && actions.iter().all(|op| matches!(op, osk::OverlayAction::Char(_)))
-                {
-                    // A picked word is a unit; do not put its first codepoint
-                    // into the local field if the remainder cannot fit.
-                    let used = if ed.keyboard.selected_all { 0 } else { ed.draft.chars().count() };
-                    if actions.len() > MAX_CHARS.saturating_sub(used) {
-                        ed.invalid = true;
-                        actions.clear();
-                    }
-                }
-                let explicit_single = actions.len() == 1;
-                let before_overlay = ed.draft.clone();
-                for action in actions {
-                    let before = ed.draft.clone();
-                    let cursor = (ed.keyboard.caret, ed.keyboard.selected_all);
-                    let out = osk::apply_overlay_action(
-                        &mut ed.keyboard,
-                        &mut ed.draft,
-                        action,
-                        Some(MAX_CHARS),
-                        false,
-                    );
-                    if normalized(&ed.draft).is_none() {
-                        ed.draft = before.clone();
-                        (ed.keyboard.caret, ed.keyboard.selected_all) = cursor;
-                        ed.keyboard.discard_presses();
-                        ed.invalid = true;
-                    } else if ed.draft != before {
-                        ed.invalid = false;
-                    }
-                    if ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != cursor {
-                        ed.native_ime.retire_cleared();
-                    }
-                    if out.hide {
-                        close = true;
-                        break;
-                    }
-                    if out.submitted
-                        && !ed.invalid
-                        && explicit_single
-                        && !edit_frame
-                        && ed.native_ime.preedit == SortNamePreedit::None
-                        && !was_composing
-                        && !composing
-                        && !ed.keyboard.composing()
-                        && !enter
-                        && ed.draft == before_overlay
-                    {
-                        apply = true;
-                        break;
-                    }
-                }
+                caret_idle = idle;
+                close = should_close;
+                apply = should_apply;
             }
         } else if !fully_visible {
             // A clipped frame owns no keyboard, caret gesture or platform
@@ -1925,6 +1984,188 @@ mod tests {
         let successor=binding(&bp,Some(7),3).unwrap();
         assert!(!next.current(successor,egui::ViewportId::ROOT,21));
         assert_ne!(field_id(scope),field_id(successor));
+    }
+
+    #[test]
+    fn w53_sort_name_rejected_pinyin_candidate_preserves_preedit_and_page() {
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut now = 1.0_f64;
+
+        let mut step = |ed: &mut Editor,
+                        scale: f32,
+                        events: Vec<Event>,
+                        confirm: bool,
+                        enter: bool|
+         -> (bool, bool) {
+            now += 0.1;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            let mut result = (false, false);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let was_composing = ed.keyboard.composing();
+                let edit_frame = ed.edit_physical_draft(ui.ctx(), true);
+                let composing = ed.keyboard.composing();
+                let had_popup = ed.keyboard.has_extended_popup();
+                let enter_action = sort_name_enter(
+                    enter,
+                    was_composing,
+                    composing,
+                    edit_frame || had_popup || confirm,
+                    &ed.native_ime.preedit,
+                );
+                ed.keyboard.field_rect = Some(Rect::from_min_size(
+                    pos2(40.0, 60.0),
+                    vec2(320.0 * scale, 40.0 * scale),
+                ));
+                ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+                let (_, close, apply) = ed.step_overlay(
+                    ui,
+                    &theme,
+                    scale,
+                    screen,
+                    now,
+                    None,
+                    confirm,
+                    enter,
+                    enter_action,
+                    false,
+                    edit_frame,
+                    was_composing,
+                    composing,
+                    had_popup,
+                );
+                result = (close, apply);
+            });
+            textures.finish(&mut out);
+            result
+        };
+
+        let key_press = |key: Key| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let pick_events = |key: Key, text: &str| vec![key_press(key), Event::Text(text.into())];
+        let nihao: [(usize, usize); 5] = [(3, 6), (1, 8), (2, 6), (2, 1), (1, 9)];
+        let shijian: [(usize, usize); 7] = [(2, 2), (2, 6), (1, 8), (2, 7), (1, 8), (2, 1), (3, 6)];
+        let cand0 = Id::unique(("bp-osk-pinyin", 2usize));
+        let cand1 = Id::unique(("bp-osk-pinyin", 3usize));
+
+        for (idx, scale) in [1.0_f32, 1.5_f32].into_iter().enumerate() {
+            let base_draft = "界".repeat(MAX_CHARS - 1);
+            let mut ed = ime_editor((7, 3, 42 + idx as u32, 1, 0), &base_draft);
+            ed.keyboard.instant_menus = true;
+            ed.keyboard.nav_sounds = false;
+
+            // Warm up in zh-CN layout so Pinyin is active.
+            assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+
+            // 1) Page 1 multi-char candidate ("nihao" -> "你好") rejected via
+            //    soft-keyboard tap/confirm, RT (Enter), physical Space, and physical 1.
+            for &(row, col) in &nihao {
+                ed.keyboard.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+            }
+            assert_eq!(ed.keyboard.demo_composition(), Some(("nihao", 1)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, false));
+
+            // Soft-keyboard candidate confirm on slot 0 ("你好").
+            ed.keyboard.focus.current = Some(cand0);
+            assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+            assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("nihao", 1)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+
+            // Soft-keyboard RT (Enter -> SortNameEnter::Candidate) on slot 0.
+            assert_eq!(step(&mut ed, scale, vec![], false, true), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("nihao", 1)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+
+            // Physical Space and physical 1 on page 1.
+            for events in [pick_events(Key::Space, " "), pick_events(Key::Num1, "1")] {
+                assert_eq!(step(&mut ed, scale, events, false, false), (false, false));
+                assert_eq!(ed.keyboard.demo_composition(), Some(("nihao", 1)));
+                assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+            }
+
+            // Cancelling preedit via Delete clears invalid while keeping the 126/127 draft.
+            assert_eq!(step(&mut ed, scale, vec![key_press(Key::Delete)], false, false), (false, false));
+            assert!(!ed.keyboard.composing());
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, false));
+
+            // 2) Page 2 multi-char candidate ("shijian" page 2 -> "识见") rejected
+            //    via soft-keyboard confirm, RT, physical Space, and physical 1.
+            for &(row, col) in &shijian {
+                ed.keyboard.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+            }
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 1)));
+            assert_eq!(step(&mut ed, scale, vec![key_press(Key::ArrowRight)], false, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+
+            ed.keyboard.focus.current = Some(cand0);
+            assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+            assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+
+            assert_eq!(step(&mut ed, scale, vec![], false, true), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+
+            for events in [pick_events(Key::Space, " "), pick_events(Key::Num1, "1")] {
+                assert_eq!(step(&mut ed, scale, events, false, false), (false, false));
+                assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+                assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+            }
+
+            // Cancel preedit, re-compose "nihao", reject slot 0, then pick fitting 1-char slot 1 ("你").
+            assert_eq!(step(&mut ed, scale, vec![key_press(Key::Delete)], false, false), (false, false));
+            assert!(!ed.keyboard.composing() && !ed.invalid);
+
+            for &(row, col) in &nihao {
+                ed.keyboard.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+            }
+            assert_eq!(step(&mut ed, scale, pick_events(Key::Space, " "), false, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("nihao", 1)));
+            assert!(ed.invalid);
+
+            // Pick fitting 1-char candidate ("你") via soft-keyboard confirm at 100% and physical 2 at 150%.
+            if idx == 0 {
+                ed.keyboard.focus.current = Some(cand1);
+                assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
+                assert_eq!(step(&mut ed, scale, vec![], true, false), (false, false));
+            } else {
+                assert_eq!(step(&mut ed, scale, pick_events(Key::Num2, "2"), false, false), (false, false));
+            }
+            let expected = format!("{base_draft}你");
+            assert_eq!(ed.draft, expected);
+            assert_eq!(ed.draft.chars().count(), MAX_CHARS);
+            assert_eq!(ed.keyboard.caret, MAX_CHARS);
+            assert!(!ed.invalid);
+        }
     }
 
     #[test]
