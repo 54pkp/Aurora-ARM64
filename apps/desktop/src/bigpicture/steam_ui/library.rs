@@ -5145,7 +5145,7 @@ fn draw_capsule_grid(
                 Some(ColdClearPaint { frame, scope, tab: model.active_tab, filters: filters.clone() })
             });
             ui.data_mut(|d| match receipt {
-                Some(receipt) => d.insert_temp(cold_key, receipt),
+                Some(receipt) => { d.insert_temp(cold_key, receipt); }
                 None => d.remove::<ColdClearPaint>(cold_key),
             });
             activation.finish(ui);

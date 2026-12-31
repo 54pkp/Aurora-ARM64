@@ -8616,6 +8616,7 @@ mod tests {
                             if step >= 4 {
                                 raw.events.push(egui::Event::PointerMoved(pos2(200.0, 140.0)));
                                 raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
                                     delta: vec2(-48.0, 0.0), modifiers: egui::Modifiers::default() });
                             }
                             let mut action = None;

@@ -3011,7 +3011,7 @@ fn paint_measured_item(p:&egui::Painter, rect: Rect, s:f32, focused:bool,
     let r=paint::radius(2.0*s);
     p.rect_filled(rect,r,fill);p.rect_stroke(rect,r,Stroke::new(1.0,border),StrokeKind::Inside);
     p.text(pos2(rect.left()+18.0*s,cy),Align2::LEFT_CENTER,icons::CUBE,w::font(19.0*s),
-        if hit.focused{ink}else{SpPalette::BLUE_8});
+        if focused{ink}else{SpPalette::BLUE_8});
     let tx=rect.left()+48.0*s;
     if layout.stacked {
         let h=layout.hint.as_ref().map_or(0.0,|g|g.size().y);
