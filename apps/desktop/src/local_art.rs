@@ -1222,7 +1222,15 @@ impl Drop for ShortcutLease {
         }
     }
 }
+// Only a completed, admitted attempt to read the current saved choice can issue a
+// failure receipt. A URI is a separate rendering capability, not a read result.
+#[derive(Default)]
+pub(crate) struct ShortcutCoverSnapshot {
+    pub uri: Option<String>,
+    pub failure: Option<u64>,
+}
 struct ShortcutEntry {
+    failure: Option<u64>,
     source: ShortcutCoverSource,
     id: u64,
     working: bool,
@@ -1240,14 +1248,20 @@ struct ShortcutRead {
     row: egui::Id, id: u64, source: ShortcutCoverSource, wake: Option<Wake>,
 }
 
+#[cfg(test)]
 fn read_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> Option<ShortcutImage> {
+    sample_shortcut_image(source, owner).0
+}
+
+fn sample_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> (Option<ShortcutImage>, bool) {
     use sha2::{Digest as _, Sha256};
     let owned_dir = source.store.as_ref().map(|root| root.join(local::shortcuts::plugin_shortcut_owner_tag(owner)));
     let grid = source.grid.as_ref().filter(|(root, app)| root.is_absolute() && *app != 0 && owner as u32 != 0)
         .map(|(root, app)| (root.join("userdata").join((owner as u32).to_string()).join("config").join("grid"), *app));
     let grid_names = |app| ["p", ""].into_iter().flat_map(move |suffix|
         ["png", "jpg", "jpeg", "webp"].into_iter().map(move |ext| format!("{app}{suffix}.{ext}")));
-    let read = |path: &Path, by_grid: bool| -> Option<ShortcutImage> {
+    let mut attempted_choice = false;
+    let mut read = |path: &Path, by_grid: bool| -> Option<ShortcutImage> {
         let raw = path.to_str()?;
         if raw.len() > 4096 || raw.chars().any(char::is_control) || !path.is_absolute()
             || path.components().any(|c| matches!(c, Component::ParentDir)) { return None; }
@@ -1264,6 +1278,7 @@ fn read_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> Option<Short
         if (in_private && !private) || (in_userdata && !in_owner_grid)
             || (!private && !in_owner_grid && (by_grid || !source.user_selected)) { return None; }
         let ext = approved_ext(&path.extension()?.to_str()?.to_ascii_lowercase())?;
+        attempted_choice |= !by_grid && source.user_selected;
         let bytes = read_verified_art_source(path, SHORTCUT_BYTES)?;
         if private {
             let digest = Sha256::digest(&bytes);
@@ -1273,11 +1288,13 @@ fn read_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> Option<Short
         let (w,h) = decode_validated_dimensions(&bytes, expected_format(ext)?)?;
         Some(ShortcutImage { body: Bytes::from(bytes), size: egui::vec2(w as f32, h as f32), ext, readers: Default::default() })
     };
-    source.selected.as_deref().and_then(|path| read(path, false)).or_else(|| {
+    let image = source.selected.as_deref().and_then(|path| read(path, false)).or_else(|| {
         if !source.grid_fallback { return None; }
         let (dir, app) = grid.as_ref()?;
         grid_names(*app).find_map(|leaf| read(&dir.join(leaf), true))
-    })
+    });
+    let failed = attempted_choice && image.is_none();
+    (image, failed)
 }
 
 impl ShortcutRead {
@@ -1286,7 +1303,7 @@ impl ShortcutRead {
         let current = |b: &ShortcutBook| b.session == Some(self.session)
             && b.slots.get(&self.row).is_some_and(|s| s.id == self.id && s.working);
         if !book.lock().is_ok_and(|b| current(&b)) { return; }
-        let image = read_shortcut_image(&self.source, self.session.0);
+        let (image, failed) = sample_shortcut_image(&self.source, self.session.0);
         {
             let Ok(mut b) = book.lock() else { return };
             if !current(&b) { return; }
@@ -1294,6 +1311,7 @@ impl ShortcutRead {
             let same = slots[&self.row].ready.as_ref().zip(image.as_ref()).is_some_and(|(old,new)|
                 old.image.ext == new.ext && old.image.body[..] == new.body[..]);
             let slot = slots.get_mut(&self.row).expect("matched current request");
+            slot.failure = failed.then(ticket);
             slot.working = false;
             slot.checked = true;
             slot.recheck = Instant::now() + REVALIDATE;
@@ -1346,7 +1364,7 @@ impl ShortcutCovers {
         if let Ok(mut b) = self.0.lock() { b.slots.retain(|k,_| live.contains(k)); }
     }
     pub(crate) fn lookup(&self, owner: u64, row: egui::Id, source: ShortcutCoverSource,
-        ctx: Option<&egui::Context>) -> Option<String> {
+        ctx: Option<&egui::Context>) -> Option<ShortcutCoverSnapshot> {
         let wake = PAINT.with(|s| s.borrow().last().cloned()).or_else(|| ctx.map(Wake::from_context));
         let mut b = self.0.lock().ok()?;
         let session = b.session.filter(|&(o,e)| o == owner && o != 0 && e != 0)?;
@@ -1358,22 +1376,25 @@ impl ShortcutCovers {
                     .min_by_key(|(_,s)| s.touched).map(|(k,_)| *k)?;
                 b.slots.remove(&victim);
             }
-            b.slots.insert(row, ShortcutEntry { source, id: ticket(), working: false, checked: false,
+            b.slots.insert(row, ShortcutEntry { source, id: ticket(), failure: None, working: false, checked: false,
                 touched: now, recheck: now, ready: None });
         }
         let slot = b.slots.get_mut(&row)?;
         slot.touched = now;
         let uri = slot.ready.as_ref().map(|l| l.uri.clone());
         if !slot.working && now >= slot.recheck {
+            // A queued/backed-off refresh is not a current negative receipt.
+            slot.failure = None;
             let job = ShortcutRead { book: Arc::downgrade(&self.0), session, row, id: slot.id,
                 source: slot.source.clone(), wake: wake.clone() };
             if SHORTCUT_READS.try_send(job).is_ok() { slot.working = true; }
             else { slot.recheck = now + QUEUE_BACKOFF; }
         }
+        let failure = slot.failure;
         let wait = if slot.working { QUEUE_BACKOFF } else { slot.recheck.saturating_duration_since(now) };
         drop(b);
         if let Some(wake) = wake { wake.ctx.request_repaint_after_for(wait, wake.view); }
-        uri
+        Some(ShortcutCoverSnapshot { uri, failure })
     }
 }
 
@@ -1611,6 +1632,62 @@ mod tests {
     }
 
     #[test]
+    fn m35p_shortcut_failure_requires_an_admitted_current_read_and_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = model::account_to_steam_id(7314);
+        let row = egui::Id::new("m35p-read");
+        let session = (owner, 17);
+        let path = tmp.path().join("synthetic.png");
+        let mut source = ShortcutCoverSource { entity: "before".into(), revision: 1,
+            selected: Some(path.clone()), user_selected: true, store: None, grid: None, grid_fallback: false };
+        let book = ShortcutCovers::default();
+        book.bind(Some(session));
+        let arm = |source: &ShortcutCoverSource| {
+            let id = ticket();
+            book.0.lock().unwrap().slots.insert(row, ShortcutEntry { source: source.clone(), id,
+                failure: None, working: true, checked: false, touched: Instant::now(), recheck: Instant::now(), ready: None });
+            ShortcutRead { book: Arc::downgrade(&book.0), session, row, id, source: source.clone(), wake: None }
+        };
+
+        let old_job = arm(&source);
+        assert!(book.lookup(owner, row, source.clone(), None).unwrap().failure.is_none(), "pending is not failure");
+        source.entity = "renamed".into();
+        source.revision += 1;
+        let current_job = arm(&source);
+        old_job.run();
+        assert!(book.lookup(owner, row, source.clone(), None).unwrap().failure.is_none(), "retired source completed late");
+        current_job.run();
+        let missing = book.lookup(owner, row, source.clone(), None).unwrap();
+        assert!(missing.uri.is_none() && missing.failure.is_some(), "actually sampled the saved missing file");
+        std::fs::write(&path, b"bad image").unwrap();
+        arm(&source).run();
+        let corrupt = book.lookup(owner, row, source.clone(), None).unwrap();
+        assert!(corrupt.uri.is_none() && corrupt.failure.is_some());
+        assert_ne!(missing.failure, corrupt.failure, "different completed samples have different receipts");
+
+        std::fs::write(&path, png()).unwrap();
+        // Refresh the same cached source (not a new selection).
+        let same_id = { let mut b = book.0.lock().unwrap();
+            let slot = b.slots.get_mut(&row).unwrap(); slot.working = true; slot.id };
+        ShortcutRead { book: Arc::downgrade(&book.0), session, row, id: same_id, source: source.clone(), wake: None }.run();
+        let restored = book.lookup(owner, row, source.clone(), None).unwrap();
+        assert!(restored.uri.is_some() && restored.failure.is_none());
+        book.0.lock().unwrap().slots.get_mut(&row).unwrap().ready.take();
+        let evicted = book.lookup(owner, row, source.clone(), None).unwrap();
+        assert!(evicted.uri.is_none() && evicted.failure.is_none(), "a dropped capability is not a failed read");
+
+        source.selected = Some(tmp.path().join("absent.png"));
+        source.user_selected = false;
+        arm(&source).run();
+        assert!(book.lookup(owner, row, source.clone(), None).unwrap().failure.is_none(), "not a saved choice");
+        source.selected = None;
+        source.user_selected = true;
+        assert!(book.lookup(owner, row, source.clone(), None).is_none(), "explicit clear");
+        source.selected = Some(tmp.path().join("custom-covers").join("different-owner").join("missing.png"));
+        assert!(!sample_shortcut_image(&source, owner).1, "do not expose failures for foreign or unadmitted paths");
+    }
+
+    #[test]
     fn m33x_shortcut_late_worker_does_not_rebind_after_relogin() {
         let book = ShortcutCovers::default();
         let owner = model::account_to_steam_id(7311);
@@ -1621,7 +1698,7 @@ mod tests {
             user_selected: false, store: None, grid: None, grid_fallback: false };
         book.bind(Some(old));
         let id = ticket();
-        let make_slot = |id| ShortcutEntry { source: source.clone(), id, working: true, checked: false,
+        let make_slot = |id| ShortcutEntry { source: source.clone(), id, failure: None, working: true, checked: false,
             touched: Instant::now(), recheck: Instant::now(), ready: None };
         book.0.lock().unwrap().slots.insert(row, make_slot(id));
         let stale = ShortcutRead { book: Arc::downgrade(&book.0), session: old, row, id, source: source.clone(), wake: None };

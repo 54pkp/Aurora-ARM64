@@ -8905,7 +8905,7 @@ impl Library {
         self.shortcut_covers.bind(session);
     }
 
-    fn plugin_native_cover(&self, entry: &PluginShortcutEntry) -> Option<String> {
+    fn plugin_native_cover(&self, entry: &PluginShortcutEntry) -> Option<crate::local_art::ShortcutCoverSnapshot> {
         let (entity, fingerprint) = Self::plugin_property_identity(entry);
         let record = self.plugin_property_record(entry);
         let override_path = record.and_then(|r| r.values.cover.as_ref());
@@ -8924,7 +8924,7 @@ impl Library {
         }, self.egui.as_ref())
     }
 
-    fn custom_native_cover(&self, game: &CustomGame) -> Option<String> {
+    fn custom_native_cover(&self, game: &CustomGame) -> Option<crate::local_art::ShortcutCoverSnapshot> {
         let owner = game.owner_account_id?;
         let key = game.key();
         let Some(path) = &game.custom_cover else { self.shortcut_covers.retire(key); return None };
@@ -9411,21 +9411,40 @@ impl Library {
     }
 
     pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
+        self.native_shortcut_rows(ctx, |_, _| {})
+    }
+
+    // Sample the URI and negative receipt in the same lookup. Cards only need
+    // the URI; a detail page must still reject absent or ambiguous row keys.
+    pub(crate) fn shortcut_rows_for_detail(&mut self, ctx: &Ctx, key: egui::Id)
+        -> (Vec<ShortcutRow>, Option<u64>)
+    {
+        let mut failure = None;
+        let rows = self.native_shortcut_rows(ctx, |row, stamp| {
+            if row == key { failure = stamp; }
+        });
+        (rows, failure)
+    }
+
+    fn native_shortcut_rows(&mut self, ctx: &Ctx, observe: impl FnMut(egui::Id, Option<u64>)) -> Vec<ShortcutRow> {
         self.bind_shortcut_art(ctx.state);
-        let rows = self.project_shortcut_rows(ctx, Self::plugin_native_cover, Self::custom_native_cover);
+        let rows = self.project_shortcut_rows(ctx, Self::plugin_native_cover, Self::custom_native_cover, observe);
         self.shortcut_covers.retain(&rows.iter().map(|r| r.key).collect());
         rows
     }
 
     #[cfg(test)]
     pub(crate) fn shortcut_metadata_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
-        self.project_shortcut_rows(ctx, Self::plugin_shortcut_cover_url,
-            |_, g| local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()))
+        self.project_shortcut_rows(ctx,
+            |lib, entry| Some(crate::local_art::ShortcutCoverSnapshot { uri: lib.plugin_shortcut_cover_url(entry), failure: None }),
+            |_, g| Some(crate::local_art::ShortcutCoverSnapshot { uri: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()), failure: None }),
+            |_, _| {})
     }
 
     fn project_shortcut_rows(&mut self, ctx: &Ctx,
-        plugin_cover: fn(&Self, &PluginShortcutEntry) -> Option<String>,
-        custom_cover: fn(&Self, &CustomGame) -> Option<String>,
+        plugin_cover: fn(&Self, &PluginShortcutEntry) -> Option<crate::local_art::ShortcutCoverSnapshot>,
+        custom_cover: fn(&Self, &CustomGame) -> Option<crate::local_art::ShortcutCoverSnapshot>,
+        mut observe: impl FnMut(egui::Id, Option<u64>),
     ) -> Vec<ShortcutRow> {
         if ctx.state.account == "demo" {
             return Vec::new();
@@ -9445,12 +9464,13 @@ impl Library {
         // and index at `first_new` / `.last()`) remain exact.
         let plugin_rows = self.visible_plugin_shortcuts_for(owner).map(|entry| {
             let key = entry.key();
-            ShortcutRow {
+            let cover = plugin_cover(self, entry).unwrap_or_default();
+            (ShortcutRow {
                 key,
                 name: entry.display_name(),
                 running: running.entries.contains_key(&key),
-                custom_cover: plugin_cover(self, entry),
-            }
+                custom_cover: cover.uri,
+            }, cover.failure)
         });
         let custom_rows = self
             .custom
@@ -9458,14 +9478,15 @@ impl Library {
             .filter(|g| self.shortcut_owned_by(g, owner))
             .map(|g| {
                 let key = g.key();
-                ShortcutRow {
+                let cover = custom_cover(self, g).unwrap_or_default();
+                (ShortcutRow {
                     key,
                     name: g.name.clone(),
                     running: running.entries.contains_key(&key),
-                    custom_cover: custom_cover(self, g),
-                }
+                    custom_cover: cover.uri,
+                }, cover.failure)
             });
-        plugin_rows.chain(custom_rows).collect()
+        plugin_rows.chain(custom_rows).map(|(row, failure)| { observe(row.key, failure); row }).collect()
     }
 
     /// Set, change, or clear (`None` / empty) a custom cover image path for an
@@ -9738,7 +9759,7 @@ impl Library {
         };
         let resolved = self.resolve_plugin_shortcut_launch(&entry);
         self.bind_shortcut_art(ctx.state);
-        let cover_url = self.plugin_native_cover(&entry);
+        let cover_url = self.plugin_native_cover(&entry).and_then(|cover| cover.uri);
         let display_name = entry.display_name();
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
@@ -9797,7 +9818,7 @@ impl Library {
         self.bind_shortcut_art(ctx.state);
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
-            if let Some(cover_url) = self.custom_native_cover(&g) {
+            if let Some(cover_url) = self.custom_native_cover(&g).and_then(|cover| cover.uri) {
                 let (rect, _) = ui.allocate_exact_size(vec2(160.0, 240.0), egui::Sense::hover());
                 if !w::paint_cover(ui, rect, &cover_url, t.corner()) {
                     ui.painter().rect_filled(rect, t.corner(), t.raised);
