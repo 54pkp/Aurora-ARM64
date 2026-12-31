@@ -5005,6 +5005,9 @@ impl ShortcutVisit {
     fn detail_control(&self, stage: &str, action: &str) -> Id {
         Id::unique(("bp-shortcut-detail-control", self.owner, self.key, self.login, self.nonce, stage, action))
     }
+    fn detail_stop_control(&self, launch_id: u64) -> Id {
+        Id::unique(("bp-shortcut-detail-stop", self.owner, self.key, self.login, self.nonce, launch_id))
+    }
     fn property_control(&self, slot: usize) -> Id {
         Id::unique(("shortcut-property-field", self.owner, self.key, self.nonce, slot))
     }
@@ -5314,7 +5317,12 @@ mod w27_shortcut_action_tests {
     }
 }
 
-type ShortcutLiveStamp = ShortcutActionStamp<(ResolvedShortcutLaunch, Option<ShortcutPropertyDraft>)>;
+type ShortcutLiveStampTarget = (
+    ResolvedShortcutLaunch,
+    Option<ShortcutPropertyDraft>,
+    Option<u64>,
+);
+type ShortcutLiveStamp = ShortcutActionStamp<ShortcutLiveStampTarget>;
 
 // The per-action cache is temporary only, never authority for another visit.
 
@@ -6817,6 +6825,278 @@ fn retire_shortcut_properties_to_back(bp: &mut BigPicture, ui: &Ui, back: Id) {
     ui.ctx().request_repaint();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailLeptonStop {
+    stop: Option<super::steam_ui::library::ShortcutStop>,
+    repaint_after: Option<Duration>,
+}
+
+impl DetailLeptonStop {
+    const NONE: Self = Self { stop: None, repaint_after: None };
+
+    fn from_snapshot(
+        in_game: bool,
+        running: bool,
+        owner: u64,
+        confirmation_wait: Option<(u64, Duration)>,
+        ready_target: Option<u64>,
+    ) -> Self {
+        use super::steam_ui::library::ShortcutStop;
+        if in_game || !running || owner == 0 {
+            return Self::NONE;
+        }
+        if let Some((launch_id, wait)) = confirmation_wait {
+            if launch_id == 0 {
+                return Self::NONE;
+            }
+            if wait.is_zero() {
+                Self { stop: Some(ShortcutStop::Unconfirmed { launch_id }), repaint_after: None }
+            } else {
+                Self { stop: Some(ShortcutStop::Pending { launch_id }), repaint_after: Some(wait) }
+            }
+        } else if let Some(launch_id) = ready_target.filter(|id| *id != 0) {
+            Self { stop: Some(ShortcutStop::Ready { owner, launch_id }), repaint_after: None }
+        } else {
+            Self::NONE
+        }
+    }
+
+    fn ready_target(self, owner: u64) -> Option<u64> {
+        match self.stop {
+            Some(super::steam_ui::library::ShortcutStop::Ready { owner: current, launch_id })
+                if owner != 0 && current == owner && launch_id != 0 => Some(launch_id),
+            _ => None,
+        }
+    }
+
+    fn status_label(self) -> &'static str {
+        use super::steam_ui::library::ShortcutStop;
+        match self.stop {
+            Some(ShortcutStop::Pending { .. }) => t!("Stopping…"),
+            Some(ShortcutStop::Unconfirmed { .. }) => t!("Not confirmed"),
+            Some(ShortcutStop::Ready { .. }) | None => t!("Running"),
+        }
+    }
+}
+
+fn read_detail_lepton_stop(
+    bp: &BigPicture,
+    f: &mut Frame,
+    owner: u64,
+    key: Id,
+    running: bool,
+) -> DetailLeptonStop {
+    if bp.in_game() || !running || owner == 0 || f.app.demo {
+        return DetailLeptonStop::NONE;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (confirmation_wait, ready_target) = with_library(f.app, f.actions, |lib, ctx| {
+        if active_shortcut_count(lib, ctx.state, owner).is_none() {
+            return (None, None);
+        }
+        if let Some(wait) = lib.lepton_stop_confirmation_wait(key, owner) {
+            (Some(wait), None)
+        } else {
+            (None, lib.lepton_stop_target(key, owner))
+        }
+    }).unwrap_or((None, None));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (confirmation_wait, ready_target) = {
+        let _ = (f, key);
+        (None, None)
+    };
+    DetailLeptonStop::from_snapshot(bp.in_game(), running, owner, confirmation_wait, ready_target)
+}
+
+struct ShortcutDetailUi<'a> {
+    theme: &'a ui::Theme,
+    scale: f32,
+    view: Rect,
+    pad: f32,
+    stick_scroll: f32,
+    online: bool,
+    scope_open: bool,
+}
+
+struct ShortcutDetailRender {
+    height: f32,
+    action: Option<&'static str>,
+    cover_control: Option<(Id, Rect)>,
+    clip: Rect,
+    ready_stop_launch: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortcut_detail_button(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    t: &ui::Theme,
+    s: f32,
+    id: Id,
+    at: egui::Pos2,
+    icon: &str,
+    label: &str,
+    kind: Kind,
+) -> (Rect, super::focus::Hit) {
+    if paint::is_steam_skin_ctx(ui.ctx()) {
+        use super::steam_ui::primitives::{SpButtonKind, sp_button};
+        let slot_h = 72.0 * s;
+        let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot_h);
+        let wdt = paint::pill_width(ui, true, label, s);
+        let r = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(wdt, h));
+        let sp_kind = match kind {
+            Kind::Danger => SpButtonKind::Danger,
+            Kind::Play => SpButtonKind::PlayGreen,
+            Kind::Primary => SpButtonKind::InstallBlue,
+            Kind::Secondary | Kind::Muted => SpButtonKind::Neutral,
+        };
+        let hit = sp_button(ui, &mut bp.focus, id, r, ui.clip_rect(), Some(icon), label, sp_kind, None, s);
+        return (Rect::from_min_size(at, vec2(wdt, slot_h)), hit);
+    }
+    let h = 72.0 * s;
+    let wdt = paint::pill_width(ui, true, label, s);
+    let r = Rect::from_min_size(at, vec2(wdt, h));
+    let hit = bp.focus.item(ui, id, r, ui.clip_rect(), super::focus::Place::Page);
+    let shown = paint::pill(ui, t, r, Some(icon), label, kind, &hit, s, None);
+    if hit.focused {
+        bp.focus.ring_around(shown, shown.height() / 2.0);
+    }
+    (r, hit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shortcut_detail_body(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    ui_ctx: ShortcutDetailUi<'_>,
+    top: f32,
+    mut y: f32,
+    visit: &ShortcutVisit,
+    stage: &'static str,
+    row: &crate::builtin::library::ShortcutRow,
+    target: &ResolvedShortcutLaunch,
+    properties_source: Option<&ShortcutPropertyDraft>,
+    detail_stop: DetailLeptonStop,
+) -> ShortcutDetailRender {
+    let s = ui_ctx.scale;
+    let left = ui_ctx.view.left() + ui_ctx.pad;
+    let width = (ui_ctx.view.width() - 2.0 * ui_ctx.pad).max(1.0);
+    let p = ui.painter().clone();
+    let detail_stop = if bp.in_game() || !row.running {
+        DetailLeptonStop::NONE
+    } else {
+        detail_stop
+    };
+    if let Some(wait) = detail_stop.repaint_after && !ui.ctx().will_discard() {
+        // One deadline repaint, not polling a process or spinning frames.
+        ui.ctx().request_repaint_after(wait);
+    }
+    let ready_stop_launch = (stage == "detail")
+        .then(|| detail_stop.ready_target(visit.owner))
+        .flatten();
+    if stage == "detail" && ready_stop_launch.is_none() {
+        let stop_cache = shortcut_action_cache(ui, "stop");
+        ui.ctx().data_mut(|d| {
+            d.remove::<ShortcutActionHistory<ShortcutLiveStampTarget>>(stop_cache);
+        });
+    }
+    let button_id = |name: &str| visit.detail_control(stage, name);
+    let manual_scroll = ui.input(|i| shortcut_manual_scroll(ui_ctx.stick_scroll, i));
+    let settled = {
+        let scroll = bp.scroller("page");
+        !manual_scroll && (scroll.pos - scroll.target).abs() < 0.5
+    };
+    let mut x = left;
+    let mut action = None;
+    let mut cover_control = None;
+    let clip = ui_ctx.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
+        let wanted = paint::pill_width(ui, true, label, s);
+        if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
+        let id = if name == "stop" {
+            ready_stop_launch.map_or_else(|| button_id(name), |launch_id| visit.detail_stop_control(launch_id))
+        } else {
+            button_id(name)
+        };
+        let controller_before = bp.focus.controller_press_on(id);
+        let at = pos2(x, y);
+        let (rect, hit) = shortcut_detail_button(bp, ui, ui_ctx.theme, s, id, at, icon, label, kind);
+        x = rect.right() + 12.0 * s;
+        let hit_rect = shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx()));
+        if name == "cover" {
+            cover_control = Some((id, hit_rect));
+        }
+        let activated = if name != "back" {
+            let stamp = ShortcutLiveStamp {
+                visit: visit.clone(),
+                page_epoch: bp.page_focus_epoch,
+                stage,
+                action: name,
+                control: id,
+                online: ui_ctx.online,
+                target: (
+                    target.clone(),
+                    if name == "properties" { properties_source.cloned() } else { None },
+                    if name == "stop" { ready_stop_launch } else { None },
+                ),
+                name: row.name.clone(),
+                cover: row.custom_cover.clone(),
+                rect: hit_rect,
+                clip,
+            };
+            visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, ui_ctx.scope_open)
+        } else {
+            hit.activated
+        };
+        if activated && action.is_none() { action = Some(name); }
+    };
+    add(bp, t!("Back"), icons::CARET_LEFT, "back", Kind::Secondary);
+    match stage {
+        "detail" => {
+            if !row.running {
+                add(bp, t!("Play"), icons::PLAY, "play", Kind::Secondary);
+            } else if ready_stop_launch.is_some() {
+                add(bp, t!("Stop"), icons::STOP, "stop", Kind::Danger);
+            }
+            add(bp, t!("Manage"), icons::GEAR, "manage", Kind::Secondary);
+        }
+        "manage" => {
+            add(bp, t!("Properties"), icons::GEAR, "properties", Kind::Secondary);
+            if !row.running {
+                add(bp, t!("Custom cover"), icons::CAMERA, "cover", Kind::Secondary);
+                if row.custom_cover.is_some() { add(bp, t!("Clear"), icons::X, "clear", Kind::Secondary); }
+            }
+        }
+        _ => {}
+    }
+    drop(add);
+    if bp.focus.current.is_none_or(|id| !bp.focus.exists(id)) {
+        bp.preferred = Some(button_id("back"));
+    }
+    y += 92.0 * s;
+    {
+        let rect = Rect::from_min_size(pos2(left, y), vec2((220.0 * s).min(width), (330.0 * s).min(width * 1.5)));
+        if !row.custom_cover.as_deref().is_some_and(|uri| ui::widgets::paint_contain(ui, rect, uri, egui::Align2::CENTER_CENTER)) {
+            ui.painter().rect_filled(rect, paint::radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icons::CONTROLLER,
+                ui::widgets::font(32.0 * s), SpPalette::LABEL_SUBTEXT);
+        }
+        y = rect.bottom() + 22.0 * s;
+        if row.running {
+            let status = detail_stop.status_label();
+            let r = paint::wrapped(&p, pos2(left, y), status, ui::widgets::font(18.0 * s), ui_ctx.theme.text_dim, width, 2);
+            y = r.bottom() + 16.0 * s;
+        }
+    }
+    ShortcutDetailRender {
+        height: y - top + 40.0 * s,
+        action,
+        cover_control,
+        clip,
+        ready_stop_launch,
+    }
+}
+
 pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, arg: Option<&str>) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -6861,77 +7141,31 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         return shortcut_properties_page(bp, ui, f, top, y, visit, &row);
     }
     let properties_source = (stage == "manage").then(|| read_shortcut_property_source(f, &visit)).flatten();
+    let detail_stop = read_detail_lepton_stop(bp, f, visit.owner, row.key, row.running);
+    let scope_open = shortcut_action_scope_open(bp, ui, f, &visit, stage);
+    let rendered = draw_shortcut_detail_body(
+        bp,
+        ui,
+        ShortcutDetailUi {
+            theme: &f.t,
+            scale: s,
+            view: f.view,
+            pad: f.pad,
+            stick_scroll: f.stick_scroll,
+            online: f.app.state.online(),
+            scope_open,
+        },
+        top,
+        y,
+        &visit,
+        stage,
+        &row,
+        &target,
+        properties_source.as_ref(),
+        detail_stop,
+    );
     let button_id = |name: &str| visit.detail_control(stage, name);
-    let manual_scroll = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
-    let settled = {
-        let scroll = bp.scroller("page");
-        !manual_scroll && (scroll.pos - scroll.target).abs() < 0.5
-    };
-    let mut x = left;
-    let mut action = None;
-    let mut cover_control = None;
-    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-    let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
-        let wanted = paint::pill_width(ui, true, label, s);
-        if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
-        let id = button_id(name);
-        let controller_before = bp.focus.controller_press_on(id);
-        let at = pos2(x, y);
-        let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
-        x = rect.right() + 12.0 * s;
-        let hit_rect = shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx()));
-        if name == "cover" {
-            cover_control = Some((id, hit_rect));
-        }
-        let activated = if name != "back" {
-            let stamp = ShortcutLiveStamp {
-                visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
-                online: f.app.state.online(),
-                target: (target.clone(), if name == "properties" { properties_source.clone() } else { None }),
-                name: row.name.clone(), cover: row.custom_cover.clone(),
-                rect: hit_rect, clip,
-            };
-            let live = shortcut_action_scope_open(bp, ui, f, &visit, stage);
-            visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, live)
-        } else {
-            hit.activated
-        };
-        if activated && action.is_none() { action = Some(name); }
-    };
-    add(bp, t!("Back"), icons::CARET_LEFT, "back", Kind::Secondary);
-    match stage {
-        "detail" => {
-            if !row.running {
-                add(bp, t!("Play"), icons::PLAY, "play", Kind::Secondary);
-            }
-            add(bp, t!("Manage"), icons::GEAR, "manage", Kind::Secondary);
-        }
-        "manage" => {
-            add(bp, t!("Properties"), icons::GEAR, "properties", Kind::Secondary);
-            if !row.running {
-                add(bp, t!("Custom cover"), icons::CAMERA, "cover", Kind::Secondary);
-                if row.custom_cover.is_some() { add(bp, t!("Clear"), icons::X, "clear", Kind::Secondary); }
-            }
-        }
-        _ => {}
-    }
-    drop(add);
-    if bp.focus.current.is_none() { bp.preferred = Some(button_id("back")); }
-    y += 92.0 * s;
-    {
-        let rect = Rect::from_min_size(pos2(left, y), vec2((220.0 * s).min(width), (330.0 * s).min(width * 1.5)));
-        if !row.custom_cover.as_deref().is_some_and(|uri| ui::widgets::paint_contain(ui, rect, uri, egui::Align2::CENTER_CENTER)) {
-            ui.painter().rect_filled(rect, paint::radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icons::CONTROLLER,
-                ui::widgets::font(32.0 * s), SpPalette::LABEL_SUBTEXT);
-        }
-        y = rect.bottom() + 22.0 * s;
-        if row.running {
-            let r = paint::wrapped(&p, pos2(left, y), t!("Running"), ui::widgets::font(18.0 * s), f.t.text_dim, width, 1);
-            y = r.bottom() + 16.0 * s;
-        }
-    }
-    if let Some(action) = action && shortcut_action_scope_open(bp, ui, f, &visit, stage) {
+    if let Some(action) = rendered.action && shortcut_action_scope_open(bp, ui, f, &visit, stage) {
         if action == "back" {
             bp.back(f.now);
         } else if let Some((checked_visit, checked_stage, (fresh, fresh_target))) =
@@ -6941,6 +7175,17 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         {
             match action {
                 "play" if !fresh.running => launch_shortcut(bp, ui, f, &fresh),
+                "stop" if checked_stage == "detail" && fresh.running && !bp.in_game() => {
+                    if let Some(launch_id) = rendered.ready_stop_launch {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        stop_lepton(bp, ui, f, fresh.key, checked_visit.owner, launch_id);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = launch_id;
+                        bp.focus.current = Some(button_id("back"));
+                        bp.focus.by_pointer = false;
+                        bp.focus.pause_frame();
+                    }
+                }
                 "manage" => {
                     bp.focus.current = Some(button_id(action));
                     bp.open(visit.route(action), f.now);
@@ -6974,13 +7219,13 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
                 }
                 "clear" if !fresh.running && fresh.custom_cover.is_some() => {
                     let receipt = commit_shortcut_cover_clear(f, fresh.key);
-                    focus_after_manage_cover_clear(bp, ui, cover_control, clip, receipt);
+                    focus_after_manage_cover_clear(bp, ui, rendered.cover_control, rendered.clip, receipt);
                 }
                 _ => {}
             }
         }
     }
-    y - top + 40.0 * s
+    rendered.height
 }
 
 
@@ -7143,13 +7388,92 @@ pub(crate) fn launch_shortcut(
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn lepton_stop_route_allowed(
+    bp: &BigPicture,
+    ctx: &egui::Context,
+    viewer: Option<u64>,
+    login: u64,
+    launch_epoch: u64,
+    demo: bool,
+    key: Id,
+    owner: u64,
+) -> bool {
+    use super::steam_ui::library::{CollectionKey, LibraryTab};
+    if demo || owner == 0 || viewer != Some(owner) {
+        return false;
+    }
+    match bp.page() {
+        Page::Tab(Tab::Library) => match bp.steam_library_tab {
+            LibraryTab::NonSteam => bp.steam_library_collection.is_none(),
+            LibraryTab::Collections => matches!(
+                bp.steam_library_collection.as_ref(),
+                Some((CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner
+            ),
+            _ => false,
+        },
+        Page::Embedded(route, Some(arg)) if route == DETAIL_ROUTE => {
+            ctx.data(|d| d.get_temp::<LiveShortcutVisit>(shortcut_visit_id())).is_some_and(|bound| {
+                bound.target.is_some()
+                    && bound.visit.owner == owner
+                    && bound.visit.key == key
+                    && bound.visit.login == login
+                    && bound.visit.launch_epoch == launch_epoch
+                    && bound.visit.stage(Some(arg.as_str())) == Some("detail")
+            })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn lepton_stop_allowed(
+    bp: &BigPicture,
+    ui: &Ui,
+    viewer: Option<u64>,
+    login: u64,
+    launch_epoch: u64,
+    demo: bool,
+    exiting: bool,
+    key: Id,
+    owner: u64,
+    launch_id: u64,
+) -> bool {
+    launch_id != 0
+        && !demo
+        && !exiting
+        && bp.active
+        && !bp.in_game()
+        && accepts_input(bp, ui)
+        && !ui.ctx().will_discard()
+        && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active()
+        && !bp.osk_open()
+        && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none()
+        && bp.game_gear_menu.is_none()
+        && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open()
+        && lepton_stop_route_allowed(bp, ui.ctx(), viewer, login, launch_epoch, demo, key, owner)
+}
+
 /// A delayed activation must never follow a row index to a new owner or launch.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn stop_lepton(bp: &BigPicture, ui: &Ui, f: &mut Frame, key: egui::Id, owner: u64, launch_id: u64) {
-    if f.app.demo || !bp.active || bp.in_game() || !accepts_input(bp, ui)
-        || bp.pin_modal_open() || bp.is_lock_screen_active() || bp.osk_open()
-        || bp.library_filter_drawer.is_some() || bp.steam_library_tab != super::steam_ui::library::LibraryTab::NonSteam
-    {
+    if !lepton_stop_allowed(
+        bp,
+        ui,
+        super::identity::viewer(&f.app.state),
+        f.app.qam_identity_epochs().0,
+        f.app.state.launch_epoch,
+        f.app.demo,
+        f.app.exiting,
+        key,
+        owner,
+        launch_id,
+    ) {
         return;
     }
     with_library(f.app, f.actions, |lib, ctx| {
@@ -8896,5 +9220,513 @@ mod m29l_library_facets_tests {
         assert!(shortcut_runtime_pin_allowed(&decky_editor.expected.values, &decky_editor.values, &decky_editor.compatible));
         decky_editor.values.pin = Some("GE-Proton9-2".into());
         assert!(!shortcut_runtime_pin_allowed(&decky_editor.expected.values, &decky_editor.values, &decky_editor.compatible));
+    }
+}
+
+#[cfg(test)]
+mod m31m_lepton_options_tests {
+    use super::*;
+    use crate::bigpicture::steam_ui::library::{CollectionKey, LibraryFilterDrawerState, LibraryTab, ShortcutStop};
+    use crate::builtin::library::{Library, ShortcutRow};
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, Modifiers, PointerButton};
+    use extensions::Extension as _;
+
+    fn sample_resolved_shortcut(owner: u64, name: &str) -> (Id, ResolvedShortcutLaunch) {
+        let mut lib = Library::default();
+        let mut state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let login = client::Event::LoggedIn { steam_id: owner, account: "m31m_fixture".into() };
+        state.apply(&login);
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login, &mut ctx);
+        assert_eq!(
+            lib.import_shortcuts(vec![Shortcut {
+                app_id: 0x9000_0031,
+                name: name.into(),
+                exe: "/synthetic/lepton/fixture.apk".into(),
+                start_dir: "/synthetic/lepton".into(),
+                launch_options: "%command%".into(),
+                ..Default::default()
+            }]),
+            1
+        );
+        let key = lib.shortcut_rows(&ctx)[0].key;
+        let target = lib.resolve_shortcut_launch_by_key(key).expect("resolved synthetic shortcut");
+        (key, target)
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        walk(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn m31m_stop_lepton_route_guard_allows_nonsteam_local_group_and_detail_only() {
+        let owner = model::account_to_steam_id(31_001);
+        let other_owner = model::account_to_steam_id(31_002);
+        let (key, target) = sample_resolved_shortcut(owner, "Synthetic Lepton");
+        let other_key = Id::unique("m31m-other-shortcut");
+        let login = 7;
+        let launch_epoch = 11;
+        let visit = ShortcutVisit { owner, key, nonce: 15, login, launch_epoch };
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut focused_results = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let check = |bp: &BigPicture, viewer, login_ep, launch_ep, demo, exiting, k, o, launch_id| {
+                lepton_stop_allowed(bp, ui, viewer, login_ep, launch_ep, demo, exiting, k, o, launch_id)
+            };
+
+            // 1. NonSteam Library page.
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.tab = Tab::Library;
+            bp.steam_library_tab = LibraryTab::NonSteam;
+            focused_results.push(("nonsteam_ok", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            focused_results.push(("launch_zero", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 0)));
+            focused_results.push(("owner_zero", check(&bp, Some(0), login, launch_epoch, false, false, key, 0, 42)));
+            focused_results.push(("wrong_viewer", check(&bp, Some(other_owner), login, launch_epoch, false, false, key, owner, 42)));
+            focused_results.push(("demo_blocked", check(&bp, Some(owner), login, launch_epoch, true, false, key, owner, 42)));
+            focused_results.push(("exiting_blocked", check(&bp, Some(owner), login, launch_epoch, false, true, key, owner, 42)));
+
+            bp.steam_library_collection = Some((CollectionKey::LocalGroup { owner, id: 1 }, "Stale".into()));
+            focused_results.push(("nonsteam_with_drill", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.steam_library_collection = None;
+
+            bp.tab = Tab::Home;
+            focused_results.push(("home_with_stale_nonsteam_tab", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.tab = Tab::Library;
+
+            // 2. Collections tab drilled into a verified same-owner LocalGroup (Options -> Stop).
+            bp.steam_library_tab = LibraryTab::Collections;
+            focused_results.push(("collections_root_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            bp.steam_library_collection = Some((CollectionKey::LocalGroup { owner, id: 42 }, "Handheld".into()));
+            focused_results.push(("local_group_drill_ok", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            bp.library_filter_drawer = Some(LibraryFilterDrawerState::options_menu(1.0));
+            focused_results.push(("options_drawer_still_open", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.library_filter_drawer = None;
+
+            bp.steam_library_collection = Some((CollectionKey::LocalGroup { owner: other_owner, id: 42 }, "Foreign".into()));
+            focused_results.push(("foreign_local_group_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            for disallowed in [
+                CollectionKey::AccountStatic { owner, id: "fav".into() },
+                CollectionKey::LocalStaticSnapshot { owner, id: "snap".into() },
+                CollectionKey::AccountDynamic { owner, id: "dyn".into() },
+                CollectionKey::DeviceDynamic { owner, id: "dev".into() },
+            ] {
+                bp.steam_library_collection = Some((disallowed, "Other".into()));
+                focused_results.push(("non_local_group_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            }
+
+            bp.steam_library_collection = Some((CollectionKey::LocalGroup { owner, id: 42 }, "Handheld".into()));
+            bp.steam_library_tab = LibraryTab::AllGames;
+            focused_results.push(("all_games_with_drill_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            // 3. Shortcut Detail route (including entry from Main Menu while Home tab is underneath).
+            bp.tab = Tab::Home;
+            bp.steam_library_tab = LibraryTab::AllGames;
+            bp.steam_library_collection = None;
+            bp.stack = vec![visit.route("detail")];
+            focused_results.push(("detail_without_bound_visit", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    shortcut_visit_id(),
+                    BoundShortcutVisit { visit: visit.clone(), target: Some(target.clone()) },
+                );
+            });
+            focused_results.push(("detail_bound_ok", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            focused_results.push(("detail_wrong_key", check(&bp, Some(owner), login, launch_epoch, false, false, other_key, owner, 42)));
+            focused_results.push(("detail_wrong_login", check(&bp, Some(owner), login + 1, launch_epoch, false, false, key, owner, 42)));
+            focused_results.push(("detail_wrong_launch_epoch", check(&bp, Some(owner), login, launch_epoch + 1, false, false, key, owner, 42)));
+
+            bp.stack = vec![visit.route("detail"), visit.route("manage")];
+            focused_results.push(("manage_stage_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.stack = vec![visit.route("detail"), visit.route("manage"), visit.route("properties")];
+            focused_results.push(("properties_stage_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+
+            // Modal / in-game / inactive / retired-visit invariants.
+            bp.stack = vec![visit.route("detail")];
+            bp.surface = super::super::PictureSurface::Drawer;
+            focused_results.push(("in_game_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.surface = super::super::PictureSurface::Launcher;
+
+            bp.active = false;
+            focused_results.push(("inactive_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.active = true;
+
+            bp.launch_dialog = true;
+            focused_results.push(("launch_dialog_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.launch_dialog = false;
+
+            bp.shortcut_picker = Some(Picker::new(owner, Vec::new(), String::new()));
+            focused_results.push(("picker_open_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+            bp.shortcut_picker = None;
+
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    shortcut_visit_id(),
+                    BoundShortcutVisit::<ResolvedShortcutLaunch> { visit: visit.clone(), target: None },
+                );
+            });
+            focused_results.push(("retired_visit_blocked", check(&bp, Some(owner), login, launch_epoch, false, false, key, owner, 42)));
+        });
+        textures.finish(&mut out);
+
+        for (case, allowed) in focused_results {
+            let expected = matches!(case, "nonsteam_ok" | "local_group_drill_ok" | "detail_bound_ok");
+            assert_eq!(allowed, expected, "unexpected route guard verdict for {case}");
+        }
+
+        // Unfocused window must reject even a valid LocalGroup drill.
+        let mut unfocused_allowed = true;
+        let mut out = ctx.run_ui(egui::RawInput { focused: false, ..Default::default() }, |ui| {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.tab = Tab::Library;
+            bp.steam_library_tab = LibraryTab::Collections;
+            bp.steam_library_collection = Some((CollectionKey::LocalGroup { owner, id: 42 }, "Handheld".into()));
+            unfocused_allowed = lepton_stop_allowed(
+                &bp, ui, Some(owner), login, launch_epoch, false, false, key, owner, 42,
+            );
+        });
+        textures.finish(&mut out);
+        assert!(!unfocused_allowed);
+    }
+
+    #[test]
+    fn m31m_shortcut_detail_lepton_stop_states_reentry_and_timeout_repaint() {
+        let owner = model::account_to_steam_id(31_010);
+        let other_owner = model::account_to_steam_id(31_011);
+        let (key, target) = sample_resolved_shortcut(owner, "Synthetic Lepton 冒险");
+        let login = 3;
+        let launch_epoch = 8;
+        let mut visit = ShortcutVisit { owner, key, nonce: 21, login, launch_epoch };
+
+        // Pure snapshot projection checks.
+        let ready_42 = DetailLeptonStop::from_snapshot(false, true, owner, None, Some(42));
+        assert_eq!(ready_42.stop, Some(ShortcutStop::Ready { owner, launch_id: 42 }));
+        assert_eq!(ready_42.ready_target(owner), Some(42));
+        assert_eq!(ready_42.ready_target(other_owner), None);
+        assert_eq!(ready_42.status_label(), t!("Running"));
+        assert_eq!(ready_42.repaint_after, None);
+
+        let pending_6s = DetailLeptonStop::from_snapshot(false, true, owner, Some((42, Duration::from_secs(6))), Some(42));
+        assert_eq!(pending_6s.stop, Some(ShortcutStop::Pending { launch_id: 42 }));
+        assert_eq!(pending_6s.ready_target(owner), None);
+        assert_eq!(pending_6s.status_label(), t!("Stopping…"));
+        assert_eq!(pending_6s.repaint_after, Some(Duration::from_secs(6)));
+
+        let unconfirmed_42 = DetailLeptonStop::from_snapshot(false, true, owner, Some((42, Duration::ZERO)), None);
+        assert_eq!(unconfirmed_42.stop, Some(ShortcutStop::Unconfirmed { launch_id: 42 }));
+        assert_eq!(unconfirmed_42.ready_target(owner), None);
+        assert_eq!(unconfirmed_42.status_label(), t!("Not confirmed"));
+        assert_eq!(unconfirmed_42.repaint_after, None);
+
+        for inert in [
+            DetailLeptonStop::from_snapshot(true, true, owner, Some((42, Duration::from_secs(5))), Some(42)),
+            DetailLeptonStop::from_snapshot(false, false, owner, Some((42, Duration::from_secs(5))), Some(42)),
+            DetailLeptonStop::from_snapshot(false, true, 0, None, Some(42)),
+            DetailLeptonStop::from_snapshot(false, true, owner, Some((0, Duration::from_secs(5))), None),
+            DetailLeptonStop::from_snapshot(false, true, owner, None, Some(0)),
+            DetailLeptonStop::from_snapshot(false, true, owner, None, None),
+        ] {
+            assert_eq!(inert, DetailLeptonStop::NONE);
+            assert_eq!(inert.status_label(), t!("Running"));
+            assert_eq!(inert.ready_target(owner), None);
+            assert_eq!(inert.repaint_after, None);
+        }
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+
+        let row = ShortcutRow {
+            key,
+            name: "Synthetic Lepton 冒险".into(),
+            running: true,
+            custom_cover: None,
+        };
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.tab = Tab::Home;
+        bp.stack = vec![visit.route("detail")];
+        bp.page_focus_epoch = 4;
+        let theme = ui::Theme::default();
+        let mut frame_idx = 0u64;
+
+        let mut run_detail = |bp: &mut BigPicture,
+                              visit: &ShortcutVisit,
+                              stage: &'static str,
+                              detail_stop: DetailLeptonStop,
+                              screen: Rect,
+                              scale: f32,
+                              press: bool,
+                              fresh_a: bool,
+                              events: Vec<Event>| {
+            frame_idx += 1;
+            let now = 1.0 + frame_idx as f64 / 60.0;
+            let view = Rect::from_min_max(pos2(16.0, 48.0), pos2(screen.right() - 16.0, screen.bottom() - 24.0));
+            let mut rendered = None;
+            let mut focused_rect = None;
+            let mut guard_ok = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            shortcut_visit_id(),
+                            BoundShortcutVisit { visit: visit.clone(), target: Some(target.clone()) },
+                        );
+                    });
+                    bp.preferred = None;
+                    bp.recording_fresh_a = fresh_a;
+                    bp.focus.begin(ui, None, press);
+                    let res = draw_shortcut_detail_body(
+                        bp,
+                        ui,
+                        ShortcutDetailUi {
+                            theme: &theme,
+                            scale,
+                            view,
+                            pad: 16.0 * scale,
+                            stick_scroll: 0.0,
+                            online: true,
+                            scope_open: !bp.in_game() && bp.page() == visit.route(stage),
+                        },
+                        view.top(),
+                        view.top() + 12.0 * scale,
+                        visit,
+                        stage,
+                        &row,
+                        &target,
+                        None,
+                        detail_stop,
+                    );
+                    focused_rect = bp.focus.focused().map(|(rect, _)| rect);
+                    if let Some(launch_id) = res.ready_stop_launch {
+                        guard_ok = lepton_stop_allowed(
+                            bp, ui, Some(owner), login, launch_epoch, false, false, key, owner, launch_id,
+                        );
+                    }
+                    let first: Vec<Id> = bp.preferred.into_iter().collect();
+                    let back = visit.detail_control(stage, "back");
+                    bp.focus.end(&first, back);
+                    rendered = Some(res);
+                },
+            );
+            textures.finish(&mut out);
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let texts = collect_texts(&out.shapes);
+            (rendered.expect("detail body rendered"), texts, delay, focused_rect, guard_ok)
+        };
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+
+        // Consume egui's bootstrap repaint frames before asserting repaint_delay contracts.
+        for _ in 0..3 {
+            let _ = run_detail(&mut bp, &visit, "detail", DetailLeptonStop::NONE, screen, 1.0, false, false, vec![]);
+        }
+
+        // 1. Ready state: Stop button appears, first-frame press is rejected, relaunch launch_id swap is rejected,
+        //    then settled fresh A and primary pointer click are accepted with exact launch_id.
+        bp.focus.current = Some(visit.detail_stop_control(42));
+        let (r1, texts1, _, _, guard1) = run_detail(&mut bp, &visit, "detail", ready_42, screen, 1.0, true, true, vec![]);
+        assert_eq!(r1.action, None, "first shown frame must not activate Stop");
+        assert_eq!(r1.ready_stop_launch, Some(42));
+        assert!(guard1);
+        assert!(texts1.iter().any(|s| s == t!("Stop")));
+        assert!(texts1.iter().any(|s| s == t!("Running")));
+        assert!(!texts1.iter().any(|s| s == t!("Play")));
+        assert!(!texts1.iter().any(|s| s == t!("Stopping…")));
+        assert!(!texts1.iter().any(|s| s == t!("Not confirmed")));
+
+        let ready_43 = DetailLeptonStop::from_snapshot(false, true, owner, None, Some(43));
+        bp.focus.current = Some(visit.detail_stop_control(43));
+        let (r2, _, _, _, _) = run_detail(&mut bp, &visit, "detail", ready_43, screen, 1.0, true, true, vec![]);
+        assert_eq!(r2.action, None, "relaunch with a new launch_id must not inherit old Stop stamp");
+
+        // Drain the reveal repaint from r2, then verify a settled quiet Ready frame requests no repaint.
+        let _ = run_detail(&mut bp, &visit, "detail", ready_43, screen, 1.0, false, false, vec![]);
+        let _ = run_detail(&mut bp, &visit, "detail", ready_43, screen, 1.0, false, false, vec![]);
+        let (r3, _, delay3, stop_rect, _) = run_detail(&mut bp, &visit, "detail", ready_43, screen, 1.0, false, false, vec![]);
+        assert_eq!(r3.action, None);
+        assert_eq!(delay3, Duration::MAX);
+        let stop_center = stop_rect.expect("settled Stop control rect").center();
+
+        // Settled fresh A activates Stop for exact launch_id=43.
+        let (r4, _, _, _, guard4) = run_detail(&mut bp, &visit, "detail", ready_43, screen, 1.0, true, true, vec![]);
+        assert_eq!(r4.action, Some("stop"));
+        assert_eq!(r4.ready_stop_launch, Some(43));
+        assert!(guard4);
+
+        // Primary pointer down -> up on settled Stop activates Stop.
+        let (r_down, _, _, _, _) = run_detail(
+            &mut bp, &visit, "detail", ready_43, screen, 1.0, false, false,
+            vec![
+                Event::PointerMoved(stop_center),
+                Event::PointerButton { pos: stop_center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ],
+        );
+        assert_eq!(r_down.action, None);
+        let (r_up, _, _, _, _) = run_detail(
+            &mut bp, &visit, "detail", ready_43, screen, 1.0, false, false,
+            vec![Event::PointerButton { pos: stop_center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        );
+        assert_eq!(r_up.action, Some("stop"));
+        assert_eq!(r_up.ready_stop_launch, Some(43));
+
+        // A launch_id swap between pointer down and release must reject the delayed release.
+        let ready_swap = DetailLeptonStop::from_snapshot(false, true, owner, None, Some(430));
+        let (r_swap_down, _, _, _, _) = run_detail(
+            &mut bp, &visit, "detail", ready_43, screen, 1.0, false, false,
+            vec![
+                Event::PointerMoved(stop_center),
+                Event::PointerButton { pos: stop_center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ],
+        );
+        assert_eq!(r_swap_down.action, None);
+        let (r_swap_up, _, _, _, _) = run_detail(
+            &mut bp, &visit, "detail", ready_swap, screen, 1.0, false, false,
+            vec![Event::PointerButton { pos: stop_center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        );
+        assert_eq!(r_swap_up.action, None, "delayed pointer release must not stop a replacement launch_id");
+
+        // 2. Pending state: Stop disappears, focus recovers to a live page control, Stopping… shown, single bounded repaint scheduled.
+        bp.focus.current = Some(visit.detail_stop_control(43));
+        let pending_43 = DetailLeptonStop::from_snapshot(false, true, owner, Some((43, Duration::from_secs(6))), None);
+        let (r_pend, texts_pend, delay_pend_first, _, _) = run_detail(&mut bp, &visit, "detail", pending_43, screen, 1.0, false, false, vec![]);
+        assert_eq!(r_pend.action, None);
+        assert_eq!(r_pend.ready_stop_launch, None);
+        assert_eq!(bp.preferred, Some(visit.detail_control("detail", "back")));
+        assert_ne!(bp.focus.current, Some(visit.detail_stop_control(43)));
+        assert!(bp.focus.current.is_some());
+        assert!(texts_pend.iter().any(|s| s == t!("Stopping…")));
+        assert!(!texts_pend.iter().any(|s| s == t!("Stop")));
+        assert!(!texts_pend.iter().any(|s| s == t!("Running")));
+        assert!(!texts_pend.iter().any(|s| s == t!("Not confirmed")));
+        assert!(delay_pend_first <= Duration::from_secs(6));
+        // Quiet Pending frame (after draining pointer input wake) must schedule the exact single deadline, not spin at 0ms.
+        let _ = run_detail(&mut bp, &visit, "detail", pending_43, screen, 1.0, false, false, vec![]);
+        let (_, _, delay_pend, _, _) = run_detail(&mut bp, &visit, "detail", pending_43, screen, 1.0, false, false, vec![]);
+        assert!(delay_pend > Duration::ZERO && delay_pend <= Duration::from_secs(6), "expected bounded deadline wake, got {delay_pend:?}");
+
+        // 3. Unconfirmed state (deadline elapsed): Not confirmed shown, no Stop button, no repaint scheduled.
+        let unconfirmed_43 = DetailLeptonStop::from_snapshot(false, true, owner, Some((43, Duration::ZERO)), None);
+        let (r_unconf, texts_unconf, delay_unconf, _, _) = run_detail(&mut bp, &visit, "detail", unconfirmed_43, screen, 1.0, false, false, vec![]);
+        assert_eq!(r_unconf.action, None);
+        assert!(texts_unconf.iter().any(|s| s == t!("Not confirmed")));
+        assert!(!texts_unconf.iter().any(|s| s == t!("Stop")));
+        assert!(!texts_unconf.iter().any(|s| s == t!("Running")));
+        assert!(!texts_unconf.iter().any(|s| s == t!("Stopping…")));
+        assert_eq!(delay_unconf, Duration::MAX);
+
+        // 4. Manage -> Back -> Detail re-entry preserves Stopping… and schedules timeout repaint.
+        bp.stack = vec![visit.route("detail"), visit.route("manage")];
+        bp.page_focus_epoch += 1;
+        let pending_4s = DetailLeptonStop::from_snapshot(false, true, owner, Some((43, Duration::from_secs(4))), None);
+        let (_, texts_manage, delay_manage, _, _) = run_detail(&mut bp, &visit, "manage", pending_4s, screen, 1.0, false, false, vec![]);
+        assert!(texts_manage.iter().any(|s| s == t!("Stopping…")));
+        assert!(!texts_manage.iter().any(|s| s == t!("Stop")));
+        assert!(delay_manage > Duration::ZERO && delay_manage <= Duration::from_secs(4));
+
+        bp.stack = vec![visit.route("detail")];
+        bp.page_focus_epoch += 1;
+        let pending_3s = DetailLeptonStop::from_snapshot(false, true, owner, Some((43, Duration::from_secs(3))), None);
+        let (_, texts_return, delay_return, _, _) = run_detail(&mut bp, &visit, "detail", pending_3s, screen, 1.0, false, false, vec![]);
+        assert!(texts_return.iter().any(|s| s == t!("Stopping…")));
+        assert!(!texts_return.iter().any(|s| s == t!("Running")));
+        assert!(delay_return > Duration::ZERO && delay_return <= Duration::from_secs(3));
+
+        // 5. Fresh Detail re-entry (new visit nonce, e.g. Main Menu -> Running Shortcut -> View game details)
+        //    across Ready, Pending, and Unconfirmed.
+        visit.nonce += 1;
+        bp.stack = vec![visit.route("detail")];
+        bp.page_focus_epoch += 1;
+        let ready_44 = DetailLeptonStop::from_snapshot(false, true, owner, None, Some(44));
+        bp.focus.current = Some(visit.detail_stop_control(44));
+        let (r_re_ready, texts_re_ready, _, _, _) = run_detail(&mut bp, &visit, "detail", ready_44, screen, 1.0, true, true, vec![]);
+        assert_eq!(r_re_ready.action, None, "re-entry must require a fresh settled frame before Stop activates");
+        assert!(texts_re_ready.iter().any(|s| s == t!("Stop")));
+        assert!(texts_re_ready.iter().any(|s| s == t!("Running")));
+
+        // Drain blocked-press reveal wake before checking bounded Pending repaint.
+        let _ = run_detail(&mut bp, &visit, "detail", ready_44, screen, 1.0, false, false, vec![]);
+        let _ = run_detail(&mut bp, &visit, "detail", ready_44, screen, 1.0, false, false, vec![]);
+        let pending_44 = DetailLeptonStop::from_snapshot(false, true, owner, Some((44, Duration::from_secs(5))), None);
+        let (_, texts_re_pend, delay_re_pend, _, _) = run_detail(&mut bp, &visit, "detail", pending_44, screen, 1.0, false, false, vec![]);
+        assert!(texts_re_pend.iter().any(|s| s == t!("Stopping…")));
+        assert!(!texts_re_pend.iter().any(|s| s == t!("Stop")));
+        assert!(delay_re_pend > Duration::ZERO && delay_re_pend <= Duration::from_secs(5));
+
+        let unconf_44 = DetailLeptonStop::from_snapshot(false, true, owner, Some((44, Duration::ZERO)), None);
+        let (_, texts_re_unconf, delay_re_unconf, _, _) = run_detail(&mut bp, &visit, "detail", unconf_44, screen, 1.0, false, false, vec![]);
+        assert!(texts_re_unconf.iter().any(|s| s == t!("Not confirmed")));
+        assert!(!texts_re_unconf.iter().any(|s| s == t!("Stop")));
+        assert_eq!(delay_re_unconf, Duration::MAX);
+
+        // 6. In-game suppresses Stop and timeout repaint even if snapshot carried Ready/Pending.
+        bp.surface = super::super::PictureSurface::Drawer;
+        let (r_ig, texts_ig, delay_ig, _, _) = run_detail(&mut bp, &visit, "detail", pending_44, screen, 1.0, false, false, vec![]);
+        assert_eq!(r_ig.ready_stop_launch, None);
+        assert!(texts_ig.iter().any(|s| s == t!("Running")));
+        assert!(!texts_ig.iter().any(|s| s == t!("Stop")));
+        assert!(!texts_ig.iter().any(|s| s == t!("Stopping…")));
+        assert_eq!(delay_ig, Duration::MAX);
+        bp.surface = super::super::PictureSurface::Launcher;
+
+        // 7. Narrow widths & HiDPI scales wrap buttons and keep all three states readable.
+        for (width, scale) in [(260.0, 1.0), (360.0, 1.42), (320.0, 1.5)] {
+            let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+            let (r_s, texts_s, _, _, _) = run_detail(&mut bp, &visit, "detail", ready_44, narrow, scale, false, false, vec![]);
+            assert!(r_s.height.is_finite() && r_s.height > 0.0);
+            assert!(texts_s.iter().any(|s| s == t!("Stop")));
+            // Drain any viewport-resize repaint before checking exact Pending/Unconfirmed delays.
+            let _ = run_detail(&mut bp, &visit, "detail", ready_44, narrow, scale, false, false, vec![]);
+            let _ = run_detail(&mut bp, &visit, "detail", ready_44, narrow, scale, false, false, vec![]);
+            let (_, texts_p, delay_p, _, _) = run_detail(&mut bp, &visit, "detail", pending_44, narrow, scale, false, false, vec![]);
+            assert!(texts_p.iter().any(|s| s == t!("Stopping…")));
+            assert!(delay_p > Duration::ZERO && delay_p <= Duration::from_secs(5));
+            let (_, texts_u, delay_u, _, _) = run_detail(&mut bp, &visit, "detail", unconf_44, narrow, scale, false, false, vec![]);
+            assert!(texts_u.iter().any(|s| s == t!("Not confirmed")));
+            assert_eq!(delay_u, Duration::MAX);
+        }
     }
 }
