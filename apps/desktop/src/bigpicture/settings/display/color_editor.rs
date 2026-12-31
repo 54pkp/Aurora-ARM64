@@ -160,21 +160,24 @@ impl InputGate {
 
 #[derive(Clone)]
 struct Editor { visit: Visit, gate: InputGate, layout_geometry: Option<Geometry>,
-    session: SdrSession, verified: bool, read_after: std::time::Instant }
+    session: SdrSession, verified: bool, read_after: std::time::Instant,
+    model_basis: Option<Witness> }
 
 #[derive(Clone)]
 struct SdrSession {
     // Navigation coordinates alone can repeat on Back -> reopen.
     serial: std::sync::Arc<()>, visit: Visit, wake: u64, root: std::path::PathBuf,
+    lease: std::sync::Weak<()>,
 }
 impl SdrSession {
-    fn new(visit: Visit) -> Self {
+    fn new(visit: Visit, lease: std::sync::Weak<()>) -> Self {
         Self { serial: std::sync::Arc::new(()), visit, wake: current_wake_epoch(),
-            root: client::store::config_dir_for_read() }
+            root: client::store::config_dir_for_read(), lease }
     }
+    fn active(&self) -> bool { self.lease.strong_count() != 0 }
     fn matches(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.serial, &other.serial) && self.visit == other.visit &&
-            self.wake == other.wake && self.root == other.root
+        self.active() && other.active() && std::sync::Arc::ptr_eq(&self.serial, &other.serial)
+            && self.visit == other.visit && self.wake == other.wake && self.root == other.root
     }
 }
 
@@ -205,6 +208,10 @@ pub(super) fn revoke_sdr_receipt_lease() {
 }
 
 impl SdrJob {
+    fn editor_current(&self, ctx: &egui::Context, key: Id) -> bool {
+        !self.revoked.load(std::sync::atomic::Ordering::Acquire) && self.owner.active()
+            && ctx.data(|d| d.get_temp::<Editor>(key).is_some_and(|e| e.session.matches(&self.owner)))
+    }
     fn perform(&self, read: impl Fn() -> std::io::Result<DisplayColorPersist>,
         write: impl FnOnce(&DisplayColorPersist, &DisplayColorPersist) -> std::io::Result<DisplayColorPersist>) -> SdrResult {
         match self.work {
@@ -226,10 +233,8 @@ fn start_sdr_worker(f: &Frame, ctx: egui::Context, key: Id, job: SdrJob) {
         let result = tokio::task::spawn_blocking(move || {
             let path = job.owner.root.join(DISPLAY_COLOR_FILENAME);
             let current = || {
-                if job.revoked.load(std::sync::atomic::Ordering::Acquire) || current_wake_epoch() != job.owner.wake ||
+                if !job.editor_current(&ctx, key) || current_wake_epoch() != job.owner.wake ||
                     client::store::config_dir_for_read() != job.owner.root { return false; }
-                let active = ctx.data(|d| d.get_temp::<Editor>(key).is_some_and(|e| e.session.matches(&job.owner)));
-                if !active { return false; }
                 if let SdrWork::Save { witness, .. } = job.work {
                     let feedback = scoped_output_feedback_for_wake(job.owner.wake);
                     if feedback != witness.feedback || current_sdr_identity(job.owner.wake) != witness.output_identity ||
@@ -270,12 +275,14 @@ fn launch_sdr(ctx: &egui::Context, key: Id, f: &Frame, session: &SdrSession, pai
 }
 
 fn sdr_frame(editor: &mut Editor, bp: &mut BigPicture, ctx: &egui::Context, key: Id, f: &mut Frame,
-    dispatch: &mut impl FnMut(&Frame, egui::Context, Id, SdrJob)) -> Option<&'static str> {
+    dispatch: &mut impl FnMut(&Frame, egui::Context, Id, SdrJob),
+    observe: &mut impl FnMut(&mut BigPicture, &Frame, &egui::Context) -> (Witness, Option<&'static str>)) -> Option<&'static str> {
     let id = key.with("sdr-io");
     let now = std::time::Instant::now();
     if editor.session.wake != current_wake_epoch() || editor.session.root != client::store::config_dir_for_read() {
-        editor.session = SdrSession::new(editor.visit);
+        editor.session = SdrSession::new(editor.visit, editor.session.lease.clone());
         editor.verified = false; editor.read_after = now; editor.gate = InputGate::default();
+        editor.model_basis = None;
         ctx.data_mut(|d| d.insert_temp(key, editor.clone()));
     }
     if let Some(job) = ctx.data(|d| d.get_temp::<SdrJob>(id)) {
@@ -284,7 +291,7 @@ fn sdr_frame(editor: &mut Editor, bp: &mut BigPicture, ctx: &egui::Context, key:
         let eligible = match job.work {
             SdrWork::Read => true,
             SdrWork::Save { witness: painted, .. } => {
-                let (current, _) = witness(bp, f, ctx);
+                let (current, _) = observe(bp, f, ctx);
                 current == painted && current.editable
             }
         };
@@ -355,6 +362,7 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
     let parent = (sc.pos, sc.target);
     sc.pos = 0.0;
     sc.target = 0.0;
+    bp.settings.display_color_editor_lease = Some(std::sync::Arc::new(()));
     bp.settings.display_color_readout_parent = Some(parent);
     bp.settings.display_color_readout_focus_pending = false;
     // Preserve access to the diagnostic detail that the old color entry
@@ -364,13 +372,16 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
     bp.focus.redirect_direction(Control::Vibrance.id());
     bp.settings.last_focus = Some(Control::Vibrance.id());
     let key = editor_id(ctx);
+    let lease = std::sync::Arc::downgrade(bp.settings.display_color_editor_lease.as_ref().expect("new editor visit"));
     let editor = Editor { visit, gate: InputGate::default(), layout_geometry: None,
-        session: SdrSession::new(visit), verified: false, read_after: std::time::Instant::now() };
+        session: SdrSession::new(visit, lease), verified: false, read_after: std::time::Instant::now(),
+        model_basis: None };
     ctx.data_mut(|d| d.insert_temp(key, editor));
     ctx.request_repaint();
 }
 
 fn close(bp: &mut BigPicture, ctx: &egui::Context) {
+    bp.settings.retire_display_color_editor();
     let id = editor_id(ctx);
     ctx.data_mut(|d| d.remove::<Editor>(id));
     retire_input(bp);
@@ -543,8 +554,10 @@ fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
     };
     let title_h = p.layout(t!("Display colors").into(), font.clone(), Color32::WHITE, width).size().y + gap;
     let title = Rect::from_min_size(pos2(left, area.top() + gap), vec2(width, title_h));
+    let chart_label_height = [t!("Reference mapping"), t!("Adjusted mapping")].into_iter().map(|label|
+        p.layout(label.into(), font.clone(), Color32::WHITE, (width * 0.84).max(1.0)).size().y).sum::<f32>();
     let chart = Rect::from_min_size(pos2(left, title.bottom() + gap), vec2(width,
-        (area.height() * 0.48).max(86.0 * unit)));
+        (area.height() * 0.48).max(86.0 * unit).max((chart_label_height + 60.0 * unit) / 0.84)));
     let reason_h = reason.map_or(0.0, |text| p.layout(text.into(), font.clone(), Color32::WHITE, width).size().y + gap);
     let reason = Rect::from_min_size(pos2(left, chart.bottom() + gap), vec2(width, reason_h));
     let mut y = reason.bottom() + gap;
@@ -591,22 +604,41 @@ fn chart_params(
         .with_colorblind(appearance.colorblind_mode, appearance.colorblind_strength)
 }
 
-fn paint_chart(ui: &mut Ui, rect: Rect, params: &color_pass::DisplayColorParams, editable: bool) {
+fn paint_chart(ui: &mut Ui, rect: Rect, params: &color_pass::DisplayColorParams,
+    model_allowed: bool, font: &egui::FontId) {
     let p = ui.painter();
     p.rect_filled(rect, paint::radius(4.0), Color32::from_gray(38));
     let inset = (rect.width().min(rect.height()) * 0.08).max(1.0);
     let inner = rect.shrink(inset);
     if !inner.is_positive() { return; }
-    // Independently drawn grayscale blocks plus existing verified CTM
-    // swatches; no borrowed photo, imported artwork or claim of measured output.
-    let gray = Rect::from_min_size(inner.min, vec2(inner.width(), inner.height() * 0.20));
-    for i in 0..8 {
-        let cell = Rect::from_min_max(pos2(gray.left() + gray.width()*i as f32/8., gray.top()),
-            pos2(gray.left() + gray.width()*(i+1) as f32/8., gray.bottom()));
-        p.rect_filled(cell, 0.0, Color32::from_gray((i*255/7) as u8));
+    // Separate labeled neutral grayscale reference and *modeled* adjusted
+    // grayscale. Use exactly the color swatch CTM, including accessibility.
+    let labels = [t!("Reference mapping"), t!("Adjusted mapping")].map(|text|
+        p.layout(text.into(), font.clone(), Color32::WHITE, inner.width()));
+    let gap = (inset * 0.14).max(1.0);
+    let available = inner.height() - labels.iter().map(|g| g.size().y).sum::<f32>() - gap*4.0;
+    if available <= 0.0 { return; }
+    let gray_h = available * 0.20;
+    let ctm = if model_allowed { color_pass::compute_ctm_3x3(params) } else { color_pass::IDENTITY_CTM };
+    let mut y = inner.top();
+    for (row, label) in labels.into_iter().enumerate() {
+        let h = label.size().y;
+        p.galley(pos2(inner.left(), y), label, Color32::WHITE);
+        y += h + gap;
+        let gray = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), gray_h));
+        for i in 0..8 {
+            let cell = Rect::from_min_max(pos2(gray.left() + gray.width()*i as f32/8., gray.top()),
+                pos2(gray.left() + gray.width()*(i+1) as f32/8., gray.bottom()));
+            let neutral = (i*255/7) as u8;
+            let [r,g,b] = if row == 0 { [neutral;3] } else {
+                color_pass::apply_ctm_to_srgb(&ctm, [neutral;3])
+            };
+            p.rect_filled(cell, 0.0, Color32::from_rgb(r,g,b));
+        }
+        y = gray.bottom() + gap;
     }
-    let colors = Rect::from_min_max(pos2(inner.left(), gray.bottom() + inset * 0.5), inner.max);
-    color_pass::paint_color_preview_swatches(ui, colors, params, !editable);
+    let colors = Rect::from_min_max(pos2(inner.left(), y), inner.max);
+    color_pass::paint_color_preview_swatches(ui, colors, params, !model_allowed);
 }
 
 pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
@@ -614,16 +646,33 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
 }
 
 fn draw_with(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
-    mut dispatch: impl FnMut(&Frame, egui::Context, Id, SdrJob)) {
+    dispatch: impl FnMut(&Frame, egui::Context, Id, SdrJob)) {
+    draw_with_observation(bp, ui, f, dispatch, witness);
+}
+
+// The renderer, intent and save/reply gates stay real in offline fixtures;
+// only the native output observation/worker are supplied by the fixture.
+fn draw_with_observation(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    mut dispatch: impl FnMut(&Frame, egui::Context, Id, SdrJob),
+    mut observe: impl FnMut(&mut BigPicture, &Frame, &egui::Context) -> (Witness, Option<&'static str>)) {
     let ctx = ui.ctx().clone();
     let key = editor_id(&ctx);
     let Some(mut editor) = ctx.data(|d| d.get_temp::<Editor>(key)) else { close(bp, &ctx); return; };
-    if scope(bp, f, &ctx) != Some(editor.visit) { close(bp, &ctx); return; }
-    let status = sdr_frame(&mut editor, bp, &ctx, key, f, &mut dispatch);
-    let (mut shown_witness, reason) = witness(bp, f, &ctx);
+    if !editor.session.active() || scope(bp, f, &ctx) != Some(editor.visit) { close(bp, &ctx); return; }
+    let status = sdr_frame(&mut editor, bp, &ctx, key, f, &mut dispatch, &mut observe);
+    let (mut shown_witness, reason) = observe(bp, f, &ctx);
+    // Readback/output evidence is independent of the input freeze. A pending
+    // save keeps the last-confirmed model only on the same observed SDR basis.
+    if reason.is_some() || editor.model_basis.is_some_and(|basis| basis != shown_witness) {
+        editor.model_basis = None;
+    }
+    if reason.is_none() && editor.verified && status.is_none() {
+        editor.model_basis = Some(shown_witness);
+    }
+    let model_allowed = reason.is_none() && editor.model_basis == Some(shown_witness);
     let pending_focus = !f.app.demo && !f.app.exiting && !bp.settings.display_hdr_protected()
         && ctx.data(|d| d.get_temp::<SdrJob>(key.with("sdr-io"))).is_some_and(|job| editor.session.matches(&job.owner));
-    let reason = status.or(reason);
+    let guard_reason = reason;
     if status.is_some() { shown_witness.editable = false; }
     let session = editor.session.clone();
     let colors = shown_witness.prefs.settings.for_controls();
@@ -641,7 +690,14 @@ fn draw_with(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     // both existing broker readouts together, including honest unknowns.
     let mut readouts = format!("{}\n{}", shown_witness.feedback.signaling_readout(),
         shown_witness.feedback.mapping_readout());
-    if let Some(reason) = reason { readouts.push('\n'); readouts.push_str(reason); }
+    for reason in [status, guard_reason].into_iter().flatten() {
+        readouts.push('\n'); readouts.push_str(reason);
+    }
+    if model_allowed {
+        readouts.push('\n'); readouts.push_str(t!("Modeled RGB swatches, not a display measurement"));
+    } else {
+        readouts.push('\n'); readouts.push_str(t!("Not confirmed"));
+    }
     let unscrolled = layout(&painter, area, unit, &font, &captions, Some(&readouts));
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
@@ -774,7 +830,7 @@ fn draw_with(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     };
     put_text(unscrolled.title.translate(offset), t!("Display colors"), Color32::WHITE);
     paint_chart(&mut child, unscrolled.chart.translate(offset),
-        &chart_params(bp.settings.color_engine, visual, &bp.settings.accessibility_cfg), shown_witness.editable);
+        &chart_params(bp.settings.color_engine, visual, &bp.settings.accessibility_cfg), model_allowed, &font);
     put_text(unscrolled.reason.translate(offset), &readouts, Color32::from_gray(190));
     for control in Control::ALL {
         let i = control.index();
@@ -833,7 +889,7 @@ fn draw_with(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         && scope(bp, f, &ctx) == Some(visit)
         && display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(&ctx))
     {
-        let (now, _) = witness(bp, f, &ctx);
+        let (now, _) = observe(bp, f, &ctx);
         if now == shown_witness && now.editable {
             let expected = bp.settings.committed_display_snapshot();
             let mut desired = expected;
@@ -899,6 +955,7 @@ fn hdr_draft(settings: &mut SettingsState, visit: Visit, wake: u64) -> HdrDraft 
         if draft.visit == visit && draft.wake == wake
             && draft.generation == settings.hdr_preview_generation
         {
+            settings.hdr_preview_lease.get_or_insert_with(|| std::sync::Arc::new(()));
             return draft;
         }
         // Identity or wake loss retires the prior gesture, even on an ABA.
@@ -909,6 +966,7 @@ fn hdr_draft(settings: &mut SettingsState, visit: Visit, wake: u64) -> HdrDraft 
         ..HdrDraft::initial(visit, wake)
     };
     settings.hdr_preview_draft = Some(initial);
+    settings.hdr_preview_lease = Some(std::sync::Arc::new(()));
     initial
 }
 
@@ -1519,8 +1577,15 @@ mod managed_hdr_runtime {
         visit: Visit,
         reconciler: HdrMappingReconciler,
         saved_loaded: bool,
+        // Fresh independent GET in this lease, not inherited Applied/TTL.
+        scope_readback_ready: bool,
+        // Remember even a changed valid GET that reconciliation rejects
+        // while waiting on an old SET; it is evidence to retire, not apply.
+        observed_scope: Option<ManagedHdrScopeTuple>,
+        retirement_required: bool,
         busy: bool,
         generation: u64,
+        lease: std::sync::Weak<()>,
         job: Arc<()>,
         next_poll: Instant,
         last_receipt_at: Option<Instant>,
@@ -1535,7 +1600,7 @@ mod managed_hdr_runtime {
     fn view(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64, now: Instant) -> Option<Slot> {
         ctx.data_mut(|d| {
             let mut slot = d.get_temp::<Slot>(id).filter(|s|
-                s.visit == visit && s.reconciler.wake == wake && s.generation == generation)?;
+                s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0)?;
             if slot.last_receipt_at.is_some_and(|at| now.saturating_duration_since(at) >= TTL) {
                 slot.reconciler.retire_live();
                 slot.last_receipt_at = None;
@@ -1546,13 +1611,14 @@ mod managed_hdr_runtime {
     }
 
     fn take_save(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64,
-        painted: ManagedHdrMappingId, desired: ManagedHdrMappingId, now: Instant)
+        painted_scope: Option<ManagedHdrScopeTuple>, painted: ManagedHdrMappingId, desired: ManagedHdrMappingId, now: Instant)
         -> Option<(HdrOutputIdentity, Arc<()>)>
     {
         ctx.data_mut(|d| {
             let mut slot = d.get_temp::<Slot>(id).filter(|s| s.visit == visit &&
-                s.generation == generation && s.reconciler.wake == wake)?;
-            if slot.busy || !slot.reconciler.eligible() || slot.reconciler.saved_error ||
+                s.generation == generation && s.reconciler.wake == wake && s.lease.strong_count() != 0)?;
+            if slot.busy || slot.retirement_required || !slot.scope_readback_ready || painted_scope.is_none() ||
+                slot.observed_scope != painted_scope || !slot.reconciler.eligible() || slot.reconciler.saved_error ||
                 !slot.saved_loaded || slot.reconciler.saved != Some(painted) || desired == painted {
                 return None;
             }
@@ -1565,6 +1631,20 @@ mod managed_hdr_runtime {
         })
     }
 
+    fn observe_slot_scope(slot: &mut Slot, receipt: Option<ManagedHdrReceipt>) -> bool {
+        let Some(scope) = receipt.filter(|r| r.valid()).map(ManagedHdrReceipt::scope_tuple) else { return false; };
+        let changed = slot.observed_scope.is_some_and(|old| old != scope);
+        if changed { slot.scope_readback_ready = false; slot.retirement_required = true; }
+        slot.observed_scope = Some(scope);
+        changed
+    }
+
+    fn job_current(ctx: &egui::Context, id: Id, visit: Visit, wake: u64, generation: u64, token: &Arc<()>) -> bool {
+        current_wake_epoch() == wake && ctx.data(|d| d.get_temp::<Slot>(id).is_some_and(|s|
+            s.visit == visit && s.reconciler.wake == wake && s.generation == generation
+            && s.lease.strong_count() != 0 && !s.retirement_required && Arc::ptr_eq(&s.job, token)))
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn schedule_poll(
         f: &Frame,
@@ -1573,13 +1653,16 @@ mod managed_hdr_runtime {
         wake: u64,
         capability: ManagedHdrCapability,
         generation: u64,
+        lease: std::sync::Weak<()>,
     ) {
+        if lease.strong_count() == 0 { return; }
         let id = slot_id(ctx);
         let now = Instant::now();
         let job = ctx.data_mut(|d| {
             let mut slot = d
                 .get_temp::<Slot>(id)
-                .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation)
+                .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation
+                    && s.lease.strong_count() != 0 && s.lease.ptr_eq(&lease))
                 .unwrap_or_else(|| Slot {
                     visit,
                     reconciler: HdrMappingReconciler::new(
@@ -1588,8 +1671,11 @@ mod managed_hdr_runtime {
                         capability,
                     ),
                     saved_loaded: false,
+                    scope_readback_ready: false,
+                    observed_scope: None,
+                    retirement_required: false,
                     busy: false,
-                    generation, job: Arc::new(()),
+                    generation, lease, job: Arc::new(()),
                     next_poll: now,
                     last_receipt_at: None,
                 });
@@ -1599,12 +1685,12 @@ mod managed_hdr_runtime {
                 slot.reconciler.retire_live();
                 slot.last_receipt_at = None;
             }
-            if slot.busy || now < slot.next_poll || !slot.reconciler.eligible() {
+            if slot.busy || slot.retirement_required || now < slot.next_poll || !slot.reconciler.eligible() {
                 d.insert_temp(id, slot);
                 return None;
             }
             let need_load = !slot.saved_loaded;
-            let edit = if need_load { None } else { slot.reconciler.next_compositor_edit() };
+            let edit = if need_load || !slot.scope_readback_ready { None } else { slot.reconciler.next_compositor_edit() };
             slot.busy = true;
             slot.next_poll = now + REFRESH;
             let identity = slot.reconciler.identity.clone();
@@ -1616,19 +1702,21 @@ mod managed_hdr_runtime {
         let Some((need_load, identity, edit, token)) = job else { return; };
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
+            if !job_current(&ctx,id,visit,wake,generation,&token) { return; }
             let loaded = if need_load {
                 let id_clone = identity.clone();
                 Some(tokio::task::spawn_blocking(move || read_hdr_mapping_preference(&id_clone)).await.ok())
             } else {
                 None
             };
+            if !job_current(&ctx,id,visit,wake,generation,&token) { return; }
             let wire_edit = edit.map(|(base, desired)| (base.to_wire_profile(), desired.wire_id()));
             let raw_receipt = read_or_select_managed_hdr(wake, wire_edit).await;
             let receipt = raw_receipt.and_then(ManagedHdrReceipt::from_scoped);
             let done_at = Instant::now();
             ctx.data_mut(|d| {
                 let Some(mut slot) = d.get_temp::<Slot>(id)
-                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && Arc::ptr_eq(&s.job, &token)) else { return; };
+                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
                 slot.busy = false;
                 if let Some(load_result) = loaded {
                     let load = load_result.unwrap_or_else(|| Err(std::io::Error::other("HDR preference worker stopped")));
@@ -1639,10 +1727,12 @@ mod managed_hdr_runtime {
                         slot.reconciler.load_saved(|_| load);
                     }
                 }
+                let changed = observe_slot_scope(&mut slot, receipt);
                 if let Some((base, desired)) = edit {
                     slot.reconciler.observe_set_ack(wake, base, desired, receipt);
                 } else {
                     slot.reconciler.observe_get(wake, receipt);
+                    if !changed && !slot.retirement_required && slot.reconciler.live.is_some() { slot.scope_readback_ready = true; }
                 }
                 slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
                 d.insert_temp(id, slot);
@@ -1654,14 +1744,19 @@ mod managed_hdr_runtime {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn schedule_save(
         f: &Frame, ctx: &egui::Context, visit: Visit, wake: u64, generation: u64,
-        expected: ManagedHdrMappingId, desired: ManagedHdrMappingId,
+        painted_scope: Option<ManagedHdrScopeTuple>, expected: ManagedHdrMappingId, desired: ManagedHdrMappingId,
     ) {
         let id = slot_id(ctx);
-        let Some((identity, token)) = take_save(ctx, id, visit, wake, generation, expected, desired, Instant::now()) else { return; };
+        let Some((identity, token)) = take_save(ctx, id, visit, wake, generation, painted_scope, expected, desired, Instant::now()) else { return; };
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
             let id_clone = identity.clone();
+            let worker_ctx = ctx.clone();
+            let worker_token = token.clone();
             let saved = tokio::task::spawn_blocking(move || {
+                if !job_current(&worker_ctx,id,visit,wake,generation,&worker_token) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
                 commit_hdr_mapping_preference(&id_clone, expected, desired)
             })
             .await
@@ -1669,7 +1764,7 @@ mod managed_hdr_runtime {
             let mut next_edit = None;
             ctx.data_mut(|d| {
                 let Some(mut slot) = d.get_temp::<Slot>(id)
-                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && Arc::ptr_eq(&s.job, &token)) else { return; };
+                    .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
                 if slot.reconciler.accept_save_receipt(desired, saved) {
                     next_edit = slot.reconciler.next_compositor_edit();
                     slot.busy = next_edit.is_some();
@@ -1681,6 +1776,7 @@ mod managed_hdr_runtime {
                 d.insert_temp(id, slot);
             });
             if let Some((base, target)) = next_edit {
+                if !job_current(&ctx,id,visit,wake,generation,&token) { return; }
                 let ack = read_or_select_managed_hdr(
                     wake,
                     Some((base.to_wire_profile(), target.wire_id())),
@@ -1690,8 +1786,9 @@ mod managed_hdr_runtime {
                 let done_at = Instant::now();
                 ctx.data_mut(|d| {
                     let Some(mut slot) = d.get_temp::<Slot>(id)
-                        .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && Arc::ptr_eq(&s.job, &token)) else { return; };
+                        .filter(|s| s.visit == visit && s.reconciler.wake == wake && s.generation == generation && s.lease.strong_count() != 0 && Arc::ptr_eq(&s.job, &token)) else { return; };
                     slot.busy = false;
+                    observe_slot_scope(&mut slot, ack);
                     slot.reconciler.observe_set_ack(wake, base, target, ack);
                     slot.last_receipt_at = slot.reconciler.live.is_some().then_some(done_at);
                     d.insert_temp(id, slot);
@@ -1713,38 +1810,76 @@ mod managed_hdr_runtime {
         shown: HdrDraft,
         controls_enabled: bool,
     ) {
-        let _ = bp;
-        decorate_with(rows, section_start, f, ctx, visit, wake, shown, controls_enabled,
+        decorate_with(rows, section_start, bp, f, ctx, visit, wake, shown, controls_enabled,
             |ctx, wake, has_live| managed_hdr_capability(scoped_output_feedback_for_wake(wake), launcher_output_scope(ctx), has_live),
             schedule_poll, schedule_save);
     }
 
     // The renderer and action below are shared with the fake I/O fixture; only
     // the capability source and worker dispatch differ.
-    fn decorate_with(rows: &mut Vec<Row>, section_start: usize, f: &Frame, ctx: &egui::Context,
+    fn decorate_with(rows: &mut Vec<Row>, section_start: usize, bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
         visit: Visit, wake: u64, shown: HdrDraft, controls_enabled: bool,
         capability_now: impl Fn(&egui::Context, u64, bool) -> ManagedHdrCapability + Copy + 'static,
-        poll: impl FnOnce(&Frame, &egui::Context, Visit, u64, ManagedHdrCapability, u64),
-        save: impl Fn(&Frame, &egui::Context, Visit, u64, u64, ManagedHdrMappingId, ManagedHdrMappingId) + Clone + 'static) {
-        if !shown.open || f.app.demo || f.app.exiting { return; }
+        poll: impl FnOnce(&Frame, &egui::Context, Visit, u64, ManagedHdrCapability, u64, std::sync::Weak<()>),
+        save: impl Fn(&Frame, &egui::Context, Visit, u64, u64, Option<ManagedHdrScopeTuple>, ManagedHdrMappingId, ManagedHdrMappingId) + Clone + 'static) {
         let id = slot_id(ctx);
-        let existing_live = view(ctx, id, visit, wake, shown.generation, Instant::now())
-            .and_then(|s| s.reconciler.live).is_some();
-        let capability = capability_now(ctx, wake, existing_live);
-        if capability != ManagedHdrCapability::OdinInternalAutoSdr {
+        let existing = view(ctx, id, visit, wake, shown.generation, Instant::now());
+        let live = existing.as_ref().and_then(|s| s.reconciler.live);
+        let capability = capability_now(ctx, wake, live.is_some());
+        let eligible = capability == ManagedHdrCapability::OdinInternalAutoSdr && !f.app.demo && !f.app.exiting;
+        let must_retire = existing.as_ref().is_some_and(|s| s.retirement_required);
+        let observed_scope = if eligible { existing.and_then(|s| s.observed_scope) } else { None };
+        // Observe loss even on the closed or unsupported early-return path.
+        // An absent sample is not a new output; keep its last observed scope
+        // while the independent capability gate still admits the same route.
+        let previous = bp.settings.hdr_preview_output;
+        let changed = must_retire || previous.is_some_and(|(old_eligible, old_scope)|
+            old_eligible != eligible || old_scope.zip(observed_scope).is_some_and(|(a,b)| a != b));
+        if changed {
+            bp.settings.retire_hdr_preview();
+            ctx.data_mut(|d| d.remove::<Slot>(id));
+            let fresh = hdr_draft(&mut bp.settings, visit, wake);
+            bp.settings.hdr_preview_output = Some((eligible, observed_scope));
+            rows.truncate(section_start);
+            hdr_rows(rows, fresh, controls_enabled && fresh.generation != u64::MAX);
+            ctx.request_repaint();
             return;
         }
-        poll(f, ctx, visit, wake, capability, shown.generation);
+        bp.settings.hdr_preview_output = Some((eligible, observed_scope.or_else(|| {
+            if eligible { previous.and_then(|(_, scope)| scope) } else { None }
+        })));
+        if !shown.open || !eligible {
+            ctx.data_mut(|d| d.remove::<Slot>(id));
+            return;
+        }
+        let Some(lease) = bp.settings.hdr_preview_lease.as_ref().map(Arc::downgrade) else { return; };
+        poll(f, ctx, visit, wake, capability, shown.generation, lease);
         ctx.request_repaint_after(REFRESH);
         let Some(slot) = view(ctx, id, visit, wake, shown.generation, Instant::now()) else { return; };
+        let latest_changed = slot.retirement_required || bp.settings.hdr_preview_output
+            .and_then(|(_,old)| old).zip(slot.observed_scope).is_some_and(|(a,b)|a!=b);
+        if latest_changed {
+            bp.settings.retire_hdr_preview();
+            ctx.data_mut(|d| d.remove::<Slot>(id));
+            let fresh = hdr_draft(&mut bp.settings, visit, wake);
+            bp.settings.hdr_preview_output = Some((eligible, slot.observed_scope));
+            rows.truncate(section_start);
+            hdr_rows(rows, fresh, controls_enabled && fresh.generation != u64::MAX);
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(observed)=slot.observed_scope {
+            bp.settings.hdr_preview_output=Some((eligible,Some(observed)));
+        }
         let expected = slot.reconciler.saved;
+        let painted_scope = slot.observed_scope;
         hdr_managed_rows(
             rows,
             section_start,
             shown,
             &slot.reconciler,
             controls_enabled,
-            slot.busy,
+            slot.busy || !slot.scope_readback_ready,
             |desired| {
                 let save = save.clone();
                 act(move |bp, f, ctx| {
@@ -1770,15 +1905,161 @@ mod managed_hdr_runtime {
                     if capability_now(ctx, wake, has_live)
                         != ManagedHdrCapability::OdinInternalAutoSdr
                     {
+                        // A fresh loss observed at the real action boundary
+                        // is also retirement, not only a skipped click.
+                        bp.settings.retire_hdr_preview();
+                        ctx.data_mut(|d| d.remove::<Slot>(id));
+                        ctx.request_repaint();
                         return;
                     }
                     let Some(expected) = expected else { return; };
-                    save(f, ctx, visit, wake, shown.generation, expected, desired);
+                    save(f, ctx, visit, wake, shown.generation, painted_scope, expected, desired);
                     ctx.request_repaint();
                 })
             },
         );
     }
+    #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    #[test]
+    fn w53_hdr_color_scope_loss_retires_draft_and_cached_applied_before_reentry() {
+        isolated_color_fixture(module_path!(), "w53_hdr_color_scope_loss_retires_draft_and_cached_applied_before_reentry", |ctx,app,bp| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let wake=current_wake_epoch();
+            let obs=Id::new("synthetic-managed-hdr-feedback");
+            let cap=move|ctx:&egui::Context,_:u64,has_live|{
+                let feedback=ctx.data(|d|d.get_temp::<RuntimeOutputFeedback>(obs)).unwrap();
+                managed_hdr_capability(feedback,launcher_output_scope(ctx),has_live)
+            };
+            let poll_count=std::cell::Cell::new(0);
+            let save_count=std::rc::Rc::new(std::cell::Cell::new(0));
+            let fake_poll=|_:&Frame,ctx:&egui::Context,visit,wake,capability,generation,lease|{
+                poll_count.set(poll_count.get()+1);
+                let id=slot_id(ctx);
+                if ctx.data(|d|d.get_temp::<Slot>(id)).is_none() {
+                    let mut r=HdrMappingReconciler::new(HdrOutputIdentity::odin_internal_auto_sdr(),wake,capability);
+                    assert!(r.load_saved(|_|Ok(ManagedHdrMappingId::Stock)));
+                    ctx.data_mut(|d|d.insert_temp(id,Slot{visit,reconciler:r,saved_loaded:true,
+                        scope_readback_ready:false,observed_scope:None,retirement_required:false,busy:false,generation,lease,
+                        job:Arc::new(()),next_poll:Instant::now()+REFRESH,last_receipt_at:None}));
+                }
+            };
+            let fake_save={let calls=save_count.clone();move |_:&Frame,_:&egui::Context,_,_,_,_,_,_|calls.set(calls.get()+1)};
+            let applied=|rows:&[Row]|rows.iter().any(|row|matches!(row,Row::Info{label,value}
+                if label.as_str()==t!("Applied color mapping") && value.contains(t!("Applied to this game"))));
+            let save=|rows:&[Row]|rows.iter().any(|row|matches!(row,Row::Button{key,..} if key=="disp-hdr-mapping-save"));
+            let receipt=|output|ManagedHdrReceipt{connection_key:(1,100,1700,50),output,activation:9,binding:11,revision:13,
+                selected:ManagedHdrMappingId::Stock,applied:Some(ManagedHdrMappingId::Stock),confirmed:Some(ManagedHdrMappingId::Stock)};
+            for loss in [LauncherOutputScope::External,LauncherOutputScope::InternalOnly] {
+                let mut old_action=None;
+                let mut retired=None;
+                let internal=RuntimeOutputFeedback{managed:true,hdr:Some(false),mapping:color_pass::OutputColorMapping::Auto,..Default::default()};
+                color_fixture_frame(ctx,&mut textures,app,bp,vec![], |bp,ui,f| {
+                    let ctx=ui.ctx();let visit=scope(bp,f,ctx).unwrap();
+                    bp.settings.retire_hdr_preview();
+                    let mut shown=hdr_draft(&mut bp.settings,visit,wake);shown.open=true;shown.steps=HDR_SOFT;
+                    bp.settings.hdr_preview_draft=Some(shown);
+                    publish_launcher_output_scope(ctx,LauncherOutputScope::InternalOnly);
+                    ctx.data_mut(|d|d.insert_temp(obs,internal));
+                    let id=slot_id(ctx);
+                    let mut r=HdrMappingReconciler::new(HdrOutputIdentity::odin_internal_auto_sdr(),wake,ManagedHdrCapability::OdinInternalAutoSdr);
+                    assert!(r.load_saved(|_|Ok(ManagedHdrMappingId::Stock)));
+                    r.observe_get(wake,Some(receipt(7)));
+                    let painted_scope=r.last_scope;
+                    let lease=Arc::downgrade(bp.settings.hdr_preview_lease.as_ref().unwrap());
+                    ctx.data_mut(|d|d.insert_temp(id,Slot{visit,reconciler:r,saved_loaded:true,scope_readback_ready:true,
+                        observed_scope:painted_scope,retirement_required:false,busy:false,generation:shown.generation,lease,job:Arc::new(()),
+                        next_poll:Instant::now()+REFRESH,last_receipt_at:Some(Instant::now())}));
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(applied(&rows) && save(&rows));
+                    old_action=rows.into_iter().find_map(|row|match row {
+                        Row::Button{key,act:Act::Effect(effect),..} if key=="disp-hdr-mapping-save"=>Some(effect),
+                        _=>None,
+                    });
+                    let (_,token)=take_save(ctx,id,visit,wake,shown.generation,painted_scope,
+                        ManagedHdrMappingId::Stock,ManagedHdrMappingId::SoftHighlights,Instant::now()).unwrap();
+                    assert!(job_current(ctx,id,visit,wake,shown.generation,&token));
+                    retired=Some((visit,shown.generation,token));
+                });
+                let (old_visit,old_generation,token)=retired.take().unwrap();
+                let calls=poll_count.get();
+                color_fixture_frame(ctx,&mut textures,app,bp,vec![], |bp,ui,f| {
+                    let ctx=ui.ctx();let visit=scope(bp,f,ctx).unwrap();
+                    assert_eq!(visit,old_visit);
+                    publish_launcher_output_scope(ctx,loss);
+                    let feedback=if loss==LauncherOutputScope::InternalOnly {RuntimeOutputFeedback{hdr:Some(true),mapping:color_pass::OutputColorMapping::StandardPq,..internal}} else {internal};
+                    ctx.data_mut(|d|d.insert_temp(obs,feedback));
+                    let shown=hdr_draft(&mut bp.settings,visit,wake);
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(!applied(&rows) && !save(&rows));
+                    assert!(ctx.data(|d|d.get_temp::<Slot>(slot_id(ctx))).is_none());
+                    assert!(!job_current(ctx,slot_id(ctx),old_visit,wake,old_generation,&token));
+                    let fresh=bp.settings.hdr_preview_draft.unwrap();
+                    assert!(fresh.generation>old_generation && !fresh.open && fresh.steps==HDR_STD);
+                    old_action.take().unwrap()(bp,f,ctx);
+                    assert_eq!(save_count.get(),0);
+                });
+                assert_eq!(poll_count.get(),calls);
+                // The user's pure preview on the unsupported route is local
+                // only and cannot become a managed review upon reentry.
+                color_fixture_frame(ctx,&mut textures,app,bp,vec![],|bp,ui,f|{
+                    let ctx=ui.ctx();let visit=scope(bp,f,ctx).unwrap();assert_eq!(visit,old_visit);
+                    let closed=hdr_draft(&mut bp.settings,visit,wake);
+                    assert!(apply_hdr_preview(bp,closed,HdrAction::Toggle));
+                    let opened=bp.settings.hdr_preview_draft.unwrap();
+                    assert!(apply_hdr_preview(bp,opened,HdrAction::Preset(1)));
+                    let shown=bp.settings.hdr_preview_draft.unwrap();
+                    publish_launcher_output_scope(ctx,LauncherOutputScope::InternalOnly);
+                    ctx.data_mut(|d|d.insert_temp(obs,internal));
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(!applied(&rows) && !save(&rows));
+                    assert!(!bp.settings.hdr_preview_draft.unwrap().open);
+                    assert!(!job_current(ctx,slot_id(ctx),old_visit,wake,old_generation,&token));
+                });
+                assert_eq!(poll_count.get(),calls);
+                color_fixture_frame(ctx,&mut textures,app,bp,vec![],|bp,ui,f|{
+                    let ctx=ui.ctx();let visit=scope(bp,f,ctx).unwrap();
+                    publish_launcher_output_scope(ctx,LauncherOutputScope::InternalOnly);
+                    ctx.data_mut(|d|d.insert_temp(obs,internal));
+                    let closed=hdr_draft(&mut bp.settings,visit,wake);
+                    assert!(apply_hdr_preview(bp,closed,HdrAction::Toggle));
+                    let open=bp.settings.hdr_preview_draft.unwrap();
+                    assert!(apply_hdr_preview(bp,open,HdrAction::Preset(1)));
+                    let shown=bp.settings.hdr_preview_draft.unwrap();
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(!applied(&rows) && !save(&rows),"saved preference by itself is not current presentation or review authority");
+                    let id=slot_id(ctx);
+                    let mut slot=ctx.data(|d|d.get_temp::<Slot>(id)).unwrap();
+                    assert_eq!(slot.reconciler.saved,Some(ManagedHdrMappingId::Stock),"saved value was not rolled back or replayed");
+                    assert!(!slot.scope_readback_ready);
+                    let observed=receipt(if loss==LauncherOutputScope::External {7}else{8});
+                    assert!(!observe_slot_scope(&mut slot,Some(observed)));
+                    slot.reconciler.observe_get(wake,Some(observed));
+                    slot.scope_readback_ready=slot.reconciler.live.is_some();
+                    slot.last_receipt_at=Some(Instant::now());
+                    ctx.data_mut(|d|d.insert_temp(id,slot));
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(applied(&rows) && save(&rows),"fresh independent GET supplies presentation");
+                    assert!(!job_current(ctx,id,old_visit,wake,old_generation,&token));
+                    let mut changed_slot=ctx.data(|d|d.get_temp::<Slot>(id)).unwrap();
+                    assert!(observe_slot_scope(&mut changed_slot,Some(receipt(99))));
+                    changed_slot.reconciler.observe_get(wake,Some(receipt(99)));
+                    assert!(!changed_slot.scope_readback_ready);
+                    ctx.data_mut(|d|d.insert_temp(id,changed_slot));
+                    let mut rows=vec![];hdr_rows(&mut rows,shown,true);
+                    decorate_with(&mut rows,0,bp,f,ctx,visit,wake,shown,true,cap,fake_poll,fake_save.clone());
+                    assert!(!applied(&rows) && !save(&rows),"different authenticated receipt scope retires even though route still InternalOnly");
+                    assert!(!bp.settings.hdr_preview_draft.unwrap().open);
+                });
+                assert_eq!(save_count.get(),0);
+            }
+        });
+    }
+
     #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
     #[test]
     fn hdr_managed_rows_do_not_reenter_context_on_paint_expiry_or_save() {
@@ -1800,21 +2081,24 @@ mod managed_hdr_runtime {
                     r.observe_get(wake, Some(ManagedHdrReceipt { connection_key:(1,100,1700,50), output:7, activation:9, binding:11,
                         revision:13, selected:ManagedHdrMappingId::Stock, applied:Some(ManagedHdrMappingId::Stock), confirmed:Some(ManagedHdrMappingId::Stock) }));
                     let now = Instant::now();
-                    let slot = Slot { visit, reconciler:r, busy:false, saved_loaded:true, generation:shown.generation, job:Arc::new(()),
+                    let lease = Arc::downgrade(bp.settings.hdr_preview_lease.as_ref().unwrap());
+                    let observed_scope = r.last_scope;
+                    let slot = Slot { visit, reconciler:r, busy:false, saved_loaded:true, scope_readback_ready:true,
+                        observed_scope, retirement_required:false, generation:shown.generation, lease, job:Arc::new(()),
                         next_poll:now + REFRESH, last_receipt_at:Some(if expired {now - TTL} else {now}) };
                     ctx.data_mut(|d| d.insert_temp(id,slot));
                     let called = calls.clone();
                     let mut rows = vec![];
                     hdr_rows(&mut rows,shown,true);
-                    decorate_with(&mut rows, 0, f, ctx, visit, wake, shown, true, |_,_,_| ManagedHdrCapability::OdinInternalAutoSdr,
-                        |_,_,_,_,_,_| {}, move |_,ctx,visit,wake,generation,expected,desired| {
+                    decorate_with(&mut rows, 0, bp, f, ctx, visit, wake, shown, true, |_,_,_| ManagedHdrCapability::OdinInternalAutoSdr,
+                        |_,_,_,_,_,_,_| {}, move |_,ctx,visit,wake,generation,painted_scope,expected,desired| {
                             let id = slot_id(ctx);
                             assert_eq!(expected, ManagedHdrMappingId::Stock);
                             assert_eq!(desired, ManagedHdrMappingId::SoftHighlights);
-                            assert!(take_save(ctx,id,visit,wake.wrapping_add(1),generation,expected,desired,Instant::now()).is_none());
-                            assert!(take_save(ctx,id,visit,wake,generation.wrapping_add(1),expected,desired,Instant::now()).is_none());
-                            assert!(take_save(ctx,id,visit,wake,generation,expected,desired,Instant::now()).is_some());
-                            assert!(take_save(ctx,id,visit,wake,generation,expected,desired,Instant::now()).is_none());
+                            assert!(take_save(ctx,id,visit,wake.wrapping_add(1),generation,painted_scope,expected,desired,Instant::now()).is_none());
+                            assert!(take_save(ctx,id,visit,wake,generation.wrapping_add(1),painted_scope,expected,desired,Instant::now()).is_none());
+                            assert!(take_save(ctx,id,visit,wake,generation,painted_scope,expected,desired,Instant::now()).is_some());
+                            assert!(take_save(ctx,id,visit,wake,generation,painted_scope,expected,desired,Instant::now()).is_none());
                             called.set(called.get()+1);
                         });
                     let cached = ctx.data(|d| d.get_temp::<Slot>(id)).unwrap();
@@ -1924,6 +2208,13 @@ fn isolated_color_fixture(module: &str, test: &str, run: impl FnOnce(&egui::Cont
 fn color_fixture_frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
     app: &mut crate::app::SteamApp, bp: &mut BigPicture, events: Vec<egui::Event>,
     body: impl FnMut(&mut BigPicture, &mut Ui, &mut Frame)) -> Vec<Action> {
+    color_fixture_output(ctx, textures, app, bp, events, body).0
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+fn color_fixture_output(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+    app: &mut crate::app::SteamApp, bp: &mut BigPicture, events: Vec<egui::Event>,
+    body: impl FnMut(&mut BigPicture, &mut Ui, &mut Frame)) -> (Vec<Action>, egui::FullOutput) {
     let mut body = body;
     let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
     let view = Rect::from_min_size(pos2(0.0,0.0), vec2(1280.0, 900.0));
@@ -1937,7 +2228,7 @@ fn color_fixture_frame(ctx: &egui::Context, textures: &mut crate::test_textures:
         bp.focus.end(&[Control::Vibrance.id()], Control::Back.id());
     });
     textures.finish(&mut output);
-    actions
+    (actions, output)
 }
 
 #[cfg(test)]
@@ -2491,7 +2782,7 @@ mod tests {
                         release = gate.pointer(shown, ready, pointer, hit);
                         visual = preview_settings(original, gate.preview(shown, pointer));
                         gate.finish(shown);
-                        paint_chart(ui, chart, &chart_params(engine, visual, &appearance), shown.witness.editable);
+                        paint_chart(ui, chart, &chart_params(engine, visual, &appearance), shown.witness.editable, &w::font(12.0 * unit));
                         paint_rail(ui.painter(), control, target, unit, visual, shown.witness.editable);
                     });
                     textures.finish(&mut output);
@@ -2566,8 +2857,10 @@ mod tests {
                 frame(&mut gate, show(2), down, Some(control));
                 assert!(gate.contact.is_some());
                 let id = editor_id(&ctx);
-                let editor = Editor { visit, gate, layout_geometry: None, session: SdrSession::new(visit),
-                    verified: true, read_after: std::time::Instant::now() };
+                bp.settings.display_color_editor_lease = Some(std::sync::Arc::new(()));
+                let lease = std::sync::Arc::downgrade(bp.settings.display_color_editor_lease.as_ref().unwrap());
+                let editor = Editor { visit, gate, layout_geometry: None, session: SdrSession::new(visit, lease),
+                    verified: true, read_after: std::time::Instant::now(), model_basis: None };
                 ctx.data_mut(|d| d.insert_temp(id, editor));
                 close(&mut bp, &ctx);
                 assert!(ctx.data(|d| d.get_temp::<Editor>(id)).is_none());
@@ -2610,6 +2903,193 @@ mod tests {
     }
 
 
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_sdr_color_chart_keeps_confirmed_model_during_pending_save() {
+        isolated_color_fixture(module_path!(), "w53_sdr_color_chart_keeps_confirmed_model_during_pending_save", |ctx,app,bp| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut jobs: Vec<SdrJob> = vec![];
+            let key = editor_id(ctx);
+            let sample = |output: egui::FullOutput| {
+                let chart = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == Color32::from_gray(38) => Some(r.rect),
+                    _ => None,
+                }).expect("actual chart background");
+                let rects = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if chart.contains_rect(r.rect) && r.rect != chart
+                        && r.fill != Color32::TRANSPARENT => Some((r.rect,r.fill,(*s).clone())),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(rects.len(),22, "8 reference + 8 modeled gray + 6 colored cells");
+                let fills = rects.iter().map(|(_,c,_)| *c).collect::<Vec<_>>();
+                let meshes = ctx.tessellate(rects.into_iter().map(|(_,_,s)| s).collect(), output.pixels_per_point);
+                let colors = meshes.into_iter().flat_map(|p| match p.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.into_iter().map(|v| v.color).collect::<Vec<_>>(),
+                    _ => vec![],
+                }).collect::<Vec<_>>();
+                assert!(!colors.is_empty());
+                (fills, colors)
+            };
+            let mut last = None;
+            for (temp,vibrance,scale) in [(4000,1.2,100),(9300,0.8,150)] {
+                bp.settings.accessibility_cfg.ui_text_scale_pct = scale;
+                let mut disk = DisplayColorPersist::default();
+                disk.color_settings.set_temperature_k(temp);
+                disk.color_settings.set_vibrancy(vibrance);
+                let mut output_state = 0; // known same SDR, confirmed HDR, explicit unknown
+                macro_rules! tick { ($open:expr,$events:expr) => {{
+                    let read = disk;
+                    let (actions, output) = color_fixture_output(ctx,&mut textures,app,bp,$events, |bp,ui,f| {
+                        if $open { open(bp,f,ui.ctx()); }
+                        draw_with_observation(bp,ui,f, |_,_,_,job| match job.work {
+                            SdrWork::Read => assert!(job.reply.set(job.perform(||Ok(read), |_,_|panic!("read wrote"))).is_ok()),
+                            SdrWork::Save {..} => jobs.push(job),
+                        }, |bp,f,ctx| {
+                            let (mut w, mut reason) = witness(bp,f,ctx);
+                            if output_state != 0 {
+                                w.feedback = RuntimeOutputFeedback { managed: true,
+                                    hdr: (output_state == 1).then_some(true),
+                                    mapping: if output_state==1 { color_pass::OutputColorMapping::StandardPq } else { color_pass::OutputColorMapping::Unconfirmed },
+                                    ..Default::default() };
+                                reason = current_color_guard_notice(w.feedback,false,false);
+                                w.editable = reason.is_none();
+                            }
+                            (w,reason)
+                        });
+                    });
+                    (actions,sample(output))
+                }}; }
+                let _ = tick!(true,vec![]);
+                for _ in 0..4 { let _=tick!(false,vec![]); }
+                let (_,original)=tick!(false,vec![]);
+                assert_ne!(&original.0[..8],&original.0[8..16], "temperature changes actual modeled gray");
+                if let Some(previous) = last.take() { assert_ne!(previous,original.0); }
+                last = Some(original.0.clone());
+                let shown = ctx.data(|d| d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                assert!(shown.witness.editable && shown.active && shown.visible[0]);
+                let (left,right,_) = rail_segment(shown.targets[0],shown.geometry.unit);
+                let pos=if shown.witness.prefs.settings.vibrancy_index()==0 {right} else {left};
+                let edge=|pressed| egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+                let _ = tick!(false,vec![egui::Event::PointerMoved(pos)]);
+                let _ = tick!(false,vec![edge(true)]);
+                let _ = tick!(false,vec![edge(false)]);
+                assert_eq!(jobs.len(),1);
+                let pending=jobs.pop().unwrap();
+                for _ in 0..2 {
+                    let (_,painted)=tick!(false,vec![]);
+                    assert_eq!(painted, original, "pending keeps confirmed actual RectShape and tessellated colors");
+                    assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings.sanitized());
+                }
+                assert!(!ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap().witness.editable);
+                // Explicit output loss is not the Save input gate. It retires
+                // the old model and takes the neutral chart on both paths.
+                for state in [1,2] {
+                    output_state=state;
+                    let (_,neutral)=tick!(false,vec![]);
+                    assert_eq!(&neutral.0[..8], &neutral.0[8..16]);
+                    assert_ne!(neutral.0,original.0);
+                    assert!(!ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap().witness.editable);
+                }
+                assert!(pending.revoked.load(std::sync::atomic::Ordering::Acquire));
+                assert!(pending.reply.set(pending.perform(||Ok(disk),|_,_|Err(std::io::ErrorKind::WouldBlock.into()))).is_ok());
+                output_state=0;
+                for _ in 0..5 { let _=tick!(false,vec![]); }
+                assert!(jobs.is_empty(),"no replay on recovery");
+                assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings.sanitized());
+                close(bp,ctx);
+            }
+        });
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_sdr_color_actual_back_retires_unstarted_worker_and_pending_contact() {
+        isolated_color_fixture(module_path!(), "w53_sdr_color_actual_back_retires_unstarted_worker_and_pending_contact", |ctx,app,bp| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join(DISPLAY_COLOR_FILENAME);
+            let mut disk = DisplayColorPersist::default();
+            display_ergonomics::save_json_atomic_private(&path,&serde_json::to_string(&disk).unwrap()).unwrap();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let key = editor_id(ctx);
+            let mut jobs: Vec<SdrJob> = vec![];
+            let mut reads=0;
+            macro_rules! tick { ($open:expr,$events:expr) => {{
+                let read = disk;
+                color_fixture_frame(ctx,&mut textures,app,bp,$events, |bp,ui,f| {
+                    if $open { open(bp,f,ui.ctx()); }
+                    draw_with(bp,ui,f, |_,_,_,job| match job.work {
+                        SdrWork::Read=> { reads+=1; assert!(job.reply.set(job.perform(||Ok(read),|_,_|panic!("read wrote"))).is_ok()); },
+                        SdrWork::Save{..}=>jobs.push(job),
+                    });
+                })
+            }}; }
+            macro_rules! ready {()=>{ for _ in 0..4 { let _=tick!(false,vec![]); } }}
+            let click=|pos,pressed| egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+            macro_rules! press {()=>{{
+                ready!();
+                let shown=ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                assert!(shown.active && shown.witness.editable && shown.visible[0]);
+                let (left,right,_)=rail_segment(shown.targets[0],shown.geometry.unit);
+                let pos=if shown.witness.prefs.settings.vibrancy_index()==0 {right}else{left};
+                let _=tick!(false,vec![egui::Event::PointerMoved(pos)]);
+                let _=tick!(false,vec![click(pos,true)]);
+                pos
+            }}}
+            let _=tick!(true,vec![]);
+            for route in 0..3 {
+                let pos=press!();
+                let _=tick!(false,vec![click(pos,false)]);
+                assert_eq!(jobs.len(),1);
+                let job=jobs.pop().unwrap();
+                assert!(job.editor_current(ctx,key));
+                let SdrWork::Save{expected,desired,..}=job.work else{panic!("save")};
+                let old_bytes=std::fs::read(&path).unwrap();
+                // A committed disk change is not undoable navigation. In the
+                // third scenario it crosses the real CAS before B.
+                let committed=if route==2 {
+                    Some(persist_display_color_at(&path,&expected,&desired,||job.editor_current(ctx,key)).unwrap())
+                } else {None};
+                if route==1 {
+                    bp.settings.reset_themes_navigation(); // actual rail/reset hook
+                } else {
+                    assert!(consume_active_settings_back(bp)); // actual B/Esc priority route
+                }
+                assert!(bp.settings.display_color_readout_parent.is_none());
+                assert!(!job.editor_current(ctx,key), "context temp may remain, but lease is retired");
+                let reply=if let Some(saved)=committed {
+                    disk=saved;
+                    job.perform(||panic!("success has no recovery read"),|_,_|Ok(saved))
+                } else {
+                    let reply=job.perform(||Err(std::io::ErrorKind::WouldBlock.into()),|expected,desired|
+                        persist_display_color_at(&path,expected,desired,||job.editor_current(ctx,key)));
+                    assert!(reply.result.is_err());
+                    assert_eq!(std::fs::read(&path).unwrap(),old_bytes);
+                    reply
+                };
+                let before=bp.settings.color_edit_witness();
+                assert!(job.reply.set(reply).is_ok());
+                let n=reads;
+                let _=tick!(true,vec![]);
+                assert_eq!(bp.settings.color_edit_witness(),before,"old completion does not publish on reopen");
+                ready!();
+                assert!(reads>n && jobs.is_empty());
+                assert_eq!(read_display_color_from_path(&path).unwrap(),disk);
+                assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings.sanitized());
+            }
+            // Pending contact, with no committed save: the real Back route
+            // retires the visit before the release can reach a reopened view.
+            let pos=press!();
+            let old=ctx.data(|d|d.get_temp::<Editor>(key)).unwrap();
+            assert!(old.gate.contact.is_some());
+            assert!(consume_active_settings_back(bp));
+            assert!(!old.session.active());
+            let _=tick!(true,vec![click(pos,false)]);
+            ready!();
+            assert!(jobs.is_empty());
+            assert_eq!(read_display_color_from_path(&path).unwrap(),disk);
+        });
+    }
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     #[test]
