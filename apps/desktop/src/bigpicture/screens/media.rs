@@ -1150,6 +1150,90 @@ struct ViewerIndex {
     receipt_dir: Option<(PathBuf, FileStamp)>,
 }
 
+
+/// A separate bounded metadata-only read in the already admitted gallery
+/// worker. The owned screenshot directory supplies scope, not the basename.
+/// Absence of the directory and any missed, corrupt, duplicate or replaced
+/// candidate are not evidence of an empty inventory.
+fn personal_screenshot_index_count(root:&Path,owner:u64,id:AppId,current:&impl Fn()->bool)
+    -> super::super::steam_ui::detail::PersonalMediaRead {
+    use super::super::steam_ui::detail::PersonalMediaRead::*;
+    const LIMIT:usize=4096;
+    if !current(){return Unavailable;}
+    let Some(path)=location(root,owner,id) else{return Unavailable;};
+    let dir=match open_dir_no_symlinks(&path){
+        Ok(Some(dir))=>dir,
+        Ok(None)=>return Unavailable,
+        Err(_)=>return Failed,
+    };
+    let Some(before)=dir.metadata().ok().as_ref().and_then(viewer_dir_stamp) else{return Partial;};
+    let bound=||current() && viewer_held_dir(&path,&dir,before)
+        && open_dir_no_symlinks(&path).ok().flatten().is_some_and(|d|
+            d.metadata().ok().as_ref().and_then(viewer_dir_stamp)==Some(before));
+    if !bound(){return Partial;}
+    let Ok(entries)=std::fs::read_dir(fd(&dir)) else{return Failed;};
+    let mut seen=std::collections::HashSet::new();
+    let mut rows=Vec::new();
+    for (n,entry) in entries.enumerate(){
+        if !current(){return Unavailable;}
+        if n>=LIMIT{return Partial;}
+        let Ok(entry)=entry else{return Partial;};
+        let name=entry.file_name();
+        if !supported(Path::new(&name)){continue;}
+        let path=fd(&dir).join(name);
+        let Some(version)=std::fs::symlink_metadata(&path).ok().as_ref().and_then(stamp) else{return Partial;};
+        if !seen.insert((version.0,version.1)){return Partial;}
+        rows.push((path,version));
+    }
+    let count=rows.len();
+    for (path,version) in rows {
+        if !current(){return Unavailable;}
+        if std::fs::symlink_metadata(path).ok().as_ref().and_then(stamp)!=Some(version){return Partial;}
+    }
+    if bound(){Complete(count)}else{Partial}
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m35j_screenshot_index_rejects_same_path_replacement_and_cancel(){
+    use super::super::steam_ui::detail::PersonalMediaRead::*;
+    let temp=tempfile::tempdir().unwrap();
+    let directory=location(temp.path(),7,42).unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    let path=directory.join("synthetic.png");
+    std::fs::write(&path,b"metadata only").unwrap();
+    assert_eq!(personal_screenshot_index_count(temp.path(),7,42,&||true),Complete(1));
+    let step=std::cell::Cell::new(0);
+    let during=||{
+        let n=step.get()+1;step.set(n);
+        if n==4{std::fs::write(&path,b"same-name replacement different version").unwrap();}
+        true
+    };
+    assert_eq!(personal_screenshot_index_count(temp.path(),7,42,&during),Partial);
+    assert_eq!(personal_screenshot_index_count(temp.path(),7,42,&||false),Unavailable);
+}
+
+pub(super) fn personal_index_counts(root:&Path,owner:u64,id:AppId,source:super::personal_media_return::Source,
+    recordings:Option<&Path>,current:&impl Fn()->bool)
+    -> super::super::steam_ui::detail::PersonalMediaCounts {
+    use super::super::steam_ui::detail::{PersonalMediaCounts,PersonalMediaRead};
+    use super::personal_media_return::Source;
+    let screenshots=if source==Source::Clips{PersonalMediaRead::Unavailable}
+        else{personal_screenshot_index_count(root,owner,id,current)};
+    let clips=if source==Source::Screenshots || !current(){PersonalMediaRead::Unavailable}else{
+        match recordings.map(|root|recording::personal_published_index_count(root,owner,id,current)) {
+            Some(recording::PersonalPublishedCount::Complete(count))=>PersonalMediaRead::Complete(count),
+            Some(recording::PersonalPublishedCount::Partial)=>PersonalMediaRead::Partial,
+            Some(recording::PersonalPublishedCount::Failed)=>PersonalMediaRead::Failed,
+            _=>PersonalMediaRead::Unavailable,
+        }
+    };
+    // Cancellation cannot publish either earlier result.
+    if !current(){return PersonalMediaCounts::default();}
+    PersonalMediaCounts{screenshots,clips}
+}
+
+#[cfg(test)]
 fn scan_filtered(
     root: &Path,
     owner: u64,
@@ -1161,8 +1245,23 @@ fn scan_filtered(
     foreground: bool,
     current: &impl Fn() -> bool,
 ) -> std::io::Result<Option<(Album, Option<ViewerIndex>)>> {
+    scan_filtered_in_recordings(root,owner,game,shared,order,tab,viewer,foreground,
+        recording::default_recordings_dir(),current)
+}
+
+fn scan_filtered_in_recordings(
+    root: &Path,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    order: SortOrder,
+    tab: MediaTab,
+    viewer: Option<ViewerScope>,
+    foreground: bool,
+    rec_dir: Option<PathBuf>,
+    current: &impl Fn() -> bool,
+) -> std::io::Result<Option<(Album, Option<ViewerIndex>)>> {
     viewer_checkpoint(current)?;
-    let rec_dir = recording::default_recordings_dir();
     // Only a version witness, not a manifest parser or permission. Exact
     // author/job/path validation stays with the recording owner.
     let receipt_before = viewer.as_ref().and_then(|_| {
@@ -4956,6 +5055,8 @@ impl FilterVersionRebind {
 
 enum Reply {
     Scan(AlbumReply, Option<ViewerIndex>),
+    CountedScan(AlbumReply, Option<ViewerIndex>, super::personal_media_return::Ticket,
+        super::super::steam_ui::detail::PersonalMediaCounts),
     Adjacent(ViewerItem, AdjacentPreview),
 }
 
@@ -8271,7 +8372,8 @@ impl Gallery {
         let delivery = self.pending.as_mut().map(oneshot::Receiver::try_recv);
         let scan = match delivery {
             Some(Err(oneshot::error::TryRecvError::Empty)) => return,
-            Some(Ok(Reply::Scan(result, proof))) => Some((result, proof)),
+            Some(Ok(Reply::Scan(result, proof))) => Some((result, proof, None)),
+            Some(Ok(Reply::CountedScan(result, proof, ticket, counts))) => Some((result, proof, Some((ticket, counts)))),
             Some(Ok(Reply::Adjacent(item, decoded))) => {
                 self.pending = None;
                 let intent = self.pending_viewer.take();
@@ -8290,14 +8392,19 @@ impl Gallery {
                 None
             }
             Some(Err(oneshot::error::TryRecvError::Closed)) =>
-                Some((Err(std::io::ErrorKind::Interrupted.into()), None)),
+                Some((Err(std::io::ErrorKind::Interrupted.into()), None, None)),
             None => None,
         };
-        if let Some((mut result, proof)) = scan {
+        if let Some((mut result, proof, counts)) = scan {
             if let Some(ticket) = self.personal_count_ticket.take() {
-                // This observation is about the existing worker's read outcome,
-                // not Album rows, selected items, receipts, or media duration.
-                super::personal_media_return::finished(ctx, app, id, self.preview_visit, ticket, result.is_ok());
+                // Only the exact current ordinary worker may return an
+                // independent metadata count; legacy Ok(None) is not proof.
+                match counts {
+                    Some((returned, value)) if returned == ticket =>
+                        super::personal_media_return::finished_counts(ctx, app, id, self.preview_visit, ticket, value),
+                    Some(_) => super::personal_media_return::invalidate(ctx, app, id, self.preview_visit),
+                    None => super::personal_media_return::finished(ctx, app, id, self.preview_visit, ticket, result.is_ok()),
+                }
             }
             // A rescan may reorder rows or replace the directory witnesses.
             // Only the ordinary scan result can earn a fresh shown texture.
@@ -8585,6 +8692,7 @@ impl Gallery {
             super::personal_media_return::invalidate(ctx, app, id, self.preview_visit);
             None
         };
+        let count_ticket = self.personal_count_ticket.clone();
         self.pending_viewer = if front {
             viewer_scope.clone().map(|scope| PendingViewer { scope, destination: destination.clone() })
         } else { None };
@@ -8622,9 +8730,12 @@ impl Gallery {
             }
             if !current() { return; }
             let mut proof = None;
+            // Bind both the already admitted gallery and its metadata count
+            // to this exact recording-root snapshot, not a later lookup.
+            let recording_root = recording::default_recordings_dir();
             let album = match option_snapshot {
                 Some(a) => Ok(Some(a)),
-                None => scan_filtered(&root, owner, id, shared, order, tab, viewer_scope, front, &current)
+                None => scan_filtered_in_recordings(&root, owner, id, shared, order, tab, viewer_scope, front, recording_root.clone(), &current)
                     .map(|album| album.map(|(a, p)| { proof = p; a })),
             };
             if tx.is_closed() {
@@ -8755,9 +8866,16 @@ impl Gallery {
                     (a, image, focus_new_clip)
                 })
             });
-            if current() && tx.send(Reply::Scan(result, proof)).is_ok() {
-                ctx.request_repaint();
-            }
+            if !current() || tx.is_closed() { return; }
+            // Exact ticket accompanies the same bounded worker delivery. No
+            // filesystem work in the UI and no extra request or new source.
+            let reply = if let Some(ticket) = count_ticket {
+                let count_current = || !tx.is_closed();
+                let value = personal_index_counts(&root, owner, id, ticket.source(), recording_root.as_deref(), &count_current);
+                if !count_current() { return; }
+                Reply::CountedScan(result, proof, ticket, value)
+            } else { Reply::Scan(result, proof) };
+            if !tx.is_closed() && tx.send(reply).is_ok() { ctx.request_repaint(); }
             });
         });
     }

@@ -7701,6 +7701,163 @@ pub(crate) fn storage_owned_recording_assets(
     Ok(assets)
 }
 
+
+// M35J: independent metadata receipt; never an asset/action grant.
+#[cfg(target_os="linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PersonalPublishedCount {
+    Unavailable, Partial, Failed, Complete(usize),
+}
+
+#[cfg(target_os="linux")]
+fn personal_index_version(meta: &fs::Metadata) -> Option<(u64,u64,u64,i64,i64,i64,i64)> {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ino()!=0 && (meta.ctime(),meta.ctime_nsec())!=(0,0)
+        && (0..1_000_000_000).contains(&meta.ctime_nsec()))
+        .then_some((meta.dev(),meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),meta.ctime(),meta.ctime_nsec()))
+}
+
+/// Only the already-admitted ordinary per-game gallery calls this read-only
+/// helper. A present and stable private publication index is required, even
+/// for zero. Never open a clip or consult its contents, duration/probe, live
+/// ring, presentation album, or filenames for ownership. No index creation.
+#[cfg(target_os="linux")]
+pub(in crate::bigpicture) fn personal_published_index_count(
+    root:&Path, owner:u64, app:u32, current:&impl Fn()->bool,
+) -> PersonalPublishedCount {
+    use PersonalPublishedCount::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
+    const LIMIT:usize=4096;
+    if owner==0 || app==0 || !current() {return Unavailable;}
+    let dir=match published_asset_dir(root,false) {
+        Ok(dir)=>dir,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Unavailable,
+        Err(_)=>return Failed,
+    };
+    let Ok(held)=fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW).open(&dir) else{return Failed;};
+    let Some(before)=held.metadata().ok().as_ref().and_then(personal_index_version) else{return Partial;};
+    let root_version=||fs::symlink_metadata(root).ok().filter(|m|m.is_dir()&&!m.file_type().is_symlink())
+        .as_ref().and_then(personal_index_version);
+    let Some(root_before)=root_version() else{return Partial;};
+    let bound=||current() && root_version()==Some(root_before)
+        && published_asset_dir(root,false).ok().as_ref()==Some(&dir)
+        && held.metadata().ok().as_ref().and_then(personal_index_version)==Some(before)
+        && fs::symlink_metadata(&dir).ok().filter(|m|m.is_dir()&&!m.file_type().is_symlink())
+            .as_ref().and_then(personal_index_version)==Some(before);
+    if !bound(){return Partial;}
+    let anchor=PathBuf::from(format!("/proc/self/fd/{}",held.as_raw_fd()));
+    let Ok(entries)=fs::read_dir(&anchor) else{return Failed;};
+    let prefix=format!("{owner}-");
+    let mut paths=std::collections::BTreeSet::new();
+    let mut identities=std::collections::BTreeSet::new();
+    let mut receipts=Vec::new();
+    for (n,entry) in entries.enumerate(){
+        if !current(){return Unavailable;}
+        if n>=LIMIT{return Partial;}
+        let Ok(entry)=entry else{return Partial;};
+        let name=entry.file_name();
+        let Some(name)=name.to_str() else {return Partial;};
+        if !name.starts_with(&prefix){continue;}
+        let Some(job)=name.strip_prefix(&prefix).and_then(|s|s.strip_suffix(".json"))
+            .and_then(|s|s.parse::<u64>().ok()).filter(|&job|job!=0&&name==format!("{owner}-{job}.json"))
+            else{return Partial;};
+        let path=anchor.join(name);
+        let Ok(file)=fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&path) else{return Partial;};
+        let Some((asset,manifest_version))=parse_published_asset_manifest(file,root,owner,job)
+            else{return Partial;};
+        let stamp=asset.stamp;
+        if stamp.unix.1==0 || (stamp.unix.2,stamp.unix.3)==(0,0)
+            || !(0..1_000_000_000).contains(&stamp.unix.3)
+            || !paths.insert(asset.path.clone()) || !identities.insert((stamp.unix.0,stamp.unix.1)) {
+            return Partial;
+        }
+        // Other apps' manifests are already in the admitted owner's index.
+        // Do not inspect their media paths for the current app's count.
+        if asset.scope.app_id==app && (!current() || TrimSourceStamp::read(&asset.path).ok()!=Some(stamp)){
+            return Partial;
+        }
+        receipts.push((path,manifest_version,asset));
+    }
+    if !bound(){return Partial;}
+    let mut count=0;
+    for (path,version,asset) in receipts {
+        if !current(){return Unavailable;}
+        let Ok(meta)=fs::symlink_metadata(path) else{return Partial;};
+        if !meta.is_file() || meta.file_type().is_symlink()
+            || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0
+            || (meta.dev(),meta.ino(),meta.len(),meta.ctime(),meta.ctime_nsec())!=version {
+            return Partial;
+        }
+        if asset.scope.app_id==app {
+            if !current() || TrimSourceStamp::read(&asset.path).ok()!=Some(asset.stamp){return Partial;}
+            count+=1;
+        }
+    }
+    if bound(){Complete(count)}else{Partial}
+}
+
+// Synthetic metadata fixtures only; never reachable from a production path.
+#[cfg(all(test,target_os="linux"))]
+pub(in crate::bigpicture) fn personal_index_fixture_manifest(root:&Path,owner:u64,app:u32,job:u64,path:&Path){
+    use std::os::unix::fs::OpenOptionsExt;
+    let index=published_asset_dir(root,true).unwrap();
+    let receipt=RecordingAssetReceipt{
+        scope:RecordingScope {account:owner,app_id:app,session:1,output:"synthetic".to_owned()},
+        job_id:job,path:path.to_owned(),duration_ms:1,container:actual_container(path).unwrap(),
+        sha256:"0".repeat(64),stamp:TrimSourceStamp::read(path).unwrap(),
+    };
+    let file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(index.join(format!("{owner}-{job}.json"))).unwrap();
+    serde_json::to_writer(file,&receipt).unwrap();
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn w53_m35j_published_index_requires_complete_unique_stable_manifests(){
+    use PersonalPublishedCount::*;
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path();
+    let current=||true;
+    assert_eq!(personal_published_index_count(root,7,42,&current),Unavailable);
+    let index=published_asset_dir(root,true).unwrap();
+    assert_eq!(personal_published_index_count(root,7,42,&current),Complete(0));
+    let a=root.join("synthetic-a.mp4");let b=root.join("synthetic-b.mkv");
+    // These are deliberately not media bodies; we exercise only stat and
+    // the isolated synthetic manifest format, never decode/digest/playback.
+    fs::write(&a,b"metadata fixture").unwrap();fs::write(&b,b"metadata fixture").unwrap();
+    personal_index_fixture_manifest(root,7,42,1,&a);
+    personal_index_fixture_manifest(root,7,42,2,&b);
+    assert_eq!(personal_published_index_count(root,7,42,&current),Complete(2));
+    assert_eq!(personal_published_index_count(root,7,43,&current),Complete(0));
+    assert_eq!(personal_published_index_count(root,7,42,&||false),Unavailable);
+    let manifest=index.join("7-1.json");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&manifest,fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(personal_published_index_count(root,7,42,&current),Partial);
+    fs::set_permissions(&manifest,fs::Permissions::from_mode(0o600)).unwrap();
+    // Same named media after publication no longer matches its exact stamp.
+    fs::write(&a,b"same pathname replacement different version").unwrap();
+    assert_eq!(personal_published_index_count(root,7,42,&current),Partial);
+    let duplicate=tempfile::tempdir().unwrap();
+    let path=duplicate.path().join("synthetic.mp4");
+    fs::write(&path,b"fixture").unwrap();
+    personal_index_fixture_manifest(duplicate.path(),7,42,1,&path);
+    personal_index_fixture_manifest(duplicate.path(),7,42,2,&path);
+    assert_eq!(personal_published_index_count(duplicate.path(),7,42,&current),Partial);
+    let corrupt=tempfile::tempdir().unwrap();
+    let index=published_asset_dir(corrupt.path(),true).unwrap();
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
+    let mut bad=fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(index.join("7-9.json")).unwrap();
+    bad.write_all(b"not a receipt").unwrap();
+    drop(bad);
+    assert_eq!(personal_published_index_count(corrupt.path(),7,42,&current),Partial);
+}
+
 #[cfg(target_os = "linux")]
 fn parse_published_asset_manifest(
     file: fs::File,

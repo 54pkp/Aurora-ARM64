@@ -14567,15 +14567,16 @@ mod personal_media_return {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct AccountScope {
-        owner: u64, login: u64, root: PathBuf, app: AppId,
+        owner: u64, login: u64, account_epoch: u64, root: PathBuf, app: AppId,
     }
     impl AccountScope {
         fn current(app: &SteamApp, id: AppId) -> Option<Self> {
             let state = &app.state;
+            let account_epoch = app.qam_identity_epochs().0;
             (state.phase == client::state::Phase::LoggedIn && state.steam_id as u32 != 0
-                && state.launch_epoch != 0 && !app.demo && !app.exiting && id != 0
+                && state.launch_epoch != 0 && account_epoch != 0 && !app.demo && !app.exiting && id != 0
                 && !app.local.steam_root.as_os_str().is_empty())
-                .then(|| Self { owner: state.steam_id, login: state.launch_epoch,
+                .then(|| Self { owner: state.steam_id, login: state.launch_epoch, account_epoch,
                     root: app.local.steam_root.clone(), app: id })
         }
     }
@@ -14592,13 +14593,16 @@ mod personal_media_return {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct Ticket {
         scope: AccountScope, child_epoch: u64, child_visit: u64,
-        number: u64, source: Source,
+        number: u64, source: Source, publication_revision: u64,
+    }
+    impl Ticket {
+        pub(super) fn source(&self) -> Source { self.source }
     }
     #[derive(Clone)]
     pub(super) struct Parent {
         scope: AccountScope, root_tab: Tab, stack: Vec<Page>, parent_epoch: u64, parent_visit: u64,
         child_epoch: u64, child_visit: u64, returned: Option<u64>,
-        counts: PersonalMediaCounts, serial: u64, pending: Option<Ticket>,
+        counts: PersonalMediaCounts, serial: u64, pending: Option<Ticket>, clip_revision: Option<u64>,
     }
     fn key() -> Id { Id::new("w53-m35c-personal-media-return") }
     fn read(ctx: &egui::Context) -> Option<Parent> { ctx.data(|d| d.get_temp::<Parent>(key())) }
@@ -14632,11 +14636,13 @@ mod personal_media_return {
         fn invalidate(&mut self) {
             self.counts = PersonalMediaCounts::default();
             self.pending = None;
+            self.clip_revision = None;
         }
-        fn begin(&mut self, source: Source) -> Ticket {
+        fn begin(&mut self, source: Source, publication_revision: u64) -> Ticket {
             self.serial = self.serial.wrapping_add(1);
+            self.clip_revision = None;
             let ticket = Ticket { scope: self.scope.clone(), child_epoch: self.child_epoch,
-                child_visit: self.child_visit, number: self.serial, source };
+                child_visit: self.child_visit, number: self.serial, source, publication_revision };
             self.counts = projected(source, PersonalMediaRead::Pending);
             self.pending = Some(ticket.clone());
             ticket
@@ -14649,6 +14655,23 @@ mod personal_media_return {
             // Even its Ok(None) must never produce a numeric count.
             self.counts = projected(ticket.source, if ok { PersonalMediaRead::Partial }
                 else { PersonalMediaRead::Failed });
+        }
+        fn settle_counts(&mut self, ticket: Ticket, mut counts: PersonalMediaCounts) {
+            if self.pending.as_ref() != Some(&ticket) { return; }
+            self.pending = None;
+            // The source of the admitted request cannot be expanded by a reply.
+            // Preserve independent states, including a genuinely witnessed 0.
+            if ticket.source == Source::Clips { counts.screenshots = PersonalMediaRead::Unavailable; }
+            if ticket.source == Source::Screenshots { counts.clips = PersonalMediaRead::Unavailable; }
+            self.clip_revision = (ticket.source != Source::Screenshots).then_some(ticket.publication_revision);
+            self.counts = counts;
+        }
+        fn counts_for_revision(&self, revision:u64) -> PersonalMediaCounts {
+            let mut counts=self.counts;
+            if matches!(counts.clips,PersonalMediaRead::Complete(_)) && self.clip_revision!=Some(revision) {
+                counts.clips=PersonalMediaRead::Unavailable;
+            }
+            counts
         }
         fn returned(&mut self, visit: u64) {
             self.returned = Some(visit);
@@ -14667,7 +14690,7 @@ mod personal_media_return {
         Some(Parent { scope: AccountScope::current(app, id)?, root_tab: bp.tab, stack: bp.stack.clone(),
             parent_epoch: bp.page_focus_epoch, parent_visit: bp.page_since.to_bits(),
             child_epoch: 0, child_visit: 0, returned: None,
-            counts: PersonalMediaCounts::default(), serial: 0, pending: None })
+            counts: PersonalMediaCounts::default(), serial: 0, pending: None, clip_revision: None })
     }
     pub(super) fn after_open(bp: &BigPicture, ctx: &egui::Context, app: &SteamApp, parent: Option<Parent>) {
         let Some(mut parent) = parent else { return; };
@@ -14696,7 +14719,7 @@ mod personal_media_return {
         }
         AccountScope::current(app, id)?;
         Some(read(ui.ctx()).filter(|p| p.same_account(app) && p.parent(bp) && p.returned.is_some())
-            .map_or_else(PersonalMediaCounts::default, |p| p.counts))
+            .map_or_else(PersonalMediaCounts::default, |p| p.counts_for_revision(app.recording_ui.media_revision(p.scope.owner,id))))
     }
 
     // These entry points only observe a receiver that the existing gallery
@@ -14711,7 +14734,7 @@ mod personal_media_return {
         source: Source) -> Option<Ticket> {
         if !root_pass(ctx) { return None; }
         let mut p = read(ctx).filter(|p| p.current_read(app, id, visit))?;
-        let ticket = p.begin(source);
+        let ticket = p.begin(source, app.recording_ui.media_revision(p.scope.owner,id));
         write(ctx, p); Some(ticket)
     }
     pub(super) fn finished(ctx: &egui::Context, app: &SteamApp, id: AppId, visit: Option<u64>,
@@ -14722,17 +14745,95 @@ mod personal_media_return {
         }
     }
 
+    pub(super) fn finished_counts(ctx: &egui::Context, app: &SteamApp, id: AppId, visit: Option<u64>,
+        ticket: Ticket, counts: PersonalMediaCounts) {
+        if !root_pass(ctx) { return; }
+        if let Some(mut p) = read(ctx).filter(|p| p.current_read(app, id, visit)) {
+            let mut counts=counts;
+            if ticket.publication_revision!=app.recording_ui.media_revision(p.scope.owner,id) {
+                counts.clips=PersonalMediaRead::Unavailable;
+            }
+            p.settle_counts(ticket, counts); write(ctx, p);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         #[test]
+        fn w53_m35j_personal_index_production_counts_exact_ticket_and_independent_sources() {
+            use PersonalMediaRead::*;
+            use crate::bigpicture::system::recording;
+            // All source data are dedicated synthetic temporary paths.
+            let temp=tempfile::tempdir().unwrap();
+            let root=temp.path().join("steam");
+            std::fs::create_dir(&root).unwrap();
+            let clips=temp.path().join("recordings");
+            std::fs::create_dir(&clips).unwrap();
+            let shots=client::ingame::screenshots_dir(&root,7,42);
+            std::fs::create_dir_all(&shots).unwrap();
+            let a=clips.join("synthetic-a.mp4");
+            let b=clips.join("synthetic-b.mkv");
+            // Not decodable or playable media; a metadata-only fixture.
+            std::fs::write(&a,b"fixture").unwrap();
+            std::fs::write(&b,b"fixture").unwrap();
+            recording::personal_index_fixture_manifest(&clips,7,42,1,&a);
+            recording::personal_index_fixture_manifest(&clips,7,42,2,&b);
+            let read=|id,source| super::super::media::personal_index_counts(&root,7,id,source,Some(&clips),&||true);
+            let mut p=Parent{scope:AccountScope {owner:7,login:8,account_epoch:9,root:root.clone(),app:42},
+                root_tab:Tab::Library,stack:vec![Page::Game(42)],parent_epoch:10,parent_visit:1,
+                child_epoch:11,child_visit:2,returned:None,counts:Default::default(),serial:0,pending:None,clip_revision:None};
+            let old=p.begin(Source::All, 21);
+            let value=read(42,Source::All);
+            assert_eq!(value,PersonalMediaCounts{screenshots:Complete(0),clips:Complete(2)});
+            let now=p.begin(Source::Clips, 21);
+            p.settle_counts(old,value);
+            assert_eq!(p.counts,projected(Source::Clips,Pending));
+            let mut wrong=now.clone();wrong.scope.owner+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.scope.login+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.scope.account_epoch+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.publication_revision+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.scope.app+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.scope.root=clips.clone();
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.child_visit+=1;
+            p.settle_counts(wrong,value);
+            let mut wrong=now.clone();wrong.source=Source::Screenshots;
+            p.settle_counts(wrong,value);
+            assert_eq!(p.counts,projected(Source::Clips,Pending));
+            p.settle_counts(now,value);
+            assert_eq!(p.counts,PersonalMediaCounts{screenshots:Unavailable,clips:Complete(2)});
+            let unknown_zero=read(43,Source::All);
+            assert_eq!(unknown_zero,PersonalMediaCounts{screenshots:Unavailable,clips:Complete(0)});
+            let incomplete=shots.join("invalid.png");
+            std::fs::write(&incomplete,b"").unwrap();
+            let partial=read(42,Source::All);
+            assert_eq!(partial,PersonalMediaCounts{screenshots:Partial,clips:Complete(2)});
+            let new=p.begin(Source::All, 21);
+            p.settle_counts(new,partial);
+            p.returned(3);
+            assert_eq!(p.counts,partial);
+            assert_eq!(p.counts_for_revision(21),partial);
+            assert_eq!(p.counts_for_revision(22),PersonalMediaCounts{screenshots:Partial,clips:Unavailable});
+            let pending=p.begin(Source::All, 22);
+            p.returned(4);
+            p.settle_counts(pending,value);
+            assert_eq!(p.counts,PersonalMediaCounts::default());
+        }
+
+        #[test]
         fn w53_m35c_personal_media_stale_source_and_direct_return_never_zero() {
             let app_id = 42;
-            let mut p = Parent { scope: AccountScope { owner: 7, login: 8, root: PathBuf::from("synthetic"), app: app_id },
+            let mut p = Parent { scope: AccountScope { owner: 7, login: 8, account_epoch: 9, root: PathBuf::from("synthetic"), app: app_id },
                 root_tab: Tab::Library, stack: vec![Page::Game(app_id)], parent_epoch: 10, parent_visit: 1,
-                child_epoch: 11, child_visit: 2, returned: None, counts: Default::default(), serial: 0, pending: None };
-            let old = p.begin(Source::All);
-            let now = p.begin(Source::Clips);
+                child_epoch: 11, child_visit: 2, returned: None, counts: Default::default(), serial: 0, pending: None, clip_revision: None };
+            let old = p.begin(Source::All, 0);
+            let now = p.begin(Source::Clips, 0);
             p.settle(old, true);
             assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Pending));
             let mut wrong_owner = now.clone(); wrong_owner.scope.owner += 1;
@@ -14748,12 +14849,12 @@ mod personal_media_return {
             assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Pending));
             p.settle(now, false);
             assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Failed));
-            let shot = p.begin(Source::Screenshots);
+            let shot = p.begin(Source::Screenshots, 0);
             p.settle(shot, true);
             assert_eq!(p.counts, projected(Source::Screenshots, PersonalMediaRead::Partial));
             p.returned(3);
             assert_eq!(p.counts, projected(Source::Screenshots, PersonalMediaRead::Partial));
-            let late = p.begin(Source::All);
+            let late = p.begin(Source::All, 0);
             p.returned(4);
             p.settle(late, true);
             assert_eq!(p.counts, PersonalMediaCounts::default());
