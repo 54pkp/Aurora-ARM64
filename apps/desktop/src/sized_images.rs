@@ -719,6 +719,56 @@ fn is_animated_image(bytes: &[u8]) -> bool {
             && bytes.get(..1024).unwrap_or(bytes).windows(4).any(|w| w == b"acTL"))
 }
 
+fn premultiply_rgba(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn unpremultiply_rgba(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            for c in &mut px[..3] {
+                *c = (((u16::from(*c) * 255 + a / 2) / a).min(255)) as u8;
+            }
+        }
+    }
+}
+
+fn resize_rgba_fallback(
+    src_buf: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    premultiply_alpha: bool,
+) -> Option<Vec<u8>> {
+    let mut raw = src_buf.to_vec();
+    if premultiply_alpha {
+        premultiply_rgba(&mut raw);
+    }
+    let rgba = image::RgbaImage::from_raw(sw, sh, raw)?;
+    let mut resized = image::imageops::resize(&rgba, dw, dh, image::imageops::FilterType::Triangle).into_raw();
+    if premultiply_alpha {
+        unpremultiply_rgba(&mut resized);
+    }
+    Some(resized)
+}
+
 /// Resize an RGBA8 buffer using `fast_image_resize`, falling back to `imageops::resize` only on error.
 fn resize_rgba(
     src_buf: &[u8],
@@ -727,19 +777,20 @@ fn resize_rgba(
     dw: u32,
     dh: u32,
     resizer: &mut fast_image_resize::Resizer,
+    premultiply_alpha: bool,
 ) -> Vec<u8> {
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, images::{Image, ImageRef}};
     if let Ok(src) = ImageRef::new(sw, sh, src_buf, PixelType::U8x4) {
         let mut dst = Image::new(dw, dh, PixelType::U8x4);
         let opts = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-            .use_alpha(false);
+            .use_alpha(premultiply_alpha);
         if resizer.resize(&src, &mut dst, &opts).is_ok() {
             return dst.buffer().to_vec();
         }
     }
-    if let Some(rgba) = image::RgbaImage::from_raw(sw, sh, src_buf.to_vec()) {
-        return image::imageops::resize(&rgba, dw, dh, image::imageops::FilterType::Triangle).into_raw();
+    if let Some(resized) = resize_rgba_fallback(src_buf, sw, sh, dw, dh, premultiply_alpha) {
+        return resized;
     }
     src_buf.to_vec()
 }
@@ -847,7 +898,7 @@ fn decode_with(
     let (nw, nh) = ready_dimensions(iw, ih, w, h, cover);
     let rgba = img.into_rgba8();
     if (nw, nh) != (iw, ih) {
-        let resized = resize_rgba(rgba.as_raw(), iw, ih, nw, nh, resizer);
+        let resized = resize_rgba(rgba.as_raw(), iw, ih, nw, nh, resizer, true);
         return Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &resized));
     }
     Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], rgba.as_raw()))
@@ -886,9 +937,9 @@ fn blur_quarter_scale(image: &ColorImage, radius: usize, resizer: &mut fast_imag
     }
     let sw = (w as u32 / 4).max(1);
     let sh = (h as u32 / 4).max(1);
-    let mut small = resize_rgba(&raw, w as u32, h as u32, sw, sh, resizer);
+    let mut small = resize_rgba(&raw, w as u32, h as u32, sw, sh, resizer, false);
     box_blur_rgba(&mut small, sw as usize, sh as usize, radius);
-    resize_rgba(&small, sw, sh, w as u32, h as u32, resizer)
+    resize_rgba(&small, sw, sh, w as u32, h as u32, resizer, false)
 }
 
 /// Bake a smooth vertical blur into the existing artwork. Only the small
@@ -1985,5 +2036,186 @@ mod admission_tests {
         assert!(Reservation::acquire(&meter, 1).is_none());
         drop(permits);
         assert_eq!(meter.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn w53_sized_decode_transparent_edge_avoids_rgb_bleed_and_dark_halo() {
+        let fixture = image::RgbaImage::from_fn(256, 192, |x, y| {
+            if (65..191).contains(&x) && (49..143).contains(&y) {
+                image::Rgba([255, 255, 255, 255])
+            } else if x < 128 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([255, 0, 255, 0])
+            }
+        });
+        let encode = |format: image::ImageFormat| -> Vec<u8> {
+            let mut out = std::io::Cursor::new(Vec::new());
+            fixture.write_to(&mut out, format).unwrap();
+            out.into_inner()
+        };
+        let png_bytes = egui::load::Bytes::from(encode(image::ImageFormat::Png));
+        let webp_bytes = egui::load::Bytes::from(encode(image::ImageFormat::WebP));
+
+        const PNG_SRC: &str = "https://fixture.invalid/w53-alpha.png";
+        const WEBP_SRC: &str = "https://fixture.invalid/w53-alpha.webp";
+
+        struct AlphaFixtureBytes {
+            png: egui::load::Bytes,
+            webp: egui::load::Bytes,
+        }
+        impl egui::load::BytesLoader for AlphaFixtureBytes {
+            fn id(&self) -> &str { "w53-alpha-fixture-bytes" }
+            fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+                let bytes = match uri {
+                    PNG_SRC => self.png.clone(),
+                    WEBP_SRC => self.webp.clone(),
+                    other => panic!("unexpected fixture URI: {other}"),
+                };
+                Ok(BytesPoll::Ready { bytes, size: None, mime: None })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let assert_clean_white_edges = |image: &ColorImage, label: &str| {
+            let [w, h] = image.size;
+            assert!(w < 256 && h < 192, "{label}: expected downscale, got {w}x{h}");
+            let mut semi_left = 0usize;
+            let mut semi_right = 0usize;
+            let mut transparent = 0usize;
+            let mut opaque = 0usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let pixel = image.pixels[y * w + x];
+                    match pixel.a() {
+                        0 => {
+                            assert_eq!(
+                                pixel,
+                                egui::Color32::TRANSPARENT,
+                                "{label} ({x},{y}): fully transparent pixel leaked RGB {:?}",
+                                pixel.to_array()
+                            );
+                            transparent += 1;
+                        }
+                        255 => {
+                            assert_eq!(
+                                pixel,
+                                egui::Color32::WHITE,
+                                "{label} ({x},{y}): opaque white pixel shifted {:?}",
+                                pixel.to_array()
+                            );
+                            opaque += 1;
+                        }
+                        a => {
+                            let expected = egui::Color32::from_rgba_unmultiplied(255, 255, 255, a);
+                            assert!(
+                                pixel.r().abs_diff(expected.r()) <= 4
+                                    && pixel.g().abs_diff(expected.g()) <= 4
+                                    && pixel.b().abs_diff(expected.b()) <= 4,
+                                "{label} ({x},{y}): dark halo / alpha bleed: got {:?}, expected ~{:?}",
+                                pixel.to_array(),
+                                expected.to_array()
+                            );
+                            assert!(
+                                pixel.r().abs_diff(pixel.g()) <= 2 && pixel.b().abs_diff(pixel.g()) <= 2,
+                                "{label} ({x},{y}): magenta/chroma bleed on semi-transparent edge: {:?}",
+                                pixel.to_array()
+                            );
+                            if x < w / 2 {
+                                semi_left += 1;
+                            } else {
+                                semi_right += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                semi_left > 0 && semi_right > 0 && transparent > 0 && opaque > 0,
+                "{label}: expected both left/right semi-transparent edges, transparent, and opaque pixels (got left={semi_left}, right={semi_right}, transparent={transparent}, opaque={opaque})"
+            );
+        };
+
+        let ctx = egui::Context::default();
+        ctx.add_bytes_loader(Arc::new(AlphaFixtureBytes { png: png_bytes, webp: webp_bytes }));
+        let (loader, rx) = w52_suspended_queue();
+        let mut resizer = fast_image_resize::Resizer::new();
+
+        for (format_label, src) in [("png", PNG_SRC), ("webp", WEBP_SRC)] {
+            for (mode_label, cover) in [("contain", false), ("cover", true)] {
+                let uri = ui::widgets::sized_url(src, egui::vec2(64.0, 64.0), cover);
+                assert!(matches!(
+                    loader.load(&ctx, &uri, SizeHint::default()),
+                    Ok(ImagePoll::Pending { .. })
+                ));
+                let job = rx.try_recv().expect("queued decode job");
+                run_job(job, &mut resizer, &loader.entries, &loader.source_retry);
+                let Ok(ImagePoll::Ready { image }) = loader.load(&ctx, &uri, SizeHint::default()) else {
+                    panic!("{format_label}/{mode_label}: expected ready image from SizedLoader");
+                };
+                assert_clean_white_edges(&image, &format!("{format_label}/{mode_label}"));
+            }
+        }
+
+        // Verify the imageops::resize fallback path also premultiplies/unpremultiplies cleanly.
+        let fallback_raw = resize_rgba_fallback(fixture.as_raw(), 256, 192, 64, 48, true)
+            .expect("imageops fallback resize");
+        let fallback_image = ColorImage::from_rgba_unmultiplied([64, 48], &fallback_raw);
+        assert_clean_white_edges(&fallback_image, "fallback/contain");
+
+        // Verify blur_bottom_with and blur_all_with (premultiply_alpha = false) do not regress
+        // or double-premultiply already-premultiplied ColorImage pixels.
+        let mut striped = ColorImage::filled([128, 128], egui::Color32::BLACK);
+        for row in striped.pixels.chunks_exact_mut(128) {
+            for x in (0..128).step_by(2) {
+                row[x] = egui::Color32::WHITE;
+            }
+        }
+        let mut bottom_blurred = striped.clone();
+        blur_bottom_with(&mut bottom_blurred, &mut resizer);
+        assert_eq!(bottom_blurred.size, [128, 128]);
+        assert_eq!(&bottom_blurred.pixels[..128 * 40], &striped.pixels[..128 * 40]);
+        let row_contrast = |img: &ColorImage, y: usize| {
+            let i = y * 128 + 64;
+            img.pixels[i].r().abs_diff(img.pixels[i + 1].r())
+        };
+        assert!(row_contrast(&bottom_blurred, 80) < row_contrast(&bottom_blurred, 40));
+        assert!(row_contrast(&bottom_blurred, 120) < row_contrast(&bottom_blurred, 80));
+
+        let mut all_blurred = striped.clone();
+        blur_all_with(&mut all_blurred, &mut resizer);
+        assert_eq!(all_blurred.size, [128, 128]);
+        assert!(row_contrast(&all_blurred, 20) < row_contrast(&striped, 20));
+        assert!(row_contrast(&all_blurred, 64) < row_contrast(&striped, 64));
+
+        // End-to-end SizedLoader blur variants on transparent PNG keep neutral pixels without chroma bleed.
+        let base_uri = ui::widgets::sized_url(PNG_SRC, egui::vec2(64.0, 64.0), false);
+        for suffix in [ui::widgets::BLUR_BOTTOM_SUFFIX, ui::widgets::BLUR_SUFFIX] {
+            let blur_uri = format!("{base_uri}{suffix}");
+            assert!(matches!(
+                loader.load(&ctx, &blur_uri, SizeHint::default()),
+                Ok(ImagePoll::Pending { .. })
+            ));
+            let job = rx.try_recv().expect("queued blur decode job");
+            run_job(job, &mut resizer, &loader.entries, &loader.source_retry);
+            let Ok(ImagePoll::Ready { image }) = loader.load(&ctx, &blur_uri, SizeHint::default()) else {
+                panic!("blur variant {suffix}: expected ready image from SizedLoader");
+            };
+            assert_eq!(image.size, [64, 48]);
+            for (idx, pixel) in image.pixels.iter().enumerate() {
+                assert!(
+                    pixel.r().abs_diff(pixel.g()) <= 2 && pixel.b().abs_diff(pixel.g()) <= 2,
+                    "blur variant {suffix} pixel {idx} had chroma bleed: {:?}",
+                    pixel.to_array()
+                );
+            }
+            if suffix == ui::widgets::BLUR_BOTTOM_SUFFIX {
+                assert_eq!(image.pixels[0], egui::Color32::TRANSPARENT);
+            } else {
+                assert!(image.pixels[24 * 64 + 32].a() > 0);
+            }
+        }
     }
 }
