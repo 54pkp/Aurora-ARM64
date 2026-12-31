@@ -399,7 +399,7 @@ impl Extension for Profile {
             self.cards_requested.clear();
             self.badges_requested.clear();
             self.comments_requested.clear();
-            self.lists_requested.retain(|(_, section, _)| *section != Section::Groups);
+            self.lists_requested.retain(|(_, section, _)| !matches!(section, Section::Groups | Section::Reviews));
         }
         if self.page_reads.bind(ctx.state) {
             if let client::Event::ProfilePage { steam_id, .. } = event {
@@ -1030,7 +1030,10 @@ impl Profile {
             ctx.send(Command::LoadComments { steam_id: id, start: 0 });
         }
         // For the review and group counts in the sidebar.
-        if !ctx.state.reviews.contains_key(&(id, 1)) && self.lists_requested.insert((id, Section::Reviews, 1)) {
+        if profile_session_live(ctx.state)
+            && !ctx.state.reviews.contains_key(&(id, 1))
+            && self.lists_requested.insert((id, Section::Reviews, 1))
+        {
             ctx.send(Command::LoadReviews { steam_id: id, page: 1 });
         }
         if self.lists_requested.insert((id, Section::Groups, 0)) {
@@ -2158,6 +2161,57 @@ mod tests {
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/gamecards/570/"), Some((570, false)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/profiles/1/gamecards/20920/?border=1"), Some((20920, true)));
         assert_eq!(super::card_set_of("https://steamcommunity.com/id/x/badges/13"), None);
+    }
+
+    #[test]
+    fn w53_m31p_profile_reviews_offline_and_reconnect_clears_request_slot_and_gates_social_load() {
+        use super::Section;
+        use client::{Command, Event, Link};
+        let mut f = CollectionReadFixture::new();
+        f.step(|p, c| p.request_social(c, 22));
+        let mut saw_reviews = false;
+        while let Ok(cmd) = f.rx.try_recv() {
+            if matches!(cmd, Command::LoadReviews { steam_id: 22, page: 1 }) {
+                saw_reviews = true;
+            }
+        }
+        assert!(saw_reviews);
+        assert!(f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
+
+        f.profile.lists_requested.insert((22, Section::Reviews, 2));
+        f.event(Event::Link(Link::Offline));
+        assert!(!f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
+        assert!(!f.profile.lists_requested.contains(&(22, Section::Reviews, 2)));
+
+        f.step(|p, c| p.request_social(c, 22));
+        assert!(f.rx.try_recv().is_err(), "offline must not request reviews");
+        assert!(!f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
+
+        f.event(Event::Link(Link::Online));
+        f.step(|p, c| p.request_social(c, 22));
+        let mut reloaded_reviews = false;
+        while let Ok(cmd) = f.rx.try_recv() {
+            if matches!(cmd, Command::LoadReviews { steam_id: 22, page: 1 }) {
+                reloaded_reviews = true;
+            }
+        }
+        assert!(reloaded_reviews, "coming back online must re-request reviews");
+        assert!(f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
+
+        f.event(Event::Link(Link::Reconnecting { attempt: 1, retry_in: 5 }));
+        assert!(!f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
+
+        f.event(Event::LoggedOut { reason: "fixture".into() });
+        f.state.link = Link::Online;
+        f.step(|p, c| p.request_social(c, 22));
+        let mut sent_without_session = false;
+        while let Ok(cmd) = f.rx.try_recv() {
+            if matches!(cmd, Command::LoadReviews { .. }) {
+                sent_without_session = true;
+            }
+        }
+        assert!(!sent_without_session, "LoadReviews requires a live profile session");
+        assert!(!f.profile.lists_requested.contains(&(22, Section::Reviews, 1)));
     }
 
     #[test]
