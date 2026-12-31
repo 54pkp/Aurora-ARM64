@@ -1176,17 +1176,53 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
     let published = frame_started + Duration::from_millis(20);
     feed_calibration(&bp, [pad("selected", 0)], false, frame_started);
     let mut sample = pad("selected", 0x0200);
+    // Numeric storage alone is not evidence that this sample observed the axis.
+    sample.live.pad_test.axes[0] = Some(true);
     sample.live.raw_lx = 0.37;
     feed_calibration(&bp, [sample], false, published);
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        assert!(input_test_at_with_clock(&mut bp, ui, &Theme::default(), 1.0, &[],
-            false, frame_started, || published));
-    });
-    finish_frame(&ctx, &mut out);
+    let paint = |bp: &mut BigPicture, frame_at: Instant, observed_at: Instant| {
+        let mut active = false;
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            active = input_test_at_with_clock(bp, ui, &Theme::default(), 1.0, &[],
+                false, frame_at, || observed_at);
+        });
+        finish_frame(&ctx, &mut out);
+        assert!(active);
+        out
+    };
+    let has = |out: &egui::FullOutput, needle: &str| out.shapes.iter().any(|shape|
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains(needle)));
+    let tick = Duration::from_millis(1);
+    let future = paint(&mut bp, frame_started, published - tick);
+    assert!(has(&future, t!("Input unavailable")) && !has(&future, "X +0.37"),
+        "the reader clock still precedes publication");
+    let out = paint(&mut bp, frame_started, published);
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
         if text.galley.job.text.contains("X +0.37"))),
         "a valid publication after frame start must be shown, not mistaken for a future sample");
+    assert!(has(&paint(&mut bp, published, published), "X +0.37"),
+        "repainting at the publication instant must preserve the selected reading");
+    let expires = published + details::MAX_SAMPLE_AGE;
+    assert!(has(&paint(&mut bp, expires - tick, expires - tick), "X +0.37"));
+    let expired = paint(&mut bp, expires - tick, expires);
+    assert!(has(&expired, t!("Input unavailable")) && !has(&expired, "X +0.37"),
+        "frame start was still fresh but acquisition reached the expiry boundary");
+
+    // Reacquire the same pad after the quiet gap. A plausible stored number
+    // must not restore the prior reading without evidence on this publication.
+    feed_calibration(&bp, [pad("selected", 0)], false, expires + tick);
+    for (n, evidence) in [None, Some(false), Some(true)].into_iter().enumerate() {
+        let at = expires + tick * (2 + n as u32);
+        let mut next = pad("selected", 0x0200);
+        next.live.raw_lx = 0.37;
+        next.live.pad_test.axes[0] = evidence;
+        feed_calibration(&bp, [next], false, at);
+        let repainted = paint(&mut bp, at, at);
+        assert_eq!(has(&repainted, &format!("X {}", t!("Unavailable"))), evidence != Some(true));
+        assert_eq!(has(&repainted, "X +0.37"), evidence == Some(true),
+            "readout must follow this publication's axis evidence: {evidence:?}");
+    }
 }
 
 #[test]
