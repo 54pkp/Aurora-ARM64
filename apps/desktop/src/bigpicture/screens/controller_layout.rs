@@ -16537,9 +16537,18 @@ mod tests {
                     let b = client::CommunityLayout { author: 800008, updated_at: Some(1235),
                         ..remote_row(63702, &title, "controller_xboxone") };
                     origin.saved = BindingChoice::Community(a.id);
-                    let current_item = Item { choice: origin.saved.clone(), title: a.title.clone(), kind: a.controller_type.clone() };
+                    // The managed catalog projects a bounded display caption; the
+                    // independent readback and both remote rows retain the full title.
+                    let current_item = game_input::catalog(vec![client::BindingOption {
+                        choice: origin.saved.clone(), origin: client::BindingOrigin::Community(a.id),
+                        controller_type: a.controller_type.clone(), label: a.title.clone(),
+                        path: None, workshop_id: Some(a.id),
+                    }]).into_iter().find(|item| item.choice == origin.saved).expect("managed Current row A");
                     origin.evidence = ChooserEvidence { selected: Some(origin.saved.clone()), title: Some(a.title.clone()),
                         kind: Some(a.controller_type.clone()), ..Default::default() };
+                    let unprojected = Item { title: a.title.clone(), ..current_item.clone() };
+                    assert_eq!(community_browse::current_catalog_index(&[unprojected], &origin.saved,
+                        &origin.evidence), None, "raw metadata is not an attested catalog row");
                     origin.bp.settings.layout.selection.items = vec![current_item];
                     assert_eq!(community_browse::current_catalog_index(&origin.bp.settings.layout.selection.items,
                         &origin.saved, &origin.evidence), Some(0));
