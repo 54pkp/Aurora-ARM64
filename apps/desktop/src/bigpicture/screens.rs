@@ -9328,7 +9328,11 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
     let (shortcut_rows, shortcut_sort_names) = if imported.is_some()
         && (bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam
             || (typed_drill && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections)) {
-        let (rows, _, names) = super::shortcuts::matching_rows_with_sort_names(bp, f);
+        let (rows, _, names) = if bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam {
+            super::shortcuts::native_full_shortcut_rows_with_sort_names(f)
+        }else{
+            super::shortcuts::matching_rows_with_sort_names(bp, f)
+        };
         (rows, names)
     } else if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections {
         let rows = with_library(f.app, f.actions, |lib, cx| {
@@ -9395,11 +9399,20 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
         } else {
             (None, None, 0)
         };
+    // Complete raw names are needed for label reservation, not for new
+    // history/stop metadata reads. Keep their original query-visible scope.
+    let metadata_subset = (bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam
+        && !bp.library_query.trim().is_empty()).then(||{
+        let query=library_search::Query::new(&bp.library_query);
+        shortcut_rows.iter().filter(|row|query.matches(shortcut_sort_names.get(&row.key)
+            .map(String::as_str).unwrap_or(row.name.as_str()))).cloned().collect::<Vec<_>>()
+    });
+    let metadata_rows=metadata_subset.as_deref().unwrap_or(&shortcut_rows);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shortcut_stops = if !bp.in_game() && shortcut_rows.iter().any(|row| row.running) {
+    let shortcut_stops = if !bp.in_game() && metadata_rows.iter().any(|row| row.running) {
         use super::steam_ui::library::ShortcutStop;
         with_library(f.app, f.actions, |lib, _| {
-            shortcut_rows.iter().filter(|row| row.running).filter_map(|row| {
+            metadata_rows.iter().filter(|row| row.running).filter_map(|row| {
                 let stop = if let Some((launch_id, wait)) = lib.lepton_stop_confirmation_wait(row.key, owner) {
                     if wait.is_zero() {
                         ShortcutStop::Unconfirmed { launch_id }
@@ -9419,8 +9432,8 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcut_stops = Vec::new();
     // One account/session-scoped snapshot for the whole model; no per-row reads.
-    let shortcut_history = if shortcut_rows.is_empty() { Default::default() } else {
-        super::shortcuts::nonsteam_launch_history(f,ui.ctx(),&shortcut_rows)
+    let shortcut_history = if metadata_rows.is_empty() { Default::default() } else {
+        super::shortcuts::nonsteam_launch_history(f,ui.ctx(),metadata_rows)
     };
     SteamLibrarySources {
         collections_snapshot, imported, discovered, discovered_generation,
@@ -10153,7 +10166,7 @@ fn steam_library_catalog_facets(
 #[allow(clippy::too_many_arguments)]
 fn project_nonsteam_shortcuts(
     owner: u64,
-    query: &library_search::Query,
+    raw_query: &str,
     shortcut_view: super::steam_ui::library::ShortcutView,
     shortcut_rows: &[crate::builtin::library::ShortcutRow],
     shortcut_sort_names: &std::collections::HashMap<Id, String>,
@@ -10161,34 +10174,30 @@ fn project_nonsteam_shortcuts(
     shortcut_history: &std::collections::HashMap<Id, super::shortcuts::NonSteamLaunchHistory>,
     discovered: &[super::shortcuts::DiscoveredImport],
 ) -> Vec<super::steam_ui::library::LibraryShortcutItem> {
-    use super::steam_ui::library::LibraryShortcutItem;
+    use super::steam_ui::library::{LibraryShortcutItem, disambiguate_nonsteam_cards};
+    let query=library_search::Query::new(raw_query);
     let mut shortcuts: Vec<LibraryShortcutItem> = shortcut_rows.iter().enumerate()
-        .filter_map(|(index, row)| {
+        .map(|(index, row)| {
             let sort_name = shortcut_sort_names.get(&row.key)
                 .map(String::as_str)
                 .unwrap_or(row.name.as_str());
-            // Match the real title with the same normalized query used for
-            // importable rows, never a display-only duplicate ordinal.
-            if !query.matches(sort_name) {
-                return None;
-            }
-            Some(LibraryShortcutItem {
+            LibraryShortcutItem {
                 index,
                 owner,
                 needs_import: false,
                 import_source: None,
                 focus_id: row.key,
-                name: row.name.clone(),
+                name: sort_name.to_owned(),
                 sort_name: sort_name.to_owned(),
                 history: shortcut_history.get(&row.key).copied(),
                 stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
                 has_custom_cover: row.custom_cover.is_some(),
                 cover_path: row.custom_cover.clone(),
-            })
+            }
         })
         .collect();
+    let added_count=shortcuts.len();
     shortcuts.extend(discovered.iter().enumerate()
-        .filter(|(_, row)| query.matches(&row.name))
         .map(|(index, row)| LibraryShortcutItem {
             index,
             owner,
@@ -10202,6 +10211,17 @@ fn project_nonsteam_shortcuts(
             cover_path: None,
             stop: None,
         }));
+    // The same final merged namespace is assigned before query or Added/
+    // Importable filter. Preserve the original local rank and discovery order,
+    // using only the raw title (never a generated label) as query material.
+    disambiguate_nonsteam_cards(owner,&mut shortcuts);
+    let mut order=super::search_rank::ranked_shortcut_indices(raw_query,
+        shortcuts[..added_count].iter().enumerate().map(|(i,row)|(i,row.sort_name.as_str(),"")));
+    order.extend(shortcuts.iter().enumerate().skip(added_count)
+        .filter(|(_,row)|query.matches(&row.sort_name)).map(|(i,_)|i));
+    let mut by_index:Vec<_>=shortcuts.into_iter().map(Some).collect();
+    let mut shortcuts:Vec<_>=order.into_iter().map(|i|by_index[i].take()
+        .expect("rank returns unique row indices")).collect();
     shortcut_view.project(&mut shortcuts);
     shortcuts
 }
@@ -10415,7 +10435,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         let query = library_search::Query::new(&bp.library_query);
         let owner = super::identity::viewer(&f.app.state).unwrap_or(0);
         shortcuts = project_nonsteam_shortcuts(
-            owner, &query, shortcut_view, &shortcut_rows, &shortcut_sort_names,
+            owner, &bp.library_query, shortcut_view, &shortcut_rows, &shortcut_sort_names,
             &shortcut_stops, &shortcut_history, &discovered,
         );
     }
@@ -39477,8 +39497,10 @@ mod m29l_library_facets_tests {
     #[test]
     fn m29l_nonsteam_inline_query_filters_added_and_importable_consistently() {
         let owner = 77_u64;
-        let hades_a = Id::unique(("m29l-added-hades", 1_u32));
-        let hades_b = Id::unique(("m29l-added-hades", 2_u32));
+        let mut hades = [Id::unique(("m29l-added-hades", 1_u32)),
+            Id::unique(("m29l-added-hades", 2_u32))];
+        hades.sort_by_key(|key|key.value());
+        let [hades_a,hades_b]=hades; // the actual local provider uses this stable order
         let celeste = Id::unique("m29l-added-celeste");
         let racer = Id::unique("m29l-added-racer");
         let added = vec![
@@ -39515,10 +39537,9 @@ mod m29l_library_facets_tests {
         ]);
         let import_hades_key = discovered[0].key;
         let project = |raw: &str, view: ShortcutView| {
-            let query = library_search::Query::new(raw);
             project_nonsteam_shortcuts(
                 owner,
-                &query,
+                raw,
                 view,
                 &added,
                 &sort_names,
@@ -39548,6 +39569,7 @@ mod m29l_library_facets_tests {
         assert_eq!(cross_source[1].focus_id, hades_b);
         assert_eq!(cross_source[1].name, "#2 · Hades");
         assert_eq!(cross_source[2].focus_id, ImportOrigin::Card(import_hades_key).opener(owner));
+        assert_eq!(cross_source[2].name, "#3 · Hades");
         assert_eq!((cross_source[2].owner, cross_source[2].needs_import, cross_source[2].import_source), (owner, true, Some(import_hades_key)));
 
         // Added + non-matching query must yield zero actionable cards (never retain Added unfiltered).
@@ -39570,6 +39592,68 @@ mod m29l_library_facets_tests {
         assert_eq!(cleared[1].focus_id, celeste);
         assert!(cleared.iter().any(|r| r.focus_id == hades_a && !r.needs_import));
         assert!(cleared.iter().any(|r| r.import_source == Some(import_hades_key) && r.needs_import));
+    }
+
+    #[test]
+    fn w53_nonsteam_merged_titles_keep_literal_and_discovery_keys_before_query() {
+        let owner=77;
+        let local=Id::new("fixture-hades-local");
+        let literal=Id::new("fixture-literal");
+        let unrelated=Id::new("fixture-celeste");
+        let added=vec![
+            ShortcutRow{key:local,name:"#1 · Hades".into(),running:false,custom_cover:None},
+            ShortcutRow{key:literal,name:"#1 · Hades".into(),running:false,custom_cover:None},
+            ShortcutRow{key:unrelated,name:"Celeste".into(),running:false,custom_cover:None},
+        ];
+        let names=HashMap::from([(local,"Hades".into()),(literal,"#1 · Hades".into()),(unrelated,"Celeste".into())]);
+        let make=|id,name:&str|local::shortcuts::Shortcut{app_id:id,name:name.into(),
+            exe:format!("/synthetic/private-path-{id}").into(),launch_options:"--private-argv".into(),..Default::default()};
+        let mut hidden=make(0x8100_0033,"Hades");hidden.hidden=true;
+        let discovered=discover_library_imports(vec![
+            (make(0x8100_0031,"Hades"),true),(make(0x8100_0032,"Hades"),true),
+            (hidden,true),(make(0x8100_0034,"Hades"),false),
+        ]);
+        assert_eq!(discovered.len(),2);
+        assert_ne!(discovered[0].key,discovered[1].key);
+        let project=|owner,raw,view,added:&[ShortcutRow],found:&[crate::bigpicture::shortcuts::DiscoveredImport]|
+            project_nonsteam_shortcuts(owner,raw,view,added,&names,&[],&HashMap::new(),found);
+        let all=ShortcutView{scope:ShortcutScope::All,sort:ShortcutSort::Alphabetical};
+        let full=project(owner,"",all,&added,&discovered);
+        let labels=|rows:&[crate::bigpicture::steam_ui::library::LibraryShortcutItem]|
+            rows.iter().map(|r|(r.focus_id,r.name.clone())).collect::<HashMap<_,_>>();
+        let expected=labels(&full);
+        assert_eq!(full.len(),5);
+        assert_eq!(full.iter().map(|r|r.name.to_lowercase()).collect::<BTreeSet<_>>().len(),5);
+        assert_eq!(expected[&literal],"#1 · Hades");
+        assert_eq!(expected[&local],"#2 · Hades");
+        assert_eq!(expected[&unrelated],"Celeste");
+        assert!(full.iter().all(|r|!r.name.contains("private-path")&&!r.name.contains("private-argv")));
+        for d in &discovered {
+            let key=ImportOrigin::Card(d.key).opener(owner);
+            let row=full.iter().find(|r|r.focus_id==key).unwrap();
+            assert_eq!((row.owner,row.import_source,row.needs_import),(owner,Some(d.key),true));
+            assert_eq!(row.sort_name,"Hades");
+        }
+        let ordinal=project(owner,"#1",all,&added,&discovered);
+        assert_eq!(ordinal.iter().map(|r|r.focus_id).collect::<Vec<_>>(),[literal]);
+        assert!(project(owner,"#2",all,&added,&discovered).is_empty());
+        let filtered=project(owner,"Hades",ShortcutView{scope:ShortcutScope::Importable,
+            sort:ShortcutSort::Alphabetical},&added,&discovered);
+        assert_eq!(filtered.len(),2);
+        for row in &filtered {assert_eq!(row.name,expected[&row.focus_id]);}
+        let mut reversed=added.clone();reversed.reverse();
+        let mut found=discovered.clone();found.reverse();
+        assert_eq!(labels(&project(owner,"",all,&reversed,&found)),expected);
+        let only=project(owner,"",all,&[],&discovered);
+        assert_eq!(only.len(),2);
+        assert_ne!(only[0].name,only[1].name);
+        assert!(only.iter().all(|r|r.name.ends_with("Hades")));
+        // A new owner's single discovered candidate does not borrow old
+        // ordinals or the previous owner's import opener.
+        let next=project(owner+1,"",all,&[],&discovered[..1]);
+        assert_eq!(next[0].name,"Hades");
+        assert_eq!(next[0].focus_id,ImportOrigin::Card(discovered[0].key).opener(owner+1));
+        assert!(!expected.contains_key(&next[0].focus_id));
     }
 
     #[test]

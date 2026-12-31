@@ -2567,6 +2567,10 @@ fn same_display_name(a: &str, b: &str) -> bool {
 pub(crate) struct ImportSourceKey(Id);
 
 impl ImportSourceKey {
+    /// Sort-only opaque source identity. Never display the value or its
+    /// underlying fields as a disambiguation label.
+    pub(super) fn label_order(self) -> u64 { self.0.value() }
+
     fn of(shortcut: &Shortcut) -> Self {
         // The same fields as Shortcut::same_import; icon changes do not
         // change the underlying choice.
@@ -4928,6 +4932,40 @@ fn apply_cover_update(
     lib.set_shortcut_cover(key, raw_path)
 }
 
+/// Display-only labels from the complete current-owner candidate set.
+/// Each tuple is (raw title, importable lane, opaque existing stable key).
+/// Reserve all literal titles (case-insensitively) before assigning any
+/// ordinals, including literals such as "#1 · Hades". The input order is
+/// not an identity: reordering/refiltering the same set yields the same
+/// label for each existing key. No source paths, arguments or hashes shown.
+pub(super) fn merged_shortcut_title_labels(rows: &[(&str, bool, u64)]) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut labels: Vec<_> = rows.iter().map(|(title, _, _)| (*title).to_owned()).collect();
+    let mut reserved: HashSet<_> = rows.iter().map(|(title, _, _)| title.to_lowercase()).collect();
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        let (title, importable, key)=rows[i];
+        // Keep the existing local order within duplicate groups; added
+        // and discoverable peers share the same ordinal namespace.
+        (title.to_lowercase(), importable, title, key)
+    });
+    for group in order.chunk_by(|&a,&b|same_display_name(rows[a].0,rows[b].0)) {
+        if group.len()<2 {continue;}
+        let mut ordinal=1usize;
+        for &i in group {
+            loop {
+                let candidate=format!("#{ordinal} · {}",rows[i].0);
+                ordinal+=1;
+                if reserved.insert(candidate.to_lowercase()) {
+                    labels[i]=candidate;
+                    break;
+                }
+            }
+        }
+    }
+    labels
+}
+
 fn disambiguate_and_filter_rows_with_names(
     mut rows: Vec<crate::builtin::library::ShortcutRow>,
     raw: &str,
@@ -4970,16 +5008,38 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
 pub(super) fn matching_rows_with_sort_names(bp: &BigPicture, f: &mut Frame)
     -> (Vec<crate::builtin::library::ShortcutRow>, bool, std::collections::HashMap<Id, String>)
 {
+    scoped_shortcut_rows_with_sort_names(f,&bp.library_query)
+}
+
+/// Same current-owner permission fence, but retain all raw titles for the
+/// native merged Non-Steam projection before its own query/rank/scope.
+pub(super) fn native_full_shortcut_rows_with_sort_names(f: &mut Frame)
+    -> (Vec<crate::builtin::library::ShortcutRow>, bool, std::collections::HashMap<Id, String>)
+{
+    let mut rows=current_owner_shortcut_rows(f);
+    rows.sort_by_cached_key(|g|(g.name.to_lowercase(),g.name.clone(),g.key.value()));
+    let names=rows.iter().map(|row|(row.key,row.name.clone())).collect();
+    let no_games=rows.is_empty();
+    (rows,no_games,names)
+}
+
+fn current_owner_shortcut_rows(f:&mut Frame)->Vec<crate::builtin::library::ShortcutRow> {
     let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
-        return (Vec::new(), true, Default::default());
+        return Vec::new();
     };
     // A cached/offline viewer alone does not identify the library's active
     // owner while its account-switch event is in flight.
-    let rows = with_library(f.app, f.actions, |lib, ctx|
-        active_shortcut_count(lib, ctx.state, owner).map(|_| lib.shortcut_rows(ctx))).flatten().unwrap_or_default();
+    with_library(f.app, f.actions, |lib, ctx|
+        active_shortcut_count(lib, ctx.state, owner).map(|_| lib.shortcut_rows(ctx))).flatten().unwrap_or_default()
+}
+
+fn scoped_shortcut_rows_with_sort_names(f: &mut Frame, raw:&str)
+    -> (Vec<crate::builtin::library::ShortcutRow>, bool, std::collections::HashMap<Id, String>)
+{
+    let rows=current_owner_shortcut_rows(f);
     let no_games = rows.is_empty();
     let mut sort_names = std::collections::HashMap::new();
-    let rows = disambiguate_and_filter_rows_with_names(rows, &bp.library_query).into_iter().map(|(row, name)| {
+    let rows = disambiguate_and_filter_rows_with_names(rows, raw).into_iter().map(|(row, name)| {
         sort_names.insert(row.key, name);
         row
     }).collect();
@@ -9055,6 +9115,23 @@ mod tests {
 #[cfg(test)]
 mod m29l_library_facets_tests {
     use super::*;
+
+    #[test]
+    fn w53_merged_shortcut_label_reservation_is_stable_and_literal_safe() {
+        let facts=[("Hades",false,10),("Hades",true,22),("hades",true,21),
+            ("#1 · Hades",false,30),("#2 · HADES",true,31),("Celeste",false,40)];
+        let labels=merged_shortcut_title_labels(&facts);
+        assert_eq!(labels[0],"#3 · Hades");
+        assert_eq!(labels[1],"#4 · Hades");
+        assert_eq!(labels[2],"#5 · hades");
+        assert_eq!(labels[3],"#1 · Hades");
+        assert_eq!(labels[4],"#2 · HADES");
+        assert_eq!(labels[5],"Celeste");
+        assert_eq!(labels.iter().map(|s|s.to_lowercase()).collect::<std::collections::HashSet<_>>().len(),facts.len());
+        let reversed:Vec<_>=facts.iter().copied().rev().collect();
+        let reverse_labels=merged_shortcut_title_labels(&reversed);
+        assert_eq!(reverse_labels.into_iter().rev().collect::<Vec<_>>(),labels);
+    }
 
     #[test]
     fn m29l_nonsteam_disambiguate_matches_real_title_not_duplicate_ordinal() {

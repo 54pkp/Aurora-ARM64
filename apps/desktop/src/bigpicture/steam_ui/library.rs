@@ -469,6 +469,7 @@ pub(crate) struct LibraryShortcutItem {
     pub import_source: Option<super::super::shortcuts::ImportSourceKey>,
     pub index: usize,
     pub focus_id: Id,
+    /// Current-owner merged display label, never an action/selection key.
     pub name: String,
     /// Source title, before a display-only duplicate ordinal is applied.
     pub sort_name: String,
@@ -477,6 +478,26 @@ pub(crate) struct LibraryShortcutItem {
     pub stop: Option<ShortcutStop>,
     /// Same-owner launch evidence only; None is unknown, not zero play time.
     pub history: Option<crate::bigpicture::shortcuts::NonSteamLaunchHistory>,
+}
+
+/// Assign the final merged labels before any view filter or sort; reader and
+/// visible paint both consume 'name', while query/sort and action keys remain
+/// independent. Never borrow a different owner's titles to number this set.
+pub(crate) fn disambiguate_nonsteam_cards(owner:u64, cards:&mut [LibraryShortcutItem]) {
+    if owner==0 {return;}
+    let indices:Vec<_>=cards.iter().enumerate().filter_map(|(i,row)|
+        (row.owner==owner).then_some(i)).collect();
+    let labels={
+        let facts:Vec<_>=indices.iter().map(|&i|{
+            let row=&cards[i];
+            let key=row.import_source.map(|key|key.label_order()).unwrap_or(row.focus_id.value());
+            (row.sort_name.as_str(),row.needs_import,key)
+        }).collect();
+        super::super::shortcuts::merged_shortcut_title_labels(&facts)
+    };
+    for (i,label) in indices.into_iter().zip(labels) {
+        cards[i].name=label;
+    }
 }
 
 /// Shortcut filters never consume Steam facets or source ordinals.
@@ -19634,6 +19655,110 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
 mod m29l_library_facets_tests {
     use super::*;
     use crate::bigpicture::shortcuts::{discover_library_imports, ImportOrigin, LibraryImportScope, LibraryImportTicket};
+
+    #[test]
+    fn w53_nonsteam_merged_long_label_frames_preserve_exact_input_and_owner() {
+        use crate::bigpicture::shortcuts::{discover_library_imports,ImportOrigin,LibraryImportScope,LibraryImportTicket};
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1600.0));
+        let theme=Theme::default();
+        let owner=7;
+        let local=Id::new("m34q-local");
+        let literal=Id::new("m34q-literal");
+        let discoveries=discover_library_imports(vec![
+            (local::shortcuts::Shortcut{app_id:0x8100_0101,name:"Synthetic".into(),
+                exe:"/synthetic/a".into(),..Default::default()},true),
+            (local::shortcuts::Shortcut{app_id:0x8100_0102,name:"Synthetic".into(),
+                exe:"/synthetic/b".into(),..Default::default()},true),
+        ]);
+        assert_eq!(discoveries.len(),2);
+        let import_a=discoveries[0].key;
+        let import_key=ImportOrigin::Card(import_a).opener(owner);
+        for (lang, raw) in [(i18n::Lang::English,"Long synthetic title ".repeat(16)),
+            (i18n::Lang::SimplifiedChinese,"很长的合成标题".repeat(16))] {
+            crate::builtin::with_language(lang,||{
+                for (scale,auto) in [(1.0_f32,false),(1.42,true),(1.42,false),(1.5,false)] {
+                    let mut model=sample_model(LibraryTab::NonSteam);
+                    let parent=model.filter_scope.unwrap();
+                    model.import_scope=Some(LibraryImportScope{parent,login:9,viewport:egui::ViewportId::ROOT});
+                    model.shortcut_view=ShortcutView{scope:ShortcutScope::All,sort:ShortcutSort::Alphabetical};
+                    let added=|index,id,title:&str|LibraryShortcutItem{owner,needs_import:false,
+                        import_source:None,index,focus_id:id,name:title.into(),sort_name:title.into(),
+                        cover_path:None,has_custom_cover:false,stop:None,history:None};
+                    model.shortcuts=vec![added(0,local,&raw),added(1,literal,&format!("#1 · {raw}"))];
+                    model.shortcuts.extend(discoveries.iter().enumerate().map(|(index,d)|LibraryShortcutItem{
+                        owner,needs_import:true,import_source:Some(d.key),index,
+                        focus_id:ImportOrigin::Card(d.key).opener(owner),name:raw.clone(),sort_name:raw.clone(),
+                        cover_path:None,has_custom_cover:false,stop:None,history:None
+                    }));
+                    disambiguate_nonsteam_cards(owner,&mut model.shortcuts);
+                    let labels:std::collections::HashMap<_,_>=model.shortcuts.iter().map(|r|(r.focus_id,r.name.clone())).collect();
+                    assert_eq!(labels[&literal],format!("#1 · {raw}"));
+                    assert_eq!(labels[&local],format!("#2 · {raw}"));
+                    assert_eq!(labels.values().collect::<std::collections::HashSet<_>>().len(),4);
+                    let mut bp=BigPicture::default();
+                    bp.focus.current=Some(local);
+                    let mut frame=|bp:&mut BigPicture,model:&LibraryModel,press,events|{
+                        let mut action=None;
+                        let mut card=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,events,
+                            ..Default::default()},|ui|{
+                            bp.focus.begin(ui,None,press);
+                            let mut input=base_draw_input(view,&theme);
+                            input.scale=scale;
+                            input.gallery_contrast=Some(false);
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            action=draw_inner(bp,ui,input,model).1;
+                            card=ui.ctx().read_response(local).map(|r|r.interact_rect);
+                        });
+                        textures.finish(&mut out);
+                        (action,card,flatten_clipped_shapes(&out.shapes))
+                    };
+                    let (action,card,shapes)=frame(&mut bp,&model,false,vec![]);
+                    assert!(action.is_none());
+                    let max_width=shortcut_grid_metrics(view,scale).card_w;
+                    for label in labels.values(){
+                        assert!(shapes.iter().any(|shape|matches!(shape,Shape::Text(t)
+                            if &t.galley.job.text==label && t.galley.size().x<=max_width+1.0)),
+                            "long label must be painted in its own card width");
+                    }
+                    let point=card.expect("first card present").center();
+                    let edge=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,
+                        pressed,modifiers:egui::Modifiers::NONE};
+                    assert!(frame(&mut bp,&model,false,vec![egui::Event::PointerMoved(point),edge(true)]).0.is_none());
+                    // Same position now belongs to a different exact source.
+                    let mut refreshed=model.clone();
+                    refreshed.shortcuts.swap(0,2);
+                    refreshed.shortcut_revision+=1;
+                    disambiguate_nonsteam_cards(owner,&mut refreshed.shortcuts);
+                    assert!(refreshed.shortcuts.iter().all(|sc|labels[&sc.focus_id]==sc.name));
+                    assert!(frame(&mut bp,&refreshed,false,vec![edge(false)]).0.is_none());
+                    // The fresh A path must use the exact source not a display ordinal.
+                    bp.focus.current=Some(import_key);
+                    assert!(frame(&mut bp,&refreshed,false,vec![]).0.is_none());
+                    assert_eq!(frame(&mut bp,&refreshed,true,vec![]).0,
+                        Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket{
+                            scope:refreshed.import_scope.unwrap(),revision:refreshed.shortcut_revision,
+                            source:ImportOrigin::Card(import_a)})));
+                    let mut next=refreshed.clone();
+                    next.filter_scope.as_mut().unwrap().owner=owner+1;
+                    next.import_scope.as_mut().unwrap().parent.owner=owner+1;
+                    next.shortcut_revision+=1;
+                    next.shortcuts.retain(|row|row.import_source==Some(import_a));
+                    next.shortcuts[0].owner=owner+1;
+                    next.shortcuts[0].focus_id=ImportOrigin::Card(import_a).opener(owner+1);
+                    disambiguate_nonsteam_cards(owner+1,&mut next.shortcuts);
+                    assert_eq!(next.shortcuts[0].name,raw);
+                    bp.focus.current=Some(import_key);
+                    assert!(frame(&mut bp,&next,true,vec![]).0.is_none(),
+                        "old A cannot be spent on another owner's same raw title");
+                }
+            });
+        }
+    }
 
     #[test]
     fn m29l_nonsteam_inline_query_live_cards_zero_hit_clear_reorder_and_fallback() {
