@@ -896,6 +896,31 @@ fn preference_host_requires_current_catalog() {
     assert_eq!(servers[0].host, "two.example.com");
 }
 
+/// Exact active games and the already-observed launch worker identities.
+/// Weak ownership retains the allocation identity without prolonging the game.
+/// Duplicate START for the same worker is not a new launch.
+#[derive(Default)]
+pub(crate) struct GameplayResumeScope(Vec<(AppId, Option<std::sync::Weak<std::sync::atomic::AtomicBool>>)>);
+
+impl GameplayResumeScope {
+    pub(crate) fn capture(playing: Option<AppId>, games: &std::collections::HashSet<AppId>,
+        workers: &std::collections::HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        let mut ids: Vec<_> = playing.into_iter().chain(games.iter().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self(ids.into_iter().map(|id| (id, workers.get(&id).map(std::sync::Arc::downgrade))).collect())
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|((id, a), (next, b))|
+            id == next && match (a, b) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+}
+
 /// One session worker owns this record. Manual, connectivity and storage
 /// pauses must never be released merely because another game stopped.
 #[derive(Default)]
@@ -903,6 +928,7 @@ pub(crate) struct WorkerThrottle {
     pub(crate) owns_pause: bool,
     pub(crate) priority: bool,
     resume_override: bool,
+    resume_scope: GameplayResumeScope,
     pause_origin: Option<PauseOrigin>,
     // The actual worker, not just an AppId or observed paused bit, owns this grant.
     // Its action changes to wake only after the matching one-shot request is accepted.
@@ -979,6 +1005,16 @@ impl WorkerThrottle {
     pub(crate) fn sleep_policy_allows(&mut self, playing: bool, per_game: GameplayThrottleOverride) -> bool {
         let ctx = self.context(playing, per_game);
         evaluate_active_throttle(&ctx).defer_reason().is_none()
+    }
+
+    /// Reconcile before an authenticated manual action and before any
+    /// policy refresh. This worker's explicit continue cannot follow a new
+    /// game or launch generation. Do not clear User, NetworkLost or Sleep.
+    pub(crate) fn observe_gameplay(&mut self, scope: GameplayResumeScope) {
+        if !self.resume_scope.same(&scope) {
+            self.resume_override = false;
+            self.resume_scope = scope;
+        }
     }
 
     pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
@@ -4291,6 +4327,92 @@ mod throttle_tests {
         let _ = worker.context(false, GameplayThrottleOverride::UseGlobal);
         assert!(!evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::NeverAllow)).is_allowed());
         assert!(evaluate_throttle(&policy, &worker.context(true, GameplayThrottleOverride::AlwaysAllow)).is_allowed());
+    }
+
+    #[test]
+    fn w53_gameplay_resume_override_retires_on_overlapping_game_rotation() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::AtomicBool;
+        use GameplayThrottleOverride::{NeverAllow, UseGlobal};
+        let a = 101u32;
+        let b = 102u32;
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            limit_bandwidth: true, limit_kib_per_sec: 512, ..Default::default()
+        };
+        let mut games = HashSet::from([a]);
+        let mut launches = HashMap::from([(a, Arc::new(AtomicBool::new(false)))]);
+        let p = depot::Progress::default();
+        let mut worker = WorkerThrottle::default();
+        let tick = |worker: &mut WorkerThrottle, playing: Option<AppId>,
+            games: &HashSet<AppId>, launches: &HashMap<AppId, Arc<AtomicBool>>, online, network| {
+            worker.observe_gameplay(GameplayResumeScope::capture(playing, games, launches));
+            let active = playing.is_some() || !games.is_empty();
+            let paused = p.paused.load(Ordering::Acquire);
+            let ctx = worker.context(active, if active { NeverAllow } else { UseGlobal });
+            let decision = apply_throttle_to_progress(&p, &policy, &ctx);
+            worker.transition(decision, paused, network, online)
+        };
+
+        assert!(!tick(&mut worker, Some(a), &games, &launches, true, false));
+        assert!(worker.owns_pause && p.paused.load(Ordering::Acquire));
+        // Validated continuation of this worker, with a successful storage check.
+        worker.manual(true, true);
+        p.paused.store(false, Ordering::Release);
+        for _ in 0..2 {
+            assert!(!tick(&mut worker, Some(a), &games, &launches, true, false));
+            assert!(!p.paused.load(Ordering::Acquire)); // duplicate START does not revoke
+        }
+        assert_eq!(p.limit_kbps.load(Ordering::Acquire), 512);
+        games.insert(b);
+        launches.insert(b, Arc::new(AtomicBool::new(false)));
+        assert!(!tick(&mut worker, Some(b), &games, &launches, true, false));
+        assert!(worker.owns_pause && p.paused.load(Ordering::Acquire));
+        assert_eq!(worker.pause_origin(), Some(PauseOrigin::InGame));
+        games.remove(&a);
+        launches.remove(&a);
+        assert!(!tick(&mut worker, Some(b), &games, &launches, true, false));
+        assert!(p.paused.load(Ordering::Acquire));
+
+        // Same AppId, newly observed launch worker. No moment of empty game set.
+        worker.manual(true, true);
+        p.paused.store(false, Ordering::Release);
+        assert!(!tick(&mut worker, Some(b), &games, &launches, true, false));
+        assert!(!p.paused.load(Ordering::Acquire));
+        launches.insert(b, Arc::new(AtomicBool::new(false)));
+        assert!(!tick(&mut worker, Some(b), &games, &launches, true, false));
+        assert!(worker.owns_pause && p.paused.load(Ordering::Acquire));
+
+        games.clear();
+        launches.clear();
+        assert!(!tick(&mut worker, None, &games, &launches, false, false));
+        assert_eq!(worker.pause_origin(), Some(PauseOrigin::NetworkLost));
+        assert!(p.paused.load(Ordering::Acquire));
+        // Returning online only proposes resume; the existing actor gate must
+        // revalidate the target and still owns the paused bit.
+        assert!(tick(&mut worker, None, &games, &launches, true, true));
+        assert!(p.paused.load(Ordering::Acquire));
+
+        // Unqualified resume (e.g. failed target/storage check) cannot grant
+        // the new session an override or release an already paused worker.
+        games.insert(b);
+        launches.insert(b, Arc::new(AtomicBool::new(false)));
+        worker.observe_gameplay(GameplayResumeScope::capture(Some(b), &games, &launches));
+        worker.manual(true, false);
+        assert!(!tick(&mut worker, Some(b), &games, &launches, true, false));
+        assert!(p.paused.load(Ordering::Acquire));
+        worker.manual(false, true);
+        games.clear();
+        assert!(!tick(&mut worker, None, &games, &launches, true, false));
+        assert_eq!(worker.pause_origin(), Some(PauseOrigin::User));
+
+        // A separate job cannot inherit that worker's manual override.
+        let mut replacement = WorkerThrottle::default();
+        assert!(!evaluate_throttle(&policy, &replacement.context(true, NeverAllow)).is_allowed());
+        // Explicit foreground/manual-priority jobs keep their ordinary policy.
+        replacement.priority = true;
+        replacement.observe_gameplay(GameplayResumeScope::capture(Some(b), &HashSet::from([b]), &launches));
+        assert!(evaluate_throttle(&policy, &replacement.context(true, NeverAllow)).is_allowed());
     }
 
     #[test]

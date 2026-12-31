@@ -128,12 +128,17 @@ struct OfferRows {
     pending: std::collections::BTreeMap<model::AppId, PublishedOffer>,
     // Preserve the existing producer's same-release duplicate suppression.
     admitted: std::collections::BTreeMap<model::AppId, Option<Release>>,
+    // Linearization witness: a confirmed priority edit invalidates a
+    // previously sorted, but not yet admitted, pass.
+    rank_epoch: u64,
 }
 
 struct PublishedOffer {
     owner: SteamId,
     epoch: u64,
     release: Option<Release>,
+    // This is a sort witness for the current, not-yet-admitted publication.
+    high_priority: bool,
     publication: std::sync::Arc<()>,
     // Only the actor's retained candidate owns the timer. The UI cannot keep it alive.
     booking: Weak<Booking>,
@@ -179,16 +184,39 @@ impl AutomaticUpdateBook {
     /// UI owner. Same release/ticket keeps the original installation selection.
     pub fn publish(&mut self, owner: SteamId, epoch: u64, app: model::AppId,
         release: Option<Release>) -> Option<AutomaticUpdateIntent> {
+        self.publish_prioritized(owner, epoch, app, release, false)
+    }
+
+    pub fn publish_prioritized(&mut self, owner: SteamId, epoch: u64, app: model::AppId,
+        release: Option<Release>, high_priority: bool) -> Option<AutomaticUpdateIntent> {
         if owner == 0 || epoch == 0 || app == 0 { return None; }
         let mut rows = self.0.lock().ok()?;
         if rows.admitted.get(&app) == Some(&release) || rows.pending.get(&app)
             .is_some_and(|r| r.owner == owner && r.epoch == epoch && r.release == release) { return None; }
         let publication = std::sync::Arc::new(());
         rows.admitted.remove(&app);
-        rows.pending.insert(app, PublishedOffer { owner, epoch, release, publication: publication.clone(), booking: Weak::new() });
+        rows.pending.insert(app, PublishedOffer { owner, epoch, release, high_priority,
+            publication: publication.clone(), booking: Weak::new() });
         Some(AutomaticUpdateIntent(std::sync::Arc::new(OfferHandle {
             rows: std::sync::Arc::downgrade(&self.0), app, publication,
         }), None))
+    }
+
+    /// A verified edit updates the existing publication in place. The caller
+    /// must witness this exact current release, not just an AppId or a build
+    /// number. No new token, timer, write or admitted queue authority is made.
+    pub fn refresh_priority(&mut self, owner: SteamId, epoch: u64, app: model::AppId,
+        high: bool, current_release: impl FnOnce(&Release) -> bool) -> bool {
+        if owner == 0 || epoch == 0 || app == 0 { return false; }
+        let Ok(mut rows) = self.0.lock() else { return false; };
+        let Some(row) = rows.pending.get(&app) else { return false; };
+        if (row.owner, row.epoch) != (owner, epoch)
+            || !row.release.as_ref().is_some_and(current_release) { return false; }
+        if row.high_priority == high { return true; }
+        let Some(next) = rows.rank_epoch.checked_add(1) else { return false; };
+        rows.pending.get_mut(&app).unwrap().high_priority = high;
+        rows.rank_epoch = next;
+        true
     }
 
     fn booked(&self, owner: SteamId, epoch: u64, app: model::AppId, library: &Path, release: &Release,
@@ -279,9 +307,15 @@ impl AutomaticUpdateIntent {
     /// If a schedule/QA/storage gate fails, the *same* offer remains pending.
     pub(crate) fn admit(&self, scope: AdmissionScope, app: model::AppId, release: Option<&Release>,
         write: impl FnOnce() -> bool) -> bool {
+        self.admit_ranked(scope, app, release, None, write)
+    }
+
+    pub(crate) fn admit_ranked(&self, scope: AdmissionScope, app: model::AppId, release: Option<&Release>,
+        rank_epoch: Option<u64>, write: impl FnOnce() -> bool) -> bool {
         let Some(rows) = self.0.rows.upgrade() else { return false; };
         let Ok(mut rows) = rows.lock() else { return false; };
-        if !self.valid(&rows, scope, app, release) || !write() { return false; }
+        if rank_epoch.is_some_and(|epoch| epoch != rows.rank_epoch)
+            || !self.valid(&rows, scope, app, release) || !write() { return false; }
         if let Some(row) = rows.pending.remove(&app) { rows.admitted.insert(app, row.release); }
         true
     }
@@ -294,12 +328,51 @@ pub(crate) struct DeferredAutomatic {
     pub intent: AutomaticUpdateIntent,
     pub request: InstallRequest,
     pub release: Release,
+    pub(crate) rank_epoch: Option<u64>,
     booking: Option<Arc<Booking>>,
+}
+
+/// Stable admission order of *only* the uncommitted candidates. Remember
+/// their discovery positions so a blocked retry can restore original order
+/// even after priority is demoted; an already admitted queue is never sorted.
+pub(crate) fn deferred_admission_order(pending: std::collections::VecDeque<DeferredAutomatic>)
+    -> Vec<(usize, DeferredAutomatic)> {
+    let mut rows: Vec<_> = pending.into_iter().enumerate().map(|(order, row)| (order, false, row)).collect();
+    // Snapshot each live producer's entire cohort under one lock. Do not
+    // mix rankings read on opposite sides of a concurrent confirmed edit.
+    let mut books: Vec<(Arc<std::sync::Mutex<OfferRows>>, Vec<usize>)> = Vec::new();
+    for (index, (_, _, row)) in rows.iter_mut().enumerate() {
+        row.rank_epoch = None;
+        let Some(book) = row.intent.0.rows.upgrade() else { continue; };
+        if let Some((_, indices)) = books.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &book)) {
+            indices.push(index);
+        } else {
+            books.push((book, vec![index]));
+        }
+    }
+    for (book, indices) in books {
+        let Ok(book) = book.lock() else { continue; };
+        for index in indices {
+            let (_, high, row) = &mut rows[index];
+            if row.intent.valid(&book, row.scope, row.request.app_id, Some(&row.release)) {
+                row.rank_epoch = Some(book.rank_epoch);
+                *high = book.pending[&row.request.app_id].high_priority;
+            }
+        }
+    }
+    rows.sort_by_key(|(order, high, _)| (!*high, *order));
+    rows.into_iter().map(|(order, _, row)| (order, row)).collect()
+}
+
+pub(crate) fn restore_deferred_order(mut remaining: Vec<(usize, DeferredAutomatic)>)
+    -> std::collections::VecDeque<DeferredAutomatic> {
+    remaining.sort_by_key(|(order, _)| *order);
+    remaining.into_iter().map(|(_, row)| row).collect()
 }
 
 impl DeferredAutomatic {
     pub(crate) fn new(scope: AdmissionScope, intent: AutomaticUpdateIntent, request: InstallRequest, release: Release) -> Self {
-        Self { scope, intent, request, release, booking: None }
+        Self { scope, intent, request, release, rank_epoch: None, booking: None }
     }
 
     pub(crate) fn deadline(&self) -> Option<std::time::SystemTime> {
@@ -690,6 +763,76 @@ mod tests {
         assert!(resumed.arm((&window, 8), now, clock));
         book.retain_pending(|_, _, _| false); // offline/revoked, actor need not have polled
         assert_eq!(read(&book, app, path, &new, 8), None);
+    }
+
+    #[test]
+    fn w53_deferred_auto_same_offer_priority_refresh_before_window_admission() {
+        let scope = AdmissionScope { owner: 12, login_epoch: 4, generation: 9 };
+        let release = Release { branch: "public".into(), build_id: 77 };
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let mut book = AutomaticUpdateBook::default();
+        let mut pending = std::collections::VecDeque::new();
+        // 21:50 discovery: A, B, C share priority, each with its own copy.
+        for (app, library) in [(41, "A"), (42, "B"), (43, "C")] {
+            let intent = book.publish_prioritized(scope.owner, scope.login_epoch, app,
+                Some(release.clone()), false).unwrap();
+            let mut req = native_request();
+            req.app_id = app;
+            req.library = library.into();
+            pending.push_back(DeferredAutomatic::new(scope, intent, req, release.clone()));
+        }
+        let original_b = pending[1].intent.clone();
+        let ids = |rows: &[(usize, DeferredAutomatic)]| rows.iter().map(|(_, row)| row.request.app_id).collect::<Vec<_>>();
+        let initial = deferred_admission_order(pending);
+        assert_eq!(ids(&initial), vec![41, 42, 43]);
+        let pending = restore_deferred_order(initial);
+        // 21:59: wrong owner/epoch/release cannot edit B. Same publication does.
+        assert!(!book.refresh_priority(13, 4, 42, true, |_| true));
+        assert!(!book.refresh_priority(12, 5, 42, true, |_| true));
+        assert!(!book.refresh_priority(12, 4, 42, true, |r| r.build_id == 78));
+        assert!(book.refresh_priority(12, 4, 42, true, |r| r == &release));
+        assert!(book.publish_prioritized(12, 4, 42, Some(release.clone()), true).is_none());
+        let ordered = deferred_admission_order(pending);
+        assert_eq!(ids(&ordered), vec![42, 41, 43]);
+        assert!(ordered[0].1.intent.same(&original_b));
+        assert_eq!(ordered[0].1.request.library, PathBuf::from("B"));
+
+        let mut admitted = vec![99]; // a worker/admitted queue is already ahead
+        for (_, row) in &ordered {
+            assert!(admit(&policy, || clock(21,59), || row.intent.admit_ranked(scope, row.request.app_id,
+                Some(&row.release), row.rank_epoch, || { admitted.push(row.request.app_id); true })).is_none());
+        }
+        assert_eq!(admitted, vec![99]); // closed window never admits
+        let stale_rank = ordered[0].1.rank_epoch;
+        assert!(stale_rank.is_some());
+        let pending = restore_deferred_order(ordered);
+        assert!(book.refresh_priority(12, 4, 42, false, |r| r == &release));
+        // A save after sorting cannot silently admit the old highest candidate.
+        assert!(!original_b.admit_ranked(scope, 42, Some(&release), stale_rank, || panic!("obsolete rank")));
+        let tied = deferred_admission_order(pending);
+        assert_eq!(ids(&tied), vec![41, 42, 43]); // original discovery order returns
+        assert!(book.refresh_priority(12, 4, 42, true, |r| r == &release));
+        let opening = deferred_admission_order(restore_deferred_order(tied));
+        assert_eq!(ids(&opening), vec![42, 41, 43]);
+        // 22:00: same helper consumed by the actor, under the original
+        // window and offer-admission gates. Existing work remains ahead.
+        for (_, row) in opening {
+            assert!(row.rank_epoch.is_some());
+            assert_eq!(admit(&policy, || clock(22,0), || row.intent.admit_ranked(scope, row.request.app_id,
+                Some(&row.release), row.rank_epoch, || { admitted.push(row.request.app_id); true })), Some(true));
+        }
+        assert_eq!(admitted, vec![99, 42, 41, 43]);
+        assert!(!book.refresh_priority(12, 4, 42, false, |_| true));
+        assert!(!original_b.current(scope, 42, Some(&release)));
+
+        let next_release = Release { build_id: 78, ..release.clone() };
+        let old = book.publish(12, 4, 42, Some(next_release.clone())).unwrap();
+        book.revoke(42);
+        assert!(!book.refresh_priority(12, 4, 42, true, |_| true));
+        let new = book.publish(12, 4, 42, Some(next_release.clone())).unwrap();
+        assert!(!old.same(&new) && !old.current(scope, 42, Some(&next_release)));
+        assert!(new.current(scope, 42, Some(&next_release)));
+        assert!(!old.admit(scope, 42, Some(&next_release), || panic!("revoked offer")));
     }
 
     #[test]

@@ -14145,6 +14145,8 @@ async fn online(
                 Some(Command::ResumeDownload { app_id }) => {
                     if st.active.as_ref().is_some_and(|(id, _)| *id == app_id) {
                         let playing = st.download_gameplay();
+                        let scope = st.gameplay_resume_scope();
+                        st.throttle.observe_gameplay(scope);
                         st.throttle.manual(true, playing);
                         st.resume_download(app_id, sink);
                     }
@@ -15278,9 +15280,8 @@ async fn online(
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     LaunchUpdate::TransferGameStarted => {
                         if st.running.contains_key(&app_id) {
-                            if st.download_games.insert(app_id) {
-                                st.refresh_active_throttle(sink);
-                            }
+                            st.download_games.insert(app_id);
+                            st.refresh_active_throttle(sink);
                             sink(Event::GameStarted { app_id });
                         }
                         continue;
@@ -15301,7 +15302,8 @@ async fn online(
                                     .is_some_and(|gate| gate.normal_exit_ready(app_id, st.playing));
                                 let Some(ticket) = st.stop_reviews.observe_start(st.me, st.launch_epoch, app_id,
                                     st.stop_flags.get(&app_id), eligible) else { continue; };
-                                if st.download_games.insert(app_id) { st.refresh_active_throttle(sink); }
+                                st.download_games.insert(app_id);
+                                st.refresh_active_throttle(sink);
                                 sink(event);
                                 if let Some(ticket) = ticket { sink(Event::StopReviewReady { ticket }); }
                             } else {
@@ -15589,6 +15591,8 @@ async fn online(
                     sink(st.steam_exit.offer(app_id, st.cloud_turn, st.generation, owner));
                 }
                 // The final unlock can land between the last overlay poll and exit.
+                // Retire the notification epoch even without a final online list.
+                achievement_reads.retire(app_id);
                 // Refresh only games observed in this login, in their last requested language.
                 if st.link == Link::Online && st.me != 0 && let Some(language) = achievement_reads.language(app_id) {
                     let reply = achievement_reads.begin(app_id, &language, false, sink);
@@ -16593,6 +16597,10 @@ impl Online {
         self.playing.is_some() || !self.download_games.is_empty()
     }
 
+    fn gameplay_resume_scope(&self) -> crate::download::GameplayResumeScope {
+        crate::download::GameplayResumeScope::capture(self.playing, &self.download_games, &self.stop_flags)
+    }
+
     // Only platforms publishing the authoritative job identity may act on a sleep
     // envelope. Never synthesize a job from an AppId or a manual pause command.
     fn sleep_worker(&self) -> Option<(AppId, u64)> {
@@ -16625,6 +16633,7 @@ impl Online {
         let Some(req) = &self.active_req else { return; };
         let online = self.link == Link::Online;
         let playing = self.download_gameplay();
+        let gameplay_scope = self.gameplay_resume_scope();
         let req_app = req.app_id;
         let target = req.target.as_ref();
         let changed = request.consume(self.me, self.launch_epoch, self.held.worker(),
@@ -16634,7 +16643,9 @@ impl Online {
                     .and_then(|t| t.check(app)))
             }, |storage, paused| {
                 self.held.manual_control(app, true);
-                self.throttle.manual(resume, playing);
+                self.throttle.observe_gameplay(gameplay_scope);
+                // A refused storage check does not acquire a gameplay bypass.
+                self.throttle.manual(resume, playing && storage.as_ref().is_none_or(|check| check.is_ok()));
                 if !resume {
                     self.auto_paused = false;
                     paused.store(true, Release);
@@ -16672,6 +16683,8 @@ impl Online {
     }
 
     fn refresh_active_throttle(&mut self, sink: &Sink) {
+        let gameplay_scope = self.gameplay_resume_scope();
+        self.throttle.observe_gameplay(gameplay_scope);
         let (playing, per_game) = crate::download::playing_gameplay_throttle(self.playing, &self.download_games);
         let Some((id, p)) = &self.active else { return };
         let (id, p) = (*id, p.clone());
@@ -17171,11 +17184,11 @@ impl Online {
     // candidate remains unpinned in the caller, outside the durable queue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn enqueue_automatic_now(&mut self, request: &mut Option<crate::download::InstallRequest>,
-        intent: &crate::download::AutomaticUpdateIntent, storage: &SharedStorageJobs) -> bool {
+        intent: &crate::download::AutomaticUpdateIntent, rank_epoch: Option<u64>, storage: &SharedStorageJobs) -> bool {
         let Some(req) = request.as_ref() else { return false; };
         let id = req.app_id;
         let release = self.held.release(req, self.apps.get(&id));
-        intent.admit(self.automatic_scope(), id, release.as_ref(), || crate::download::with_automatic_admission(|| {
+        intent.admit_ranked(self.automatic_scope(), id, release.as_ref(), rank_epoch, || crate::download::with_automatic_admission(|| {
             if !self.automatic_owner_live() || !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) {
                 return false;
             }
@@ -17214,7 +17227,7 @@ impl Online {
             !policy.auto_updates_enabled || policy.allowed_window != Some(w)
         }) { return; }
         let mut request = Some(req);
-        if prepare_only.is_none() && self.enqueue_automatic_now(&mut request, &intent, storage) {
+        if prepare_only.is_none() && self.enqueue_automatic_now(&mut request, &intent, None, storage) {
             self.deferred_automatic.retain(|entry| entry.request.app_id != id);
             self.pump(sink, done);
             self.save_downloads(sink);
@@ -17248,15 +17261,17 @@ impl Online {
     fn retry_deferred_automatic(&mut self, storage: &SharedStorageJobs,
         sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         let scope = self.automatic_scope();
-        let pending = std::mem::take(&mut self.deferred_automatic);
+        use crate::download::schedule::{deferred_admission_order, restore_deferred_order};
+        let pending = deferred_admission_order(std::mem::take(&mut self.deferred_automatic));
+        let mut remaining = Vec::new();
         let mut admitted = false;
-        for mut entry in pending {
+        for (order, mut entry) in pending {
             let id = entry.request.app_id;
             if entry.scope != scope || scope.owner == 0 || self.automatic_in_queue(id)
                 || !entry.intent.current(scope, id, Some(&entry.release)) { continue; }
             if !self.automatic_owner_live() || !self.apps_fresh || !self.held.catalog_ready {
                 entry.unplan();
-                self.deferred_automatic.push_back(entry);
+                remaining.push((order, entry));
                 continue;
             }
             let latest = self.held.release(&entry.request, self.apps.get(&id));
@@ -17265,23 +17280,31 @@ impl Online {
             }
             if !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) || storage_busy(storage, id) {
                 entry.unplan();
-                self.deferred_automatic.push_back(entry);
+                remaining.push((order, entry));
                 continue;
             }
             if entry.arm_current() {
-                self.deferred_automatic.push_back(entry);
+                remaining.push((order, entry));
                 continue;
             }
             // A timer only wakes the existing path. The final admission under
             // the live policy lock still checks the original request and intent.
+            // The exact rank snapshot also fences a priority edit between
+            // sorting and the last pin/queue write. A rejected pass retains
+            // this candidate for its next ordinary wake in discovery order.
+            let Some(epoch) = entry.rank_epoch else {
+                remaining.push((order, entry));
+                continue;
+            };
             let mut request = Some(entry.request);
-            if self.enqueue_automatic_now(&mut request, &entry.intent, storage) {
+            if self.enqueue_automatic_now(&mut request, &entry.intent, Some(epoch), storage) {
                 admitted = true;
             } else if let Some(request) = request {
                 entry.request = request;
-                self.deferred_automatic.push_back(entry);
+                remaining.push((order, entry));
             }
         }
+        self.deferred_automatic = restore_deferred_order(remaining);
         if admitted {
             self.pump(sink, done);
             self.save_downloads(sink);
