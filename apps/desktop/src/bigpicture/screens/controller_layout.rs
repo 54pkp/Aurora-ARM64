@@ -9368,10 +9368,14 @@ fn draw_steam_choose_config(
             );
             if search_transition { status = Status::Loading; }
             let can_query = online && read_allowed && status != Status::Loading;
+            let tail = remote_page.as_ref().and_then(|p| community_browse::CommunityTail::from_page(p, status, first));
+            let continuation = matches!(tail, Some(community_browse::CommunityTail::Waiting | community_browse::CommunityTail::Retry));
+            let can_query_head = can_query && !continuation;
             let first_label = if status == Status::Failed { t!("Retry") } else { t!("Refresh") };
             let status_note = if !online {
                 if f.app.state.online() { t!("Unavailable") } else { t!("Sign in and go online to browse Community Layouts.") }
             }
+                else if continuation { t!("Community Layouts") }
                 else { match status {
                     Status::Idle => t!("Community Layouts"),
                     Status::Loading => t!("Loading…"),
@@ -9396,10 +9400,10 @@ fn draw_steam_choose_config(
             cards.push((sort_label.to_owned(), String::new(), None, false, sort_focused));
             y = sort_rect.bottom() + card_gap;
             // Explicit refresh/retry and continuation only; no paint-driven retry.
-            let info = if can_query { first_label } else { status_note };
+            let info = if can_query_head { first_label } else { status_note };
             let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, info, status_note, None);
             let qid = Id::unique(("bp-community-query", scope.owner, id, picker.epoch, revision));
-            let focused = if can_query && !editing && !search_transition {
+            let focused = if can_query_head && !editing && !search_transition {
                 let hit = bp.focus.item(ui, qid, rr, hit_clip, Place::Page);
                 if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
                 if can_activate && hit.activated && hit_clip.contains_rect(rr) { query_remote = Some(first); }
@@ -9447,17 +9451,38 @@ fn draw_steam_choose_config(
                     cards.push((title,note,None,false,focused));
                     y = rr.bottom() + card_gap;
                 }
-                if page.more && status != Status::Loading && status != Status::Failed {
-                    let label = t!("Load more");
-                    let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, label, "", None);
-                    let rid = Id::unique(("bp-community-next", scope.owner, id, picker.epoch, revision));
-                    let focused = if can_query && !editing && !search_transition {
-                        let hit = bp.focus.item(ui, rid, rr, hit_clip, Place::Page);
-                        if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
-                        if can_activate && hit.activated && hit_clip.contains_rect(rr) { query_remote = Some(false); }
+                if let Some(tail) = tail {
+                    let (label, note) = tail.copy();
+                    let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, label, note, None);
+                    // Keep the D-pad stop through Waiting and Retry, while binding
+                    // input to the exact armed tail painted on the preceding frame.
+                    let rid = Id::unique(("bp-community-next", scope.owner, id, scope.opened, picker.epoch, revision));
+                    let focused = if !editing && !search_transition {
+                        let available = can_query && ready && !toggle_all && picker.choose_tab == active_tab
+                            && tail.actionable() && hit_clip.contains_rect(rr);
+                        let clip = if tail.actionable() { hit_clip } else { Rect::NOTHING };
+                        let hit = bp.focus.item(ui, rid, rr, clip, Place::Page);
+                        if hit.focused {
+                            bp.focus.hide_ring();
+                            selectable_card_focus |= available;
+                        }
+                        if let Some(live) = picker.live_community.as_mut() {
+                            if live.tail_changed(ui, rid, tail) && continuation && hit.focused && read_allowed && ready {
+                                let scroll = bp.scroller("page");
+                                if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, rr, hit_clip) {
+                                    scroll.reveal(start, end, hit_clip.height(), 4.0 * cs);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            if live.tail_activation(ui, f, rid, rr, tail, available,
+                                can_activate && !bp.focus.moved, &hit)
+                            {
+                                query_remote = Some(false);
+                            }
+                        }
                         hit.focused
                     } else { false };
-                    cards.push((label.to_owned(),String::new(),None,false,focused));
+                    cards.push((label.to_owned(), note.to_owned(), None, false, focused));
                     y = rr.bottom() + card_gap;
                 }
             }
@@ -15525,6 +15550,9 @@ mod tests {
             saved: BindingChoice,
             evidence: ChooserEvidence,
             review_width: f32,
+            chooser_width: f32,
+            chooser_height: f32,
+            chooser_offset: f32,
             visible_galleys: Vec<(String, bool, Rect)>,
             textures: crate::test_textures::FrameTextures,
         }
@@ -15622,7 +15650,8 @@ mod tests {
                 let _ = picker.sync_device_roster(1, Some(roster(&d)));
                 picker.catalog_search.set_query(TERMS.into());
                 Self { ctx, app, bp, commands, scale, device: d, saved: BindingChoice::Auto,
-                    evidence: ChooserEvidence::default(), review_width: 2048.0, visible_galleys: Vec::new(),
+                    evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
+                    chooser_height: 0.0, chooser_offset: 0.0, visible_galleys: Vec::new(),
                     textures: crate::test_textures::FrameTextures::default() }
             }
             fn owner(&self) -> model::SteamId { self.app.state.steam_id }
@@ -15632,10 +15661,11 @@ mod tests {
                 labels
             }
             fn paint_frame(&mut self, edges: Edges) -> Vec<String> {
-                let Self { ctx, app, bp, scale, device, saved, evidence, review_width, visible_galleys: drawn, textures, .. } = self;
+                let Self { ctx, app, bp, scale, device, saved, evidence, review_width, chooser_width,
+                    chooser_height, chooser_offset, visible_galleys: drawn, textures, .. } = self;
                 // Wide enough that the Auto cap, if present, exceeds all
                 // three multipliers; exercise the requested logical scales.
-                let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { 2048.0 };
+                let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { *chooser_width };
                 let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1152.0));
                 let now = 5.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
@@ -15649,9 +15679,11 @@ mod tests {
                     let mut picker = std::mem::take(&mut bp.settings.layout);
                     match picker.view {
                         View::Templates => {
-                            assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
-                            draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME, 32.0,
-                                true, saved, evidence, Some(device.clone()));
+                            if *chooser_width == 2048.0 {
+                                assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
+                            }
+                            *chooser_height = draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME,
+                                32.0 - *chooser_offset, true, saved, evidence, Some(device.clone()));
                         }
                         View::CachedCommunity if picker.remote_review.is_some() => {
                             let mut y = 64.0;
@@ -15705,6 +15737,24 @@ mod tests {
                 }, |settings, ctx| settings.on_event(&event, ctx)).expect("real Settings event reducer");
                 assert!(actions.is_empty());
             }
+            fn sees_visible(&self, label: &str) -> bool {
+                self.visible_galleys.iter().any(|(text, cut, _)| !cut && text == label)
+            }
+
+            fn next_query(&mut self, expected: &client::CommunityCursor, original_visit: &std::sync::Weak<()>)
+                -> client::LayoutRequest
+            {
+                let client::Command::QueryControllerLayoutsScoped { key, cursor: Some(cursor),
+                    owner, epoch, visit, query } = self.commands.try_recv().expect("one scoped continuation")
+                    else { panic!("not a continuation") };
+                assert_eq!((owner, epoch, key.account, key.app_id), (self.owner(), LOGIN, 91, GAME));
+                assert_eq!(query, client::CommunityQuery::new(TERMS, client::CommunitySort::Votes));
+                assert!(visit.ptr_eq(original_visit) && visit.upgrade().is_some());
+                assert_eq!(format!("{cursor:?}"), format!("{expected:?}"), "opaque cursor is unchanged");
+                assert!(self.commands.try_recv().is_err(), "one request only");
+                key
+            }
+
             fn remote_card(&self, row: &client::CommunityLayout) -> Id {
                 let p = &self.bp.settings.layout;
                 Id::unique(("bp-community-metadata", self.owner(), GAME, p.epoch, p.catalog_search.revision,
@@ -15869,6 +15919,89 @@ mod tests {
                     assert!(matches!(r.bp.settings.layout.view, View::CachedCommunity), "expected the read-only descriptor view");
                     assert!(sees(&r.frame(Edges::default()), "controller_ps5"));
                     assert!(r.commands.try_recv().is_err(), "no download, apply or other actual command");
+
+                    // A detached client provides synthetic receipts; real
+                    // chooser, focus, broker, cursor and Settings reducer
+                    // carry exactly one continuation across multiple frames.
+                    {
+                        let mut tail = Replay::new(scale);
+                        tail.chooser_width = if scale == 1.5 { 680.0 } else { 2048.0 };
+                        if scale == 1.0 || scale == 1.5 {
+                            use crate::bigpicture::system::{accessibility::AccessibilityConfig,
+                                display_ergonomics::ViewScalePreference};
+                            tail.bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                                ui_view_scale: Some(ViewScalePreference::Manual(scale)),
+                                ..Default::default()
+                            });
+                        }
+                        tail.frame(Edges::default());
+                        let (key, visit) = tail.query(client::CommunitySort::Votes);
+                        let query = client::CommunityQuery::new(TERMS, client::CommunitySort::Votes);
+                        let cursor = client::CommunityCursor::m35k_desktop_fixture_next(GAME, query).unwrap();
+                        let rows = (0..30).map(|n| remote_row(
+                            71000 + n, &format!("M35K fixture row {n:02}"), "controller_xboxone"))
+                            .collect::<Vec<_>>();
+                        let last_original = rows.last().unwrap().clone();
+                        tail.page_result(key, Ok(client::CommunityPage { items: rows, next: Some(cursor.clone()) }));
+                        tail.frame(Edges::default());
+                        assert!(tail.sees_visible("M35K fixture row 00"));
+                        assert!(!tail.sees_visible(t!("Load more")), "first and last rows must not share a viewport");
+                        tail.chooser_offset = (tail.chooser_height - 1152.0).max(0.0) + 32.0;
+                        tail.frame(Edges::default());
+                        tail.frame(Edges::default());
+                        assert!(!tail.sees_visible("M35K fixture row 00"));
+                        assert!(tail.sees_visible(t!("Load more")));
+                        let id = {
+                            let p = &tail.bp.settings.layout;
+                            Id::unique(("bp-community-next", tail.owner(), GAME, tail.bp.page_since.to_bits(),
+                                p.epoch, p.catalog_search.revision))
+                        };
+                        let more = tail.ctx.read_response(id).unwrap().interact_rect.center();
+                        tail.bp.focus.current = Some(id);
+                        tail.frame(Edges { confirm: true, ..Default::default() });
+                        let failed_key = tail.next_query(&cursor, &visit);
+                        assert_ne!(failed_key, key);
+                        tail.frame(Edges::default());
+                        assert!(tail.sees_visible(t!("Loading…")));
+                        assert_eq!(tail.bp.focus.current, Some(id), "waiting holds the same logical stop");
+                        tail.frame(Edges { confirm: true, ..Default::default() });
+                        assert!(tail.commands.try_recv().is_err(), "pressing A while waiting is inert");
+                        tail.frame(touch(more, true));
+                        tail.page_result(failed_key, Err("offline fixture continuation failure".into()));
+                        tail.frame(Edges::default());
+                        assert!(tail.sees_visible(t!("Retry")));
+                        assert_eq!(tail.bp.focus.current, Some(id), "failure holds the same logical stop");
+                        tail.frame(touch(more, false));
+                        assert!(tail.commands.try_recv().is_err(), "a contact that crossed waiting into retry is retired");
+                        let retry = tail.ctx.read_response(id).unwrap().interact_rect.center();
+                        tail.frame(touch(retry, true));
+                        assert!(tail.commands.try_recv().is_err(), "fresh down is not an action until release");
+                        tail.frame(touch(retry, false));
+                        let retried_key = tail.next_query(&cursor, &visit);
+                        assert_ne!(retried_key, failed_key);
+
+                        tail.page(failed_key, remote_row(71066, "M35K late failed page", "controller_xboxone"));
+                        let waiting = tail.frame(Edges::default());
+                        assert!(tail.sees_visible(t!("Loading…")) && !sees(&waiting, "M35K late failed page"));
+                        tail.page_result(retried_key, Ok(client::CommunityPage {
+                            items: vec![last_original, remote_row(71030, "M35K appended row", "controller_xboxone")],
+                            next: None,
+                        }));
+                        tail.frame(Edges::default());
+                        tail.chooser_offset = (tail.chooser_height - 1152.0).max(0.0) + 32.0;
+                        tail.frame(Edges::default());
+                        assert!(tail.sees_visible("M35K appended row") && tail.sees_visible(t!("No more layouts")));
+                        let line = |name: &str| tail.visible_galleys.iter()
+                            .filter_map(|(text, cut, rect)| (!cut && text == name).then_some(rect.top()))
+                            .collect::<Vec<_>>();
+                        let old = line("M35K fixture row 29");
+                        let new = line("M35K appended row");
+                        assert_eq!((old.len(), new.len()), (1, 1), "duplicate was not appended");
+                        assert!(old[0] < new[0], "old order is retained before the new row");
+                        assert!(!tail.sees_visible(t!("Retry")) && !tail.sees_visible(t!("Load more")));
+                        tail.frame(Edges { confirm: true, ..Default::default() });
+                        assert!(tail.commands.try_recv().is_err(), "completed tail is not an action");
+                    }
 
                     // Fresh chooser: empty/whitespace query and an all-incompatible
                     // complete page, followed by real compatibility toggle edges.
