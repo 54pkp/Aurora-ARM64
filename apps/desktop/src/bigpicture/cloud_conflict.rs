@@ -965,6 +965,9 @@ pub(crate) struct ReviewSession {
     origin: Option<client::LaunchScope>,
     watch: Option<ChoiceWatch>,
     hold_cancel: Option<std::time::Instant>,
+    // The timeout changes only the foreground affordance, never the actor
+    // outcome or the outstanding cancellation timestamp.
+    hold_cancel_back_ready: bool,
     hold_cancel_failed: bool,
     hold_cancel_rejected: bool,
     opened_frame: u64,
@@ -1009,7 +1012,8 @@ impl ReviewSession {
             focused: ConflictAction::Cancel,
             resolving: None,
             login_epoch: 0, origin: None, watch: None,
-            hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
+            hold_cancel: None, hold_cancel_back_ready: false,
+            hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
             last_presented_frame: None,
             last_input_scope: None,
@@ -1076,8 +1080,48 @@ impl ReviewSession {
         ConflictSummary::from_report(&self.report, self.drive)
     }
 
+    fn held_cancel_is_late(&self, now: std::time::Instant) -> bool {
+        self.hold_cancel.is_some_and(|sent|
+            now.saturating_duration_since(sent) >= std::time::Duration::from_secs(15))
+    }
+
+    fn held_cancel_background_ready(&self) -> bool {
+        self.watch.is_none() && self.hold_cancel.is_some() && self.hold_cancel_back_ready
+    }
+
+    fn observe_held_cancel_timeout(&mut self, state: &client::State, now: std::time::Instant, frame: u64) {
+        let ready = self.watch.is_none() && self.held_cancel_is_late(now)
+            && self.held_cancel_scope(state).is_some_and(|scope| state.cloud_hold_cancel_rejected != Some(scope));
+        if self.hold_cancel_back_ready != ready {
+            self.hold_cancel_back_ready = ready;
+            self.pending_source = None;
+            self.source_revision = self.source_revision.wrapping_add(1);
+            self.reset_focus();
+            // A new footer must not adopt an earlier A/down. A fresh owned
+            // physical Back may still leave this same foreground review.
+            self.last_confirm_frame = Some(frame);
+        }
+    }
+
+    fn request_original_held_cancel(&mut self, state: &mut client::State, now: std::time::Instant,
+        send: impl FnOnce(client::LaunchScope) -> bool) -> bool {
+        // A still-pending cancellation is never re-enqueued.
+        if self.hold_cancel.is_some() { return true; }
+        let Some(scope) = self.held_cancel_scope(state) else { return false; };
+        state.clear_cloud_hold_cancel_rejected(&scope);
+        self.hold_cancel_rejected = false;
+        let sent = send(scope);
+        self.hold_cancel_failed = !sent;
+        if sent {
+            self.hold_cancel = Some(now);
+            self.hold_cancel_back_ready = false;
+        }
+        true
+    }
+
     fn cancel_label(&self) -> &'static str {
-        if self.hold_cancel.is_some() { t!("Cancelling…") }
+        if self.held_cancel_background_ready() { t!("Back") }
+        else if self.hold_cancel.is_some() { t!("Cancelling…") }
         else if self.active_held_retry().is_some_and(HeldRefresh::clean) { t!("Cancel") }
         else if let Some(watch) = &self.watch {
             if watch.rejected_before_admission() && self.origin.is_none() { t!("Back to review") }
@@ -1305,7 +1349,7 @@ impl ReviewSession {
             self.owner, self.login_epoch, self.app_id, live_owner, live_epoch, page_visit))
             .with((self.held_launch.is_some(), self.origin, receipt, copy,
                 self.watch.is_some(), self.resolving.is_some(), self.hold_cancel.is_some(),
-                self.manual_retry.as_ref().map(|(read, _)| *read), active))
+                self.held_cancel_background_ready(), self.manual_retry.as_ref().map(|(read, _)| *read), active))
             .with(self.active_held_retry().map(|r| (r.request, r.pending(), r.clean())))
             .with(self.family_block.map(|b| match b {
                 crate::builtin::library::FamilyLaunchBlock::AllCopiesInUse => 1u8,
@@ -1523,7 +1567,8 @@ impl ReviewSession {
 
     fn control_enabled(&self, control: ReviewControl) -> bool {
         match control {
-            ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() => false,
+            ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() =>
+                self.held_cancel_background_ready(),
             ReviewControl::Action(ConflictAction::Cancel) if self.active_held_retry().is_some_and(HeldRefresh::clean) => true,
             ReviewControl::Action(ConflictAction::Cancel) if self.watch.is_some() =>
                 self.watch.as_ref().is_some_and(|w| w.close_only() || w.can_cancel()),
@@ -1754,6 +1799,29 @@ impl ReviewSession {
 
 }
 
+// A dismissal is a weak presentation tombstone for exactly one held
+// review. It grants no authority over the independently pending actor.
+#[derive(Clone)]
+struct BackgroundHeldCancel {
+    scope: client::LaunchScope,
+    review: std::sync::Weak<()>,
+}
+
+impl BackgroundHeldCancel {
+    fn matches(&self, scope: client::LaunchScope, report: &CloudReport) -> bool {
+        self.scope == scope && report.app_id == scope.app_id
+            && report.review.as_ref().is_some_and(|review|
+                self.review.ptr_eq(&Arc::downgrade(review)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundHeldReceipt {
+    Waiting,
+    Terminal,
+    Rejected,
+}
+
 /// Controller for Big Picture's Cloud Save Conflict Review modal.
 #[derive(Default)]
 pub(crate) struct ReviewModal {
@@ -1762,6 +1830,7 @@ pub(crate) struct ReviewModal {
     // pass, not a merely open modal or a previous AppID.
     initial_conflict_paint: Option<(u64, u64, crate::builtin::library::InitialCloudConflictKey)>,
     unavailable_hold: Option<client::LaunchScope>,
+    background_held_cancel: Option<BackgroundHeldCancel>,
     // Retiring a view does not consume its Library ticket. Remember stale
     // receipt identities weakly so that ticket cannot reopen on a new copy.
     retired_hold_copies: Vec<std::sync::Weak<()>>,
@@ -1798,6 +1867,68 @@ impl ReviewModal {
 
     pub(crate) fn close(&mut self) {
         self.session = None;
+    }
+
+    fn background_timed_out_cancel(&mut self, state: &client::State,
+        now: std::time::Instant, frame: u64) -> Option<ReviewSession> {
+        let session = self.session.as_ref()?;
+        if !session.held_cancel_background_ready() || !session.held_cancel_is_late(now) {
+            return None;
+        }
+        // Revalidate the still-owned review at dispatch. A timeout does not
+        // broaden the old token to a different receipt, login or turn.
+        let scope = session.held_cancel_scope(state)?;
+        if state.cloud_hold_cancel_rejected == Some(scope) { return None; }
+        let key = BackgroundHeldCancel { scope, review: Arc::downgrade(session.report.review.as_ref()?) };
+        self.background_held_cancel = Some(key);
+        let dismissed = self.take();
+        self.finish_sync(dismissed.is_some(), frame);
+        dismissed
+    }
+
+    fn prune_background_held_cancel(&mut self, state: &client::State) {
+        if self.background_held_cancel.as_ref().is_some_and(|key|
+            key.scope.owner != state.steam_id || key.scope.login_epoch != state.launch_epoch
+                || key.review.strong_count() == 0)
+        {
+            self.background_held_cancel = None;
+        }
+    }
+
+    fn hides_background_held_cancel(&self, scope: client::LaunchScope, report: &CloudReport) -> bool {
+        self.background_held_cancel.as_ref().is_some_and(|key| key.matches(scope, report))
+    }
+
+    fn background_held_receipt(&self, state: &client::State, scope: client::LaunchScope,
+        report: &CloudReport) -> Option<BackgroundHeldReceipt> {
+        if !self.hides_background_held_cancel(scope, report)
+            || state.steam_id != scope.owner || state.launch_epoch != scope.login_epoch
+            || !crate::offline_ui::cloud_live(state)
+        {
+            return None;
+        }
+        if state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::Cancelled)
+            || state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::Started)
+        {
+            // Even after a real terminal, keep the weak presentation fence
+            // against stale Library snapshots until the token dies.
+            Some(BackgroundHeldReceipt::Terminal)
+        } else if state.cloud_hold_cancel_rejected == Some(scope)
+            && current_held_review(state, scope).is_some_and(|current| same_live_report(current, report))
+        {
+            Some(BackgroundHeldReceipt::Rejected)
+        } else {
+            Some(BackgroundHeldReceipt::Waiting)
+        }
+    }
+
+    fn accept_background_held_rejection(&mut self, state: &client::State, scope: client::LaunchScope,
+        report: &CloudReport) -> bool {
+        if self.background_held_receipt(state, scope, report) != Some(BackgroundHeldReceipt::Rejected) {
+            return false;
+        }
+        self.background_held_cancel = None;
+        true
     }
 
     fn forget_held_copy(&mut self, report: &CloudReport) {
@@ -2138,6 +2269,7 @@ pub(crate) fn sync_state(
         bp.cloud_conflict.unavailable_hold = None;
     }
     bp.cloud_conflict.retire_invalid_session(&app.state, live);
+    bp.cloud_conflict.prune_background_held_cancel(&app.state);
 
     // Other existing manual entry points (e.g. Settings) must prove the
     // same worker copy before they can display or act on a generic report.
@@ -2156,6 +2288,25 @@ pub(crate) fn sync_state(
         screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten()
     } else { None };
     if let Some((scope, report, _, shared_watch, shared_cancel, rejected)) = shared.as_ref() {
+        if live {
+            match bp.cloud_conflict.background_held_receipt(&app.state, *scope, report) {
+                Some(BackgroundHeldReceipt::Terminal) => {
+                    screens::with_library(app, actions, |lib, ctx|
+                        lib.clear_scoped_cloud_hold_after_receipt(ctx.state, *scope, report));
+                }
+                Some(BackgroundHeldReceipt::Rejected) => {
+                    // The exact actor refusal settles only this cancel wait.
+                    // Make that definitive rejection observable through the
+                    // normal review, never manufacture a Cancelled outcome.
+                    if screens::with_library(app, actions, |lib, _|
+                        lib.remember_scoped_cloud_work(*scope, report, None, None, true)).is_some()
+                    {
+                        bp.cloud_conflict.accept_background_held_rejection(&app.state, *scope, report);
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|session|
             session.origin == Some(*scope) && same_live_report(&session.report, report))
         {
@@ -2255,6 +2406,9 @@ pub(crate) fn sync_state(
         // An old library presentation is not authority to re-open over a new
         // held turn. Active same-turn choice/cancel receipts remain separate.
         let pending = pending.filter(|(scope, report, _, watch, cancel_wait, _)| {
+            if bp.cloud_conflict.hides_background_held_cancel(*scope, report) {
+                return false;
+            }
             // Library may retain an actual older outstanding ticket; that
             // is not permission to re-open it over an unrelated CloudFailed
             // card. The independent receipt remains in Library/State.
@@ -2350,7 +2504,8 @@ pub(crate) fn sync_state(
     }
     if !watching && live && !renewed_held {
         let hold = screens::with_library(app, actions, |lib, ctx| lib.scoped_cloud_hold_snapshot(ctx.state)).flatten();
-        if let Some((scope, report, args)) = hold {
+        if let Some((scope, report, args)) = hold.filter(|(scope, report, _)|
+            !bp.cloud_conflict.hides_background_held_cancel(*scope, report)) {
             let app_id = scope.app_id;
             if app.state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
                 && verified_origin(&app.state, &report) == Some(Some(scope)) {
@@ -2745,7 +2900,11 @@ pub(crate) fn show(
     let text_s = s * bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
+    let now = std::time::Instant::now();
     session.observe_presentation(frame, input_visible);
+    if input_visible && input_pass {
+        session.observe_held_cancel_timeout(&f.app.state, now, frame);
+    }
     if session.observe_input_scope(frame, page_visit, f.app.state.steam_id, f.app.state.launch_epoch) {
         ui.ctx().request_repaint();
     }
@@ -2891,7 +3050,7 @@ pub(crate) fn show(
                 t!("Cancellation could not be sent. The launch has not been confirmed cancelled.")
             } else if session.hold_cancel_rejected {
                 t!("Cancellation was rejected. The launch has not been confirmed cancelled.")
-            } else if session.hold_cancel.is_some_and(|when| when.elapsed() >= std::time::Duration::from_secs(15)) {
+            } else if session.held_cancel_is_late(now) {
                 t!("Cancellation has not been confirmed. The launch may still be pending.")
             } else { t!("Waiting for cancellation confirmation…") };
             (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
@@ -3335,50 +3494,56 @@ pub(crate) fn show(
         nav_sound::play_with_policy(cue, nav_sounds);
         match action {
             ConflictAction::Cancel => {
-                let mut close = false;
-                if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    if session.hold_cancel.is_some(){ /* wait for the exact actor reply */ }
-                    else if session.origin.is_none() && session.watch.as_ref().is_some_and(|watch|
-                        watch.can_return_to_manual_review(&f.app.state, &session.report))
-                    {
-                        // Explicit rejection before admission: return to the same
-                        // review with no armed overwrite and no resubmission.
-                        session.watch = None;
-                        session.resolving = None;
-                        session.manual_retry_unsent = false;
-                        session.reset_controls(frame);
+                if let Some(session) = bp.cloud_conflict.background_timed_out_cancel(
+                    &f.app.state, std::time::Instant::now(), frame)
+                {
+                    // Preserve the original cancellation in the shared holder
+                    // before retiring foreground. No sender is called here.
+                    if let Some(scope) = session.origin {
+                        screens::with_library(f.app, f.actions, |lib, _|
+                            lib.remember_scoped_cloud_work(scope, &session.report,
+                                session.watch, session.hold_cancel, session.hold_cancel_rejected));
                     }
-                    else if session.active_held_retry().is_some_and(HeldRefresh::clean)
-                        || (session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some()) {
-                        // The actor rejected this ticket before accepting it.
-                        // Cancel the original held launch by its own scope, never
-                        // silently discard it or send a new launch.
-                        if let Some(scope) = session.held_cancel_scope(&f.app.state) {
-                            f.app.state.clear_cloud_hold_cancel_rejected(&scope);
-                            session.hold_cancel_rejected=false;
-                            let sent=f.app.client.try_cancel_held_cloud_launch(scope);
-                            session.hold_cancel_failed=!sent;
-                            if sent{session.hold_cancel=Some(std::time::Instant::now());}
-                        }else{close=true;}
-                    } else if let Some(watch) = session.watch.as_mut() {
-                        close = watch.close_or_request_cancel(|ticket| f.app.client.try_cancel_cloud_choice(ticket));
-                    } else if let Some(scope) = session.held_cancel_scope(&f.app.state) {
-                        f.app.state.clear_cloud_hold_cancel_rejected(&scope);
-                        session.hold_cancel_rejected = false;
-                        let sent = f.app.client.try_cancel_held_cloud_launch(scope);
-                        session.hold_cancel_failed = !sent;
-                        if sent { session.hold_cancel = Some(std::time::Instant::now()); }
-                    } else { close = true; }
-                }
-                if close {
-                    if let Some(session) = bp.cloud_conflict.take() {
-                        // Dismiss the presentation, not the pending holder.
-                        // A later signed receipt, not this click, retires it.
-                        if let (Some(scope), Some(mut watch)) = (session.origin, session.watch) {
-                            watch.dismiss_presentation();
-                            screens::with_library(f.app, f.actions, |lib, _|
-                                lib.remember_scoped_cloud_work(scope, &session.report, Some(watch),
-                                    session.hold_cancel, session.hold_cancel_rejected));
+                } else {
+                    let mut close = false;
+                    if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                        if session.hold_cancel.is_some(){ /* wait for the exact actor reply */ }
+                        else if session.origin.is_none() && session.watch.as_ref().is_some_and(|watch|
+                            watch.can_return_to_manual_review(&f.app.state, &session.report))
+                        {
+                            // Explicit rejection before admission: return to the same
+                            // review with no armed overwrite and no resubmission.
+                            session.watch = None;
+                            session.resolving = None;
+                            session.manual_retry_unsent = false;
+                            session.reset_controls(frame);
+                        }
+                        else if session.active_held_retry().is_some_and(HeldRefresh::clean)
+                            || (session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some()) {
+                            // The actor rejected this ticket before accepting it.
+                            // Cancel the original held launch by its own scope, never
+                            // silently discard it or send a new launch.
+                            let client = &f.app.client;
+                            close = !session.request_original_held_cancel(&mut f.app.state,
+                                std::time::Instant::now(), |scope| client.try_cancel_held_cloud_launch(scope));
+                        } else if let Some(watch) = session.watch.as_mut() {
+                            close = watch.close_or_request_cancel(|ticket| f.app.client.try_cancel_cloud_choice(ticket));
+                        } else {
+                            let client = &f.app.client;
+                            close = !session.request_original_held_cancel(&mut f.app.state,
+                                std::time::Instant::now(), |scope| client.try_cancel_held_cloud_launch(scope));
+                        }
+                    }
+                    if close {
+                        if let Some(session) = bp.cloud_conflict.take() {
+                            // Dismiss the presentation, not the pending holder.
+                            // A later signed receipt, not this click, retires it.
+                            if let (Some(scope), Some(mut watch)) = (session.origin, session.watch) {
+                                watch.dismiss_presentation();
+                                screens::with_library(f.app, f.actions, |lib, _|
+                                    lib.remember_scoped_cloud_work(scope, &session.report, Some(watch),
+                                        session.hold_cancel, session.hold_cancel_rejected));
+                            }
                         }
                     }
                 }
@@ -7753,6 +7918,7 @@ mod tests {
         textures: crate::test_textures::FrameTextures,
         root: BigPicture,
         scale: f32,
+        cancel_rect: Option<Rect>,
     }
 
     impl RawReviewFixture {
@@ -7760,7 +7926,7 @@ mod tests {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             Self { ctx, textures: crate::test_textures::FrameTextures::default(),
-                root: BigPicture::default(), scale }
+                root: BigPicture::default(), scale, cancel_rect: None }
         }
 
         fn frame(&mut self, modal: &mut ReviewModal, frame: u64, visit: u64,
@@ -7768,6 +7934,7 @@ mod tests {
         ) -> Option<ConflictAction> {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 720.0));
             let mut chosen = None;
+            self.cancel_rect = None;
             let mut out = self.ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(frame as f64 / 10.0), focused: true,
                 events, ..Default::default()
@@ -7786,10 +7953,12 @@ mod tests {
                 session.observe_input_scope(frame, visit, session.owner, session.login_epoch);
                 let owned = session.armed(frame);
 
-                // Use the real measured labels and painted-target admission;
-                // the only synthetic pointer value is the candidate control.
+                // Use the real measured labels and painted-target admission.
+                // Existing tests can still inject the candidate control; the
+                // timeout regression sends genuine raw down/up into the same ID.
+                let cancel = ReviewControl::Action(ConflictAction::Cancel);
                 let labels: Vec<_> = session.footer_controls().into_iter()
-                    .map(|control| (control, control.label())).collect();
+                    .map(|control| (control, if control == cancel { session.cancel_label() } else { control.label() })).collect();
                 let (buttons, _, _) = fit_review_footer(ui, &labels, 780.0, 1.0, self.scale, true,
                     220.0, 220.0);
                 let clip = if fits { screen } else { Rect::ZERO };
@@ -7802,7 +7971,15 @@ mod tests {
                 let hardware = session.route_review_press_in_presentation(&batch, frame, owned,
                     owned && fits, ReviewPresentation::Painted(&targets), || {});
                 let click = click.filter(|control| targets.iter().any(|(target, _)| target == control));
-                chosen = apply_review_pointer(session, hardware, activate, click, frame);
+                let cancel_rect = targets.iter().find(|(control, _)| *control == cancel).map(|(_, bounds)| *bounds);
+                self.cancel_rect = cancel_rect;
+                let raw_click = cancel_rect.filter(|_| owned && fits).and_then(|rect| {
+                    let identity = session.presentation_identity(visit, session.owner,
+                        session.login_epoch, screen, self.scale, true);
+                    ui.interact(rect, session.pointer_control_id(identity, cancel, rect), Sense::click())
+                        .clicked().then_some(cancel)
+                });
+                chosen = apply_review_pointer(session, hardware, activate, raw_click.or(click), frame);
             });
             self.textures.finish(&mut out);
             chosen
@@ -7836,6 +8013,194 @@ mod tests {
                 true, None), None, "repeat never sends a second cancel");
             assert_eq!(fixture.frame(&mut modal, 15, 1, vec![raw_review_key(Escape, true)], &[Press::B],
                 true, None), Some(ConflictAction::Cancel), "real pad Back still outranks a stale Escape");
+        }
+    }
+
+
+    fn cloud_held_timeout_fixture() -> (ReviewModal, client::State, client::LaunchScope, CloudReport) {
+        use client::{Event, LaunchOutcome, LaunchPhase, LaunchScope};
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let report = sample_report(true);
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: scope.owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: scope.owner, epoch: scope.login_epoch });
+        state.apply(&Event::Link(client::Link::Online));
+        state.launch_scope = Some(scope);
+        state.launch_outcome = Some(LaunchOutcome::HeldCloudReview);
+        state.cloud.insert(scope.app_id, report.clone());
+        state.cloud_review_origins.insert(scope.app_id, (report.review.clone().unwrap(), Some(scope)));
+        let mut modal = ReviewModal::default();
+        modal.sync_launch_hold(scope.owner, Some((scope.app_id, "fixture/game".into(), report.clone(),
+            client::LaunchArgs::user(String::new()), DriveLocation::Internal)), 10);
+        let session = modal.session.as_mut().unwrap();
+        session.origin = Some(scope);
+        session.login_epoch = scope.login_epoch;
+        assert_eq!(session.held_cancel_scope(&state), Some(scope));
+        (modal, state, scope, report)
+    }
+
+    #[test]
+    fn w53_m34d_held_cancel_timeout_raw_back_escape_pointer_only_backgrounds() {
+        use std::time::{Instant, Duration};
+        let child = "AURORA_TEST_M34D_CLOUD_BACK_LOCALES";
+        if std::env::var_os(child).is_none() {
+            let thread = std::thread::current();
+            let test = thread.name().expect("named test thread");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test]).env(child, "1").output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}",
+                String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        let cancel = ReviewControl::Action(ConflictAction::Cancel);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for scale in [1.0, 1.42, 1.5] {
+                for input in 0..3 {
+                    let (mut modal, mut state, scope, report) = cloud_held_timeout_fixture();
+                    let mut fixture = RawReviewFixture::new(scale);
+                    fixture.ctx.set_pixels_per_point(scale);
+                    let mut sends = Vec::new();
+                    let now = Instant::now();
+                    let time = |seconds| now + Duration::from_secs(seconds);
+                    assert_eq!(fixture.frame(&mut modal, 10, 1, vec![], &[], true, None), None);
+                    assert_eq!(fixture.frame(&mut modal, 11, 1, vec![], &[Press::B], true, None), Some(ConflictAction::Cancel));
+                    let previous_cancel = fixture.cancel_rect.expect("original painted Cancel").center();
+                    let session = modal.session.as_mut().unwrap();
+                    assert!(session.request_original_held_cancel(&mut state, now, |scope| { sends.push(scope); true }));
+                    assert_eq!(session.hold_cancel, Some(now));
+                    session.observe_held_cancel_timeout(&state, time(14), 12);
+                    assert_eq!(session.cancel_label(), t!("Cancelling…"));
+                    assert!(!session.control_enabled(cancel));
+                    assert_eq!(fixture.frame(&mut modal, 12, 1, vec![], &[Press::B], true, None), None);
+                    let pointer = |at, pressed| vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE },
+                    ];
+                    assert!(fixture.cancel_rect.is_none(), "pending footer has no usable mouse hit");
+                    assert_eq!(fixture.frame(&mut modal, 13, 1, pointer(previous_cancel, true), &[], true, None), None);
+                    modal.session.as_mut().unwrap().observe_held_cancel_timeout(&state, time(15), 14);
+                    assert_eq!(modal.session.as_ref().unwrap().cancel_label(), t!("Back"));
+                    assert_eq!(modal.session.as_ref().unwrap().footer_controls(), [cancel]);
+                    assert_eq!(fixture.frame(&mut modal, 14, 1, pointer(previous_cancel, false), &[], true, None),
+                        None, "a pre-timeout pointer contact must not activate the replacement");
+                    let neutral = fixture.frame(&mut modal, 15, 1, vec![], &[], true, None);
+                    assert_eq!(neutral, None);
+                    assert_eq!(modal.session.as_ref().unwrap().focused_control(), cancel);
+                    let rect = fixture.cancel_rect.expect("actual measured Back button");
+                    assert!(rect.is_positive());
+                    let (frame, chosen) = match input {
+                        0 => (16, fixture.frame(&mut modal, 16, 1, vec![], &[Press::B], true, None)),
+                        1 => (16, fixture.frame(&mut modal, 16, 1,
+                            vec![raw_review_key(egui::Key::Escape, true)], &[], true, None)),
+                        _ => {
+                            assert_eq!(fixture.frame(&mut modal, 16, 1, pointer(rect.center(), true), &[], true, None), None);
+                            (17, fixture.frame(&mut modal, 17, 1, pointer(rect.center(), false), &[], true, None))
+                        }
+                    };
+                    assert_eq!(chosen, Some(ConflictAction::Cancel), "{lang:?}, {scale}, modality {input}");
+                    // This is the production dispatch path for the timed-out
+                    // Cancel affordance. Keep the actor's exact pending fact.
+                    let dismissed = modal.background_timed_out_cancel(&state, time(16), frame).expect("foreground only");
+                    assert_eq!(dismissed.hold_cancel, Some(now));
+                    assert!(dismissed.watch.is_none());
+                    assert_eq!(sends, [scope]);
+                    assert_eq!(state.launch_outcome, Some(client::LaunchOutcome::HeldCloudReview));
+                    assert_eq!(state.cloud_hold_cancel_rejected, None);
+                    assert!(current_held_review(&state, scope).is_some());
+                    assert!(modal.session.is_none() && modal.is_open());
+                    assert!(modal.hides_background_held_cancel(scope, &report));
+                    assert_eq!(modal.background_held_receipt(&state, scope, &report), Some(BackgroundHeldReceipt::Waiting));
+                    assert!(modal.background_timed_out_cancel(&state, time(22), frame).is_none());
+                    assert!(!modal.begin_sync(frame), "same-frame input remains fenced");
+                    assert!(modal.is_open());
+                    assert!(!modal.begin_sync(frame + 1));
+                    assert!(!modal.is_open(), "no sticky modal after local dismissal");
+                    assert_eq!(sends.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m34d_background_cancel_rejects_stale_ownership_and_waits_for_exact_receipts() {
+        use client::{Event, LaunchOutcome};
+        use std::time::{Instant, Duration};
+        let now = Instant::now();
+        let after = now + Duration::from_secs(16);
+        let enter_wait = |modal: &mut ReviewModal, state: &mut client::State, scope| {
+            let session = modal.session.as_mut().unwrap();
+            assert!(session.request_original_held_cancel(state, now, |sent| { assert_eq!(sent, scope); true }));
+            session.observe_held_cancel_timeout(state, after, 12);
+        };
+        for stale in ["login", "owner", "turn", "report", "offline"] {
+            let (mut modal, mut state, scope, _) = cloud_held_timeout_fixture();
+            enter_wait(&mut modal, &mut state, scope);
+            match stale {
+                "login" => state.launch_epoch += 1,
+                "owner" => state.steam_id += 1,
+                "turn" => state.launch_scope = Some(client::LaunchScope { turn: scope.turn + 1, ..scope }),
+                "report" => {
+                    let other = sample_report(true);
+                    state.cloud_review_origins.insert(scope.app_id, (other.review.clone().unwrap(), Some(scope)));
+                    state.cloud.insert(scope.app_id, other);
+                }
+                _ => state.apply(&Event::Link(client::Link::Offline)),
+            }
+            // Even a previously painted Back can no longer close an old
+            // review as this caller. The refresh must disarm the affordance.
+            assert!(modal.background_timed_out_cancel(&state, after, 13).is_none(), "{stale}");
+            let session = modal.session.as_mut().unwrap();
+            session.observe_held_cancel_timeout(&state, after, 13);
+            assert!(!session.held_cancel_background_ready());
+            assert_eq!(session.hold_cancel, Some(now), "unconfirmed fact not rewritten by stale UI");
+        }
+
+        for rejected in [false, true] {
+            let (mut modal, mut state, scope, report) = cloud_held_timeout_fixture();
+            enter_wait(&mut modal, &mut state, scope);
+            let dismissed = modal.background_timed_out_cancel(&state, after, 13).unwrap();
+            assert_eq!(dismissed.hold_cancel, Some(now));
+            let old = client::LaunchScope { turn: scope.turn - 1, ..scope };
+            state.apply(&Event::CloudHoldCancelRejected { scope: old, reason: "stale".into() });
+            state.apply(&Event::LaunchScoped { scope: old, outcome: LaunchOutcome::Cancelled });
+            assert_eq!(modal.background_held_receipt(&state, scope, &report), Some(BackgroundHeldReceipt::Waiting));
+            assert!(modal.hides_background_held_cancel(scope, &report));
+            let different = sample_report(true);
+            assert!(!modal.hides_background_held_cancel(scope, &different), "a different review capability is independent");
+            if rejected {
+                state.apply(&Event::CloudHoldCancelRejected { scope, reason: "fixture rejection".into() });
+                assert_eq!(modal.background_held_receipt(&state, scope, &report), Some(BackgroundHeldReceipt::Rejected));
+                assert!(modal.accept_background_held_rejection(&state, scope, &report));
+                assert!(!modal.hides_background_held_cancel(scope, &report));
+                assert_eq!(state.launch_outcome, Some(LaunchOutcome::HeldCloudReview));
+                assert_eq!(state.cloud_hold_cancel_rejected, Some(scope));
+                assert!(current_held_review(&state, scope).is_some(), "the conflict was not discarded");
+            } else {
+                state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Cancelled });
+                assert_eq!(modal.background_held_receipt(&state, scope, &report), Some(BackgroundHeldReceipt::Terminal));
+                assert!(!modal.accept_background_held_rejection(&state, scope, &report));
+                assert!(modal.hides_background_held_cancel(scope, &report), "terminal tombstone prevents a stale snapshot");
+            }
+            let next = client::LaunchScope { turn: scope.turn + 1, ..scope };
+            state.launch_scope = Some(next);
+            state.launch_outcome = Some(LaunchOutcome::HeldCloudReview);
+            state.cloud.insert(next.app_id, different.clone());
+            state.cloud_review_origins.insert(next.app_id, (different.review.clone().unwrap(), Some(next)));
+            assert!(!modal.hides_background_held_cancel(next, &different));
+            assert_eq!(modal.background_held_receipt(&state, next, &different), None);
+            modal.sync_launch_hold(next.owner, Some((next.app_id, "fixture/game".into(), different,
+                client::LaunchArgs::user(String::new()), DriveLocation::Internal)), 21);
+            let next_view = modal.session.as_mut().unwrap();
+            next_view.origin = Some(next);
+            next_view.login_epoch = next.login_epoch;
+            assert_eq!(next_view.held_cancel_scope(&state), Some(next));
+            assert_eq!(next_view.hold_cancel, None, "new turn remains a genuine independent review");
+            state.launch_epoch += 1;
+            modal.prune_background_held_cancel(&state);
+            assert!(modal.background_held_cancel.is_none());
         }
     }
 
