@@ -82,6 +82,16 @@
         ])
     }
 
+    fn beta_choice_not_saved_copy(lang: i18n::Lang) -> &'static str {
+        beta_copy(lang, i18n::t!("Branch choice: save unconfirmed.", @lang lang), [
+            "Branch choice: save unconfirmed.",
+            "未确认保存分支。",
+            "Сохранение ветки не подтверждено.",
+            "Enregistrement de la branche non confirmé.",
+            "No se confirmó el guardado de la rama.",
+        ])
+    }
+
     fn beta_private_copy(lang: i18n::Lang) -> [String; 3] {
         let title = beta_copy(lang, i18n::t!("Private Versions", @lang lang), [
             "Private Versions", "私密版本", "Скрытые версии", "Versions privées", "Versiones privadas",
@@ -507,6 +517,53 @@
         assert!(!beta_readback_current(Some(7),7,2,42,Some(43)));
     }
 
+    const BETA_CHOICE_FAILURE_TTL: Duration = Duration::from_secs(5);
+
+    #[derive(Clone)]
+    struct BetaChoiceFailure {
+        target: String,
+        selection: Id,
+        when: Instant,
+        last_frame: u64,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn beta_choice_failure_outcome(
+        ctx: &egui::Context, key: Id, committed: bool, target: String, selection: Id, now: Instant,
+    ) {
+        let last_frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if committed {
+                d.remove::<BetaChoiceFailure>(key);
+            } else {
+                d.insert_temp(key, BetaChoiceFailure { target, selection, when: now, last_frame });
+            }
+        });
+        if !committed {
+            ctx.request_repaint_after(BETA_CHOICE_FAILURE_TTL);
+        }
+    }
+
+    fn beta_current_choice_failure(
+        ctx: &egui::Context, key: Id, now: Instant, current_selection: impl FnOnce(&str) -> Option<Id>,
+    ) -> Option<BetaChoiceFailure> {
+        let frame = ctx.cumulative_frame_nr();
+        let mut failure = ctx.data(|d| d.get_temp::<BetaChoiceFailure>(key))?;
+        if frame <= failure.last_frame.saturating_add(1)
+            && now.saturating_duration_since(failure.when) < BETA_CHOICE_FAILURE_TTL
+            && current_selection(&failure.target) == Some(failure.selection)
+        {
+            if frame != failure.last_frame {
+                failure.last_frame = frame;
+                ctx.data_mut(|d| d.insert_temp(key, failure.clone()));
+            }
+            Some(failure)
+        } else {
+            ctx.data_mut(|d| d.remove::<BetaChoiceFailure>(key));
+            None
+        }
+    }
+
     #[derive(Clone)]
     struct BetaChoiceRows {
         visit:BetaChoiceVisit,
@@ -881,6 +938,30 @@
         // be unbroken; visual wrapping must not change the actual branch key.
         job.wrap.break_anywhere = true;
         painter.layout_job(job)
+    }
+
+    fn paint_beta_choice_failure(
+        painter: &egui::Painter, viewport: Rect, active: Option<Rect>, unit: f32, lang: i18n::Lang,
+    ) -> Option<Rect> {
+        let margin = (6.0 * unit).min(viewport.width() * 0.04);
+        let inner = viewport.shrink(margin);
+        if !inner.is_positive() { return None; }
+        let width = inner.width().min(480.0 * unit);
+        let pad = (6.0 * unit).min(width * 0.06);
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let text = beta_choice_not_saved_copy(lang);
+        let galley = beta_wrapped_text(painter, text, w::font(14.0 * unit), ink, width - 2.0 * pad);
+        let height = galley.size().y + 2.0 * pad;
+        if height > inner.height() { return None; }
+        let top = Rect::from_min_size(inner.left_top(), vec2(width, height));
+        let bottom = top.translate(vec2(0.0, inner.height() - height));
+        // Paint only; never add a widget, scroll extent, or focus entry.
+        // Prefer the edge away from the initiating row if it is still visible.
+        let rect = if active.is_some_and(|row| row.intersects(bottom)) { top } else { bottom };
+        let p = painter.with_clip_rect(viewport);
+        p.rect_filled(rect, primitives::corner_radius(3.0 * unit), SpPalette::GREYNEUTRAL_6);
+        p.galley(rect.min + vec2(pad, pad), galley, ink);
+        Some(rect)
     }
 
     // Public rows may omit a retired/locked branch, or show a newer
@@ -1417,6 +1498,100 @@
             assert_eq!(ink.len(), 2);
             assert!(ink[0].bottom() < ink[1].top(), "separate measured status lines");
         }
+    }
+
+    #[cfg(test)]
+    fn w53_public_beta_choice_failure_is_pinned_and_does_not_clear_review() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        for (lang, scale) in [(English, 1.0), (English, 1.5), (SimplifiedChinese, 1.0), (SimplifiedChinese, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 310.0));
+            let body = Rect::from_min_size(pos2(34.0, 72.0), vec2(175.0, 165.0));
+            let review_key = Id::unique("synthetic-independent-review");
+            let key = Id::unique("synthetic-choice");
+            let selection = Id::unique(("viewer", 5, "visit", 7, "A", "B", 110_u64));
+            let now = Instant::now();
+            let failure = beta_choice_not_saved_copy(lang);
+            let review = beta_review_changed_copy(lang);
+            assert_ne!(failure, review);
+            for step in 0..4 {
+                let mut rect = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |u| {
+                    if step == 0 {
+                        beta_choice_failure_outcome(u.ctx(), key, false, "B".into(), selection, now);
+                    }
+                    if step == 1 {
+                        // An independently retired review still owns its own feedback.
+                        u.ctx().data_mut(|d| d.insert_temp(review_key, true));
+                    }
+                    if step == 2 {
+                        beta_choice_failure_outcome(u.ctx(), key, true, "B".into(), selection, now);
+                    }
+                    if beta_current_choice_failure(u.ctx(), key, now, |name|
+                        (name == "B").then_some(selection)
+                    ).is_some() {
+                        let y = if step == 0 { body.bottom() - 34.0 } else { body.top() };
+                        let active = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 34.0));
+                        rect = paint_beta_choice_failure(u.painter(), body, Some(active), scale, lang);
+                    }
+                    if u.ctx().data(|d| d.get_temp::<bool>(review_key)) == Some(true) {
+                        u.painter().text(pos2(4.0, 8.0), Align2::LEFT_TOP, review,
+                            w::font(14.0 * scale), SpPalette::FIELD_LABEL);
+                    }
+                });
+                textures.finish(&mut out);
+                let failure_ink = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == failure => {
+                        assert!(!text.galley.elided);
+                        assert!(body.contains_rect(text.visual_bounding_rect()));
+                        Some(())
+                    }
+                    _ => None,
+                }).count();
+                let review_ink = out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == review)).count();
+                assert_eq!(failure_ink, usize::from(step <= 1));
+                assert_eq!(review_ink, usize::from(step >= 1));
+                if let Some(rect) = rect {
+                    assert!(body.contains_rect(rect));
+                    if step == 0 { assert!(rect.bottom() < body.bottom() - 34.0, "{lang:?} {scale}: {rect:?} overlaps bottom row in {body:?}"); }
+                    else { assert!(rect.top() > body.top() + 34.0, "{lang:?} {scale}: {rect:?} overlaps top row in {body:?}"); }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn w53_public_beta_choice_failure_retires_without_revival() {
+        let ctx = egui::Context::default();
+        let key = Id::unique("synthetic-failure");
+        let now = Instant::now();
+        let original = Id::unique((1_u64, 5_u64, 21_u64, "A", "B"));
+        for replacement in [
+            Some(Id::unique((2_u64, 5_u64, 21_u64, "A", "B"))), // account
+            Some(Id::unique((1_u64, 6_u64, 21_u64, "A", "B"))), // connection
+            Some(Id::unique((1_u64, 5_u64, 22_u64, "A", "B"))), // visit
+            Some(Id::unique((1_u64, 5_u64, 21_u64, "C", "B"))), // readback
+            None, // closed, covered, or target no longer valid
+        ] {
+            beta_choice_failure_outcome(&ctx, key, false, "B".into(), original, now);
+            assert!(beta_current_choice_failure(&ctx, key, now, |_| replacement).is_none());
+            assert!(beta_current_choice_failure(&ctx, key, now, |_| Some(original)).is_none());
+        }
+        beta_choice_failure_outcome(&ctx, key, false, "B".into(), original, now);
+        assert!(beta_current_choice_failure(&ctx, key, now + BETA_CHOICE_FAILURE_TTL,
+            |_| Some(original)).is_none());
+
+        beta_choice_failure_outcome(&ctx, key, false, "B".into(), original, now);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| ());
+            textures.finish(&mut out);
+        }
+        assert!(beta_current_choice_failure(&ctx, key, now, |_| Some(original)).is_none(),
+            "returning after a frame gap cannot replay the old failure");
     }
 
     #[cfg(test)]
@@ -2127,6 +2302,8 @@
             }
             w52_beta_manual_scale_missing_readbacks();
             w52_beta_manual_scale_footer_reflow();
+            w53_public_beta_choice_failure_is_pinned_and_does_not_clear_review();
+            w53_public_beta_choice_failure_retires_without_revival();
             w52_m26a_beta_review_requires_a_continuously_presented_current_surface();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();
@@ -2749,6 +2926,13 @@
         .map(|owner| Id::new((owner, login_epoch, visit, id,
             installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated,g.last_update_bytes,g.size_on_disk)),
             &bp.manage.installed_build, beta_connection, public_beta_presentation)));
+    let failure_scope = presentation_scope.filter(|_| !editor_open && ui.is_visible()
+        && super::super::handoff::focused(ui.ctx()))
+        .map(|_| Id::unique((note_scope, id, beta_connection,
+            installed.as_ref().map(|g| (&g.library, &g.install_dir)), &bp.manage.installed_build)));
+    // Unlike input tickets, failure feedback survives pure layout reflow.
+    let failed_selection = |branch: &str| failure_scope.and_then(|scope|
+        owned.as_ref().and_then(|o| public_beta_pick_signature(o, id, branch, scope, &snap.branch)));
     let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
@@ -2858,6 +3042,10 @@
         && !(f.lb || f.rb || f.lt || f.rt)
         && live_owner.is_some())
         .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope, &snap.branch)));
+    let mut branch_failure = beta_current_choice_failure(ui.ctx(), branch_failure_key, now, |name| {
+        if reviewing || retire_preview || touch_cancel { None } else { failed_selection(name) }
+    });
+    let mut failed_row = None;
     for (index, &branch) in public_branches.iter().enumerate() {
         let label = if branch.name == "public" {
             t!("None (default version)").to_string()
@@ -2927,6 +3115,9 @@
         let height=text.as_ref().map_or(minimum,|t|t.height);
         let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
         let target = if overflow { beta_leading_target(rect, minimum) } else { rect };
+        if branch_failure.as_ref().is_some_and(|failure| failure.target == branch.name) {
+            failed_row = Some(target);
+        }
         let draw=|ui:&mut Ui,focus:&mut Focus|{
             if let Some(text)=text.as_ref(){
                 paint_expanded_beta_row(ui,focus,branch_id,rect,target,clip,branch,text,selected,index,enabled,wide,unit)
@@ -2969,10 +3160,12 @@
                 live_owner.is_some_and(|owner|lib.select_public_beta(cx,owner,login_epoch,id,
                     &snap.branch,&target_name,branch.build_id,branch.updated))
             }).unwrap_or(false);
-            ui.ctx().data_mut(|d| {
-                if committed { d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key); }
-                else { d.insert_temp(note_key,note_scope); d.insert_temp(branch_failure_key,note_scope); }
-            });
+            if let Some(selection) = failed_selection(&target_name) {
+                beta_choice_failure_outcome(ui.ctx(), branch_failure_key, committed,
+                    target_name, selection, now);
+            }
+            branch_failure = beta_current_choice_failure(ui.ctx(), branch_failure_key, now, failed_selection);
+            failed_row = branch_failure.as_ref().map(|_| target);
             if committed {
                 // Installing is a separate action. Keep focus on the option
                 // the user just picked, even if statuses rewrap the next frame.
@@ -3187,11 +3380,6 @@
             }
             if live.is_some() { y = rect.bottom() + 14.0 * s; }
         }
-    }
-    if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key)) == Some(note_scope) {
-        let p = ui.painter().with_clip_rect(clip);
-        y = paint::wrapped(&p, pos2(left, y), t!("Unavailable"),
-            w::font(14.0 * s), SpPalette::FIELD_LABEL, width, usize::MAX).bottom() + 8.0 * s;
     }
     if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(note_key)) == Some(note_scope) {
         let p = ui.painter().with_clip_rect(clip);
@@ -3488,5 +3676,13 @@
             manage::record_action_margin(ui.ctx(), id, 0.0);
             ui.ctx().request_repaint();
         }
+    }
+    if branch_failure.is_some() {
+        // Keep the failure readable at the current scroll position, without
+        // moving the selected branch or turning feedback into an action.
+        let body = clip.intersect(Rect::from_min_max(
+            pos2(left, clip.top()), pos2(left + width, clip.bottom()),
+        ));
+        let _ = paint_beta_choice_failure(ui.painter(), body, failed_row, s, i18n::language());
     }
 }
