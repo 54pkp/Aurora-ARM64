@@ -686,6 +686,7 @@ fn w26_shortcut_battery_window_requires_unique_exact_native_target() {
                       "visible":true,"focused":true,"fullscreen_mode":1,"nodes":[],"floating_nodes":[]});
     let scene = |children: Vec<Value>| json!({"type":"root","focus":[2],"nodes":[{
         "id":2,"type":"output","name":"DSI-1","active":true,"current_workspace":"1","focus":[3],
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
         "nodes":[{"id":3,"type":"workspace","name":"1","output":"DSI-1","focus":[41],
                   "rect":{"x":0,"y":0,"width":1920,"height":1080},
                   "nodes":children,"floating_nodes":[]}]

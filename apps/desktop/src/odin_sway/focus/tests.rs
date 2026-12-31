@@ -2542,6 +2542,7 @@ async fn m29d_rapid_native_switch_blocks_delayed_previous_game_focus_and_preserv
     let ws_a = json!({
         "type": "root", "nodes": [{
             "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
             "nodes": [{
                 "type": "workspace", "id": 4, "name": "1", "output": "DSI-1", "layout": "stacked",
                 "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
@@ -2798,6 +2799,7 @@ fn m29d_multiple_focus_tokens_and_qam_reopen_return_only_to_live_window_without_
             "nodes": [{
                 "type": "output", "name": "DSI-1", "active": active_out,
                 "current_workspace": cur_ws,
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
                 "nodes": [{
                     "type": "workspace", "id": 10, "name": "1", "output": "DSI-1",
                     "layout": "stacked", "visible": true,
@@ -2937,6 +2939,7 @@ fn m29d_multiple_focus_tokens_and_qam_reopen_return_only_to_live_window_without_
         "type": "root",
         "nodes": [{
             "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
             "nodes": [{
                 "type": "workspace", "id": 10, "name": "1", "output": "DSI-1",
                 "layout": "stacked", "visible": true,
@@ -3004,6 +3007,7 @@ fn m29d_qam_close_reopen_titleless_stacking_rejects_half_screen_and_titlebar_and
             "nodes": [{
                 "id": 2, "type": "output", "name": "DSI-1",
                 "active": true, "current_workspace": "1", "focus": [4],
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
                 "nodes": [{
                     "id": 4, "type": "workspace", "name": "1", "output": "DSI-1",
                     "layout": "stacked", "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
