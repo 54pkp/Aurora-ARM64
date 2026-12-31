@@ -832,35 +832,35 @@ struct QamLevelDrag {
     geometry: panel_paint::QuickSliderGeometry,
     contact: QamContact,
     position: egui::Pos2,
-    volume_mute: Option<bool>,
-    output_request: Option<u64>,
+    muted: Option<bool>,
+    request: Option<u64>,
     frame: u64,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn bind_quick_output_drag(ui: &Ui, request: u64) {
+pub(crate) fn bind_quick_level_drag(ui: &Ui, row: &'static str, request: u64) {
     let frame = ui.ctx().cumulative_frame_nr();
     let key = ui.id().with("qam-quick-level-pointer");
     ui.ctx().data_mut(|data| {
         if let Some(mut hold) = data.get_temp::<QamLevelDrag>(key)
-            .filter(|hold| hold.row == row_id("volume")
+            .filter(|hold| hold.row == row_id(row)
                 && hold.frame == frame)
         {
-            hold.output_request = Some(request);
+            hold.request = Some(request);
             data.insert_temp(key, hold);
         }
     });
 }
 
 // Admission failure is current and row-local; delayed failures may only
-// retire the contact that actually queued that exact output request.
+// retire the contact that actually queued that exact request.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn retire_quick_level_drag(ui: &Ui, row: &'static str, request: Option<u64>) {
     let key = ui.id().with("qam-quick-level-pointer");
     ui.ctx().data_mut(|data| {
         if data.get_temp::<QamLevelDrag>(key).is_some_and(|hold|
             hold.row == row_id(row)
-                && request.is_none_or(|id| hold.output_request == Some(id)))
+                && request.is_none_or(|id| hold.request == Some(id)))
         {
             data.remove::<QamLevelDrag>(key);
         }
@@ -875,7 +875,28 @@ struct LevelStepTarget {
     scope: QuickSettingsDragScope,
     endpoint: u64,
     geometry: panel_paint::QuickSliderGeometry,
-    volume_mute: Option<bool>,
+    muted: Option<bool>,
+}
+
+impl LevelStepTarget {
+    fn same_owner(self, other: Self) -> bool {
+        self.scope == other.scope && self.endpoint == other.endpoint && self.muted == other.muted
+    }
+}
+
+// The producer stamps only a newly accepted native direction. Read the
+// exact frame and polarity; neither a held repeat nor a neutral frame proves
+// fresh intent for a replacement target.
+fn fresh_level_direction(ctx: &egui::Context, frame: u64, delta: i32) -> bool {
+    let arrow = match delta.signum() {
+        -1 => egui::Key::ArrowLeft,
+        1 => egui::Key::ArrowRight,
+        _ => return false,
+    };
+    ctx.data(|data| data.get_temp::<(u64, i32)>(Id::new("qam-fresh-game-gain-direction")))
+        == Some((frame, delta.signum()))
+        || ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == arrow)))
 }
 
 #[derive(Clone, Copy)]
@@ -1699,7 +1720,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 icon: real_geometry.icon_rect(rect, span).filter(|r| visible.contains_rect(*r) && clip.contains_rect(*r)), endpoint });
         let nav_key = ui.id().with("audio-direction-nav").with(id);
         let prior_nav = observe_target(ui.ctx(), nav_key, frame, nav_target);
-        let volume_mute = (key == "volume").then_some(model.volume_muted);
+        let muted = match key {
+            "volume" => Some(model.volume_muted),
+            "microphone" => availability.microphone_muted,
+            _ => None,
+        };
         let writable = writable && real_geometry.is_adjustable()
             && (key != "brightness" || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99));
         let pending_focus = backlight_focus.filter(|hold| {
@@ -1762,13 +1787,22 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         );
         let step_target = if interactive && writable {
             drag_scope.zip(endpoint).map(|(scope, endpoint)| LevelStepTarget {
-                scope, endpoint, geometry, volume_mute,
+                scope, endpoint, geometry, muted,
             })
         } else {
             None
         };
-        let prior_step = observe_target(ui.ctx(), ui.id().with("qam-quick-level-step").with(id), frame, step_target);
+        let step_key = ui.id().with("qam-quick-level-step").with(id);
+        let prior_step = observe_target(ui.ctx(), step_key, frame, step_target);
         let step_matches = prior_step.is_none_or(|previous| previous == step_target);
+        let fresh_key = step_key.with("fresh-direction-required");
+        if prior_step.is_some_and(|previous| match (previous, step_target) {
+            (Some(before), Some(now)) => !before.same_owner(now),
+            (None, None) => false,
+            _ => true,
+        }) {
+            ui.ctx().data_mut(|data| data.insert_temp(fresh_key, true));
+        }
         let stable_nav = nav_target.is_some() && prior_nav == Some(nav_target);
         let old_icon_press = take_quick_toggle_press(ui.ctx(), nav_key.with("icon-press"));
         // A touch on the actual painted icon is a navigation contact. The
@@ -1852,7 +1886,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let response = hit.as_ref().and_then(|h| h.response.as_ref());
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
             Some(ticket.endpoint) == endpoint && ticket.geometry == geometry
-                && ticket.volume_mute == volume_mute && writable && response.is_some()
+                && ticket.muted == muted && writable && response.is_some()
                 && focus.current == Some(id)
         });
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
@@ -1883,8 +1917,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
                 if pointer_down {
                     drag_owner = Some(QamLevelDrag {
-                        row: id, endpoint, scope, geometry, contact, position: pos, volume_mute,
-                        output_request: admitted.and_then(|hold| hold.output_request), frame,
+                        row: id, endpoint, scope, geometry, contact, position: pos, muted,
+                        request: admitted.and_then(|hold| hold.request), frame,
                     });
                 }
                 true
@@ -1911,6 +1945,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         { step_delta } else { 0 };
         if delta == 0 {
             return None;
+        }
+        if ui.ctx().data(|data| data.get_temp::<bool>(fresh_key)).unwrap_or(false) {
+            if step_target.is_none() || ui.ctx().will_discard() || !fresh_level_direction(ui.ctx(), frame, delta) {
+                return None;
+            }
+            ui.ctx().data_mut(|data| data.remove::<bool>(fresh_key));
         }
         let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
         if key == "brightness" && next != pct && keep_backlight_focus
@@ -2598,11 +2638,15 @@ mod tests {
         visit: u64,
         now: f64,
         tab: Id,
+        game: Option<u32>,
+        configure: Option<u64>,
         brightness_endpoint: Option<u64>,
         volume_endpoint: Option<u64>,
+        microphone_endpoint: Option<u64>,
+        fresh_direction: Option<i32>,
         native_output: bool,
         rejected_level: Option<(&'static str, Option<u64>)>,
-        bind_output_request: Option<u64>,
+        bind_level_request: Option<(&'static str, u64)>,
     }
 
     impl RevealHarness {
@@ -2625,8 +2669,9 @@ mod tests {
                     ..Default::default()
                 },
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
-                brightness_endpoint: None, volume_endpoint: None, native_output: false,
-                rejected_level: None, bind_output_request: None,
+                game: Some(4), configure: Some(8), brightness_endpoint: None, volume_endpoint: None,
+                microphone_endpoint: None, fresh_direction: None, native_output: false,
+                rejected_level: None, bind_level_request: None,
             }
         }
 
@@ -2645,9 +2690,13 @@ mod tests {
             let view = self.viewport;
             let pos = scroll_css * self.scale;
             self.now += 0.025;
+            let fresh_direction = self.fresh_direction.take();
             let mut result = (None, false, None);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(self.now),
                 events, ..Default::default() }, |ui| {
+                if let Some(delta) = fresh_direction {
+                    crate::bigpicture::quick_access::app_volume_target::stamp_gain_direction(&ctx, delta);
+                }
                 let frame = rail::begin_focus(ui, &mut self.focus, rail::RailInput {
                     preferred_entry: &[], visible_tabs: &[self.tab], active_tab: self.tab,
                     decky_subpage: false, dir, pressed, active: true,
@@ -2660,8 +2709,8 @@ mod tests {
                 self.focus.item(ui, self.tab, tab_rect, ui.clip_rect(), Place::Bar);
                 begin_row_reveal_pass(&ctx, pos, manual);
                 let scope = QuickSettingsDragScope {
-                    account: 1, login: 2, launch_epoch: 3, game: Some(4), launch_revision: 5,
-                    drawer: 6, visit: self.visit, page_visit: 7, configure: Some(8),
+                    account: 1, login: 2, launch_epoch: 3, game: self.game, launch_revision: 5,
+                    drawer: 6, visit: self.visit, page_visit: 7, configure: self.configure,
                     viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: view,
                 };
                 if let Some((row, request)) = self.rejected_level.take() {
@@ -2671,12 +2720,12 @@ mod tests {
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
                     self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
                     QuickSettingsDragTargets {
-                        scope: Some(scope), brightness: self.brightness_endpoint,
-                        volume: self.volume_endpoint, ..Default::default()
+                        scope: Some(scope), brightness: self.brightness_endpoint, volume: self.volume_endpoint,
+                        microphone: self.microphone_endpoint, ..Default::default()
                     },
                 );
-                if let Some(request) = self.bind_output_request.take() {
-                    bind_quick_output_drag(ui, request);
+                if let Some((row, request)) = self.bind_level_request.take() {
+                    bind_quick_level_drag(ui, row, request);
                 }
                 let settled = row_reveal_focus_committed(&ctx);
                 let offer = take_row_reveal(&ctx);
@@ -3213,7 +3262,130 @@ mod tests {
         assert_ne!(h.volume_endpoint, old);
         assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
         assert_eq!(h.focus.current, Some(volume));
+        assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+        h.fresh_direction = Some(1);
         assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(QuickSettingsSectionIntent::SetVolume(57)));
+    }
+
+    #[test]
+    fn w53_qam_level_repeats_wait_for_fresh_input_after_scope_or_endpoint_change() {
+        use QuickSettingsSectionIntent::{SetMicrophone, SetVolume};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.50] {
+                    let mut h = RevealHarness::new(true, 295.0, 420.0);
+                    h.scale = scale;
+                    h.viewport.max.y = h.viewport.top() + 295.0 * scale;
+                    h.volume_endpoint = Some(2);
+                    h.microphone_endpoint = Some(3);
+                    h.focus.current = Some(row_id("volume"));
+                    assert_eq!(h.frame(0.0, None, false, false).2, None);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
+
+                    // Same rendered geometry and unchanged logical focus, but
+                    // the game drops to the background and the host configures.
+                    h.game = None;
+                    h.configure = Some(9);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    assert_eq!(h.frame(0.0, None, false, false).2, None);
+                    h.fresh_direction = Some(-1);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None,
+                        "a wrong-polarity or previous-frame stamp cannot clear the latch");
+                    h.fresh_direction = Some(1);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
+
+                    h.volume_endpoint = Some(4);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    let arrow = |pressed, repeat| egui::Event::Key {
+                        key: egui::Key::ArrowRight, physical_key: Some(egui::Key::ArrowRight),
+                        pressed, repeat, modifiers: egui::Modifiers::NONE,
+                    };
+                    assert_eq!(h.frame_with_events(0.0, Some(Dir::Right), false, false,
+                        vec![arrow(true, true)]).2, None);
+                    assert_eq!(h.frame_with_events(0.0, None, false, false,
+                        vec![arrow(false, false)]).2, None);
+                    assert_eq!(h.frame_with_events(0.0, Some(Dir::Right), false, false,
+                        vec![arrow(true, false)]).2, Some(SetVolume(57)));
+
+                    // Mic remains the same logical row across a short
+                    // unavailable gap and a new readback for the same face.
+                    h.focus.current = Some(row_id("microphone"));
+                    h.fresh_direction = Some(1);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetMicrophone(46)));
+                    h.availability.microphone_disabled = Some("Unavailable");
+                    assert_eq!(h.frame(0.0, None, false, false).2, None);
+                    h.availability.microphone_disabled = None;
+                    h.microphone_endpoint = Some(5);
+                    h.focus.current = Some(row_id("microphone"));
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    h.fresh_direction = Some(1);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetMicrophone(46)));
+
+                    h.model.volume_muted = true;
+                    h.focus.current = Some(row_id("volume"));
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
+                    h.fresh_direction = Some(1);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_qam_mic_drag_retires_only_the_failed_request_or_current_rejection() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use QuickSettingsSectionIntent::SetMicrophone;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.50] {
+                    for failed_request in [None, Some(12)] {
+                        let mut h = RevealHarness::new(true, 295.0, 420.0);
+                        h.scale = scale;
+                        h.viewport.max.y = h.viewport.top() + 295.0 * scale;
+                        h.microphone_endpoint = Some(3);
+                        h.focus.current = Some(row_id("microphone"));
+                        assert_eq!(h.frame(0.0, None, false, false).2, None);
+                        let face = h.focus.focused().expect("real microphone focus face").0;
+                        let at = |part: f32| egui::pos2(face.left() + part * face.width(), face.center().y);
+                        let touch = |id, pos, phase| Event::Touch {
+                            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+                        };
+                        let primary = |pos, pressed| Event::PointerButton {
+                            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                        };
+                        let start = |id, pos| vec![touch(id, pos, TouchPhase::Start),
+                            Event::PointerMoved(pos), primary(pos, true)];
+                        let move_to = |pos| vec![touch(1, pos, TouchPhase::Move), Event::PointerMoved(pos)];
+                        h.bind_level_request = Some(("microphone", 12));
+                        assert!(matches!(h.frame_with_events(0.0, None, false, false, start(1, at(0.70))).2,
+                            Some(SetMicrophone(_))));
+                        // A stale receipt or another row cannot revoke this contact.
+                        h.rejected_level = Some(("microphone", Some(11)));
+                        assert!(matches!(h.frame_with_events(0.0, None, false, false, move_to(at(0.77))).2,
+                            Some(SetMicrophone(_))));
+                        h.rejected_level = Some(("volume", Some(12)));
+                        assert!(matches!(h.frame_with_events(0.0, None, false, false, move_to(at(0.84))).2,
+                            Some(SetMicrophone(_))));
+
+                        // The two production paths call the same exact request
+                        // retirement: a terminal failure, or a current stale refusal.
+                        h.rejected_level = Some(("microphone", failed_request));
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, move_to(at(0.66))).2, None);
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, move_to(at(0.73))).2, None);
+                        let end = vec![touch(1, at(0.73), TouchPhase::End),
+                            primary(at(0.73), false), Event::PointerGone];
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, end).2, None);
+                        assert!(matches!(h.frame_with_events(0.0, None, false, false, start(2, at(0.81))).2,
+                            Some(SetMicrophone(_))));
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -3232,11 +3404,14 @@ mod tests {
                 );
                 let volume = row_id("volume");
                 let mut focus = Focus::default();
-                let mut frame = |render: bool, endpoint: Option<u64>, step: i32| {
+                let mut frame = |render: bool, endpoint: Option<u64>, step: i32, fresh: bool| {
                     let mut intent = None;
                     let mut proof = None;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         if !render { return; }
+                        if fresh {
+                            crate::bigpicture::quick_access::app_volume_target::stamp_gain_direction(&ctx, step);
+                        }
                         focus.current = Some(volume);
                         focus.begin(ui, None, true);
                         let scope = QuickSettingsDragScope {
@@ -3261,13 +3436,13 @@ mod tests {
                 let name = "Same synthetic USB-C output name";
                 let old = observe_qam_endpoint(&ctx, "output", Some(&(1_u64, name)));
                 assert!(old.is_some());
-                assert_eq!(frame(true, old, 0), (None, old));
-                assert_eq!(frame(true, old, 1),
+                assert_eq!(frame(true, old, 0, false), (None, old));
+                assert_eq!(frame(true, old, 1, false),
                     (Some(QuickSettingsSectionIntent::SetVolume(57)), old));
 
                 // The whole QAM renderer misses a frame; there is no new slider
                 // paint, even though the supplied logical step item survives.
-                assert_eq!(frame(false, old, 0), (None, None));
+                assert_eq!(frame(false, old, 0, false), (None, None));
                 let current = if replace_endpoint {
                     assert_eq!(observe_qam_endpoint::<(u64, &str)>(&ctx, "output", None), None);
                     let new = observe_qam_endpoint(&ctx, "output", Some(&(2_u64, name)));
@@ -3277,9 +3452,10 @@ mod tests {
                     old
                 };
                 assert!(current.is_some());
-                assert_eq!(frame(true, current, 1), (None, current),
+                assert_eq!(frame(true, current, 1, false), (None, current),
                     "returning paint cannot spend a step routed from the retired row");
-                assert_eq!(frame(true, current, 1),
+                assert_eq!(frame(true, current, 1, false), (None, current));
+                assert_eq!(frame(true, current, 1, true),
                     (Some(QuickSettingsSectionIntent::SetVolume(57)), current),
                     "the freshly observed visible endpoint remains adjustable");
             }
@@ -4061,7 +4237,7 @@ mod tests {
             };
             let down = || vec![touch(start, TouchPhase::Start), Event::PointerMoved(start), button(start, true)];
             let move_to = |pos| vec![touch(pos, TouchPhase::Move), Event::PointerMoved(pos)];
-            h.bind_output_request = Some(12);
+            h.bind_level_request = Some(("volume", 12));
             assert!(matches!(h.frame_with_events(0.0, None, false, false, down()).2,
                 Some(QuickSettingsSectionIntent::SetVolume(_))));
             h.rejected_level = Some(("volume", Some(11)));
