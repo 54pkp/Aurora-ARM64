@@ -1686,6 +1686,7 @@ pub(crate) fn draw(
         family_review_binding,
         recent_playtime: recent_playtime.as_deref(),
         expanded_achievements: expanded_achievements.as_deref(),
+        achievement_stick_scrolling: f.stick_scroll != 0.0,
         family_availability_retry,
         family_preference_recovery,
         tab_scope: (secondary_scope.is_some() && bp.menu.is_none() && bp.quick_access.is_none())
@@ -2076,6 +2077,7 @@ struct DetailNavView<'a> {
     community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
+    achievement_stick_scrolling: bool,
     // Only the achievement Hub can use this receipt offline. Other personal
     // destinations keep their existing online scope.
     achievement_scope: Option<(DetailNavScope, bool)>,
@@ -2516,7 +2518,8 @@ fn detail_achievement_expand_key(ctx: &egui::Context) -> Id {
 }
 
 fn detail_achievements_expanded(ctx: &egui::Context, app: AppId, epoch: u64) -> bool {
-    ctx.data(|d| d.get_temp::<DetailAchievementExpand>(detail_achievement_expand_key(ctx)))
+    let key = detail_achievement_expand_key(ctx);
+    ctx.data(|d| d.get_temp::<DetailAchievementExpand>(key))
         .is_some_and(|s| s.app == app && s.epoch == epoch && s.expanded)
 }
 
@@ -2526,6 +2529,56 @@ fn set_detail_achievements_expanded(ctx: &egui::Context, app: AppId, epoch: u64,
         ctx.data_mut(|d| d.insert_temp(key, DetailAchievementExpand { app, epoch, expanded: true }));
     } else {
         ctx.data_mut(|d| d.remove::<DetailAchievementExpand>(key));
+    }
+}
+
+// Do not reveal the toggle's old rectangle on the activation frame.
+// Only the next real paint of this visit may choose a reading anchor.
+#[derive(Clone, Copy)]
+struct DetailAchievementShift {
+    app: AppId,
+    epoch: u64,
+    visit: Option<Id>,
+    frame: u64,
+    expanded: bool,
+    first_new: usize,
+}
+
+fn detail_achievement_shift_key(ctx: &egui::Context) -> Id {
+    private_ui_id(("detail-achievement-shift", ctx.viewport_id()))
+}
+
+fn take_detail_achievement_shift(
+    ctx: &egui::Context, app: AppId, epoch: u64, visit: Option<Id>,
+) -> Option<DetailAchievementShift> {
+    if ctx.will_discard() {
+        return None;
+    }
+    let (key, frame) = (detail_achievement_shift_key(ctx), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| {
+        let shift = d.get_temp::<DetailAchievementShift>(key)?;
+        if shift.frame == frame {
+            return None;
+        }
+        d.remove::<DetailAchievementShift>(key);
+        (shift.frame.checked_add(1) == Some(frame)
+            && shift.app == app && shift.epoch == epoch && shift.visit == visit)
+            .then_some(shift)
+    })
+}
+
+fn detail_achievement_toggle_id(app: AppId) -> Id {
+    Id::unique(("bp-steam-detail-ach-expand", app))
+}
+
+fn restore_detail_achievement_stop(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, clip: Rect) {
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    // The host uses DetailReveal with this pass's body clip, including the
+    // pinned tab, not the preceding Show more/less position.
+    bp.focus.moved = !clip.intersect(ui.clip_rect()).contains_rect(rect);
+    if bp.focus.moved {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -7764,7 +7817,7 @@ fn draw_achievement_detail_row(
         s,
     );
     let row = Rect::from_min_size(origin, vec2(width, layout.height));
-    let visible = clip.intersect(row);
+    let visible = clip.intersect(ui.clip_rect()).intersect(row);
     if visible.is_positive() {
         let p = ui.painter().with_clip_rect(visible);
         if layout.art_side > 0.0 && let Some(url) = item.icon.as_deref() {
@@ -7772,8 +7825,18 @@ fn draw_achievement_detail_row(
                 pos2(row.left() + layout.pad_x + layout.art_side * 0.5, row.center().y),
                 vec2(layout.art_side, layout.art_side),
             );
-            if clip.contains_rect(art) {
-                w::paint_cover(ui, art, url, primitives::corner_radius(3.0 * s));
+            // Keep the decode size, center-crop UVs and rounded destination
+            // unchanged. Only the painter's scissor follows the live body.
+            let art_clip = visible.intersect(art);
+            if art_clip.is_positive()
+                && let Some(texture) = w::cover_texture_first(ui, art, &[url])
+                && let Some(uv) = detail_cover_uv(texture.size, art)
+            {
+                p.with_clip_rect(art_clip).add(
+                    egui::epaint::RectShape::filled(
+                        art, primitives::corner_radius(3.0 * s), Color32::WHITE,
+                    ).with_texture(texture.id, uv),
+                );
             }
         }
         let text_x = row.left() + layout.pad_x + layout.art_offset;
@@ -7823,6 +7886,8 @@ fn draw_achievement_expand_toggle(
     shown_count: usize,
     total_count: usize,
     interactive: bool,
+    anchor: bool,
+    visit: Option<Id>,
     s: f32,
 ) -> (f32, bool) {
     let label = if expanded { t!("Show less") } else { t!("Show more") };
@@ -7840,7 +7905,10 @@ fn draw_achievement_expand_toggle(
         (pad_y * 2.0 + label_g.size().y.max(hint_g.size().y)).max(min_row_h)
     };
     let rect = Rect::from_min_size(origin, vec2(width, h));
-    let toggle_id = Id::unique(("bp-steam-detail-ach-expand", app_id));
+    let toggle_id = detail_achievement_toggle_id(app_id);
+    if anchor {
+        restore_detail_achievement_stop(bp, ui, toggle_id, detail_secondary_hit_rect(rect), clip);
+    }
     let controller = detail_secondary_controller(bp, toggle_id);
     let hit_clip = if interactive { detail_secondary_hit_clip(ui, rect, clip) } else { Rect::NOTHING };
     let hit = bp.focus.item(ui, toggle_id, rect, hit_clip, super::super::focus::Place::Page);
@@ -7864,7 +7932,7 @@ fn draw_achievement_expand_toggle(
         p.line_segment([rect.left_bottom(), rect.right_bottom()],
             Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
     }
-    let binding = private_ui_id(("detail-achievement-expand-binding", app_id, bp.page_focus_epoch, expanded));
+    let binding = private_ui_id(("detail-achievement-expand-binding", app_id, bp.page_focus_epoch, visit, expanded));
     let toggled = observe_detail_gesture(
         ui,
         ("detail-achievement-expand", toggle_id),
@@ -7899,6 +7967,14 @@ fn draw_your_stuff_tab(
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
 
+    let toggle_id = detail_achievement_toggle_id(model.app_id);
+    let shift = take_detail_achievement_shift(ui.ctx(), model.app_id, bp.page_focus_epoch, navigation.tab_scope);
+    if shift.is_some() && bp.focus.current == Some(toggle_id) {
+        // A queued confirm still belongs to the retired face, even if the
+        // same ID happens to fit in the new frame. A fresh presented face
+        // gets its own controller or pointer gesture below on a later frame.
+        bp.focus.take_press();
+    }
     if let Some(height) = draw_soundtrack_detail_notice(ui, area, clip, model, navigation, s) {
         return (height, None, None);
     }
@@ -8019,6 +8095,14 @@ fn draw_your_stuff_tab(
         } else {
             items.len().min(DETAIL_ACHIEVEMENT_PREVIEW_LIMIT)
         };
+        let mut anchor = shift.filter(|shift| expandable && shift.expanded == expanded
+            && bp.focus.current == Some(toggle_id) && bp.focus.last_dir.is_none()
+            && navigation.interactive && !navigation.achievement_stick_scrolling
+            && clip.intersect(ui.clip_rect()).is_positive()
+            && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && super::super::handoff::focused(ui.ctx())
+            && ui.input(|i| i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down()
+                && !i.pointer.any_pressed() && !i.pointer.any_released()));
         let mut listed_hidden = 0usize;
         for (index, item) in items.iter().take(shown_count).enumerate() {
             if item.hidden && !item.unlocked {
@@ -8027,13 +8111,16 @@ fn draw_your_stuff_tab(
             let h = draw_achievement_detail_row(ui, pos2(left, y), width, row_h, clip, item, show_rarity, s);
             let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
             if navigation.interactive && ui.is_enabled() {
-                register_achievement_read_stops(
-                    bp,
-                    ui,
-                    private_ui_id(("detail-achievement-read", model.app_id, bp.page_focus_epoch, index, &item.name)),
-                    row_rect,
-                    s,
-                );
+                let read_id = private_ui_id(("detail-achievement-read", model.app_id,
+                    bp.page_focus_epoch, index, &item.name));
+                if anchor.is_some_and(|shift| shift.expanded && shift.first_new == index) {
+                    // Prefer what the player just disclosed, not the toggle
+                    // now far below. Long rows use the first real read slice.
+                    let slice = detail_read_slices(row_rect, s).next().unwrap_or(row_rect);
+                    restore_detail_achievement_stop(bp, ui, read_id.with(0usize), slice, clip);
+                    anchor = None;
+                }
+                register_achievement_read_stops(bp, ui, read_id, row_rect, s);
             }
             y += h;
         }
@@ -8080,13 +8167,20 @@ fn draw_your_stuff_tab(
                 shown_count,
                 total_disclosed,
                 navigation.interactive && ui.is_enabled(),
+                anchor.is_some(),
+                navigation.tab_scope,
                 s,
             );
             if toggled {
-                set_detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch, !expanded);
-                bp.focus.current = Some(Id::unique(("bp-steam-detail-ach-expand", model.app_id)));
-                bp.focus.moved = true;
-                ui.ctx().request_repaint();
+                let ctx = ui.ctx();
+                set_detail_achievements_expanded(ctx, model.app_id, bp.page_focus_epoch, !expanded);
+                let shift = DetailAchievementShift {
+                    app: model.app_id, epoch: bp.page_focus_epoch, visit: navigation.tab_scope,
+                    frame: ctx.cumulative_frame_nr(), expanded: !expanded, first_new: shown_count,
+                };
+                let key = detail_achievement_shift_key(ctx);
+                ctx.data_mut(|d| d.insert_temp(key, shift));
+                ctx.request_repaint();
             }
             y += toggle_h;
         }
@@ -16729,6 +16823,326 @@ mod tests {
         // Navigating to a new page_focus_epoch automatically resets expansion state.
         assert!(!detail_achievements_expanded(&ctx, full_model.app_id, bp.page_focus_epoch + 1));
         assert!(!detail_achievements_expanded(&ctx, full_model.app_id + 1, bp.page_focus_epoch));
+    }
+
+
+    #[test]
+    fn w53_m33x_achievement_reveal_follows_real_expand_collapse_paint() {
+        use super::super::super::focus::{Dir, Place, Scroller};
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for (scale, chinese) in [(1.0, false), (1.42, true), (1.5, false)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1184.0, 704.0));
+            let view = Rect::from_min_max(pos2(0.0, 48.0), pos2(1184.0, 656.0));
+            let mut model = sample_game_model(DetailTab::YourStuff);
+            model.achievements_unlocked = 4;
+            model.achievements_total = 12;
+            model.dlc_count = 0;
+            model.has_media_page = false;
+            model.achievements = (0..12).map(|i| DetailAchievementItem {
+                name: if chinese { format!("长成就名称与说明 {i}") } else { format!("Long achievement text and rule {i}") },
+                description: if chinese {
+                    "在单次挑战中收集遗物，再原路返回，确认没有丢失目标。".repeat(14)
+                } else {
+                    "Collect the remaining samples without losing the first checkpoint. ".repeat(16)
+                },
+                unlocked: i < 4, hidden: false, unlock_time: None, global_percent: None, icon: None,
+            }).collect();
+            let app = model.app_id;
+            let epoch = bp.page_focus_epoch;
+            let toggle = detail_achievement_toggle_id(app);
+            let read_stop = |index: usize| private_ui_id(("detail-achievement-read", app, epoch,
+                index, &model.achievements[index].name)).with(0usize);
+            let first_new = read_stop(6);
+            let sub = |pos, down| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), pos,
+                    phase: if down { TouchPhase::Start } else { TouchPhase::End }, force: None },
+            ];
+            let mut sc = Scroller::default();
+            let mut step = |bp: &mut BigPicture, sc: &mut Scroller, model: &GameDetailModel,
+                dir: Option<Dir>, a: bool, events: Vec<Event>, stick: f32|
+            {
+                let mut observation = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.recording_fresh_a = a;
+                    bp.focus.begin(ui, dir, a);
+                    let painted_scroll = sc.pos;
+                    let visit = private_ui_id(("m33x-achievement-fixture", model.app_id,
+                        bp.page_focus_epoch, model.active_tab));
+                    let (height, action, aux, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                        view, top: view.top() - painted_scroll, scale,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                        logo_anchor: None, interface_high_contrast: Some(false), steam_launcher: true,
+                        standard_text_scale: false, steam_art: None, store_shots: vec![], social: None,
+                        share: None, family: None, primary_scope: None, secondary_scope: None,
+                    }, model, None, None, None, None, DetailNavView {
+                        interactive: true, tab_scope: Some(visit),
+                        achievement_stick_scrolling: stick != 0.0, ..Default::default()
+                    }, None);
+                    let reveal = detail_reveal(&ctx, &Page::Game(model.app_id), bp.page_focus_epoch);
+                    let focus = bp.focus.focused();
+                    sc.target += stick;
+                    if let (true, Some(g), Some(id), Some((rect, Place::Page))) =
+                        (bp.focus.moved, reveal, bp.focus.current, focus)
+                    {
+                        g.reveal(sc, id, rect);
+                    }
+                    sc.clamp(height, view.height());
+                    sc.pos = sc.target; // deterministically settle the real host target between paints
+                    let toggle_paint = ui.ctx().read_response(toggle).map(|hit| hit.rect);
+                    observation = Some((height, reveal, focus.map(|(r, _)| r), toggle_paint,
+                        bp.focus.moved, action.is_none() && aux.is_none()));
+                });
+                textures.finish(&mut out);
+                let (height, reveal, focus, toggle_paint, moved, no_action) = observation.unwrap();
+                assert!(no_action, "gesture must not leave the Detail body");
+                (height, reveal.unwrap().body, focus, toggle_paint, moved)
+            };
+            let expanded = |bp: &BigPicture| detail_achievements_expanded(&ctx, app, bp.page_focus_epoch);
+            let bottom = |sc: &mut Scroller, height: f32| {
+                sc.pos = (height - view.height()).max(0.0);
+                sc.target = sc.pos;
+            };
+
+            bp.focus.current = Some(read_stop(5));
+            let (short, _, _, _, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            bottom(&mut sc, short);
+            step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            for _ in 0..24 {
+                if bp.focus.current == Some(toggle) { break; }
+                step(&mut bp, &mut sc, &model, Some(Dir::Down), false, vec![], 0.0);
+            }
+            assert_eq!(bp.focus.current, Some(toggle), "D-pad reaches painted Show more at {scale}");
+            let (_, body, _, r, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            assert!(body.contains_rect(r.expect("collapsed toggle presented")));
+            let before = sc.pos;
+            let (during, _, _, _, moved) = step(&mut bp, &mut sc, &model, None, true, vec![], 0.0);
+            assert!(expanded(&bp), "fresh A expands the actual face");
+            assert!((during - short).abs() < 0.1, "activation paint still uses the short lane");
+            assert!(!moved && (sc.pos - before).abs() < 0.01, "old rectangle must not drive a reveal");
+            assert!(!bp.focus.exists(first_new));
+
+            let (long, _, _, _, _) = step(&mut bp, &mut sc, &model, None, true, vec![], 0.0);
+            assert!(expanded(&bp) && long > short + view.height(), "old A cannot collapse");
+            assert_eq!(bp.focus.current, Some(first_new), "next real paint anchors the first new row");
+            let (_, body, focused, _, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            assert!(body.contains_rect(focused.unwrap()), "reading stop above footer and below pinned tabs");
+
+            bottom(&mut sc, long);
+            let (_, body, _, r, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            let show_less = r.expect("expanded toggle at bottom");
+            assert!(body.contains_rect(show_less));
+            step(&mut bp, &mut sc, &model, None, false, sub(show_less.center(), true), 0.0);
+            assert!(expanded(&bp), "touch down cannot collapse");
+            step(&mut bp, &mut sc, &model, None, false, sub(show_less.center(), false), 0.0);
+            assert!(!expanded(&bp), "actual Show less release collapses");
+            step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            let (_, body, _, r, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            let show_more = r.expect("collapsed toggle revealed");
+            assert!(body.contains_rect(show_more));
+            assert_eq!(bp.focus.current, Some(toggle));
+            assert!(!bp.focus.exists(first_new));
+
+            // A touch begun on this face cannot survive a real other-tab
+            // paint, not even when it releases at the same old coordinates.
+            let mut elsewhere = model.clone();
+            elsewhere.active_tab = DetailTab::Community;
+            step(&mut bp, &mut sc, &model, None, false, sub(show_more.center(), true), 0.0);
+            step(&mut bp, &mut sc, &elsewhere, None, false, vec![], 0.0);
+            bottom(&mut sc, short);
+            step(&mut bp, &mut sc, &model, None, false, sub(show_more.center(), false), 0.0);
+            assert!(!expanded(&bp), "release from a retired paint must not expand");
+            let (_, _, _, r, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+            let point = r.expect("fresh collapsed face").center();
+            step(&mut bp, &mut sc, &model, None, false, sub(point, true), 0.0);
+            step(&mut bp, &mut sc, &model, None, false, sub(point, false), 0.0);
+            assert!(expanded(&bp), "a new touch still expands");
+
+            if scale == 1.0 {
+                let before = sc.pos;
+                let (_, _, _, _, moved) = step(&mut bp, &mut sc, &model, None, false, vec![], 18.0);
+                assert!(!moved);
+                assert!((sc.pos - before - 18.0).abs() < 0.01, "manual stick owns the new scroll");
+                step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+                assert_ne!(bp.focus.current, Some(first_new), "abandoned anchor cannot reappear");
+            } else if chinese {
+                step(&mut bp, &mut sc, &elsewhere, None, false, vec![], 0.0);
+                step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
+                assert_ne!(bp.focus.current, Some(first_new), "tab roundtrip expires the anchor");
+            } else {
+                bp.page_focus_epoch = epoch.wrapping_add(1);
+                let mut another = model.clone();
+                another.app_id += 1;
+                step(&mut bp, &mut sc, &another, None, false, vec![], 0.0);
+                assert!(!detail_achievements_expanded(&ctx, another.app_id, bp.page_focus_epoch));
+                assert_ne!(bp.focus.current, Some(first_new), "another game/visit cannot inherit the anchor");
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m33x_achievement_ready_brush_scissors_full_uv_for_fractional_row_edges() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}};
+
+        struct Artwork {
+            state: AtomicU8,
+            unlocked: SizedTexture,
+            locked: SizedTexture,
+            calls: Mutex<Vec<String>>,
+        }
+        impl TextureLoader for Artwork {
+            fn id(&self) -> &str { "m33x-offline-achievement-artwork" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                if !uri.starts_with("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/m33x-") {
+                    return Err(LoadError::NotSupported);
+                }
+                self.calls.lock().unwrap().push(uri.to_owned());
+                match self.state.load(Ordering::Relaxed) {
+                    0 => Ok(TexturePoll::Pending { size: None }),
+                    1 => Ok(TexturePoll::Ready { texture: if uri.contains("m33x-gray") { self.locked } else { self.unlocked } }),
+                    _ => Err(LoadError::Loading("HTTP 404 Not Found".into())),
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let (color, gray) = (Color32::from_rgb(40, 180, 240), Color32::from_gray(124));
+        let dimensions = [48, 24];
+        let upload = |name, ink| ctx.load_texture(name, egui::ColorImage::filled(dimensions, ink),
+            egui::TextureOptions::LINEAR);
+        let unlocked_tex = upload("m33x-ready-colored", color);
+        let locked_tex = upload("m33x-ready-gray", gray);
+        let size = vec2(48.0, 24.0);
+        let loader = Arc::new(Artwork {
+            state: AtomicU8::new(0), unlocked: SizedTexture::new(unlocked_tex.id(), size),
+            locked: SizedTexture::new(locked_tex.id(), size), calls: Mutex::new(Vec::new()),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(345.0, 830.0));
+        let raw = model::Achievement {
+            name: "超长成就标题 Long bilingual objective".repeat(3),
+            description: "将进度移到顶部或底部，仍保留可见图像。 Narrow layout should keep the whole crop. ".repeat(5),
+            icon: "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/m33x-colored.png".into(),
+            icon_gray: "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/m33x-gray.png".into(),
+            hidden: false, unlocked: true, unlock_time: 1_735_603_200, global_percent: 64.0,
+        };
+        let unlocked = DetailAchievementItem::from_cached(42, &raw, true);
+        let locked = DetailAchievementItem::from_cached(42, &model::Achievement { unlocked: false, ..raw.clone() }, true);
+        let hidden = DetailAchievementItem::from_cached(42, &model::Achievement {
+            unlocked: false, hidden: true, ..raw
+        }, true);
+        assert_eq!(unlocked.icon.as_deref(), Some(raw_icon_for_test(false)));
+        assert_eq!(locked.icon.as_deref(), Some(raw_icon_for_test(true)));
+        assert!(hidden.icon.is_none());
+
+        for scale in [1.0, 1.42, 1.5] {
+            for (mode, state, edge, item, request, ready) in [
+                ("cold-top", 0, 0, &unlocked, Some(false), None),
+                ("ready-top", 1, 0, &unlocked, Some(false), Some((unlocked_tex.id(), color))),
+                ("ready-bottom", 1, 1, &locked, Some(true), Some((locked_tex.id(), gray))),
+                ("body-disjoint", 1, 2, &unlocked, None, None),
+                ("ancestor-disjoint", 1, 3, &unlocked, None, None),
+                ("missing", 2, 0, &unlocked, Some(false), None),
+                ("hidden", 1, 4, &hidden, None, None),
+            ] {
+                loader.state.store(state, Ordering::Relaxed);
+                loader.calls.lock().unwrap().clear();
+                let mut expected_art = Rect::NOTHING;
+                let mut expected_clip = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let origin = pos2(20.0, 42.0);
+                    let (width, min_h) = (252.0, paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, scale));
+                    let layout = achievement_detail_row_layout(ui.painter(), width, min_h, item, true,
+                        item.icon.is_some(), scale);
+                    expected_art = Rect::from_min_size(
+                        pos2(origin.x + layout.pad_x, origin.y + (layout.height - layout.art_side) * 0.5),
+                        egui::Vec2::splat(layout.art_side),
+                    );
+                    let mut body = screen;
+                    let mut ancestor = screen;
+                    match edge {
+                        0 => body.min.y = expected_art.top() + 0.75,
+                        1 => {
+                            body.max.y = expected_art.bottom() - 0.75;
+                            ancestor.min.x = expected_art.left() + 1.25;
+                        }
+                        2 => body.max.y = expected_art.top() - 0.25,
+                        3 => ancestor.max.x = expected_art.left() - 0.25,
+                        _ => {}
+                    }
+                    ui.set_clip_rect(ancestor);
+                    expected_clip = body.intersect(ancestor).intersect(expected_art);
+                    draw_achievement_detail_row(ui, origin, width, min_h, body, item, true, scale);
+                });
+                textures.with_frame(&mut out, |atlas, out| {
+                    let calls = loader.calls.lock().unwrap();
+                    match request {
+                        Some(gray) => {
+                            assert_eq!(calls.len(), 1, "{mode} at {scale}");
+                            assert!(calls[0].starts_with(raw_icon_for_test(gray)), "source provenance");
+                        }
+                        None => assert!(calls.is_empty(), "{mode} must not request an image"),
+                    }
+                    let rects: Vec<_> = out.shapes.iter().filter_map(|c| match &c.shape {
+                        egui::Shape::Rect(r) => r.brush.as_ref().filter(|b|
+                            b.fill_texture_id == unlocked_tex.id() || b.fill_texture_id == locked_tex.id())
+                            .map(|b| (r, b, c.clip_rect)),
+                        _ => None,
+                    }).collect();
+                    let prims = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                    let meshes: Vec<_> = prims.iter().filter_map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) if m.texture_id == unlocked_tex.id()
+                            || m.texture_id == locked_tex.id() => Some((m, p.clip_rect)),
+                        _ => None,
+                    }).collect();
+                    if let Some((id, ink)) = ready {
+                        assert_eq!(rects.len(), 1, "{mode} at {scale}");
+                        let (r, brush, clip) = rects[0];
+                        assert!((r.rect.min - expected_art.min).length() < 0.01);
+                        assert!((r.rect.max - expected_art.max).length() < 0.01);
+                        assert_eq!(brush.fill_texture_id, id);
+                        assert!((brush.uv.min - pos2(0.25, 0.0)).length() < 0.0001);
+                        assert!((brush.uv.max - pos2(0.75, 1.0)).length() < 0.0001);
+                        assert!((clip.min - expected_clip.min).length() < 0.01);
+                        assert!((clip.max - expected_clip.max).length() < 0.01);
+                        assert!(clip.is_positive() && !clip.contains_rect(r.rect));
+                        assert!(meshes.iter().any(|(m, c)| m.texture_id == id
+                            && m.calc_bounds().intersect(*c).is_positive()
+                            && expected_clip.expand(0.01).contains_rect(*c)));
+                        let image = atlas.image(id).expect("real synthetic upload");
+                        assert_eq!(image.size, dimensions);
+                        assert!(image.pixels.iter().all(|p| *p == ink));
+                    } else {
+                        assert!(rects.is_empty() && meshes.is_empty(), "{mode} painted false artwork");
+                    }
+                });
+            }
+        }
+    }
+
+    fn raw_icon_for_test(gray: bool) -> &'static str {
+        if gray {
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/m33x-gray.png"
+        } else {
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/42/m33x-colored.png"
+        }
     }
 
     #[test]
