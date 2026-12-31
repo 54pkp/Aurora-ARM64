@@ -1443,7 +1443,7 @@ impl Mailbox {
         self.try_enqueue_at(cue, now, now, owner)
     }
 
-    /// Non-blocking enqueue for the UI thread: drops cleanly if no backend is
+    /// Non-blocking enqueue for the UI thread: drops cleanly if the worker is
     /// available, PipeWire is in failure cooldown, rate-limited, or contended.
     fn try_enqueue_at(
         &self,
@@ -1548,55 +1548,132 @@ impl Player {
     }
 }
 
-fn worker_loop(mailbox: &'static Mailbox) {
-    let Some(backend) = Backend::detect() else {
-        mailbox.available.store(false, Ordering::Release);
-        return;
-    };
-    let Some(mut files) = CueFiles::materialize() else {
-        mailbox.available.store(false, Ordering::Release);
-        return;
-    };
-    loop {
-        let item = {
-            let Ok(mut guard) = mailbox.pending.lock() else {
+/// The worker owns setup and stays asleep when there is no admitted cue.
+/// Cold setup is shared across routes, unlike playback failure cooldown.
+trait WorkerIo {
+    type Backend;
+    type Files;
+
+    fn now(&self) -> Instant;
+    fn detect(&mut self) -> Option<Self::Backend>;
+    fn materialize(&mut self) -> Option<Self::Files>;
+    fn has_cue(&self, files: &Self::Files, cue: Cue) -> bool;
+    fn play(
+        &mut self,
+        backend: &Self::Backend,
+        files: &Self::Files,
+        mailbox: &Mailbox,
+        item: &QueuedCue,
+    ) -> PlaybackOutcome;
+}
+
+struct LocalWorkerIo;
+
+impl WorkerIo for LocalWorkerIo {
+    type Backend = Backend;
+    type Files = CueFiles;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn detect(&mut self) -> Option<Backend> {
+        Backend::detect()
+    }
+
+    fn materialize(&mut self) -> Option<CueFiles> {
+        CueFiles::materialize()
+    }
+
+    fn has_cue(&self, files: &CueFiles, cue: Cue) -> bool {
+        files.path(cue).is_file()
+    }
+
+    fn play(
+        &mut self,
+        backend: &Backend,
+        files: &CueFiles,
+        mailbox: &Mailbox,
+        item: &QueuedCue,
+    ) -> PlaybackOutcome {
+        backend.play_file(
+            files.path(item.cue),
+            || mailbox.admit_playback(item, Instant::now()),
+            || mailbox.authorized(item),
+        )
+    }
+}
+
+struct PlaybackWorker<I: WorkerIo> {
+    io: I,
+    backend: Option<I::Backend>,
+    files: Option<I::Files>,
+    setup_retry_after: Option<Instant>,
+}
+
+impl<I: WorkerIo> PlaybackWorker<I> {
+    fn new(io: I) -> Self {
+        Self { io, backend: None, files: None, setup_retry_after: None }
+    }
+
+    fn process(&mut self, mailbox: &Mailbox, item: QueuedCue) {
+        let now = self.io.now();
+        if !mailbox.playable(&item, now)
+            || self.setup_retry_after.is_some_and(|until| now < until)
+        {
+            return;
+        }
+        if let Ok(backoff) = mailbox.backoff.lock()
+            && backoff.is_cooling_down_for(item.output_route, now)
+        {
+            return;
+        }
+        if self.backend.is_none() {
+            self.backend = self.io.detect();
+            if self.backend.is_none() {
+                self.setup_retry_after = Some(self.io.now() + INITIAL_FAILURE_BACKOFF);
+                return;
+            }
+        }
+        // Backend discovery itself can spend the entire queue lifetime.
+        if !mailbox.playable(&item, self.io.now()) {
+            return;
+        }
+        if self.files.as_ref().is_none_or(|files| !self.io.has_cue(files, item.cue)) {
+            let Some(files) = self.io.materialize() else {
+                let now = self.io.now();
+                self.setup_retry_after = Some(now + INITIAL_FAILURE_BACKOFF);
+                if self.files.is_some() {
+                    mailbox.record_playback_outcome(&item, PlaybackOutcome::Failed, now);
+                }
                 return;
             };
-            while guard.is_none() {
-                let Ok(next) = mailbox.wake.wait(guard) else {
-                    return;
-                };
-                guard = next;
-            }
-            guard.take()
-        };
-        if let Some(item) = item {
-            if !mailbox.playable(&item, Instant::now()) {
-                continue;
-            }
-            if let Ok(backoff) = mailbox.backoff.lock()
-                && backoff.is_cooling_down_for(item.output_route, Instant::now())
-            {
-                continue;
-            }
-            if !files.path(item.cue).is_file() {
-                if let Some(rebuilt) = CueFiles::materialize() {
-                    files = rebuilt;
-                } else {
-                    mailbox.record_playback_outcome(&item, PlaybackOutcome::Failed, Instant::now());
-                    continue;
-                }
-            }
-            if !mailbox.playable(&item, Instant::now()) {
-                continue;
-            }
-            let outcome = backend.play_file(
-                files.path(item.cue),
-                || mailbox.admit_playback(&item, Instant::now()),
-                || mailbox.authorized(&item),
-            );
-            mailbox.record_playback_outcome(&item, outcome, Instant::now());
+            self.files = Some(files);
         }
+        self.setup_retry_after = None;
+        // Do not replay a cue that aged out or lost authority during setup.
+        if !mailbox.playable(&item, self.io.now()) {
+            return;
+        }
+        if let (Some(backend), Some(files)) = (&self.backend, &self.files) {
+            let outcome = self.io.play(backend, files, mailbox, &item);
+            mailbox.record_playback_outcome(&item, outcome, self.io.now());
+        }
+    }
+}
+
+fn wait_for_cue(mailbox: &Mailbox) -> Option<QueuedCue> {
+    let mut guard = mailbox.pending.lock().ok()?;
+    while guard.is_none() {
+        guard = mailbox.wake.wait(guard).ok()?;
+    }
+    guard.take()
+}
+
+fn worker_loop(mailbox: &'static Mailbox) {
+    let mut worker = PlaybackWorker::new(LocalWorkerIo);
+    while let Some(item) = wait_for_cue(mailbox) {
+        worker.process(mailbox, item);
     }
 }
 
@@ -1871,6 +1948,129 @@ use crate::test_textures::FrameTextures;
         assert_eq!(cues_on, [Cue::Confirm]);
         let fresh_permit = owner.permit(mailbox.master_generation());
         assert!(mailbox.try_enqueue_owned(Cue::Back, t0 + Duration::from_millis(80), Some(fresh_permit)));
+    }
+
+    struct SyntheticWorkerIo<'a> {
+        mailbox: &'a Mailbox,
+        now: Instant,
+        backend_ready: bool,
+        files_ready: bool,
+        materialize_delay: Duration,
+        invalidate_during_setup: Option<Option<u64>>,
+        probes: usize,
+        materializations: usize,
+        played: Vec<(Cue, u64)>,
+    }
+
+    impl<'a> SyntheticWorkerIo<'a> {
+        fn new(mailbox: &'a Mailbox, now: Instant) -> Self {
+            Self {
+                mailbox, now, backend_ready: true, files_ready: true,
+                materialize_delay: Duration::ZERO, invalidate_during_setup: None,
+                probes: 0, materializations: 0, played: Vec::new(),
+            }
+        }
+    }
+
+    impl WorkerIo for SyntheticWorkerIo<'_> {
+        type Backend = ();
+        type Files = ();
+
+        fn now(&self) -> Instant { self.now }
+
+        fn detect(&mut self) -> Option<()> {
+            self.probes += 1;
+            self.backend_ready.then_some(())
+        }
+
+        fn materialize(&mut self) -> Option<()> {
+            self.materializations += 1;
+            self.now += self.materialize_delay;
+            if let Some(route) = self.invalidate_during_setup.take() {
+                self.mailbox.observe_audio_readback(route, route.is_none());
+            }
+            self.files_ready.then_some(())
+        }
+
+        fn has_cue(&self, _: &(), _: Cue) -> bool { true }
+
+        fn play(&mut self, _: &(), _: &(), mailbox: &Mailbox, item: &QueuedCue) -> PlaybackOutcome {
+            if !mailbox.admit_playback(item, self.now) || !mailbox.authorized(item) {
+                return PlaybackOutcome::Revoked;
+            }
+            self.played.push((item.cue, item.output_route));
+            PlaybackOutcome::Finished
+        }
+    }
+
+    fn process_admitted(worker: &mut PlaybackWorker<SyntheticWorkerIo<'_>>, cue: Cue) {
+        let mailbox = worker.io.mailbox;
+        assert!(mailbox.try_enqueue(cue, worker.io.now));
+        assert!(!mailbox.pending.lock().unwrap().is_none());
+        worker.process(mailbox, wait_for_cue(mailbox).unwrap());
+        assert!(mailbox.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn w53_nav_worker_cold_setup_recovers_only_for_fresh_admitted_cues() {
+        let mailbox = Mailbox::new();
+        mailbox.observe_audio_readback(Some(10), false);
+        let start = Instant::now();
+        let mut worker = PlaybackWorker::new(SyntheticWorkerIo::new(&mailbox, start));
+        worker.io.backend_ready = false;
+        process_admitted(&mut worker, Cue::Confirm);
+        assert_eq!((worker.io.probes, worker.io.materializations), (1, 0));
+
+        // Even switching outputs cannot spin the shared setup before its retry window.
+        worker.io.now = start + Duration::from_millis(100);
+        mailbox.observe_audio_readback(Some(11), false);
+        process_admitted(&mut worker, Cue::Back);
+        assert_eq!((worker.io.probes, worker.io.materializations), (1, 0));
+
+        worker.io.now = start + INITIAL_FAILURE_BACKOFF;
+        worker.io.backend_ready = true;
+        worker.io.files_ready = false;
+        process_admitted(&mut worker, Cue::FocusMove);
+        assert_eq!((worker.io.probes, worker.io.materializations), (2, 1));
+
+        worker.io.files_ready = true;
+        worker.io.now += Duration::from_millis(100);
+        process_admitted(&mut worker, Cue::Back);
+        assert_eq!((worker.io.probes, worker.io.materializations), (2, 1));
+
+        // Successful but slow preparation may warm the backend, never play stale input.
+        worker.io.now = start + INITIAL_FAILURE_BACKOFF * 2;
+        worker.io.materialize_delay = MAX_QUEUE_AGE + Duration::from_millis(1);
+        process_admitted(&mut worker, Cue::Confirm);
+        assert_eq!((worker.io.probes, worker.io.materializations), (2, 2));
+        assert!(worker.io.played.is_empty());
+
+        process_admitted(&mut worker, Cue::TabSwitch);
+        assert_eq!(worker.io.played, [(Cue::TabSwitch, 11)]);
+        assert!(!mailbox.try_enqueue(Cue::TabSwitch, worker.io.now));
+        assert!(mailbox.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn w53_nav_worker_setup_drops_muted_and_rebound_cues() {
+        for route_change in [None, Some(12)] {
+            let mailbox = Mailbox::new();
+            mailbox.observe_audio_readback(Some(11), false);
+            let mut worker = PlaybackWorker::new(SyntheticWorkerIo::new(&mailbox, Instant::now()));
+            worker.io.invalidate_during_setup = Some(route_change);
+            process_admitted(&mut worker, Cue::Confirm);
+            assert_eq!((worker.io.probes, worker.io.materializations), (1, 1));
+            assert!(worker.io.played.is_empty());
+
+            let current_route = route_change.unwrap_or(11);
+            if route_change.is_none() {
+                assert!(!mailbox.try_enqueue(Cue::Back, worker.io.now));
+                mailbox.observe_audio_readback(Some(current_route), false);
+            }
+            process_admitted(&mut worker, Cue::Back);
+            assert_eq!(worker.io.played, [(Cue::Back, current_route)]);
+            assert_eq!((worker.io.probes, worker.io.materializations), (1, 1));
+        }
     }
 
     #[test]
@@ -2840,7 +3040,7 @@ use crate::test_textures::FrameTextures;
         mb.backoff.lock().unwrap().record_failure(t1);
         assert!(!mb.try_enqueue(Cue::Back, t1 + Duration::from_millis(30)));
 
-        // Once unavailable (no backend), enqueue always returns false.
+        // If the worker itself failed to spawn, enqueue always returns false.
         mb.backoff.lock().unwrap().record_success();
         mb.available.store(false, Ordering::Release);
         assert!(!mb.try_enqueue(Cue::TabSwitch, t1 + Duration::from_millis(100)));
