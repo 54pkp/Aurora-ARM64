@@ -14026,6 +14026,22 @@ mod tests {
                         bp.focus.end(&[pref], pref);
                     });
                     textures.finish(&mut out);
+                    if live.is_some() && bp.manage.account_privacy.status(state) == AccountPrivacyStatus::Unconfirmed {
+                        let heading = format!("{}: {}", t!("Steam game privacy", @lang lang),
+                            AccountPrivacyStatus::Unconfirmed.label_for_lang(lang));
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.job.text == heading)),
+                            "uncertain write must paint the refresh-to-check status ({lang:?} @{s})");
+                        assert!(bp.focus.exists(refresh_id));
+                        let refresh = t!("Refresh", @lang lang);
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == refresh)),
+                            "the explicit refresh action must remain visible");
+                        for forbidden in [action_id, align_id, confirm_id, cancel_id] {
+                            assert!(!bp.focus.exists(forbidden),
+                                "uncertain write must not expose confirmation or change action");
+                        }
+                    }
                 };
 
                 // 1. Non-mixed ready (private=true, mixed=false): no Align row exposed.
@@ -14081,6 +14097,23 @@ mod tests {
                     ),
                     AccountPrivacyStatus::Mismatch,
                 );
+
+                // 2b. Exercise actual post-write error receipt consumption in the
+                // same production painter at both languages and scales. Do not
+                // retry; old verified proof/confirmation must be retired.
+                use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+                for cause in [C::ToggleUnconfirmed(R::Timeout), C::ReadbackUnconfirmed(R::Timeout)] {
+                    bp.manage.account_privacy.inject_test_status(scope,
+                        AccountPrivacyStatus::Ready { private: false, dlc: 2, mixed: false });
+                    bp.manage.account_privacy.inject_test_pending_error(true,
+                        client::PrivateAppActorError::Change(cause));
+                    paint_step(&mut bp, &state, Some(scope), false);
+                    assert_eq!(bp.manage.account_privacy.status(&state), AccountPrivacyStatus::Unconfirmed);
+                    paint_step(&mut bp, &state, Some(scope), false);
+                    assert_eq!(bp.manage.account_privacy.status(&state), AccountPrivacyStatus::Unconfirmed);
+                    assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+                    assert!(!bp.manage.account_privacy.reviewing());
+                }
 
                 // 3. Mixed game=Public / DLC=Private: Align row opens desired=false AlignDlcToGame review.
                 bp.manage.account_privacy.inject_test_status(scope, AccountPrivacyStatus::Ready { private: false, dlc: 2, mixed: true });

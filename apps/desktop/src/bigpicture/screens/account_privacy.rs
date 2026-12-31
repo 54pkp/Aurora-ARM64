@@ -82,8 +82,12 @@ fn error_status(err: PrivateAppActorError) -> Status {
         E::Read(R::Transport) => Status::Interrupted,
         E::Change(C::NotIssued(R::ScopeChanged | R::WrongOwner)) => Status::Expired,
         E::Change(C::NotIssued(R::Offline | R::InvalidScope)) => Status::Unavailable,
-        E::Change(C::NotIssued(R::Timeout) | C::ToggleUnconfirmed(R::Timeout)
-            | C::ReadbackUnconfirmed(R::Timeout)) => Status::TimedOut,
+        E::Change(C::NotIssued(R::Timeout)) => Status::TimedOut,
+        // Once the write may have been issued, a timeout cannot prove that
+        // nothing changed. Retire the old proof; only an explicit fresh read
+        // can establish the state again.
+        E::Change(C::ToggleUnconfirmed(R::Timeout)
+            | C::ReadbackUnconfirmed(R::Timeout)) => Status::Unconfirmed,
         E::Change(C::NotIssued(R::Rejected(_)) | C::ToggleUnconfirmed(R::Rejected(_))) =>
             Status::Rejected,
         E::Change(C::ReadbackMismatch) => Status::Mismatch,
@@ -462,6 +466,17 @@ impl Panel {
     }
 
     #[cfg(test)]
+    pub(in crate::bigpicture) fn inject_test_pending_error(
+        &mut self,
+        desired: bool,
+        error: PrivateAppActorError,
+    ) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.pending = Some(PendingChange { desired, reply: Some(receive) });
+        assert!(send.send(Err(error)).is_ok());
+    }
+
+    #[cfg(test)]
     pub(in crate::bigpicture) fn take_test_confirm_writes(&mut self) -> Vec<(Scope, bool, ReviewMode)> {
         std::mem::take(&mut self.synthetic_confirm_writes)
     }
@@ -722,9 +737,70 @@ mod tests {
         use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
         let change = |cause| error_status(PrivateAppActorError::Change(cause));
         assert_eq!(change(C::ToggleUnconfirmed(R::Rejected(2))), Status::Rejected);
-        assert_eq!(change(C::ToggleUnconfirmed(R::Timeout)), Status::TimedOut);
-        assert_eq!(change(C::ReadbackUnconfirmed(R::Timeout)), Status::TimedOut);
+        assert_eq!(change(C::ToggleUnconfirmed(R::Timeout)), Status::Unconfirmed);
+        assert_eq!(change(C::ReadbackUnconfirmed(R::Timeout)), Status::Unconfirmed);
         assert_eq!(change(C::ReadbackUnconfirmed(R::Rejected(2))), Status::Unconfirmed);
+    }
+
+    #[test]
+    fn w53_private_game_discloses_unconfirmed_write_after_timeout() {
+        use client::{CurrentCatalogLicense, Event, Link};
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![model::OwnedApp {
+            app_id: 42, kind: "game".into(), ..Default::default()
+        }]));
+        state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
+            owner: 7, epoch: 9, turn: 1,
+            apps: Some(std::sync::Arc::new([42].into_iter().collect())),
+        }));
+        let live = scope(7, 9, 42, 1);
+        assert!(live.current(&state));
+
+        assert_eq!(error_status(PrivateAppActorError::Read(R::Timeout)), Status::TimedOut);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::NotIssued(R::Timeout))), Status::TimedOut);
+        assert_eq!(error_status(PrivateAppActorError::Change(C::ToggleUnconfirmed(R::Rejected(2)))), Status::Rejected);
+        assert_eq!(Status::Unconfirmed.label_for_lang(i18n::Lang::English),
+            "Steam game privacy change unconfirmed. Refresh to check.");
+        assert_eq!(Status::Unconfirmed.label_for_lang(i18n::Lang::SimplifiedChinese),
+            "\u{5c1a}\u{672a}\u{786e}\u{8ba4} Steam \u{6e38}\u{620f}\u{9690}\u{79c1}\u{7684}\u{66f4}\u{6539}\u{ff0c}\u{8bf7}\u{5237}\u{65b0}\u{786e}\u{8ba4}\u{3002}");
+
+        // Exercise the production oneshot consumer, not only the label helper.
+        // A prior verified-looking public or private bool must be discarded.
+        for desired in [false, true] {
+            for cause in [C::ToggleUnconfirmed(R::Timeout), C::ReadbackUnconfirmed(R::Timeout)] {
+                let mut panel = Panel::default();
+                panel.enter(Some(live), 1);
+                panel.inject_test_status(live, Status::Ready {
+                    private: !desired, dlc: 0, mixed: false,
+                });
+                let (send, receive) = tokio::sync::oneshot::channel();
+                panel.pending = Some(PendingChange { desired, reply: Some(receive) });
+                assert_eq!(panel.status(&state), Status::Applying);
+                assert!(send.send(Err(PrivateAppActorError::Change(cause))).is_ok());
+                assert_eq!(panel.status(&state), Status::Unconfirmed);
+                assert!(!panel.waiting());
+                assert!(panel.pending.is_none() && panel.watch.is_none());
+                assert!(panel.synthetic_status.is_none());
+                assert!(!panel.begin_review(live, &state, 2, Id::new("repeat"), desired));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let client = Client::from_sender(tx);
+                let revision = panel.revision();
+                assert!(!panel.confirm(Some(live), &state, &client, 2, revision));
+                assert!(panel.take_test_confirm_writes().is_empty());
+                assert!(rx.try_recv().is_err());
+                assert_eq!(panel.status(&state), Status::Unconfirmed);
+
+                // A new visit cannot inherit the uncertain result or the old proof.
+                panel.enter(Some(scope(7, 9, 42, 2)), 2);
+                assert_eq!(panel.status(&state), Status::Unread);
+                assert!(!panel.reviewing());
+            }
+        }
     }
 
     #[test]
