@@ -70,6 +70,7 @@ def _extract_pacing_harness():
     started = stopping = changed = drawing = scheduled = False
     visible = True
     visibility_epoch = 0
+    paint_epoch = 0
     snapshot_epoch = 0
     terminal = None
     prev_frame = None

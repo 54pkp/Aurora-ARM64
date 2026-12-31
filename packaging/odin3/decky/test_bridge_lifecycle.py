@@ -11,7 +11,7 @@ here = Path(__file__).resolve().parent
 path = here / "bridge.py"
 source = path.read_text(encoding="utf-8-sig")
 main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
-names = {"message", "receive", "snapshot_done", "capture", "schedule", "stop", "settle", "terminated", "policy"}
+names = {"message", "receive", "show_done", "snapshot_done", "capture", "schedule", "stop", "settle", "terminated", "policy"}
 callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names]
 if not names.issubset({n.name for n in callbacks}):
     raise RuntimeError("bridge callbacks have changed")
@@ -19,6 +19,7 @@ snippet = """def synthetic(buf, boot):
     started = stopping = changed = drawing = scheduled = False
     visible = True
     visibility_epoch = 0
+    paint_epoch = 0
     snapshot_epoch = 0
     terminal = None
     last = 0.0
@@ -79,6 +80,16 @@ class Bridge(unittest.TestCase):
                 raise RuntimeError("invalid frame")
 
         self.timers = []
+        self.show_callbacks = []
+        self.defer_show = False
+
+        def evaluate(action, data, done=None):
+            record(action)
+            if done is not None:
+                if self.defer_show:
+                    self.show_callbacks.append(done)
+                else:
+                    done(NS(evaluate_javascript_finish=lambda result: None), object())
 
         def timeout_add(delay, callback):
             record("timeout", delay)
@@ -100,7 +111,7 @@ class Bridge(unittest.TestCase):
             os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
             json=json, MAX_POST=192 * 1024, MAX_COMMAND=8 * 1024 * 1024,
             MAX_PNG=6 * 1024 * 1024, width=320, height=240, require=require,
-            evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge", "visible"},
+            evaluate=evaluate, allowed={"dispose", "emit", "bridge", "visible"},
             send=lambda item, payload=b"": record("send", item, payload),
             web=self.web,
             _raw_frame=lambda *_: None,
@@ -385,6 +396,79 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.trace[-1], ("timeout", 8))
         self.assertEqual(len(self.timers), 1)
 
+    def test_visible_visit_waits_for_restore_and_emits_identical_frame_once(self):
+        self.start()
+        self.post("ready")
+        self.post("dirty")
+        self.assertFalse(self.timers.pop(0)())
+        self.web.complete_snapshot(b"same")
+        self.defer_show = True
+        for visible in (False, True, False, True):
+            command = {"action": "visible", "data": visible}
+            self.env["os"].read = lambda *_: json.dumps(command).encode() + b"\n"
+            self.assertTrue(self.receive(None, 1))
+        self.post("dirty")
+        self.assertEqual(self.timers, [])
+        self.assertFalse(self.capture())
+        stale, current = self.show_callbacks
+        web = NS(evaluate_javascript_finish=lambda result: None)
+        stale(web, object())
+        self.assertEqual(self.timers, [])
+        current(web, object())
+        self.assertEqual(len(self.timers), 1)
+        self.assertFalse(self.timers.pop(0)())
+        self.web.complete_snapshot(b"same")
+        self.post("dirty")
+        self.assertFalse(self.timers.pop(0)())
+        self.web.complete_snapshot(b"same")
+        self.assertEqual([row for row in self.trace if row[0] == "send"], [
+            ("send", {"type": "frame", "bytes": 4}, b"same"),
+            ("send", {"type": "frame", "bytes": 4, "visibilityEpoch": 4}, b"same"),
+        ])
+        self.assertEqual(self.timers, [])
+
+    def test_failed_restore_is_terminal_only_for_the_current_visit(self):
+        self.start()
+        self.post("ready")
+        self.defer_show = True
+        for visible in (False, True, False, True):
+            command = {"action": "visible", "data": visible}
+            self.env["os"].read = lambda *_: json.dumps(command).encode() + b"\n"
+            self.assertTrue(self.receive(None, 1))
+        stale, current = self.show_callbacks
+        finished = []
+
+        def fail(result):
+            finished.append(result)
+            raise RuntimeError("restore failed")
+
+        view = NS(evaluate_javascript_finish=fail)
+        stale(view, "stale")
+        self.assertIsNone(self.status())
+        self.post("dirty")
+        self.assertEqual(self.timers, [])
+        current(view, "current")
+        self.assertEqual(finished, ["stale", "current"])
+        self.assertEqual(self.status(), 75)
+        self.assertEqual(self.trace.count(("quit",)), 1)
+        self.assertFalse(self.capture())
+        self.assertEqual(self.web.pending, [])
+        self.assertFalse(any(row[0] == "send" for row in self.trace))
+
+    def test_invalid_visibility_does_not_begin_a_restore(self):
+        for value in (1, 0, None, "false", {}, []):
+            with self.subTest(value=value):
+                self.start()
+                self.post("ready")
+                self.defer_show = True
+                command = {"action": "visible", "data": value}
+                self.env["os"].read = lambda *_: json.dumps(command).encode() + b"\n"
+                self.assertFalse(self.receive(None, 1))
+                self.assertIsNotNone(self.status())
+                self.assertNotIn(("visible",), self.trace)
+                self.assertEqual(self.show_callbacks, [])
+                self.assertEqual(self.timers, [])
+
     def test_inflight_snapshot_cannot_cross_visibility_epoch(self):
         self.start()
         self.post("ready")
@@ -429,7 +513,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.timers, [])
         self.assertEqual(
             [row for row in self.trace if row[0] == "send"],
-            [("send", {"type": "frame", "bytes": 9}, b"stale-png")],
+            [("send", {"type": "frame", "bytes": 9, "visibilityEpoch": 2}, b"stale-png")],
         )
 
         # Deduplication in the same epoch still suppresses identical frames,
@@ -446,7 +530,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.web.finished, 4)
         self.assertEqual(
             [row for row in self.trace if row[0] == "send"][-1],
-            ("send", {"type": "frame", "bytes": 9}, b"fresh-png"),
+            ("send", {"type": "frame", "bytes": 9, "visibilityEpoch": 2}, b"fresh-png"),
         )
 
         # Shutdown while an in-flight snapshot crosses visibility epochs: callback

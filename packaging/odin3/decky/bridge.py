@@ -195,6 +195,7 @@ def main():
     source_token = secrets.token_hex(16)
     visible = boot.get("visible", True) is not False
     visibility_epoch = 0
+    paint_epoch = 0
     snapshot_epoch = 0
     changed = False
     drawing = False
@@ -228,12 +229,15 @@ def main():
                     png = bytes(texture.save_to_png_bytes().get_data())
                     require(0 < len(png) <= MAX_PNG)
                     frame = ("png", 0, png)
-                if frame != prev_frame:
+                if (epoch, frame) != prev_frame:
                     if frame[0] != "png":
                         png = _png_rgba(frame, width, height)
                     require(0 < len(png) <= MAX_PNG)
-                    send({"type": "frame", "bytes": len(png)}, png)
-                    prev_frame = frame
+                    header = {"type": "frame", "bytes": len(png)}
+                    if epoch != 0:
+                        header["visibilityEpoch"] = epoch
+                    send(header, png)
+                    prev_frame = (epoch, frame)
         except OSError:
             # quit() alone does not fence other already-dispatched callbacks.
             # A partial frame cannot be followed by another wire message.
@@ -256,7 +260,8 @@ def main():
     def capture():
         nonlocal changed, drawing, scheduled, draw_start, snapshot_epoch
         scheduled = False
-        if drawing or stopping or terminal is not None or not changed or not visible:
+        if (drawing or stopping or terminal is not None or not changed
+                or not visible or paint_epoch != visibility_epoch):
             return False
         changed = False
         drawing = True
@@ -276,7 +281,8 @@ def main():
     def schedule():
         nonlocal changed, scheduled, interval_ms
         changed = True
-        if visible and not scheduled and not drawing and not stopping and terminal is None:
+        if (visible and paint_epoch == visibility_epoch and not scheduled
+                and not drawing and not stopping and terminal is None):
             scheduled = True
             # Coalesce only dirty pages (120 Hz / 8 ms budget). No periodic screenshot or JS timer.
             delay = 8 if draw_start <= 0.0 else max(1, 8 - int((time.monotonic() - draw_start) * 1000))
@@ -295,12 +301,28 @@ def main():
         "bridge",
     }
 
-    def evaluate(action, data):
+    def evaluate(action, data, done=None):
         raw = json.dumps(
             data, ensure_ascii=True, separators=(",", ":"), allow_nan=False
         )
         script = "window.AuroraDecky." + action + "(" + raw + ");void 0"
-        web.evaluate_javascript(script, -1, None, None, None, None)
+        web.evaluate_javascript(script, -1, None, None, None, done)
+
+    def show_done(view, result, epoch):
+        nonlocal paint_epoch
+        try:
+            # SetView restores focus in a JS microtask. Do not start a
+            # current-visit snapshot before that script has completed.
+            view.evaluate_javascript_finish(result)
+        except (RuntimeError, TypeError, GLib.Error):
+            if not stopping and terminal is None and visible and epoch == visibility_epoch:
+                settle(75)
+            return
+        if stopping or terminal is not None or not visible or epoch != visibility_epoch:
+            return
+        paint_epoch = epoch
+        # A visit needs one real receipt even if no pixels changed.
+        schedule()
 
     def stop():
         nonlocal stopping
@@ -334,13 +356,17 @@ def main():
                 if op == "dispose":
                     return stop()
                 if op == "visible":
+                    requested = event.get("data")
+                    require(type(requested) is bool)
                     was_visible = visible
-                    visible = bool(event.get("data"))
+                    visible = requested
                     if visible != was_visible:
                         visibility_epoch += 1
-                    evaluate(op, event.get("data"))
-                    if visible and not was_visible and changed:
-                        schedule()
+                    if visible and not was_visible:
+                        evaluate(op, requested, lambda view, result, epoch=visibility_epoch:
+                                 show_done(view, result, epoch))
+                    else:
+                        evaluate(op, requested)
                     continue
                 evaluate(op, event.get("data"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
