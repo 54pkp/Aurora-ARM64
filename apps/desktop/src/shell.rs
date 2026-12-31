@@ -2010,10 +2010,14 @@ fn paint_friend_sections(
     t: &Theme,
     empty: bool,
     sections: &[FriendSection<'_>],
-    mut row: impl FnMut(&mut Ui, &Persona, FriendRowStyle) -> bool,
+    mut row: impl FnMut(&mut Ui, &Persona, FriendRowStyle, egui::Rangef) -> bool,
 ) -> Option<model::SteamId> {
     let mut clicked = None;
     egui::ScrollArea::vertical().id_salt("friend-list").auto_shrink([false, false]).show(ui, |ui| {
+        // Capture the visible column before any heading can expand egui's soft
+        // layout bounds. Clip X only: rows still reserve height offscreen.
+        let available = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let column = egui::Rangef::new(available.left(), available.right().max(available.left()));
         if empty {
             ui.label(w::text(t!("Loading friends…"), 13.0, t.text_faint));
         }
@@ -2023,20 +2027,27 @@ fn paint_friend_sections(
                 // Reserve the count before allocating the truncating name. An
                 // unbounded, centered horizontal layout can claim the whole
                 // remaining viewport and push its own rows outside the clip.
-                let header_size = vec2(ui.available_width(), ui.spacing().interact_size.y);
-                ui.allocate_ui_with_layout(header_size, Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(w::text(section.rows.len().to_string(), 12.0, t.text_dim));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(w::text_medium(section.title.as_ref(), 12.0, t.text_dim)).truncate())
-                            .on_hover_text(section.title.as_ref());
-                    });
-                });
+                let top = ui.next_widget_position().y;
+                let header = Rect::from_x_y_ranges(column, top..=top + ui.spacing().interact_size.y);
+                ui.advance_cursor_after_rect(header);
+                if header.is_positive() {
+                    let mut child = ui.new_child(egui::UiBuilder::new()
+                        .max_rect(header).layout(Layout::right_to_left(Align::Center)));
+                    child.set_clip_rect(header.intersect(ui.clip_rect()));
+                    child.label(w::text(section.rows.len().to_string(), 12.0, t.text_dim));
+                    if child.available_width() > 0.0 {
+                        child.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(w::text_medium(section.title.as_ref(), 12.0, t.text_dim)).truncate())
+                                .on_hover_text(section.title.as_ref());
+                        });
+                    }
+                }
             } else {
                 w::caption(ui, t, &format!("{} · {}", section.title, section.rows.len()));
             }
             ui.add_space(2.0);
             for p in &section.rows {
-                if row(ui, p, section.style) && clicked.is_none() {
+                if row(ui, p, section.style, column) && clicked.is_none() {
                     clicked = Some(p.steam_id);
                 }
             }
@@ -2061,8 +2072,8 @@ fn friend_list_inner(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut V
     let owner = if desktop { desktop_friend_owner(&app.state, app.demo) } else { None };
     let categories = if owner.is_some() && filter.is_empty() { desktop_friend_categories(&app.state) } else { None };
     let sections = friend_sections(&app.state, &app.prefs, list, &filter, owner, categories.as_ref());
-    let clicked = paint_friend_sections(ui, t, list.is_empty(), &sections, |ui, p, style| {
-        friend_row(app, ui, t, p, actions, selected == Some(p.steam_id), style)
+    let clicked = paint_friend_sections(ui, t, list.is_empty(), &sections, |ui, p, style, column| {
+        friend_row(app, ui, t, p, actions, selected == Some(p.steam_id), style, column)
     });
     if let Some(id) = clicked && selected.is_none() {
         actions.push(Action::OpenChat(id));
@@ -2095,14 +2106,31 @@ fn paint_friend_avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: egu
     ui.painter().circle_filled(center, r, status);
 }
 
+fn friend_pointer_within_hit(response: &egui::Response) -> bool {
+    // egui deliberately picks nearby widgets when no widget is directly hit.
+    // Don't activate a row/link from a pointer outside its visible hit rect.
+    // Keyboard/accessibility activation has no interaction pointer.
+    response.interact_pointer_pos().is_none_or(|pos| response.interact_rect.contains(pos))
+}
+
+fn friend_clicked(response: &egui::Response) -> bool {
+    response.clicked() && friend_pointer_within_hit(response)
+}
+
 fn paint_friend_row(
     ui: &mut Ui, t: &Theme, state: &client::State, p: &Persona,
-    actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle,
+    actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle, column: egui::Rangef,
 ) -> Option<(egui::Response, String, Option<model::AppId>)> {
     // A rename, sort/filter or presence-bucket transition cannot hand a
     // pressed row (or its nested game link/context menu) to a different peer.
     let compact = style.compact();
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), if compact { 32.0 } else { 48.0 }));
+    let top = ui.next_widget_position().y;
+    let height = if compact { 32.0 } else { 48.0 };
+    let rect = Rect::from_x_y_ranges(column, top..=top + height);
+    ui.advance_cursor_after_rect(rect);
+    if !rect.is_positive() {
+        return None;
+    }
     let row_id = style.row_id(ui.id(), state, p.steam_id);
     let resp = ui.interact(rect, row_id, Sense::click());
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
@@ -2126,12 +2154,12 @@ fn paint_friend_row(
         ui.painter().rect_filled(rect, t.corner_small(), w::mix(egui::Color32::TRANSPARENT, t.surface_hover, hover));
     }
     // Leave room on the right for the unread badge, so text never runs under it.
-    let inner = rect.shrink2(vec2(6.0, if compact { 2.0 } else { 6.0 }));
-    let inner = if unread > 0 { Rect::from_min_max(inner.min, egui::pos2(inner.right() - 26.0, inner.bottom())) } else { inner };
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-    if !matches!(style, FriendRowStyle::Standard) {
-        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    let mut inner = rect.shrink2(vec2(6.0_f32.min(rect.width() / 2.0), if compact { 2.0 } else { 6.0 }));
+    if unread > 0 {
+        inner.max.x = (inner.right() - 26.0).max(inner.left());
     }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
     // Paint the avatar without an inner click sense so the row's own stable
     // row_id owns clicks and context menus across the full row hit area.
     paint_friend_avatar(&mut child, t, &art::avatar(p.avatar_hash.as_deref()), if compact { 24.0 } else { 36.0 }, color);
@@ -2143,35 +2171,42 @@ fn paint_friend_row(
         ui.add(egui::Label::new(w::text_medium(&name, if compact { 12.0 } else { 14.0 }, nc)).truncate().selectable(false));
         // The game is a link to its page.
         let label = ui.add(egui::Label::new(w::text(&status, if compact { 10.0 } else { 12.0 }, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate().selectable(false));
-        if let Some(target) = game {
-            let r = ui.interact(label.rect, row_id.with(("game-link", target)), Sense::click());
+        let link_rect = label.rect.intersect(ui.clip_rect());
+        if let Some(target) = game && link_rect.is_positive() {
+            let r = ui.interact(link_rect, row_id.with(("game-link", target)), Sense::click());
             // The game is a link of its own: underlined while the pointer is
             // on it, so it's clear a click opens the game, not the chat.
             if r.hovered() {
                 ui.painter().hline(r.rect.x_range(), r.rect.bottom() - 1.0, Stroke::new(1.0, t.in_game));
             }
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Open the game's page"));
-            if r.clicked() {
+            if friend_clicked(&r) {
                 actions.push(game_page(state, target));
             }
         }
     });
     if unread > 0 {
-        let c = rect.right_center() - vec2(16.0, 0.0);
-        ui.painter().circle_filled(c, 9.0, t.accent);
-        ui.painter().text(c, Align2::CENTER_CENTER, unread.min(99).to_string(), w::font_bold(10.0), t.on_accent);
+        let c = rect.right_center() - vec2(16.0_f32.min(rect.width() / 2.0), 0.0);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.circle_filled(c, 9.0, t.accent);
+        painter.text(c, Align2::CENTER_CENTER, unread.min(99).to_string(), w::font_bold(10.0), t.on_accent);
     }
 
     Some((resp, name, game))
 }
 
-fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle) -> bool {
-    let Some((resp, name, game)) = paint_friend_row(ui, t, &app.state, p, actions, selected, style) else {
+fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle, column: egui::Rangef) -> bool {
+    let Some((resp, name, game)) = paint_friend_row(ui, t, &app.state, p, actions, selected, style, column) else {
         return false;
     };
     let persona = p;
     let vp = ui.ctx().viewport_id();
-    resp.context_menu(|ui| {
+    let mut menu = egui::Popup::context_menu(&resp);
+    if !friend_pointer_within_hit(&resp) {
+        // Keep an existing menu alive, but don't open it from clipped space.
+        menu = menu.open_memory(None);
+    }
+    menu.show(|ui| {
         ui.label(w::text_semibold(&name, 14.0, t.text));
         if persona.nickname.is_some() && !persona.name.is_empty() {
             ui.label(w::text(&persona.name, 12.0, t.text_dim));
@@ -2305,7 +2340,7 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         };
         app.registry.friend_menu(&persona, ui, env);
     });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    friend_clicked(&resp.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
 pub fn toasts(
@@ -5451,8 +5486,10 @@ mod tests {
             // Real narrow-window layout and pointer input through the same
             // section and row painter; no auth client or external image loader.
             let ctx = egui::Context::default();
-            ctx.set_pixels_per_point(scale);
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(276.0, 560.0));
+            // Model a panel clipped inside the screen without shrinking its
+            // soft layout width. Rows must fit the usable area, not just screen.
+            let viewport = screen.shrink2(vec2(8.0, 0.0));
             let theme = Theme::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             let mut time = 0.0;
@@ -5463,21 +5500,32 @@ mod tests {
                 let mut clicked = None;
                 let mut actions = Vec::new();
                 time += 0.02;
-                let mut out = ctx.run_ui(egui::RawInput {
+                let mut input = egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), focused: true, events,
                     ..Default::default()
-                }, |ui| {
+                };
+                // Native DPI keeps the input screen rect valid even on the first
+                // frame; set_pixels_per_point would request a zoom from old input.
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
                     rows.clear();
-                    clicked = paint_friend_sections(ui, &theme, false, &sections, |ui, p, style| {
-                        let Some((response, _, _)) = paint_friend_row(ui, &theme, state, p, &mut actions, false, style)
+                    clicked = paint_friend_sections(ui, &theme, false, &sections, |ui, p, style, column| {
+                        let Some((response, _, _)) = paint_friend_row(ui, &theme, state, p, &mut actions, false, style, column)
                         else { return false; };
-                        assert!(screen.x_range().contains(response.rect.left())
-                            && screen.x_range().contains(response.rect.right()));
-                        rows.push((p.steam_id, style, response.id, response.rect, ui.clip_rect()));
-                        response.clicked()
+                        rows.push((p.steam_id, style, response.id, response.rect, ui.clip_rect(), response.interact_rect));
+                        friend_clicked(&response)
                     });
                 });
                 textures.with_frame(&mut out, |frame, out| {
+                    assert_eq!(out.pixels_per_point, scale);
+                    for &(_, _, _, rect, clip, hit) in &rows {
+                        assert!(screen.x_range().contains(rect.left())
+                            && screen.x_range().contains(rect.right()));
+                        assert!(viewport.x_range().contains(rect.left())
+                            && viewport.x_range().contains(rect.right()));
+                        assert_eq!(hit, rect.intersect(clip));
+                    }
                     let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
                     assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
                         if !m.indices.is_empty())));
@@ -5504,15 +5552,24 @@ mod tests {
             assert!(a.3.bottom() < b.3.top());
             assert_ne!(a.2, b.2, "same name, same person, different full category IDs");
             let at = b.3.left_center() + vec2(10.0, 0.0);
-            let pointer = |pressed| egui::Event::PointerButton {
-                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
-            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(at), pointer(true)]).1, None);
-            assert_eq!(frame(&state, &groups, vec![pointer(false)]).1, Some(9));
+            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(at), pointer(at, true)]).1, None);
+            assert_eq!(frame(&state, &groups, vec![pointer(at, false)]).1, Some(9));
+
+            let edge = b.3.left_center() + vec2(1.0, 0.0);
+            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(edge), pointer(edge, true)]).1, None);
+            assert_eq!(frame(&state, &groups, vec![pointer(edge, false)]).1, Some(9));
+            let clipped = egui::pos2(viewport.left() - 4.0, edge.y);
+            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(clipped), pointer(clipped, true)]).1, None);
+            assert_eq!(frame(&state, &groups, vec![pointer(clipped, false)]).1, None,
+                "the clipped strip must not activate a friend row at {scale}");
+
             assert_eq!(frame(&state, &groups, vec![]).1, None);
-            assert_eq!(frame(&state, &groups, vec![pointer(true)]).1, None);
+            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(at), pointer(at, true)]).1, None);
             state.link = client::Link::Offline;
-            let (offline, clicked) = frame(&state, &groups, vec![pointer(false)]);
+            let (offline, clicked) = frame(&state, &groups, vec![pointer(at, false)]);
             assert!(offline.iter().all(|row| !matches!(row.1, FriendRowStyle::Category(..))));
             assert_eq!(clicked, None, "stale category release must not click an ordinary fallback row");
             state.link = client::Link::Online;
