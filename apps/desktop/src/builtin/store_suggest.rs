@@ -518,15 +518,33 @@ mod input_tests {
             large: None, price, windows: true }
     }
 
+    #[derive(Debug)]
+    struct RenderedLabel {
+        text: String,
+        visible: bool,
+    }
+
     fn frame(
         ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, dpr: f32,
         time: &mut f64, mut draw: impl FnMut(&mut Ui),
-    ) -> Vec<String> {
+    ) -> Vec<RenderedLabel> {
         let mut labels = Vec::new();
-        fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+        fn collect(shape: &egui::Shape, clip: Rect, labels: &mut Vec<RenderedLabel>) {
             match shape {
-                egui::Shape::Text(t) => labels.push(t.galley.text().to_owned()),
-                egui::Shape::Vec(children) => for child in children { collect(child, labels); },
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text();
+                    // A missing capsule can produce a zero-ink, empty TextShape.
+                    // It is not a label. Keep all nonempty strings, even clipped
+                    // ones, so unexpected quote text still fails the test.
+                    if text.is_empty() && t.galley.num_vertices == 0 && t.galley.num_indices == 0 {
+                        return;
+                    }
+                    labels.push(RenderedLabel {
+                        text: text.to_owned(),
+                        visible: t.galley.num_indices != 0 && clip.intersects(t.visual_bounding_rect()),
+                    });
+                }
+                egui::Shape::Vec(children) => for child in children { collect(child, clip, labels); },
                 _ => {}
             }
         }
@@ -544,7 +562,7 @@ mod input_tests {
             textures.finish(&mut out);
             labels.clear();
             for shape in &out.shapes {
-                collect(&shape.shape, &mut labels);
+                collect(&shape.shape, shape.clip_rect, &mut labels);
             }
         }
         labels
@@ -577,6 +595,13 @@ mod input_tests {
                     // Replace the market quote in the same renderer and row.
                     (store::Price { initial: None, final_: Some(800), discount: 0,
                         currency: "GBP".into() }, Some("£8.00".into()), None, None),
+                    // A visible paid/discounted row cannot lend its quote to a
+                    // newer missing or out-of-range amount at the same position.
+                    (market(Some(1000), Some(u64::MAX), 50), None, None, None),
+                    (store::Price { initial: Some(1000), final_: Some(500), discount: 50,
+                        currency: " ".into() }, None, None, None),
+                    (market(Some(1000), Some(500), 50), Some(store::Price::format(500, iso)),
+                        Some(store::Price::format(1000, iso)), Some("-50%")),
                 ];
                 for (price, label, original, percent) in quotes {
                     let item = fixture(17, price);
@@ -585,11 +610,12 @@ mod input_tests {
                     });
                     let expected: Vec<_> = label.iter().chain(original.iter()).map(String::as_str)
                         .chain(percent).collect();
-                    assert!(rendered.iter().any(|line| line == "Fixture 17"));
+                    assert_eq!(rendered.iter().filter(|line| line.visible && line.text == "Fixture 17").count(), 1);
                     for text in &expected {
-                        assert!(rendered.iter().any(|line| line.as_str() == *text), "{text:?}: {rendered:?}");
+                        assert_eq!(rendered.iter().filter(|line| line.visible && line.text.as_str() == *text).count(), 1,
+                            "{text:?}: {rendered:?}");
                     }
-                    assert!(rendered.iter().all(|line| line == "Fixture 17" || expected.contains(&line.as_str())),
+                    assert!(rendered.iter().all(|line| line.text == "Fixture 17" || expected.contains(&line.text.as_str())),
                         "unexpected price label: {rendered:?}");
                 }
             });
@@ -671,7 +697,7 @@ mod input_tests {
                         let anchor = Rect::from_min_size(pos2(8.0, 6.0), vec2(240.0, 24.0));
                         let _ = suggestion_popup(ui.ctx(), &Theme::default(), anchor, "ab", &rows,
                             status.label(), &mut sel, false);
-                    });
+                    }).into_iter().map(|label| label.text).collect::<Vec<_>>();
                     if rows.is_empty() {
                         assert!(rendered.iter().any(|text| text == expected.label()), "{rendered:?}");
                     } else {
