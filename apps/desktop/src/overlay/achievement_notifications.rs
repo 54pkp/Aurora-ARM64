@@ -971,7 +971,8 @@ mod tests {
     #[test]
     fn w53_hook_top_right_achievement_and_replay_avoid_same_frame_perf_ink() {
         use crate::app::{ReplayFeedbackKey, Toast};
-        use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot, PerfOverlayLevel};
+        use crate::bigpicture::perf_hud_layout::{PerfHudSnapshot, PerfOverlayLevel};
+        use crate::builtin::settings::FpsCorner;
         use crate::bigpicture::steam_skin_overlay::{TOAST_HEIGHT, TOAST_MARGIN};
         use egui::{FontDefinitions, FontFamily, Shape};
         use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
@@ -1017,8 +1018,13 @@ mod tests {
                         let capture = PerfHudSnapshot { native_fps: Some(61.0), ..Default::default() };
                         let mut notices = Notifications::default();
                         notices.start_at(7, 100);
-                        let mut frame = |notices: &mut Notifications, time, height, level, observation, hud: &[Toast]| {
-                            let mut panel = None;
+                        // Use the real Hook painter with a committed, in-memory
+                        // 100% text setting; never lazily read host preferences.
+                        let mut picture = crate::bigpicture::BigPicture::default();
+                        picture.seed_perf_hud_accessibility(100, true);
+                        let mut frame = |notices: &mut Notifications, time: Instant, height: f32,
+                                         level: PerfOverlayLevel, observation: NativeHookAchievements, hud: &[Toast]| {
+                            let mut panel: Option<Rect> = None;
                             let mut stack = StackFootprint::default();
                             let mut raw = egui::RawInput {
                                 screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width_px / ppp, height))),
@@ -1027,7 +1033,8 @@ mod tests {
                             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
                             let mut out = ctx.run_ui(raw, |ui| {
                                 let ctx = ui.ctx();
-                                panel = paint_hook_perf_panel(ctx, level, &capture, HudCorner::TopRight, (7, 9), [None; 2]);
+                                panel = paint_hook_perf_panel(ctx, &mut picture, level, &capture,
+                                    FpsCorner::TopRight, (7, 9), [None; 2]).map(|draw| draw.panel_rect);
                                 let mut placement = ToastPlacement::new(ctx.content_rect(), Align2::RIGHT_TOP, false);
                                 placement.hook_perf = panel;
                                 stack = paint_game_notice_stack(notices, true, Some(observation),
@@ -1035,6 +1042,9 @@ mod tests {
                                     true, true, placement, reduced, false);
                             });
                             textures.finish(&mut out);
+                            if let Some(rect) = panel {
+                                assert!(rect.is_positive(), "a painted HUD must reserve nonempty panel geometry");
+                            }
                             (panel, stack, out)
                         };
                         let h = 720.0 / ppp;
@@ -2181,7 +2191,8 @@ mod tests {
 
     #[test]
     fn w53_unlock_same_locale_reentry_expiry_and_scaled_real_paint() {
-        use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot, PerfOverlayLevel};
+        use crate::bigpicture::perf_hud_layout::{PerfHudSnapshot, PerfOverlayLevel};
+        use crate::builtin::settings::FpsCorner;
         use crate::bigpicture::steam_skin_overlay::{self as skin, GuideScreenshotHint, TOAST_HEIGHT};
         use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
         use client::{Event, State};
@@ -2250,19 +2261,24 @@ mod tests {
                         }
                         state.apply(&event);
                     };
+                    // Match production's committed text readback and panel-rect
+                    // reservation without consulting or writing real preferences.
+                    let mut picture = crate::bigpicture::BigPicture::default();
+                    picture.seed_perf_hud_accessibility(100, true);
                     let mut render = |n: &mut Notifications, time: Instant, observation: NativeHookAchievements,
                                       prompt: bool, sync_root: bool| {
                         if sync_root {
                             n.sync_native_hook(observation, &ctx, time);
                         }
-                        let mut panel = None;
+                        let mut panel: Option<Rect> = None;
                         let mut stack = StackFootprint::default();
                         let mut guide = None;
                         let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
                         let mut out = ctx.run_ui(raw, |ui| {
-                            panel = paint_hook_perf_panel(ui.ctx(), PerfOverlayLevel::FpsOnly, &perf, HudCorner::TopRight,
-                                observation.scope.map_or((A, 9), |s| (s.app, s.launch)), [None; 2]);
+                            panel = paint_hook_perf_panel(ui.ctx(), &mut picture, PerfOverlayLevel::FpsOnly,
+                                &perf, FpsCorner::TopRight, observation.scope.map_or((A, 9), |s| (s.app, s.launch)),
+                                [None; 2]).map(|draw| draw.panel_rect);
                             let mut placement = ToastPlacement::new(ui.ctx().content_rect(), Align2::RIGHT_TOP, false);
                             placement.hook_perf = panel;
                             stack = paint_game_notice_stack(n, observation.visible(), Some(observation),
@@ -2276,6 +2292,9 @@ mod tests {
                             }
                         });
                         textures.finish(&mut out);
+                        if let Some(rect) = panel {
+                            assert!(rect.is_positive(), "a painted HUD must reserve nonempty panel geometry");
+                        }
                         (panel, stack, guide, out)
                     };
 
