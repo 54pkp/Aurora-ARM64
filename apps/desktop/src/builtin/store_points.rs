@@ -986,7 +986,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 let gui = egui::Context::default();
                 ui::install_fonts(&gui);
-                gui.style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+                gui.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
                 gui.include_bytes(url, gif.clone());
                 let requests = Arc::new(Mutex::new(Vec::new()));
                 let repaint_log = Arc::clone(&requests);
