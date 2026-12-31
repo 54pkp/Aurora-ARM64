@@ -179,10 +179,12 @@ fn load_virtual_store_from_path(path: &Path) -> GameVirtualControllerStore {
 
 // The display loader may fall back for old/corrupt preferences. A transaction
 // must instead reject unreadable, foreign-schema or changed disk state.
+#[cfg(test)]
 fn read_virtual_store_strict(path: &Path) -> std::io::Result<GameVirtualControllerStore> {
     policy_document(path).map(|(_, store)| store)
 }
 
+#[cfg(test)]
 fn save_virtual_store_to_path(
     path: &Path,
     store: &GameVirtualControllerStore,
@@ -291,7 +293,6 @@ struct PreparedPolicy {
 
 fn prepare_policy_at(path: &Path, app: model::AppId, before: &PolicyRead, choice: VirtualReviewChoice)
     -> std::io::Result<PreparedPolicy> {
-    use std::io::Write;
     if app == 0 || before.review.app_id != app { return Err(policy_error()); }
     let (bytes, current) = policy_document(path)?;
     if bytes != before.bytes || VirtualReviewSnapshot::new(&current, app) != before.review {
@@ -302,23 +303,66 @@ fn prepare_policy_at(path: &Path, app: model::AppId, before: &PolicyRead, choice
         VirtualReviewChoice::Target(value) => { next.set_target_override(app, value); }
         VirtualReviewChoice::Face(value) => { next.set_face_layout(app, value); }
     }
-    if next == current {
-        return Ok(PreparedPolicy { staged: None, result: bytes.clone(), expected: bytes, store: current });
+    stage_policy_change(path, bytes, &current, next)
+}
+
+fn patch_optional<T: serde::Serialize>(object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str, value: Option<T>) -> std::io::Result<()> {
+    match value {
+        Some(value) => { object.insert(key.into(), serde_json::to_value(value).map_err(|_| policy_error())?); }
+        None => { object.remove(key); }
     }
-    // Change just the reviewed field. Other games and future members of the
-    // envelope / row survive a save, including fields the typed reader ignores.
+    Ok(())
+}
+
+/// Shared bounded raw-document patch for staged and immediate legacy edits.
+/// Only fields actually changed in the typed projection are rewritten. Never
+/// reconstruct an existing root, game row, or unrelated extension from typed
+/// data; explicit nulls/aliases in untouched fields stay as they were.
+fn stage_policy_change(path: &Path, bytes: Option<std::sync::Arc<[u8]>>,
+    current: &GameVirtualControllerStore, next: GameVirtualControllerStore)
+    -> std::io::Result<PreparedPolicy> {
+    use std::io::Write;
+    // In-process callers serialize publish; staging can race an external or
+    // staged writer. Recheck original bytes, not just known typed fields.
+    let (latest, latest_store) = policy_document(path)?;
+    if latest != bytes || latest_store != *current { return Err(policy_error()); }
+    if next == *current {
+        return Ok(PreparedPolicy { staged: None, result: bytes.clone(), expected: bytes, store: next });
+    }
+    if next.schema_version != current.schema_version || next.games.contains_key(&0)
+        || current.games.keys().any(|app| !next.games.contains_key(app)) {
+        return Err(policy_error());
+    }
     let mut json = match bytes.as_ref() {
         Some(raw) => serde_json::from_slice::<serde_json::Value>(raw).map_err(|_| policy_error())?,
-        None => serde_json::to_value(&current).map_err(|_| policy_error())?,
+        None => serde_json::to_value(current).map_err(|_| policy_error())?,
     };
-    let games = json.as_object_mut().ok_or_else(policy_error)?.entry("games")
-        .or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or_else(policy_error)?;
-    let game = games.entry(app.to_string()).or_insert_with(|| serde_json::json!({}))
-        .as_object_mut().ok_or_else(policy_error)?;
-    match choice {
-        VirtualReviewChoice::Target(None) => { game.remove("target"); }
-        VirtualReviewChoice::Target(Some(v)) => { game.insert("target".into(), serde_json::to_value(v).map_err(|_| policy_error())?); }
-        VirtualReviewChoice::Face(v) => { game.insert("face_layout".into(), serde_json::to_value(v).map_err(|_| policy_error())?); }
+    let root = json.as_object_mut().ok_or_else(policy_error)?;
+    if next.global_target != current.global_target {
+        patch_optional(root, "global_target", next.global_target)?;
+    }
+    if next.global_face_layout != current.global_face_layout {
+        root.insert("global_face_layout".into(), serde_json::to_value(next.global_face_layout).map_err(|_| policy_error())?);
+    }
+    if next.games != current.games {
+        let games = root.entry("games").or_insert_with(|| serde_json::json!({}))
+            .as_object_mut().ok_or_else(policy_error)?;
+        for (&app, &after) in &next.games {
+            let prior = current.games.get(&app);
+            if prior == Some(&after) { continue; }
+            let key = app.to_string();
+            // A non-canonical numeric key may alias the same typed map slot;
+            // do not silently split or overwrite that existing row.
+            if games.keys().any(|raw| raw != &key && raw.parse::<model::AppId>().ok() == Some(app)) {
+                return Err(policy_error());
+            }
+            let game = games.entry(key).or_insert_with(|| serde_json::json!({}))
+                .as_object_mut().ok_or_else(policy_error)?;
+            let prior = prior.copied().unwrap_or_default();
+            if prior.target != after.target { patch_optional(game, "target", after.target)?; }
+            if prior.face_layout != after.face_layout { patch_optional(game, "face_layout", after.face_layout)?; }
+        }
     }
     let json = serde_json::to_vec_pretty(&json).map_err(|_| policy_error())?;
     if json.len() > MAX_VIRTUAL_TARGETS_BYTES
@@ -339,6 +383,9 @@ impl PreparedPolicy {
     // it is not a kernel-level compare-and-swap against arbitrary programs.
     fn publish(self, path: &Path, still_current: impl FnOnce() -> bool) -> std::io::Result<(Option<std::sync::Arc<[u8]>>, GameVirtualControllerStore)> {
         if policy_document(path)?.0 != self.expected || !still_current() { return Err(policy_error()); }
+        // The authorization callback is part of the fence, not a reservation
+        // of external file state. Recheck once more immediately before replace.
+        if policy_document(path)?.0 != self.expected { return Err(policy_error()); }
         if let Some(stage) = self.staged {
             if self.expected.is_some() { stage.persist(path).map_err(|e|e.error)?; }
             else { stage.persist_noclobber(path).map_err(|e|e.error)?; }
@@ -720,18 +767,24 @@ fn commit_virtual_change_at<R>(
     live: &mut GameVirtualControllerStore,
     change: impl FnOnce(&mut GameVirtualControllerStore) -> R,
 ) -> std::io::Result<R> {
-    if read_virtual_store_strict(path)? != *live {
+    let (bytes, current) = policy_document(path)?;
+    if current != *live {
         return Err(std::io::Error::other("virtual controller preferences changed"));
     }
+    commit_virtual_change_from(path, live, bytes, change)
+}
+
+// The exact raw revision is captured before the decision/mutation, and the
+// same original is carried through staging, final compare and durable reread.
+// This also checks unchanged/no-op choices before reporting success.
+fn commit_virtual_change_from<R>(path: &Path, live: &mut GameVirtualControllerStore,
+    bytes: Option<std::sync::Arc<[u8]>>, change: impl FnOnce(&mut GameVirtualControllerStore) -> R)
+    -> std::io::Result<R> {
     let mut next = live.clone();
     let result = change(&mut next);
-    if next != *live {
-        save_virtual_store_to_path(path, &next)?;
-        if read_virtual_store_strict(path)? != next {
-            return Err(std::io::Error::other("virtual controller preference readback differs"));
-        }
-        *live = next;
-    }
+    let staged = stage_policy_change(path, bytes, live, next)?;
+    let (_, verified) = staged.publish(path, || true)?;
+    *live = verified;
     Ok(result)
 }
 
@@ -743,6 +796,21 @@ fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore)
     Ok(result)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewRawRevision {
+    Missing,
+    Present([u8; 32]),
+}
+impl ReviewRawRevision {
+    fn from_bytes(bytes: Option<&[u8]>) -> Self {
+        use sha2::{Digest, Sha256};
+        match bytes {
+            Some(raw) => Self::Present(Sha256::digest(raw).into()),
+            None => Self::Missing,
+        }
+    }
+}
+
 /// Review snapshot preserves the original explicit/inherited preference, not
 /// just its effective label. Changing either field or inherited global value
 /// while the chooser is open invalidates the old review.
@@ -752,11 +820,17 @@ pub(in crate::bigpicture) struct VirtualReviewSnapshot {
     pub(in crate::bigpicture) pref: VirtualControllerPref,
     global_target: Option<EmulatedDevice>,
     global_face_layout: FaceButtonLayout,
+    // Only the legacy explicit review uses this Copy raw revision. Staged
+    // Properties owns exact bytes independently in PolicyRead.
+    raw_revision: Option<ReviewRawRevision>,
 }
 impl VirtualReviewSnapshot {
     fn new(store: &GameVirtualControllerStore, app_id: model::AppId) -> Self {
         Self { app_id, pref: store.get(app_id), global_target: store.global_target,
-            global_face_layout: store.global_face_layout }
+            global_face_layout: store.global_face_layout, raw_revision: None }
+    }
+    fn for_document(store: &GameVirtualControllerStore, app_id: model::AppId, bytes: Option<&[u8]>) -> Self {
+        Self { raw_revision: Some(ReviewRawRevision::from_bytes(bytes)), ..Self::new(store, app_id) }
     }
     pub(in crate::bigpicture) fn face_layout(self) -> FaceButtonLayout {
         resolve_face_layout(self.pref.face_layout, self.global_face_layout)
@@ -773,8 +847,10 @@ fn open_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, ap
     -> std::io::Result<VirtualReviewSnapshot> {
     if app_id == 0 { return Err(std::io::Error::other("invalid game")); }
     // A fresh visit sees actual disk state; no writes on open/cancel.
-    *live = read_virtual_store_strict(path)?;
-    Ok(VirtualReviewSnapshot::new(live, app_id))
+    let (bytes, current) = policy_document(path)?;
+    let snapshot = VirtualReviewSnapshot::for_document(&current, app_id, bytes.as_deref());
+    *live = current;
+    Ok(snapshot)
 }
 
 pub(in crate::bigpicture) fn virtual_review_snapshot(app_id: model::AppId) -> Option<VirtualReviewSnapshot> {
@@ -791,12 +867,19 @@ pub(in crate::bigpicture) fn virtual_review_snapshot(app_id: model::AppId) -> Op
 
 fn commit_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, app_id: model::AppId,
     expected: VirtualReviewSnapshot, choice: VirtualReviewChoice) -> std::io::Result<()> {
-    if app_id == 0 || expected != VirtualReviewSnapshot::new(live, app_id) {
+    let displayed = VirtualReviewSnapshot { raw_revision: expected.raw_revision, ..VirtualReviewSnapshot::new(live, app_id) };
+    if app_id == 0 || expected.raw_revision.is_none() || expected != displayed {
         return Err(std::io::Error::other("stale virtual controller selection"));
     }
-    // All writers use the same mutex and disk-CAS helper. One exact value is
-    // applied once; no stepping/cycling and no memory publication before reread.
-    commit_virtual_change_at(path, live, |next| {
+    let (bytes, current) = policy_document(path)?;
+    if current != *live
+        || expected != VirtualReviewSnapshot::for_document(&current, app_id, bytes.as_deref()) {
+        return Err(std::io::Error::other("stale virtual controller selection"));
+    }
+    // Preserve the reviewed original across the whole commit, including a
+    // change affecting only unknown fields. Do not take a fresh revision
+    // after checking the review or publish memory before exact readback.
+    commit_virtual_change_from(path, live, bytes, |next| {
         match choice {
             VirtualReviewChoice::Target(target) => next.set_target_override(app_id, target),
             VirtualReviewChoice::Face(face) => next.set_face_layout(app_id, face),
@@ -1848,8 +1931,8 @@ mod tests {
 
         // Exercise the exact step used by the desktop target selector and the
         // same JSON write routine it calls, without the real settings singleton.
-        assert_eq!(store.cycle_target_override(a, 2), Some(EmulatedDevice::XboxSeries));
-        save_virtual_store_to_path(&path, &store).unwrap();
+        assert_eq!(commit_virtual_change_at(&path, &mut store, |s| s.cycle_target_override(a, 2)).unwrap(),
+            Some(EmulatedDevice::XboxSeries));
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(raw["games"]["42"]["target"], "xbox_series");
         assert!(raw["games"]["42"].get("face_layout").is_none(), "target change cannot write a face override");
@@ -1869,8 +1952,7 @@ mod tests {
         assert_eq!(load_saved_face_layout_from_path(&old_writer_path, a), Some(XboxABXY));
         assert_eq!(load_saved_face_layout_from_path(&old_writer_path, b), Some(NintendoABXY));
 
-        assert!(store.set_face_layout(a, XboxABXY));
-        save_virtual_store_to_path(&path, &store).unwrap();
+        assert!(commit_virtual_change_at(&path, &mut store, |s| s.set_face_layout(a, XboxABXY)).unwrap());
         let mut store = load_virtual_store_from_path(&path);
         assert_eq!(store.get(a).face_layout, Some(XboxABXY));
         assert_eq!(store.effective_face_layout(a), XboxABXY);
@@ -1878,8 +1960,7 @@ mod tests {
         assert_eq!(store.effective_face_layout(b), NintendoABXY);
         assert_eq!(load_saved_face_layout_from_path(&path, b), Some(NintendoABXY));
 
-        assert_eq!(store.cycle_target_override(a, -2), None);
-        save_virtual_store_to_path(&path, &store).unwrap();
+        assert_eq!(commit_virtual_change_at(&path, &mut store, |s| s.cycle_target_override(a, -2)).unwrap(), None);
         let store = load_virtual_store_from_path(&path);
         assert_eq!(store.per_game_target_override(a), None);
         assert_eq!(load_saved_face_layout_from_path(&path, a), Some(XboxABXY));
@@ -2008,6 +2089,129 @@ mod tests {
         std::fs::write(&missing, b"malformed concurrent edit").unwrap();
         assert!(pending.publish(&missing, || true).is_err());
         assert_eq!(std::fs::read(&missing).unwrap(), b"malformed concurrent edit");
+    }
+
+    #[test]
+    fn w53_legacy_virtual_edits_preserve_unknown_fields_and_reject_raw_race() {
+        use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+        use VirtualReviewChoice::{Face, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-controller.json");
+        let initial = br#"{"schema_version":1,"future":{"n":1},"global_target":"xbox_series","global_face_layout":"NintendoABXY","games":{"42":{"annotation":{"note":"keep"},"face_layout":null},"77":{"tag":"other game","target":"steam_deck"}}}"#;
+        std::fs::write(&path, initial).unwrap();
+        let mut live = read_virtual_store_strict(&path).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_slice(initial).unwrap();
+        let compare = |live: &GameVirtualControllerStore, expected: &serde_json::Value| {
+            assert_eq!(read_virtual_store_strict(&path).unwrap(), *live);
+            assert_eq!(load_virtual_store_from_path(&path), *live);
+            let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(&raw, expected);
+            assert_eq!(raw["games"]["77"]["target"], "steam_deck", "untouched legacy alias");
+        };
+        assert_eq!(live.effective_face_layout(42), NintendoABXY);
+        assert_eq!(commit_virtual_change_at(&path, &mut live, |s| s.cycle_target_override(42, 1)).unwrap(), Some(DeckUhid));
+        expected["games"]["42"]["target"] = serde_json::to_value(DeckUhid).unwrap();
+        compare(&live, &expected);
+        assert!(expected["games"]["42"]["face_layout"].is_null(), "untouched explicit null");
+        assert!(commit_virtual_change_at(&path, &mut live, |s| s.set_target_override(42, Some(DualSense))).unwrap());
+        expected["games"]["42"]["target"] = serde_json::to_value(DualSense).unwrap();
+        compare(&live, &expected);
+        assert!(commit_virtual_change_at(&path, &mut live, |s| s.set_target_override(42, None)).unwrap());
+        expected["games"]["42"].as_object_mut().unwrap().remove("target");
+        compare(&live, &expected);
+        assert_eq!(live.resolved_target(42, DeckUhid), XboxSeries);
+        assert!(commit_virtual_change_at(&path, &mut live, |s| s.set_face_layout(42, XboxABXY)).unwrap());
+        expected["games"]["42"]["face_layout"] = serde_json::to_value(XboxABXY).unwrap();
+        compare(&live, &expected);
+        commit_virtual_change_at(&path, &mut live, |s| s.global_target = Some(Xbox360)).unwrap();
+        expected["global_target"] = serde_json::to_value(Xbox360).unwrap();
+        compare(&live, &expected);
+        commit_virtual_change_at(&path, &mut live, |s| s.global_face_layout = XboxABXY).unwrap();
+        expected["global_face_layout"] = serde_json::to_value(XboxABXY).unwrap();
+        compare(&live, &expected);
+        assert_eq!(live.resolved_target(42, DeckUhid), Xbox360);
+        assert_eq!(live.get(42).face_layout, Some(XboxABXY));
+
+        let before = std::fs::read(&path).unwrap();
+        commit_virtual_change_at(&path, &mut live, |s| s.global_face_layout = XboxABXY).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no-op does not rewrite raw bytes");
+        let review = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        commit_virtual_review_at(&path, &mut live, 42, review, Target(Some(XboxSeries))).unwrap();
+        expected["games"]["42"]["target"] = serde_json::to_value(XboxSeries).unwrap();
+        compare(&live, &expected);
+        assert!(commit_virtual_review_at(&path, &mut live, 42, review, Target(None)).is_err());
+        let review = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        commit_virtual_review_at(&path, &mut live, 42, review, Target(None)).unwrap();
+        expected["games"]["42"].as_object_mut().unwrap().remove("target");
+        compare(&live, &expected);
+        let review = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        commit_virtual_review_at(&path, &mut live, 42, review, Face(NintendoABXY)).unwrap();
+        expected["games"]["42"]["face_layout"] = serde_json::to_value(NintendoABXY).unwrap();
+        compare(&live, &expected);
+
+        // Unknown-only race AFTER a legacy decision reads its original but
+        // BEFORE it stages. The typed comparison alone still matches.
+        let before_store = live.clone();
+        expected["future"]["n"] = serde_json::json!(2);
+        let external = serde_json::to_vec(&expected).unwrap();
+        assert!(commit_virtual_change_at(&path, &mut live, |s| {
+            std::fs::write(&path, &external).unwrap();
+            s.set_target_override(42, Some(DualSense))
+        }).is_err());
+        assert_eq!(live, before_store);
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        compare(&live, &expected);
+
+        // The exact same common prepared transaction must reject a raw-only
+        // race before publishing its unique stage, including after admission.
+        let (original, current) = policy_document(&path).unwrap();
+        let mut next = current.clone();
+        assert!(next.set_target_override(42, Some(DualSense)));
+        let pending = stage_policy_change(&path, original, &current, next.clone()).unwrap();
+        expected["games"]["77"]["tag"] = serde_json::json!("changed outside");
+        let external = serde_json::to_vec(&expected).unwrap();
+        std::fs::write(&path, &external).unwrap();
+        assert!(pending.publish(&path, || panic!("raw-only race must prevent admission")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        compare(&live, &expected);
+        let (original, current) = policy_document(&path).unwrap();
+        let pending = stage_policy_change(&path, original, &current, next).unwrap();
+        expected["games"]["42"]["annotation"]["note"] = serde_json::json!("changed at admission");
+        let external = serde_json::to_vec(&expected).unwrap();
+        assert!(pending.publish(&path, || {
+            std::fs::write(&path, &external).unwrap();
+            true
+        }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        compare(&live, &expected);
+
+        // Explicit review binds raw identity across the whole open/commit
+        // interval while retaining its Copy interface for real UI callers.
+        let stale = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        expected["future"]["n"] = serde_json::json!(3);
+        let external = serde_json::to_vec(&expected).unwrap();
+        std::fs::write(&path, &external).unwrap();
+        assert!(commit_virtual_review_at(&path, &mut live, 42, stale, Face(XboxABXY)).is_err());
+        assert_eq!(live, before_store);
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        compare(&live, &expected);
+        let fresh = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        assert_ne!(fresh, stale);
+        commit_virtual_review_at(&path, &mut live, 42, fresh, Face(XboxABXY)).unwrap();
+        expected["games"]["42"]["face_layout"] = serde_json::to_value(XboxABXY).unwrap();
+        compare(&live, &expected);
+
+        // Missing-document revision differs from a newly created (typed
+        // default, unknown-bearing) document. Do not clobber it.
+        let absent = dir.path().join("absent.json");
+        let mut empty = GameVirtualControllerStore::default();
+        let missing = open_virtual_review_at(&absent, &mut empty, 42).unwrap();
+        let created = br#"{"schema_version":1,"future":{"n":7}}"#;
+        std::fs::write(&absent, created).unwrap();
+        assert!(commit_virtual_review_at(&absent, &mut empty, 42, missing, Target(Some(DualSense))).is_err());
+        assert_eq!(empty, GameVirtualControllerStore::default());
+        assert_eq!(std::fs::read(&absent).unwrap(), created);
     }
 
     #[test]
