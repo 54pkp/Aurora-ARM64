@@ -6293,17 +6293,40 @@ pub(super) struct ReadOnlyStickSample {
     pub right: Option<(f32, f32)>,
 }
 
-struct ReadOnlyStickFeed {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReadOnlyStickTarget<E = NativeEndpoint> {
+    id: String,
+    generation: u32,
+    proof: E,
+}
+
+impl ReadOnlyStickTarget {
+    pub(super) fn from_native(proof: NativeEndpoint) -> Self {
+        Self { id: proof.id().into(), generation: proof.generation(), proof }
+    }
+}
+
+#[cfg(test)]
+impl ReadOnlyStickTarget<u32> {
+    pub(super) fn synthetic(id: &str, generation: u32, proof: u32) -> Self {
+        Self { id: id.into(), generation, proof }
+    }
+}
+
+pub(super) struct ReadOnlyStickFeed<E = NativeEndpoint> {
     permitted_at: std::time::Instant,
+    target: Option<ReadOnlyStickTarget<E>>,
     bound: Option<(String, u32)>,
     retired: bool,
     next_observation: u64,
     sample: Option<(std::time::Instant, ReadOnlyStickSample)>,
+    selected_pad: Option<client::DetectedController>,
 }
 
-impl ReadOnlyStickFeed {
-    fn new(now: std::time::Instant) -> Self {
-        Self { permitted_at: now, bound: None, retired: false, next_observation: 0, sample: None }
+impl<E: PartialEq> ReadOnlyStickFeed<E> {
+    pub(super) fn new(now: std::time::Instant, target: Option<ReadOnlyStickTarget<E>>) -> Self {
+        Self { permitted_at: now, target, bound: None, retired: false, next_observation: 0,
+            sample: None, selected_pad: None }
     }
 
     fn fresh(now: std::time::Instant, then: std::time::Instant) -> bool {
@@ -6312,31 +6335,55 @@ impl ReadOnlyStickFeed {
 
     fn revoke(&mut self) {
         self.sample = None;
+        self.selected_pad = None;
         self.retired = true;
     }
 
-    fn ingest(
+    pub(super) fn ingest(
         &mut self, snapshot: &client::DetectionSnapshot, now: std::time::Instant,
         generation: impl FnOnce(&str) -> Option<u32>,
+        proof: impl FnOnce(&client::DetectedController) -> Option<E>,
     ) {
         self.sample = None;
+        self.selected_pad = None;
         if self.retired || !Self::fresh(now, self.permitted_at) {
             return;
         }
-        let [pad] = snapshot.controllers.as_slice() else {
-            if self.bound.is_some() { self.revoke(); }
-            return;
+        let pad = if let Some(target) = &self.target {
+            // Count rows by captured ID before resolving proof. A duplicate with
+            // mismatched metadata cannot make an otherwise ambiguous ID valid.
+            let mut selected = snapshot.controllers.iter().filter(|pad| pad.id == target.id);
+            let (Some(pad), None) = (selected.next(), selected.next()) else {
+                self.revoke();
+                return;
+            };
+            match proof(pad) {
+                Some(actual) if actual == target.proof => pad,
+                Some(_) => { self.revoke(); return; }
+                // The producer can be stale or briefly busy. Never use an old
+                // reading, and only the same proof can authorize a new one.
+                None => return,
+            }
+        } else {
+            let [pad] = snapshot.controllers.as_slice() else {
+                if self.bound.is_some() { self.revoke(); }
+                return;
+            };
+            pad
         };
         let Some(device) = CalDevice::from_pad(pad) else {
             if self.bound.is_some() { self.revoke(); }
             return;
         };
         let Some(instance) = generation(&device.id).filter(|&g| g != 0) else { return };
-        if self.bound.as_ref().is_some_and(|(id, g)| id != &device.id || *g != instance) {
+        if self.target.as_ref().is_some_and(|target| instance != target.generation)
+            || self.bound.as_ref().is_some_and(|(id, g)| id != &device.id || *g != instance)
+        {
             self.revoke();
             return;
         }
         self.bound.get_or_insert((device.id.clone(), instance));
+        if self.target.is_some() { self.selected_pad = Some(pad.clone()); }
         let pad = CalPad { device, axes: [pad.live.raw_lx, pad.live.raw_ly, pad.live.raw_rx, pad.live.raw_ry] };
         let left = pad.stick(cal_paint::StickCalibrationSide::Left);
         let right = pad.stick(cal_paint::StickCalibrationSide::Right);
@@ -6349,13 +6396,22 @@ impl ReadOnlyStickFeed {
         self.sample = Some((now, ReadOnlyStickSample { instance, observation, left, right }));
     }
 
-    fn read(
+    pub(super) fn read(
         &self, now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>,
+        proof: impl FnOnce(&client::DetectedController) -> Option<E>,
     ) -> Option<ReadOnlyStickSample> {
         if self.retired || !Self::fresh(now, self.permitted_at) { return None; }
         let (at, sample) = self.sample?;
         let (id, expected) = self.bound.as_ref()?;
-        (Self::fresh(now, at) && generation(id) == Some(*expected)).then_some(sample)
+        if !Self::fresh(now, at) || generation(id) != Some(*expected) {
+            return None;
+        }
+        if let Some(target) = &self.target
+            && proof(self.selected_pad.as_ref()?).as_ref() != Some(&target.proof)
+        {
+            return None;
+        }
+        Some(sample)
     }
 }
 
@@ -6368,10 +6424,10 @@ struct ReadOnlyStickSession {
 }
 
 impl ReadOnlyStickSession {
-    fn new() -> Self {
+    fn new(target: Option<ReadOnlyStickTarget>) -> Self {
         use std::sync::Arc;
         use std::time::Instant;
-        let feed = Arc::new(Mutex::new(ReadOnlyStickFeed::new(Instant::now())));
+        let feed = Arc::new(Mutex::new(ReadOnlyStickFeed::new(Instant::now(), target)));
         let subscription = Arc::new(Mutex::new(None::<PassiveStickSubscription>));
         let stop = Arc::downgrade(&subscription);
         let samples = feed.clone();
@@ -6386,7 +6442,8 @@ impl ReadOnlyStickSession {
                 }
                 return;
             }
-            feed.ingest(snapshot, now, client::ActionSetSummary::input_action_device_generation);
+            feed.ingest(snapshot, now, client::ActionSetSummary::input_action_device_generation,
+                client::pads::native_edit_endpoint);
         });
         *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
         Self { feed, _subscription: subscription }
@@ -6397,19 +6454,21 @@ pub(super) fn clear_read_only_sticks(ui: &egui::Context) {
     ui.data_mut(|data| data.remove::<std::sync::Arc<ReadOnlyStickSession>>(Id::unique(READ_ONLY_STICKS_ID)));
 }
 
-pub(super) fn read_only_sticks(ui: &egui::Context) -> Option<ReadOnlyStickSample> {
+pub(super) fn read_only_sticks(
+    ui: &egui::Context, target: Option<&ReadOnlyStickTarget>,
+) -> Option<ReadOnlyStickSample> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     let id = Id::unique(READ_ONLY_STICKS_ID);
     let previous = ui.data(|data| data.get_temp::<Arc<ReadOnlyStickSession>>(id));
     let state = previous.unwrap_or_else(|| {
-        let state = Arc::new(ReadOnlyStickSession::new());
+        let state = Arc::new(ReadOnlyStickSession::new(target.cloned()));
         ui.data_mut(|data| data.insert_temp(id, state.clone()));
         state
     });
     let mut feed = state.feed.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    if !ReadOnlyStickFeed::fresh(now, feed.permitted_at) {
+    if feed.target.as_ref() != target || !ReadOnlyStickFeed::<NativeEndpoint>::fresh(now, feed.permitted_at) {
         feed.revoke();
         drop(feed);
         state._subscription.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -6417,7 +6476,8 @@ pub(super) fn read_only_sticks(ui: &egui::Context) -> Option<ReadOnlyStickSample
     }
     feed.permitted_at = now;
     // Let a quiet-source sample expire on screen even if there is no callback.
-    let reading = feed.read(now, client::ActionSetSummary::input_action_device_generation);
+    let reading = feed.read(now, client::ActionSetSummary::input_action_device_generation,
+        client::pads::native_edit_endpoint);
     drop(feed);
     ui.request_repaint_after(Duration::from_millis(50));
     reading
@@ -15204,36 +15264,73 @@ mod tests {
         }
         let begin = Instant::now();
         let stamp = |ms| begin + Duration::from_millis(ms);
-        let mut feed = ReadOnlyStickFeed::new(begin);
+        let mut feed = ReadOnlyStickFeed::<u32>::new(begin, None);
         let mut snapshot = client::DetectionSnapshot {
             backend: "SDL3", controllers: vec![fixture()], note: None,
         };
         let make: fn(&str) -> Option<u32> = |_| Some(31);
-        assert_eq!(feed.read(begin, make), None);
-        feed.ingest(&snapshot, begin, make);
-        let reading = feed.read(begin, make).unwrap();
+        let no_proof = |_: &client::DetectedController| panic!("global route must not resolve a native proof");
+        assert_eq!(feed.read(begin, make, no_proof), None);
+        feed.ingest(&snapshot, begin, make, no_proof);
+        let reading = feed.read(begin, make, no_proof).unwrap();
         assert_eq!(reading.observation, 1);
         assert_eq!(reading.left, Some((0.25, 0.5)));
         assert_eq!(reading.right, Some((-0.2, -0.9)));
-        assert_eq!(feed.read(stamp(500), make), Some(reading));
+        assert_eq!(feed.read(stamp(500), make, no_proof), Some(reading));
         feed.permitted_at = stamp(500); // Repaint did not increment the source generation.
-        assert_eq!(feed.read(stamp(501), make), None);
-        assert_eq!(feed.read(stamp(501), |_| Some(32)), None);
+        assert_eq!(feed.read(stamp(501), make, no_proof), None);
+        assert_eq!(feed.read(stamp(501), |_| Some(32), no_proof), None);
         snapshot.controllers[0].live.raw_lx = f32::NAN;
-        feed.ingest(&snapshot, stamp(510), make);
-        let partial = feed.read(stamp(510), make).unwrap();
+        feed.ingest(&snapshot, stamp(510), make, no_proof);
+        let partial = feed.read(stamp(510), make, no_proof).unwrap();
         assert_eq!(partial.observation, 2);
         assert_eq!(partial.left, None);
         assert_eq!(partial.right, reading.right);
-        feed.ingest(&snapshot, stamp(520), |_| Some(32)); // Same printed ID, new physical generation.
-        assert_eq!(feed.read(stamp(520), |_| Some(32)), None);
+        feed.ingest(&snapshot, stamp(520), |_| Some(32), no_proof); // Same printed ID, new physical generation.
+        assert_eq!(feed.read(stamp(520), |_| Some(32), no_proof), None);
         assert!(feed.retired);
-        let mut another = ReadOnlyStickFeed::new(stamp(520));
-        another.ingest(&snapshot, stamp(520), |_| Some(32));
+        let mut another = ReadOnlyStickFeed::<u32>::new(stamp(520), None);
+        another.ingest(&snapshot, stamp(520), |_| Some(32), no_proof);
         snapshot.controllers.push(fixture());
-        another.ingest(&snapshot, stamp(521), |_| panic!("ambiguous device must not resolve"));
-        assert_eq!(another.read(stamp(521), |_| Some(32)), None);
+        another.ingest(&snapshot, stamp(521), |_| panic!("ambiguous device must not resolve"), no_proof);
+        assert_eq!(another.read(stamp(521), |_| Some(32), no_proof), None);
         assert!(another.retired);
+
+        // Same printed name and VID/PID, distinct passive axis beats and proof.
+        let a = fixture();
+        let b = client::DetectedController {
+            id: "different-native-id".into(),
+            live: client::LiveInput { raw_lx: 0.75, ..Default::default() },
+            ..fixture()
+        };
+        let target = ReadOnlyStickTarget::synthetic(&a.id, 31, 81);
+        let both = client::DetectionSnapshot { controllers: vec![b.clone(), a.clone()], ..snapshot };
+        let exact_generation = |id: &str| { assert_eq!(id, a.id); Some(31) };
+        let exact_proof = |pad: &client::DetectedController| { assert_eq!(pad.id, a.id); Some(81) };
+        let mut selected = ReadOnlyStickFeed::new(begin, Some(target.clone()));
+        selected.ingest(&both, begin, exact_generation, exact_proof);
+        assert_eq!(selected.read(begin, exact_generation, exact_proof), Some(reading));
+        assert_eq!(selected.read(begin, exact_generation, |_| None), None); // Proof expired before repaint.
+        assert_eq!(selected.read(begin, exact_generation, |_| Some(82)), None); // Reader-epoch change.
+        assert_eq!(selected.read(begin, |_| Some(32), exact_proof), None);
+
+        let mut global = ReadOnlyStickFeed::<u32>::new(begin, None);
+        global.ingest(&both, begin, |_| panic!("the global route may not select from two pads"), no_proof);
+        assert_eq!(global.read(begin, make, no_proof), None);
+
+        for invalid in [vec![b.clone()], vec![a.clone(), b.clone(), a.clone()]] {
+            let invalid = client::DetectionSnapshot { controllers: invalid, ..both.clone() };
+            let mut feed = ReadOnlyStickFeed::new(begin, Some(target.clone()));
+            feed.ingest(&invalid, begin, |_| panic!("missing or duplicate A cannot resolve"), no_proof);
+            assert_eq!(feed.read(begin, make, no_proof), None);
+            feed.ingest(&both, stamp(1), exact_generation, exact_proof);
+            assert_eq!(feed.read(stamp(1), exact_generation, exact_proof), None);
+        }
+        let mut replugged = ReadOnlyStickFeed::new(begin, Some(target));
+        replugged.ingest(&both, begin, |_| Some(32), exact_proof);
+        assert_eq!(replugged.read(begin, exact_generation, exact_proof), None);
+        assert!(replugged.retired);
+
     }
 
     #[test]
