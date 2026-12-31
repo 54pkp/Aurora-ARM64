@@ -10507,9 +10507,14 @@ mod tests {
         let a = Id::new(("community-fixture", model.app_id, 7u64));
         let b = Id::new(("community-fixture", model.app_id, 8u64));
         bp.focus.current = Some(id);
-        let mut step = |bp: &mut BigPicture, scope, clip, press, fresh| {
+        let root = egui::ViewportId::ROOT;
+        let mut step_in = |bp: &mut BigPicture, viewport: egui::ViewportId, scope, clip, press, fresh| {
             let mut result = None;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            let mut input = egui::RawInput { viewport_id: viewport, screen_rect: Some(view), focused: true, ..Default::default() };
+            if viewport != root {
+                input.viewports.entry(viewport).or_default().parent = Some(root);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
                 bp.recording_fresh_a = fresh;
                 bp.focus.begin(ui, None, press);
                 result = draw_community_tab(bp, ui, area, clip, &model, 1.5, false, &[], false,
@@ -10520,9 +10525,12 @@ mod tests {
             assert!(bp.focus.exists(id));
             result
         };
-        // Frame zero cannot publish a witness. The first presented visit
-        // must reject even a fresh press, then reject a repeated confirm.
+        let mut step = |bp: &mut BigPicture, scope, clip, press, fresh| step_in(bp, root, scope, clip, press, fresh);
+        // Frame zero is a real presentation. Its witness belongs to this
+        // exact visit: accept a new edge here but not on either change of visit.
         assert_eq!(step(&mut bp, Some(a), view, false, false), None);
+        assert_eq!(step(&mut bp, Some(a), view, true, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step(&mut bp, Some(b), view, true, true), None);
         assert_eq!(step(&mut bp, Some(a), view, true, true), None);
         assert_eq!(step(&mut bp, Some(a), view, true, false), None);
         assert_eq!(step(&mut bp, Some(a), view, true, true), Some(GameDetailAction::OpenGuides));
@@ -10535,6 +10543,15 @@ mod tests {
         assert_eq!(step(&mut bp, Some(b), view, true, true), None);
         assert_eq!(step(&mut bp, Some(b), view, true, true), Some(GameDetailAction::OpenGuides));
         assert_eq!(step(&mut bp, None, view, true, true), None);
+
+        // Same app, scope and row bounds on another window are not a
+        // transferable presentation. Both switches need a real local paint.
+        let other = egui::ViewportId::from_hash_of("community-guides-detached");
+        assert_eq!(step(&mut bp, Some(b), view, false, false), None);
+        assert_eq!(step_in(&mut bp, other, Some(b), view, true, true), None);
+        assert_eq!(step_in(&mut bp, other, Some(b), view, true, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step_in(&mut bp, root, Some(b), view, true, true), None);
+        assert_eq!(step_in(&mut bp, root, Some(b), view, true, true), Some(GameDetailAction::OpenGuides));
     }
 
     #[test]
