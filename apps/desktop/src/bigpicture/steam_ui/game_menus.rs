@@ -17180,6 +17180,7 @@ mod tests {
                 // Negative entry only: briefly hide this exact synthetic
                 // copy from both in-memory projections, never a real path.
                 let omit_copy = std::cell::Cell::new(false);
+                let frame_shapes = std::cell::RefCell::new(Vec::new());
                 let mut tick = |bp: &mut BigPicture, id: Option<AppId>, scroll: f32, dir: Option<Dir>,
                     a: bool, cover: bool, events: Vec<egui::Event>| {
                     let originals = if omit_copy.get() {
@@ -17213,7 +17214,9 @@ mod tests {
                         app.local.installations = copies;
                     }
                     assert!(out.textures_delta.is_empty());
-                    collect_text_strings(&out.shapes)
+                    let labels = collect_text_strings(&out.shapes);
+                    frame_shapes.replace(out.shapes);
+                    labels
                 };
                 let load_entry = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
                     Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>,
@@ -17241,7 +17244,25 @@ mod tests {
                             && bp.focus.current == Some(row)
                             && view.shrink2(vec2(0.0, 94.0)).contains_rect(rect) {
                             let title = if row == target { t!("Virtual controller target") } else { t!("Controller button labels") };
-                            assert_eq!(crate::bigpicture::qa_state::lookup_explicit_label(Some(row), rect).as_deref(),
+                            let explicit = crate::bigpicture::qa_state::lookup_explicit_label(Some(row), rect);
+                            let shapes = frame_shapes.borrow();
+                            // Stacked/card rows publish an explicit label. The inline
+                            // Steam action paints its title at the upper left and its
+                            // value on the right, without publishing that explicit ID.
+                            // Read the real ink only inside this frame's complete hit.
+                            let label = explicit.as_deref().or_else(|| {
+                                let hit = ctx.read_response(row)?;
+                                if hit.id != row || hit.interact_rect != rect { return None; }
+                                shapes.iter().filter_map(|shape| {
+                                    let egui::Shape::Text(text) = &shape.shape else { return None };
+                                    let ink = text.galley.rect.translate(text.pos.to_vec2());
+                                    (!text.galley.elided && ink.is_positive()
+                                        && rect.contains_rect(shape.clip_rect) && shape.clip_rect.contains_rect(ink))
+                                        .then_some((ink.min, text.galley.job.text.as_str()))
+                                }).min_by(|(a, _), (b, _)| a.x.total_cmp(&b.x)
+                                    .then_with(|| a.y.total_cmp(&b.y))).map(|(_, text)| text)
+                            });
+                            assert_eq!(label,
                                 Some(title), "the real drawn row owns the focus label and geometry");
                             return (scroll, rect);
                         }
@@ -19282,7 +19303,17 @@ mod tests {
                 let move_dest = move_dest.to_owned();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { bp.manage.move_targets = vec![(move_dest.clone(), Some(1 << 30))]; }
-                bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                if cfg!(all(target_os = "linux", target_arch = "aarch64")) && bp.is_steam_skin() {
+                    // The bootstrap frame already bound Manage and selected General.
+                    // Its real rail follows controller focus during the next draw.
+                    let installed_rail = GamePropertiesTab::InstalledFiles.id();
+                    assert_eq!(bp.manage.app_id, Some(id));
+                    assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+                    assert!(bp.focus.exists(installed_rail));
+                    bp.focus.current = Some(installed_rail);
+                } else {
+                    bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                }
                 // The current Installed Files page has explicit, mutually-exclusive Move
                 // and Manage panels. Traverse their real focus targets; do not fabricate a
                 // flat destination or uninstall row before its parent is opened.
