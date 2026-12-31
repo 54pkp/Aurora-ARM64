@@ -1215,6 +1215,226 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 mod achievement_reads;
 mod cloud_policy;
 
+// The player response is not a list of Boolean defaults: an explicit row
+// with a matching key but no optional unlocked bit is an incomplete read.
+// Keep this witness separate from the existing positive unlock map so the
+// watch/notification path continues to consider only real unlock evidence.
+#[derive(Default)]
+struct PlayerAchievementUnlocks {
+    unlocked: HashMap<u32, u64>,
+    unknown: HashSet<u32>,
+}
+
+impl PlayerAchievementUnlocks {
+    fn from_response(response: &CPlayerGetUserAchievementsResponse) -> Self {
+        let mut result = Self::default();
+        for row in &response.achievements {
+            match row.unlocked {
+                Some(true) => {
+                    result.unlocked.insert(row.internal_key(), row.unlock_time() as u64);
+                }
+                Some(false) => {}
+                None => {
+                    if let Some(key) = row.internal_key {
+                        result.unknown.insert(key);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn complete_for(&self, schema: &CPlayerGetGameAchievementsResponse) -> bool {
+        !schema.achievements.iter().filter(|a| !a.archived())
+            .any(|a| a.internal_key.is_some_and(|key| self.unknown.contains(&key)))
+    }
+
+    fn rows<'a>(
+        &'a self, app_id: AppId, schema: &'a CPlayerGetGameAchievementsResponse,
+    ) -> impl Iterator<Item = (u32, model::Achievement)> + 'a {
+        schema.achievements.iter().filter(|a| !a.archived()).map(move |a| {
+            let image = |file: &str| if file.is_empty() { String::new() } else {
+                format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}")
+            };
+            let key = a.internal_key();
+            (key, model::Achievement {
+                name: a.localized_name().to_string(),
+                description: a.localized_desc().to_string(),
+                icon: image(a.icon()),
+                icon_gray: image(a.icon_gray()),
+                hidden: a.hidden(),
+                unlocked: self.unlocked.contains_key(&key),
+                unlock_time: self.unlocked.get(&key).copied().unwrap_or(0),
+                global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
+            })
+        })
+    }
+
+    fn list_receipt(
+        &self, schema: &CPlayerGetGameAchievementsResponse, list: Vec<model::Achievement>,
+    ) -> Result<Vec<model::Achievement>, String> {
+        if self.complete_for(schema) {
+            Ok(list)
+        } else {
+            // The existing scoped error receipt preserves the last eligible
+            // cache and marks it as saved, not new progress. A complete
+            // response replaces it through the same path.
+            Err("Achievement unlock status is incomplete.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m35s_player_achievement_optional_unlock_bit_is_not_false() {
+    let mut schema = CPlayerGetGameAchievementsResponse::default();
+    for key in [11, 12] {
+        // Type inference from the real generated response's repeated rows.
+        schema.achievements.push(Default::default());
+        schema.achievements.last_mut().unwrap().internal_key = Some(key);
+    }
+    let mut player = CPlayerGetUserAchievementsResponse::default();
+    for (key, unlocked, time) in [(11, Some(true), None), (12, Some(false), Some(0))] {
+        player.achievements.push(Default::default());
+        let row = player.achievements.last_mut().unwrap();
+        row.internal_key = Some(key);
+        row.unlocked = unlocked;
+        row.unlock_time = time;
+    }
+    let first = PlayerAchievementUnlocks::from_response(&player);
+    assert!(first.complete_for(&schema));
+    let loaded = first.list_receipt(&schema, first.rows(42, &schema).map(|(_, a)| a).collect()).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded[0].unlocked && !loaded[1].unlocked);
+    assert_eq!(loaded[0].unlock_time, 0);
+    assert_eq!(loaded[0].global_percent, 0.0);
+    let mut state = crate::State::default();
+    state.apply(&Event::Achievements { app_id: 42, language: "english".into(), result: Ok(loaded) });
+    assert_eq!(state.achievements.get(&42), Some(&(1, 2)));
+    assert_eq!(first.unlocked.get(&11), Some(&0));
+    assert!(!first.unlocked.contains_key(&12));
+
+    player.achievements[0].unlocked = None;
+    let wire = player.encode_to_vec();
+    let decoded = CPlayerGetUserAchievementsResponse::decode(wire.as_slice()).unwrap();
+    assert_eq!(decoded.achievements[0].unlocked, None);
+    assert_eq!(decoded.achievements[1].unlocked, Some(false));
+    let partial = PlayerAchievementUnlocks::from_response(&decoded);
+    assert!(!partial.complete_for(&schema));
+    assert!(matches!(partial.list_receipt(&schema, vec![model::Achievement::default()]),
+        Err(message) if message == "Achievement unlock status is incomplete."));
+    assert!(partial.unknown.contains(&11));
+    assert!(!partial.unlocked.contains_key(&11));
+    state.apply(&Event::Achievements { app_id: 42, language: "english".into(),
+        result: partial.list_receipt(&schema, partial.rows(42, &schema).map(|(_, a)| a).collect()) });
+    assert!(state.achievement_refresh_failed.contains(&42));
+    assert_eq!(state.achievements.get(&42), Some(&(1, 2)));
+    assert!(state.achievement_list.get(&42).expect("achievement receipt is cached").as_ref().unwrap()[0].unlocked);
+
+    player.achievements[0].unlocked = Some(false);
+    let explicit_false = PlayerAchievementUnlocks::from_response(&player);
+    assert!(explicit_false.complete_for(&schema));
+    assert!(explicit_false.unlocked.is_empty());
+    assert!(matches!(explicit_false.list_receipt(&schema, vec![model::Achievement::default()]),
+        Ok(rows) if rows.len() == 1));
+    state.apply(&Event::Achievements { app_id: 42, language: "english".into(),
+        result: explicit_false.list_receipt(&schema, explicit_false.rows(42, &schema).map(|(_, a)| a).collect()) });
+    assert!(!state.achievement_refresh_failed.contains(&42));
+    assert_eq!(state.achievements.get(&42), Some(&(0, 2)));
+
+    player.achievements[0].unlocked = Some(true);
+    player.achievements[0].unlock_time = Some(1_735_603_200);
+    schema.achievements[0].player_percent_unlocked = Some("42.5".into());
+    let dated = PlayerAchievementUnlocks::from_response(&player);
+    assert!(dated.complete_for(&schema));
+    assert_eq!(dated.unlocked.get(&11), Some(&1_735_603_200));
+    state.apply(&Event::Achievements { app_id: 42, language: "english".into(),
+        result: dated.list_receipt(&schema, dated.rows(42, &schema).map(|(_, a)| a).collect()) });
+    let row = &state.achievement_list.get(&42).expect("achievement receipt is cached").as_ref().unwrap()[0];
+    assert_eq!(row.global_percent, 42.5);
+    assert_eq!(row.unlock_time, 1_735_603_200);
+
+    player.achievements[0].unlock_time = None;
+    schema.achievements[0].player_percent_unlocked = None;
+    let fresh = PlayerAchievementUnlocks::from_response(&player);
+    assert!(fresh.complete_for(&schema));
+    assert_eq!(fresh.unlocked.get(&11), Some(&0));
+    state.apply(&Event::Achievements { app_id: 42, language: "english".into(),
+        result: fresh.list_receipt(&schema, fresh.rows(42, &schema).map(|(_, a)| a).collect()) });
+    let row = &state.achievement_list.get(&42).expect("achievement receipt is cached").as_ref().unwrap()[0];
+    assert!(row.unlocked);
+    assert_eq!(row.global_percent, 0.0);
+    assert_eq!(row.unlock_time, 0);
+    assert_eq!(state.achievements.get(&42), Some(&(1, 2)));
+
+    // Unrelated or archived unknown fields must not obstruct the visible
+    // list. A missing entire row retains the existing positive-only policy.
+    player.achievements[0].unlocked = None;
+    schema.achievements[0].archived = Some(true);
+    assert!(PlayerAchievementUnlocks::from_response(&player).complete_for(&schema));
+    schema.achievements[0].archived = Some(false);
+    player.achievements[0].internal_key = Some(999);
+    assert!(PlayerAchievementUnlocks::from_response(&player).complete_for(&schema));
+    player.achievements.remove(0);
+    assert!(PlayerAchievementUnlocks::from_response(&player).complete_for(&schema));
+}
+
+#[cfg(test)]
+#[test]
+fn m35s_achievement_unknown_receipt_respects_existing_dispatch_scope() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let mut reads = achievement_reads::Reads::default();
+    let ok = |app_id, language: &str| Event::Achievements {
+        app_id, language: language.into(),
+        result: Ok(vec![model::Achievement { unlocked: true, ..Default::default() }]),
+    };
+    let unknown = |app_id, language: &str| Event::Achievements {
+        app_id, language: language.into(),
+        result: Err("Achievement unlock status is incomplete.".into()),
+    };
+    let mut state = crate::State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-first".into() });
+    state.apply(&Event::Link(Link::Online));
+    let first = reads.begin(42, "english", false, &sink);
+    first(ok(42, "english"));
+    state.apply(&rx.try_recv().unwrap());
+    assert_eq!(state.achievements.get(&42), Some(&(1, 1)));
+
+    let old_language = reads.begin(42, "english", false, &sink);
+    let current = reads.begin(42, "schinese", false, &sink);
+    old_language(unknown(42, "english"));
+    assert!(rx.try_recv().is_err(), "retired language published an old incomplete receipt");
+    current(unknown(42, "schinese"));
+    state.apply(&rx.try_recv().unwrap());
+    assert!(state.achievement_refresh_failed.contains(&42));
+    assert_eq!(state.achievements.get(&42), Some(&(1, 1)));
+
+    let game_a = reads.begin(42, "schinese", false, &sink);
+    let game_b = reads.begin(43, "schinese", false, &sink);
+    game_b(ok(43, "schinese"));
+    state.apply(&rx.try_recv().unwrap());
+    assert_eq!(state.achievements.get(&43), Some(&(1, 1)));
+    assert!(state.achievement_refresh_failed.contains(&42));
+    game_a(ok(42, "schinese"));
+    state.apply(&rx.try_recv().unwrap());
+    assert!(!state.achievement_refresh_failed.contains(&42));
+
+    let stale_login = reads.begin(42, "schinese", false, &sink);
+    reads.retire_transport();
+    // New synthetic login, no real user/session state or network.
+    let mut next = crate::State::default();
+    next.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-next".into() });
+    next.apply(&Event::Link(Link::Online));
+    let new_login = reads.begin(42, "schinese", false, &sink);
+    stale_login(unknown(42, "schinese"));
+    assert!(rx.try_recv().is_err(), "retired transport published an old incomplete receipt");
+    new_login(ok(42, "schinese"));
+    next.apply(&rx.try_recv().unwrap());
+    assert_eq!(next.achievements.get(&42), Some(&(1, 1)));
+    assert!(!next.achievement_refresh_failed.contains(&42));
+}
+
 // A prefix initializer's error remains typed until its own worker receipt is
 // reduced. Ordinary failures and pre-spawn cancellation have different cleanup
 // evidence from a possibly still-running initializer.
@@ -19345,14 +19565,14 @@ impl Online {
             let get_unlocks = async {
                 conn.call::<_, CPlayerGetUserAchievementsResponse>("Player.GetUserAchievements#1", &user_request)
                     .await
-                    .map(|m| m.achievements.iter().filter(|a| a.unlocked()).map(|a| (a.internal_key(), a.unlock_time() as u64)).collect::<HashMap<_, _>>())
+                    .map(|m| PlayerAchievementUnlocks::from_response(&m))
             };
             let is_new = |key: u32, time: u64| {
                 watch.as_ref().is_some_and(|(since, seen)| time != 0 && time >= *since && !seen.contains(&key))
             };
             let (schema, unlocked) = if watch.is_some() {
                 let Ok(unlocked) = get_unlocks.await else { return };
-                if !unlocked.iter().any(|(&key, &time)| is_new(key, time)) {
+                if !unlocked.unlocked.iter().any(|(&key, &time)| is_new(key, time)) {
                     return;
                 }
                 (get_schema.await, Ok(unlocked))
@@ -19364,35 +19584,18 @@ impl Online {
                 (Ok(schema), _) if schema.achievements.iter().all(|a| a.archived()) => Ok(Vec::new()),
                 (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
                 (Ok(schema), Ok(unlocked)) => {
-                    let image = |file: &str| if file.is_empty() { String::new() } else { format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app_id}/{file}") };
                     let mut achievements = Vec::new();
-                    let list = schema
-                        .achievements
-                        .iter()
-                        .filter(|a| !a.archived())
-                        .map(|a| {
-                            let key = a.internal_key();
-                            let achievement = model::Achievement {
-                                name: a.localized_name().to_string(),
-                                description: a.localized_desc().to_string(),
-                                icon: image(a.icon()),
-                                icon_gray: image(a.icon_gray()),
-                                hidden: a.hidden(),
-                                unlocked: unlocked.contains_key(&key),
-                                unlock_time: unlocked.get(&key).copied().unwrap_or(0),
-                                global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
-                            };
-                            if is_new(key, achievement.unlock_time) {
-                                achievements.push((key, achievement.clone()));
-                            }
-                            achievement
-                        })
-                        .collect();
+                    let list = unlocked.rows(app_id, &schema).map(|(key, achievement)| {
+                        if is_new(key, achievement.unlock_time) {
+                            achievements.push((key, achievement.clone()));
+                        }
+                        achievement
+                    }).collect();
                     if let Some((since, _)) = &watch {
                         achievements.sort_by_key(|(key, a)| (a.unlock_time, *key));
                         sink(Event::AchievementUnlocks { app_id, since: *since, achievements });
                     }
-                    Ok(list)
+                    unlocked.list_receipt(&schema, list)
                 }
             };
             sink(Event::Achievements { app_id, language, result });
