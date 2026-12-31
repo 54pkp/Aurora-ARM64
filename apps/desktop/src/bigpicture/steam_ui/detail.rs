@@ -8032,6 +8032,17 @@ fn achievement_read_row_id(
     }
 }
 
+// Text rows are measured in flow coordinates and translated at paint time.
+// At the bottom clamp the same painted edge can arrive a float ULP apart.
+// Snap the vertical *drawn face* and its hit to the same physical pixel; the
+// exact preceding-geometry/clip guard still rejects an actually moved face.
+fn achievement_toggle_face(origin: Pos2, size: egui::Vec2, pixels_per_point: f32) -> Rect {
+    let y = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        (origin.y * pixels_per_point).round() / pixels_per_point
+    } else { origin.y };
+    Rect::from_min_size(pos2(origin.x, y), size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_achievement_expand_toggle(
     bp: &mut BigPicture,
@@ -8063,7 +8074,7 @@ fn draw_achievement_expand_toggle(
     } else {
         (pad_y * 2.0 + label_g.size().y.max(hint_g.size().y)).max(min_row_h)
     };
-    let rect = Rect::from_min_size(origin, vec2(width, h));
+    let rect = achievement_toggle_face(origin, vec2(width, h), ui.ctx().pixels_per_point());
     let toggle_id = detail_achievement_toggle_id(app_id);
     if anchor {
         restore_detail_achievement_stop(bp, ui, toggle_id, detail_secondary_hit_rect(rect), clip);
@@ -13526,6 +13537,14 @@ mod tests {
                 Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == egui::TextureId::User(id)),
                 _ => false,
             });
+            let primitives = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+            for (id, expected) in [(901, mode <= 2), (902, mode <= 1), (903, mode == 3),
+                (907, false), (908, mode == 6), (909, mode == 6)] {
+                assert_eq!(primitives.iter().any(|p| matches!(&p.primitive,
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == egui::TextureId::User(id)
+                        && !m.indices.is_empty() && m.calc_bounds().intersect(p.clip_rect).is_positive())),
+                    expected, "actual clipped artwork mesh {id} at phase {mode}");
+            }
             assert_eq!(painted(901), mode <= 2, "stock hero");
             assert_eq!(painted(902), mode <= 1, "stock logo");
             assert_eq!(painted(903), mode == 3, "header only after both heroes missing");
@@ -13593,7 +13612,9 @@ mod tests {
                             secondary_scope: None,
                         }, &model, None, None, None, None, DetailNavView::default(), Some(preference));
                         result = (height, action);
-                        tabs = ui.ctx().read_response(DetailTab::Activity.id()).map(|r| r.rect);
+                        // read_response may fall back to the previous pass when this tab
+                        // just scrolled away. Observe this draw's actual registered hit.
+                        tabs = bp.focus.magnifier_focus_rect(ui.ctx());
                         body_clip = detail_reveal(ui.ctx(), &Page::Game(model.app_id), bp.page_focus_epoch)
                             .map(|g| (g.body, g.pinned));
                     });
@@ -13628,7 +13649,12 @@ mod tests {
                         assert!(after.3.is_some(), "test cannot pass with a clipped-away headline");
                     }
                 }
-                if top_pending.2.is_some() {
+                if top_pending.2.is_none() {
+                    // In the flowing layout, the very first paint after a visible tab
+                    // scrolls away has no hit; no extra settling frame is necessary.
+                    assert!(frame(8, 0.0).1.is_some());
+                    assert!(frame(2, deep.max(tab.bottom() - view.top() + 1.0)).1.is_none());
+                } else {
                     assert!(frame(2, deep).2.is_some_and(|(_, pinned)| pinned),
                         "the wide case must exercise genuinely pinned tabs");
                 }
@@ -17430,6 +17456,28 @@ mod tests {
 
 
     #[test]
+    fn m35a_achievement_toggle_owns_one_presented_pixel_face() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let base = 430.0 / ppp;
+            let face = |y| achievement_toggle_face(pos2(32.0, y), vec2(680.0, 52.0), ppp);
+            let clip = Rect::from_min_max(pos2(0.0, 50.0), pos2(900.0, 660.0));
+            let owner = Id::new("m35a-synthetic-toggle");
+            let binding = |y, c| Some(detail_gesture_geometry(owner, detail_secondary_hit_rect(face(y)), c));
+            let prev = binding(base, clip);
+            let current = binding(f32::from_bits(base.to_bits() - 1), clip);
+            assert_eq!(prev, current, "same presented pixel");
+            for (on_release, expected) in [(current, true), (binding(base + 1.0 / ppp, clip), false),
+                (binding(base, clip.shrink(1.0)), false), (None, false)] {
+                let mut g = DetailPrimaryGesture::default();
+                assert!(!g.observe_presented(10, prev, false, false, false, false, false, false, false));
+                assert!(!g.observe_presented(11, current, true, true, true, false, false, false, false));
+                assert_eq!(g.observe_presented(12, on_release, false, true, false, true, true, true, false), expected);
+                assert!(!g.observe_presented(13, on_release, false, true, false, true, true, true, false));
+            }
+        }
+    }
+
+    #[test]
     fn w53_m33x_achievement_reveal_follows_real_expand_collapse_paint() {
         use super::super::super::focus::{Dir, Place, Scroller};
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
@@ -17503,7 +17551,13 @@ mod tests {
                     }
                     sc.clamp(height, view.height());
                     sc.pos = sc.target; // deterministically settle the real host target between paints
-                    let toggle_paint = ui.ctx().read_response(toggle).map(|hit| hit.rect);
+                    // Egui may answer a read with the previous pass's hit. Require the
+                    // actual toggle's visible gesture witness from this paint as well.
+                    let gesture_key = private_ui_id((("detail-achievement-expand", toggle), ctx.viewport_id()));
+                    let frame = ctx.cumulative_frame_nr();
+                    let current = ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(gesture_key))
+                        .is_some_and(|g| g.frame == Some(frame) && g.visible.is_some());
+                    let toggle_paint = current.then(|| ui.ctx().read_response(toggle)).flatten().map(|hit| hit.rect);
                     observation = Some((height, reveal, focus.map(|(r, _)| r), toggle_paint,
                         bp.focus.moved, action.is_none() && aux.is_none()));
                 });
@@ -17546,7 +17600,13 @@ mod tests {
             let (_, body, _, r, _) = step(&mut bp, &mut sc, &model, None, false, vec![], 0.0);
             let show_less = r.expect("expanded toggle at bottom");
             assert!(body.contains_rect(show_less));
-            step(&mut bp, &mut sc, &model, None, false, sub(show_less.center(), true), 0.0);
+            let (_, _, _, down_hit, _) =
+                step(&mut bp, &mut sc, &model, None, false, sub(show_less.center(), true), 0.0);
+            assert_eq!(down_hit, Some(show_less), "down must hit the same drawn Show less face at {scale}");
+            let gesture_key = private_ui_id((("detail-achievement-expand", toggle), ctx.viewport_id()));
+            assert!(ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(gesture_key))
+                .is_some_and(|g| g.pressed.is_some() && g.pressed == g.visible),
+                "fresh down must own this exact face and clip at {scale}");
             assert!(expanded(&bp), "touch down cannot collapse");
             step(&mut bp, &mut sc, &model, None, false, sub(show_less.center(), false), 0.0);
             assert!(!expanded(&bp), "actual Show less release collapses");
@@ -17556,6 +17616,9 @@ mod tests {
             assert!(body.contains_rect(show_more));
             assert_eq!(bp.focus.current, Some(toggle));
             assert!(!bp.focus.exists(first_new));
+
+            step(&mut bp, &mut sc, &model, None, false, sub(show_more.center(), false), 0.0);
+            assert!(!expanded(&bp), "a duplicate release cannot expand the replacement face");
 
             // A touch begun on this face cannot survive a real other-tab
             // paint, not even when it releases at the same old coordinates.
