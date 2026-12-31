@@ -662,11 +662,27 @@ mod tests {
         ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture,
         app: &mut SteamApp, scale: f32, a: bool, events: Vec<egui::Event>,
     ) -> (Vec<String>, Option<Rect>) {
-        let Page::Friend(recipient) = bp.page() else { panic!("friend fixture page") };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 900.0));
+        let (out, focused, _) = nickname_frame_in(ctx, textures, bp, app, screen, scale, a, events);
+        (nickname_labels(&out), focused)
+    }
+
+    fn nickname_labels(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    fn nickname_frame_in(
+        ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture,
+        app: &mut SteamApp, screen: Rect, scale: f32, a: bool, events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<Rect>, Option<egui::Response>) {
+        let Page::Friend(recipient) = bp.page() else { panic!("friend fixture page") };
         let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
         let mut actions = Vec::new();
         let mut focused = None;
+        let mut chat = None;
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
         }, |ui| {
@@ -678,16 +694,14 @@ mod tests {
                 rt: false, start: false, stick_scroll: 0.0,
             };
             super::super::friend_page(bp, ui, &mut f, 16.0, recipient);
+            // Read after registration, while this pass still owns its geometry.
+            chat = ui.ctx().read_response(super::super::friend_chat_id());
             paint_keyboard_field(bp, ui, screen, &f.t, scale, now);
             focused = bp.focus.focused().map(|(rect, _)| rect);
         });
         textures.finish(&mut out);
         assert!(actions.is_empty());
-        let labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-            _ => None,
-        }).collect();
-        (labels, focused)
+        (out, focused, chat)
     }
 
     #[test]
@@ -764,33 +778,62 @@ mod tests {
         with_nickname_demo("w53_friend_nickname_drawer_never_admits_a_dead_button",
             "AURORA_W53_NICKNAME_DRAWER_CHILD", |ctx, app| {
             let mut textures = FrameTextures::default();
+            use crate::bigpicture::steam_skin_switch::{ActiveSkin, publish_active_skin};
             let opener = Id::unique(("bp-friend-act", "nickname"));
-            let mut launcher = BigPicture::default();
-            launcher.open(Page::Friend(13), 1.0);
-            launcher.focus.current = Some(opener);
-            let (labels, rect) = nickname_frame(ctx, &mut textures, &mut launcher, app, 1.0, false, vec![]);
-            assert!(labels.iter().any(|label| label == t!("Add nickname…")));
-            let old_hit = rect.expect("launcher nickname focus registration").center();
+            let chat = super::super::friend_chat_id();
+            // Both skins expose the exact same localized action. Only Steam's
+            // primary CTA capitalizes its painted caption, after localization.
+            for lang in i18n::Lang::ALL {
+                i18n::set_language(lang);
+                for skin in ActiveSkin::ALL {
+                    publish_active_skin(ctx, skin);
+                    for (width, scale) in [(1080.0, 1.0), (640.0, 1.5)] {
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
+                        let mut launcher = BigPicture::default();
+                        launcher.open(Page::Friend(13), 1.0);
+                        launcher.focus.current = Some(opener);
+                        let (out, rect, _) = nickname_frame_in(ctx, &mut textures, &mut launcher, app, screen, scale, false, vec![]);
+                        assert!(nickname_labels(&out).iter().any(|label| label == t!("Add nickname…")));
+                        let old_hit = rect.expect("launcher nickname focus registration").center();
+                        assert!(screen.contains(old_hit));
 
-            for (pages, recipient) in [(false, 13), (true, 17)] {
-                let mut bp = BigPicture::game_drawer();
-                bp.switch_tab(Tab::Friends, 0.1, true);
-                if pages { bp.select_page(); }
-                bp.open(Page::Friend(recipient), 1.0);
-                bp.focus.current = Some(opener); // stale launcher focus, never a live drawer item
-                for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
-                    let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(7),
-                        id: egui::TouchId(1), phase, pos: old_hit, force: None };
-                    let (labels, rect) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0,
-                        false, vec![touch]);
-                    assert!(rect.is_none());
-                    assert!(!labels.iter().any(|label| label == t!("Add nickname…")));
-                    assert!(labels.iter().any(|label| label == t!("Send a message")));
+                        for (pages, recipient) in [(false, 13), (true, 17)] {
+                            let mut bp = BigPicture::game_drawer();
+                            bp.switch_tab(Tab::Friends, 0.1, true);
+                            if pages { bp.select_page(); }
+                            bp.open(Page::Friend(recipient), 1.0);
+                            bp.focus.current = Some(opener); // stale launcher focus, never a live drawer item
+                            for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                                let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(7),
+                                    id: egui::TouchId(1), phase, pos: old_hit, force: None };
+                                let (out, rect, response) = nickname_frame_in(ctx, &mut textures, &mut bp, app, screen, scale,
+                                    false, vec![touch]);
+                                assert!(rect.is_none() && !bp.focus.exists(opener));
+                                assert!(!nickname_labels(&out).iter().any(|label| label == t!("Add nickname…")));
+                                assert!(bp.focus.exists(chat));
+                                let message = t!("Send a message");
+                                assert_eq!(super::super::qa_social_page_action_label(&bp.page(), chat)
+                                    .as_deref(), Some(message));
+                                let action = response.expect("registered chat action");
+                                assert!(action.enabled() && action.sense.senses_click()
+                                    && action.rect.is_positive() && screen.contains_rect(action.rect)
+                                    && action.interact_rect == action.rect);
+                                let visible = if skin.is_steam_game_mode() { message.to_uppercase() }
+                                    else { message.to_owned() };
+                                assert!(out.shapes.iter().any(|s| {
+                                    let egui::Shape::Text(text) = &s.shape else { return false };
+                                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                                    text.galley.text() == visible && !text.galley.elided && ink.is_positive()
+                                        && action.rect.intersect(s.clip_rect).contains_rect(ink)
+                                }), "missing fully visible chat caption: {lang:?} {skin:?} {width} {scale}");
+                            }
+                            let (_, rect, _) = nickname_frame_in(ctx, &mut textures, &mut bp, app, screen, scale, true, vec![]);
+                            assert!(rect.is_none() && bp.friend_nickname.is_none());
+                            bp.back(3.0);
+                            assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+                        }
+                    }
                 }
-                let (_, rect) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
-                assert!(rect.is_none() && bp.friend_nickname.is_none());
-                bp.back(3.0);
-                assert_eq!(bp.page(), Page::Tab(Tab::Friends));
             }
         });
     }
