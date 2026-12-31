@@ -22,7 +22,7 @@ pub struct ActiveGroups {
 #[derive(Default)]
 struct GroupSubscriptions {
     interested: BTreeSet<GroupChatId>,
-    voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, u64>>,
+    voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, VoiceRoomRoster>>,
     history: BTreeMap<GroupChatId, TextHistoryRooms>,
     history_barrier: BTreeMap<GroupChatId, u64>,
     history_view: Option<(GroupChatId, ChatRoomId, u64)>,
@@ -39,6 +39,49 @@ struct GroupSubscriptions {
     // One active group call per authenticated actor. The callback may only
     // revoke its own capture/egress; it never takes the registry lock.
     live_capture: Option<(GroupChatId, ChatRoomId, u64, Box<dyn Fn() + Send + Sync>)>,
+}
+
+// Separate display-readback version from the existing Join/Leave lease.
+// A fresh publication gets a fresh process-local token even if membership
+// is identical; neither serialization, media packets nor a reused room ID
+// can recreate the original read witness.
+struct VoiceRoomRoster {
+    lease: u64,
+    version: u64,
+    members: Vec<u32>,
+}
+
+fn next_voice_roster_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)).unwrap_or(0)
+}
+
+fn voice_roster_members(ids: &[u32]) -> Vec<u32> {
+    let mut members: Vec<_> = ids.iter().copied().filter(|id| *id != 0).collect();
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
+impl VoiceRoomRoster {
+    fn corroborates(&self, room: &ChatRoomChannel) -> bool {
+        room.voice_allowed && self.lease != 0 && self.version != 0 && room.voice_roster_version == self.version
+            && voice_roster_members(&room.members_in_voice) == self.members
+    }
+}
+
+fn stamp_voice_roster(rooms: &mut [ChatRoomChannel], live: Option<&BTreeMap<ChatRoomId, VoiceRoomRoster>>) {
+    let mut seen = BTreeSet::new();
+    let duplicates: BTreeSet<_> = rooms.iter().filter_map(|room| (!seen.insert(room.id)).then_some(room.id)).collect();
+    for room in rooms {
+        room.voice_roster_version = 0;
+        if room.id == 0 || !room.voice_allowed || duplicates.contains(&room.id) { continue; }
+        if let Some(read) = live.and_then(|roster| roster.get(&room.id))
+            && voice_roster_members(&room.members_in_voice) == read.members {
+            room.voice_roster_version = read.version;
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -174,7 +217,7 @@ impl GroupSubscriptions {
 
     fn lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
         if self.retired { return None; }
-        self.voice_rooms.get(&group)?.get(&room).copied()
+        self.voice_rooms.get(&group)?.get(&room).map(|roster| roster.lease)
     }
 
     fn changed(&mut self, notify: &tokio::sync::watch::Sender<()>) {
@@ -317,7 +360,7 @@ impl ActiveGroups {
     fn publish_details(&self, revision: u64, order: u64, me: SteamId, updates: Vec<ChatGroup>, sink: &Sink) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.retired || s.revision != revision { return false; }
-        for group in updates {
+        for mut group in updates {
             if let Some(h) = s.history.get_mut(&group.id) {
                 if order <= h.detail_order { continue; }
                 h.detail_order = order;
@@ -333,6 +376,9 @@ impl ActiveGroups {
                 h.replace(&group.rooms);
                 if changed { s.record_invite_change(group.id); }
             }
+            // Details may present the current roster only when the existing
+            // accepted registry corroborates each exact row in this revision.
+            stamp_voice_roster(&mut group.rooms, s.voice_rooms.get(&group.id));
             sink(Event::ChatGroupUpdated(group));
         }
         true
@@ -347,6 +393,35 @@ impl ActiveGroups {
         self.state.lock().unwrap().lease(group, room)
     }
 
+    /// Display-only corroboration against one current room. No lease is
+    /// granted or replaced, and no participant identities cross this API.
+    pub(crate) fn voice_room_member_count(&self, ticket: model::voice::VoiceRoomTicket,
+        observed: &ChatRoomChannel) -> Option<usize>
+    {
+        let state = self.state.lock().ok()?;
+        if state.lease(ticket.group, ticket.room) != Some(ticket.lease) || observed.id != ticket.room { return None; }
+        let roster = state.voice_rooms.get(&ticket.group)?.get(&ticket.room)?;
+        roster.corroborates(observed).then_some(roster.members.len())
+    }
+
+    /// A group aggregate is all-or-nothing across its currently admitted
+    /// rooms, under the same registry lock. A partially updated State cannot
+    /// display a misleading partial total or double-count a single person.
+    pub(crate) fn voice_group_member_count(&self, group: GroupChatId, observed: &[ChatRoomChannel]) -> Option<usize> {
+        let state = self.state.lock().ok()?;
+        if state.retired || group == 0 { return None; }
+        let roster = state.voice_rooms.get(&group)?;
+        if roster.is_empty() { return None; }
+        let mut members = BTreeSet::new();
+        for (&room, live) in roster {
+            let mut matches = observed.iter().filter(|channel| channel.id == room);
+            let snapshot = matches.next()?;
+            if matches.next().is_some() || !live.corroborates(snapshot) { return None; }
+            members.extend(live.members.iter().copied());
+        }
+        Some(members.len())
+    }
+
     /// A queued action never refreshes an originally observed membership lease.
     pub(crate) fn matches_voice_ticket(&self, session: model::voice::VoiceSessionScope,
         ticket: model::voice::VoiceRoomTicket) -> bool {
@@ -359,6 +434,19 @@ impl ActiveGroups {
         assert!(replace_active(self, revision, &[ChatGroup { id: group,
             rooms: vec![ChatRoomChannel { id: room, voice_allowed: true, ..Default::default() }],
             ..Default::default() }]));
+    }
+
+    // Use the actual install and stamped synchronous publication, with a
+    // synthetic sink instead of any connection or audio subsystem.
+    #[cfg(any(test, feature = "desktop-chat-roster-test"))]
+    pub(crate) fn test_voice_roster_event(&self, groups: Vec<ChatGroup>) -> Option<Event> {
+        let revision = self.snapshot_revision();
+        let history_ids = groups.iter().map(|g| g.id).collect();
+        if !install_roster(self, revision, &groups, &history_ids) { return None; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| { let _ = tx.send(event); });
+        if !self.publish_voice_snapshot(revision, groups, &sink) { return None; }
+        rx.try_recv().ok()
     }
 
     pub(crate) fn arm_voice_capture_stop(&self, group: GroupChatId, room: ChatRoomId, lease: u64,
@@ -414,13 +502,25 @@ impl ActiveGroups {
         true
     }
 
+    // Bind the version to the exact accepted presentation rows before
+    // enqueue while the registry revision is still current.
+    fn publish_voice_snapshot(&self, revision: u64, mut groups: Vec<ChatGroup>, sink: &Sink) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.retired || revision != state.revision { return false; }
+        for group in &mut groups {
+            stamp_voice_roster(&mut group.rooms, state.voice_rooms.get(&group.id));
+        }
+        sink(Event::ChatGroups(groups));
+        true
+    }
+
     fn snapshot_revision(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
         state.revision
     }
 
-    fn update_voice_rooms(&self, group: GroupChatId, rooms: &[ChatRoomChannel]) {
+    fn update_voice_rooms(&self, group: GroupChatId, rooms: &[ChatRoomChannel]) -> BTreeMap<ChatRoomId, u64> {
         let mut state = self.state.lock().unwrap();
         // Invalidate in-flight membership reads even if the group is new.
         state.revision += 1;
@@ -429,8 +529,22 @@ impl ActiveGroups {
         if let Some(h) = state.history.get_mut(&group) { h.replace(rooms); }
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
             *existing = voice_room_leases(rooms, Some(existing), revision);
+            let versions = existing.iter().map(|(&id, roster)| (id, roster.version)).collect();
             state.changed(&self.changed);
+            return versions;
         }
+        BTreeMap::new()
+    }
+
+    fn voice_rooms_changed_event(&self, group: GroupChatId, default_chat_id: ChatRoomId,
+        mut rooms: Vec<ChatRoomChannel>) -> Event {
+        let versions = self.update_voice_rooms(group, &rooms);
+        // These versions belong to this exact packet's accepted registry
+        // update, not a later read of a potentially replaced membership.
+        for room in &mut rooms {
+            room.voice_roster_version = versions.get(&room.id).copied().unwrap_or(0);
+        }
+        Event::GroupRoomsChanged { group_id: group, default_chat_id, rooms }
     }
 
     fn remove_voice_room(&self, group: GroupChatId, room: ChatRoomId) {
@@ -497,16 +611,20 @@ impl GroupSubscriptions {
 
 fn voice_room_leases(
     rooms: &[ChatRoomChannel],
-    previous: Option<&BTreeMap<ChatRoomId, u64>>,
+    previous: Option<&BTreeMap<ChatRoomId, VoiceRoomRoster>>,
     revision: u64,
-) -> BTreeMap<ChatRoomId, u64> {
+) -> BTreeMap<ChatRoomId, VoiceRoomRoster> {
     // Repeated/conflicting room IDs cannot identify a unique voice target.
     let mut seen = BTreeSet::new();
     let mut next = BTreeMap::new();
     for room in rooms {
         if !seen.insert(room.id) { next.remove(&room.id); continue; }
         if room.id != 0 && room.voice_allowed {
-            next.insert(room.id, previous.and_then(|old| old.get(&room.id)).copied().unwrap_or(revision));
+            next.insert(room.id, VoiceRoomRoster {
+                lease: previous.and_then(|old| old.get(&room.id)).map(|old| old.lease).unwrap_or(revision),
+                version: next_voice_roster_version(),
+                members: voice_roster_members(&room.members_in_voice),
+            });
         }
     }
     next
@@ -648,6 +766,7 @@ pub fn channel_from_proto(r: &CChatRoomState, user: Option<&CUserChatRoomState>)
         name: if r.chat_name().trim().is_empty() { "General".into() } else { r.chat_name().to_string() },
         voice_allowed: r.voice_allowed(),
         members_in_voice: r.members_in_voice.clone(),
+        voice_roster_version: 0,
         sort_order: r.sort_order(),
         time_last_message: r.time_last_message(),
         last_message: r.last_message().to_string(),
@@ -974,7 +1093,7 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                 }
                 let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
                 if !group_transport_current(&conn, me) || !install_roster(&active, revision, &groups, &history_ids)
-                    || !active.publish_snapshot(revision, || sink(Event::ChatGroups(groups)))
+                    || !active.publish_voice_snapshot(revision, groups, &sink)
                 {
                     return; // A newer membership read or a live revocation superseded this.
                 }
@@ -2269,12 +2388,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         let n: CChatRoomChatRoomGroupRoomsChangeNotification = p.body()?;
         let mut g = ChatGroup::default();
         apply_rooms(&mut g, n.default_chat_id(), &n.chat_rooms);
-        active.update_voice_rooms(n.chat_group_id(), &g.rooms);
-        sink(Event::GroupRoomsChanged {
-            group_id: n.chat_group_id(),
-            default_chat_id: n.default_chat_id(),
-            rooms: g.rooms,
-        });
+        sink(active.voice_rooms_changed_event(n.chat_group_id(), n.default_chat_id(), g.rooms));
     } else if name.starts_with("ChatRoomClient.NotifyChatGroupUserStateChanged") {
         let n: ChatRoomClientNotifyChatGroupUserStateChangedNotification = p.body()?;
         let gid = n.chat_group_id();
@@ -2626,6 +2740,67 @@ mod tests {
         assert!(active_snapshot(&active, Some(7)).is_none());
         assert!(!active.publish_snapshot(current, || published.push(6)));
         assert_eq!(published, [1, 5]);
+    }
+
+    #[test]
+    fn w53_voice_roster_readback_fences_actor_ahead_and_same_id_reentry() {
+        use model::voice::{VoiceRoomTicket, VoiceSessionScope};
+        let actor = ActiveGroups::default();
+        let session = VoiceSessionScope { account: 7, epoch: 9 };
+        let group = |id, members: Vec<u32>| ChatGroup { id, rooms: vec![
+            ChatRoomChannel { id: 8, voice_allowed: true, members_in_voice: members, ..Default::default() }
+        ], ..Default::default() };
+        let both = |a: Vec<u32>| vec![group(22, a), group(23, vec![55])];
+        let rooms = |event| match event { Event::ChatGroups(groups) => groups, _ => panic!("unexpected event") };
+        let first = rooms(actor.test_voice_roster_event(both(vec![0, 1, 1, 2])).unwrap());
+        let lease = actor.voice_room_lease(22, 8).unwrap();
+        let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease };
+        assert_eq!(actor.voice_room_member_count(ticket, &first[0].rooms[0]), Some(2));
+        assert_eq!(actor.voice_group_member_count(22, &first[0].rooms), Some(2));
+        assert!(first[0].rooms[0].voice_roster_version != 0);
+        assert_eq!(actor.voice_room_member_count(ticket, &first[1].rooms[0]), None);
+        let old = first[0].rooms[0].clone();
+        let cached = serde_json::from_value::<ChatRoomChannel>(serde_json::to_value(&old).unwrap()).unwrap();
+        assert_eq!(cached.voice_roster_version, 0);
+        assert_eq!(actor.voice_room_member_count(ticket, &cached), None);
+        let mut altered = old.clone();
+        altered.members_in_voice = vec![3,4]; // same headcount is not the same current roster
+        assert_eq!(actor.voice_room_member_count(ticket, &altered), None);
+        // The real notification first updates the registry; deliberately
+        // keep the prior State row, then apply the stamped event rows.
+        let event = actor.voice_rooms_changed_event(22, 8, group(22, vec![7, 7, 0]).rooms);
+        let Event::GroupRoomsChanged { rooms: updated, .. } = event else { panic!("expected roster event") };
+        assert_eq!(actor.voice_room_lease(22, 8), Some(lease));
+        assert_eq!(actor.voice_room_member_count(ticket, &old), None);
+        assert_eq!(actor.voice_group_member_count(22, &first[0].rooms), None);
+        assert_eq!(actor.voice_room_member_count(ticket, &updated[0]), Some(1));
+        assert_eq!(actor.voice_group_member_count(23, &first[1].rooms), Some(1));
+        // Explicit empty is different from an unknown witness.
+        let event = actor.voice_rooms_changed_event(22, 8, group(22, Vec::new()).rooms);
+        let Event::GroupRoomsChanged { rooms: empty, .. } = event else { panic!("expected roster event") };
+        assert_eq!(actor.voice_room_member_count(ticket, &updated[0]), None);
+        assert_eq!(actor.voice_room_member_count(ticket, &empty[0]), Some(0));
+        assert_eq!(actor.voice_group_member_count(22, &empty), Some(0));
+        actor.disconnect_rooms(&[22]);
+        assert_eq!(actor.voice_room_member_count(ticket, &empty[0]), None);
+        let fresh = rooms(actor.test_voice_roster_event(both(Vec::new())).unwrap());
+        let new = VoiceRoomTicket { lease: actor.voice_room_lease(22, 8).unwrap(), ..ticket };
+        assert_ne!(new, ticket);
+        assert_eq!(actor.voice_room_member_count(new, &empty[0]), None,
+            "same ID and identical empty membership from the previous lease are unknown");
+        assert_eq!(actor.voice_room_member_count(ticket, &fresh[0].rooms[0]), None);
+        assert_eq!(actor.voice_room_member_count(new, &fresh[0].rooms[0]), Some(0));
+        let mut duplicate = fresh[0].rooms.clone();
+        duplicate.push(duplicate[0].clone());
+        assert_eq!(actor.voice_group_member_count(22, &duplicate), None);
+        let mut ambiguous = group(22, vec![1]);
+        ambiguous.rooms.push(ChatRoomChannel { id:8, ..Default::default() });
+        ambiguous.rooms.push(ChatRoomChannel { id:0, voice_allowed:true, ..Default::default() });
+        let bad = rooms(actor.test_voice_roster_event(vec![ambiguous]).unwrap());
+        assert!(bad[0].rooms.iter().all(|room| room.voice_roster_version == 0));
+        assert_eq!(actor.voice_group_member_count(22, &bad[0].rooms), None);
+        actor.retire();
+        assert!(actor.test_voice_roster_event(both(vec![3])).is_none());
     }
 
     #[test]
