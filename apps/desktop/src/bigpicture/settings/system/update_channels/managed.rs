@@ -300,6 +300,11 @@ impl Readbacks {
     }
 
     #[cfg(test)]
+    pub(super) fn drive_fixture(&mut self, port: &mut impl ReadPort, now: Instant) {
+        self.drive(port, now);
+    }
+
+    #[cfg(test)]
     pub(super) fn seed_fixture(&mut self, target: Target, status: ManagedStatus) {
         self.lanes[target.index()].accepted = Some(status);
     }
