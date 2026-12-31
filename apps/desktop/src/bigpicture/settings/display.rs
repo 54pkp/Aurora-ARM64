@@ -208,12 +208,13 @@ fn external_apply_notice(external: bool, expanded: bool, detail: &str, confirmed
 
 #[cfg(any(test, target_os = "linux"))]
 fn dock_plan_summary(
-    profile: Option<&dock_profile::ActiveOutputPlan>,
+    handheld: Option<&dock_profile::ActiveOutputPlan>,
+    receipt: Option<&dock_profile::DockReceipt>,
     source: Option<(&OutputCache, &dock_profile::ModeSnapshot)>,
     now: Instant,
     wake: u64,
     readback_after: Option<Instant>,
-) -> String {
+) -> (String, Option<String>) {
     let witness = (|| {
         let (cache, snapshot) = source?;
         cache.observation(now, wake, readback_after)?;
@@ -231,24 +232,52 @@ fn dock_plan_summary(
         let output = cache.outputs.iter().find(|out|
             out.id.0 == connector && cache.confirmed_modes.contains(&out.id))?;
         let (width, height, mhz) = output.mode?;
-        Some((mode, connector, dock_profile::OutputMode { width, height, mhz }))
+        Some((scope, mode, connector, output, snapshot, dock_profile::OutputMode { width, height, mhz }))
     })();
-    let Some((mode, connector, exact)) = witness else { return t!("Unknown").to_owned(); };
-    let current_profile = profile.filter(|profile| profile.connector_id == connector
-        && match &profile.mode_state {
-            dock_profile::DockMode::Handheld => connector == dock_profile::HANDHELD_CONNECTOR,
-            dock_profile::DockMode::Docked { connector_id } => connector_id == connector,
+    let Some((scope, mode, connector, output, snapshot, exact)) = witness else {
+        return (t!("Unknown").to_owned(), None);
+    };
+    if scope == LauncherOutputScope::External {
+        // The observed mode and numeric scale belong to this output. A matching
+        // saved policy can describe several displays on the same connector;
+        // neither its enum nor its sink name is a live device readback.
+        if !output.id.stable_external() || output.power != Some(true) {
+            return (t!("Unknown").to_owned(), None);
+        }
+        let timing = exact_output_mode_label(exact);
+        let current = match output.scale {
+            Some(scale) => format!("{mode} · {connector} ({timing}) · {scale:.2}×"),
+            None => format!("{mode} · {connector} ({timing})"),
+        };
+        let saved = receipt.and_then(|r| {
+            let p = r.requested.as_ref()?;
+            (r.image_output_generation(output) == Some(snapshot.generation)
+                && image_route_confirmed(p, r)
+                && output.image_scale_for(p).is_some()).then(|| {
+                    let sink = if p.audio_sink.trim().is_empty() { t!("Unknown") } else { p.audio_sink.as_str() };
+                    format!("{connector}: {} · {}: {sink}", dock_scaling_label(p.scaling), t!("Audio"))
+                })
         });
-    // The active connector and exact timing never come from saved profile
-    // data. Its other preferences are shown only on the corresponding route.
-    t!(
+        return (current, saved);
+    }
+
+    let panel = handheld.filter(|p| p.connector_id == connector
+        && matches!(&p.mode_state, dock_profile::DockMode::Handheld));
+    (t!(
         "{mode} · {connector} ({display}) · {scaling} · {output}",
         mode = mode,
         connector = connector,
         display = exact_output_mode_label(exact),
-        scaling = current_profile.map_or(t!("Unknown"), |p| dock_scaling_label(p.scaling)),
-        output = current_profile.map_or(t!("Unknown"), |p| p.audio_sink.as_str())
-    )
+        scaling = panel.map_or(t!("Unknown"), |p| dock_scaling_label(p.scaling)),
+        output = panel.map_or(t!("Unknown"), |p| p.audio_sink.as_str())
+    ), None)
+}
+
+/// A live observation and an optional saved connector policy are separate,
+/// non-interactive rows even when the panel is too narrow for two columns.
+fn dock_summary_rows((current, saved): (String, Option<String>)) -> impl Iterator<Item = Row> {
+    std::iter::once(Row::Info { label: t!("Dock & External Display Profile").into(), value: current })
+        .chain(saved.map(|value| Row::Info { label: t!("Saved settings").into(), value }))
 }
 
 // Both stores update the object before persisting it. Publish the candidate
@@ -439,15 +468,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot"))
             })
         } else { None };
-        // External preferences must have a same-generation verified receipt;
-        // the persisted plan can still name the previous dock during a transition.
-        let profile = receipt.requested.as_ref().or_else(||
-            matches!(plan.mode_state, dock_profile::DockMode::Handheld).then_some(&plan));
-        dock_plan_summary(profile, cache.as_ref().zip(current_mode.as_ref()),
+        dock_plan_summary(Some(&plan), Some(&receipt), cache.as_ref().zip(current_mode.as_ref()),
             Instant::now(), current_wake_epoch(), readback_after)
     };
     #[cfg(not(target_os = "linux"))]
-    let dock_summary = t!("Unknown").to_owned();
+    let dock_summary = (t!("Unknown").to_owned(), None::<String>);
     let (live_mhz, reviewed_panel, refresh_lock_reason) = panel_mode_review(ctx, request.is_none(), readback_after);
     let live_mode = live_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
     let cal_status_text = refresh_calibration_subtitle(
@@ -650,17 +675,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if !steam_skin {
         out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false, None));
     }
-    out.extend([
-        match (hdr_readout(bp.settings.color_engine.hdr_guard, output_feedback), hdr_notice) {
-            (Row::Info { label, value }, Some(note)) => Row::Info { label, value: format!("{value}\n{note}") },
-            (row, _) => row,
-        },
-        Row::Info {
-            label: t!("Dock & External Display Profile").into(),
-            value: dock_summary,
-        },
-        dock_scaling_row(&plan, bp.page_focus_epoch, f, ctx),
-    ]);
+    out.push(match (hdr_readout(bp.settings.color_engine.hdr_guard, output_feedback), hdr_notice) {
+        (Row::Info { label, value }, Some(note)) => Row::Info { label, value: format!("{value}\n{note}") },
+        (row, _) => row,
+    });
+    out.extend(dock_summary_rows(dock_summary));
+    out.push(dock_scaling_row(&plan, bp.page_focus_epoch, f, ctx));
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session()
         && let Some(restore) = dock_scale_restore_row(&plan, bp.page_focus_epoch, f, ctx)
@@ -1976,7 +1996,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             Row::Info { label, .. } if label == t!("External display apply status") => {
                 if scope == LauncherOutputScope::External { advanced.push(row); }
             }
-            Row::Info { label, .. } if label == t!("Dock & External Display Profile") => {
+            Row::Info { label, .. } if label == t!("Dock & External Display Profile") || label == t!("Saved settings") => {
                 if expanded && dock_visible { advanced.push(row); }
             }
             Row::Info { label, .. } if label == t!("HDR Color Guard") => {
@@ -5585,7 +5605,7 @@ fn dock_scaling_row(plan: &dock_profile::ActiveOutputPlan, visit: u64, f: &Frame
     let current = plan.scaling;
     let index = ScalingMode::ALL.iter().position(|&mode| mode == current).unwrap_or(0);
     choice("disp-dock-scaling", t!("Display Scaling Mode"),
-        t!("Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled)."),
+        &format!("{} ({})", t!("Saved settings"), plan.connector_id),
         dock_scaling_label(current).to_owned(), index == 0, index + 1 == ScalingMode::ALL.len(),
         menu_step(ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(index), move |bp, f, _, change| {
             if f.app.demo || display_mode_preview_pending(bp) { return; }
@@ -5720,7 +5740,7 @@ fn managed_scaling_row_from_state(
             let options: Vec<_> = choices.iter().copied().map(|mode|
                 (format!("dock-scale:{scope:?}:{mode:?}"), dock_scaling_label(mode).to_owned())).collect();
             choice("disp-dock-scaling", t!("Display Scaling Mode"),
-                t!("Saved per external display for the current verified mode."),
+                &format!("{} ({})", t!("Saved settings"), image.previous.connector_id),
                 dock_scaling_label(current).to_owned(), index == 0, index + 1 == choices.len(),
                 keyed_menu_step(options, Some(index), move |bp, f, ctx, change| {
                     let next = change.item(&choices, current);
@@ -8960,7 +8980,18 @@ mod refresh_subtitle_tests {
         old_profile.mode_state = dock_profile::DockMode::Docked { connector_id: "DP-1".into() };
         old_profile.connector_id = "DP-1".into();
         old_profile.audio_sink = "old-dock-audio".into();
+        old_profile.scaling = dock_profile::ScalingMode::Integer;
+        old_profile.display_mode = dock_profile::DisplayMode::new(1920, 1080, 60);
+        // Real shape of a successful passive probe: the new generation's
+        // receipt can contain the *same connector's* persisted A plan.
+        let for_route = |snap: &dock_profile::ModeSnapshot| {
+            let mut r = dock_profile::DockReceipt::for_source(snap);
+            r.requested = Some(old_profile.clone());
+            r.detail = "DP-1: 1920x1080@59.940Hz, Integer".to_owned();
+            r
+        };
         let old = json!({"name": "DP-1", "model": "Same Name", "serial": "OLD", "active": true, "power": true,
+            "scale": 1.0, "scale_filter": "nearest",
             "current_mode": {"width": 1920, "height": 1080, "refresh": 59_940},
             "modes": [{"width": 1920, "height": 1080, "refresh": 59_940}]});
         let panel = json!({"name": "DSI-1", "model": "Same Name", "active": true, "power": true,
@@ -8978,11 +9009,19 @@ mod refresh_subtitle_tests {
         fill(&mut cache, json!([panel, old]), now);
         cache.observe_route(&guardian, now, wake, None);
         let draw = |cache: &OutputCache, snap: &dock_profile::ModeSnapshot, at, profile| {
-            dock_plan_summary(profile, Some((cache, snap)), at, wake, None)
+            dock_plan_summary(profile, None, Some((cache, snap)), at, wake, None).0
         };
         let initial = draw(&cache, &guardian, now, Some(&old_profile));
         assert!(initial.contains("DP-1") && initial.contains("59.940 Hz"));
         assert!(!initial.contains("115.486 Hz") && !initial.contains("120.000 Hz"));
+
+        let receipt_a = for_route(&guardian);
+        let observed = |cache: &OutputCache, mode: &dock_profile::ModeSnapshot, at, r: &dock_profile::DockReceipt| {
+            dock_plan_summary(Some(&old_profile), Some(r), Some((cache, mode)), at, wake, None)
+        };
+        let (current_a, prefs_a) = observed(&cache, &guardian, now, &receipt_a);
+        assert!(current_a.contains("1.00×") && !current_a.contains("old-dock-audio"));
+        assert!(prefs_a.as_deref().is_some_and(|s| s.starts_with("DP-1: ") && s.contains("old-dock-audio")));
 
         let mut replaced = guardian.clone();
         replaced.generation += 1;
@@ -8999,6 +9038,65 @@ mod refresh_subtitle_tests {
         cache.observe_route(&replaced, replug, wake, None);
         let replacement = draw(&cache, &replaced, replug, None);
         assert!(replacement.contains("59.940 Hz") && !replacement.contains("old-dock-audio"));
+        let receipt_b = for_route(&replaced);
+        let (current_b, prefs_b) = observed(&cache, &replaced, replug, &receipt_b);
+        assert!(current_b.contains("DP-1") && current_b.contains("59.940 Hz") && current_b.contains("1.00×"));
+        assert!(!current_b.contains(dock_scaling_label(dock_profile::ScalingMode::Integer)));
+        assert!(!current_b.contains("old-dock-audio"));
+        assert_eq!(prefs_b, prefs_a); // port preference, not B's current scaling enum or audio route
+        assert_eq!(observed(&cache, &replaced, replug, &receipt_a), (current_b, None));
+
+        // A nearest-neighbour 1:1 observation can satisfy both Auto and
+        // Integer. Neither policy can be inferred from that observed value.
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut checks = Vec::new();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                crate::builtin::with_language(lang, || {
+                    for mode in [dock_profile::ScalingMode::Auto, dock_profile::ScalingMode::Integer] {
+                        let mut receipt = for_route(&replaced);
+                        receipt.requested.as_mut().unwrap().scaling = mode;
+                        receipt.detail = format!("DP-1: 1920x1080@59.940Hz, {mode:?}");
+                        for expanded in [true, false, true] {
+                            let summary = observed(&cache, &replaced, replug, &receipt);
+                            let scale = Row::Info { label: String::new(), value: String::new() };
+                            let page = steam_launcher_display_rows(dock_summary_rows(summary).collect(), scale,
+                                expanded, true, SettingsState::default().color_edit_witness(), wake, 5, 7,
+                                LauncherOutputScope::External, true);
+                            let info: Vec<_> = page.iter().filter_map(|r| match r {
+                                Row::Info { label, value } if label == t!("Dock & External Display Profile")
+                                    || label == t!("Saved settings") => Some((label, value)),
+                                _ => None,
+                            }).collect();
+                            checks.push(info.len() == if expanded { 2 } else { 0 });
+                            if let [(_, live), (origin, port)] = info.as_slice() {
+                                checks.push(live.contains("59.940 Hz") && live.contains("1.00×")
+                                    && !live.contains("old-dock-audio") && !live.contains(dock_scaling_label(mode)));
+                                checks.push(origin.as_str() == t!("Saved settings") && port.starts_with("DP-1: ")
+                                    && port.contains(dock_scaling_label(mode)) && port.contains("old-dock-audio"));
+                                for (label, value) in &info {
+                                    for text in [label.as_str(), value.as_str()] {
+                                        // Same wrapping primitive as the narrow native settings Info row.
+                                        let galley = layout_wrapped(ui.painter(), text, w::font(22.5), Color32::WHITE,
+                                            170.0, usize::MAX);
+                                        checks.push(!galley.elided && galley.job.text == text && galley.size().x <= 170.5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        textures.finish(&mut frame);
+        assert!(!checks.is_empty() && checks.into_iter().all(|holds| holds));
+        let mut no_id = cache.clone();
+        no_id.outputs[0].id.1[2].clear();
+        assert_eq!(observed(&no_id, &replaced, replug, &receipt_b), (t!("Unknown").to_owned(), None));
+        assert_eq!(observed(&cache, &replaced, replug + Duration::from_secs(7), &receipt_b),
+            (t!("Unknown").to_owned(), None));
 
         let returned = now + Duration::from_millis(2);
         let detached = unavailable_display_modes();
