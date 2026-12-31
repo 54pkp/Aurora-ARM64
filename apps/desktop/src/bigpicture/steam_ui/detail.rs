@@ -1698,7 +1698,7 @@ pub(crate) fn draw(
         family_review_binding,
         recent_playtime: recent_playtime.as_deref(),
         expanded_achievements: expanded_achievements.as_deref(),
-        achievement_stick_scrolling: f.stick_scroll != 0.0,
+        page_stick_scrolling: f.stick_scroll != 0.0,
         achievement_body_geometry: None,
         family_availability_retry,
         family_preference_recovery,
@@ -2122,7 +2122,7 @@ struct DetailNavView<'a> {
     community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
-    achievement_stick_scrolling: bool,
+    page_stick_scrolling: bool,
     // Current unpinned Your Stuff body, supplied only by its real painter.
     achievement_body_geometry: Option<DetailReveal>,
     // Only the achievement Hub can use this receipt offline. Other personal
@@ -3742,10 +3742,24 @@ fn detail_secondary_controller(bp: &BigPicture, id: Id) -> bool {
         && bp.focus.last_dir.is_none() && !bp.focus.moved
 }
 
-/// This applies only to the canonical action row. Its Select prompt may
-/// describe the real hardware edge, not synthesize a future unbound press.
+fn detail_secondary_painted(ctx: &egui::Context, id: Id) -> bool {
+    let viewport = ctx.viewport_id();
+    let key = private_ui_id(("detail-secondary-gesture", id, viewport));
+    let frame = ctx.cumulative_frame_nr_for(viewport);
+    ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
+        receipt.frame == Some(frame) && receipt.visible.is_some()))
+}
+
+/// The canonical action row and Game Info Features advertise Select only
+/// while the matching action has a complete current paint receipt.
 pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app: AppId) -> Option<bool> {
     let Some(id) = bp.focus.current else { return Some(false); };
+    if GameInfoFeature::ALL.into_iter().any(|route| route.focus_id(app) == id) {
+        return Some(bp.page() == Page::Game(app) && bp.steam_detail_tab == DetailTab::GameInfo
+            && ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() == 0
+            && !ctx.will_discard() && bp.focus.reader_visible_focus(ctx) == Some(id)
+            && detail_secondary_painted(ctx, id));
+    }
     if ![detail_play_id(app), detail_family_recheck_id(app), detail_stop_id(app),
         detail_controller_id(app), detail_gear_id(app), detail_favorite_id(app)].contains(&id)
     {
@@ -3758,11 +3772,7 @@ pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app
     {
         return Some(false);
     }
-    let viewport = ctx.viewport_id();
-    let key = private_ui_id(("detail-secondary-gesture", id, viewport));
-    let frame = ctx.cumulative_frame_nr_for(viewport);
-    Some(ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
-        receipt.frame == Some(frame) && receipt.visible.is_some())))
+    Some(detail_secondary_painted(ctx, id))
 }
 
 // Like the primary CTA, an intent needs a live visible witness. A secondary
@@ -4746,14 +4756,14 @@ fn draw_inner_observed(
     // Retire even an earlier pass for the same app when disabled/covered.
     let reveal_key = Id::unique("native-detail-reveal");
     ui.ctx().data_mut(|d| d.remove::<DetailReveal>(reveal_key));
+    let detail_geometry = DetailReveal {
+        app: model.app_id, pass: ui.ctx().cumulative_pass_nr(), viewport: ui.ctx().viewport_id(),
+        epoch: bp.page_focus_epoch, foreground: clip, body: body_clip,
+        pinned_body_top: if sticky_tabs { view.top() + natural_band.height() } else { body_clip.top() },
+        pinned, painted_scroll: view.top() - top, scale: s,
+    };
     if sticky_tabs && input.steam_launcher && !gear_owns_input && ui.is_enabled() {
-        let geometry = DetailReveal {
-            app: model.app_id, pass: ui.ctx().cumulative_pass_nr(), viewport: ui.ctx().viewport_id(),
-            epoch: bp.page_focus_epoch, foreground: clip, body: body_clip,
-            pinned_body_top: view.top() + natural_band.height(),
-            pinned, painted_scroll: view.top() - top, scale: s,
-        };
-        ui.ctx().data_mut(|d| d.insert_temp(reveal_key, geometry));
+        ui.ctx().data_mut(|d| d.insert_temp(reveal_key, detail_geometry));
     }
     if sticky_tabs && glass > 0.0 && band.intersect(clip).is_positive() {
         let p = ui.painter().with_clip_rect(band.intersect(clip));
@@ -4932,11 +4942,15 @@ fn draw_inner_observed(
             draw_community_tab_observed(bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
                 style.native_rail && !style.high_contrast, admission, navigation.community_read)
         },
-        DetailTab::GameInfo => draw_game_info_tab(
-            bp, content_ui, panel_area, body_clip, model, s, style.native_rail && !style.high_contrast,
-            navigation.tab_scope.filter(|_| secondary_eligible && !retire_old_body
-                && action.is_none() && auxiliary.is_none() && !input.start && !input.lb && !input.rb),
-        ),
+        DetailTab::GameInfo => {
+            let tab_scope = navigation.tab_scope.filter(|_| secondary_eligible && !retire_old_body
+                && action.is_none() && auxiliary.is_none() && !input.start && !input.lb && !input.rb);
+            let reflow = (input.steam_launcher && !navigation.page_stick_scrolling
+                && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
+                && tab_scope.is_some()).then_some(detail_geometry);
+            draw_game_info_tab(bp, content_ui, panel_area, body_clip, model, s,
+                style.native_rail && !style.high_contrast, tab_scope, reflow)
+        },
     };
     if action.is_none() {
         action = panel_action;
@@ -8310,7 +8324,7 @@ fn draw_your_stuff_tab(
         };
         let mut anchor = shift.filter(|shift| expandable && shift.expanded == expanded
             && bp.focus.current == Some(toggle_id) && bp.focus.last_dir.is_none()
-            && navigation.interactive && !navigation.achievement_stick_scrolling
+            && navigation.interactive && !navigation.page_stick_scrolling
             && clip.intersect(ui.clip_rect()).is_positive()
             && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
             && super::super::handoff::focused(ui.ctx())
@@ -8335,7 +8349,7 @@ fn draw_your_stuff_tab(
             && super::super::handoff::focused(ctx) && !ctx.will_discard()
             && real_body.is_some() && clip.intersect(ui.clip_rect()).is_positive()
             && !bp.focus.by_pointer;
-        let pointer_or_scroll = navigation.achievement_stick_scrolling
+        let pointer_or_scroll = navigation.page_stick_scrolling
             || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
                 || i.pointer.any_pressed() || i.pointer.any_released());
         let recover = previous_read.as_ref().filter(|old| active_read
@@ -9144,6 +9158,33 @@ fn paint_game_info_developer_row(
     draw_photo_meta_row(ui, row, clip.intersect(ui.clip_rect()), label, value, None, s)
 }
 
+#[derive(Clone, Copy)]
+struct GameInfoReflowPaint {
+    frame: u64,
+    pass: u64,
+    scope: Id,
+    rect: Rect,
+    clip: Rect,
+    summary_h: f32,
+    scroll: f32,
+}
+
+fn game_info_reflow_view(bp: &BigPicture, ui: &Ui, geometry: DetailReveal) -> Option<DetailReveal> {
+    let ctx = ui.ctx();
+    if geometry.viewport != egui::ViewportId::ROOT || ctx.current_pass_index() != 0
+        || ctx.will_discard() || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99
+        || !super::super::handoff::focused(ctx)
+        || bp.page() != Page::Game(geometry.app) || bp.steam_detail_tab != DetailTab::GameInfo
+        || bp.focus.moved || bp.focus.last_dir.is_some()
+        || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
+            || i.pointer.any_pressed() || i.pointer.any_released())
+    { return None; }
+    // Match the production outer scroller, not a second scroll position.
+    let key = format!("{}/page", bp.page_state_key());
+    bp.scroll.get(&key).is_some_and(|sc| sc.pos == sc.target
+        && (sc.pos - geometry.painted_scroll).abs() <= 0.01).then_some(geometry)
+}
+
 fn draw_game_info_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -9153,6 +9194,7 @@ fn draw_game_info_tab(
     s: f32,
     stock_heading: bool,
     tab_scope: Option<Id>,
+    reflow: Option<DetailReveal>,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -9163,6 +9205,17 @@ fn draw_game_info_tab(
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
     let _ = take_game_info_release(ui);
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let anchor_key = Id::new(("detail-game-info-reflow", ctx.viewport_id()));
+    let previous = ctx.data_mut(|d| {
+        let paint = d.get_temp::<GameInfoReflowPaint>(anchor_key);
+        d.remove::<GameInfoReflowPaint>(anchor_key);
+        paint
+    });
+    let reflow = reflow.and_then(|g| game_info_reflow_view(bp, ui, g));
+    let focus_before = bp.focus.current;
 
     let (summary_h,summary_badges)=paint_game_info_summary(ui,area,clip,model,s);
     y+=summary_h;
@@ -9322,6 +9375,7 @@ fn draw_game_info_tab(
     );
     y += header_h + header_gap;
 
+    let mut focused_feature = None;
     for (route,label) in [(GameInfoFeature::Store,t!("Store Page")),
         (GameInfoFeature::Support,t!("Support")),(GameInfoFeature::Properties,t!("Properties"))] {
         if model.is_soundtrack && route==GameInfoFeature::Properties {continue;}
@@ -9350,7 +9404,40 @@ fn draw_game_info_tab(
             ctx.data_mut(|d|d.insert_temp(key,receipt));
             action=Some(GameDetailAction::OpenInfoFeature(route));
         }
+        if focus_before == Some(id) && let Some(scope) = scope {
+            focused_feature = Some((id, scope, rect));
+        }
         y += rect.height();
+    }
+
+    if let (Some(g), Some((id, scope, rect))) = (reflow, focused_feature)
+        && action.is_none() && bp.focus.current == Some(id) && !bp.focus.moved
+    {
+        let clip = clip.intersect(ui.clip_rect());
+        let scope = scope.with((s.to_bits(), super::settings_paint::native_text_scale_pct(ctx),
+            i18n::language().steam_name()));
+        let hit_rect = detail_secondary_hit_rect(rect);
+        if detail_secondary_painted(ctx, id) {
+            let paint = GameInfoReflowPaint { frame, pass, scope, rect, clip,
+                summary_h, scroll: g.painted_scroll };
+            ctx.data_mut(|d| d.insert_temp(anchor_key, paint));
+        } else if previous.is_some_and(|old| old.scope == scope && old.clip == clip
+            && old.frame.checked_add(1) == Some(frame) && old.pass.checked_add(1) == Some(pass)
+            && (old.scroll - g.painted_scroll).abs() <= 0.01
+            && old.summary_h != summary_h && old.rect.top() != rect.top())
+            && primitives::rect_is_finite(hit_rect)
+            && detail_action_slot_can_host_hit(rect)
+            && g.target_clip(id).height() >= hit_rect.height()
+            && hit_rect.left() >= clip.left() && hit_rect.right() <= clip.right()
+            && !clip.contains_rect(hit_rect)
+        {
+            // Let the existing host reveal/clamp this same registered row.
+            // The ordinary exact gesture observer already retired the old
+            // visible/press binding; a reveal is never an action receipt.
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            ctx.data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), g));
+        }
     }
 
     (y - area.top(), action)
@@ -11304,7 +11391,7 @@ mod tests {
                     bp.focus.begin(ui, None, press);
                     if kind == 0 {
                         opened = draw_game_info_tab(bp, ui, area, clip, &model, 1.25,
-                            false, tab_scope).1 == Some(GameDetailAction::OpenCompatibilityDetails);
+                            false, tab_scope, None).1 == Some(GameDetailAction::OpenCompatibilityDetails);
                     } else {
                         let mut aux = None;
                         let nav = DetailNavView { scope: Some(scope), achievement_scope: Some((scope, false)), tab_scope,
@@ -16802,7 +16889,7 @@ mod tests {
                         x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
                     model.game_info_features=GameInfoFeature::ALL.map(|r|game_info_feature_allowed(f.app,APP,false,r));
                     let scope=(bp.steam_detail_tab==DetailTab::GameInfo).then(||detail_tab_view_scope(bp,&f,&model));
-                    let (_,action)=draw_game_info_tab(bp,ui,area,clip,&model,paint_scale,false,scope);
+                    let (_,action)=draw_game_info_tab(bp,ui,area,clip,&model,paint_scale,false,scope,None);
                     result.0=action.clone();
                     result.1=ui.ctx().read_response(id).map(|r|r.rect);
                     result.2=take_primary_release(ui);
@@ -16873,6 +16960,234 @@ mod tests {
             bp.back(99.);
             assert_eq!(bp.page(),Page::Game(APP));
             assert_eq!(bp.focus.current,Some(id),"return to the actual independent opener");
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_m35o_game_info_passive_reflow_restores_only_current_feature() {
+        const CHILD: &str = "AURORA_M35O_INFO_REFLOW_FIXTURE";
+        const DONE: &str = "M35O-INFO-REFLOW-OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let thread = std::thread::current();
+            let name = thread.name().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        use super::super::super::{Frame, PictureSurface, focus::Place, screens, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        const APP: AppId = 4_000_035;
+        let login = |state: &mut client::State, owner, epoch| {
+            *state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic-info".into() });
+            state.apply(&client::Event::Link(client::Link::Online));
+            state.apply(&client::Event::LaunchEpoch { owner, epoch });
+            state.apply(&client::Event::Apps(vec![model::OwnedApp { app_id: APP, kind: "game".into(), ..Default::default() }]));
+            state.apply(&w16_detail_catalog(owner, epoch, 1, None));
+            state.apply(&w16_detail_catalog(owner, epoch, 1, Some(&[APP])));
+        };
+
+        for (route, scale, window, mode, lang) in [
+            (GameInfoFeature::Store, 1.0, vec2(690.0, 570.0), ViewScalePreference::Manual(1.0), i18n::Lang::English),
+            (GameInfoFeature::Support, 1.42, vec2(1920.0, 1080.0), ViewScalePreference::Auto { restore: 1.0 }, i18n::Lang::SimplifiedChinese),
+            (GameInfoFeature::Store, 1.5, vec2(1080.0, 700.0), ViewScalePreference::Manual(1.5), i18n::Lang::English),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                assert!(app.demo);
+                app.demo = false;
+                app.registry = extensions::Registry::default();
+                let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+                app.client = client::Client::from_sender(tx);
+                login(&mut app.state, 7, 41);
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.surface = PictureSurface::Launcher;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.open(Page::Game(APP), 1.0);
+                bp.steam_detail_tab = DetailTab::GameInfo;
+                let screen = Rect::from_min_size(Pos2::ZERO, window);
+                let view = Rect::from_min_max(pos2(0.0, 54.0 * scale), screen.max - vec2(0.0, 48.0 * scale));
+                let id = route.focus_id(APP);
+                bp.focus.current = Some(id);
+                let mut short = sample_game_model(DetailTab::GameInfo);
+                short.app_id = APP;
+                short.game_info_summary = Some(DetailGameInfoSummary {
+                    description: if lang == i18n::Lang::SimplifiedChinese { "短说明".into() } else { "Short summary.".into() },
+                    cover: String::new(),
+                });
+                short.collections.clear();
+                short.category_badges.clear();
+                let mut long = short.clone();
+                long.game_info_summary.as_mut().unwrap().description = if lang == i18n::Lang::SimplifiedChinese {
+                    "沿着山路收集合成样本，保存进度后返回营地。".repeat(130)
+                } else {
+                    "Follow the paths, collect the samples, and return to the synthetic camp. ".repeat(130)
+                };
+                let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, model: &GameDetailModel,
+                    press: bool, events: Vec<Event>, stick: f32, exposed: bool| {
+                    let mut sample = None;
+                    let mut actions = Vec::new();
+                    let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
+                    }, |ui| {
+                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, Some(mode), scale);
+                        ui.set_clip_rect(view);
+                        if !exposed { ui.disable(); }
+                        bp.recording_fresh_a = press;
+                        bp.focus.begin(ui, None, press);
+                        let start = bp.scroller("page").pos;
+                        let mut f = Frame {
+                            app, actions: &mut actions, t: ui::Theme::default(), s: scale, view, pad: 24.0, now,
+                            x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: stick,
+                        };
+                        let mut model = model.clone();
+                        model.game_info_features = GameInfoFeature::ALL.map(|r| game_info_feature_allowed(f.app, APP, false, r));
+                        let scope = (exposed && bp.steam_detail_tab == model.active_tab)
+                            .then(|| detail_tab_view_scope(bp, &f, &model));
+                        let (height, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                            view, top: view.top() - start, scale, lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::SteamDeck, logo_anchor: None, interface_high_contrast: Some(false),
+                            steam_launcher: true, standard_text_scale: true, steam_art: None, store_shots: vec![],
+                            social: None, share: None, family: None, primary_scope: None, secondary_scope: scope,
+                        }, &model, None, None, None, None, DetailNavView {
+                            interactive: exposed, tab_scope: scope, page_stick_scrolling: stick != 0.0,
+                            ..Default::default()
+                        }, Some(mode));
+                        let reveal = detail_reveal(ui.ctx(), &Page::Game(APP), bp.page_focus_epoch);
+                        let focus = bp.focus.current;
+                        let row = bp.focus.focused().and_then(|(r, place)| (place == Place::Page).then_some(r));
+                        let footer = action_row_footer_select(bp, ui.ctx(), APP);
+                        let moved = bp.focus.moved;
+                        let target = {
+                            let sc = bp.scroller("page");
+                            sc.target += stick;
+                            if let (true, Some(g), Some(rect), Some(id)) = (moved, reveal, row, focus) {
+                                g.reveal(sc, id, rect);
+                            }
+                            sc.clamp(height, view.height());
+                            // Advance to the real controller target between paints; the
+                            // animation itself is covered by the existing host tests.
+                            sc.pos = sc.target;
+                            sc.target
+                        };
+                        if let Some(ref action) = action {
+                            screens::apply_game_detail_action(bp, ui, &mut f, APP, action.clone());
+                        }
+                        sample = Some((row, footer, focus, moved, start, target, action, auxiliary.is_none()));
+                    });
+                    textures.finish(&mut out);
+                    let sample = sample.expect("real Game Info paint");
+                    assert!(sample.7 && actions.is_empty() && commands.try_recv().is_err());
+                    sample
+                };
+                let place_short = |bp: &mut BigPicture, rect: Rect, start: f32| {
+                    let sc = bp.scroller("page");
+                    sc.pos = (start + rect.bottom() - (view.bottom() - 12.0)).max(0.0);
+                    sc.target = sc.pos;
+                };
+
+                let measure = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                place_short(&mut bp, measure.0.unwrap(), measure.4);
+                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                assert_eq!((shown.1, shown.2), (Some(true), Some(id)));
+                let hidden = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true);
+                assert_eq!((hidden.1, hidden.2), (Some(false), Some(id)));
+                assert!(hidden.3 && hidden.5 > hidden.4 && hidden.6.is_none(),
+                    "same focused Feature is passively revealed after growth, never dispatched");
+                let settled = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true);
+                assert_eq!((settled.1, settled.2), (Some(true), Some(id)));
+                let shrunk = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                assert_eq!((shrunk.1, shrunk.2), (Some(false), Some(id)));
+                assert!(shrunk.3 && shrunk.5 < shrunk.4 && shrunk.6.is_none(),
+                    "shorter text also restores its same clipped Feature");
+                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                assert_eq!(shown.1, Some(true));
+
+                let active = frame(&mut bp, &mut app, &long, false, vec![], 9.0, true);
+                assert!(!active.3 && (active.5 - active.4 - 9.0).abs() < 0.01 && active.6.is_none(),
+                    "a simultaneous stick scroll owns the outer offset");
+                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                place_short(&mut bp, prior.0.unwrap(), prior.4);
+                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                let point = shown.0.unwrap().center();
+                let pointer = |pressed| vec![Event::PointerMoved(point), Event::PointerButton {
+                    pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }];
+                assert!(frame(&mut bp, &mut app, &short, false, pointer(true), 0.0, true).6.is_none());
+                let stale = frame(&mut bp, &mut app, &long, true, pointer(false), 0.0, true);
+                assert!(stale.6.is_none() && stale.1 == Some(false));
+                assert_eq!(bp.page(), Page::Game(APP), "old pointer/A cannot open any destination");
+
+                // Start a new controller-owned reading scenario after the preceding
+                // pointer's final position, without pinning focus during each paint.
+                bp.focus.current = Some(id);
+                bp.focus.by_pointer = false;
+                let prior = frame(&mut bp, &mut app, &short, false, vec![Event::PointerGone], 0.0, true);
+                place_short(&mut bp, prior.0.unwrap(), prior.4);
+                frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                login(&mut app.state, 8, 42);
+                let cutover = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true);
+                assert!(!cutover.3 && cutover.6.is_none(), "new account cannot reuse old reveal");
+                app.state.apply(&client::Event::Link(client::Link::Offline));
+                let revoked = frame(&mut bp, &mut app, &long, true, vec![], 0.0, true);
+                assert!(revoked.1 == Some(false) && revoked.6.is_none(),
+                    "permission loss retires both route and Select");
+                login(&mut app.state, 7, 43);
+                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                place_short(&mut bp, prior.0.unwrap(), prior.4);
+                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                assert_eq!(shown.1, Some(true));
+                assert!(frame(&mut bp, &mut app, &long, false, vec![], 0.0, false).6.is_none());
+                let return_from_cover = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true);
+                assert!(!return_from_cover.3 && return_from_cover.6.is_none(),
+                    "a covered frame cannot lend its old reveal");
+                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                place_short(&mut bp, prior.0.unwrap(), prior.4);
+                assert_eq!(frame(&mut bp, &mut app, &short, false, vec![], 0.0, true).1, Some(true));
+                bp.open(Page::Game(APP + 1), 50.0);
+                // The outgoing model can still be painted, but the new app
+                // cannot borrow its retained focus, footer, or action receipt.
+                bp.focus.current = Some(id);
+                bp.steam_detail_tab = DetailTab::GameInfo;
+                let outgoing = frame(&mut bp, &mut app, &long, true, vec![], 0.0, false);
+                assert!(outgoing.1 == Some(false) && !outgoing.3 && outgoing.6.is_none());
+                assert_eq!(bp.page(), Page::Game(APP + 1));
+                bp.back(51.0);
+                bp.steam_detail_tab = DetailTab::GameInfo;
+                bp.focus.current = Some(id);
+                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                place_short(&mut bp, prior.0.unwrap(), prior.4);
+                frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
+                let fresh = frame(&mut bp, &mut app, &short, true, vec![], 0.0, true);
+                assert_eq!(fresh.6, Some(GameDetailAction::OpenInfoFeature(route)));
+                assert_eq!(bp.page(), match route {
+                    GameInfoFeature::Store => Page::StoreApp(APP),
+                    GameInfoFeature::Support => Page::Support(7, Some(APP)),
+                    GameInfoFeature::Properties => unreachable!(),
+                });
+                bp.back(99.0);
+                assert_eq!(bp.page(), Page::Game(APP));
+                assert_eq!(bp.focus.current, Some(id));
+            });
         }
         println!("{DONE}");
     }
@@ -17672,7 +17987,7 @@ mod tests {
                         share: None, family: None, primary_scope: None, secondary_scope: None,
                     }, model, None, None, None, None, DetailNavView {
                         interactive: true, tab_scope: Some(visit),
-                        achievement_stick_scrolling: stick != 0.0, ..Default::default()
+                        page_stick_scrolling: stick != 0.0, ..Default::default()
                     }, None);
                     let reveal = detail_reveal(&ctx, &Page::Game(model.app_id), bp.page_focus_epoch);
                     let focus = bp.focus.focused();
@@ -17882,7 +18197,7 @@ mod tests {
                             interactive, tab_scope: Some(visit), scope: Some(scope),
                             achievement_scope: Some((scope, true)),
                             expanded_achievements: Some(&model.achievements),
-                            achievement_stick_scrolling: stick != 0.0, ..Default::default()
+                            page_stick_scrolling: stick != 0.0, ..Default::default()
                         }, Some(scale_pref));
                         let g = detail_reveal(&ctx, &Page::Game(model.app_id), bp.page_focus_epoch);
                         let focused = bp.focus.focused().map(|(r, _)| r);
@@ -18649,7 +18964,7 @@ mod tests {
         let mut bp = BigPicture::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
-            let _ = draw_game_info_tab(&mut bp, ui, area, screen, &model, 1.42, true, None);
+            let _ = draw_game_info_tab(&mut bp, ui, area, screen, &model, 1.42, true, None, None);
         });
         textures.finish(&mut out);
         let shapes = flatten_clipped_shapes(&out.shapes);
