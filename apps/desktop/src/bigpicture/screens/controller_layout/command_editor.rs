@@ -32,6 +32,12 @@ pub(super) struct Draft {
     remembered_timings: Vec<(u32, NativeActivator)>,
     page: Page,
     focus: Option<Row>,
+    painted_list_focus: Option<Row>,
+    discard_restore: Option<Row>,
+    // A just-reached movement boundary remains a stable inert row until
+    // leaving this subpage. The opposite direction needs deliberate navigation.
+    movement_boundary: Option<Row>,
+    save_failed: bool,
     revision: u64,
     next_id: u32,
     before_first_paint: bool,
@@ -155,7 +161,8 @@ impl Draft {
         };
         let next_id=match &edit {NativeCommandEdit::Program(p)=>next_command_id(
             p.commands.iter().map(|c|c.id).max().unwrap_or(0), &p.commands, &[]),_=>1};
-        Some(Self{original:edit.clone(),edit,empty_edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
+        Some(Self{original:edit.clone(),edit,empty_edit,remembered_timings:Vec::new(),page:Page::List,focus:None,painted_list_focus:None,discard_restore:None,
+            movement_boundary:None,save_failed:false,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
@@ -199,7 +206,8 @@ impl Draft {
         } else {
             t!("Saved layout does not confirm output. No current virtual pad write observed.")
         };
-        format!("{} · {}", self.mode_label(), status)
+        let label=format!("{} · {}", self.mode_label(), status);
+        if self.save_failed {format!("{label} · {}",t!("Could not save controller settings."))}else{label}
     }
     #[cfg(test)]
     fn status_label_for(&self, live: bool, lang: i18n::Lang) -> String {
@@ -215,7 +223,8 @@ impl Draft {
         } else {
             "Saved layout does not confirm output. No current virtual pad write observed."
         };
-        format!("{} · {}", i18n::tr_for_language(lang, mode), i18n::tr_for_language(lang, status))
+        let label=format!("{} · {}", i18n::tr_for_language(lang, mode), i18n::tr_for_language(lang, status));
+        if self.save_failed {format!("{label} · {}",i18n::tr_for_language(lang,"Could not save controller settings."))}else{label}
     }
     fn commands(&self)->&[NativeCommand] {
         match &self.edit {NativeCommandEdit::Program(p)=>&p.commands,_=>&[]}
@@ -241,17 +250,52 @@ impl Draft {
     }
     fn go(&mut self,page:Page,focus:Option<Row>) {
         self.page=page;self.focus=focus;
+        self.painted_list_focus=None;self.movement_boundary=None;
         self.revision=self.revision.saturating_add(1);
         self.before_first_paint=true;
         self.armed=false;
     }
 
+    // Only an index proven by the actual owned, visible dropdown is usable.
+    // Do not change `focus`/selected: that would rekey the live menu signature.
+    pub(super) fn remember_painted_focus(&mut self,row:Row) {
+        if self.page==Page::List && self.options().1.iter().any(|(actual,_)|*actual==row) {
+            self.painted_list_focus=Some(row);
+        }
+    }
+    fn safe_list_focus(&self,preferred:Option<Row>)->Row {
+        let candidates=[preferred,self.painted_list_focus,self.focus];
+        for row in candidates.into_iter().flatten() {
+            match row {
+                Row::Main(id) if self.command(id).is_some()=>return row,
+                Row::AddMain if self.commands().len()<MAX_NATIVE_COMMANDS=>return row,
+                Row::Inherit|Row::Unbound=>return row,
+                _=>{},
+            }
+        }
+        self.commands().first().map(|c|Row::Main(c.id)).unwrap_or(Row::AddMain)
+    }
+    // Retain the exact typed edit and visit, but not the confirmation edge.
+    // A new deliberate Save is required, with a neutral frame in between.
+    pub(super) fn save_failed(&mut self) {
+        self.save_failed=true;
+        let preferred=self.discard_restore.take();
+        let focus=self.safe_list_focus(preferred);
+        self.go(Page::List,Some(focus));
+    }
+
     pub(super) fn back(&mut self)->bool {
         match self.page {
             // Never silently discard edited commands on accidental B/Esc/outside tap.
-            Page::List if self.changed()=>self.go(Page::Discard,Some(Row::Back)),
+            Page::List if self.changed()=>{
+                self.discard_restore=Some(self.safe_list_focus(self.painted_list_focus));
+                self.go(Page::Discard,Some(Row::Back));
+            },
             Page::List=>return false,
-            Page::Discard=>self.go(Page::List,Some(Row::Save)),
+            Page::Discard=>{
+                let preferred=self.discard_restore.take();
+                self.go(Page::List,Some(self.safe_list_focus(preferred)));
+            },
             Page::Main(id)=>self.go(Page::List,Some(Row::Main(id))),
             Page::Sub(id,target)=>{
                 let focus=self.command(id)
@@ -325,8 +369,11 @@ impl Draft {
                     }
                     if c.subcommands.len()<MAX_NATIVE_SUBCOMMANDS {rows.push((AddSub(id),t!("Add subcommand").into()));}
                     if let Some(i)=self.commands().iter().position(|c|c.id==id){
-                        if i>0{rows.push((MoveMain(id,false),t!("Move up").into()));}
-                        if i+1<self.commands().len(){rows.push((MoveMain(id,true),t!("Move down").into()));}
+                        for (down,available,label) in [(false,i>0,t!("Move up")),(true,i+1<self.commands().len(),t!("Move down"))] {
+                            let row=MoveMain(id,down);
+                            if available {rows.push((row,label.into()));}
+                            else if self.movement_boundary==Some(row){rows.push((row,format!("{label} · {}",t!("Unavailable"))));}
+                        }
                     }
                     rows.push((RemoveMain(id),t!("Remove command").into()));
                 }
@@ -338,8 +385,11 @@ impl Draft {
                     && let Some(i)=c.subcommands.iter().position(|&t|t==target)
                 {
                     rows.push((EditTarget(Slot::Sub(id,i)),format!("{}: {}",t!("Select binding"),target.label())));
-                    if i>0{rows.push((MoveSub(id,i,false),t!("Move up").into()));}
-                    if i+1<c.subcommands.len(){rows.push((MoveSub(id,i,true),t!("Move down").into()));}
+                    for (down,available,label) in [(false,i>0,t!("Move up")),(true,i+1<c.subcommands.len(),t!("Move down"))] {
+                        let row=MoveSub(id,i,down);
+                        if available {rows.push((row,label.into()));}
+                        else if self.movement_boundary==Some(row){rows.push((row,format!("{label} · {}",t!("Unavailable"))));}
+                    }
                     rows.push((RemoveSub(id,i),t!("Remove subcommand").into()));
                 }
                 rows.push((Back,t!("Back").into()));
@@ -384,6 +434,7 @@ impl Draft {
     pub(super) fn choose(&mut self,row:Row)->Decision {
         use Row::*;
         if !self.options().1.iter().any(|(actual,_)|*actual==row){return Decision::Continue;}
+        if self.movement_boundary==Some(row){return Decision::Continue;}
         match row {
             Cancel=>return Decision::Cancel,
             Save=>return if !self.changed(){Decision::Unchanged}else if matches!(&self.edit,
@@ -461,17 +512,20 @@ impl Draft {
             },
             MoveMain(id,down)=>{
                 let mut focus=None;
+                let mut boundary=None;
                 if let Some(cs)=self.commands_mut() && let Some(i)=cs.iter().position(|c|c.id==id){
                     let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
                     if let Some(j)=j.filter(|&j|j<cs.len()){
                         cs.swap(i,j);
-                        // Keep the same command's movement controls in view;
-                        // at the boundary the only remaining move is opposite.
+                        // At the boundary the same direction stays visible but
+                        // inert. A subsequent fresh A cannot undo the movement.
                         let still=if down {j+1<cs.len()} else {j>0};
-                        focus=Some(MoveMain(id,if still{down}else{!down}));
+                        focus=Some(MoveMain(id,down));
+                        if !still {boundary=focus;}
                     }
                 }
                 self.go(Page::Main(id),focus);
+                self.movement_boundary=boundary;
             }
             RemoveMain(id)=>{
                 let mut neighbor=None;
@@ -489,7 +543,9 @@ impl Draft {
                     c.subcommands.swap(i,j);
                     let target=c.subcommands[j];
                     let still=if down{j+1<c.subcommands.len()}else{j>0};
-                    self.go(Page::Sub(id,target),Some(MoveSub(id,j,if still{down}else{!down})));
+                    let row=MoveSub(id,j,down);
+                    self.go(Page::Sub(id,target),Some(row));
+                    if !still{self.movement_boundary=Some(row);}
                 }
             }
             RemoveSub(id,i)=>{
@@ -1044,7 +1100,7 @@ mod tests {
         assert_eq!(selected(&draft), Back);
         assert_eq!(draft.options().0, t!("Discard unsaved changes?"));
         assert!(draft.back());
-        assert_eq!(selected(&draft), Save);
+        assert_eq!(selected(&draft), Main(20));
         assert!(draft.changed());
         let Decision::Save(NativeCommandEdit::Program(out)) = draft.choose(Save)
             else { panic!("save after keeping edits"); };
@@ -1132,7 +1188,7 @@ mod tests {
             let SpDropdownOutcome::Selected(idx) = keep.0 else { panic!("keep editing"); };
             assert_eq!(draft.choose(draft.options().1[idx].0), Decision::Continue);
             assert!(draft.changed());
-            assert_eq!(draft.options().1[draft.options().2].0, Row::Save);
+            assert_eq!(draft.options().1[draft.options().2].0, Row::Main(2));
             let Decision::Save(NativeCommandEdit::Program(saved)) = draft.choose(Row::Save)
                 else { panic!("expected saved program"); };
             assert_eq!(saved.commands.len(), 2);
@@ -1193,8 +1249,143 @@ mod tests {
         assert_eq!(selected(&draft), Back);
         assert!(draft.awaiting_paint());
         assert!(draft.back());
-        assert_eq!(selected(&draft), Save);
+        assert_eq!(selected(&draft), Main(3));
         assert!(draft.awaiting_paint());
+    }
+
+    // Real owned dropdown and input-pass gate; all proposals remain local.
+    struct DraftFrames {
+        ctx:egui::Context,
+        textures:crate::test_textures::FrameTextures,
+        focus:crate::bigpicture::focus::Focus,
+        now:f64,
+        scale:f32,
+    }
+    impl DraftFrames {
+        fn new(scale:f32)->Self {
+            let ctx=egui::Context::default();ui::install_fonts(&ctx);
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+            Self{ctx,textures:Default::default(),focus:Default::default(),now:1.0,scale}
+        }
+        fn frame(&mut self,d:&mut Draft,dir:Option<crate::bigpicture::focus::Dir>,confirm:bool,
+            events:Vec<egui::Event>)->(Option<Row>,bool,Option<Row>,Option<egui::Rect>) {
+            use crate::bigpicture::steam_ui::primitives::{sp_dropdown_overlay_owned,sp_dropdown_owned_visible_focus,SpDropdownOutcome};
+            self.now+=0.05;
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.0,500.0));
+            let (title,rows,selected)=d.options();
+            let labels:Vec<_>=rows.iter().map(|(_,label)|label.as_str()).collect();
+            let owner=egui::Id::new(("w53-command-draft",d.revision()));
+            let mut result=(None,false,None,None);
+            let mut foreign_missing=false;
+            let scale=self.scale;
+            let focus=&mut self.focus;
+            let mut out=self.ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(self.now),focused:true,events,..Default::default()},|ui| {
+                focus.begin(ui,dir,confirm);
+                let (neutral,pass)=raw_neutral(ui,!confirm);
+                let allow=d.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,pass);
+                if !allow{focus.take_press();}
+                let banner=layout_status_banner(ui.painter(),screen,24.0*scale,scale,&d.status_label(false),egui::Color32::WHITE);
+                let outcome=sp_dropdown_overlay_owned(ui,focus,banner.overlay_screen,title,&labels,selected,scale,owner,egui::Id::new("opener"),false);
+                let observed=sp_dropdown_owned_visible_focus(ui,focus,owner,title,&labels,selected).map(|i|rows[i].0);
+                let foreign=sp_dropdown_owned_visible_focus(ui,focus,owner.with("foreign"),title,&labels,selected);
+                if let Some(row)=observed{d.remember_painted_focus(row);}
+                let hit=focus.current.and_then(|id|ui.ctx().read_response(id)).map(|r|r.interact_rect);
+                let picked=match outcome {SpDropdownOutcome::Selected(i) if allow=>Some(rows[i].0),_=>None};
+                result=(picked,allow,observed,hit);
+                paint_status_banner(ui,&banner,egui::Color32::WHITE);
+                foreign_missing=foreign.is_none();
+            });
+            self.textures.finish(&mut out);
+            assert!(foreign_missing);
+            result
+        }
+    }
+    fn three_commands()->NativeCommandProgram {
+        use NativeTarget as T;
+        NativeCommandProgram{commands:vec![
+            NativeCommand{id:10,target:T::A,activator:NativeActivator::Press,subcommands:vec![]},
+            NativeCommand{id:20,target:T::B,activator:NativeActivator::LongPress{hold_ms:500},subcommands:vec![T::A,T::X,T::Y]},
+            NativeCommand{id:30,target:T::Lt,activator:NativeActivator::DoublePress{window_ms:300},subcommands:vec![]},
+        ]}
+    }
+    #[test]
+    fn w53_command_move_boundary_never_flips_repeat_focus() {
+        use egui::{Event,Key,Modifiers,PointerButton};
+        use Row::*;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||for scale in [1.0,1.42,1.5] {
+                let mut frames=DraftFrames::new(scale);
+                let program=three_commands();let mut d=Draft::new(None,Some(&program)).unwrap();
+                assert_eq!(d.choose(Main(20)),Decision::Continue);
+                assert_eq!(d.choose(MoveMain(20,true)),Decision::Continue);
+                let row=MoveMain(20,true);
+                assert_eq!(d.options().1[d.options().2].0,row);
+                assert_eq!(d.commands().iter().map(|c|c.id).collect::<Vec<_>>(),vec![10,30,20]);
+                let revision=d.revision();
+                assert!(!frames.frame(&mut d,None,true,vec![]).1);
+                assert!(!frames.frame(&mut d,None,false,vec![]).1);
+                let repeated=Event::Key{key:Key::Enter,physical_key:None,pressed:true,repeat:true,modifiers:Modifiers::NONE};
+                assert!(!frames.frame(&mut d,None,true,vec![repeated]).1);
+                let release=Event::Key{key:Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:Modifiers::NONE};
+                frames.frame(&mut d,None,false,vec![release]);
+                let fresh=frames.frame(&mut d,None,true,vec![]);
+                assert_eq!(fresh.0,Some(row));
+                assert_eq!(d.choose(row),Decision::Continue);
+                assert_eq!(d.revision(),revision);
+                assert_eq!(d.commands().iter().map(|c|c.id).collect::<Vec<_>>(),vec![10,30,20]);
+                // Deliberate navigation/selection of the opposite row still works.
+                assert_eq!(d.choose(MoveMain(20,false)),Decision::Continue);
+                assert_eq!(d.commands().iter().map(|c|c.id).collect::<Vec<_>>(),vec![10,20,30]);
+                assert_eq!(d.choose(OpenSub(20,1)),Decision::Continue);
+                assert_eq!(d.choose(MoveSub(20,1,true)),Decision::Continue);
+                let boundary=MoveSub(20,2,true);
+                assert_eq!(d.options().1[d.options().2].0,boundary);
+                frames.frame(&mut d,None,false,vec![]);
+                let paint=frames.frame(&mut d,None,false,vec![]);
+                let point=paint.3.expect("visible boundary row").center();
+                let click=|pressed|Event::PointerButton{pos:point,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+                frames.frame(&mut d,None,false,vec![Event::PointerMoved(point),click(true)]);
+                let selected=frames.frame(&mut d,None,false,vec![click(false)]);
+                assert_eq!(selected.0,Some(boundary));
+                assert_eq!(d.choose(boundary),Decision::Continue);
+                assert_eq!(d.command(20).unwrap().subcommands,vec![NativeTarget::A,NativeTarget::Y,NativeTarget::X]);
+                assert_eq!(d.choose(MoveSub(20,2,false)),Decision::Continue);
+                assert_eq!(d.command(20).unwrap().subcommands,program.commands[1].subcommands);
+            });
+        }
+    }
+    #[test]
+    fn w53_command_discard_back_restores_live_surviving_row() {
+        use crate::bigpicture::focus::Dir;
+        use Row::*;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||for scale in [1.0,1.42,1.5] {
+                let mut frame=DraftFrames::new(scale);
+                let mut d=Draft::new(None,Some(&three_commands())).unwrap();
+                assert_eq!(d.choose(Main(10)),Decision::Continue);
+                assert_eq!(d.choose(RemoveMain(10)),Decision::Continue);
+                assert_eq!(d.options().1[d.options().2].0,Main(20));
+                frame.frame(&mut d,None,false,vec![]);
+                assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(20)));
+                frame.frame(&mut d,Some(Dir::Down),false,vec![]);
+                assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(30)));
+                // Real painted focus overrides the original selected row.
+                assert!(d.back());
+                assert_eq!(d.options().1[d.options().2].0,Back);
+                frame.frame(&mut d,None,false,vec![]);
+                let keep=frame.frame(&mut d,None,true,vec![]);
+                assert_eq!(keep.0,Some(Back));
+                assert_eq!(d.choose(Back),Decision::Continue);
+                assert_eq!(d.options().1[d.options().2].0,Main(30));
+                assert!(d.changed());
+                assert!(!frame.frame(&mut d,None,true,vec![]).1);
+                assert!(!frame.frame(&mut d,None,false,vec![]).1);
+                // An explicit later Save proposes but is not a write, and Discard cancels.
+                let Decision::Save(NativeCommandEdit::Program(out))=d.choose(Save)else{panic!("explicit proposal")};
+                assert_eq!(out.commands.iter().map(|c|c.id).collect::<Vec<_>>(),vec![20,30]);
+                assert!(d.back());assert_eq!(d.choose(Cancel),Decision::Cancel);
+            });
+        }
     }
 
     #[test]

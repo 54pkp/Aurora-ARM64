@@ -3121,6 +3121,29 @@ struct SpDropdownOwner {
     block_choice: bool,
 }
 
+/// Read the actual focused row of this exact owned dropdown after its real
+/// paint. This is an observation, not a confirmation or a new focus target.
+pub(crate) fn sp_dropdown_owned_visible_focus(ui:&Ui,focus:&Focus,owner:Id,
+    title:&str,options:&[&str],selected:usize)->Option<usize> {
+    let ctx=ui.ctx();
+    if ctx.current_pass_index()!=0 || ctx.will_discard() || !ui.is_enabled() || !ui.is_visible(){return None;}
+    let frame=ctx.cumulative_frame_nr();
+    let key=ui.id().with(("sp-dropdown-owned",owner));
+    let state=ctx.data(|data|data.get_temp::<SpDropdownSession>(key))?;
+    if state.frame!=frame || state.finished || state.exit.is_some() || state.reveal_after_refit
+        || state.signature!=Id::new((title,options,selected)) || state.focused!=focus.current {return None;}
+    let current=focus.current?;
+    let instance=key.with(state.generation);
+    let index=(0..options.len()).find(|&i|instance.with(("option",i))==current)?;
+    let rest=state.owned_rest.as_ref()?;
+    let opacity=state.pose(ui.input(|i|i.time),paint::is_reduced_motion_ctx(ctx));
+    if opacity<=0.0 || rest.row_offsets.len()!=options.len()+1 {return None;}
+    let list=rest.list.translate(vec2(0.0,(opacity-1.0)*8.0*rest.scale));
+    let geometry=SpDropdownGeometry{list,clip:list.intersect(rest.viewport),
+        row_offsets:&rest.row_offsets,scroll:state.scroll};
+    geometry.selectable(index).then_some(index)
+}
+
 /// Gamepad-native SteamOS dropdown picker. The compatibility wrapper preserves
 /// the legacy option IDs read by the Properties and Settings input guards.
 /// Its scroll, transition, and pointer presses still have a separate session.

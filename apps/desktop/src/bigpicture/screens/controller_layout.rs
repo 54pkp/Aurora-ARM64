@@ -1721,15 +1721,45 @@ fn commit_controller_config_at(path:&Path,expected:&GameControllerConfigStore,ne
 
 // Worker-only variant: recheck the original again after staging, then the
 // retained lease immediately before persist. No Input/UI lock around I/O.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum NativeCommandSave { Saved, Retryable, Retired, Unconfirmed }
+
 fn commit_controller_config_guarded_at(path:&Path,expected:&GameControllerConfigStore,
     next:&GameControllerConfigStore,current:impl Fn()->bool)->std::io::Result<()>{
+    commit_controller_config_guarded_result_at(path,expected,next,current).map_err(|(_,error)|error)
+}
+fn commit_controller_config_guarded_result_at(path:&Path,expected:&GameControllerConfigStore,
+    next:&GameControllerConfigStore,current:impl Fn()->bool)->Result<(),(NativeCommandSave,std::io::Error)>{
+    commit_controller_config_guarded_with(path,expected,next,current,read_controller_config_strict,
+        |path,next,publish|save_controller_config_staged(path,next,publish))
+}
+// A staging error is retryable only before entering persist, while the same
+// current lease and exact original disk CAS are independently re-observed.
+// After that boundary, even an error reported by persist is not proof of no write.
+fn commit_controller_config_guarded_with(path:&Path,expected:&GameControllerConfigStore,
+    next:&GameControllerConfigStore,current:impl Fn()->bool,
+    read:impl Fn(&Path)->std::io::Result<GameControllerConfigStore>,
+    stage:impl FnOnce(&Path,&GameControllerConfigStore,&mut dyn FnMut()->std::io::Result<()>)->std::io::Result<()>,
+)->Result<(),(NativeCommandSave,std::io::Error)>{
+    use NativeCommandSave::*;
     let changed=||std::io::Error::other("Controller settings changed");
-    if !current() || read_controller_config_strict(path)?!=*expected{return Err(changed());}
-    save_controller_config_staged(path,next,||{
-        if read_controller_config_strict(path)?!=*expected || !current(){Err(changed())}else{Ok(())}
-    })?;
-    if read_controller_config_strict(path)?!=*next{
-        return Err(std::io::Error::other("Controller settings readback differs"));
+    if !current() || read(path).map_err(|e|(Retired,e))?!=*expected{return Err((Retired,changed()));}
+    let mut entered=false;
+    let mut revoked=false;
+    let staged=stage(path,next,&mut ||{
+        revoked=true;
+        if read(path)?!=*expected || !current(){return Err(changed());}
+        revoked=false;
+        entered=true;
+        Ok(())
+    });
+    if let Err(error)=staged {
+        let outcome=if entered{Unconfirmed}else if !revoked && current()
+            && read(path).is_ok_and(|actual|actual==*expected){Retryable}else{Retired};
+        return Err((outcome,error));
+    }
+    if !entered || read(path).map_err(|e|(Unconfirmed,e))?!=*next {
+        return Err((Unconfirmed,std::io::Error::other("Controller settings readback differs")));
     }
     Ok(())
 }
@@ -3513,26 +3543,30 @@ fn save_native_edit(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&m
     save_native_edit_guarded(app,expected,edit,||true)
 }
 fn save_native_edit_guarded(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&mut Vec<NativeBindingGroup>)->bool,current:impl Fn()->bool)->bool{
-    if !current(){return false;}
+    save_native_edit_result_guarded(app,expected,edit,current)==NativeCommandSave::Saved
+}
+fn save_native_edit_result_guarded(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&mut Vec<NativeBindingGroup>)->bool,current:impl Fn()->bool)->NativeCommandSave{
+    use NativeCommandSave::*;
+    if !current(){return Retired;}
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
-    if store.get(app)!=*expected {return false;}
+    if store.get(app)!=*expected {return Retired;}
     let mut cfg=expected.clone();
-    if !edit(&mut cfg.native_bindings){return false;}
+    if !edit(&mut cfg.native_bindings){return Retired;}
     if !store.games.contains_key(&app) {
         // The first row records no calibration, R5, gyro or action-set override.
-        if cfg.native_bindings.is_empty(){return true;}
+        if cfg.native_bindings.is_empty(){return Saved;}
         cfg.action_set_only=true;
     }
     let mut next=store.clone();
-    if !next.set(app,cfg){return false;}
+    if !next.set(app,cfg){return Retired;}
     let path=controller_config_path();
-    if commit_controller_config_guarded_at(&path,&store,&next,current).is_err(){return false;}
+    if let Err((outcome,_))=commit_controller_config_guarded_result_at(&path,&store,&next,current){return outcome;}
     if !NativeBindingGroup::readback(&path,app,&next.games[&app].native_bindings) {
         // Restore only our exact write; never clobber another editor's change.
         let _rollback=commit_controller_config_at(&path,&next,&store);
-        return false;
+        return Unconfirmed;
     }
-    *store=next;true
+    *store=next;Saved
 }
 
 /// Bounded display cache only: do not stat/parse the game's layout at render
@@ -3923,11 +3957,17 @@ impl ConfigReview {
 
     fn native_command_current(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
         selected:Option<&NativeEndpoint>)->bool {
+        self.native_command_scope_current(bp,f,scope,saved,selected)
+            && controller_config(scope.game)==self.expected
+    }
+    // The staged writer already holds the original controller config CAS lock;
+    // revalidate device/owner/visit/layout epochs without reacquiring that lock.
+    fn native_command_scope_current(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
+        selected:Option<&NativeEndpoint>)->bool {
         if !matches!(self.kind,ReviewKind::Native(..)) || self.scope!=scope || visit(bp,f,scope.game)!=Some(scope)
             || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
-            || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision())
-            || controller_config(scope.game)!=self.expected {return false;}
+            || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) {return false;}
         let snapshot=client::poll_controllers();
         let endpoint=selected_endpoint(&snapshot,selected);
         endpoint.is_some() && endpoint==self.endpoint
@@ -3936,16 +3976,22 @@ impl ConfigReview {
             && self.native_scope.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2))
     }
 
+    fn native_command_write_current(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
+        selected:Option<&NativeEndpoint>)->bool {
+        self.native_command_current(bp,f,scope,saved,selected)
+            && self.native_scope.as_ref().is_some_and(|identity|
+                client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)==self.document
+                && native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()==Some(identity))
+    }
+
     fn apply_native_commands(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
-        selected:Option<&NativeEndpoint>,edit:NativeCommandEdit)->bool {
-        let ReviewKind::Native(source,_)=self.kind else{return false;};
-        let Some(identity)=self.native_scope.as_ref() else{return false;};
-        if !self.native_command_current(bp,f,scope,saved,selected)
-            || client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)!=self.document
-            || native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity)
-        {return false;}
-        save_native_edit_guarded(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit),
-            ||native_touch_source_current(self.endpoint.as_ref(),source))
+        selected:Option<&NativeEndpoint>,edit:NativeCommandEdit)->NativeCommandSave {
+        let ReviewKind::Native(source,_)=self.kind else{return NativeCommandSave::Retired;};
+        let Some(identity)=self.native_scope.as_ref() else{return NativeCommandSave::Retired;};
+        if !self.native_command_write_current(bp,f,scope,saved,selected){return NativeCommandSave::Retired;}
+        save_native_edit_result_guarded(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit),
+            ||self.native_command_scope_current(bp,f,scope,saved,selected)
+                && client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)==self.document)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12385,8 +12431,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let action_allowed=draft.allow_pass(actual_pass,neutral,pass) && live_input;
                 let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
                 if !action_allowed { bp.focus.take_press(); }
-                match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,banner.overlay_screen,title,&refs,
-                    selected_row,s,owner,review.origin.id(scope,epoch),false){
+                let outcome=primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,banner.overlay_screen,title,&refs,
+                    selected_row,s,owner,review.origin.id(scope,epoch),false);
+                if outcome==SpDropdownOutcome::Open && let Some(index)=primitives::sp_dropdown_owned_visible_focus(
+                    ui,&bp.focus,owner,title,&refs,selected_row) {
+                    draft.remember_painted_focus(rows[index].0);
+                }
+                match outcome{
                     SpDropdownOutcome::Cancelled if action_allowed=>{close=!draft.back();}
                     SpDropdownOutcome::Selected(i) if action_allowed && ready
                         && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard() && i<rows.len()=>{
@@ -12397,15 +12448,34 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 // Exactly the existing actual input owner,
                                 // freshly sampled roster, scope and CAS writer.
                                 let current=editor_input_roster(&client::poll_controllers());
-                                let apply=||picker.apply_roster_current(current.as_ref())
-                                    && review.apply_native_commands(bp,f,scope,&saved,picker.native_endpoint.as_ref(),edit);
-                                let ok=match (input.as_ref(),wake){
-                                    (Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),
-                                    (None,None)=>apply(),_=>false,
+                                let apply=||if picker.apply_roster_current(current.as_ref()) {
+                                    review.apply_native_commands(bp,f,scope,&saved,picker.native_endpoint.as_ref(),edit)
+                                } else {NativeCommandSave::Retired};
+                                let mut outcome=match (input.as_ref(),wake){
+                                    (Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(NativeCommandSave::Retired),
+                                    (None,None)=>apply(),_=>NativeCommandSave::Retired,
                                 };
-                                if !ok{f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
+                                // Reopen the same draft only when no persist was entered and
+                                // the exact original input/roster/owner/layout/CAS are still current.
+                                if outcome==NativeCommandSave::Retryable {
+                                    let now=editor_input_roster(&client::poll_controllers());
+                                    let input_current=match (input.as_ref(),wake){
+                                        (Some(src),Some(stamp))=>src.accepts(stamp),(None,None)=>true,_=>false,
+                                    };
+                                    if !input_current || !picker.apply_roster_current(now.as_ref())
+                                        || !review.native_command_write_current(bp,f,scope,&saved,picker.native_endpoint.as_ref()) {
+                                        outcome=NativeCommandSave::Retired;
+                                    }
+                                }
+                                let ok=outcome==NativeCommandSave::Saved;
+                                if !ok{f.actions.push(extensions::Action::Toast(if outcome==NativeCommandSave::Retryable {
+                                    t!("Could not save controller settings.").into()
+                                }else{t!("Settings changed or could not be saved. Go back and reopen.").into()}));}
                                 picker.record_controller_save(ok);
-                                close=true;
+                                if outcome==NativeCommandSave::Retryable {
+                                    draft.save_failed();
+                                    bp.focus.take_press();bp.focus.moved=true;
+                                }else{close=true;}
                             }
                         }
                     }
@@ -19398,6 +19468,94 @@ mod m29e_command_recall_tests {
     use super::*;
     use cfg_paint::ConfiguratorNavTab as Tab;
     use client::pads::{NativeActivator, NativeCommand};
+
+    #[test]
+    fn m30h_native_command_denied_save_preserves_exact_unsaved_draft() {
+        use command_editor::{Decision as D,Row::*};
+        let initial=NativeCommandProgram{commands:vec![
+            NativeCommand{id:1,target:NativeTarget::X,activator:NativeActivator::Press,subcommands:vec![]},
+            NativeCommand{id:2,target:NativeTarget::B,activator:NativeActivator::LongPress{hold_ms:500},subcommands:vec![NativeTarget::A]},
+        ]};
+        let mut draft=command_editor::Draft::new(None,Some(&initial)).unwrap();
+        assert_eq!(draft.choose(Main(2)),D::Continue);
+        assert_eq!(draft.choose(EditTiming(2)),D::Continue);
+        assert_eq!(draft.choose(ChooseTiming(750)),D::Continue);
+        assert_eq!(draft.choose(AddSub(2)),D::Continue);
+        assert_eq!(draft.choose(ChooseTarget(NativeTarget::Y)),D::Continue);
+        assert_eq!(draft.choose(OpenSub(2,0)),D::Continue);
+        assert!(draft.back());assert_eq!(draft.options().1[draft.options().2].0,OpenSub(2,0));
+        assert!(draft.back());let D::Save(edit)=draft.choose(Save)else{panic!("save proposal")};
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":9,"account":1,"game":42,"choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),"device":{"backend":"SDL3","id":"fixture","vendor":0x28de,"product":0x1205,"generation":8,"epoch":"fixture"}});
+        let mut store=GameControllerConfigStore::default();let mut cfg=store.get(42);
+        cfg.action_set_only=true;
+        assert!(NativeBindingGroup::set_commands(42,&mut cfg.native_bindings,&scope,NativeSource::RtFull,NativeCommandEdit::Program(initial.clone())));
+        assert!(store.set(42,cfg.clone()));
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("fixture-command.json");
+        save_controller_config_to_path(&path,&store).unwrap();let bytes=std::fs::read(&path).unwrap();
+        assert!(NativeBindingGroup::set_commands(42,&mut cfg.native_bindings,&scope,NativeSource::RtFull,edit.clone()));
+        let mut next=store.clone();assert!(next.set(42,cfg));
+        let count=std::cell::Cell::new(0);
+        let failed=commit_controller_config_guarded_with(&path,&store,&next,||true,read_controller_config_strict,
+            |_,_,_|{count.set(count.get()+1);Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))});
+        assert_eq!(failed.unwrap_err().0,NativeCommandSave::Retryable);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        draft.save_failed();assert!(draft.changed());assert!(draft.status_label(false).contains(t!("Not saved")));
+        assert!(draft.status_label(false).contains(t!("Could not save controller settings.")));
+        assert_eq!(draft.options().1[draft.options().2].0,Main(2));
+        assert!(!draft.allow_pass(true,false,command_editor::InputPass::Repeated));
+        assert!(!draft.allow_pass(true,true,command_editor::InputPass::Live));
+        assert_eq!(count.get(),1);
+        assert!(draft.allow_pass(true,false,command_editor::InputPass::Live));
+        assert_eq!(draft.choose(Save),D::Save(edit.clone()));
+        // A subsequent *explicit* confirmation through the same real atomic writer.
+        count.set(count.get()+1);
+        commit_controller_config_guarded_result_at(&path,&store,&next,||true).unwrap();
+        assert_eq!(count.get(),2);assert_eq!(read_controller_config_strict(&path).unwrap(),next);
+        assert_eq!(native_saved_program(&read_controller_config_strict(&path).unwrap().get(42),Some(&scope),NativeSource::RtFull),
+            match &edit{NativeCommandEdit::Program(p)=>Some(p),_=>None});
+        // Cancel/Discard is a proposal only and never touches the writer.
+        assert!(draft.back());assert_eq!(draft.choose(Cancel),D::Cancel);assert_eq!(count.get(),2);
+    }
+
+    #[test]
+    fn w53_command_draft_staging_failure_keeps_local_edit_without_replay() {
+        use std::cell::Cell;
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("fixture-staging.json");
+        let before=GameControllerConfigStore::default();
+        let mut after=before.clone();let mut cfg=before.get(42);cfg.extended_buttons_enabled=false;
+        assert!(after.set(42,cfg));save_controller_config_to_path(&path,&before).unwrap();
+        let old=std::fs::read(&path).unwrap();
+        let calls=Cell::new(0);
+        let denied=commit_controller_config_guarded_with(&path,&before,&after,||true,read_controller_config_strict,
+            |_,_,_|{calls.set(calls.get()+1);Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))});
+        assert_eq!(denied.unwrap_err().0,NativeCommandSave::Retryable);assert_eq!(calls.get(),1);
+        assert_eq!(std::fs::read(&path).unwrap(),old);
+        // Same stage failure but the scope/roster lease departed before recovery.
+        let current=Cell::new(true);
+        let stale=commit_controller_config_guarded_with(&path,&before,&after,||current.get(),read_controller_config_strict,
+            |_,_,_|{current.set(false);Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))});
+        assert_eq!(stale.unwrap_err().0,NativeCommandSave::Retired);assert_eq!(std::fs::read(&path).unwrap(),old);
+        // A new writer changed the expected CAS, so the stale draft is not retryable.
+        let stale=commit_controller_config_guarded_with(&path,&before,&after,||true,read_controller_config_strict,
+            |p,_,_|{save_controller_config_to_path(p,&after).unwrap();Err(std::io::Error::other("fixture stage denied"))});
+        assert_eq!(stale.unwrap_err().0,NativeCommandSave::Retired);assert_eq!(read_controller_config_strict(&path).unwrap(),after);
+        save_controller_config_to_path(&path,&before).unwrap();
+        // The real staged persist succeeded but the acknowledgement failed.
+        // Never present this as unwritten, and never permit automatic retry.
+        let uncertain=commit_controller_config_guarded_with(&path,&before,&after,||true,read_controller_config_strict,
+            |p,n,guard|{save_controller_config_staged(p,n,guard)?;Err(std::io::Error::other("fixture postreplace failure"))});
+        assert_eq!(uncertain.unwrap_err().0,NativeCommandSave::Unconfirmed);
+        assert_eq!(read_controller_config_strict(&path).unwrap(),after);
+        assert_eq!(commit_controller_config_guarded_result_at(&path,&before,&after,||true).unwrap_err().0,NativeCommandSave::Retired);
+        save_controller_config_to_path(&path,&before).unwrap();
+        let reads=Cell::new(0);
+        let unknown=commit_controller_config_guarded_with(&path,&before,&after,||true,
+            |p|{reads.set(reads.get()+1);if reads.get()==3{Err(std::io::Error::other("fixture lost readback"))}else{read_controller_config_strict(p)}},
+            |p,n,guard|save_controller_config_staged(p,n,guard));
+        assert_eq!(unknown.unwrap_err().0,NativeCommandSave::Unconfirmed);
+        assert_eq!(read_controller_config_strict(&path).unwrap(),after);
+    }
 
     #[test]
     fn m29e_command_draft_prepaint_back_guard_and_device_retire_close_cleanly() {
