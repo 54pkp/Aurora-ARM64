@@ -5417,10 +5417,15 @@ mod w53_m29i_keyboard_visit_tests {
 
     fn with_isolated_keyboard_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &std::path::Path)) {
         with_isolated_keyboard_context(|ctx, dir| {
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = super::replay_host::app(&cc);
-            app.prefs.bigpicture_instant_menus = true;
-            run(ctx, &mut app, dir);
+            // This private helper has only the trigger-visit caller. Keep
+            // the host alive in its own pinned stage while each visit
+            // borrows it; don't return the large value to the scene frame.
+            super::replay_host::with_stage("host", || crate::app::SteamApp::new(
+                &eframe::CreationContext::_new_kittest(ctx.clone()), None), |app| {
+                app.prefs.bigpicture_instant_menus = true;
+                run(ctx, app, dir);
+            });
+            super::replay_host::boundary("host", "finished");
         });
     }
 
@@ -5719,84 +5724,91 @@ mod w53_m29i_keyboard_visit_tests {
                 let _ = std::fs::remove_file(&store_path);
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
-                let mut bp = super::replay_host::page();
-                bp.active = true;
-                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
-                bp.sync_skin_with_ctx(&ctx);
-                bp.open_settings_at(KEYBOARD, 1.0);
-                bp.settings.osk_prefs_loaded = true;
-                bp.settings.osk_prefs = OskPreferences { trigger_clicks: false, ..Default::default() };
-                publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
-                bp.focus.current = Some(trigger_id);
-                bp.settings.last_focus = Some(trigger_id);
+                // A new independently owned page for every scale/visit.
+                // The host is already staged outside this construction.
+                super::replay_host::with_stage("page", BigPicture::default, |bp| {
+                    bp.active = true;
+                    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                    bp.sync_skin_with_ctx(&ctx);
+                    bp.open_settings_at(KEYBOARD, 1.0);
+                    bp.settings.osk_prefs_loaded = true;
+                    bp.settings.osk_prefs = OskPreferences { trigger_clicks: false, ..Default::default() };
+                    publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
+                    bp.focus.current = Some(trigger_id);
+                    bp.settings.last_focus = Some(trigger_id);
 
-                let mut now = 1.0;
-                let mut paint = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, focused: bool, a: bool| {
-                    now += 0.1;
-                    bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
-                    let mut raw = egui::RawInput {
-                        focused,
-                        screen_rect: Some(screen),
-                        time: Some(now),
-                        ..Default::default()
+                    let mut now = 1.0;
+                    let mut paint = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, focused: bool, a: bool| {
+                        now += 0.1;
+                        bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+                        let mut raw = egui::RawInput {
+                            focused,
+                            screen_rect: Some(screen),
+                            time: Some(now),
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                        let mut presses: Vec<_> = a.then_some((Press::A, false)).into_iter().collect();
+                        let mut actions = Vec::new();
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, focused);
+                            if input.blocks_background {
+                                bp.focus.pause_frame();
+                            } else {
+                                bp.focus.begin(ui, None, presses.iter().any(|(p, _)| *p == Press::A));
+                            }
+                            presses.clear();
+                            let mut f = make_frame(app, &mut actions, screen, scale, now);
+                            page(bp, ui, &mut f);
+                            draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
+                            bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        actions
                     };
-                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
-                    let mut presses: Vec<_> = a.then_some((Press::A, false)).into_iter().collect();
-                    let mut actions = Vec::new();
-                    let mut out = ctx.run_ui(raw, |ui| {
-                        let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, focused);
-                        if input.blocks_background {
-                            bp.focus.pause_frame();
-                        } else {
-                            bp.focus.begin(ui, None, presses.iter().any(|(p, _)| *p == Press::A));
-                        }
-                        presses.clear();
-                        let mut f = make_frame(app, &mut actions, screen, scale, now);
-                        page(bp, ui, &mut f);
-                        draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
-                        bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
-                    });
-                    crate::test_textures::finish_frame(&ctx, &mut out);
-                    actions
-                };
 
-                // Settle the real scroll aperture onto the trigger-clicks row before testing activation.
-                app.demo = true;
-                let _ = paint(&mut bp, app, true, false);
-                let settled = bp.scroller("rows").target;
-                bp.scroller("rows").pos = settled;
-                bp.focus.current = Some(trigger_id);
-                let _ = paint(&mut bp, app, true, false);
+                    // Settle the real scroll aperture onto the trigger-clicks row before testing activation.
+                    app.demo = true;
+                    super::replay_host::boundary("first-frame", "begin");
+                    let _ = paint(bp, app, true, false);
+                    // paint returned only after consuming this Context's real textures.
+                    super::replay_host::boundary("first-frame", "finished");
+                    let settled = bp.scroller("rows").target;
+                    bp.scroller("rows").pos = settled;
+                    bp.focus.current = Some(trigger_id);
+                    let _ = paint(bp, app, true, false);
 
-                // Demo paint + press must not write or consume the first genuine live press.
-                bp.focus.current = Some(trigger_id);
-                let demo_actions = paint(&mut bp, app, true, true);
-                assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
-                assert!(demo_actions.iter().any(|a| matches!(a, Action::Toast(_))));
+                    // Demo paint + press must not write or consume the first genuine live press.
+                    bp.focus.current = Some(trigger_id);
+                    let demo_actions = paint(bp, app, true, true);
+                    assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
+                    assert!(demo_actions.iter().any(|a| matches!(a, Action::Toast(_))));
 
-                // Blocked/unfocused paint + press must not write.
-                app.demo = false;
-                bp.focus.current = Some(trigger_id);
-                let _ = paint(&mut bp, app, false, true);
-                assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
+                    // Blocked/unfocused paint + press must not write.
+                    app.demo = false;
+                    bp.focus.current = Some(trigger_id);
+                    let _ = paint(bp, app, false, true);
+                    assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
 
-                // First genuine press on the live native root toggles and persists.
-                bp.focus.current = Some(trigger_id);
-                let _ = paint(&mut bp, app, true, false);
-                bp.focus.current = Some(trigger_id);
-                let live_actions = paint(&mut bp, app, true, true);
-                assert!(live_actions.is_empty());
-                assert!(bp.settings.osk_prefs.trigger_clicks);
-                let raw_saved = std::fs::read_to_string(&store_path).expect("confirmed save after live paint press");
-                assert!(confirms_trigger_readback(&raw_saved, &bp.settings.osk_prefs));
+                    // First genuine press on the live native root toggles and persists.
+                    bp.focus.current = Some(trigger_id);
+                    let _ = paint(bp, app, true, false);
+                    bp.focus.current = Some(trigger_id);
+                    let live_actions = paint(bp, app, true, true);
+                    assert!(live_actions.is_empty());
+                    assert!(bp.settings.osk_prefs.trigger_clicks);
+                    let raw_saved = std::fs::read_to_string(&store_path).expect("confirmed save after live paint press");
+                    assert!(confirms_trigger_readback(&raw_saved, &bp.settings.osk_prefs));
 
-                // B from the focused trigger row returns cleanly to the Keyboard rail and preserves exact root.
-                bp.focus.current = Some(trigger_id);
-                assert!(consume_active_settings_back(&mut bp));
-                assert_eq!(bp.page(), Page::Settings);
-                assert_eq!(bp.settings.section, KEYBOARD);
-                assert_eq!(bp.focus.current, Some(nav_id(KEYBOARD)));
-                assert!(!bp.osk_open());
+                    // B from the focused trigger row returns cleanly to the Keyboard rail and preserves exact root.
+                    bp.focus.current = Some(trigger_id);
+                    assert!(consume_active_settings_back(bp));
+                    assert_eq!(bp.page(), Page::Settings);
+                    assert_eq!(bp.settings.section, KEYBOARD);
+                    assert_eq!(bp.focus.current, Some(nav_id(KEYBOARD)));
+                    assert!(!bp.osk_open());
+                });
+                super::replay_host::boundary("page", "finished");
             }
         });
     }
