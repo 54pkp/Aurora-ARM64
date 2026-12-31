@@ -326,6 +326,120 @@ mod w52_bound_device_state_tests {
         )).await.expect("unrenewed view lease must wake blocked Connect"), Err(TargetChanged));
     }
 
+    #[tokio::test]
+    async fn w53_bt_pair_cancel_wakes_pending_connected_read_and_sleep() {
+        use BtNativeFailure::*;
+        use std::future::pending;
+        // Same wait as Device1.Pair, no bus or real device. Signal only once
+        // the Connected read is entered, and also after a read succeeded.
+        for read_blocks in [true, false] {
+            let selected = witness(false);
+            let session = BtPairSession::new(selected.mac.clone(), "Synthetic pair".into());
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let mut entered = Some(entered);
+            let calls = Cell::new(0);
+            struct PairDrop<'a>(&'a Cell<bool>);
+            impl Drop for PairDrop<'_> { fn drop(&mut self) { self.0.set(true); } }
+            let pair_dropped = Cell::new(false);
+            let wait = wait_pair_outcome(session.as_ref(), async {
+                let _drop = PairDrop(&pair_dropped);
+                pending().await
+            }, || {
+                calls.set(calls.get() + 1);
+                let entered = entered.take();
+                async move {
+                    if let Some(entered) = entered { entered.send(()).unwrap(); }
+                    if read_blocks { pending::<Result<bool, BtNativeFailure>>().await }
+                    else { Ok(false) }
+                }
+            });
+            let cancel = async {
+                started.await.unwrap();
+                session.cancel();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_millis(250), async {
+                tokio::join!(wait, cancel)
+            }).await.expect("Pair must wake without waiting 300ms/1s");
+            assert_eq!(result, Err(Cancelled));
+            assert_eq!(calls.get(), 1);
+            assert!(pair_dropped.get(), "outstanding Pair wait must be dropped");
+            assert_eq!(session.failure(), Some(Cancelled));
+            assert!(!session.target_retired());
+        }
+        let selected = witness(false);
+        let session = BtPairSession::new(selected.mac.clone(), "Already cancelled".into());
+        session.cancel();
+        let polled = Cell::new(false);
+        assert_eq!(wait_pair_outcome(session.as_ref(), async {
+            polled.set(true);
+            Ok(())
+        }, || ready(Ok(false))).await, Err(Cancelled));
+        assert!(!polled.get(), "terminal wins over ready Pair reply");
+    }
+
+    #[tokio::test]
+    async fn w53_bt_pair_cancel_preflight_classifies_without_reviving_or_retargeting() {
+        use BtNativeFailure::*;
+        let mut expected = witness(false);
+        expected.paired = false;
+        for reason in [TimedOut, Failed, Cancelled, PermissionDenied,
+            classify_bt_error_name("org.freedesktop.DBus.Error.UnknownObject"), DaemonNotRunning] {
+            let session = BtPairSession::new(expected.mac.clone(), "Synthetic cancelled pair".into());
+            session.cancel();
+            let mut dispatch = PairDispatch::default();
+            dispatch.begin();
+            assert!(!claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+                ready(Err(reason))).await, "read failure is never authority");
+            assert!(!dispatch.outstanding);
+            assert_eq!(session.failure(), Some(Cancelled));
+            assert_eq!(session.target_retired(), matches!(reason, TargetChanged | DaemonNotRunning));
+        }
+        let session = BtPairSession::new(expected.mac.clone(), "Synthetic preflight timeout".into());
+        session.cancel();
+        let mut dispatch = PairDispatch::default();
+        dispatch.begin();
+        assert!(!claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+            std::future::pending()).await, "actual preflight timer must be fail-closed");
+        assert!(!dispatch.outstanding);
+        assert_eq!(session.failure(), Some(Cancelled));
+        assert!(!session.target_retired());
+
+        for reason in [TimedOut, Failed, Cancelled, TargetChanged] {
+            let session = BtPairSession::new(expected.mac.clone(), "Synthetic live poll".into());
+            assert_eq!(wait_pair_outcome(session.as_ref(), std::future::pending(),
+                || ready(Err(reason))).await, Err(reason));
+            assert_eq!(session.failure(), Some(reason));
+            assert_eq!(session.target_retired(), reason == TargetChanged);
+        }
+        let session = BtPairSession::new(expected.mac.clone(), "Synthetic known target".into());
+        session.cancel();
+        let mut dispatch = PairDispatch::default();
+        dispatch.begin();
+        assert!(claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+            ready(Ok(expected.clone()))).await);
+        assert!(!claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+            ready(Ok(expected.clone()))).await, "only one outstanding Pair");
+        assert_eq!(session.failure(), Some(Cancelled));
+        assert!(!session.target_retired());
+
+        let mut twin = expected.clone();
+        twin.owner = ":1.8".into();
+        let mut dispatch = PairDispatch::default();
+        dispatch.begin();
+        // Real owner loss is handled by the outer scope monitor before any
+        // replacement read can reauthorize a write.
+        let loss = ends_bt_device_scope(&expected, "/org/bluez/hci0",
+            BtDeviceScopeEvent::OwnerChanged { service: "org.bluez", current: &twin.owner });
+        assert!(while_bt_device_scope(async { assert!(loss); },
+            claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+                ready(Ok(twin.clone())))).await.is_none());
+        session.retire_target();
+        assert!(session.target_retired());
+        assert_eq!(session.failure(), Some(Cancelled));
+        assert!(!claim_pair_cancel(&mut dispatch, &expected, session.as_ref(),
+            ready(Ok(expected.clone()))).await);
+    }
+
     #[test]
     fn m26a_pair_post_readback_does_not_revive_terminal_session() {
         use BtNativeFailure::*;
@@ -1862,7 +1976,7 @@ impl BtPairSession {
 
     // Pair starts from an ordinarily disconnected device. A witnessed falling
     // edge (or loss of this specific BlueZ object) invalidates its UI and waiter.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     fn observe_connection(&self, connected: Option<bool>) {
         self.locked().record_connection(connected);
     }
@@ -1945,7 +2059,7 @@ impl BtPairSession {
     }
 }
 
-// The operation may be an outstanding Connect RPC or its exact readback.
+// The operation may be an outstanding Pair or Connect RPC or its exact readback.
 // Cancel drops that wait immediately; it is not authority to send Disconnect.
 #[cfg(any(test, target_os = "linux"))]
 async fn while_live_pair<T>(pair: Option<&BtPairSession>,
@@ -1959,6 +2073,57 @@ async fn while_live_pair<T>(pair: Option<&BtPairSession>,
             result
         }
     }
+}
+
+// Pair waits for its own terminal publication even while the Connected read or
+// polling interval is pending. The outer device-scope monitor remains independent.
+#[cfg(any(test, target_os = "linux"))]
+async fn wait_pair_outcome<F, R>(
+    session: &BtPairSession,
+    pair: impl std::future::Future<Output = Result<(), BtNativeFailure>>,
+    mut read_connected: F,
+) -> Result<(), BtNativeFailure>
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = Result<bool, BtNativeFailure>>,
+{
+    while_live_pair(Some(session), async {
+        let poll_connection = async {
+            loop {
+                session.accept_live_sample(None, Instant::now())?;
+                let read = tokio::time::timeout(Duration::from_secs(1), read_connected())
+                    .await.unwrap_or(Err(BtNativeFailure::TimedOut));
+                session.accept_live_sample(None, Instant::now())?;
+                let connected = read.map_err(|reason| session.record_native_error(reason))?;
+                session.accept_live_sample(Some(connected), Instant::now())?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = pair => result,
+            result = poll_connection => result,
+            _ = tokio::time::sleep(Duration::from_secs(35)) => Err(BtNativeFailure::TimedOut),
+        }
+    }).await
+}
+
+// A terminal session cannot use require_live_action_target. Recheck the exact
+// object without granting write authority on error or retiring it on a transient
+// read failure. A real lifecycle loss still retires the parked focus.
+#[cfg(any(test, target_os = "linux"))]
+async fn claim_pair_cancel(
+    dispatch: &mut PairDispatch,
+    expected: &BtDeviceWitness,
+    session: &BtPairSession,
+    read_target: impl std::future::Future<Output = Result<BtDeviceWitness, BtNativeFailure>>,
+) -> bool {
+    if !dispatch.outstanding || session.target_retired() { return false; }
+    let current = tokio::time::timeout(Duration::from_secs(1), read_target)
+        .await.unwrap_or(Err(BtNativeFailure::TimedOut))
+        .map_err(|reason| session.record_native_error(reason)).ok();
+    let claimed = dispatch.claim_cancel(expected, current.as_ref());
+    claimed && !session.target_retired()
 }
 
 /// Cancellation belongs to this outstanding Pair, not just to its Device1 path.
@@ -2820,9 +2985,9 @@ pub(crate) mod native {
         let device = device_path(&hci_path(name)?, &session.mac)?;
         // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
         let bus = Connection::system().await.map_err(|e| native_failure(&e))
-            .inspect_err(|reason| session.retire_target_with(*reason))?;
+            .map_err(|reason| session.record_native_error(reason))?;
         let owner = bluez_owner_typed(&bus).await
-            .inspect_err(|reason| session.retire_target_with(*reason))?;
+            .map_err(|reason| session.record_native_error(reason))?;
         if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
             session.retire_target();
             return Err(BtNativeFailure::TargetChanged);
@@ -2830,9 +2995,9 @@ pub(crate) mod native {
         // Do not keep the dedicated Agent1 sender's object server alive through
         // the session it serves. Its scope watcher has a separate read-only sender.
         let watch_bus = Connection::system().await.map_err(|e| native_failure(&e))
-            .inspect_err(|reason| session.retire_target_with(*reason))?;
+            .map_err(|reason| session.record_native_error(reason))?;
         let mut scope = DeviceScopeMonitor::arm(&watch_bus, name, expected).await
-            .inspect_err(|reason| session.retire_target_with(*reason))?;
+            .map_err(|reason| session.record_native_error(reason))?;
         let notifier = ctx.clone();
         let result = while_bt_device_scope(scope.lost(expected), async {
             require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
@@ -2855,39 +3020,27 @@ pub(crate) mod native {
                 if !session.finish_pair() { return Err(session.failure().unwrap_or(BtNativeFailure::Failed)); }
                 Ok(())
             };
-            let canceled = async {
-                while session.active() {
-                    // Bound to the unique daemon owner and selected hci0 Device1;
-                    // never infer disconnection from another device or touch Wi-Fi.
-                    let read = async {
-                        let r = bus.call_method(Some(owner.as_str()), device.as_str(), Some(PROPS),
-                            "Get", &(DEVICE, "Connected")).await.map_err(|e| native_failure(&e))?;
-                        let v: OwnedValue = r.body().deserialize().map_err(|_| BtNativeFailure::Failed)?;
-                        bool::try_from(&v).map_err(|_| BtNativeFailure::Failed)
-                    };
-                    match tokio::time::timeout(Duration::from_secs(1), read).await {
-                        Ok(Ok(connected)) => session.observe_connection(Some(connected)),
-                        Ok(Err(reason)) => session.retire_target_with(reason),
-                        Err(_) => session.retire_target_with(BtNativeFailure::TimedOut),
-                    }
-                    if !session.active() { break; }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-            };
-            let result = tokio::select! {
-                r = pair => r,
-                _ = canceled => Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)),
-                _ = tokio::time::sleep(Duration::from_secs(35)) => Err(session.failure().unwrap_or(BtNativeFailure::TimedOut)),
-            };
-            if let Err(reason) = result {
-                session.fail_with(reason);
-                if dispatch.outstanding {
-                    let current = tokio::time::timeout(Duration::from_secs(1),
-                        require_action_target(&bus, name, expected, false, Some(session.as_ref())))
-                        .await.ok().and_then(Result::ok);
-                    if dispatch.claim_cancel(expected, current.as_ref()) {
-                        let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()),
-                            device.as_str(), Some(DEVICE), "CancelPairing", &())).await;
+            // The same exact-owner, exact-device read remains in use; only
+            // the wait is interruptible by the owning session's terminal event.
+            let (pair_bus, pair_owner, pair_device) = (&bus, owner.as_str(), device.as_str());
+            let mut result = wait_pair_outcome(session.as_ref(), pair, move || async move {
+                let r = pair_bus.call_method(Some(pair_owner), pair_device, Some(PROPS),
+                    "Get", &(DEVICE, "Connected")).await.map_err(|e| native_failure(&e))?;
+                let v: OwnedValue = r.body().deserialize().map_err(|_| BtNativeFailure::Failed)?;
+                bool::try_from(&v).map_err(|_| BtNativeFailure::Failed)
+            }).await;
+            if let Err(reason) = &mut result {
+                *reason = session.record_native_error(*reason);
+                if claim_pair_cancel(&mut dispatch, expected, session.as_ref(),
+                    require_device(&bus, name, expected, false)).await {
+                    // A disappearing object at the actual cancel call also
+                    // retires its focus; a failed/late cancellation never does.
+                    let cancelled = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()),
+                        device.as_str(), Some(DEVICE), "CancelPairing", &())).await;
+                    match cancelled {
+                        Ok(Err(error)) => { session.record_native_error(native_failure(&error)); }
+                        Err(_) => { session.record_native_error(BtNativeFailure::TimedOut); }
+                        Ok(Ok(_)) => {}
                     }
                 }
             }
@@ -2928,8 +3081,8 @@ pub(crate) mod native {
 
     async fn require_action_target(bus: &Connection, name: &str, expected: &BtDeviceWitness,
         exact_state: bool, pair: Option<&BtPairSession>) -> Result<BtDeviceWitness, BtNativeFailure> {
-        require_device(bus, name, expected, exact_state).await.inspect_err(|reason| {
-            if let Some(session) = pair { session.retire_target_with(*reason); }
+        require_device(bus, name, expected, exact_state).await.map_err(|reason| {
+            pair.map_or(reason, |session| session.record_native_error(reason))
         })
     }
 
