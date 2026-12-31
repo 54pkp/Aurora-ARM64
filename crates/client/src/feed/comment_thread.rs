@@ -230,9 +230,12 @@ pub struct FriendThreadCursor {
     total: i32,
     start: i32,
     overlap: u64,
-    overlap_was_visible: bool,
+    // Only an already published boundary may carry a content witness.
+    // Hidden/deleted rows use their raw ID for paging, never their text.
+    overlap_comment: Option<FriendThreadComment>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct FriendThreadComment {
     pub id: u64,
     pub author: SteamId,
@@ -443,6 +446,21 @@ async fn cm_read_with_timeout<Req: Message, Resp: Message + Default>(
     decode_reply(packet)
 }
 
+fn checked_visible_comment(id: u64, row: WireComment) -> Result<FriendThreadComment, Failure> {
+    let text: String = row.text.ok_or(Failure::Unverified)?.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(MAX_TEXT_CHARS).collect();
+    if text.trim().is_empty() {
+        return Err(Failure::Unverified);
+    }
+    Ok(FriendThreadComment {
+        id,
+        author: row.author.filter(|id| individual(*id)).ok_or(Failure::Unverified)?,
+        timestamp: row.timestamp.filter(|t| *t != 0).ok_or(Failure::Unverified)?,
+        text,
+    })
+}
+
 fn checked_page(
     target: &FriendStatusThread, cursor: Option<&FriendThreadCursor>, body: WirePage,
 ) -> Result<FriendThreadPage, Failure> {
@@ -469,7 +487,7 @@ fn checked_page(
         || actual_start < 0 || end > total || raw_len > PAGE_SIZE
         || (count != raw_len && count != PAGE_SIZE)
         || (count == PAGE_SIZE && raw_len != (total - actual_start).min(PAGE_SIZE))
-        || (raw_len == 0 && end < total)
+        || (raw_len == 0 && end < total && cursor.is_none())
     {
         return Err(Failure::Unverified);
     }
@@ -478,7 +496,6 @@ fn checked_page(
         .filter(|(upvoted, upvotes)| !upvoted || *upvotes > 0)
         .map(|(upvoted, upvotes)| FriendThreadRating { upvoted, upvotes });
     let action_state = (body.can_post, rating);
-    let overlap = if cursor.is_some() { 1 } else { 0 };
     if cursor.is_some() && raw_len <= 1 {
         return Err(Failure::PageChanged);
     }
@@ -486,43 +503,41 @@ fn checked_page(
     let mut comments = Vec::with_capacity(body.comments.len());
     let mut last = None;
     for (index, row) in body.comments.into_iter().enumerate() {
-        let id = row.id.filter(|id| *id != 0 && keys.insert(*id)).ok_or(Failure::Unverified)?;
+        let prior = cursor.filter(|_| index == 0);
+        let id = row.id.filter(|id| *id != 0 && keys.insert(*id)).ok_or(
+            if prior.is_some() { Failure::PageChanged } else { Failure::Unverified },
+        )?;
         let visible = ![row.hidden, row.hidden_by_user, row.deleted].contains(&Some(true));
-        last = Some((id, visible));
-        if index < overlap {
-            // A previously published row is not safe to retain if its
-            // overlap now proves it hidden or deleted. Restart the reader
-            // instead of silently appending to that old projection.
-            if cursor.is_none_or(|prior| id != prior.overlap || (prior.overlap_was_visible && !visible)) {
+        last = Some(id);
+        if let Some(prior) = prior {
+            if id != prior.overlap {
                 return Err(Failure::PageChanged);
             }
+            // A previously published row stays valid only with the same
+            // visible, normalized content. PageChanged clears stale rows and
+            // links and lets the reader request a new first page.
+            if let Some(old) = &prior.overlap_comment {
+                if !visible || checked_visible_comment(id, row).as_ref().ok() != Some(old) {
+                    return Err(Failure::PageChanged);
+                }
+            }
+            // An overlap filtered before stays excluded, even if now visible.
             continue;
         }
         // Do not decode a privileged projection back into the renderer.
-        if !visible {
-            continue;
+        if visible {
+            comments.push(checked_visible_comment(id, row)?);
         }
-        let text: String = row.text.ok_or(Failure::Unverified)?.chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .take(MAX_TEXT_CHARS).collect();
-        if text.trim().is_empty() {
-            return Err(Failure::Unverified);
-        }
-        comments.push(FriendThreadComment {
-            id,
-            author: row.author.filter(|id| individual(*id)).ok_or(Failure::Unverified)?,
-            timestamp: row.timestamp.filter(|t| *t != 0).ok_or(Failure::Unverified)?,
-            text,
-        });
     }
     let next = if end < total {
         let start = end.checked_sub(1).ok_or(Failure::Unverified)?;
         if cursor.is_some_and(|prior| start <= prior.start) {
             return Err(Failure::PageChanged);
         }
-        let (overlap, overlap_was_visible) = last.ok_or(Failure::Unverified)?;
+        let overlap = last.ok_or(Failure::Unverified)?;
+        let overlap_comment = comments.last().filter(|comment| comment.id == overlap).cloned();
         Some(FriendThreadCursor {
-            owner: target.clone(), thread_id, total, start, overlap, overlap_was_visible,
+            owner: target.clone(), thread_id, total, start, overlap, overlap_comment,
         })
     } else {
         None
@@ -819,7 +834,13 @@ mod tests {
         let later = checked_page(&exact, Some(&next), page(15, 18, vec![row(16), row(17), row(18)])).unwrap();
         assert_eq!(later.comments.iter().map(|row| row.id).collect::<Vec<_>>(), vec![17, 18]);
         assert!(later.next.is_none());
+        // A previously filtered boundary contributes only a raw ID: no
+        // parse, promotion or rejection based on its unpublished payload.
+        let unproven = WireComment { text: None, author: None, timestamp: None, ..row(16) };
+        let later = checked_page(&exact, Some(&next), page(15, 18, vec![unproven, row(17), row(18)])).unwrap();
+        assert_eq!(later.comments.iter().map(|row| row.id).collect::<Vec<_>>(), vec![17, 18]);
         for changed in [
+            page(15, 18, vec![]),
             page(15, 18, vec![row(99), row(17), row(18)]),
             page(15, 19, vec![row(16), row(17), row(18), row(19)]),
             WirePage { thread_id: Some(56), ..page(15, 18, vec![row(16), row(17), row(18)]) },
@@ -838,11 +859,42 @@ mod tests {
             WireComment { hidden: Some(true), ..row(16) },
             WireComment { hidden_by_user: Some(true), ..row(16) },
             WireComment { deleted: Some(true), ..row(16) },
+            WireComment { id: None, ..row(16) },
         ] {
             let res = checked_page(&exact, Some(&cursor), page(15, 18, vec![revoked, row(17), row(18)]));
             assert!(matches!(res, Err(Failure::PageChanged)));
         }
         assert!(checked_page(&exact, Some(&cursor), page(15, 18, vec![row(16), row(17), row(18)])).is_ok());
+    }
+
+    #[test]
+    fn w53_friend_thread_older_page_rejects_edited_boundary_content() {
+        let exact = target();
+        let link = "https://steamcommunity.com/profiles/76561197960265750/status/102";
+        let original = WireComment { text: Some(format!("original {link}")), ..row(16) };
+        let first = checked_page(&exact, None, page(0, 18, (1..16).map(row)
+            .chain(std::iter::once(original.clone())).collect())).unwrap();
+        assert!(first.comments.last().unwrap().text.contains(link));
+        let cursor = first.next.unwrap();
+        let read = |boundary| checked_page(&exact, Some(&cursor), page(15, 18, vec![boundary, row(17), row(18)]));
+        for changed in [
+            WireComment { text: Some(format!("edited {link}")), ..original.clone() },
+            WireComment { text: Some(format!("original {link}3")), ..original.clone() },
+            WireComment { text: Some("original without link".into()), ..original.clone() },
+            WireComment { text: Some("\n\t".into()), ..original.clone() },
+            WireComment { text: None, ..original.clone() },
+            WireComment { author: Some(viewer()), ..original.clone() },
+            WireComment { author: None, ..original.clone() },
+            WireComment { timestamp: Some(11), ..original.clone() },
+            WireComment { timestamp: Some(0), ..original.clone() },
+        ] {
+            assert!(matches!(read(changed), Err(Failure::PageChanged)));
+        }
+        let equivalent = WireComment { text: Some(format!("original\u{7} {link}")), ..original.clone() };
+        for same in [original, equivalent] {
+            let page = read(same).unwrap();
+            assert_eq!(page.comments.iter().map(|row| row.id).collect::<Vec<_>>(), vec![17, 18]);
+        }
     }
 
     #[tokio::test]
@@ -921,7 +973,7 @@ mod tests {
         assert!(matches!(read_scoped(&exact, None, || true, wrong_post, &thread).await, Err(Failure::Unverified)));
         let mut other = exact.clone();
         other.view.reader_visit += 1;
-        let cursor = FriendThreadCursor { owner: other, thread_id: 55, start: 15, total: 18, overlap: 16, overlap_was_visible: true };
+        let cursor = FriendThreadCursor { owner: other, thread_id: 55, start: 15, total: 18, overlap: 16, overlap_comment: None };
         let precluded = |_: CPlayerGetPostedStatusRequest| -> std::future::Ready<Result<CPlayerGetPostedStatusResponse, Failure>> {
             panic!("retired cursor must not send a status request")
         };
