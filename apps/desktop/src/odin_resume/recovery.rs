@@ -156,6 +156,7 @@ impl PreSleepActivity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreSleepSnapshot {
     pub activity: PreSleepActivity,
+    playing_revision: u64,
     pub bigpicture_active: bool,
     pub launcher_hidden: bool,
     pub was_online: bool,
@@ -163,36 +164,15 @@ pub(crate) struct PreSleepSnapshot {
 }
 
 impl PreSleepSnapshot {
-    pub(crate) fn capture(
-        playing_app: Option<AppId>,
-        shortcut_running: bool,
-        shortcut_profile: Option<AppId>,
-        bigpicture_active: bool,
-        launcher_hidden: bool,
-        was_online: bool,
-        wants_offline: bool,
-    ) -> Self {
-        let activity = if let Some(app_id) = playing_app.filter(|&id| id != 0) {
-            PreSleepActivity::GameRunning {
-                app_id: Some(app_id),
-                shortcut: false,
-            }
-        } else if shortcut_running {
-            PreSleepActivity::GameRunning {
-                app_id: shortcut_profile.filter(|&id| id != 0),
-                shortcut: true,
-            }
-        } else if bigpicture_active {
-            PreSleepActivity::BigPictureUi
+    /// A native start creates a new revision even if the app ID is reused.
+    /// A genuine stop advances once. If a whole stop/start/stop batch drained
+    /// before we saw it, the idle launcher is not evidence of *our* game exit.
+    fn superseded_by(self, live: Self) -> bool {
+        let PreSleepActivity::GameRunning { shortcut, .. } = self.activity else { return false };
+        if matches!(live.activity, PreSleepActivity::GameRunning { .. }) {
+            self.activity != live.activity || (!shortcut && self.playing_revision != live.playing_revision)
         } else {
-            PreSleepActivity::DesktopUi
-        };
-        Self {
-            activity,
-            bigpicture_active,
-            launcher_hidden,
-            was_online,
-            wants_offline,
+            !shortcut && live.playing_revision != self.playing_revision.wrapping_add(1)
         }
     }
 }
@@ -201,6 +181,7 @@ impl PreSleepSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CurrentState {
     pub playing_app: Option<AppId>,
+    pub playing_revision: u64,
     pub shortcut_running: bool,
     pub shortcut_profile: Option<AppId>,
     pub bigpicture_active: bool,
@@ -217,15 +198,26 @@ impl CurrentState {
     }
 
     pub(crate) fn as_snapshot(self) -> PreSleepSnapshot {
-        PreSleepSnapshot::capture(
-            self.playing_app,
-            self.shortcut_running,
-            self.shortcut_profile,
-            self.bigpicture_active,
-            self.launcher_hidden,
-            self.is_online || self.is_reconnecting,
-            self.wants_offline,
-        )
+        let activity = if let Some(app_id) = self.playing_app.filter(|&id| id != 0) {
+            PreSleepActivity::GameRunning { app_id: Some(app_id), shortcut: false }
+        } else if self.shortcut_running {
+            PreSleepActivity::GameRunning {
+                app_id: self.shortcut_profile.filter(|&id| id != 0),
+                shortcut: true,
+            }
+        } else if self.bigpicture_active {
+            PreSleepActivity::BigPictureUi
+        } else {
+            PreSleepActivity::DesktopUi
+        };
+        PreSleepSnapshot {
+            activity,
+            playing_revision: self.playing_revision,
+            bigpicture_active: self.bigpicture_active,
+            launcher_hidden: self.launcher_hidden,
+            was_online: self.is_online || self.is_reconnecting,
+            wants_offline: self.wants_offline,
+        }
     }
 }
 
@@ -374,8 +366,8 @@ pub(crate) enum PadTransport {
     #[cfg(test)]
     InputPlumber,
     Usb,
-    #[cfg(test)]
     Bluetooth,
+    Unknown,
 }
 
 /// One controller observed during post-wake re-enumeration.
@@ -384,6 +376,23 @@ pub(crate) struct PadDeviceSnapshot {
     pub device_id: String,
     pub transport: PadTransport,
     pub connected: bool,
+}
+
+/// Take the last observed hardware inventory as-is: neither count nor
+/// enumeration order proves a controller's identity or transport.
+pub(crate) fn pad_snapshots_from_identities(
+    identities: impl IntoIterator<Item = client::pads::ConnectedPadIdentity>,
+) -> Vec<PadDeviceSnapshot> {
+    use client::pads::WakePadTransport;
+    identities.into_iter().filter(|pad| !pad.device_id.trim().is_empty()).map(|pad| {
+        let transport = match pad.transport {
+            WakePadTransport::BuiltIn => PadTransport::BuiltIn,
+            WakePadTransport::Usb => PadTransport::Usb,
+            WakePadTransport::Bluetooth => PadTransport::Bluetooth,
+            WakePadTransport::Unknown => PadTransport::Unknown,
+        };
+        PadDeviceSnapshot { device_id: pad.device_id, transport, connected: true }
+    }).collect()
 }
 
 /// Deterministic slot binding preserved across suspend/wake reconnection.
@@ -452,6 +461,7 @@ pub(crate) struct WakeEffects {
     pub restore_bigpicture_focus: bool,
     pub reconnect_grace_started: bool,
     pub overtook_prepare: bool,
+    pub needs_neutral_pad_flush: bool,
 }
 
 /// Emitted when a game that was still reported alive right at wake exits
@@ -1997,9 +2007,7 @@ impl Recovery {
     /// pair, wake reconciliation still knows whether a game was running.
     pub(crate) fn observe_awake(&mut self, snapshot: PreSleepSnapshot) {
         // A replacement is not the pre-sleep game exiting during thaw.
-        if matches!(snapshot.activity, PreSleepActivity::GameRunning { .. })
-            && self.pending_reconcile.is_some_and(|p| p.snapshot.activity != snapshot.activity)
-        {
+        if self.pending_reconcile.is_some_and(|p| p.snapshot.superseded_by(snapshot)) {
             self.pending_reconcile = None;
         }
         if let Some(pending) = self.pending_reconcile.as_mut() {
@@ -2009,7 +2017,8 @@ impl Recovery {
         }
         if self.phase != Phase::Sleeping && self.pending_reconcile.is_none() {
             self.last_awake = Some(snapshot);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            // Synthetic recovery tests must not queue panel hardware work on ARM either.
+            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
             panel_refresh::reconcile_active_game_refresh_background(snapshot.activity.app_id());
         }
     }
@@ -2076,7 +2085,8 @@ impl Recovery {
             self.last_wake_at = None;
         }
         self.controller.clear_for_sleep_entry();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        // The production sampler reads sysfs. Unit tests use only captured data.
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
         capture_pre_sleep_effects_snapshot();
         SleepEffects {
             snapshot: current,
@@ -2123,7 +2133,12 @@ impl Recovery {
         if self.pre_sleep.is_none() {
             self.last_awake = Some(current.as_snapshot());
         }
-        self.finish_wake(now, current, false)
+        // Even a remembered prepare does not prove that input stayed quiet
+        // through a monitor gap. Retire physical controls before reprobe.
+        WakeEffects {
+            needs_neutral_pad_flush: true,
+            ..self.finish_wake(now, current, false)
+        }
     }
 
     /// Handle `Action::MonitorLost`. Never leaves popups paused indefinitely,
@@ -2158,8 +2173,8 @@ impl Recovery {
         {
             self.last_wake_at = Some(now);
         }
-        self.controller
-            .clear_for_wake_boundary(overtook_prepare || !had_prepare);
+        let needs_neutral_pad_flush = overtook_prepare || !had_prepare;
+        self.controller.clear_for_wake_boundary(needs_neutral_pad_flush);
 
         let snapshot = self
             .pre_sleep
@@ -2171,8 +2186,8 @@ impl Recovery {
         let (reconciliation, pad_refresh, restore_bigpicture_focus) = match snapshot.activity {
             PreSleepActivity::GameRunning { app_id, .. } => {
                 let live = current.as_snapshot();
-                if game_running_now && live.activity != snapshot.activity {
-                    // Another game owns input/focus. Don't queue the old game's exit.
+                if snapshot.superseded_by(live) {
+                    // Another instance ran (possibly already stopped). Never replay the old exit.
                     self.pending_reconcile = None;
                     self.last_awake = Some(live);
                     (GameReconciliation::GameReplaced { app_id: live.activity.app_id() },
@@ -2274,13 +2289,14 @@ impl Recovery {
             restore_bigpicture_focus,
             reconnect_grace_started: want_reconnect_grace,
             overtook_prepare,
+            needs_neutral_pad_flush,
         }
     }
 
-    fn retire_exited_game_last_awake(&mut self, pending: PendingReconcile) {
+    fn retire_exited_game_last_awake(&mut self, pending: PendingReconcile, playing_revision: u64) {
         if self
             .last_awake
-            .is_some_and(|s| s.activity == pending.snapshot.activity)
+            .is_some_and(|s| s.activity == pending.snapshot.activity && !pending.snapshot.superseded_by(s))
         {
             self.last_awake = Some(PreSleepSnapshot {
                 activity: if pending.restore_bigpicture_focus {
@@ -2290,6 +2306,7 @@ impl Recovery {
                 },
                 bigpicture_active: pending.restore_bigpicture_focus,
                 launcher_hidden: false,
+                playing_revision,
                 was_online: pending.snapshot.was_online,
                 wants_offline: pending.snapshot.wants_offline,
             });
@@ -2300,24 +2317,30 @@ impl Recovery {
     pub(crate) fn tick_game_reconciliation(
         &mut self,
         now: Instant,
-        current_game_running: bool,
-        demo: bool,
+        current: CurrentState,
     ) -> Option<DelayedGameExit> {
         let pending = self.pending_reconcile?;
+        let live = current.as_snapshot();
+        if pending.snapshot.superseded_by(live) {
+            self.pending_reconcile = None;
+            self.last_awake = Some(live);
+            return None;
+        }
+        let current_game_running = current.game_running();
         if now > pending.deadline {
             self.pending_reconcile = None;
             if !current_game_running {
-                self.retire_exited_game_last_awake(pending);
+                self.retire_exited_game_last_awake(pending, current.playing_revision);
             }
             return None;
         }
         if !current_game_running {
             self.pending_reconcile = None;
-            self.retire_exited_game_last_awake(pending);
+            self.retire_exited_game_last_awake(pending, current.playing_revision);
             return Some(DelayedGameExit {
                 app_id: pending.snapshot.activity.app_id(),
                 restore_bigpicture_focus: pending.restore_bigpicture_focus,
-                pad_refresh: if demo {
+                pad_refresh: if current.demo {
                     PadRefreshAction::None
                 } else {
                     PadRefreshAction::FullRescan
@@ -2520,6 +2543,7 @@ mod tests {
     fn big_picture_state(playing: Option<AppId>, online: bool) -> CurrentState {
         CurrentState {
             playing_app: playing,
+            playing_revision: if playing.is_some() { 1 } else { 2 },
             shortcut_running: false,
             shortcut_profile: None,
             bigpicture_active: true,
@@ -2656,7 +2680,7 @@ mod tests {
         let mut recovery = Recovery::default();
         assert!(!recovery.network_popups_paused());
 
-        let game_snap = PreSleepSnapshot::capture(Some(1145360), false, None, true, true, true, false);
+        let game_snap = big_picture_state(Some(1145360), true).as_snapshot();
         assert_eq!(
             game_snap.activity,
             PreSleepActivity::GameRunning {
@@ -2682,7 +2706,10 @@ mod tests {
         assert!(!recovery.should_suppress_network_error("Access denied (saved login may have been revoked)"));
         assert!(!recovery.should_suppress_network_error("Close the game before moving it."));
 
-        let shortcut_snap = PreSleepSnapshot::capture(None, true, Some(99), true, true, true, false);
+        let shortcut_snap = CurrentState {
+            shortcut_running: true, shortcut_profile: Some(99), launcher_hidden: true,
+            ..big_picture_state(None, true)
+        }.as_snapshot();
         assert_eq!(
             shortcut_snap.activity,
             PreSleepActivity::GameRunning {
@@ -2691,10 +2718,12 @@ mod tests {
             }
         );
 
-        let bp_snap = PreSleepSnapshot::capture(None, false, None, true, false, true, false);
+        let bp_snap = big_picture_state(None, true).as_snapshot();
         assert_eq!(bp_snap.activity, PreSleepActivity::BigPictureUi);
 
-        let desktop_snap = PreSleepSnapshot::capture(None, false, None, false, false, true, false);
+        let desktop_snap = CurrentState {
+            bigpicture_active: false, ..big_picture_state(None, true)
+        }.as_snapshot();
         assert_eq!(desktop_snap.activity, PreSleepActivity::DesktopUi);
     }
 
@@ -2721,12 +2750,12 @@ mod tests {
         // Stays alive past the reconciliation window -> no focus steal, no delayed exit.
         assert!(
             recovery
-                .tick_game_reconciliation(now + Duration::from_secs(1), true, false)
+                .tick_game_reconciliation(now + Duration::from_secs(1), before)
                 .is_none()
         );
         assert!(
             recovery
-                .tick_game_reconciliation(now + GAME_RECONCILE_WINDOW, true, false)
+                .tick_game_reconciliation(now + GAME_RECONCILE_WINDOW, before)
                 .is_none()
         );
         assert!(recovery.next_reconcile_wait(now + GAME_RECONCILE_WINDOW).is_none());
@@ -2737,6 +2766,7 @@ mod tests {
         let t = Instant::now();
         let old = big_picture_state(Some(620), true);
         let new = big_picture_state(Some(730), true);
+        let home = big_picture_state(None, true);
         let mut r = Recovery::default();
         r.on_prepare_for_sleep(old.as_snapshot());
         let wake = r.on_wake(t, new, false);
@@ -2747,10 +2777,113 @@ mod tests {
         r.on_prepare_for_sleep(old.as_snapshot());
         r.on_wake(t, old, false);
         r.observe_awake(new.as_snapshot());
-        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+        assert!(r.tick_game_reconciliation(t, home).is_none());
+
+        // Same app, new native start between two awake frames.
         r.on_prepare_for_sleep(old.as_snapshot());
         r.on_wake(t, old, false);
-        assert!(r.tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(1), false, false).is_none());
+        let replacement = CurrentState { playing_revision: 3, ..old };
+        r.observe_awake(replacement.as_snapshot());
+        assert!(r.next_reconcile_wait(t).is_none());
+        let stopped_replacement = CurrentState { playing_revision: 4, ..home };
+        assert!(r.tick_game_reconciliation(t, stopped_replacement).is_none());
+        r.on_prepare_for_sleep(old.as_snapshot());
+        r.on_wake(t, old, false);
+        assert!(r.tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(1), home).is_none());
+    }
+
+    #[test]
+    fn m29h_same_app_new_revision_is_replaced_on_wake() {
+        let t = Instant::now();
+        let mut recovery = Recovery::default();
+        let first = CurrentState { playing_revision: 41, ..big_picture_state(Some(620), true) };
+        let next = CurrentState { playing_revision: 43, ..first };
+        let home = big_picture_state(None, true);
+        let stopped_next = CurrentState { playing_revision: 44, ..home };
+        recovery.on_prepare_for_sleep(first.as_snapshot());
+        let wake = recovery.on_wake(t, next, false);
+        assert_eq!(wake.reconciliation, GameReconciliation::GameReplaced { app_id: Some(620) });
+        assert_eq!(wake.pad_refresh, PadRefreshAction::LiveResyncOnly);
+        assert!(!wake.restore_bigpicture_focus);
+        assert!(recovery.next_reconcile_wait(t).is_none());
+        assert!(recovery.tick_game_reconciliation(t + Duration::from_millis(50), stopped_next).is_none());
+
+        // Even if the replacement started AND stopped within one drained
+        // batch, its exit is not a delayed focus restore/FullRescan for R1.
+        recovery.on_prepare_for_sleep(first.as_snapshot());
+        recovery.on_wake(t, first, false);
+        assert!(recovery.tick_game_reconciliation(t, stopped_next).is_none());
+        assert!(recovery.next_reconcile_wait(t).is_none());
+
+        // A single stop of the same instance still restores, exactly once.
+        recovery.on_prepare_for_sleep(first.as_snapshot());
+        recovery.on_wake(t, first, false);
+        let stopped_first = CurrentState { playing_revision: 42, ..home };
+        let exit = recovery.tick_game_reconciliation(t, stopped_first).unwrap();
+        assert!(exit.restore_bigpicture_focus);
+        assert_eq!(exit.pad_refresh, PadRefreshAction::FullRescan);
+        assert!(recovery.tick_game_reconciliation(t, stopped_first).is_none());
+    }
+
+    #[test]
+    fn w53_m31z_pad_snapshots_preserve_real_hardware_ids_and_transports_across_swap() {
+        use client::pads::{ConnectedPadIdentity, WakePadTransport as Bus};
+        let identity = |id: &str, transport| ConnectedPadIdentity {
+            device_id: id.to_owned(), transport,
+        };
+        let built = identity("inputplumber:odin-0", Bus::BuiltIn);
+        let bt = identity("045e:02fd:hw:wireless", Bus::Bluetooth);
+        let usb = identity("054c:09cc:hw:cable", Bus::Usb);
+        let before = pad_snapshots_from_identities([built.clone(), bt.clone()]);
+        let expected = PadRebindReconciler::begin_sleep(&[], &before);
+        assert_eq!(expected[0].transport, PadTransport::BuiltIn);
+        assert_eq!(expected[1].transport, PadTransport::Bluetooth);
+        let now = Instant::now();
+        let mut rebind = PadRebindReconciler::new(now, expected.clone());
+        let swapped = pad_snapshots_from_identities([usb.clone(), built.clone()]);
+        assert_eq!(swapped.len(), before.len());
+        let PadRebindStep::Rebind { refresh, bindings, next_wait } =
+            rebind.step(now, true, false, || swapped) else { panic!("missing Bluetooth pad must not settle") };
+        assert_eq!(refresh, PadRefreshAction::LiveResyncOnly);
+        assert_eq!(bindings[0], expected[0]);
+        assert_eq!((bindings[1].slot, bindings[1].device_id.as_str(), bindings[1].transport),
+            (2, usb.device_id.as_str(), PadTransport::Usb));
+        let settled = rebind.step(now + next_wait, true, false,
+            || pad_snapshots_from_identities([bt, built]));
+        assert_eq!(settled, PadRebindStep::Settled { bindings: expected });
+
+        let lone = pad_snapshots_from_identities([usb.clone(), identity("  ", Bus::BuiltIn)]);
+        assert_eq!(lone, vec![PadDeviceSnapshot {
+            device_id: usb.device_id, transport: PadTransport::Usb, connected: true,
+        }]);
+        let unknown = pad_snapshots_from_identities([identity("linux-event7", Bus::Unknown)]);
+        assert_eq!(unknown[0].transport, PadTransport::Unknown);
+    }
+
+    #[test]
+    fn w53_m31z_wake_effects_request_neutral_flush_on_overtaken_clock_only_and_reconnect() {
+        let now = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let mut recovery = Recovery::default();
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        let ordinary = recovery.on_wake(now, game, false);
+        assert!(!ordinary.needs_neutral_pad_flush);
+        assert_eq!(ordinary.pad_refresh, PadRefreshAction::LiveResyncOnly);
+
+        // Exercise each independent reason, including an observed prepare in
+        // the reconnect/coalesced cases, so !had_prepare cannot mask a miss.
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        assert!(recovery.on_wake(now, game, true).needs_neutral_pad_flush);
+        let clock_only = recovery.on_wake(now, game, false);
+        assert!(!clock_only.overtook_prepare);
+        assert!(clock_only.needs_neutral_pad_flush);
+        assert_eq!(clock_only.pad_refresh, PadRefreshAction::LiveResyncOnly);
+
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        recovery.on_monitor_lost();
+        assert!(recovery.on_reconnected(now, game).needs_neutral_pad_flush);
+        recovery.on_prepare_for_sleep(game.as_snapshot());
+        assert!(!recovery.on_wake(now, game, false).needs_neutral_pad_flush);
     }
 
     #[test]
@@ -2765,7 +2898,7 @@ mod tests {
         assert!(r.next_reconcile_wait(t).is_some());
         r.on_monitor_lost();
         assert!(r.next_reconcile_wait(t).is_none());
-        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+        assert!(r.tick_game_reconciliation(t, desktop).is_none());
         assert!(r.tick_pad_rebind(t, false, false, || panic!("old hotplug probe")).is_none());
         let next = r.on_reconnected(t, desktop);
         assert_eq!(next.reconciliation, GameReconciliation::DesktopActive);
@@ -2777,7 +2910,7 @@ mod tests {
         let next = r.on_reconnected(t, desktop);
         assert_eq!(next.reconciliation, GameReconciliation::DesktopActive);
         assert!(!next.restore_bigpicture_focus);
-        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+        assert!(r.tick_game_reconciliation(t, desktop).is_none());
     }
 
     #[test]
@@ -2796,10 +2929,10 @@ mod tests {
         r.on_wake(t, game, false);
         r.observe_awake(desktop_game.as_snapshot());
         r.observe_awake(game.as_snapshot());
-        let outcome = r.tick_game_reconciliation(t + Duration::from_millis(50), false, false).unwrap();
+        let outcome = r.tick_game_reconciliation(t + Duration::from_millis(50), desktop).unwrap();
         assert_eq!(outcome.app_id, Some(620));
         assert!(!outcome.restore_bigpicture_focus);
-        assert!(!r.tick_game_reconciliation(t + Duration::from_millis(60), false, false).is_some());
+        assert!(!r.tick_game_reconciliation(t + Duration::from_millis(60), desktop).is_some());
     }
 
     #[test]
@@ -2831,7 +2964,7 @@ mod tests {
         );
         assert!(!wake.restore_bigpicture_focus);
         let exit = delayed
-            .tick_game_reconciliation(now + Duration::from_millis(400), false, false)
+            .tick_game_reconciliation(now + Duration::from_millis(400), after)
             .expect("delayed game exit must trigger Big Picture restoration");
         assert_eq!(exit.app_id, Some(620));
         assert!(exit.restore_bigpicture_focus);
@@ -2964,6 +3097,7 @@ mod tests {
         let mut recovery = Recovery::default();
         let offline = CurrentState {
             playing_app: None,
+            playing_revision: 0,
             shortcut_running: false,
             shortcut_profile: None,
             bigpicture_active: true,
@@ -4152,7 +4286,7 @@ mod tests {
             // Mirror `drive_resume_recovery` ordering: `observe_awake` runs before `tick_game_reconciliation`.
             recovery.observe_awake(home_online.as_snapshot());
             let delayed = recovery
-                .tick_game_reconciliation(t + Duration::from_millis(300), false, false)
+                .tick_game_reconciliation(t + Duration::from_millis(300), home_online)
                 .expect("early exit during thaw window must restore Big Picture once");
             assert_eq!(delayed.app_id, Some(app));
             assert!(delayed.restore_bigpicture_focus);
@@ -4172,7 +4306,7 @@ mod tests {
             recovery.observe_awake(home_online.as_snapshot());
             assert!(
                 recovery
-                    .tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(50), false, false)
+                    .tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(50), home_online)
                     .is_none()
             );
             let after_expiry = recovery.on_wake(t + GAME_RECONCILE_WINDOW + Duration::from_millis(70), home_online, true);

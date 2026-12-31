@@ -7224,7 +7224,7 @@ mod initial_saved_splash_tests {
             // Use only the pure grace transition, never apply display, power
             // or input effects. Its real fallback can compete for this error.
             let grace = f.app.resume_recovery.on_wake(std::time::Instant::now(), CurrentState {
-                playing_app: None, shortcut_running: false, shortcut_profile: None,
+                playing_app: None, playing_revision: 0, shortcut_running: false, shortcut_profile: None,
                 bigpicture_active: false, launcher_hidden: false,
                 is_online: false, is_reconnecting: true, wants_offline: false, demo: false,
             }, false);
@@ -11959,6 +11959,7 @@ impl SteamApp {
     fn current_resume_state(&self) -> crate::odin_resume::recovery::CurrentState {
         crate::odin_resume::recovery::CurrentState {
             playing_app: self.state.playing,
+            playing_revision: self.state.playing_revision,
             shortcut_running: self.bigpicture.is_shortcut_running(),
             shortcut_profile: self.bigpicture.running_app_id(),
             bigpicture_active: self.bigpicture.active,
@@ -11998,19 +11999,7 @@ impl SteamApp {
     }
 
     fn connected_pad_snapshots() -> Vec<crate::odin_resume::recovery::PadDeviceSnapshot> {
-        use crate::odin_resume::recovery::{PadDeviceSnapshot, PadTransport};
-        let summary = client::connected_pad_summary();
-        (0..summary.total)
-            .map(|idx| PadDeviceSnapshot {
-                device_id: format!("pad-{idx}"),
-                transport: if idx == 0 {
-                    PadTransport::BuiltIn
-                } else {
-                    PadTransport::Usb
-                },
-                connected: true,
-            })
-            .collect()
+        crate::odin_resume::recovery::pad_snapshots_from_identities(client::pads::connected_pad_identities())
     }
 
     fn apply_pad_refresh(&mut self, action: crate::odin_resume::recovery::PadRefreshAction) {
@@ -12062,6 +12051,9 @@ impl SteamApp {
     ) {
         use crate::odin_resume::recovery::{GameReconciliation, ROUTE_POLL_INTERVAL};
         debug_assert!(!effects.display.allow_dpms_toggle);
+        if !self.demo && effects.needs_neutral_pad_flush {
+            client::pads::flush_neutral_for_sleep();
+        }
         self.apply_pad_refresh(effects.pad_refresh);
         if !self.exiting && effects.display.verify_drm_readonly {
             self.spawn_readonly_wake_display_check(ctx, effects.display.verify_sway_outputs_readonly, input_stamp);
@@ -12353,7 +12345,7 @@ impl SteamApp {
 
         if let Some(exited) = self
             .resume_recovery
-            .tick_game_reconciliation(now, current.game_running(), self.demo)
+            .tick_game_reconciliation(now, current)
         {
             tracing::info!(
                 app_id = ?exited.app_id,

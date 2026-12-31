@@ -1370,7 +1370,7 @@ mod transition_tests {
         use super::recovery::{CurrentState, DownloadResumeTick, GameReconciliation, Recovery};
         let t = Instant::now();
         for (playing, downloading) in [(None, false), (Some(42), false), (None, true)] {
-            let awake = CurrentState { playing_app: playing, shortcut_running: false, shortcut_profile: None,
+            let awake = CurrentState { playing_app: playing, playing_revision: 1, shortcut_running: false, shortcut_profile: None,
                 bigpicture_active: true, launcher_hidden: playing.is_some(), is_online: true,
                 is_reconnecting: false, wants_offline: false, demo: false };
             let mut monitor = WakeDebouncer::default();
@@ -1405,7 +1405,7 @@ mod transition_tests {
         use super::recovery::{CurrentState, DownloadResumeTick, Recovery};
         use super::state::State;
         let now = Instant::now();
-        let offline = CurrentState { playing_app: None, shortcut_running: false, shortcut_profile: None,
+        let offline = CurrentState { playing_app: None, playing_revision: 0, shortcut_running: false, shortcut_profile: None,
             bigpicture_active: true, launcher_hidden: false, is_online: false, is_reconnecting: true,
             wants_offline: false, demo: false };
         let ticket = (17, 9);
@@ -1457,7 +1457,7 @@ mod transition_tests {
             Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer,
             recovery::{
                 CurrentState, GameReconciliation, PadDeviceSnapshot, PadRebindStep, PadTransport,
-                PreSleepSnapshot, ReconnectTick, Recovery,
+                ReconnectTick, Recovery,
             },
             state::State,
         };
@@ -1469,6 +1469,7 @@ mod transition_tests {
 
         let playing = CurrentState {
             playing_app: Some(730),
+            playing_revision: 1,
             shortcut_running: false,
             shortcut_profile: None,
             bigpicture_active: true,
@@ -1494,7 +1495,7 @@ mod transition_tests {
         let s1 = state.signal(true).unwrap();
         assert_eq!(debouncer.on_action(s1, t0), Some(Action::PrepareForSleep));
         sleep_emissions += 1;
-        recovery.on_prepare_for_sleep(PreSleepSnapshot::capture(Some(730), false, None, true, true, true, false));
+        recovery.on_prepare_for_sleep(playing.as_snapshot());
 
         // Three rapid back-to-back PrepareForSleep(false) -> PrepareForSleep(true) bounces inside WAKE_DEBOUNCE.
         let mut now = t0;
