@@ -1441,7 +1441,7 @@ mod review_editor_tests {
         let mut window = ReviewWindow::new(17, "Fixture", false, false);
         let row = model::AppReview { id: "the-long-review".into(), text: "Wind keeps moving through the tall grass. ".repeat(180), ..Default::default() };
         window.expanded.insert(row.id.clone());
-        let mut paint = |events, explicit_offset: Option<f32>| {
+        let paint = |window: &mut ReviewWindow, events, explicit_offset: Option<f32>| {
             let mut result = None;
             review_frame(&ctx, screen, events, |ui| {
                 let expected_id = ui.make_persistent_id(egui::IdSalt::new(window.scroll_salt()));
@@ -1457,18 +1457,18 @@ mod review_editor_tests {
             assert_eq!(scroll_id, expected_id);
             (view, card, toggle.unwrap())
         };
-        let (view, card, toggle) = paint(vec![], None);
+        let (view, card, toggle) = paint(&mut window, vec![], None);
         assert!(card.height() > view.height());
-        let (view, _, toggle) = paint(vec![], Some(toggle.center().y - view.center().y));
+        let (view, _, toggle) = paint(&mut window, vec![], Some(toggle.center().y - view.center().y));
         let p = toggle.center();
         assert!(view.contains(p), "the user reached the long review footer");
-        paint(review_click(p, true), None);
-        paint(review_click(p, false), None);
+        paint(&mut window, review_click(p, true), None);
+        paint(&mut window, review_click(p, false), None);
         assert!(matches!(window.pending_scroll, Some(PendingReviewScroll::Anchor(_))));
-        let (view, card, _) = paint(vec![], None);
+        let (view, card, _) = paint(&mut window, vec![], None);
         assert!((card.top() - view.top()).abs() < 16.0, "{card:?} not anchored in {view:?}");
         assert!(window.pending_scroll.is_none());
-        let (view, settled, _) = paint(vec![], None);
+        let (view, settled, _) = paint(&mut window, vec![], None);
         assert!((settled.top() - view.top()).abs() < 16.0, "{settled:?} drifted out of {view:?}");
         assert!(!window.expanded.contains(&row.id));
         window.expanded.insert(row.id.clone());
@@ -1577,10 +1577,10 @@ mod review_editor_tests {
             ..Default::default()
         };
         visible_window.expanded.insert(moderate.id.clone());
-        let mut paint_visible = |events, explicit_offset: Option<f32>| {
+        let paint_visible = |window: &mut ReviewWindow, events, explicit_offset: Option<f32>| {
             let mut result = None;
             review_frame(&visible_ctx, tall, events, |ui| {
-                let painted = visible_window.show_review_scroll(ui, None, explicit_offset, |window, ui| {
+                let painted = window.show_review_scroll(ui, None, explicit_offset, |window, ui| {
                     ui.add_space(120.0);
                     let card = window.public_review_card(ui, &theme, &moderate);
                     ui.add_space(600.0);
@@ -1591,15 +1591,15 @@ mod review_editor_tests {
             let (view, card, toggle) = result.unwrap();
             (view, card, toggle.unwrap())
         };
-        let (view, card, toggle) = paint_visible(vec![], Some(40.0));
+        let (view, card, toggle) = paint_visible(&mut visible_window, vec![], Some(40.0));
         assert!(card.top() > view.top() + 16.0, "card top should stay inside viewport: {card:?}");
         assert!(view.contains(toggle.center()), "toggle should be clickable without scrolling past top");
         let p = toggle.center();
-        paint_visible(review_click(p, true), None);
-        paint_visible(review_click(p, false), None);
+        paint_visible(&mut visible_window, review_click(p, true), None);
+        paint_visible(&mut visible_window, review_click(p, false), None);
         assert!(!visible_window.expanded.contains(&moderate.id));
         assert!(visible_window.pending_scroll.is_none());
-        let (_, collapsed, _) = paint_visible(vec![], None);
+        let (_, collapsed, _) = paint_visible(&mut visible_window, vec![], None);
         assert!((visible_window.scroll_offset - 40.0).abs() < 1.0);
         assert!((collapsed.top() - card.top()).abs() < 1.0);
 
