@@ -49,11 +49,27 @@ fn parse(bytes: &[u8]) -> Option<Message> {
 pub(super) struct State {
     pub next_id: u64,
     pub ready: bool,
+    ever_ready: bool,
     pending: Option<(Request, Instant)>,
 }
 impl State {
     pub fn new(next_id: u64) -> Self {
-        Self { next_id, ready: false, pending: None }
+        Self { next_id, ready: false, ever_ready: false, pending: None }
+    }
+
+    pub fn ever_ready(&self) -> bool { self.ever_ready }
+
+    fn mark_ready(&mut self) -> bool {
+        let first = !self.ever_ready;
+        self.ready = true;
+        self.ever_ready = true;
+        first
+    }
+
+    fn lose_channel(&mut self) {
+        // Disable new lifecycle requests on the broken channel while keeping
+        // ever_ready latched so a later crash is not swallowed as pre-ready.
+        self.ready = false;
     }
 
     fn rejection(&self, req: Request) -> Option<&'static str> {
@@ -213,8 +229,7 @@ impl Control {
         match data.as_deref().and_then(parse) {
             Some(Message::Ready) => {
                 self.send("READY 1").await?;
-                let first = !state.ready;
-                state.ready = true;
+                let first = state.mark_ready();
                 Ok(if first { Event::Ready } else { Event::Ignored })
             }
             Some(Message::Request(req)) => {
@@ -304,8 +319,8 @@ pub(super) async fn monitor(
                     Ok(Event::Request | Event::Ignored) => {},
                     Err(err) => {
                         eprintln!("aurora-sway: lifecycle unavailable: channel error: {err}");
+                        state.lose_channel();
                         *control = None;
-                        state.ready = false;
                         ready_deadline = None;
                         if let Some(req) = restart.take() {
                             receipt(None, req, false, "CHANNEL_LOST").await;
@@ -420,6 +435,7 @@ mod tests {
     fn fake_client_helper() {
         let Ok(mode) = std::env::var(FIXTURE) else { return; };
         if mode == "fail-ready" { return; }
+        if mode == "fail-ready-crash" { std::process::exit(1); }
         use std::os::fd::FromRawFd;
         let fd: RawFd = std::env::var(FD_ENV).unwrap().parse().unwrap();
         let id: u64 = std::env::var(NEXT_ENV).unwrap().parse().unwrap();
@@ -434,10 +450,32 @@ mod tests {
             let n = sock.recv(&mut s).unwrap();
             String::from_utf8(s[..n].to_vec()).unwrap()
         };
+        let wait_channel_dropped_and_crash = || -> ! {
+            sock.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                match sock.send(b"PROBE") {
+                    Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                    Err(_) => std::process::exit(1),
+                }
+            }
+            panic!("supervisor did not close lifecycle channel");
+        };
+        if mode == "channel-loss-before-ready-crash" {
+            sock.shutdown(std::net::Shutdown::Read).unwrap();
+            sock.send(b"READY 1").unwrap();
+            wait_channel_dropped_and_crash();
+        }
         sock.send(b"READY 1").unwrap();
         assert_eq!(recv(), "READY 1");
-        if mode == "quit" {
+        if mode == "quit" || mode == "channel-loss-after-ready-crash" {
             assert_eq!(recv(), format!("RESULT 1 {} RESTARTED", id - 1));
+        }
+        if mode == "channel-loss-after-ready-crash" {
+            sock.shutdown(std::net::Shutdown::Read).unwrap();
+            sock.send(format!("QUIT 1 {id}").as_bytes()).unwrap();
+            wait_channel_dropped_and_crash();
         }
         let action = if mode == "quit" { "QUIT" } else { "RESTART" };
         sock.send(format!("{action} 1 {id}").as_bytes()).unwrap();
@@ -445,8 +483,8 @@ mod tests {
         // Returning from this one test gracefully reaps the fake child.
     }
 
-    async fn run_fake(mode: &str, next_id: u64, mut restart: Option<Request>)
-        -> (Option<Request>, u64, bool, Option<Request>) {
+    async fn run_fake_outcome(mode: &str, next_id: u64, mut restart: Option<Request>)
+        -> (std::process::ExitStatus, Option<Request>, State, Option<Request>, bool) {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         let path = module_path!().split_once("::").map(|(_, path)| path).unwrap_or(module_path!());
         // Keep the nested libtest runner out of the outer CI result stream.
@@ -465,7 +503,13 @@ mod tests {
         let (status, req) = timeout(Duration::from_secs(8),
             monitor(&mut child, pid, &mut control, &mut state, &mut restart, deadline))
             .await.expect("isolated fixture timeout");
-        assert!(status.unwrap().success());
+        (status.unwrap(), req, state, restart, control.is_some())
+    }
+
+    async fn run_fake(mode: &str, next_id: u64, restart: Option<Request>)
+        -> (Option<Request>, u64, bool, Option<Request>) {
+        let (status, req, state, restart, _) = run_fake_outcome(mode, next_id, restart).await;
+        assert!(status.success());
         (req, state.next_id, state.ready, restart)
     }
 
@@ -481,6 +525,107 @@ mod tests {
         // consumes its outstanding failure receipt, rather than retrying.
         let (new, next, ready, ticket) = run_fake("fail-ready", 2, Some(request)).await;
         assert_eq!((new, next, ready, ticket), (None, 2, false, None));
+    }
+
+    #[tokio::test]
+    async fn w53_channel_loss_after_ready_preserves_ever_ready_while_disabling_requests() {
+        let replacement_never_completed_ready =
+            |managed_generation: bool, state: &State| managed_generation && !state.ever_ready();
+        let restart = Request { action: Action::Restart, id: 1 };
+        let next_quit = Request { action: Action::Quit, id: 2 };
+        let next_restart = Request { action: Action::Restart, id: 2 };
+
+        // Direct socket/state path: READY latches ever_ready; a subsequent
+        // channel error clears ready and rejects new requests while keeping ever_ready.
+        let (parent, child) = StdDatagram::pair().unwrap();
+        parent.set_nonblocking(true).unwrap();
+        child.set_nonblocking(true).unwrap();
+        let yes: libc::c_int = 1;
+        assert_eq!(unsafe {
+            libc::setsockopt(
+                parent.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&yes as *const libc::c_int).cast(),
+                mem::size_of_val(&yes) as libc::socklen_t,
+            )
+        }, 0);
+        let control = Control { sock: UnixDatagram::from_std(parent).unwrap() };
+        let mut state = State::new(2);
+        assert!(!state.ready);
+        assert!(!state.ever_ready());
+        assert!(replacement_never_completed_ready(true, &state));
+        assert!(!replacement_never_completed_ready(false, &state));
+        assert_eq!(state.rejection(next_quit), Some("NOT_READY"));
+        assert_eq!(state.rejection(next_restart), Some("NOT_READY"));
+
+        let self_pid = std::process::id();
+        child.send(b"READY 1").unwrap();
+        assert_eq!(control.read(self_pid, &mut state).await.unwrap(), Event::Ready);
+        let mut reply = [0u8; 32];
+        let n = child.recv(&mut reply).unwrap();
+        assert_eq!(&reply[..n], b"READY 1".as_slice());
+        assert!(state.ready);
+        assert!(state.ever_ready());
+        assert!(!replacement_never_completed_ready(true, &state));
+        assert_eq!(state.rejection(next_quit), None);
+        assert_eq!(state.rejection(next_restart), None);
+
+        child.send(b"READY 1").unwrap();
+        assert_eq!(control.read(self_pid, &mut state).await.unwrap(), Event::Ignored);
+        let n = child.recv(&mut reply).unwrap();
+        assert_eq!(&reply[..n], b"READY 1".as_slice());
+        assert!(state.ready);
+        assert!(state.ever_ready());
+
+        // Trigger a real channel send error after READY: peer sends a request
+        // and closes its socket before the reply can be delivered.
+        child.send(b"QUIT 1 2").unwrap();
+        drop(child);
+        assert!(control.read(self_pid, &mut state).await.is_err());
+        assert_eq!(state.pending(), None);
+        state.lose_channel();
+        assert!(!state.ready);
+        assert!(state.ever_ready());
+        assert_eq!(state.rejection(next_quit), Some("NOT_READY"));
+        assert_eq!(state.rejection(next_restart), Some("NOT_READY"));
+        assert!(!replacement_never_completed_ready(true, &state));
+
+        // End-to-end monitor path: a replacement that completes READY, then
+        // loses the channel and crashes non-zero must not be swallowed as
+        // replacement never completed ready.
+        let (status, req, state, ticket, control_alive) =
+            run_fake_outcome("channel-loss-after-ready-crash", 2, Some(restart)).await;
+        assert!(!status.success());
+        assert_eq!((req, ticket, control_alive), (None, None, false));
+        assert_eq!(state.next_id, 2);
+        assert!(!state.ready);
+        assert!(state.ever_ready());
+        assert_eq!(state.rejection(next_quit), Some("NOT_READY"));
+        assert_eq!(state.rejection(next_restart), Some("NOT_READY"));
+        assert!(!replacement_never_completed_ready(true, &state));
+
+        // Only a replacement that truly never completed READY (exiting or losing
+        // its channel before READY completes) is classified as never ready.
+        let (status, req, state, ticket, _) =
+            run_fake_outcome("fail-ready-crash", 2, Some(restart)).await;
+        assert!(!status.success());
+        assert_eq!((req, ticket), (None, None));
+        assert!(!state.ready);
+        assert!(!state.ever_ready());
+        assert!(replacement_never_completed_ready(true, &state));
+        assert!(!replacement_never_completed_ready(false, &state));
+
+        let (status, req, state, ticket, control_alive) =
+            run_fake_outcome("channel-loss-before-ready-crash", 2, Some(restart)).await;
+        assert!(!status.success());
+        assert_eq!((req, ticket, control_alive), (None, None, false));
+        assert!(!state.ready);
+        assert!(!state.ever_ready());
+        assert_eq!(state.rejection(next_quit), Some("NOT_READY"));
+        assert_eq!(state.rejection(next_restart), Some("NOT_READY"));
+        assert!(replacement_never_completed_ready(true, &state));
+        assert!(!replacement_never_completed_ready(false, &state));
     }
 
 }
