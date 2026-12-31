@@ -314,7 +314,7 @@ struct Ingress {
 #[derive(Default)]
 struct CaptureControl {
     revision: AtomicU64,
-    current: Mutex<Option<(VoiceCallScope, Weak<Engine>)>>,
+    current: Mutex<Option<(VoiceCallScope, Weak<TrackedAudio<Engine>>)>>,
 }
 
 impl CaptureControl {
@@ -1858,6 +1858,34 @@ fn monitor_engine_config(machine:&Machine)->EngineConfig {
     }
 }
 
+// Login replaces the whole Runner before its predecessor has necessarily shut down.
+// Count physical engines, not call tickets. Dropping the final Arc destroys the
+// engine (including its worker joins) *before* its lease wakes current actors.
+static CALL_AUDIO_OWNERS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+struct AudioLease(tokio::sync::watch::Sender<usize>);
+impl Drop for AudioLease {
+    fn drop(&mut self) { self.0.send_modify(|n| *n -= 1); }
+}
+struct TrackedAudio<T> {
+    // Field drop order is intentional. A lingering strong reference also
+    // keeps admission closed; no epoch or UI action is ever replayed.
+    media: T,
+    _lease: AudioLease,
+}
+impl<T> TrackedAudio<T> {
+    fn open(owners: &tokio::sync::watch::Sender<usize>, make: impl FnOnce() -> T) -> Self {
+        owners.send_modify(|n| *n += 1);
+        let lease = AudioLease(owners.clone());
+        Self { media: make(), _lease: lease }
+    }
+}
+impl<T> std::ops::Deref for TrackedAudio<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.media }
+}
+
 struct Runner {
     conn: Option<Connection>,
     status: StatusOutbox,
@@ -1887,7 +1915,9 @@ struct Runner {
     visits: RoomVisits,
     watcher: Option<tokio::task::JoinHandle<()>>,
     link: Option<Link>,
-    engine: Option<(VoiceCallScope, Arc<Engine>)>,
+    engine: Option<(VoiceCallScope, Arc<TrackedAudio<Engine>>)>,
+    retiring_engines: tokio::task::JoinSet<()>,
+    audio_owners: tokio::sync::watch::Sender<usize>,
     transport: Option<Transport>,
     ring: Option<Ringer>,
     monitor_ring: Option<PendingMonitorRing>,
@@ -1932,6 +1962,8 @@ impl Runner {
             watcher: None,
             link: None,
             engine: None,
+            retiring_engines: tokio::task::JoinSet::new(),
+            audio_owners: CALL_AUDIO_OWNERS.clone(),
             transport: None,
             ring: None,
             monitor_ring: None,
@@ -2457,7 +2489,7 @@ impl Runner {
         self.engine_setup = setup;
         self.capture_proof = None;
         let route_wake = tx.clone();
-        let engine = Arc::new(Engine::start_scoped_with_output(
+        let engine = Arc::new(TrackedAudio::open(&self.audio_owners, || Engine::start_scoped_with_output(
             link,
             config,
             Self::pad_call(call),
@@ -2465,7 +2497,7 @@ impl Runner {
                 let _ = callback.send(Msg::EngineEvent(call, setup, event));
             }),
             Box::new(move || { let _ = route_wake.send(Msg::OutputRouteChanged(call, setup)); }),
-        ));
+        )));
         // Install account preferences before exposing the receiver for grants.
         // The asynchronous proof still has to match this exact setup.
         self.processing_seq = self.processing_seq.checked_add(1).ok_or("Voice processing identity exhausted")?;
@@ -2765,6 +2797,24 @@ impl Runner {
     }
 
     fn stop_engine(&mut self) {
+        self.stop_engine_with(|runner| {
+            let (scope, engine) = runner.engine.take()?;
+            let mut slot = runner.capture.current.lock().unwrap();
+            if slot.as_ref().is_some_and(|(registered, weak)|
+                *registered == scope && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&engine)))
+            {
+                *slot = None;
+            }
+            engine.retire_call();
+            drop(slot);
+            Some(engine)
+        });
+    }
+
+    // The actor retires the current generation synchronously; only its
+    // physical destruction is deferred. Offline tests supply a blocking
+    // resource at that boundary and exercise the same stop and shutdown.
+    fn stop_engine_with<T: Send + 'static>(&mut self, retire: impl FnOnce(&mut Self) -> Option<T>) {
         self.monitor_engine=None;
         self.status = StatusOutbox::default();
         if let Some(mut link) = self.link.take() {
@@ -2777,18 +2827,8 @@ impl Runner {
         self.capture_ticket = None;
         self.capture_proof = None;
         self.duplex.retire();
-        if let Some((scope, engine)) = self.engine.take() {
-            let mut slot = self.capture.current.lock().unwrap();
-            if slot
-                .as_ref()
-                .is_some_and(|(registered, weak)| *registered == scope && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&engine)))
-            {
-                *slot = None;
-            }
-            engine.retire_call();
-            // Only resource destruction/join is deferred. Both directions of
-            // this exact transport are already terminal, even on delayed Drop.
-            tokio::task::spawn_blocking(move || drop(engine));
+        if let Some(engine) = retire(self) {
+            self.retiring_engines.spawn_blocking(move || drop(engine));
         }
     }
 
@@ -3384,22 +3424,27 @@ impl Runner {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
             }
         }
-        // Only the current authenticated actor's idle, exact inventory may
-        // enable a new user gesture; no admission is derived from a UI cache.
         if let Some(session) = machine.session_scope() {
-            let idle = self.is_current(machine, session)
-                && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session))
-                && local_monitor::voice_idle(&machine.state(), scope)
-                && self.engine.is_none() && self.transport.is_none()
-                && self.ring.is_none() && self.monitor_ring.is_none()
-                && self.monitor_engine.is_none() && self.pending.is_empty()
-                && self.edits.devices.is_empty();
-            local_monitor::publish_actor(session, &machine.settings,
-                self.edits.inventory.as_ref(), idle, self.edits.inventory_query);
+            let live = self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session));
+            self.publish_monitor(machine, session, live);
         }
         // Also check due work after each mailbox turn, so a continuous
         // stream of route/roster events cannot starve the bounded timer.
         self.flush_status(machine);
+    }
+
+    // The transport witness is freshly sampled by publish(); it is never stored.
+    fn publish_monitor(&self, machine: &Machine, session: VoiceSessionScope, live: bool) {
+        let owners = self.audio_owners.borrow();
+        let idle = live && self.is_current(machine, session)
+            && *owners == 0 && self.retiring_engines.is_empty()
+            && local_monitor::voice_idle(&machine.state(), machine.call_scope())
+            && self.engine.is_none() && self.transport.is_none()
+            && self.ring.is_none() && self.monitor_ring.is_none()
+            && self.monitor_engine.is_none() && self.pending.is_empty()
+            && self.edits.devices.is_empty();
+        local_monitor::publish_actor(session, &machine.settings,
+            self.edits.inventory.as_ref(), idle, self.edits.inventory_query);
     }
 
     fn flush_settings(&mut self, machine: &mut Machine, scope: VoiceSessionScope, live_only: bool) {
@@ -4302,14 +4347,17 @@ fn eligible_invite(
 }
 
 async fn run(
-    mut rx: mpsc::UnboundedReceiver<Msg>,
+    rx: mpsc::UnboundedReceiver<Msg>,
     tx: mpsc::UnboundedSender<Msg>,
     sink: Sink,
     epoch: Arc<AtomicU64>,
     capture: Arc<CaptureControl>,
 ) {
-    let mut machine = Machine::new(0, VoiceSettings::default());
-    let mut runner = Runner::new(tx, sink, epoch, capture);
+    run_actor(rx, Machine::new(0, VoiceSettings::default()), Runner::new(tx, sink, epoch, capture)).await;
+}
+
+async fn run_actor(mut rx: mpsc::UnboundedReceiver<Msg>, mut machine: Machine, mut runner: Runner) {
+    let mut audio_wake = runner.audio_owners.subscribe();
     loop {
         let due = runner.status.due().into_iter().chain(runner.duplex.due())
             .chain(runner.monitor_handoff_due()).chain(runner.invite_due()).min();
@@ -4318,6 +4366,19 @@ async fn run(
         // every consumed message, rather than queued behind that message.
         let msg = tokio::select! {
             biased;
+            // A join releases only this actor's retired work. The watch also
+            // wakes a replacement actor after an older login's last physical
+            // engine has gone. Neither wake carries consent or a session.
+            Some(_) = runner.retiring_engines.join_next(), if !runner.retiring_engines.is_empty() => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.publish(&mut machine);
+                continue;
+            }
+            _ = audio_wake.changed() => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.publish(&mut machine);
+                continue;
+            }
             msg = rx.recv() => msg,
             _ = async {
                 if let Some(due) = due { tokio::time::sleep_until(due).await; }
@@ -4518,13 +4579,7 @@ async fn run(
             Msg::SaveSettings(wake) if runner.settings_saves.take_wake(wake) => {
                 runner.flush_settings(&mut machine, wake.session, true);
             }
-            Msg::Shutdown => {
-                if let Some(scope) = machine.session_scope() {
-                    runner.detach(&mut machine, scope);
-                    runner.publish(&mut machine);
-                }
-                return;
-            }
+            Msg::Shutdown => break,
             _ => {}
         }
         // A roster update can precede its mailbox wake, including while an
@@ -4532,6 +4587,13 @@ async fn run(
         runner.end_unauthorized_room(&mut machine);
         runner.publish(&mut machine);
     }
+    if let Some(scope) = machine.session_scope() {
+        runner.detach(&mut machine, scope);
+        runner.publish(&mut machine);
+    }
+    // Shutdown alone waits; ordinary stop/detach/signalling never blocks on
+    // a thread or a PipeWire subprocess. Drain every outstanding teardown.
+    while runner.retiring_engines.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -5757,6 +5819,120 @@ mod tests {
                 Some(FriendOpenDisposition::Forward), "unrelated chat is not mistaken for the ended chat");
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn m30zb_post_call_stop_engine_blocks_idle_until_audio_drop_finishes() {
+        use super::*;
+        use tokio::sync::{oneshot, watch};
+
+        // No transport, files, microphone or PipeWire. Only the live-CM boolean at the
+        // publication boundary is supplied; all ownership, inventory and UI gates are real.
+        fn fixture(session: VoiceSessionScope, owners: &watch::Sender<usize>)
+            -> (Runner, Machine, mpsc::UnboundedReceiver<Msg>, crate::State)
+        {
+            let (mut runner, rx, _) = offline_friend_runner(session.epoch);
+            runner.audio_owners = owners.clone();
+            let mut machine = Machine::new(session.account, VoiceSettings::default());
+            machine.bind_session(session);
+            let id = "synthetic-input".to_string();
+            machine.settings.input = Some(id.clone());
+            machine.settings.readback.session = Some(session);
+            machine.settings.readback.inventory_revision = Some(7);
+            runner.edits.inventory = Some((vec![AudioDevice { id, name: "fixture".into() }], vec![]));
+            runner.edits.inventory_query = 7;
+            let mut view = crate::State::default();
+            view.phase = crate::state::Phase::LoggedIn;
+            view.link = crate::Link::Online;
+            view.account = "synthetic".into();
+            view.steam_id = session.account;
+            view.launch_epoch = session.epoch;
+            view.voice_session_scope = Some(session);
+            view.voice_settings = machine.settings.clone();
+            view.voice_devices = runner.edits.inventory.clone();
+            local_monitor::bind(session);
+            (runner, machine, rx, view)
+        }
+        fn visible(view: &crate::State) -> bool {
+            local_monitor::visible_scope(view, 1, local_monitor::AccessView::Friends(None)).is_some()
+        }
+        struct Gate {
+            entered: Option<oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                let _ = self.entered.take().unwrap().send(());
+                let _ = self.release.recv(); // dropping the test sender also unlocks on panic
+            }
+        }
+        async fn retire(runner: &mut Runner) -> std::sync::mpsc::Sender<()> {
+            let (started, entered) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let media = TrackedAudio::open(&runner.audio_owners, || Gate {
+                entered: Some(started), release: gate,
+            });
+            runner.stop_engine_with(|_| Some(Arc::new(media)));
+            tokio::time::timeout(Duration::from_secs(3), entered).await.unwrap().unwrap();
+            release
+        }
+        let fresh = || VoiceSessionScope {
+            account: 42, epoch: NEXT_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1,
+        };
+        let owners = watch::channel(0).0;
+        let a = fresh();
+        let (mut runner, mut machine, rx, view) = fixture(a, &owners);
+        runner.publish_monitor(&machine, a, true);
+        assert!(visible(&view), "known live inventory initially admits a fresh gesture");
+        let release = retire(&mut runner).await;
+        runner.stop_engine(); // repeated stop must not clear in-flight ownership
+        runner.publish_monitor(&machine, a, true);
+        assert!(!visible(&view), "no idle while the detached audio destructor is blocked");
+        let mut physical = owners.subscribe();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), physical.changed()).await.unwrap().unwrap();
+        assert_eq!(*physical.borrow(), 0);
+        runner.publish_monitor(&machine, a, true);
+        assert!(!visible(&view), "owning actor has not collected its join wake yet");
+        tokio::time::timeout(Duration::from_secs(3), runner.retiring_engines.join_next())
+            .await.unwrap().unwrap().unwrap();
+        runner.publish_monitor(&machine, a, true);
+        assert!(visible(&view), "join wake admits only the current idle session");
+        runner.publish(&mut machine); // actual offline transport cannot pretend to be live
+        assert!(!visible(&view));
+
+        // Hold two old workers. Detach + a replacement Runner cannot inherit a
+        // positive witness; Shutdown must wait even after one handle is reaped.
+        let first = retire(&mut runner).await;
+        let last = retire(&mut runner).await;
+        let (detached_tx, detached_rx) = oneshot::channel();
+        let detached = Mutex::new(Some(detached_tx));
+        runner.sink = Arc::new(move |e| {
+            if matches!(e, Event::VoiceSessionScope(None))
+                && let Some(tx) = detached.lock().unwrap().take() { let _ = tx.send(()); }
+        });
+        let shutdown = runner.tx.clone();
+        let actor = tokio::spawn(run_actor(rx, machine, runner));
+        assert!(shutdown.send(Msg::Shutdown).is_ok());
+        tokio::time::timeout(Duration::from_secs(3), detached_rx).await.unwrap().unwrap();
+        assert!(!actor.is_finished(), "actual Shutdown is held after detaching");
+        let b = VoiceSessionScope { account: 43, ..fresh() };
+        let (next, machine, _rx, next_view) = fixture(b, &owners);
+        let mut wake = owners.subscribe();
+        next.publish_monitor(&machine, b, true);
+        assert!(!visible(&view) && !visible(&next_view));
+        first.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake.changed()).await.unwrap().unwrap();
+        assert_eq!(*wake.borrow_and_update(), 1);
+        next.publish_monitor(&machine, b, true);
+        assert!(!actor.is_finished() && !visible(&next_view));
+        last.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wake.changed()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), actor).await.unwrap().unwrap();
+        assert_eq!(*wake.borrow_and_update(), 0);
+        next.publish_monitor(&machine, b, true);
+        assert!(visible(&next_view) && !visible(&view), "only the current epoch can be presented");
+        local_monitor::disconnect(b);
     }
 
     #[test]
