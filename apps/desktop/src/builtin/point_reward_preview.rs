@@ -40,26 +40,28 @@ pub(super) fn is_customization_reward(item: &RewardItem) -> bool {
 }
 
 fn full_art_reward(item: &RewardItem) -> bool {
-    matches!(item.class, class::BACKGROUND | class::MINI_BACKGROUND | class::AVATAR_FRAME)
+    matches!(item.class, class::BACKGROUND | class::MINI_BACKGROUND | class::AVATAR_FRAME | class::AVATAR)
 }
 
-// Ask the loader for this listing's current source only. Never retain a
-// texture, an animation result, or the prior listing's fallback in the view.
+// Only this definition can supply candidates. Never retain a prior listing's
+// texture or promote the small image while its preferred candidate is pending.
 fn current_art(
     item: &RewardItem,
     allow_animation: bool,
-    paint: impl FnOnce(&str, bool) -> w::ImageState,
+    mut paint: impl FnMut(&str, bool) -> w::ImageState,
 ) -> RewardArt {
-    if item.image.is_empty() {
-        return RewardArt::Unavailable;
+    let mut result = RewardArt::Unavailable;
+    let fallback = item.image_fallback.as_deref().filter(|&url| url != item.image);
+    for url in std::iter::once(item.image.as_str()).chain(fallback).filter(|url| !url.is_empty()) {
+        // The shared bounded decoder recognizes animations from bytes. An
+        // omitted wire hint need not prevent a visible detail from playing.
+        match paint(url, allow_animation) {
+            w::ImageState::Ready => return RewardArt::Ready,
+            w::ImageState::Loading => return RewardArt::Loading,
+            w::ImageState::Missing => result = RewardArt::Failed,
+        }
     }
-    match paint(&item.image, allow_animation && item.animated) {
-        w::ImageState::Loading => RewardArt::Loading,
-        w::ImageState::Ready => RewardArt::Ready,
-        // A supplied source permanently failed; this is not a listing
-        // without artwork, nor evidence about the item's ownership.
-        w::ImageState::Missing => RewardArt::Failed,
-    }
+    result
 }
 
 fn paint_art_status(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius, label: &str) {
@@ -82,13 +84,13 @@ pub(super) fn paint_art(
         // The existing bounded decoder handles supported image formats.
         // Video metadata is not passed to it; the listed poster is enough.
         if detail && full_art_reward(item) {
-            if animated && w::paint_contain_animated(ui, rect, url, Align2::CENTER_CENTER, 15.0) {
-                w::ImageState::Ready
+            if animated {
+                w::paint_contain_animated_state(ui, rect, url, Align2::CENTER_CENTER, 15.0)
             } else {
                 w::paint_contain_state(ui, rect, url, Align2::CENTER_CENTER)
             }
-        } else if animated && w::paint_cover_animated(ui, rect, url, radius, 15.0) {
-            w::ImageState::Ready
+        } else if animated {
+            w::paint_cover_animated_state(ui, rect, url, radius, 15.0)
         } else {
             w::paint_cover_state(ui, rect, url, radius)
         }
@@ -206,7 +208,8 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
 fn w52_reward_art_switch_queries_only_current_source_even_when_old_is_ready() {
     use std::cell::RefCell;
     use w::ImageState::{Loading, Missing, Ready};
-    let a = RewardItem { defid: 41, image: "fixture://reward-a".into(), animated: true, ..Default::default() };
+    let a = RewardItem { defid: 41, image: "fixture://reward-a".into(),
+        image_fallback: Some("fixture://small-a".into()), animated: true, ..Default::default() };
     let b = RewardItem { defid: 42, image: "fixture://reward-b".into(), movie_webm: "fixture://video-b".into(),
         animated: true, ..Default::default() };
     let missing = RewardItem { defid: 43, image: String::new(), ..b.clone() };
@@ -223,6 +226,16 @@ fn w52_reward_art_switch_queries_only_current_source_even_when_old_is_ready() {
     assert_eq!(current_art(&missing, true, paint), RewardArt::Unavailable, "a video URL is not an image fallback");
     ready_b.set(Ready);
     assert_eq!(current_art(&b, false, paint), RewardArt::Ready);
+    let mut small = b.clone();
+    small.image_fallback = Some("fixture://small-b".into());
+    let mut urls = Vec::new();
+    let result = current_art(&small, false, |url, play| {
+        assert!(!play);
+        urls.push(url.to_owned());
+        if url == "fixture://small-b" { Ready } else { Missing }
+    });
+    assert_eq!(result, RewardArt::Ready);
+    assert_eq!(urls, ["fixture://reward-b", "fixture://small-b"]);
     assert_eq!(reads.into_inner(), [
         ("fixture://reward-a".to_owned(), true),
         ("fixture://reward-b".to_owned(), true),
@@ -270,6 +283,8 @@ fn w49_reward_preview_retires_on_missing_definition_or_changed_quote() {
     let p=Preview::new(&item,4).unwrap();
     let other=RewardItem{defid:12,..item.clone()};
     assert!(p.current(4,&[&item,&other]));
+    let new_small = RewardItem { image_fallback: Some("fixture://new-definition-small".into()), ..item.clone() };
+    assert!(!p.current(4, &[&new_small]), "same key plus changed image candidates is a new definition");
     assert!(!p.current(4,&[&other]));
     assert!(!p.current(5,&[&item]));
     item.cost=Some(0);
@@ -330,6 +345,8 @@ fn w53_points_full_art_contains_marked_pixels_and_grid_still_crops() {
         (class::BACKGROUND,"fixture://w53-background",false,false,Some(wide_tex.id())),
         (class::MINI_BACKGROUND,"fixture://w53-background",true,true,Some(wide_tex.id())),
         (class::AVATAR_FRAME,"fixture://w53-frame",true,false,Some(frame_tex.id())),
+        (class::AVATAR,"fixture://w53-background",true,false,Some(wide_tex.id())),
+        (class::AVATAR,"fixture://w53-background",false,false,Some(wide_tex.id())),
         (class::BACKGROUND,"fixture://w53-pending",true,false,None),
         (class::BACKGROUND,"fixture://w53-failed",true,false,None),
         (class::BACKGROUND,"",true,false,None),
@@ -376,6 +393,165 @@ fn w53_points_full_art_contains_marked_pixels_and_grid_still_crops() {
 }
 
 #[test]
+fn points_decode_fallback_exact_definition() {
+    use egui::{Color32, ColorImage, Shape, TextureOptions, load::{LoadError, SizedTexture, TextureLoader, TexturePoll}};
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering::Relaxed}};
+
+    const LARGE: &str = "bytes://points-41-large.png";
+    const SMALL: &str = "bytes://points-41-small.png";
+    const B: &str = "bytes://points-42-large.png";
+    // Only delivery is synthetic. The small encoded PNG goes through the image
+    // crate loader, managed texture, Points painter and tessellator as usual.
+    struct Delivery {
+        large: AtomicU8, small_missing: AtomicBool, late: SizedTexture,
+        requests: Mutex<Vec<String>>,
+    }
+    impl TextureLoader for Delivery {
+        fn id(&self) -> &str { "points-exact-definition-delivery" }
+        fn load(&self, _: &egui::Context, url: &str, _: TextureOptions, _: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+            if [LARGE, SMALL, B].contains(&url) { self.requests.lock().unwrap().push(url.to_owned()); }
+            match url {
+                LARGE => match self.large.load(Relaxed) {
+                    0 => Ok(TexturePoll::Pending { size: None }),
+                    1 => Err(LoadError::Loading("HTTP 404".into())),
+                    _ => Ok(TexturePoll::Ready { texture: self.late }),
+                },
+                SMALL if self.small_missing.load(Relaxed) => Err(LoadError::Loading("Artwork not in local cache".into())),
+                B => Err(LoadError::Loading("Remote images unavailable in offline preview".into())),
+                _ => Err(LoadError::NotSupported),
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+    fn has(shape: &Shape, test: &impl Fn(&Shape) -> bool) -> bool {
+        test(shape) || matches!(shape, Shape::Vec(parts) if parts.iter().any(|s| has(s, test)))
+    }
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    let png = image::RgbaImage::from_fn(16, 8, |x, _| image::Rgba(match x {
+        0..=3 => [255, 0, 0, 255], 12..=15 => [0, 0, 255, 255], _ => [0, 255, 0, 255],
+    }));
+    image::DynamicImage::ImageRgba8(png).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            egui_extras::install_image_loaders(&ctx); // production decoders, no HTTP/file loader
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.include_bytes(SMALL, encoded.get_ref().clone());
+            let late = ctx.load_texture("late original A", ColorImage::filled([5, 5], Color32::YELLOW), TextureOptions::NEAREST);
+            let delivery = Arc::new(Delivery { large: AtomicU8::new(0), small_missing: AtomicBool::new(false),
+                late: SizedTexture::from_handle(&late), requests: Default::default() });
+            ctx.add_texture_loader(delivery.clone());
+            let a = RewardItem { defid: 41, app_id: 440, class: class::BACKGROUND,
+                image: LARGE.into(), image_fallback: Some(SMALL.into()), ..Default::default() };
+            let b = RewardItem { defid: 42, image: B.into(), image_fallback: None, ..a.clone() };
+            let theme = Theme::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 420.0));
+            let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(256.0, 256.0));
+            let label = format!("{}: {}", t!("Preview"), t!("Failed"));
+            let offscreen = rect.translate(vec2(2000.0, 0.0));
+            let mut clipped_result = None;
+            let mut clipped = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                clipped_result = Some((w::paint_cover_animated_state(ui, offscreen, LARGE, CornerRadius::ZERO, 15.0),
+                    w::paint_contain_animated_state(ui, offscreen, LARGE, Align2::CENTER_CENTER, 15.0),
+                    w::paint_cover_animated(ui, offscreen, LARGE, CornerRadius::ZERO, 15.0),
+                    w::paint_contain_animated(ui, offscreen, LARGE, Align2::CENTER_CENTER, 15.0)));
+            });
+            textures.finish(&mut clipped);
+            assert_eq!(clipped_result, Some((w::ImageState::Loading, w::ImageState::Loading, true, true)));
+            assert!(delivery.requests.lock().unwrap().is_empty(), "clipped artwork must not fetch a texture");
+            let mut draw = |selected: Option<&RewardItem>, detail: bool, dpr: f32| {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut out = ctx.run_ui(input, |ui| {
+                    if let Some(item) = selected { paint_art(ui, &theme, rect, item, detail, detail); }
+                });
+                textures.with_frame(&mut out, |resident, out| {
+                    let failed = out.shapes.iter().any(|s| has(&s.shape,
+                        &|s| matches!(s, Shape::Text(t) if t.galley.text() == label)));
+                    let mut small = false;
+                    for p in ctx.tessellate(out.shapes.clone(), out.pixels_per_point) {
+                        let egui::epaint::Primitive::Mesh(m) = p.primitive else { continue; };
+                        assert_ne!(m.texture_id, late.id(), "late A must not be presented");
+                        let Some(img) = resident.image(m.texture_id) else { continue; };
+                        if img.size != [16, 8] { continue; }
+                        assert!(out.shapes.iter().any(|s| has(&s.shape, &|s| match s {
+                            Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == m.texture_id),
+                            Shape::Mesh(mesh) => mesh.texture_id == m.texture_id, _ => false,
+                        })), "actual image shape agrees with the tessellated texture");
+                        let uv = m.vertices.iter().fold(Rect::NOTHING, |r, v| r.union(Rect::from_min_max(v.uv, v.uv)));
+                        let bounds = m.vertices.iter().fold(Rect::NOTHING, |r, v| r.union(Rect::from_min_max(v.pos, v.pos)));
+                        assert_eq!((img.pixels[0], img.pixels[7], img.pixels[127]), (Color32::RED, Color32::GREEN, Color32::BLUE));
+                        let (left, right, ratio) = if detail { (0.0, 1.0, 2.0) } else { (0.25, 0.75, 1.0) };
+                        assert!((uv.left() - left).abs() < 0.01 && (uv.right() - right).abs() < 0.01);
+                        assert!(uv.top().abs() < 0.01 && (uv.bottom() - 1.0).abs() < 0.01);
+                        assert!((bounds.width() / bounds.height() - ratio).abs() < 0.025);
+                        small = true;
+                    }
+                    (small, failed)
+                })
+            };
+            for dpr in [1.0, 1.42] {
+                delivery.large.store(0, Relaxed);
+                delivery.small_missing.store(false, Relaxed);
+                delivery.requests.lock().unwrap().clear();
+                assert_eq!(draw(Some(&a), false, dpr), (false, false));
+                assert_eq!(draw(Some(&a), true, dpr), (false, false));
+                let pending = delivery.requests.lock().unwrap().clone();
+                assert!(pending.iter().any(|u| u == LARGE) && !pending.iter().any(|u| u == SMALL));
+                delivery.large.store(1, Relaxed);
+                for detail in [false, true] {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    loop {
+                        let (small, failed) = draw(Some(&a), detail, dpr);
+                        assert!(!failed, "valid small PNG must decode");
+                        if small { break; }
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                delivery.small_missing.store(true, Relaxed);
+                assert_eq!(draw(Some(&a), true, dpr), (false, true), "both current images definitively failed");
+
+                // A recognized GIF with invalid payload must not skip a live
+                // decode ticket, but must eventually release the valid small.
+                let mut broken = a.clone();
+                broken.image = "bytes://points-41-broken.gif".into();
+                ctx.include_bytes(broken.image.clone(), b"GIF89a".to_vec());
+                delivery.small_missing.store(false, Relaxed);
+                delivery.requests.lock().unwrap().clear();
+                assert_eq!(draw(Some(&broken), true, dpr), (false, false), "worker admission is pending, not missing");
+                assert!(!delivery.requests.lock().unwrap().iter().any(|u| u == SMALL));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    let (small, failed) = draw(Some(&broken), true, dpr);
+                    assert!(!failed);
+                    if small { break; }
+                    assert!(std::time::Instant::now() < deadline, "finished decode failure must advance to small");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+
+                let mut points = super::Points::default();
+                points.preview = Preview::new(&a, points.generation);
+                assert!(!points.preview.as_ref().unwrap().current(points.generation, &[&b]));
+                points.preview = Preview::new(&b, points.generation);
+                delivery.large.store(2, Relaxed); // original A arrives after selecting B
+                delivery.requests.lock().unwrap().clear();
+                assert_eq!(draw(points.preview.as_ref().map(|p| &p.item), true, dpr), (false, true));
+                assert!(delivery.requests.lock().unwrap().iter().all(|u| u == B));
+                points.return_from_preview(b.key().unwrap(), &[&a, &b]);
+                assert_eq!(draw(points.preview.as_ref().map(|p| &p.item), true, dpr), (false, false));
+                points.preview = Preview::new(&b, points.generation);
+                points.retire_context(true); // actual offline/connection retirement
+                assert_eq!(draw(points.preview.as_ref().map(|p| &p.item), true, dpr), (false, false));
+            }
+        });
+    }
+}
+
+#[test]
 fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
     use egui::{Color32,Pos2};
     let ctx=egui::Context::default();ui::install_fonts(&ctx);
@@ -392,12 +568,15 @@ fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
         }
     }
     let url="bytes://w53-contained-fixture.gif";ctx.include_bytes(url,gif);
-    let item=RewardItem{class:class::BACKGROUND,image:url.into(),animated:true,..Default::default()};
+    // Parser represents an absent/null animated hint as false; the actual
+    // two decoded GIF frames, not wire metadata, determine what is painted.
+    let item=RewardItem{class:class::BACKGROUND,image:url.into(),animated:false,..Default::default()};
     let screen=Rect::from_min_size(Pos2::ZERO,vec2(400.0,400.0));
     let rect=Rect::from_min_size(egui::pos2(20.0,20.0),vec2(260.0,260.0));
     let mut time=0.0;
     for stage in 0..2{
-        let mut seen=false;
+        let mut colors=Vec::new();
+        let mut ids=Vec::new();
         for _ in 0..150{
             time+=0.08;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|ui|
@@ -411,19 +590,23 @@ fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
                         assert!(c==Color32::RED||c==Color32::BLUE);
                         assert_eq!(img.pixels[143],Color32::GREEN);
                         assert!(m.vertices.iter().any(|v|v.uv==Pos2::ZERO)&&m.vertices.iter().any(|v|v.uv==egui::pos2(1.0,1.0)));
-                        seen=true;
+                        if colors.last()!=Some(&c) { colors.push(c); }
+                        if !ids.contains(&m.texture_id) { ids.push(m.texture_id); }
                     }
                 }
             });
-            if seen {break;}
+            if colors.len()>=2 {break;}
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(seen,"actual synthetic GIF decoder and contain paint, stage {stage}");
+        assert_eq!(colors, [Color32::RED, Color32::BLUE],
+            "both actual frames, beginning at frame zero on every entry, stage {stage}");
         // Leave the page and consume its empty frames too.
         for _ in 0..3{
             time+=0.2;
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),..Default::default()},|_|{});
             textures.finish(&mut out);
         }
+        assert!(ids.iter().all(|&id| textures.image(id).is_none() && ctx.tex_manager().read().meta(id).is_none()),
+            "retiring the view releases the generation's actual uploads");
     }
 }
