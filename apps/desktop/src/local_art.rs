@@ -785,6 +785,16 @@ impl ChangeFeedback {
         self.rows[index] = Some(ChangeRow { operation, receipt, reset_focus_consumed: false });
     }
 
+    /// A cancellation cannot replace a newer mutation's in-flight receipt.
+    pub(crate) fn retire_picker_feedback(&mut self, expected: ChangeBinding, kind: &str) {
+        if self.scope == expected && let Some(index) = Self::index(kind) {
+            let row = &mut self.rows[index];
+            if row.as_ref().is_some_and(|row| row.status() != ChangeStatus::Pending) {
+                *row = None;
+            }
+        }
+    }
+
     pub(crate) fn status(&self, kind: &str) -> Option<(ChangeOperation, ChangeStatus)> {
         let row = self.rows[Self::index(kind)?].as_ref()?;
         Some((row.operation, row.status()))
@@ -1097,8 +1107,29 @@ pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
     uri
 }
 
+pub(crate) fn is_local_art_uri(uri: &str) -> bool {
+    uri.starts_with(PREFIX)
+}
+
 pub(crate) fn is_registered_uri(uri: &str) -> bool {
-    !uri.starts_with(PREFIX) || KNOWN.lock().ok().is_some_and(|known| known.source_for(uri).is_some())
+    !is_local_art_uri(uri) || KNOWN.lock().ok().is_some_and(|known| known.source_for(uri).is_some())
+}
+
+/// Read-only paint validation: never schedule a source probe, mark demand, or
+/// treat a retired custom URI as the default. The caller already owns a view.
+pub(crate) fn preview_registration_matches(app: model::AppId, kind: &str, uri: Option<&str>) -> bool {
+    let Some(kind) = approved_kind(kind) else { return false };
+    app != 0 && KNOWN.lock().ok().is_some_and(|known| {
+        let slot = known.slots.get(&(app, kind));
+        if slot.is_some_and(|slot| slot.mutation.is_some()) {
+            return false;
+        }
+        match uri {
+            Some(uri) => known.source_for(uri).is_some_and(|source|
+                (source.identity.app, source.identity.kind) == (app, kind)),
+            None => slot.and_then(|slot| slot.ready.as_ref()).is_none(),
+        }
+    })
 }
 
 pub(crate) fn install(ctx: &egui::Context) {
@@ -1142,6 +1173,79 @@ impl BytesLoader for LocalArt {
     fn forget_all(&self) {}
     fn byte_size(&self) -> usize {
         KNOWN.lock().map_or(0, |known| known.cached_bytes)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod preview_test_art {
+    use super::*;
+
+    pub(crate) struct Registration {
+        key: ArtKey,
+        pub(crate) uri: String,
+    }
+
+    impl Registration {
+        pub(crate) fn new(app: model::AppId, kind: &'static str, ext: &'static str,
+            body: Vec<u8>, [w, h]: [u32; 2]) -> Self
+        {
+            let key = (app, kind);
+            let mut reg = KNOWN.lock().unwrap();
+            assert!(!reg.slots.contains_key(&key), "fixture must own an unused art slot");
+            let now = Instant::now();
+            let slot = reg.slot(key, now).unwrap();
+            slot.revision = ticket();
+            let job = Probe { key, id: ticket(), revision: slot.revision };
+            slot.request = Some(job.id);
+            let root = Path::new("w53-in-memory-art");
+            let identity = Registered {
+                app, kind, ext, path: root.join(app.to_string()).join(format!("{kind}.{ext}")),
+                stamp: Fingerprint {
+                    len: body.len() as u64, modified: SystemTime::UNIX_EPOCH, created: None,
+                    #[cfg(any(unix, windows))]
+                    identity: (1, u64::from(app)),
+                },
+            };
+            let uri = token(&identity, job.revision);
+            let _ = reg.publish(&job, root, Some(Source {
+                identity, uri: uri.clone(), body: Bytes::from(body), size: egui::vec2(w as f32, h as f32),
+            }), now);
+            assert!(reg.source_for(&uri).is_some());
+            Self { key, uri }
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            let mut reg = KNOWN.lock().unwrap();
+            if reg.source_for(&self.uri).is_some() {
+                let _ = reg.pull_source(self.key);
+                reg.slots.remove(&self.key);
+            }
+        }
+    }
+
+    pub(crate) fn quadrant_jpeg(orientation: u16) -> Vec<u8> {
+        let rgb = image::RgbImage::from_fn(192, 128, |x, y| {
+            image::Rgb(match (x >= 96, y >= 64) {
+                (false, false) => [240, 16, 16],
+                (true, false) => [16, 240, 16],
+                (false, true) => [16, 16, 240],
+                (true, true) => [240, 240, 16],
+            })
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&rgb).unwrap();
+        // Minimal little-endian EXIF APP1 containing only Orientation.
+        let [lo, hi] = orientation.to_le_bytes();
+        let exif = [
+            0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0,
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0,
+            0x12, 0x01, 3, 0, 1, 0, 0, 0, lo, hi, 0, 0, 0, 0, 0, 0,
+        ];
+        jpeg.splice(2..2, exif);
+        jpeg
     }
 }
 

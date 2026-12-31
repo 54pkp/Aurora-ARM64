@@ -962,6 +962,15 @@ impl ArtworkPicker {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_buffered_test_pick(&mut self, ctx: &egui::Context,
+        rt: &tokio::runtime::Runtime, scope: PickScope, kind: &'static str, previous: Option<String>,
+        reply: Result<Option<std::path::PathBuf>, ChangeError>,
+    ) {
+        self.start_with(ctx, rt.handle(), scope, kind, previous, std::future::ready(reply)).unwrap();
+        rt.block_on(&mut self.pending.as_mut().unwrap().task).unwrap();
+    }
+
     // Poll only; the bound chooser can never submit an import from its task.
     fn poll_with<T>(&mut self, scope: Option<PickScope>, frame: u64, clock: impl FnOnce() -> std::time::Instant,
         foreground: bool, current: impl FnOnce(AppId, &'static str, Option<&str>) -> bool,

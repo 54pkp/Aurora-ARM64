@@ -3,7 +3,8 @@ use super::super::*;
 use super::{Binding, binding};
 use crate::builtin::library::{ArtworkPicker, clear_custom_art, custom_art};
 use crate::local_art::{
-    ChangeError, ChangeFeedback, ChangeOperation, ChangeStatus, is_registered_uri,
+    ChangeError, ChangeFeedback, ChangeOperation, ChangeReceipt, ChangeStatus, is_registered_uri,
+    preview_registration_matches,
 };
 
 type Receipt = Option<(ChangeOperation, ChangeStatus)>;
@@ -74,6 +75,72 @@ impl PreviewVersion {
             && latest.app != 0
             && latest.source().as_deref() == Some(uri)
             && registered(uri)
+    }
+}
+
+// Only retain the three texture IDs actually submitted by this visible visit.
+// A pending native dialog is not authority to restart probes/decode, upload a
+// texture, hold an evicted allocation alive, or show a newly selected source.
+#[derive(Clone)]
+struct PaintedPreviews {
+    scope: Binding,
+    frame: u64,
+    rows: [Option<PaintedPreview>; 3],
+}
+
+#[derive(Clone)]
+struct PaintedPreview {
+    custom: Option<String>,
+    texture: egui::load::SizedTexture,
+    still_owner: Option<String>,
+}
+
+impl PaintedPreviews {
+    fn key(ctx: &egui::Context) -> Id {
+        Id::new(("w53-properties-art-painted-previews", ctx.viewport_id()))
+    }
+
+    fn begin(ctx: &egui::Context, scope: Option<Binding>, foreground: bool) -> Option<Self> {
+        let key = Self::key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| {
+            let old = data.get_temp::<Self>(key);
+            data.remove::<Self>(key);
+            let scope = scope?;
+            if foreground {
+                return Some(Self { scope, frame, rows: [None, None, None] });
+            }
+            let mut old = old.filter(|old| old.scope == scope &&
+                (old.frame == frame || old.frame.checked_add(1) == Some(frame)))?;
+            old.frame = frame;
+            Some(old)
+        })
+    }
+
+    fn save(self, ctx: &egui::Context) {
+        let key = Self::key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, self));
+    }
+
+    fn passive_image(&mut self, ctx: &egui::Context, index: usize, kind: &str,
+        receipt: Receipt, bounds: Rect, visible: Rect) -> Option<PreviewImage>
+    {
+        let cached = self.rows[index].as_ref()?;
+        let texture = cached.texture;
+        let resident = matches!(texture.id, egui::TextureId::Managed(_))
+            && ctx.tex_manager().read().meta(texture.id).is_some_and(|meta|
+                texture.size == vec2(meta.size[0] as f32, meta.size[1] as f32));
+        if is_pending(receipt) || !resident
+            || !preview_registration_matches(self.scope.2, kind, cached.custom.as_deref())
+            || cached.still_owner.as_deref().is_some_and(|uri|
+                !crate::image_cache::retain_linear_still_for_pass(ctx, uri, texture.id))
+        {
+            self.rows[index] = None;
+            return None;
+        }
+        contain(bounds, texture.size)
+            .filter(|target| target.intersect(visible).is_positive())
+            .map(|target| (texture, target))
     }
 }
 
@@ -379,11 +446,61 @@ fn draw_preview(
     );
 }
 
+type StartPicker<'a> = &'a dyn Fn(&mut ArtworkPicker, &egui::Context, Binding,
+    &'static str, Option<String>) -> Result<(), ChangeError>;
+
+struct DrawAuthority<'a> {
+    owner: model::SteamId,
+    launch_epoch: u64,
+    allowed: bool,
+    start_picker: StartPicker<'a>,
+    reset_art: fn(&egui::Context, AppId, &'static str) -> Result<ChangeReceipt, ChangeError>,
+}
+
+fn picker_cell(ctx: &egui::Context) -> std::sync::Arc<std::sync::Mutex<ArtworkPicker>> {
+    let key = Id::new(("m29g-properties-art-picker", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<ArtworkPicker>>>(key).clone()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw(
     bp: &mut BigPicture,
     ui: &mut Ui,
     f: &mut Frame<'_>,
+    app: AppId,
+    owner: Option<model::SteamId>,
+    has_inline_confirm: bool,
+    left: f32,
+    y: f32,
+    width: f32,
+    clip: Rect,
+    s: f32,
+    odin_body: bool,
+    card_gap: f32,
+    row_h: f32,
+    card_detail_h: f32,
+    sort_available: bool,
+    sort_blocks_art: bool,
+) -> f32 {
+    let rt = f.app._rt.handle();
+    let start_picker = |picker: &mut ArtworkPicker, ctx: &egui::Context, scope: Binding,
+                        kind: &'static str, previous: Option<String>| {
+        picker.start(ctx, rt, scope, kind, previous)
+    };
+    draw_bound(bp, ui, DrawAuthority {
+        owner: f.app.state.steam_id, launch_epoch: f.app.state.launch_epoch,
+        allowed: !f.app.exiting && !f.app.demo, start_picker: &start_picker, reset_art: clear_custom_art,
+    }, app, owner, has_inline_confirm, left, y, width, clip, s, odin_body,
+        card_gap, row_h, card_detail_h, sort_available, sort_blocks_art)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bound(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    authority: DrawAuthority<'_>,
     app: AppId,
     owner: Option<model::SteamId>,
     has_inline_confirm: bool,
@@ -399,14 +516,13 @@ pub(in crate::bigpicture) fn draw(
     sort_available: bool,
     sort_blocks_art: bool,
 ) -> f32 {
-    let binding = binding(bp, owner, f.app.state.launch_epoch).filter(|scope| {
-        scope.0 == f.app.state.steam_id
+    let binding = binding(bp, owner, authority.launch_epoch).filter(|scope| {
+        scope.0 == authority.owner
             && scope.2 == app
             && bp.active
             && bp.is_steam_skin()
             && !bp.in_game()
-            && !f.app.exiting
-            && !f.app.demo
+            && authority.allowed
     });
     let mut feedback = ChangeFeedback::begin(ui.ctx(), binding);
     // A native picker can take OS focus without ending the Properties visit.
@@ -423,18 +539,19 @@ pub(in crate::bigpicture) fn draw(
         )
         && !bp.launch_modal_owns_input()
         && ui.is_visible()
+        && ui.ctx().input(|input| input.viewport().minimized != Some(true))
         && ui.opacity() >= 0.99
         && ui.is_enabled()
         && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
         && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none();
-    let available = route_open && !ui.ctx().will_discard() && property_view_clear(bp, ui, app, has_inline_confirm);
+    let discarding = ui.ctx().will_discard();
+    let available = route_open && !discarding && property_view_clear(bp, ui, app, has_inline_confirm);
     let admitted = binding.filter(|_| available);
-    let picker_key = Id::new(("m29g-properties-art-picker", ui.ctx().viewport_id()));
-    let picker_cell = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<ArtworkPicker>>>(picker_key).clone()
-    });
-    let mut picker = picker_cell.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((kind, outcome)) = picker.poll(ui.ctx(), binding.filter(|_| route_open), available,
+    let cell = picker_cell(ui.ctx());
+    let mut picker = cell.lock().unwrap_or_else(|p| p.into_inner());
+    let mut restored_change_focus = false;
+    if !discarding
+        && let Some((kind, outcome)) = picker.poll(ui.ctx(), binding.filter(|_| route_open), available,
         |kind| feedback.as_ref().is_some_and(|v| !is_pending(v.status(kind))))
         && let Some(view) = feedback.as_mut()
     {
@@ -443,7 +560,11 @@ pub(in crate::bigpicture) fn draw(
             Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
             Ok(None) => {
                 let id = Id::unique(("bp-game-change-art", app, kind));
-                if let Some(row) = cancel_focus(admitted, binding.filter(|_| route_open && page_active), id) {
+                if let Some(scope) = admitted
+                    && let Some(row) = cancel_focus(admitted, binding.filter(|_| route_open && page_active), id)
+                {
+                    view.retire_picker_feedback(scope, kind);
+                    restored_change_focus = true;
                     bp.focus.retire_drawer_pointer_for_repaint();
                     bp.focus.take_press();
                     bp.focus.current = Some(row);
@@ -453,8 +574,17 @@ pub(in crate::bigpicture) fn draw(
         }
         ui.ctx().request_repaint();
     }
-    let mut layout = PreviewLayout::begin(ui.ctx(), admitted);
-    let mut first = !sort_available && available;
+    // poll() retires mismatched visit/app/owner/frame before touching the channel.
+    // After that check, an unfocused view with a surviving picker can only paint
+    // already submitted pixels. It does not acquire activation/receipt authority.
+    let passive = !available && route_open && !discarding
+        && !super::super::super::handoff::focused(ui.ctx()) && picker.kind().is_some();
+    let paint_binding = binding.filter(|_| available || passive);
+    let mut painted = (!discarding)
+        .then(|| PaintedPreviews::begin(ui.ctx(), paint_binding, available)).flatten();
+    let mut layout = (!discarding)
+        .then(|| PreviewLayout::begin(ui.ctx(), paint_binding)).flatten();
+    let mut first = !sort_available && available && !restored_change_focus;
     let row_height = if odin_body { card_detail_h } else { row_h };
     let row_step = row_height + if odin_body { card_gap } else { 0.0 };
 
@@ -464,7 +594,8 @@ pub(in crate::bigpicture) fn draw(
     y += row_step;
     let orientation_id=Id::unique(("m28z-art-preview-orientation",app));
     let portrait=layout.is_some_and(|p|p.portrait);
-    let orientation_scope=admitted.map(|scope|Id::unique(("m28z-art-preview-orientation",scope,portrait)));
+    let orientation_scope=admitted.filter(|_| picker.kind().is_none())
+        .map(|scope|Id::unique(("m28z-art-preview-orientation",scope,portrait)));
     let current_ratio=if portrait {"2:3"} else {"16:9"};
     let next_ratio=if portrait {"16:9"} else {"2:3"};
     let orientation_changed=guarded_complete_property_row(ui,&mut bp.focus,orientation_id,
@@ -493,13 +624,17 @@ pub(in crate::bigpicture) fn draw(
         ui.ctx().data_mut(|d|d.insert_temp(key,*state));
     }
 
-    for (kind, label) in [
+    for (index, (kind, label)) in [
         ("capsule", t!("Custom cover")),
         ("hero", t!("Custom background")),
         ("logo", t!("Custom logo")),
-    ] {
+    ].into_iter().enumerate() {
         let version = PreviewVersion::read(app, kind, page_active, admitted, feedback.as_ref());
-        let receipt = version.receipt;
+        let receipt = if passive {
+            feedback.as_ref().and_then(|view| view.status(kind))
+        } else {
+            version.receipt
+        };
         let pending = is_pending(receipt) || picker.kind() == Some(kind);
         let custom = &version.custom;
         let envelope =
@@ -531,7 +666,8 @@ pub(in crate::bigpicture) fn draw(
             ))
         });
         let reset_enabled = known_custom(custom.as_deref());
-        let applied_to_current = receipt.is_some_and(|(_, status)| status == ChangeStatus::Applied)
+        let applied_to_current = !passive
+            && receipt.is_some_and(|(_, status)| status == ChangeStatus::Applied)
             && feedback
                 .as_ref()
                 .is_some_and(|view| view.applied_matches_preview(kind, custom.as_deref()));
@@ -541,7 +677,7 @@ pub(in crate::bigpicture) fn draw(
             Some(t!("Waiting for file selection"))
         } else {
             receipt_label(receipt, applied_to_current, preview_ready)
-                .or_else(|| (!available).then(|| t!("Unavailable")))
+                .or_else(|| (!available && !passive).then(|| t!("Unavailable")))
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
@@ -583,7 +719,7 @@ pub(in crate::bigpicture) fn draw(
             && let Some(view) = feedback.as_mut()
         {
             if let Some(scope) = admitted
-                && let Err(error) = picker.start(ui.ctx(), f.app._rt.handle(), scope, kind, custom.clone())
+                && let Err(error) = (authority.start_picker)(&mut picker, ui.ctx(), scope, kind, custom.clone())
             {
                 view.record(kind, ChangeOperation::Import, Err(error));
                 ui.ctx().request_repaint();
@@ -616,11 +752,19 @@ pub(in crate::bigpicture) fn draw(
             && let Some(view) = feedback.as_mut()
             && !is_pending(view.status(kind))
         {
-            let outcome = clear_custom_art(ui.ctx(), app, kind);
+            let outcome = (authority.reset_art)(ui.ctx(), app, kind);
             if outcome.is_err() {
                 ui.ctx().request_repaint();
             }
             view.record(kind, ChangeOperation::Reset, outcome);
+        }
+
+        if passive {
+            let image = painted.as_mut().and_then(|painted|
+                painted.passive_image(ui.ctx(), index, kind, receipt, preview, visible));
+            draw_preview(ui, preview, visible, image,
+                preview_placeholder(is_pending(receipt), false), odin_body, s);
+            continue;
         }
 
         // Change/Reset can invalidate a candidate in this very pass. A worker
@@ -628,7 +772,7 @@ pub(in crate::bigpicture) fn draw(
         // resolves. Only submit a texture once the same app/type still selects
         // it, even when the old URI remains registered or is a default URL.
         let current_page = app != 0 && bp.page() == Page::GameManage(app);
-        let current_scope = super::binding(bp, owner, f.app.state.launch_epoch)
+        let current_scope = super::binding(bp, owner, authority.launch_epoch)
             .filter(|scope| Some(*scope) == admitted && current_page && property_view_clear(bp, ui, app, has_inline_confirm)
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active());
         let latest = PreviewVersion::read(app, kind, current_page, current_scope, feedback.as_ref());
@@ -647,7 +791,24 @@ pub(in crate::bigpicture) fn draw(
         } else {
             preview_placeholder(is_pending(latest.receipt) || picker.kind() == Some(kind), loading)
         };
+        if let (Some(painted), Some((texture, _)), Some(source)) =
+            (painted.as_mut(), image.as_ref(), source.as_deref())
+        {
+            let still_owner = ui.ctx().tex_manager().read().meta(texture.id).and_then(|meta| {
+                let name = meta.name.as_str();
+                (name == source || w::parse_sized(name).is_some_and(|(uri, ..)| uri == source))
+                    .then(|| meta.name.clone())
+            });
+            painted.rows[index] = Some(PaintedPreview {
+                texture: *texture,
+                custom: latest.custom.clone(),
+                still_owner,
+            });
+        }
         draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
+    }
+    if let Some(painted) = painted {
+        painted.save(ui.ctx());
     }
     if let Some(feedback) = feedback {
         feedback.save(ui.ctx());
@@ -988,6 +1149,229 @@ mod tests {
             assert!(!active_a.same_source_slot(&inactive_a));
             assert!(!active_a.same_source_slot(&active_b));
             assert!(active_a.still_current(&active_a, "synthetic:a", |_| true));
+        }
+    }
+
+    #[test]
+    fn w53_sized_local_jpeg_orientation_before_fit_and_cover() {
+        use crate::local_art::preview_test_art::{Registration, quadrant_jpeg};
+
+        for (i, orientation, colors) in [
+            (0, 1, [0, 1, 2, 3]),
+            (1, 2, [1, 0, 3, 2]),
+            (2, 6, [2, 0, 3, 1]),
+            (3, 8, [1, 3, 0, 2]),
+        ] {
+            let jpeg = quadrant_jpeg(orientation);
+            let art = Registration::new(4_210_201_110 + i, "capsule", "jpg", jpeg, [192, 128]);
+            let ctx = egui::Context::default();
+            crate::local_art::install(&ctx);
+            crate::sized_images::SizedLoader::install(&ctx);
+            crate::image_cache::install_bounded_texture_loader(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let bounds = Rect::from_min_size(pos2(14.0, 18.0), vec2(48.0, 48.0));
+            let expected = if orientation >= 6 { [43, 64] } else { [64, 43] };
+            let cover_expected = if orientation >= 6 { [64, 96] } else { [96, 64] };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let mut fit = None;
+                let mut cover = None;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    fit = resolve_preview(ui, bounds, bounds, Some(&art.uri)).into_image();
+                    let cover_slot = bounds.translate(vec2(60.0, 0.0));
+                    cover = w::cover_texture_first_for_size(ui, cover_slot.size(), &[&art.uri]).1;
+                    draw_preview(ui, bounds, bounds, fit, "", false, 1.0);
+                    if let Some(cover) = cover {
+                        w::paint_cover_texture_at(ui, cover_slot, cover, egui::CornerRadius::ZERO);
+                    }
+                });
+                if let (Some((fit, target)), Some(cover)) = (fit, cover) {
+                    textures.with_frame(&mut out, |frame, output| {
+                        for (texture, dims, rect) in [(fit, expected, target),
+                            (cover, cover_expected, bounds.translate(vec2(60.0, 0.0)))]
+                        {
+                            let image = frame.image(texture.id).expect("worker texture was uploaded");
+                            assert_eq!(image.size, dims, "EXIF {orientation}");
+                            for ((x, y), want) in [
+                                (dims[0] / 4, dims[1] / 4),
+                                (dims[0] * 3 / 4, dims[1] / 4),
+                                (dims[0] / 4, dims[1] * 3 / 4),
+                                (dims[0] * 3 / 4, dims[1] * 3 / 4),
+                            ].into_iter().zip(colors) {
+                                let pixel = image.pixels[y * dims[0] + x];
+                                let (r, g, b) = (pixel.r(), pixel.g(), pixel.b());
+                                assert_eq!([r > 160, g > 160, b > 160], match want {
+                                    0 => [true, false, false],
+                                    1 => [false, true, false],
+                                    2 => [false, false, true],
+                                    _ => [true, true, false],
+                                }, "EXIF {orientation}, ({x}, {y}): {pixel:?}");
+                            }
+                            assert!(output.shapes.iter().any(|s| match &s.shape {
+                                // The standard cover uses Image::paint_at (RectShape/brush).
+                                egui::Shape::Rect(shape) if texture.id == cover.id => shape.rect == rect
+                                    && shape.brush.as_ref().is_some_and(|b| b.fill_texture_id == texture.id),
+                                // The actual Properties painter uses Painter::image (epaint mesh).
+                                egui::Shape::Mesh(mesh) if texture.id == fit.id => mesh.texture_id == texture.id
+                                    && mesh.calc_bounds() == rect
+                                    && mesh.vertices.iter().any(|v| v.uv == Pos2::ZERO)
+                                    && mesh.vertices.iter().any(|v| v.uv == pos2(1.0, 1.0)),
+                                _ => false,
+                            }), "no real fit/cover paint for EXIF {orientation}");
+                            assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                                .iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                                    if m.texture_id == texture.id && m.vertices.len() >= 4)));
+                        }
+                    });
+                    break;
+                }
+                textures.finish(&mut out);
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for EXIF {orientation}");
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            let retired = art.uri.clone();
+            drop(art);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                assert_eq!(resolve_preview(ui, bounds, bounds, Some(&retired)), PreviewResolve::Unavailable);
+            });
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn w53_properties_art_chooser_blur_is_passive_and_cancel_retires_prior_feedback() {
+        use crate::local_art::preview_test_art::Registration;
+        const KINDS: [&str; 3] = ["capsule", "hero", "logo"];
+        let png = |color: [u8; 4]| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 48, image::Rgba(color)))
+                .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        for (case, lang, scale) in [
+            (0, i18n::Lang::SimplifiedChinese, 1.0_f32),
+            (1, i18n::Lang::Russian, 1.5_f32),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let app = 4_210_201_124 + case;
+                let mut sources = KINDS.map(|kind|
+                    Some(Registration::new(app, kind, "png", png([26, 160, 38, 255]), [64, 48])));
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                crate::local_art::install(&ctx);
+                crate::sized_images::SizedLoader::install(&ctx);
+                crate::image_cache::install_bounded_texture_loader(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.active = true;
+                bp.open(Page::GameManage(app), 1.0);
+                bp.manage.property_tab = GamePropertiesTab::Customization;
+                let scope = binding(&bp, Some(7), 3).expect("fixture Properties scope");
+                let hero_row = Id::unique(("bp-game-change-art", app, "hero"));
+                let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                let cell = picker_cell(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1450.0, 1250.0));
+                let start = |_: &mut ArtworkPicker, _: &egui::Context, _: Binding,
+                    _: &'static str, _: Option<String>| -> Result<(), ChangeError> {
+                    panic!("old input must never open a native chooser");
+                };
+                let mut render = |bp: &mut BigPicture, focused, cover, press| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused, screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, press);
+                        draw_bound(bp, ui, DrawAuthority {
+                            owner: 7, launch_epoch: 3, allowed: true, start_picker: &start,
+                            reset_art: |_, _, _| panic!("test must never write artwork"),
+                        }, app, Some(7), cover, 22.0, 25.0, 1060.0, screen, scale,
+                            true, 6.0, 44.0 * scale, 48.0 * scale, false, false);
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        let mut ids = std::collections::HashSet::new();
+                        for shape in &output.shapes {
+                            let egui::Shape::Mesh(mesh) = &shape.shape else { continue };
+                            if let Some(image) = frame.image(mesh.texture_id)
+                                && image.pixels.first() == Some(&Color32::from_rgb(26, 160, 38))
+                            {
+                                ids.insert(mesh.texture_id);
+                            }
+                        }
+                        let mesh_ids: std::collections::HashSet<_> =
+                            ctx.tessellate(output.shapes.clone(), output.pixels_per_point)
+                                .into_iter().filter_map(|p| match p.primitive {
+                                    egui::epaint::Primitive::Mesh(m) => Some(m.texture_id),
+                                    _ => None,
+                                }).collect();
+                        assert!(ids.is_subset(&mesh_ids));
+                        let waiting = output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Waiting for file selection")));
+                        (ids, waiting)
+                    })
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let warm = loop {
+                    let (ids, _) = render(&mut bp, true, false, false);
+                    if ids.len() == 3 { break ids; }
+                    assert!(std::time::Instant::now() < deadline, "three registered previews did not paint");
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                };
+                let mut feedback = ChangeFeedback::begin(&ctx, Some(scope)).unwrap();
+                feedback.record("hero", ChangeOperation::Import, Err(ChangeError::Storage));
+                feedback.record("capsule", ChangeOperation::Reset, Err(ChangeError::Incomplete));
+                feedback.save(&ctx);
+                let start_buffered = |previous: &Registration, kind, reply| {
+                    cell.lock().unwrap().start_buffered_test_pick(
+                        &ctx, &rt, scope, kind, Some(previous.uri.clone()), reply,
+                    );
+                };
+                let rows = || ctx.data(|data| data.get_temp::<ChangeFeedback>(ChangeFeedback::key(&ctx)));
+                start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
+                let (blur, waiting) = render(&mut bp, false, false, true);
+                assert_eq!(blur, warm);
+                assert!(waiting, "a buffered cancel cannot be read while blurred");
+                assert_eq!(cell.lock().unwrap().kind(), Some("hero"));
+                let change_retired = render(&mut bp, true, false, true);
+                assert_eq!(change_retired, (warm.clone(), false));
+                assert_eq!(bp.focus.current, Some(hero_row));
+                assert_eq!(bp.preferred, Some(hero_row));
+                assert_eq!(cell.lock().unwrap().kind(), None);
+                let feedback = ChangeFeedback::begin(&ctx, Some(scope)).unwrap();
+                assert_eq!(feedback.status("hero"), None);
+                assert_eq!(feedback.status("capsule"),
+                    Some((ChangeOperation::Reset, ChangeStatus::Failed(ChangeError::Incomplete))));
+                for (kind, source) in KINDS.into_iter().zip(&sources) {
+                    assert!(preview_registration_matches(app, kind, source.as_ref().map(|s| s.uri.as_str())));
+                }
+
+                start_buffered(sources[1].as_ref().unwrap(), "hero", Err(ChangeError::Source));
+                assert_eq!(render(&mut bp, false, false, false), (warm.clone(), true));
+                assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"), None);
+                assert_eq!(render(&mut bp, true, false, false), (warm.clone(), false));
+                assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
+                    Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
+
+                start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
+                let old = sources[2].take().unwrap();
+                let retired = old.uri.clone();
+                drop(old);
+                sources[2] = Some(Registration::new(app, "logo", "png", png([26, 160, 38, 255]), [64, 48]));
+                assert_ne!(sources[2].as_ref().unwrap().uri, retired);
+                let (blur, waiting) = render(&mut bp, false, false, false);
+                assert!(waiting && blur.len() == 2 && blur.is_subset(&warm));
+                assert_eq!(render(&mut bp, false, true, false), (Default::default(), false));
+                assert_eq!(cell.lock().unwrap().kind(), None, "covered chooser must retire without consuming");
+                assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
+                    Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
+
+                start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
+                bp.open(Page::GameManage(app + 20), 2.0);
+                bp.manage.property_tab = GamePropertiesTab::Customization;
+                assert_eq!(render(&mut bp, true, false, false), (Default::default(), false));
+                assert_eq!(cell.lock().unwrap().kind(), None, "another game cannot receive old Cancel");
+                assert_ne!(bp.focus.current, Some(hero_row));
+            });
         }
     }
 
