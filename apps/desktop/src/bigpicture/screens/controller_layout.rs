@@ -20354,6 +20354,7 @@ mod tests {
             revision: 1, expected: cfg.clone(), devices: vec![], document: None, sets: None,
             native_scope: Some(scope.clone()), endpoint: None, axis_ticket: None,
             native_epochs:(9,1,1), virtual_pref:None, deadzone:DeadzoneReadback::Unavailable, trigger_committed:false,
+            gyro_activation: Default::default(),
         };
         fn has_visible_ordinal(shape: &egui::Shape, clip: Rect, prefix: &str) -> bool {
             match shape {

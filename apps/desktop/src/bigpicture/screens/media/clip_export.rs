@@ -1556,6 +1556,7 @@ mod tests {
                         path: PathBuf::new(),
                         game_shots: vec![],
                         incomplete_game_shots: false,
+                        recording_read: RecordingRead::Complete,
                         recordings_dir: Some(Arc::new(super::super::tests::inert_gallery_handle())),
                         recordings_path: Some(PathBuf::from("/managed/recordings")),
                         names: vec![
@@ -1820,6 +1821,7 @@ mod tests {
                         path: PathBuf::new(),
                         game_shots: vec![],
                         incomplete_game_shots: false,
+                        recording_read: RecordingRead::Complete,
                         recordings_dir: Some(Arc::new(super::super::tests::inert_gallery_handle())),
                         recordings_path: Some(PathBuf::from("/managed/recordings")),
                         names: vec![
