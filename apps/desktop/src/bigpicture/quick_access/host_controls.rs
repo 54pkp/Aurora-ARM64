@@ -2291,7 +2291,8 @@ impl Panel {
         if volume_first && let Some(output) = &controls.current {
             rhythm.audio_heading(rows, &palette);
             if let Some(value) = volume_intent(&mut self.volume_track, rows) {
-                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
+                // This legacy setter has no admission receipt; even after the call
+                // a success cue could falsely confirm a rejected step.
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
@@ -2498,7 +2499,8 @@ impl Panel {
                 rows.note(t!("Volume exceeds 100%."));
             }
             if !volume_first && let Some(value) = volume_intent(&mut self.volume_track, rows) {
-                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
+                // This legacy setter has no admission receipt; even after the call
+                // a success cue could falsely confirm a rejected step.
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }

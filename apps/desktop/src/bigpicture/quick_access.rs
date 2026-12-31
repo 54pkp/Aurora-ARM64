@@ -15132,13 +15132,215 @@ pub(super) struct QamOutputKey {
     pub(super) to: super::system::Output,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QamOutputOutcome {
     Pending,
     Confirmed,
     Stale,
     Unconfirmed,
+}
+
+// A synchronous admission failure has NO worker receipt. Keep its short-lived
+// presentation local to the exact open visit, painted endpoint and route.
+// It never posts a global toast, takes focus, or produces/retries a command.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy)]
+struct VolumeRefusal<S> {
+    scope: S,
+    reason: QamOutputOutcome,
+    frame: u64,
+    until: Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<S: Copy + PartialEq> VolumeRefusal<S> {
+    fn visible(state: &mut Option<Self>, scope: Option<S>, frame: u64, now: Instant)
+        -> Option<(QamOutputOutcome, Duration)>
+    {
+        let old = state.as_mut()?;
+        if scope == Some(old.scope) && now < old.until
+            && (frame == old.frame || old.frame.checked_add(1) == Some(frame))
+        {
+            old.frame = frame;
+            return Some((old.reason, old.until.saturating_duration_since(now)));
+        }
+        *state = None;
+        None
+    }
+
+    fn admission<K>(state: &mut Option<Self>, scope: Option<S>, frame: u64, now: Instant,
+        admit_once: impl FnOnce() -> Result<K, QamOutputOutcome>) -> Option<K>
+    {
+        match admit_once() {
+            Ok(key) => {
+                *state = None;
+                Some(key)
+            }
+            Err(reason) => {
+                // Same rejection in the same burst cannot extend its lifetime.
+                if Self::visible(state, scope, frame, now).map(|(previous, _)| previous) != Some(reason) {
+                    *state = scope.map(|scope| Self {scope, reason, frame, until: now + Duration::from_secs(2)});
+                }
+                None
+            }
+        }
+    }
+}
+
+// The caller has already matched the provider's key and current route. A
+// presentation-only refusal cannot produce an asynchronous terminal toast.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn take_qam_output_terminal<K, S>(receipt: &mut Option<K>, refusal: &mut Option<VolumeRefusal<S>>,
+    outcome: QamOutputOutcome) -> Option<QamOutputOutcome>
+{
+    if outcome == QamOutputOutcome::Pending || receipt.take().is_none() { return None; }
+    *refusal = None;
+    (outcome != QamOutputOutcome::Confirmed).then_some(outcome)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_volume_refusal_label(reason: QamOutputOutcome, lang: i18n::Lang) -> &'static str {
+    match reason {
+        QamOutputOutcome::Pending => t!("Audio change pending.", @lang lang),
+        QamOutputOutcome::Stale => t!("Audio source changed.", @lang lang),
+        _ => t!("Audio change not confirmed.", @lang lang),
+    }
+}
+
+// This is a paint-only viewport overlay; neither its position nor its lifetime
+// depends on the mixer height or the scrolled content cursor.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_qam_volume_refusal(p: &egui::Painter, body: Rect, focus: Option<Rect>, scale: f32, message: &str)
+    -> Option<Rect>
+{
+    let bounds = body.intersect(p.clip_rect());
+    if !bounds.is_positive() { return None; }
+    let pad = (6.0 * scale).min(bounds.width() / 8.0).min(bounds.height() / 8.0);
+    let area = bounds.shrink(pad);
+    let p = p.with_clip_rect(area);
+    let fg = Color32::WHITE;
+    let galley = p.layout(message.to_owned(), w::font(16.0 * scale), fg, (area.width() - 2.0 * pad).max(1.0));
+    let height = (galley.size().y + 2.0 * pad).min(area.height());
+    let width = (galley.size().x + 2.0 * pad).min(area.width());
+    let mut top = area.bottom() - height;
+    let x = area.center().x - width * 0.5;
+    if focus.is_some_and(|r| r.intersects(Rect::from_min_size(pos2(x, top), vec2(width, height)))) {
+        top = area.top();
+    }
+    let badge = Rect::from_min_size(pos2(x, top), vec2(width, height));
+    p.rect_filled(badge, 4.0, Color32::from_gray(34));
+    p.galley(badge.min + vec2(pad, pad), galley, fg);
+    Some(badge)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_qam_volume_refusal_is_not_a_receipt_and_cannot_cross_visit_or_route() {
+    let now = Instant::now();
+    let key = (7, 9, 22); // synthetic visit, route, painted endpoint only
+    let mut note = None;
+    let reject = || Err::<u64, _>(QamOutputOutcome::Pending);
+    assert_eq!(VolumeRefusal::admission(&mut note, Some(key), 10, now, reject), None);
+    let later = now + Duration::from_millis(500);
+    assert_eq!(VolumeRefusal::admission(&mut note, Some(key), 11, later, reject), None);
+    assert_eq!(VolumeRefusal::visible(&mut note, Some(key), 12, later),
+        Some((QamOutputOutcome::Pending, Duration::from_millis(1500))));
+    let live = note;
+    for changed in [None, Some((8, 9, 22)), Some((7, 10, 22)), Some((7, 9, 23))] {
+        let mut n = live;
+        assert!(VolumeRefusal::visible(&mut n, changed, 13, later).is_none());
+        assert!(VolumeRefusal::visible(&mut n, Some(key), 14, later).is_none());
+    }
+    let mut gap = live;
+    assert!(VolumeRefusal::visible(&mut gap, Some(key), 14, later).is_none());
+    assert!(VolumeRefusal::visible(&mut note, Some(key), 13, now + Duration::from_secs(2)).is_none());
+    assert_eq!(VolumeRefusal::admission(&mut note, Some(key), 14, later,
+        || Err::<u64, _>(QamOutputOutcome::Stale)), None);
+    assert_eq!(VolumeRefusal::visible(&mut note, Some(key), 14, later).unwrap().0, QamOutputOutcome::Stale);
+    assert_eq!(VolumeRefusal::admission(&mut note, Some(key), 15, later, || Ok(123)), Some(123));
+    assert!(note.is_none(), "only the worker's accepted key belongs to the terminal path");
+}
+
+#[cfg(test)]
+#[test]
+fn w53_qam_volume_only_an_admitted_terminal_can_toast_once() {
+    let now = Instant::now();
+    let mut hint = None;
+    let mut issued = 0;
+    let mut key = None::<u64>;
+    assert!(VolumeRefusal::visible(&mut hint, Some(4), 1, now).is_none());
+    assert!(take_qam_output_terminal(&mut key, &mut hint, QamOutputOutcome::Stale).is_none());
+    assert_eq!(issued, 0);
+    for outcome in [QamOutputOutcome::Stale, QamOutputOutcome::Unconfirmed, QamOutputOutcome::Confirmed] {
+        key = VolumeRefusal::admission(&mut hint, Some(4), 2, now, || { issued += 1; Ok(issued) });
+        assert!(take_qam_output_terminal(&mut key, &mut hint, QamOutputOutcome::Pending).is_none());
+        // A second gesture refused before any key does not take ownership of
+        // the already-admitted first operation or generate its terminal toast.
+        assert!(VolumeRefusal::admission(&mut hint, Some(4), 3, now,
+            || Err::<u64, _>(QamOutputOutcome::Pending)).is_none());
+        assert_eq!(key, Some(issued));
+        let actual = take_qam_output_terminal(&mut key, &mut hint, outcome);
+        assert_eq!(actual, (outcome != QamOutputOutcome::Confirmed).then_some(outcome));
+        assert!(key.is_none() && hint.is_none());
+        assert!(take_qam_output_terminal(&mut key, &mut hint, outcome).is_none());
+    }
+    assert_eq!(issued, 3);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_qam_volume_refusal_real_paint_stays_in_view_without_reissuing_or_focusing() {
+    use i18n::Lang;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(512.0, 430.0));
+    let body = Rect::from_min_max(pos2(28.0, 40.0), pos2(300.0, 330.0));
+    let start = Instant::now();
+    for scale in [1.0, 1.5] {
+        ctx.set_pixels_per_point(scale);
+        for lang in [Lang::English, Lang::SimplifiedChinese] {
+            for reason in [QamOutputOutcome::Pending, QamOutputOutcome::Stale, QamOutputOutcome::Unconfirmed] {
+                let mut calls = 0;
+                let mut notice = None;
+                let source = Some((123_u64, 4_u64));
+                let focus = Id::unique("synthetic-volume-focus");
+                let mut frame = 10_u64;
+                // Paint the original focused top row, then the bottom row after
+                // a long scroll. Neither paint has a second admission callback.
+                for position in [body.top(), body.bottom() - 40.0] {
+                    let msg = qam_volume_refusal_label(reason, lang);
+                    let occupied = Rect::from_min_max(pos2(body.left(), position),
+                        pos2(body.right(), position + 40.0));
+                    let mut badge = None;
+                    let mut returned_key = None;
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
+                        let row = ui.interact(occupied, focus, Sense::click());
+                        if frame == 10 {
+                            row.request_focus();
+                            returned_key = VolumeRefusal::admission(&mut notice, source, frame, start, || {
+                                calls += 1; Err::<u64, _>(reason)
+                            });
+                        }
+                        if let Some((reason, _)) = VolumeRefusal::visible(&mut notice, source, frame, start) {
+                            badge = paint_qam_volume_refusal(ui.painter(), body, Some(occupied), scale,
+                                qam_volume_refusal_label(reason, lang));
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(returned_key.is_none());
+                    let rect = badge.expect("refusal badge painted inside viewport");
+                    assert!(body.contains_rect(rect) && !rect.intersects(occupied));
+                    assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
+                        egui::Shape::Text(t) if t.galley.job.text == msg
+                            && sh.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size())))));
+                    assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
+                    frame += 1;
+                }
+                assert_eq!(calls, 1, "repainting a refusal must never retry the volume command");
+            }
+        }
+    }
 }
 
 // The badge is an ephemeral UI number. A transport name, serial, port string
@@ -15243,6 +15445,7 @@ struct QamOutputUi {
     preview: Option<super::system::Output>,
     painted: Option<(quick_settings::QuickSettingsDragScope, u64, Rect, u64)>,
     receipt: Option<QamOutputKey>,
+    volume_refusal: Option<VolumeRefusal<(quick_settings::QuickSettingsDragScope, u64, u64)>>,
     label_scope: Option<quick_settings::QuickSettingsDragScope>,
     label_witness: Option<(u64, u64, bool)>,
     faces: QamOutputFaces<super::system::Output>,
@@ -15628,11 +15831,8 @@ fn steam_qam_output_row(
         match outcome {
             QamOutputOutcome::Pending => rows.note(t!("Audio change pending.")),
             terminal => {
-                qam.receipt = None;
-                if terminal != QamOutputOutcome::Confirmed {
-                    let msg = if terminal == QamOutputOutcome::Stale { t!("Audio source changed.") }
-                        else { t!("Audio change not confirmed.") };
-                    f.actions.push(Action::Toast(msg.into()));
+                if let Some(reason) = take_qam_output_terminal(&mut qam.receipt, &mut qam.volume_refusal, terminal) {
+                    f.actions.push(Action::Toast(qam_volume_refusal_label(reason, i18n::language()).into()));
                 }
             }
         }
@@ -16032,6 +16232,20 @@ fn steam_quick_settings_rows(
     {
         quick_settings::retire_quick_level_drag(rows.ui, "microphone", Some(receipt.request_id()));
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let refusal_scope = drag_scope.zip(drag.volume)
+        .filter(|_| accepts_quick_writes && audio_ready && !navigation_only)
+        .map(|(scope, endpoint)| (scope, sys.controls.qam_output_generation(), endpoint));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let paint_refusal = |qam: &mut QamOutputUi, rows: &DrawerRows<'_>| {
+        if let Some((reason, remaining)) = VolumeRefusal::visible(&mut qam.volume_refusal,
+            refusal_scope, ctx.cumulative_frame_nr(), Instant::now())
+        {
+            let _ = paint_qam_volume_refusal(rows.ui.painter(), viewport, rows.focus.focused().map(|(r, _)| r),
+                rows.s, qam_volume_refusal_label(reason, i18n::language()));
+            ctx.request_repaint_after(remaining);
+        }
+    };
     let (end_y, action) = quick_settings::draw_scoped_quick_settings_sections(
         rows.ui,
         rows.focus,
@@ -16165,6 +16379,8 @@ fn steam_quick_settings_rows(
         }
     }
     let Some(action) = action.filter(|_| accepts_quick_writes && !*action_admitted) else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        paint_refusal(qam_output, rows);
         return false;
     };
     *action_admitted = !matches!(&action, QuickSettingsSectionIntent::SetMicrophone(_));
@@ -16205,19 +16421,15 @@ fn steam_quick_settings_rows(
                 }).cloned()
                 && let Some((seen, muted)) = bp.sys_status.controls.qam_output_levels()
             {
-                match bp.system.set_qam_output_volume(bp.sys_status.controls.qam_output_generation(),
-                    &output, seen, muted, pct.min(100), &ctx)
+                if let Some(key) = VolumeRefusal::admission(&mut qam_output.volume_refusal, refusal_scope,
+                    ctx.cumulative_frame_nr(), Instant::now(), || bp.system.set_qam_output_volume(
+                        bp.sys_status.controls.qam_output_generation(), &output, seen, muted, pct.min(100), &ctx))
                 {
-                    Ok(key) => {
-                        quick_settings::bind_quick_level_drag(rows.ui, "volume", key.id);
-                        qam_output.receipt = Some(key);
-                        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-                    }
-                    Err(outcome) => {
-                        quick_settings::retire_quick_level_drag(rows.ui, "volume", None);
-                        rows.note(if outcome == QamOutputOutcome::Pending { t!("Audio change pending.") }
-                            else { t!("Audio source changed.") });
-                    }
+                    quick_settings::bind_quick_level_drag(rows.ui, "volume", key.id);
+                    qam_output.receipt = Some(key);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
+                } else {
+                    quick_settings::retire_quick_level_drag(rows.ui, "volume", None);
                 }
                 ctx.request_repaint();
             } else {
@@ -16468,6 +16680,8 @@ fn steam_quick_settings_rows(
             }
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    paint_refusal(qam_output, rows);
     false
 }
 
