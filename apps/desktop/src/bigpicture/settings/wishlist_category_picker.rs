@@ -446,6 +446,27 @@ fn row_label(p:&egui::Painter, label:&str, font:&FontId, ink:Color32, rect:Rect)
     visible_label(p,label,font.clone(),ink,rect.width(),lines)
 }
 
+fn label_origin(rect:Rect, galley:&egui::Galley) -> egui::Pos2 {
+    pos2(rect.left(),rect.center().y-galley.size().y*0.5)
+}
+
+fn label_needs_details(galley:&egui::Galley, rect:Rect, visible:Rect, half_pixel:f32) -> bool {
+    // The same layout and clip used for visible paint. Besides an ellipsis,
+    // the last line can lose ink when the available row height is capped.
+    galley.elided || (galley.mesh_bounds.is_positive()
+        && !rect.intersect(visible).expand(half_pixel)
+            .contains_rect(galley.mesh_bounds.translate(label_origin(rect,galley).to_vec2())))
+}
+
+fn category_info_rect(label:Rect, scale:f32) -> Rect {
+    let width=(22.0*scale).min(label.width()*0.22).max(0.0);
+    Rect::from_min_max(pos2(label.right()-width,label.top()),label.right_bottom())
+}
+
+fn reserve_category_info(label:&mut Rect, info:Rect, pad:f32) {
+    label.max.x=(info.left()-pad*0.2).max(label.left());
+}
+
 fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, font:FontId,
     label:&str, input:&SettingsDropdownFrame, frame:u64, accept_input:bool)
 {
@@ -673,20 +694,41 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     surface.visible_rows.clear();
     let mut picked=None;
     let duplicates = duplicate_visual_ordinals(&items, &name);
+    let paint_offset=surface.offset;
     let row_rect=|i:usize|Rect::from_min_size(
-        pos2(body.left(),body.top()+i as f32*row_h-surface.offset),vec2(body.width(),row_h));
+        pos2(body.left(),body.top()+i as f32*row_h-paint_offset),vec2(body.width(),row_h));
+    let row_visibility=|rect:Rect| {
+        let visible=rect.intersect(body).intersect(ui.clip_rect());
+        let full=visible.is_positive()&&visible.height()+0.5>=rect.height()&&visible.width()+0.5>=rect.width();
+        (visible,full)
+    };
+    let half_pixel=0.5/ctx.pixels_per_point();
+    let mut truncated=std::collections::HashSet::new();
     let mut by_paint=std::collections::HashMap::<_,Vec<(u64,&str)>>::new();
     for (i,row) in items.iter().enumerate() {
         let rect=row_rect(i);
         let Choice::Category(id)=row.choice else {continue;};
-        if !body.expand(0.5).contains_rect(rect) {continue;}
+        let (visible,full)=row_visibility(rect);
+        if !full {continue;}
         let Some(label)=name(id) else {continue;};
         let count_width=p.layout_no_wrap(row.count.to_string(),font.clone(),Color32::WHITE).size().x;
         let label_rect=row_columns(rect,pad,check,stacked,count_width).label;
         if !label_rect.is_positive() {continue;}
         let decorated=duplicates.get(&id).map(|(ordinal,total)|format!("{ordinal}/{total}  {label}"));
-        let g=row_label(p,decorated.as_deref().unwrap_or(label),&font,Color32::WHITE,label_rect);
-        by_paint.entry(painted_label_key(&g,label_rect.size())).or_default().push((id,label.trim()));
+        let text=decorated.as_deref().unwrap_or(label);
+        let g=row_label(p,text,&font,Color32::WHITE,label_rect);
+        let original_key=painted_label_key(&g,label_rect.size());
+        let key=if label_needs_details(&g,label_rect,visible,half_pixel) {
+            truncated.insert(id);
+            let mut actual=label_rect;
+            reserve_category_info(&mut actual,category_info_rect(label_rect,s),pad);
+            let g=row_label(p,text,&font,Color32::WHITE,actual);
+            painted_label_key(&g,actual.size())
+        } else {original_key.clone()};
+        // Preserve pre-existing badges, and also disambiguate collisions
+        // introduced by reserving the trailing Details cue.
+        by_paint.entry((false,original_key)).or_default().push((id,label.trim()));
+        by_paint.entry((true,key)).or_default().push((id,label.trim()));
     }
     let mut colliding=std::collections::HashSet::new();
     for group in by_paint.into_values() {
@@ -698,7 +740,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         items.iter().filter_map(|row|match row.choice {Choice::Category(id)=>Some(id),_=>None}).collect::<Vec<_>>()
     };
     stable_ids.sort_unstable();
-    if !colliding.is_empty() {
+    if !colliding.is_empty() || !truncated.is_empty() {
         let cue=format!("Y  ·  {}",t!("Details"));
         let cue=p.layout_no_wrap(cue,FontId::proportional(font.size*0.65),Color32::GRAY);
         if title_width + cue.size().x + 3.0*pad <= header.width() {
@@ -707,9 +749,8 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         }
     }
     for (i,row) in items.iter().enumerate() {
-        let rect=Rect::from_min_size(pos2(body.left(),body.top()+i as f32*row_h-surface.offset),vec2(body.width(),row_h));
-        let visible=rect.intersect(body).intersect(ui.clip_rect());
-        let full=visible.is_positive()&&visible.height()+0.5>=rect.height()&&visible.width()+0.5>=rect.width();
+        let rect=row_rect(i);
+        let (visible,full)=row_visibility(rect);
         #[cfg(test)]
         if full {surface.visible_rows.push((row.choice,rect));}
         let hit=surface.focus.item(ui,row.choice.id(root),rect,if full{body}else{Rect::NOTHING},Place::Page);
@@ -718,19 +759,20 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             response.widget_info(||category_widget_info(*row,ui.is_enabled()));
         }
         let is_collision=matches!(row.choice,Choice::Category(id) if colliding.contains(&id));
+        let has_details=matches!(row.choice,Choice::Category(id)
+            if is_collision || truncated.contains(&id));
         let category=matches!(row.choice,Choice::Category(_));
         let count_width=if category {p.layout_no_wrap(row.count.to_string(),font.clone(),Color32::WHITE).size().x}else{0.0};
         let cols=row_columns(rect,pad,check,stacked,count_width);
         // Keep the details target at the trailing edge of the label only.
-        let info_w=(22.0*s).min(cols.label.width()*0.22).max(0.0);
-        let info=Rect::from_min_max(pos2(cols.label.right()-info_w,cols.label.top()),cols.label.right_bottom());
+        let info=category_info_rect(cols.label,s);
         let started_on_info=contact_start.is_some_and(|pt|info.contains(pt));
         let ended_on_info=pos.is_some_and(|pt|info.contains(pt));
-        let info_contact=is_collision && released && (started_on_info||ended_on_info);
+        let info_contact=has_details && released && (started_on_info||ended_on_info);
         let inspect_by_touch=hit.activated && released && started_on_info && ended_on_info;
         let inspect_by_pad=!contact && surface.inspect_frame==Some(frame)
             && surface.focus.current==Some(row.choice.id(root));
-        if actionable && full && is_collision && !input.raw_move
+        if actionable && full && has_details && !input.raw_move
             && let Choice::Category(id)=row.choice
             && (inspect_by_touch||inspect_by_pad)
         {
@@ -786,10 +828,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
                         label_p.rect_filled(badge_rect,2,if focus {Color32::from_gray(217)} else {Color32::from_gray(58)});
                         label_p.galley(badge_rect.min+vec2(pad*0.25,0.0),badge,ink);
                         label_rect.min.x=(badge_rect.right()+pad*0.45).min(label_rect.right());
-                        painter.rect_stroke(info.shrink(1.0),3,Stroke::new(1.0,ink),StrokeKind::Inside);
-                        painter.with_clip_rect(info).text(info.center(),egui::Align2::CENTER_CENTER,"i",
-                            FontId::proportional(font.size*0.68),ink);
-                        label_rect.max.x=(info.left()-pad*0.2).max(label_rect.left());
+
                         label
                     } else if let Some((ordinal,total)) = duplicates.get(&id) {
                         // Prefix the hint so long names cannot truncate away
@@ -801,10 +840,16 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
                 Choice::DisableAll=>t!("Disable all category notifications"),
                 Choice::Refresh=>t!("Refresh"),
             };
+            if has_details && info.is_positive() {
+                painter.rect_stroke(info.shrink(1.0),3,Stroke::new(1.0,ink),StrokeKind::Inside);
+                painter.with_clip_rect(info).text(info.center(),egui::Align2::CENTER_CENTER,"i",
+                    FontId::proportional(font.size*0.68),ink);
+                reserve_category_info(&mut label_rect,info,pad);
+            }
             if label_rect.is_positive() {
                 let g=row_label(&painter,label,&font,ink,label_rect);
                 painter.with_clip_rect(label_rect.intersect(visible)).galley(
-                    pos2(label_rect.left(),label_rect.center().y-g.size().y*0.5),g,ink);
+                    label_origin(label_rect,&g),g,ink);
             }
         }
         if let Some(mut count)=count {
@@ -1446,6 +1491,174 @@ mod tests {
             assert_eq!(picked,None);
             assert!(surface.detail.is_none()&&!detail_name(&paint,&a)&&!detail_name(&paint,&b));
             assert!(!rank(&paint,row(&surface,77),"1"),"no badge without a current collision");
+        }
+    }
+
+
+
+    #[test]
+    fn m34p_wishlist_label_proof_detects_elision_and_real_ink_clip() {
+        for (scale, font_size, prefix) in [
+            (1.0, 27.0, "Synthetic long wishlist category "),
+            (1.42, 38.34, "离线合成长愿望类别名称"),
+            (1.5, 40.5, "Synthetic long wishlist category "),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 150.0));
+            let rect = Rect::from_min_size(pos2(12.0, 20.0), vec2(185.0, 53.0));
+            let long = format!("{}-尾-42", prefix.repeat(10));
+            let mut proofs = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let font = FontId::proportional(font_size);
+                let painter = ui.painter();
+                let ink = Color32::WHITE;
+                let half_pixel = 0.5/ctx.pixels_per_point();
+                let long_g = row_label(painter,&long,&font,ink,rect);
+                let short = row_label(painter,"OK",&font,ink,rect);
+                let ink_rect = short.mesh_bounds.translate(label_origin(rect,&short).to_vec2());
+                let clipped = Rect::from_min_max(rect.min,pos2(rect.right(),ink_rect.center().y));
+                let info = category_info_rect(rect,scale);
+                let mut reserved=rect;
+                reserve_category_info(&mut reserved,info,12.0*scale);
+                let actual = row_label(painter,&long,&font,ink,reserved);
+                proofs = Some((
+                    long_g.elided,
+                    label_needs_details(&long_g,rect,rect,half_pixel),
+                    label_needs_details(&short,rect,rect,half_pixel),
+                    label_needs_details(&short,rect,clipped,half_pixel),
+                    actual.elided,
+                    reserved.right() <= info.left() && rect.contains_rect(info),
+                ));
+                painter.with_clip_rect(reserved).galley(label_origin(reserved,&actual),actual,ink);
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                assert_eq!(proofs,Some((true,true,false,true,true,true)));
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text==long && t.galley.elided && frame.image(egui::TextureId::Managed(0)).is_some())));
+            });
+        }
+    }
+
+    #[test]
+    fn m34p_wishlist_one_visible_truncated_row_opens_exact_readonly_details() {
+        for (scale, text_pct, prefix) in [
+            (1.0, 150, "A long synthetic wishlist group "),
+            (1.42, 150, "离线合成愿望类别显示文字"),
+            (1.5, 150, "A long synthetic wishlist group "),
+        ] {
+            let a = format!("{}-A", prefix.repeat(7));
+            let b = format!("{}-B", prefix.repeat(7));
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 145.0));
+            let opened = ctx.cumulative_frame_nr();
+            let root = opener().with(("wishlist-checklist", opened));
+            let mut surface = Surface::default();
+            let single = project_values([(81, 424, false)]).unwrap();
+            let several = project_values([(81, 424, false), (19, 424, false), (77, 424, false)]).unwrap();
+            let mut time = 0.0;
+            let mut pass = |surface: &mut Surface, version: u64, rows: &[RowModel],
+                            presses: &[(Press, bool)], events, clipped: bool| {
+                time += 1.0 / 120.0;
+                let (back, input) = input_batch(presses, false);
+                let mut picked = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(time), events,
+                    ..Default::default()
+                }, |ui| {
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                    if back { return; }
+                    if clipped {
+                        ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.right(),screen.center().y)));
+                    }
+                    surface.inspect_frame = matches!(presses, [(Press::Y, false)])
+                        .then(|| ctx.cumulative_frame_nr());
+                    picked = draw_ready(surface, ui, screen, scale, opened, version, rows.to_vec(),
+                        |id| match id { 81=>Some(a.as_str()), 19=>Some(b.as_str()), 77=>Some("OK"), _=>None },
+                        &input);
+                });
+                textures.finish(&mut out);
+                let metadata = format!("{:?}", out.platform_output.events);
+                assert!(!metadata.contains(a.as_str()) && !metadata.contains(b.as_str()));
+                (back, picked, out)
+            };
+            let info = |out: &egui::FullOutput| out.shapes.iter().find_map(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text=="i")
+                    .then_some(shape.clip_rect.center())
+            });
+            let paints_full = |out: &egui::FullOutput, name: &str| out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.job.text==name && !t.galley.elided)
+            });
+            let y = [(Press::Y, false)];
+            let a_press = [(Press::A, false)];
+            let down = [(Press::Move(Dir::Down), false)];
+            let (_, _, list) = pass(&mut surface, 1, &single, &[], vec![], false);
+            assert_eq!(surface.visible_rows.len(), 1);
+            assert!(list.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text==a && t.galley.elided)));
+            assert!(info(&list).is_some(), "the only category needs a read-only details target");
+
+            let (_, picked, clipped) = pass(&mut surface, 1, &single, &y, vec![], true);
+            assert_eq!(picked, None);
+            assert!(info(&clipped).is_none() && surface.detail.is_none());
+
+            assert_eq!(pass(&mut surface, 1, &single, &y, vec![], false).1, None);
+            assert_eq!(surface.detail.as_ref().map(|d| (d.id,d.version)), Some((81,1)));
+            let (_, picked, detail) = pass(&mut surface, 1, &single, &a_press, vec![], false);
+            assert_eq!(picked, None);
+            assert!(paints_full(&detail, &a) && !paints_full(&detail, &b));
+            for _ in 0..60 {
+                assert_eq!(pass(&mut surface, 1, &single, &down, vec![], false).1, None);
+            }
+            let (_, _, bottom) = pass(&mut surface, 1, &single, &[], vec![], false);
+            assert!(bottom.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text)=&shape.shape else{return false;};
+                text.galley.job.text==a && text.galley.rows.last().is_some_and(|line|
+                    shape.clip_rect.expand(1.0).contains(line.rect().translate(text.pos.to_vec2()).center()))
+            }));
+
+            // An old Y cannot reopen detail on a replacement readback.
+            assert_eq!(pass(&mut surface, 2, &several, &y, vec![], false).1, None);
+            assert!(surface.detail.is_none());
+            assert_eq!(pass(&mut surface, 2, &several, &down, vec![], false).1, None);
+            let (_, _, list) = pass(&mut surface, 2, &several, &[], vec![], false);
+            assert_eq!(surface.focus.current, Some(Choice::Category(19).id(root)));
+            assert_eq!(surface.visible_rows.len(), 1);
+            let tap = info(&list).expect("the second long name retains details after scrolling");
+            let edge = |pressed| vec![
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed {egui::TouchPhase::Start} else {egui::TouchPhase::End},
+                    pos: tap, force: None },
+                egui::Event::PointerMoved(tap),
+                egui::Event::PointerButton { pos: tap, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            assert_eq!(pass(&mut surface, 2, &several, &[], edge(true), false).1, None);
+            assert_eq!(pass(&mut surface, 3, &several, &[], edge(false), false).1, None);
+            assert!(surface.detail.is_none());
+            assert_eq!(pass(&mut surface, 3, &several, &[], vec![], false).1, None);
+            assert_eq!(pass(&mut surface, 3, &several, &[], edge(true), false).1, None);
+            assert_eq!(pass(&mut surface, 3, &several, &[], edge(false), false).1, None);
+            let (_, picked, detail) = pass(&mut surface, 3, &several, &a_press, vec![], false);
+            assert_eq!(picked, None);
+            assert!(paints_full(&detail, &b) && !paints_full(&detail, &a));
+
+            assert_eq!(pass(&mut surface, 3, &several, &y, vec![], false).1, None);
+            assert!(surface.detail.is_none());
+            assert_eq!(pass(&mut surface, 3, &several, &[], vec![], false).1, None);
+            assert_eq!(pass(&mut surface, 3, &several, &down, vec![], false).1, None);
+            let (_, picked, short) = pass(&mut surface, 3, &several, &y, vec![], false);
+            assert_eq!(surface.focus.current, Some(Choice::Category(77).id(root)));
+            assert!(info(&short).is_none() && surface.detail.is_none());
+            assert_eq!(picked, None);
+            let (back, picked, _) = pass(&mut surface, 3, &several,
+                &[(Press::B, false), (Press::A, false)], vec![], false);
+            assert!(back);
+            assert_eq!(picked, None);
         }
     }
 
