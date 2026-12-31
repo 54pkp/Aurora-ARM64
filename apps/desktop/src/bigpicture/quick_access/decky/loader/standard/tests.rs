@@ -1341,7 +1341,10 @@ async fn wave4_supported_api_matrix_uses_verified_private_mock_sessions() {
                 name: NAME.into(), version: Some(VERSION.into()), api_version: Some(api),
                 root: false, status: Status::Loaded, loaded_version: Some(VERSION.into()),
             };
-            let identity = Identity::from_plugin(&plugin, true).unwrap();
+            if api == 3 {
+                assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
+            }
+            let identity = Identity::from_plugin(&plugin, api != 3).unwrap();
             let (session, mut peer) = pair_with(identity).await;
             let client = async {
                 if api == 0 {
@@ -1375,10 +1378,12 @@ fn wave4_rejects_unsupported_versions_and_keeps_npu_pinned() {
         name: NAME.into(), version: Some(VERSION.into()), api_version: None, root: false,
         status: Status::Loaded, loaded_version: Some(VERSION.into()),
     };
-    for api in [None, Some(4)] {
+    for api in [None, Some(3), Some(4)] {
         p.api_version = api;
         assert!(matches!(Identity::from_plugin(&p, true), Err(Failure::Version)));
     }
+    p.api_version = Some(3);
+    assert!(Identity::from_plugin(&p, false).is_ok());
     p.name = NPU.into();
     p.version = Some(HostSafetyPolicy::NPU_AUDITED_VERSION.into());
     p.loaded_version = p.version.clone();
@@ -2621,4 +2626,62 @@ async fn w92_a5_install_prompt_ticket_lifecycle_evicts_bounds_and_never_leaks() 
         peer.closed().await;
     })
     .await;
+}
+
+#[test]
+fn m31m_strict_consent_rejects_api_3_and_reset_connect_backoff_clears_auth_circuit() {
+    use super::super::{BACKOFF_BASE, reset_connect_backoff};
+
+    reset_connect_backoff();
+
+    // 1. Identity::from_plugin matches decky.rs::ready_for:
+    //    strict_consent rejects api_version == 3, None, Some(4), and missing package.json version;
+    //    default (non-strict) mode accepts api_version 0..=3 and rejects None/Some(4)/missing version.
+    let base = Plugin {
+        name: NAME.into(),
+        version: Some(VERSION.into()),
+        api_version: Some(3),
+        root: false,
+        status: Status::Loaded,
+        loaded_version: Some(VERSION.into()),
+    };
+    assert!(matches!(Identity::from_plugin(&base, true), Err(Failure::Version)));
+    let default_v3 = Identity::from_plugin(&base, false).expect("default mode accepts API 3");
+    assert!(
+        default_v3
+            .verify(json!([{"name": NAME, "version": VERSION, "disabled": false, "load_type": 2}]))
+            .is_ok()
+    );
+    for api in [0, 1, 2] {
+        let p = Plugin { api_version: Some(api), ..base.clone() };
+        assert!(Identity::from_plugin(&p, true).is_ok(), "strict accepts API {api}");
+        assert!(Identity::from_plugin(&p, false).is_ok(), "default accepts API {api}");
+    }
+    for bad_api in [None, Some(4)] {
+        let p = Plugin { api_version: bad_api, ..base.clone() };
+        assert!(matches!(Identity::from_plugin(&p, true), Err(Failure::Version)));
+        assert!(matches!(Identity::from_plugin(&p, false), Err(Failure::Version)));
+    }
+    let missing_pkg_ver = Plugin { version: None, api_version: Some(1), ..base };
+    assert!(matches!(Identity::from_plugin(&missing_pkg_ver, true), Err(Failure::Version)));
+    assert!(matches!(Identity::from_plugin(&missing_pkg_ver, false), Err(Failure::Version)));
+
+    // 2. Manual reset_connect_backoff() clears AUTH_RETRY_GUARD even when invoked
+    //    after the initial 500ms cooldown has already elapsed within the 60s burst window.
+    let t0 = StdInstant::now();
+    record_guarded_connect_outcome::<()>(&Err(Failure::Auth), false, t0);
+    assert_eq!(auth_retry_guard_failures_for_test(), 1);
+    let after_short_cooldown = t0 + BACKOFF_BASE + Duration::from_millis(50);
+    reset_connect_backoff();
+    assert_eq!(auth_retry_guard_failures_for_test(), 0);
+    assert_eq!(check_guarded_connect_backoff(after_short_cooldown), Ok(()));
+
+    // Recording a new Auth failure after reset must NOT immediately trip the 30s circuit.
+    record_guarded_connect_outcome::<()>(&Err(Failure::Auth), false, after_short_cooldown);
+    assert_eq!(auth_retry_guard_failures_for_test(), 1);
+    assert_eq!(
+        check_guarded_connect_backoff(after_short_cooldown + BACKOFF_BASE),
+        Ok(())
+    );
+    reset_connect_backoff();
 }

@@ -145,8 +145,11 @@ pub(super) fn check_connect_backoff(now: StdInstant) -> Result<(), Failure> {
 }
 
 pub(super) fn reset_connect_backoff() {
-    let mut guard = CONNECT_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-    guard.record_success();
+    {
+        let mut guard = CONNECT_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_success();
+    }
+    standard::reset_auth_retry_guard();
 }
 
 pub(super) fn record_connect_outcome<T>(result: &Result<T, Failure>, cancelled: bool, now: StdInstant) {
@@ -1003,5 +1006,67 @@ mod tests {
             classify_ws_stream_error(&WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
             Failure::Interrupted
         );
+    }
+
+    #[test]
+    fn m31m_reset_connect_backoff_clears_backoff_and_auth_retry_guard_synchronously() {
+        reset_connect_backoff();
+        let t0 = StdInstant::now();
+
+        // 1. NotInstalled / Stopped (NoLoader) backoff blocks as Busy during cooldown,
+        //    and explicit reset_connect_backoff() unblocks immediately.
+        standard::record_guarded_connect_outcome::<()>(&Err(Failure::NoLoader), false, t0);
+        assert_eq!(
+            standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Err(Failure::Busy)
+        );
+        reset_connect_backoff();
+        assert_eq!(
+            standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Ok(())
+        );
+
+        // 2. Steam cooldown preserves Failure::Steam until explicit manual Refresh reset.
+        standard::record_guarded_connect_outcome::<()>(&Err(Failure::Steam), false, t0);
+        assert_eq!(
+            standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Err(Failure::Steam)
+        );
+        reset_connect_backoff();
+        assert_eq!(
+            standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Ok(())
+        );
+
+        // 3. Auth / NotDeckyService 30s circuit trips on two failures, and
+        //    reset_connect_backoff() synchronously clears AUTH_RETRY_GUARD even before check().
+        for auth_failure in [Failure::Auth, Failure::NotDeckyService] {
+            standard::record_guarded_connect_outcome::<()>(&Err(auth_failure), false, t0);
+            let t1 = t0 + BACKOFF_BASE;
+            assert_eq!(standard::check_guarded_connect_backoff(t1), Ok(()));
+            standard::record_guarded_connect_outcome::<()>(&Err(auth_failure), false, t1);
+            assert!(standard::auth_retry_guard_failures_for_test() >= 2);
+            assert_eq!(
+                standard::check_guarded_connect_backoff(t1 + Duration::from_secs(20)),
+                Err(auth_failure)
+            );
+
+            reset_connect_backoff();
+            assert_eq!(standard::auth_retry_guard_failures_for_test(), 0);
+            assert_eq!(
+                standard::check_guarded_connect_backoff(t1 + Duration::from_secs(1)),
+                Ok(())
+            );
+
+            // A single failure after reset starts at count 1 (500ms), not re-tripped 30s.
+            let t2 = t1 + Duration::from_secs(2);
+            standard::record_guarded_connect_outcome::<()>(&Err(auth_failure), false, t2);
+            assert_eq!(standard::auth_retry_guard_failures_for_test(), 1);
+            assert_eq!(
+                standard::check_guarded_connect_backoff(t2 + BACKOFF_BASE),
+                Ok(())
+            );
+            reset_connect_backoff();
+        }
     }
 }

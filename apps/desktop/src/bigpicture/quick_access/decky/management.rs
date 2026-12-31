@@ -591,6 +591,31 @@ fn clear_verified_plugin_isolation(plugin_name: &str) {
         .push(plugin_name.to_owned());
 }
 
+fn handle_verified_enable_outcome(
+    choice: Choice,
+    lifecycle_name: Option<&str>,
+    outcome: &Outcome,
+) -> bool {
+    if !matches!(choice, Choice::Plugin(manage::Action::Enable)) {
+        return false;
+    }
+    let (Some(name), Outcome::Verified(state)) = (lifecycle_name, outcome) else {
+        return false;
+    };
+    if !state
+        .plugins()
+        .iter()
+        .any(|entry| entry.name == name && !entry.disabled)
+    {
+        return false;
+    }
+    if plugin_is_quarantined(name) {
+        return false;
+    }
+    super::host::reset_verified_plugin_backoff(name);
+    true
+}
+
 fn quarantine_unreleasable_note(catalog: Option<&Catalog>, plugin_name: &str) -> &'static str {
     if catalog.is_some_and(|c| c.local.plugins.iter().any(|p| p.name == plugin_name && p.root)) {
         t!("This plugin requests root access.")
@@ -2748,6 +2773,7 @@ pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, s
     for plugin in &local.plugins {
         *local_counts.entry(plugin.name.clone()).or_default() += 1;
     }
+    let local_available = !local.unavailable;
     let mut hidden_count = 0usize;
     local.plugins.retain_mut(|plugin| {
         let local_unique = local_counts.get(&plugin.name).copied().unwrap_or(0) == 1;
@@ -2759,6 +2785,14 @@ pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, s
             Some(p) if p.disabled => Status::Disabled,
             Some(_) => Status::Loaded,
         };
+        if local_available
+            && plugin.status == Status::Loaded
+            && plugin.version.is_some()
+            && plugin.version == plugin.loaded_version
+            && !plugin_is_quarantined(&plugin.name)
+        {
+            super::host::clear_verified_lifecycle_backoff(&plugin.name);
+        }
         if entry.is_some_and(|p| p.hidden) {
             hidden_count += 1;
             false
@@ -3032,7 +3066,11 @@ impl Management {
             });
         } else if self.grants.open && self.grants.review.is_some() && self.grants.saved_list.is_none() {
             self.grants.saved_list = Some(std::mem::take(section));
-        } else if (self.selected.is_some() || self.grants.open || self.store.open)
+        } else if (self.selected.is_some()
+            || self.grants.open
+            || self.store.open
+            || self.zip_picker.is_some()
+            || (self.has_unconfirmed_stage() && self.store_return.is_none()))
             && self.review.is_none()
             && self.stage_review.is_none()
             && self.grants.review.is_none()
@@ -3425,6 +3463,7 @@ impl Management {
         // unconfirmed preview. In a selected detail, navigation below returns
         // to the catalog without calling leave()/abort(); otherwise its late
         // Prepared reply could open a review on the wrong page.
+        let mut cancelled_unconfirmed_stage = false;
         if self.stage_pending.as_ref().is_some_and(|job| !job.writing)
             && let Some(pending) = self.stage_pending.take()
         {
@@ -3433,6 +3472,7 @@ impl Management {
             // owns temporary staging cleanup. Never abandon a confirmed write.
             pending.task.abort();
             self.uninstall_return_pending = false;
+            cancelled_unconfirmed_stage = true;
         }
         if self.restore_store_preview_origin(section) {
             return true;
@@ -3446,14 +3486,22 @@ impl Management {
             self.restore_review_parent(section);
         } else if self.stage_review.take().is_some() {
             self.uninstall_return_pending = false;
-            *section = SectionState::default();
-            section.focus.current = Some(qa_id(BACK));
-            section.focus.by_pointer = false;
+            if self.list.is_some() {
+                self.restore_catalog_list(section, qa_id("decky-manage-install-zip"));
+            } else {
+                *section = SectionState::default();
+                section.focus.current = Some(qa_id(BACK));
+                section.focus.by_pointer = false;
+            }
         } else if self.zip_picker.take().is_some() {
             self.uninstall_return_pending = false;
-            *section = SectionState::default();
-            section.focus.current = Some(qa_id(BACK));
-            section.focus.by_pointer = false;
+            if self.list.is_some() {
+                self.restore_catalog_list(section, qa_id("decky-manage-install-zip"));
+            } else {
+                *section = SectionState::default();
+                section.focus.current = Some(qa_id(BACK));
+                section.focus.by_pointer = false;
+            }
         } else if self.store.open {
             self.store.close();
             if std::mem::take(&mut self.store_direct_entry) {
@@ -3482,6 +3530,14 @@ impl Management {
         } else if self.selected.take().is_some() {
             let target = self.catalog_opener_target();
             self.restore_catalog_list(section, target);
+        } else if cancelled_unconfirmed_stage {
+            if self.list.is_some() {
+                self.restore_catalog_list(section, qa_id("decky-manage-install-zip"));
+            } else {
+                *section = SectionState::default();
+                section.focus.current = Some(qa_id(BACK));
+                section.focus.by_pointer = false;
+            }
         } else {
             *section = self.parent.take().unwrap_or_default();
             let target = Self::qam_return_target(section.focus.current, "decky-manage");
@@ -3681,9 +3737,18 @@ impl Management {
         Navigation::Focus(CANCEL)
     }
 
+    fn retire_store_preview_origin(&mut self) {
+        self.store_return = None;
+        self.store.last_checked_update = None;
+    }
+
     fn accept_staged_plan(&mut self, plan: staging::StagedPlan, frame_nr: u64) -> &'static str {
         if plan.preview().touches_protected_package() {
             drop(plan);
+            self.retire_store_preview_origin();
+            if self.selected.is_none() {
+                self.list = None;
+            }
             self.notice = Notice::ReadOnlyLocked;
             return BACK;
         }
@@ -3836,7 +3901,7 @@ impl Management {
         })
     }
 
-    fn launch(&mut self, f: &mut Frame<'_>, ctx: egui::Context, plan: Plan) {
+    fn launch(&mut self, f: &mut Frame<'_>, ctx: egui::Context, choice: Choice, plan: Plan) {
         if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
@@ -3868,7 +3933,9 @@ impl Management {
                 }
                 let lifecycle_name = plan.lifecycle_name().map(str::to_owned);
                 let reload_name = plan.reload_name().map(str::to_owned);
-                let state = match plan.apply_confirmed().await? {
+                let outcome = plan.apply_confirmed().await?;
+                let _ = handle_verified_enable_outcome(choice, lifecycle_name.as_deref(), &outcome);
+                let state = match outcome {
                     Outcome::Verified(state) => state,
                     Outcome::ReadbackMismatch(receipt) => return Ok(Reply::ReadbackMismatch(receipt)),
                     Outcome::Unknown => return Ok(Reply::Unknown),
@@ -4001,6 +4068,7 @@ impl Management {
         self.review = None;
         self.stage_review = None;
         self.zip_picker = None;
+        self.retire_store_preview_origin();
         self.store.close();
         self.store_direct_entry = false;
         self.refresh_error = None;
@@ -4138,6 +4206,7 @@ impl Management {
         self.review = None;
         self.stage_review = None;
         self.zip_picker = None;
+        self.retire_store_preview_origin();
         self.store.close();
         self.store_direct_entry = false;
         self.refresh_error = None;
@@ -4201,6 +4270,7 @@ impl Management {
             drop(plan);
             self.uninstall_return_pending = false;
             self.uninstall_origin = None;
+            self.retire_store_preview_origin();
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
@@ -4209,6 +4279,7 @@ impl Management {
         self.stage_review = None;
         self.uninstall_return_pending = false;
         self.uninstall_origin = None;
+        self.retire_store_preview_origin();
         self.selected = None;
         self.refresh_error = None;
         self.readback_mismatch = None;
@@ -4394,6 +4465,10 @@ impl Management {
             Err(TryRecvError::Disconnected) if pending.writing => StageReply::Unknown,
             Err(TryRecvError::Disconnected) => {
                 self.stage_pending = None;
+                self.retire_store_preview_origin();
+                if self.selected.is_none() {
+                    self.list = None;
+                }
                 self.report_detail_stage_failure(Notice::StageFailed(StageFailure::Other));
                 return Some(BACK);
             }
@@ -4478,6 +4553,10 @@ impl Management {
             StageReply::Prepared(Ok(plan)) => Some(self.accept_staged_plan(plan, frame_nr)),
             StageReply::Prepared(Err(err)) => {
                 let notice = notice_for_stage_error(&err);
+                self.retire_store_preview_origin();
+                if self.selected.is_none() {
+                    self.list = None;
+                }
                 if preparing {
                     self.report_detail_stage_failure(notice);
                 } else {
@@ -4809,7 +4888,10 @@ impl Management {
             controls::Decision::Cancel => {
                 self.retire_detail_stage();
                 self.suppress = true;
-                if self.uninstall_origin.is_some() || self.store_return.is_some() {
+                if self.uninstall_origin.is_some()
+                    || self.store_return.is_some()
+                    || (self.selected.is_none() && self.list.is_some())
+                {
                     // Visible Cancel and B share the same one-shot origin.
                     Some(Navigation::Back)
                 } else {
@@ -5287,7 +5369,7 @@ impl Management {
                             return Some(navigation);
                         }
                         PendingChange::Loader(plan) => {
-                            self.launch(f, ctx, plan);
+                            self.launch(f, ctx, review.choice, plan);
                         }
                         PendingChange::AuroraOrder { expected, next } => {
                             let navigation = self.confirm_local_order(review.choice, expected, next,
@@ -7744,8 +7826,13 @@ mod health_and_rollback_tests {
         assert_eq!(store.take_page_focus(&window(1)), None);
     }
 
-    #[test]
-    fn w52_store_return_duplicate_and_owner_retirement_are_fail_closed() {
+    #[tokio::test]
+    async fn w52_store_return_duplicate_and_owner_retirement_are_fail_closed() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
         let original = store_origin_fixture("2", "a");
         let mut page = Management::default();
         let mut section = SectionState::default();
@@ -7768,6 +7855,417 @@ mod health_and_rollback_tests {
         page.blur();
         assert!(page.store_return.is_none());
         assert!(!page.restore_store_preview_origin(&mut section));
+
+        // M31M: Store and CheckUpdates preview failures (Prepared(Err), Disconnected,
+        // NPU ReadOnlyLocked rejection) and confirmed launch_stage_commit must all
+        // retire store_return so a later Back from the management list exits management
+        // instead of reopening the stale Store view or writing CheckedUpdateReturn.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 760.0));
+        let theme = ui::Theme::default();
+
+        for checked_ver in [None, Some("1.0.0".to_owned())] {
+            for mode in ["prepared_err", "disconnected", "npu_rejected"] {
+                let mut p = Management::default();
+                let mut sec = SectionState::default();
+                sec.focus.current = Some(qa_id("decky-manage"));
+                if checked_ver.is_none() {
+                    p.open_store(&mut sec);
+                } else {
+                    p.open(&mut sec);
+                    p.store.updates_checked = true;
+                }
+                p.remember_store_preview_origin(&original, checked_ver.clone());
+                p.store.close();
+                p.store_direct_entry = false;
+                assert!(p.store_return.is_some(), "{mode} must start with store_return");
+
+                let (job, tx) = stage_job(false);
+                p.stage_pending = Some(job);
+                match mode {
+                    "prepared_err" => {
+                        tx.send(StageReply::Prepared(Err(staging::StageError::DigestMismatch)))
+                            .unwrap();
+                    }
+                    "disconnected" => {
+                        drop(tx);
+                    }
+                    "npu_rejected" => {
+                        tx.send(StageReply::Prepared(Err(staging::StageError::ReadOnlyLocked)))
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                // Collect through the real headless verification screen, consuming
+                // textures on the persistent Context cache before asserting.
+                let mut focus = Focus::default();
+                focus.current = Some(qa_id(BACK));
+                p.suppress = false;
+                let mut nav = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui,
+                            theme: &theme,
+                            focus: &mut focus,
+                            clip: viewport,
+                            span: viewport.x_range().shrink(16.0),
+                            y: 0.0,
+                            s: 1.0,
+                            active: true,
+                            place: Place::Page,
+                            open_style: true,
+                        };
+                        let res = p.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+                        if ui.ctx().current_pass_index() == 0 {
+                            nav = res;
+                        }
+                    },
+                );
+                textures.finish(&mut out);
+
+                assert!(
+                    matches!(nav, Some(Navigation::Focus(target)) if target == BACK),
+                    "{mode} ({checked_ver:?}): expected Focus(BACK)"
+                );
+                assert!(p.stage_pending.is_none() && p.stage_review.is_none());
+                assert!(
+                    p.store_return.is_none(),
+                    "{mode} ({checked_ver:?}): store_return must be retired"
+                );
+                assert!(
+                    p.store.last_checked_update.is_none(),
+                    "{mode} ({checked_ver:?}): last_checked_update must remain cleared"
+                );
+                if mode == "npu_rejected" {
+                    assert_eq!(p.notice, Notice::ReadOnlyLocked);
+                }
+
+                // Subsequent Back on the management list must exit management cleanly,
+                // never resurrecting Store or CheckedUpdateReturn.
+                assert!(p.back(&mut sec));
+                assert!(!p.is_open(), "{mode} ({checked_ver:?}): Back must exit management");
+                assert!(!p.store.open);
+                assert!(p.store.last_checked_update.is_none());
+            }
+
+            // Confirmed launch_stage_commit also retires store_return immediately.
+            let tmp = tempfile::tempdir().unwrap();
+            let homebrew = tmp.path().join("homebrew");
+            fs::create_dir_all(homebrew.join("plugins")).unwrap();
+            fs::create_dir_all(homebrew.join("services")).unwrap();
+            let src = tmp.path().join("commit-pkg");
+            write_package(&src, "Store Commit Target", "2.0.0", "export default 2;", false);
+            let sha = staging::compute_package_digest(&src).unwrap();
+            let lifecycle = staging::PluginLifecycle::for_homebrew(&homebrew);
+            let plan = lifecycle.preview_install(&src, "store-commit-target", &sha).unwrap();
+
+            let mut p = Management::default();
+            let mut sec = SectionState::default();
+            if checked_ver.is_none() {
+                p.open_store(&mut sec);
+            } else {
+                p.open(&mut sec);
+                p.store.updates_checked = true;
+            }
+            p.remember_store_preview_origin(&original, checked_ver.clone());
+            p.store.close();
+            p.store_direct_entry = false;
+            assert!(p.store_return.is_some());
+
+            let rt = tokio::runtime::Handle::current();
+            p.launch_stage_commit(
+                ctx.clone(),
+                Some(91),
+                plan,
+                StageBackend::PreviewOnly(homebrew.clone()),
+                move |_| (rt, None, Vec::new()),
+            );
+            assert!(
+                p.store_return.is_none(),
+                "launch_stage_commit ({checked_ver:?}) must retire store_return immediately"
+            );
+            assert!(p.store.last_checked_update.is_none());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(job) = p.stage_pending.as_ref() {
+                    if job.task.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("preview-only commit task finished");
+            assert_eq!(p.collect_stage(30), Some(BACK));
+            assert!(p.store_return.is_none() && p.store.last_checked_update.is_none());
+            assert!(p.back(&mut sec));
+            assert!(!p.is_open(), "Back after confirmed commit ({checked_ver:?}) must exit management");
+            assert!(!p.store.open && p.store.last_checked_update.is_none());
+        }
+    }
+
+    #[test]
+    fn m31m_apply_to_picker_and_enable_clear_lifecycle_backoff_without_touching_source_quarantine_or_siblings() {
+        use super::super::health_guard::MAX_CRASHES;
+        use super::super::host::{
+            RuntimeFault, check_plugin_attach_for_test, record_plugin_fault_for_test,
+            reset_verified_plugin_backoff,
+        };
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
+        let target_unavail = "M31mPickerUnavailable";
+        let target_version = "M31mPickerVersion";
+        let target_source = "M31mPickerSource";
+        let target_mismatch = "M31mPickerMismatch";
+        let target_quarantined = "M31mPickerQuarantined";
+        let sibling_disabled = "M31mPickerSiblingDisabled";
+        let enable_target = "M31mEnableTarget";
+        let enable_quarantined = "M31mEnableQuarantined";
+        let enable_sibling = "M31mEnableSibling";
+
+        let all_names = [
+            target_unavail,
+            target_version,
+            target_source,
+            target_mismatch,
+            target_quarantined,
+            sibling_disabled,
+            enable_target,
+            enable_quarantined,
+            enable_sibling,
+        ];
+        for name in all_names {
+            reset_verified_plugin_backoff(name);
+            let _ = clear_plugin_quarantine(name);
+        }
+
+        // Quarantine two synthetic plugins via the real HealthGuard path.
+        for q in [target_quarantined, enable_quarantined] {
+            for _ in 0..MAX_CRASHES {
+                let _ = record_runtime_crash(q);
+            }
+            assert!(plugin_is_quarantined(q));
+        }
+
+        // 1. Inject stale lifecycle faults (Unavailable / Version), Fault::Source, and sibling faults.
+        record_plugin_fault_for_test(target_unavail, RuntimeFault::Loader(Failure::Unavailable));
+        record_plugin_fault_for_test(target_version, RuntimeFault::Loader(Failure::Version));
+        record_plugin_fault_for_test(target_source, RuntimeFault::Source);
+        record_plugin_fault_for_test(target_mismatch, RuntimeFault::Loader(Failure::Unavailable));
+        record_plugin_fault_for_test(target_quarantined, RuntimeFault::Loader(Failure::Unavailable));
+        record_plugin_fault_for_test(sibling_disabled, RuntimeFault::Loader(Failure::Unavailable));
+
+        assert_eq!(
+            check_plugin_attach_for_test(target_unavail),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+        assert_eq!(
+            check_plugin_attach_for_test(target_version),
+            Err(RuntimeFault::Loader(Failure::Version))
+        );
+
+        let mut local = Inventory {
+            loader_installed: true,
+            plugins: vec![
+                local_plugin(target_unavail, "1.0.0"),
+                local_plugin(target_version, "1.2.0"),
+                local_plugin(target_source, "1.0.0"),
+                local_plugin(target_mismatch, "1.0.0"),
+                local_plugin(target_quarantined, "1.0.0"),
+                local_plugin(sibling_disabled, "1.0.0"),
+            ],
+            ..Default::default()
+        };
+        let state = manage::Snapshot::test_snapshot(
+            "v3.3.1",
+            vec![
+                loader_entry(target_unavail, "1.0.0", false, false),
+                loader_entry(target_version, "1.2.0", false, false),
+                loader_entry(target_source, "1.0.0", false, false),
+                loader_entry(target_mismatch, "2.0.0", false, false),
+                loader_entry(target_quarantined, "1.0.0", false, false),
+                loader_entry(sibling_disabled, "1.0.0", false, true),
+            ],
+            false,
+        );
+
+        apply_to_picker(&mut local, &state, &[]);
+
+        // Verified Loaded + matching version + non-quarantined entries re-enter immediately.
+        assert_eq!(check_plugin_attach_for_test(target_unavail), Ok(()));
+        assert_eq!(check_plugin_attach_for_test(target_version), Ok(()));
+        // Fault::Source, mismatched version, HealthGuard-quarantined, and sibling faults remain blocked.
+        assert_eq!(check_plugin_attach_for_test(target_source), Err(RuntimeFault::Source));
+        assert_eq!(
+            check_plugin_attach_for_test(target_mismatch),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+        assert_eq!(
+            check_plugin_attach_for_test(target_quarantined),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+        assert!(plugin_is_quarantined(target_quarantined));
+        assert_eq!(
+            check_plugin_attach_for_test(sibling_disabled),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+
+        // 2. Action::Enable verified outcome clears only the unquarantined target backoff.
+        record_plugin_fault_for_test(enable_target, RuntimeFault::Loader(Failure::Unavailable));
+        record_plugin_fault_for_test(enable_quarantined, RuntimeFault::Loader(Failure::Unavailable));
+        record_plugin_fault_for_test(enable_sibling, RuntimeFault::Loader(Failure::Unavailable));
+
+        // Non-verified outcomes and non-Enable actions must not clear backoff.
+        assert!(!handle_verified_enable_outcome(
+            Choice::Plugin(manage::Action::Enable),
+            Some(enable_target),
+            &Outcome::Unknown
+        ));
+        assert!(!handle_verified_enable_outcome(
+            Choice::Plugin(manage::Action::Enable),
+            Some(enable_target),
+            &Outcome::Queued
+        ));
+        assert!(!handle_verified_enable_outcome(
+            Choice::Plugin(manage::Action::Disable),
+            Some(enable_target),
+            &Outcome::Verified(manage::Snapshot::test_snapshot(
+                "v3.3.1",
+                vec![loader_entry(enable_target, "1.0.0", false, false)],
+                false,
+            ))
+        ));
+        assert_eq!(
+            check_plugin_attach_for_test(enable_target),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+
+        let verified_enable_state = manage::Snapshot::test_snapshot(
+            "v3.3.1",
+            vec![
+                loader_entry(enable_target, "1.0.0", false, false),
+                loader_entry(enable_quarantined, "1.0.0", false, false),
+                loader_entry(enable_sibling, "1.0.0", false, false),
+            ],
+            false,
+        );
+        assert!(handle_verified_enable_outcome(
+            Choice::Plugin(manage::Action::Enable),
+            Some(enable_target),
+            &Outcome::Verified(verified_enable_state.clone())
+        ));
+        assert_eq!(check_plugin_attach_for_test(enable_target), Ok(()));
+        assert_eq!(
+            check_plugin_attach_for_test(enable_sibling),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+
+        // Quarantined plugin is never cleared by Action::Enable.
+        assert!(!handle_verified_enable_outcome(
+            Choice::Plugin(manage::Action::Enable),
+            Some(enable_quarantined),
+            &Outcome::Verified(verified_enable_state)
+        ));
+        assert!(plugin_is_quarantined(enable_quarantined));
+        assert_eq!(
+            check_plugin_attach_for_test(enable_quarantined),
+            Err(RuntimeFault::Loader(Failure::Unavailable))
+        );
+
+        // 3. Headless zh-CN / English @ 100% / 142% verification of the confirmed
+        //    management list (showing Verified notice without eliding quarantine state).
+        let render_catalog = Catalog::new(
+            local,
+            state,
+            None,
+            &[],
+        );
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                });
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::default();
+                for scale in [1.0_f32, 1.42_f32] {
+                    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 820.0 * scale));
+                    let mut focus = Focus::default();
+                    let mut search = controls::PluginSearch::default();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(12.0 * scale),
+                                y: 0.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let _ = controls::list(
+                                &mut rows,
+                                Notice::Verified,
+                                None,
+                                Some(&render_catalog),
+                                true,
+                                controls::UpdateCheckView {
+                                    checking: false,
+                                    failed: false,
+                                    candidates: None,
+                                },
+                                controls::OverlapContext {
+                                    launch_options: None,
+                                    armada_tweaks_active: false,
+                                },
+                                &mut search,
+                            );
+                        },
+                    );
+                    textures.finish(&mut out);
+                    let texts: Vec<String> = out
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(
+                        texts.iter().any(|s| s == t!("Decky Loader confirmed the change.")),
+                        "{lang:?} scale={scale}: missing Verified notice in {texts:?}"
+                    );
+                }
+            });
+        }
+
+        for name in all_names {
+            reset_verified_plugin_backoff(name);
+            let _ = clear_plugin_quarantine(name);
+        }
     }
 
     #[test]
@@ -8818,6 +9316,46 @@ mod m29c_stage_cancel_and_gating_tests {
         (nav, texts)
     }
 
+    fn draw_unconfirmed_stage_back(
+        page: &mut Management,
+        ctx: &egui::Context,
+        scale: f32,
+        press_back: bool,
+    ) -> Option<Navigation> {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 820.0 * scale));
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id(BACK));
+        let mut nav = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin_drawer(ui, None, press_back, |_| false, press_back);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(16.0 * scale),
+                    y: 20.0,
+                    s: scale,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let result = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+                if ui.ctx().current_pass_index() == 0 {
+                    nav = result;
+                }
+            },
+        );
+        crate::test_textures::finish_frame(ctx, &mut out);
+        nav
+    }
+
     async fn wait_stage_pending_done(page: &Management) {
         tokio::time::timeout(Duration::from_secs(12), async {
             while !page.stage_pending.as_ref().unwrap().task.is_finished() {
@@ -9065,7 +9603,7 @@ mod m29c_stage_cancel_and_gating_tests {
         page.remember_list(&mut section);
         section.focus.current = Some(update_btn);
         assert!(matches!(
-            page.open_upgrade_picker(|m| Some(ZipPicker::open_at(m, picker_root))),
+            page.open_upgrade_picker(|m| Some(ZipPicker::open_at(m, picker_root.clone()))),
             Some(Navigation::Focus(BACK))
         ));
         page.remember_list(&mut section);
@@ -9074,6 +9612,112 @@ mod m29c_stage_cancel_and_gating_tests {
         assert!(page.selected.is_none() && page.zip_picker.is_none());
         assert_eq!(section.focus.current, Some(controls::list_refresh_id()));
         assert!(section.focus.moved);
+
+        // 5. M31M: List InstallLocalZip saves list position, and pressing Back/B from
+        //    zip_picker, show_unconfirmed_stage verification screen, or StageReview stays
+        //    in the management list with catalog + scroll + focus preserved (never calling leave).
+        let list_local = Inventory::scan_at(home);
+        let list_entries: Vec<manage::Entry> = list_local
+            .plugins
+            .iter()
+            .map(|p| manage::Entry {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                hidden: false,
+                disabled: false,
+            })
+            .collect();
+        let list_state = lifecycle.load_state().unwrap();
+        let list_catalog = Catalog::new(
+            list_local,
+            manage::Snapshot::test_snapshot("v3.3.1", list_entries, false),
+            Some(list_state),
+            &[],
+        );
+        let install_zip_btn = qa_id("decky-manage-install-zip");
+        let fresh_src = home.join("fresh-local-zip-src");
+        write_synthetic_plugin(&fresh_src, "Fresh Local Zip", "1.0.0");
+        let fresh_sha = staging::compute_package_digest(&fresh_src).unwrap();
+
+        let mut list_page = Management::default();
+        let mut list_section = SectionState::default();
+        list_page.open(&mut list_section);
+        list_page.catalog = Some(list_catalog);
+        list_page.notice = Notice::Ready;
+
+        for mode in ["picker_b", "verify_back_btn", "verify_b", "review_cancel", "review_b"] {
+            list_section.focus = Default::default();
+            list_section.focus.current = Some(install_zip_btn);
+            list_section.focus.by_pointer = true;
+            list_section.scroll.pos = 148.0;
+            list_section.scroll.target = 210.0;
+            list_section.steam_manual_row = Some(install_zip_btn);
+
+            list_page.zip_picker = Some(ZipPicker::open_at(ZipPickerMode::Install, picker_root.clone()));
+            list_page.remember_list(&mut list_section);
+            assert!(list_page.list.is_some(), "InstallLocalZip ({mode}) must save self.list");
+
+            // Navigating into a subdirectory in zip_picker must not overwrite saved list scroll.
+            list_page.zip_picker.as_mut().unwrap().navigate_to(picker_sub.clone());
+            list_section.focus.current = Some(qa_id(BACK));
+            list_section.scroll.pos = 0.0;
+            list_page.remember_list(&mut list_section);
+
+            match mode {
+                "picker_b" => {}
+                "verify_back_btn" | "verify_b" => {
+                    let (tx, rx) = mpsc::channel::<StageReply>();
+                    let pending_task = rt.spawn(std::future::pending::<()>());
+                    list_page.zip_picker = None;
+                    list_page.stage_pending = Some(StagePending {
+                        task: pending_task,
+                        rx,
+                        writing: false,
+                        downloading: false,
+                    });
+                    list_page.remember_list(&mut list_section);
+                    assert!(list_page.has_unconfirmed_stage());
+                    if mode == "verify_back_btn" {
+                        list_page.suppress = false;
+                        assert!(matches!(
+                            draw_unconfirmed_stage_back(&mut list_page, &ctx, 1.0, true),
+                            Some(Navigation::Back)
+                        ));
+                    }
+                    drop(tx);
+                }
+                "review_cancel" | "review_b" => {
+                    let plan = lifecycle
+                        .preview_install(&fresh_src, "fresh-local-zip", &fresh_sha)
+                        .unwrap();
+                    list_page.zip_picker = None;
+                    assert_eq!(list_page.accept_staged_plan(plan, 24), CANCEL);
+                    assert!(list_page.stage_review.is_some());
+                    if mode == "review_cancel" {
+                        assert!(matches!(
+                            draw_stage_review_cancel(&mut list_page, &ctx, backend.clone()),
+                            Some(Navigation::Back)
+                        ));
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(list_page.back(&mut list_section));
+            assert!(list_page.is_open(), "InstallLocalZip {mode} must stay in management (never leave)");
+            assert!(!list_page.returned, "InstallLocalZip {mode} must not mark management as returned");
+            assert!(list_page.catalog.is_some(), "InstallLocalZip {mode} must preserve catalog");
+            assert!(
+                list_page.stage_pending.is_none()
+                    && list_page.stage_review.is_none()
+                    && list_page.zip_picker.is_none()
+                    && list_page.list.is_none()
+            );
+            assert_eq!(list_section.focus.current, Some(install_zip_btn));
+            assert!(list_section.focus.moved, "InstallLocalZip {mode} must re-anchor via redirect_direction");
+            assert!(!list_section.focus.by_pointer && list_section.steam_manual_row.is_none());
+            assert_eq!((list_section.scroll.pos, list_section.scroll.target), (148.0, 148.0));
+        }
     }
 
     #[tokio::test]

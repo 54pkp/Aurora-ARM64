@@ -784,6 +784,10 @@ pub(super) fn reset_recoverable_plugin_backoff() {
     runtime::clear_recoverable_plugin_recovery();
 }
 
+pub(super) fn clear_verified_lifecycle_backoff(name: &str) {
+    runtime::clear_verified_lifecycle_backoff(name);
+}
+
 #[cfg(test)]
 pub(super) use runtime::Fault as RuntimeFault;
 
