@@ -200,9 +200,10 @@ impl Actions {
         self.return_tag=Some(if matches!(choice,Choice::PrepareRating(_)) {"rating"} else {"reply"});
     }
     pub(in crate::bigpicture) fn open_editor(&mut self, ctx: &Context, scope: Id) {
-
         self.advance();
         let mut keyboard = osk::OskState::local_draft();
+        keyboard.sync_prefs(ctx);
+        keyboard.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
         let target = scope.with(("thread-local-reply", self.revision));
         keyboard.bind_activity_cursor(target, &self.draft, self.cursor);
         keyboard.discard_presses();
@@ -632,7 +633,7 @@ pub(in crate::bigpicture) fn home_reader_control(ui:&Ui,scope:Id,revision:u64,id
 pub(in crate::bigpicture) fn draw(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
     left:f32,width:f32,y:f32,bounds:Rect,active:bool)->(f32,Option<Choice>)
 {
-    draw_inner(actions,bp,ui,f,scope,author,status,left,width,y,bounds,active,false)
+    draw_inner(actions,bp,ui,f.s,f.t.text_dim,scope,author,status,left,width,y,bounds,active,false)
 }
 
 /// Home's longer reviewed content has non-action reading stops, so a pad can
@@ -640,14 +641,14 @@ pub(in crate::bigpicture) fn draw(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&
 pub(in crate::bigpicture) fn draw_home(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
     left:f32,width:f32,y:f32,bounds:Rect,active:bool)->(f32,Option<Choice>)
 {
-    draw_inner(actions,bp,ui,f,scope,author,status,left,width,y,bounds,active,true)
+    draw_inner(actions,bp,ui,f.s,f.t.text_dim,scope,author,status,left,width,y,bounds,active,true)
 }
 
-fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,author:&str,status:&str,
+#[allow(clippy::too_many_arguments)]
+fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,author:&str,status:&str,
     left:f32,width:f32,mut y:f32,bounds:Rect,active:bool,home_stops:bool)->(f32,Option<Choice>)
 {
     let p=ui.painter().with_clip_rect(bounds);
-    let s=f.s;
     let mut choice=None;
     let mut text_slot=0u32;
     let mut text=|bp:&mut BigPicture,y:f32, value:&str| {
@@ -655,7 +656,8 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,autho
             // Literal Home review/draft text is private even when it happens
             // to equal a QA control label. Do not register it with QA paint.
             let mut job=egui::text::LayoutJob::simple(value.to_owned(),w::font(18.0*s),Color32::WHITE,width.max(1.0));
-            if !home_stops { job.wrap.break_anywhere=true; job.round_output_to_gui=false; }
+            job.wrap.break_anywhere=true;
+            job.round_output_to_gui=false;
             let galley=p.layout_job(job);
             let rect=Rect::from_min_size(pos2(left,y),galley.size());
             p.galley(rect.min,galley,Color32::WHITE);
@@ -682,7 +684,7 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Id,autho
     };
     if let Some(feedback)=actions.feedback { y=text(bp,y,&i18n::tr_dyn(feedback)); }
     let mut row=|bp:&mut BigPicture,y:f32,tag,label:&str,enabled,c| {
-        let (bottom,accepted)=button(bp,ui,s,f.t.text_dim,scope,actions.revision,tag,label,left,y,width,bounds,active&&enabled);
+        let (bottom,accepted)=button(bp,ui,s,dim,scope,actions.revision,tag,label,left,y,width,bounds,active&&enabled);
         if accepted && choice.is_none() {choice=Some(c);}
         bottom
     };
@@ -1191,6 +1193,377 @@ fn w52_home_thread_confirm_touch_rejects_replaced_read_and_disabled_review_at_al
                 bp.focus.end(&[id],id);
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+    }
+}
+
+#[cfg(test)]
+fn w53_collect_text_galleys(
+    shape: &egui::Shape,
+    clip: Rect,
+    out: &mut Vec<(Rect, std::sync::Arc<egui::Galley>)>,
+) {
+    match shape {
+        egui::Shape::Text(text) => out.push((clip, std::sync::Arc::clone(&text.galley))),
+        egui::Shape::Vec(shapes) => {
+            for inner in shapes {
+                w53_collect_text_galleys(inner, clip, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_detail_multiline_reply_enables_pinyin_on_open_and_pointer_only_roundtrip() {
+    use crate::bigpicture::{
+        osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences},
+        steam_skin_switch::ActiveSkin,
+    };
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+
+    fn qwerty_key_id(ch: char) -> Id {
+        let (row, col) = match ch {
+            'q' => (1usize, 1usize), 'w' => (1, 2), 'e' => (1, 3), 'r' => (1, 4), 't' => (1, 5),
+            'y' => (1, 6), 'u' => (1, 7), 'i' => (1, 8), 'o' => (1, 9), 'p' => (1, 10),
+            'a' => (2, 1), 's' => (2, 2), 'd' => (2, 3), 'f' => (2, 4), 'g' => (2, 5),
+            'h' => (2, 6), 'j' => (2, 7), 'k' => (2, 8), 'l' => (2, 9),
+            'z' => (3, 1), 'x' => (3, 2), 'c' => (3, 3), 'v' => (3, 4), 'b' => (3, 5),
+            'n' => (3, 6), 'm' => (3, 7),
+            other => panic!("unsupported qwerty test key {other:?}"),
+        };
+        Id::unique(("bp-osk-k", row, col))
+    }
+
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let mut textures = FrameTextures::default();
+    let theme = ui::Theme::default();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+    let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+    let first_candidate = Id::unique(("bp-osk-pinyin", 2usize));
+    let seed = "这是一段用于详情页多行自动换行与软键盘停靠回归测试的离线中文长拟文，用来验证打开首帧即启用拼音布局与语言切换键且软键盘不遮挡多行文本。\n第二行纯指针回环继续输入：";
+    let mut now = 1.0_f64;
+
+    for scale in [1.0_f32, 1.5] {
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        let prefs = OskPreferences {
+            position: OskPositionMode::DockBottom,
+            overlay_position: Some(OskPositionMode::DockBottom),
+            current_layout: Some(OskInputLanguage::ZhCnPinyin),
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            key_hover_haptics: false,
+            ..Default::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_osk_prefs"), prefs));
+
+        let scope = Id::new(("w53-detail-multiline-pinyin-roundtrip", scale.to_bits()));
+        let mut reply = Actions::default();
+        reply.draft = seed.to_owned();
+
+        let mut step_frame = |textures: &mut FrameTextures,
+                              reply: &mut Actions,
+                              open: bool,
+                              route: bool,
+                              events: Vec<Event>|
+                              -> (Option<&'static str>, Option<Id>, Option<Rect>, Vec<egui::epaint::ClippedShape>) {
+            now += 0.04;
+            let mut input = RawInput {
+                screen_rect: Some(bounds),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let vp = input.viewports.entry(ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            vp.minimized = Some(false);
+            let mut opened_lang = None;
+            let mut opened_target = None;
+            let mut keyboard_rect = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                if open {
+                    reply.open_editor(&ctx, scope);
+                    if let Some(ed) = reply.editor.as_ref() {
+                        opened_lang = Some(ed.keyboard.qa_language());
+                        opened_target = Some(ed.target);
+                    }
+                }
+                if route {
+                    let mut presses = Vec::new();
+                    reply.route_editor(&ctx, &mut presses);
+                    debug_assert!(presses.is_empty());
+                }
+                reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, true);
+                keyboard_rect = osk::painted_keyboard_rect(&ctx);
+            });
+            textures.finish(&mut out);
+            (opened_lang, opened_target, keyboard_rect, out.shapes)
+        };
+
+        let verify_geometry = |reply: &Actions,
+                               initial_target: Id,
+                               keyboard_rect: Option<Rect>,
+                               shapes: &[egui::epaint::ClippedShape],
+                               stage: &str| {
+            let ed = reply.editor.as_ref().expect("detail reply editor must stay open");
+            assert_eq!(ed.target, initial_target, "target changed at {stage} scale={scale}");
+            assert!(ed.scroll_y.is_finite() && ed.scroll_y >= 0.0, "invalid scroll_y at {stage} scale={scale}");
+            let kb = keyboard_rect.expect("real keyboard paint");
+            let (field, inner, _) = super::activity_compose_rects(bounds, kb, scale, false)
+                .expect("detail multiline compose field outside keyboard");
+            assert!(bounds.contains_rect(field) && field.contains_rect(inner),
+                "compose field out of bounds at {stage} scale={scale}");
+            assert!(!kb.intersect(field).is_positive() && !kb.intersect(inner).is_positive(),
+                "keyboard overlaps multiline field at {stage} scale={scale}: kb={kb:?} field={field:?}");
+            let mut galleys = Vec::new();
+            for clipped in shapes {
+                w53_collect_text_galleys(&clipped.shape, clipped.clip_rect, &mut galleys);
+            }
+            let (clip, draft_galley) = galleys.into_iter()
+                .find(|(_, g)| g.job.text == reply.draft)
+                .expect("painted multiline draft galley");
+            assert!(draft_galley.rows.len() >= 2,
+                "expected multiline wrap at {stage} scale={scale}, rows={}", draft_galley.rows.len());
+            assert!(!kb.intersect(clip).is_positive(),
+                "keyboard overlaps draft clip at {stage} scale={scale}");
+            assert!(draft_galley.size().x <= inner.width() + 1.0,
+                "draft galley width {} exceeds inner width {} at {stage} scale={scale}",
+                draft_galley.size().x, inner.width());
+            assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+        };
+
+        // Frame 0 (frame == ed.opened, routed == false, owned == false):
+        // ZhCnPinyin and Globe must be active immediately on open.
+        let (opened_lang, opened_target, kb0, shapes0) = step_frame(&mut textures, &mut reply, true, false, vec![]);
+        assert_eq!(opened_lang, Some("ZhCnPinyin"), "open_editor must initialize ZhCnPinyin scale={scale}");
+        let initial_target = opened_target.expect("opened editor target");
+        verify_geometry(&reply, initial_target, kb0, &shapes0, "open-frame-0");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin", "frame 0 must stay ZhCnPinyin scale={scale}");
+            assert!(ed.keyboard.focus.exists(globe), "Globe must be visible on open frame scale={scale}");
+        }
+
+        // Frame 1 (unrouted pointer-only frame: input.is_none(), owned == false):
+        // Layout must remain ZhCnPinyin with visible Globe and zero fallback.
+        let (_, _, kb1, shapes1) = step_frame(&mut textures, &mut reply, false, false, vec![]);
+        verify_geometry(&reply, initial_target, kb1, &shapes1, "unrouted-frame-1");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin", "unrouted frame must keep ZhCnPinyin scale={scale}");
+            assert!(ed.keyboard.focus.exists(globe), "Globe must stay registered on unrouted frame scale={scale}");
+            let globe_rect = ctx.read_response(globe).expect("visible Globe response").rect;
+            assert!(globe_rect.is_positive() && bounds.contains_rect(globe_rect));
+        }
+
+        // Frame 2 (routed pointer-only frame with zero gamepad presses):
+        // Entering owned == true must not jump layout or clear state.
+        let (_, _, kb2, shapes2) = step_frame(&mut textures, &mut reply, false, true, vec![]);
+        verify_geometry(&reply, initial_target, kb2, &shapes2, "routed-settle-frame-2");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin", "first owned frame must not jump layout scale={scale}");
+            assert!(ed.keyboard.focus.exists(globe));
+            assert!(!ed.keyboard.composing());
+        }
+
+        let mut tap_cap = |textures: &mut FrameTextures, reply: &mut Actions, cap_id: Id, label: &str| {
+            let pos = ctx.read_response(cap_id)
+                .unwrap_or_else(|| panic!("missing painted cap {label} at scale={scale}"))
+                .rect
+                .center();
+            let down = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            ];
+            let up = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            ];
+            let (_, _, kb_down, shapes_down) = step_frame(textures, reply, false, true, down);
+            verify_geometry(reply, initial_target, kb_down, &shapes_down, label);
+            let (_, _, kb_up, shapes_up) = step_frame(textures, reply, false, true, up);
+            verify_geometry(reply, initial_target, kb_up, &shapes_up, label);
+            let (_, _, kb_settle, shapes_settle) = step_frame(textures, reply, false, true, vec![]);
+            verify_geometry(reply, initial_target, kb_settle, &shapes_settle, label);
+        };
+
+        // Pure pointer/touch Chinese Pinyin composition & candidate commit.
+        for ch in "nihao".chars() {
+            tap_cap(&mut textures, &mut reply, qwerty_key_id(ch), "pinyin-nihao");
+        }
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin");
+            assert!(ed.keyboard.composing() && ed.keyboard.qa_preedit_len() == 5);
+            assert!(ed.keyboard.focus.exists(first_candidate), "first Pinyin candidate must be visible");
+        }
+        tap_cap(&mut textures, &mut reply, first_candidate, "commit-nihao");
+        assert_eq!(reply.draft, format!("{seed}你好"), "scale={scale}");
+        assert!(!reply.editor.as_ref().unwrap().keyboard.composing());
+
+        for ch in "zhongwen".chars() {
+            tap_cap(&mut textures, &mut reply, qwerty_key_id(ch), "pinyin-zhongwen");
+        }
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert!(ed.keyboard.composing() && ed.keyboard.qa_preedit_len() == 8);
+            assert!(ed.keyboard.focus.exists(first_candidate));
+        }
+        tap_cap(&mut textures, &mut reply, first_candidate, "commit-zhongwen");
+        assert_eq!(reply.draft, format!("{seed}你好中文"), "scale={scale}");
+        assert!(!reply.editor.as_ref().unwrap().keyboard.composing());
+
+        // Pointer Globe switch: ZhCnPinyin -> EnUsQwerty, type English directly.
+        tap_cap(&mut textures, &mut reply, globe, "globe-to-en");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "EnUsQwerty", "Globe must switch to EnUsQwerty scale={scale}");
+            assert!(ed.keyboard.focus.exists(globe), "Globe must remain visible in EnUsQwerty scale={scale}");
+            assert_eq!(ed.target, initial_target);
+        }
+        for ch in "ok".chars() {
+            tap_cap(&mut textures, &mut reply, qwerty_key_id(ch), "en-ok");
+        }
+        assert_eq!(reply.draft, format!("{seed}你好中文ok"), "scale={scale}");
+        assert!(!reply.editor.as_ref().unwrap().keyboard.composing());
+
+        // Pointer Globe switch back: EnUsQwerty -> ZhCnPinyin, commit another Chinese word.
+        tap_cap(&mut textures, &mut reply, globe, "globe-to-zh");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin", "Globe must switch back to ZhCnPinyin scale={scale}");
+            assert!(ed.keyboard.focus.exists(globe));
+            assert_eq!(ed.target, initial_target);
+        }
+        for ch in "youxi".chars() {
+            tap_cap(&mut textures, &mut reply, qwerty_key_id(ch), "pinyin-youxi");
+        }
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert!(ed.keyboard.composing() && ed.keyboard.qa_preedit_len() == 5);
+            assert!(ed.keyboard.focus.exists(first_candidate));
+        }
+        tap_cap(&mut textures, &mut reply, first_candidate, "commit-youxi");
+        {
+            let ed = reply.editor.as_ref().unwrap();
+            assert_eq!(ed.keyboard.qa_language(), "ZhCnPinyin");
+            assert!(!ed.keyboard.composing());
+            assert_eq!(ed.target, initial_target);
+        }
+        assert_eq!(reply.draft, format!("{seed}你好中文ok游戏"), "scale={scale}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_home_thread_card_wraps_long_spaceless_url_and_generates_reading_stops() {
+    use crate::test_textures::FrameTextures;
+    use egui::{RawInput, ViewportId};
+
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let mut textures = FrameTextures::default();
+    let theme = ui::Theme::default();
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+    let bounds = Rect::from_min_size(pos2(16.0, 16.0), vec2(320.0, 260.0));
+    let card_width = 220.0_f32;
+    let left = bounds.left() + 8.0;
+    let top_y = bounds.top() + 8.0;
+    let long_mixed = "https://example.invalid/aurora/home-thread/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_unbroken_identifier/中文状态讨论串动作卡混排验证不溢出不裁切_mixed_zhCN_enUS_payload_9876543210_continue_wrapping_across_reading_stops_继续测试长无空格链接与中英混排自动换行";
+    let mut now = 1.0_f64;
+
+    for scale in [1.0_f32, 1.42, 1.5] {
+        for home_stops in [true, false] {
+            now += 0.1;
+            let scope = Id::new(("w53-home-thread-card-wrap", scale.to_bits(), home_stops));
+            let mut actions = Actions::default();
+            actions.availability = (Some(true), Some(FriendThreadRating { upvoted: false, upvotes: 5 }));
+            actions.draft = long_mixed.to_owned();
+            let expected_tag = if home_stops { "home-thread-reading-stop" } else { "detail-thread-reading-stop" };
+            let other_tag = if home_stops { "detail-thread-reading-stop" } else { "home-thread-reading-stop" };
+            let stop0 = scope.with((expected_tag, actions.revision, 0u32, 0u32));
+            let stop1 = scope.with((expected_tag, actions.revision, 0u32, 1u32));
+            let other_stop0 = scope.with((other_tag, actions.revision, 0u32, 0u32));
+
+            let mut bp = BigPicture::default();
+            let mut input = RawInput {
+                screen_rect: Some(view),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            };
+            let vp = input.viewports.entry(ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            vp.minimized = Some(false);
+
+            let mut bottom = 0.0_f32;
+            let mut choice = None;
+            let mut has_stop0 = false;
+            let mut has_stop1 = false;
+            let mut has_other_stop0 = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                bp.focus.begin(ui, None, false);
+                let (next_y, picked) = draw_inner(
+                    &actions, &mut bp, ui, scale, theme.text_dim, scope,
+                    "SyntheticFriend", long_mixed,
+                    left, card_width, top_y, bounds, true, home_stops,
+                );
+                bottom = next_y;
+                choice = picked;
+                has_stop0 = bp.focus.exists(stop0);
+                has_stop1 = bp.focus.exists(stop1);
+                has_other_stop0 = bp.focus.exists(other_stop0);
+                bp.focus.end(&[stop0], stop0);
+            });
+            textures.finish(&mut out);
+
+            let step = (bounds.height() * 0.45).max(24.0 * scale);
+            assert!(choice.is_none(), "idle frame must not emit choice at scale={scale} home={home_stops}");
+            assert!(bottom > top_y + step,
+                "wrapped card bottom {bottom} must exceed reading step {step} at scale={scale} home={home_stops}");
+            assert!(has_stop0 && has_stop1,
+                "must register multiple {expected_tag} targets at scale={scale} home={home_stops} (stop0={has_stop0}, stop1={has_stop1})");
+            assert!(!has_other_stop0, "must not register {other_tag} when home={home_stops}");
+
+            let mut galleys = Vec::new();
+            for clipped in &out.shapes {
+                w53_collect_text_galleys(&clipped.shape, clipped.clip_rect, &mut galleys);
+            }
+            assert!(!galleys.is_empty(), "must paint text galleys at scale={scale} home={home_stops}");
+            let mut saw_long_mixed = false;
+            for (_, galley) in &galleys {
+                assert!(
+                    galley.size().x <= card_width + 0.01,
+                    "galley width {} exceeded card width {} at scale={scale} home={home_stops} text={:?}",
+                    galley.size().x, card_width, galley.job.text
+                );
+                if galley.job.text == long_mixed {
+                    saw_long_mixed = true;
+                    assert!(
+                        galley.rows.len() >= 4,
+                        "long spaceless mixed text must wrap across multiple rows at scale={scale} home={home_stops}, rows={}",
+                        galley.rows.len()
+                    );
+                    assert!(
+                        galley.size().y > step,
+                        "wrapped text height {} must exceed reading stop step {} at scale={scale} home={home_stops}",
+                        galley.size().y, step
+                    );
+                }
+            }
+            assert!(saw_long_mixed, "must observe painted long mixed draft galley at scale={scale} home={home_stops}");
         }
     }
 }
