@@ -468,6 +468,7 @@ struct SearchTabExt {
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
     grid_back: Option<GridFocusStamp>,
+    local_detail: Option<LocalDetailExit>,
     ime: SearchIme,
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
@@ -765,7 +766,23 @@ impl<'a> AllProjection<'a> {
         library_aliases: Option<&LibraryRankAliases>, store: &[store::Item],
         cache: &mut AdmittedRankCache,
     ) {
-        if query.trim().is_empty() || self.cards.len() < 2 {
+        Self::rank_cards(&mut self.cards, query, library, library_aliases, store, cache);
+    }
+
+    fn library_cards(library: Option<&'a LibraryPartition>, shortcuts: &'a [ShortcutRow],
+        query: &str, aliases: Option<&LibraryRankAliases>, cache: &mut AdmittedRankCache,
+    ) -> Vec<UnifiedCard<'a>> {
+        let mut cards: Vec<_> = library.into_iter().flat_map(|p| p.group(&p.games))
+            .map(|(id, title)| UnifiedCard::Library { id, title, source: Source::Library }).collect();
+        cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
+        Self::rank_cards(&mut cards, query, library, aliases, &[], cache);
+        cards
+    }
+
+    fn rank_cards(cards: &mut Vec<UnifiedCard<'a>>, query: &str, library: Option<&LibraryPartition>,
+        library_aliases: Option<&LibraryRankAliases>, store: &[store::Item], cache: &mut AdmittedRankCache,
+    ) {
+        if query.trim().is_empty() || cards.len() < 2 {
             cache.clear();
             return;
         }
@@ -779,9 +796,9 @@ impl<'a> AllProjection<'a> {
             store_aliases.entry(item.app_id).or_default().push(item.name.as_str());
         }
         let order = {
-            let mut ids = Vec::with_capacity(self.cards.len());
-            let mut rows = Vec::with_capacity(self.cards.len());
-            for card in &self.cards {
+            let mut ids = Vec::with_capacity(cards.len());
+            let mut rows = Vec::with_capacity(cards.len());
+            for card in cards.iter() {
                 let (id, title, aliases, installed) = match card {
                     UnifiedCard::Library { id, title, .. } => {
                         let local = library_aliases.and_then(|aliases| aliases.get(id))
@@ -808,7 +825,7 @@ impl<'a> AllProjection<'a> {
             cache.order(query, &ids, &rows,
                 || crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows))
         };
-        order.apply(&mut self.cards);
+        order.apply(cards);
     }
 }
 
@@ -836,6 +853,45 @@ struct GridFocusStamp {
     tab: SearchTab,
     anchor: FocusAnchor,
     slot: usize,
+}
+
+/// Emitted by a successful local card activation only. A negative slide or
+/// a remembered AppID alone is not proof that this Search visit opened it.
+#[derive(Clone, Copy)]
+struct LocalDetailExit {
+    stamp: GridFocusStamp,
+    child_epoch: u64,
+    parent_depth: usize,
+}
+
+impl LocalDetailExit {
+    fn capture(bp: &BigPicture, from_epoch: u64, stamp: GridFocusStamp) -> Option<Self> {
+        let depth = bp.stack.len().checked_sub(1)?;
+        let own_child = match (stamp.anchor, bp.page()) {
+            (FocusAnchor::Row(key), Page::Game(id)) => key.source == Source::Library && key.app == id,
+            (FocusAnchor::Friend { key, .. }, Page::Friend(id) | Page::Chat(ChatTarget::Friend(id))) =>
+                key.steam_id == id,
+            // The shortcut opener already proved the scoped owner/key and
+            // wrote its matching opaque visit token before pushing this page.
+            (FocusAnchor::Shortcut(_), Page::Embedded(route, Some(_))) =>
+                route == super::super::shortcuts::DETAIL_ROUTE,
+            _ => false,
+        };
+        (own_child && depth > 0 && bp.stack[depth - 1] == Page::Search
+            && bp.page_focus_epoch == from_epoch.wrapping_add(1))
+            .then_some(Self { stamp, child_epoch: bp.page_focus_epoch, parent_depth: depth })
+    }
+
+    fn returned(self, bp: &BigPicture, tab: SearchTab) -> bool {
+        bp.page() == Page::Search && bp.slide < 0.0 && bp.stack.len() == self.parent_depth
+            && bp.page_focus_epoch == self.child_epoch.wrapping_add(1)
+            && self.stamp.tab == tab
+    }
+
+    fn focused(self, focus: Option<Id>) -> bool {
+        focus == Some(focus_id(self.stamp.anchor))
+            || matches!(self.stamp.anchor, FocusAnchor::Shortcut(key) if focus == Some(key.key))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1283,6 +1339,7 @@ fn hidden_library_rows(
     let history: std::collections::HashMap<_, _> = state.player_games
         .get(&state.steam_id).and_then(|r| r.as_ref().ok()).into_iter().flatten()
         .map(|g| (g.app_id, g.name.as_str())).collect();
+    let mut rank_aliases = std::collections::HashMap::<AppId, Vec<&str>>::new();
     let mut rows: Vec<_> = crate::builtin::entries(state, local).iter()
         .filter(|e| e.app_id != 0 && proof.hidden.contains(&e.app_id))
         .filter_map(|e| {
@@ -1292,10 +1349,17 @@ fn hidden_library_rows(
             let names = library_search::expand_titles(&names,
                 aliases.get(&e.app_id).map(Vec::as_slice));
             let title = super::global_search_title(&query, &names, false, prefer_han)?;
+            // Rank only aliases that admitted this same, still-hidden AppID.
+            for (i, &name) in names.iter().enumerate() {
+                if !name.is_empty() && name != title && !names[..i].contains(&name) {
+                    rank_aliases.entry(e.app_id).or_default().push(name);
+                }
+            }
             Some((e.app_id, title.to_owned(), e.installed.is_some()))
         }).collect();
-    library_search::rank_filtered_entries(raw, &mut rows,
-        |(id, title, installed)| (*id, title.as_str(), *installed, 0));
+    library_search::rank_filtered_entries_with_aliases(raw, &mut rows,
+        |(id, title, installed)| (*id, title.as_str(), *installed, 0),
+        |id| rank_aliases.get(&id).map_or(&[], Vec::as_slice));
     // Same AppID must not produce more than one live hidden card/count.
     let mut seen = std::collections::HashSet::new();
     rows.retain(|(id, _, _)| seen.insert(*id));
@@ -3527,6 +3591,17 @@ impl Entry {
             &mut ext.submitted_scope, SearchImeScope { edit_epoch: prepared_edit_epoch, ..ime_scope },
             editor_fenced, bp.query.trim(), &mut bp.submitted,
         );
+        let arrival = bp.page_since.to_bits();
+        let detail_back = ext.local_detail.take().filter(|exit|
+            exit.returned(bp, ext.tab) && !account_changed && !session_changed
+            && visit.store_authority_changed(&owner, bp.query.trim(), prepared_edit_epoch));
+        if detail_back.is_some() {
+            // arrive opens the editor for a new Search. This pop is instead
+            // restoring Search's own detail; missing/deleted focus goes to
+            // the selected pill, never to the editor or a neighboring card.
+            bp.search_osk_open = false;
+            ext.continuation_focus = None;
+        }
         let focused_grid = ext.grid_focus
             .filter(|stamp| bp.focus.current == Some(focus_id(stamp.anchor)))
             .or_else(|| {
@@ -3545,8 +3620,11 @@ impl Entry {
                     && stamp.tab == ext.tab
                     && bp.focus.current == Some(focus_id(stamp.anchor))
             });
+        let focused_grid = if let Some(exit) = detail_back {
+            (ui.is_enabled() && !editor_fenced && exit.focused(bp.focus.current)
+                && visit.focus_anchor() == Some(exit.stamp.anchor)).then_some(exit.stamp)
+        } else { focused_grid };
         let prior_focus = bp.focus.current;
-        let arrival = bp.page_since.to_bits();
         let same_editor_visit = visit.same_editor_visit(&owner, arrival);
         let keyboard_return = ext.observe_keyboard_for_visit(bp.search_osk_open,
             owns_editor && !editor_fenced, same_editor_visit, &visit, bp.query.trim());
@@ -3556,13 +3634,14 @@ impl Entry {
             && (same_editor_visit || (!editor_fenced && visit.only_store_authority_changed(
                 &owner, bp.query.trim(), prepared_edit_epoch, arrival,
             )));
-        let (changed, return_from_result, retained_local) = visit.sync_with_local_focus(
+        let (changed, return_from_result, retained_local) = visit.sync_local(
             owner.clone(),
             bp.query.trim(),
             prepared_edit_epoch,
             bp.page_since.to_bits(),
             bp.slide < 0.0,
             focused_grid.map(|stamp| stamp.anchor),
+            detail_back.is_some(),
         );
         if visit.scope != ext.tab.projection_scope() {
             ext.tab = SearchTab::All;
@@ -3678,7 +3757,8 @@ impl Entry {
         });
         let clip=search_result_clip(original_clip.intersect(ui.ctx().content_rect()),f.view,screen,keyboard_band);
         ui.set_clip_rect(clip);
-        let height=self.draw_visible(bp,ui,f,top,browse&&clip.is_positive()&&keyboard_band.is_none(),search_store);
+        let height=self.draw_visible(bp,ui,f,top,browse&&clip.is_positive()&&keyboard_band.is_none(),
+            search_store, Store::shown);
         // Also restore the host clip on the early result/navigation returns.
         ui.set_clip_rect(original_clip);
         height
@@ -3693,6 +3773,7 @@ impl Entry {
         browse: bool,
         search_store: impl FnOnce(&mut Store, &extensions::Ctx, &str, bool)
             -> Option<Result<store::query::SearchPage, String>>,
+        mut shown: impl FnMut(&mut Store, AppId) -> Option<bool>,
     ) -> f32 {
         // SteamOS design coordinates: 1353.5 CSS-wide viewport, independent
         // of accessibility floors / legacy native frame scale.
@@ -3849,7 +3930,7 @@ impl Entry {
                             }
                         }
                         let waiting_for_locale = result.is_none() && self.owner.country.is_none();
-                        let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
+                        let (rows, server_total) = counted_store_projection(result, |id| shown(st, id));
                         stage = projected_store_stage(waiting_for_locale, &rows);
                         total = server_total;
                         (true, rows)
@@ -4088,7 +4169,6 @@ impl Entry {
                 friend_search_hit(&f.app.state, id, painted_tab == SearchTab::All && !query_empty)
             });
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
-            let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
             // An unchanged visit may return from another tab without sorting
             // All again. prepare clears on edits/owner changes; the memo still
@@ -4106,10 +4186,8 @@ impl Entry {
                     cards = all.cards;
                 }
                 SearchTab::Library => {
-                    for (id, title) in lib_games {
-                        cards.push(UnifiedCard::Library { id, title, source: Source::Library });
-                    }
-                    cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
+                    cards = AllProjection::library_cards(lib_partition.as_deref(), shortcuts, &query,
+                        library_aliases.as_ref(), &mut self.ext.all_rank);
                 }
                 SearchTab::Friends => {
                     for fr in &friend_hits {
@@ -4308,11 +4386,10 @@ impl Entry {
                             }
                             if accepted && self.allowed(bp, f, identity, epoch)
                             {
-                                self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
-                                self.visit.remember_focus(anchor);
-                                bp.open(Page::Game(id), f.now);
-                                self.save_exit(ui, f);
-                                return grid_bottom - top + 24.0 * s;
+                                if self.open_game_result(bp, id, GridFocusStamp { tab: self.ext.tab, anchor, slot }, f.now) {
+                                    self.save_exit(ui, f);
+                                    return grid_bottom - top + 24.0 * s;
+                                }
                             }
                         }
                         UnifiedCard::Shortcut(row) => {
@@ -4341,6 +4418,7 @@ impl Entry {
                                 re5_paint_status(&p, card, Some(SearchStatusIcon::Library),
                                     t!("Non-Steam game"), hit.focused, s);
                             }
+                            let from = bp.page_focus_epoch;
                             if accepted
                                 && matches!(self.ext.tab, SearchTab::All | SearchTab::Library)
                                 && bp.page() == Page::Search && !bp.osk_open()
@@ -4352,6 +4430,8 @@ impl Entry {
                                 && super::super::shortcuts::open_shortcut_detail(bp, ui, f, key.owner, key.key)
                                 && bp.page() != Page::Search
                             {
+                                self.ext.local_detail = LocalDetailExit::capture(bp, from,
+                                    GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
                                 self.save_exit(ui, f);
@@ -4433,7 +4513,10 @@ impl Entry {
                                 } else {
                                     Page::Chat(ChatTarget::Friend(key.steam_id))
                                 };
+                                let from = bp.page_focus_epoch;
                                 bp.open(page, f.now);
+                                self.ext.local_detail = LocalDetailExit::capture(bp, from,
+                                    GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.save_exit(ui, f);
                                 return grid_bottom - top + 24.0 * s;
                             }
@@ -4637,6 +4720,9 @@ impl Entry {
                                 Projection::AwaitingSubmit => {
                                     notice(ui, left, s, &mut y, &store_submit_notice(&query), false);
                                 }
+                                Projection::Empty if current_store_total != Some(0) => {
+                                    notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false);
+                                }
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
@@ -4820,6 +4906,16 @@ impl Entry {
         }
         self.save(ui);
         height
+    }
+
+    fn open_game_result(&mut self, bp: &mut BigPicture, id: AppId, stamp: GridFocusStamp, now: f64) -> bool {
+        let from = bp.page_focus_epoch;
+        bp.open(Page::Game(id), now);
+        if bp.page() != Page::Game(id) || bp.page_focus_epoch == from { return false; }
+        self.ext.grid_focus = Some(stamp);
+        self.visit.remember_focus(stamp.anchor);
+        self.ext.local_detail = LocalDetailExit::capture(bp, from, stamp);
+        true
     }
 
     fn save_exit(&self, ui: &Ui, f: &mut Frame) {
@@ -8065,6 +8161,427 @@ mod re5_search_geometry_tests {
                 assert!(!ime.preediting);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w53_search_frames {
+    use super::*;
+
+    // A real SteamApp is created only in a separate demo/no-local/no-login
+    // process with a disposable profile. No live provider, image loader or
+    // account is needed to exercise Entry's actual page stack and painter.
+    fn isolated(name: &str, run: impl FnOnce(&mut crate::app::SteamApp)) {
+        const FLAG: &str = "AURORA_W53_M33I_SYNTHETIC_SEARCH";
+        if std::env::var_os(FLAG).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let full = format!("{module}::{name}");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &full, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(FLAG, name).env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for var in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(var, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("M33I_SEARCH_FIXTURE_PASS"),
+                "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        assert_eq!(std::env::var(FLAG).ok().as_deref(), Some(name));
+        let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut app = crate::app::SteamApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()), None);
+        assert!(app.demo);
+        app.state = Default::default();
+        app.state.steam_id = 42;
+        app.state.launch_epoch = 1;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.local = Default::default();
+        app.local.steam_root = profile.path().to_owned();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        run(&mut app);
+        println!("M33I_SEARCH_FIXTURE_PASS");
+    }
+
+    struct Frames {
+        ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        now: f64,
+        stale_release: bool,
+    }
+    impl Frames {
+        fn new(pct: u8) -> Self {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+            Self { ctx, textures: Default::default(), now: 10.0, stale_release: false }
+        }
+        fn frame(&mut self, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+            press: bool, mut paint: impl FnMut(&mut BigPicture, &mut Ui, &mut Frame),
+        ) -> Vec<String> {
+            self.now += 1.0;
+            let now = self.now;
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.));
+            let view = Rect::from_min_max(pos2(0., 64.), pos2(1280., 750.));
+            let events = if std::mem::take(&mut self.stale_release) {
+                vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End, pos: pos2(300., 260.), force: None }]
+            } else { Vec::new() };
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                time: Some(now), focused: true, events, ..Default::default() }, |ui| {
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view, pad: 24., now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0. };
+                bp.focus.begin(ui, None, press);
+                paint(bp, ui, &mut f);
+            });
+            self.textures.with_frame(&mut out, |_, output| {
+                fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+                    match shape {
+                        egui::Shape::Text(t) => labels.push(t.galley.job.text.clone()),
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, labels)),
+                        _ => (),
+                    }
+                }
+                let mut labels = Vec::new();
+                for clipped in &output.shapes { collect(&clipped.shape, &mut labels); }
+                labels
+            })
+        }
+        fn entry(&mut self, app: &mut crate::app::SteamApp, bp: &mut BigPicture, press: bool,
+            tab: SearchTab, answer: Option<Result<store::query::SearchPage, String>>,
+        ) -> (Vec<String>, usize) {
+            let mut polls = 0;
+            let mut answer = answer;
+            let labels = self.frame(app, bp, press, |bp, ui, f| {
+                let mut e = Entry::prepare(bp, ui, f);
+                e.ext.tab = tab;
+                e.visit.scope = tab.projection_scope();
+                let browse = !bp.search_osk_open;
+                let top = f.view.top() - bp.scroller("page").pos;
+                e.draw(bp, ui, f, top, top + 10., browse, |_, _, _, _| {
+                    polls += 1;
+                    answer.take()
+                });
+                if bp.page() == Page::Search { bp.focus.end(&[tab_focus_id(tab)], top_search_id()); }
+            });
+            (labels, polls)
+        }
+        fn visit(&self) -> Visit { self.ctx.data(|d| d.get_temp::<Visit>(key())).unwrap() }
+    }
+
+    fn owned(id: AppId, name: String) -> model::OwnedApp {
+        model::OwnedApp { app_id: id, kind: "game".into(), name, ..Default::default() }
+    }
+
+    #[test]
+    fn w53_search_back_during_store_authority_change_preserves_current_local_focus() {
+        isolated("w53_search_back_during_store_authority_change_preserves_current_local_focus", |app| {
+            w53_seed_collection(app, &[]);
+            // This is the normal owner-checked Library against the synthetic
+            // collection and mocked transport, not the demo privacy exception.
+            for case in 0..7 {
+                let lang = [i18n::Lang::SimplifiedChinese, i18n::Lang::English,
+                    i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::Spanish][case % 5];
+                i18n::set_language(lang);
+                app.state.link = if case == 1 { client::Link::Offline } else { client::Link::Online };
+                app.state.wallet = None;
+                app.state.country = if case == 0 { String::new() } else { "CN".into() };
+                app.state.apps = Some((1..=50).map(|id| (id, owned(id, format!("Fixture {id:02}")))).collect());
+                app.apps_rev += 1;
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::Search, 1.);
+                bp.search_osk_open = false;
+                bp.query = "Fixture".into();
+                bp.query_changed = 1.;
+                bp.submitted = bp.query.clone();
+                let mut frames = Frames::new(if case % 2 == 0 { 100 } else { 150 });
+                let tab = if case % 2 == 0 { SearchTab::Library } else { SearchTab::All };
+                frames.entry(app, &mut bp, false, tab, None);
+                let target = 26;
+                let old = frames.visit().key(Source::Library, target);
+                let old_store = frames.visit().key(Source::Store, target);
+                bp.focus.current = Some(focus_id(FocusAnchor::Row(old)));
+                bp.scroller("page").pos = 220.;
+                bp.scroller("page").target = 220.;
+                frames.entry(app, &mut bp, false, tab, None);
+                let stamp = frames.ctx.data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap().grid_focus
+                    .expect("the real grid admitted and registered the selected deep card");
+                assert_eq!(stamp.anchor, FocusAnchor::Row(old));
+                assert!(stamp.slot >= SEARCH_GRID_COLUMNS);
+                frames.frame(app, &mut bp, false, |bp, ui, f| {
+                    let mut e = Entry::prepare(bp, ui, f);
+                    assert!(e.open_game_result(bp, target, stamp, f.now));
+                    e.save_exit(ui, f);
+                });
+                assert_eq!(bp.page(), Page::Game(target));
+                match case {
+                    0 => app.state.country = "CN".into(),
+                    1 => app.state.link = client::Link::Online,
+                    2 => {
+                        use crate::bigpicture::system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+                        let code = PinCode::from_digits("1234").unwrap();
+                        bp.pin_controller = Some(PinLockController::from_record(PinLockRecord::with_salt(
+                            &code, "abcdef0123456789", LockScreenPolicy::default())));
+                    }
+                    3 => { // removed; even the same ordinal/AppID in another source is not proof
+                        app.state.apps.as_mut().unwrap().remove(&target);
+                        app.apps_rev += 1;
+                        app.state.link = client::Link::Offline;
+                    }
+                    4 => { app.state.country = "US".into(); } // known -> other known is a new authority
+                    _ => { app.state.link = client::Link::Offline; } // new visit or missing selected focus
+                }
+                bp.back(frames.now + 0.1);
+                assert_eq!(bp.page(), Page::Search);
+                if case == 5 {
+                    bp.back(frames.now + 0.2);
+                    bp.open(Page::Search, frames.now + 0.3);
+                }
+                if case == 6 {
+                    bp.focus.current = None;
+                    let mut lost = frames.visit(); lost.clear_focus();
+                    frames.ctx.data_mut(|d| d.insert_temp(key(), lost));
+                }
+                frames.stale_release = true;
+                frames.frame(app, &mut bp, true, |bp, ui, f| {
+                    let e = Entry::prepare(bp, ui, f);
+                    assert!(!e.accepts_inputs(), "the old A/release never acts on the first frame");
+                    assert!(e.store_scope_changed);
+                    assert_ne!(e.visit.key(Source::Store, target), old_store);
+                    assert!(!e.visit.current(old_store, &e.owner, &bp.query, bp.query_changed.to_bits()));
+                    if case == 4 || case == 5 {
+                        assert!(bp.search_osk_open && e.ext.grid_focus.is_none());
+                    } else {
+                        assert!(e.return_from_result && !bp.search_osk_open);
+                        assert_eq!(e.ext.tab, tab);
+                        assert_ne!(old, e.visit.key(Source::Library, target));
+                        assert_eq!(bp.scroller("page").pos, if case == 6 { 0.0 } else { 220.0 });
+                    }
+                    let top = f.view.top() - bp.scroller("page").pos;
+                    let browse = !bp.search_osk_open;
+                    e.draw(bp, ui, f, top, top + 10., browse, |_,_,_,_| None);
+                });
+                assert_eq!(bp.page(), Page::Search);
+                if case == 3 || case == 6 {
+                    assert_eq!(bp.focus.current, Some(tab_focus_id(tab)));
+                    assert!(frames.visit().focus_anchor().is_none());
+                } else if case < 3 {
+                    let current = FocusAnchor::Row(frames.visit().key(Source::Library, target));
+                    assert_eq!(frames.visit().focus_anchor(), Some(current));
+                    assert_eq!(bp.focus.current, Some(focus_id(current)));
+                    assert_eq!(frames.ctx.data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap()
+                        .grid_focus.unwrap().slot, stamp.slot);
+                    if case <= 1 {
+                        frames.entry(app, &mut bp, false, tab, None);
+                        frames.entry(app, &mut bp, false, tab, None);
+                        frames.entry(app, &mut bp, true, tab, None);
+                        assert_eq!(bp.page(), Page::Game(target), "a fresh A on the restored row works");
+                    }
+                }
+            }
+        });
+    }
+
+    fn item(id: AppId) -> store::Item {
+        store::Item { app_id: id, name: format!("Synthetic {id}"), header: String::new(),
+            large: None, price: Default::default(), windows: false }
+    }
+
+    #[test]
+    fn w53_search_store_empty_visible_window_does_not_certify_zero() {
+        isolated("w53_search_store_empty_visible_window_does_not_certify_zero", |app| {
+            // The constructed client/transport remains isolated. This selects
+            // the normal signed-in presentation against the synthetic input.
+            app.demo = false;
+            app.state.country = "CN".into();
+            for (lang, pct) in [(i18n::Lang::English, 100), (i18n::Lang::SimplifiedChinese, 150),
+                    (i18n::Lang::Russian, 100), (i18n::Lang::French, 150), (i18n::Lang::Spanish, 100)] {
+                i18n::set_language(lang);
+                let mut frames = Frames::new(pct);
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::Search, 1.);
+                bp.search_osk_open = false;
+                let mut stale = None;
+                let mut fresh_count = 0;
+                // A -> B -> A, explicitly submitted short A, then clear.
+                // 0=deny all; 1=unknown; 2=one allowed and one pending;
+                // 3=transport pending; 4=current failure; 5=unsubmitted.
+                let cases = [
+                    ("a", Some(5u64), 0), ("fixture", Some(0), 0),
+                    ("a", None, 0), ("a", Some(5), 1), ("a", Some(5), 2),
+                    ("a", None, 3), ("a", None, 4), ("b", None, 5),
+                    ("", None, 5), ("a", Some(0), 0),
+                ];
+                for (index, (query, total, mode)) in cases.into_iter().enumerate() {
+                    if bp.query != query { bp.query_changed += 1.; }
+                    bp.query = query.into();
+                    bp.submitted = if mode == 5 { String::new() } else { query.into() };
+                    let ids = if total == Some(0) { Vec::new() } else { (1..=5).map(item).collect() };
+                    let page = store::query::SearchPage { items: ids, store_total: total, ..Default::default() };
+                    let mut polls = 0;
+                    let labels = frames.frame(app, &mut bp, false, |bp, ui, f| {
+                        let mut e = Entry::prepare(bp, ui, f);
+                        e.ext.tab = SearchTab::Store;
+                        e.visit.scope = Scope::Store;
+                        let top = f.view.top() - bp.scroller("page").pos;
+                        let browse = !bp.search_osk_open;
+                        e.draw_visible(bp, ui, f, top, browse, |_, _, actual, fresh| {
+                            assert_eq!(actual, query);
+                            fresh_count += usize::from(fresh);
+                            polls += 1;
+                            match mode {
+                                3 => None, 4 => Some(Err("synthetic failure".into())),
+                                _ => Some(Ok(page.clone())),
+                            }
+                        }, |_, id| match mode {
+                            1 => None, 2 if id == 1 => Some(true), 2 if id == 2 => None,
+                            _ => Some(false),
+                        });
+                    });
+                    let has = |text: &str| labels.iter().any(|s| s == text);
+                    assert_eq!(polls, usize::from(mode != 5), "one normal poll; never a retry for the label");
+                    let visit = frames.visit();
+                    assert_eq!(visit.pill_count(Scope::Store), total.map(|n| n as usize));
+                    if let Some(key) = stale {
+                        if index >= 1 { assert_ne!(key, visit.key(Source::Store, 1)); }
+                    } else { stale = Some(visit.key(Source::Store, 1)); }
+                    let zero = !query.is_empty() && mode == 0 && total == Some(0);
+                    assert_eq!(has(&empty_store_results_label()), zero, "{lang:?} case {index}: {labels:?}");
+                    if !query.is_empty() {
+                        let displayed = total.map_or_else(|| "\u{2014}".to_owned(), |n| n.to_string());
+                        assert!(has(&displayed), "the actual Store pill: {displayed}; {labels:?}");
+                    }
+                    match mode {
+                        0 if !zero => assert!(has(t!("Some search results are unavailable"))),
+                        1 | 3 => assert!(has(t!("Loading…"))),
+                        4 => assert!(has(t!("The store didn't load"))),
+                        5 if !query.is_empty() => assert!(has(&store_submit_notice(query))),
+                        5 => assert!(has(store_empty_query_hint(true).unwrap())),
+                        _ => (),
+                    }
+                    for id in 2..=5 { assert!(!has(&format!("Synthetic {id}"))); }
+                    assert_eq!(bp.page(), Page::Search);
+                    assert!(bp.scroller("page").pos >= 0.);
+                    if index == 1 {
+                        // Leave a proved zero in the old visit. On a real Back
+                        // the next actual provider response, not the old A,
+                        // must determine whether an empty notice is painted.
+                        bp.open(Page::Game(77), frames.now + 0.1);
+                        bp.back(frames.now + 0.2);
+                    }
+                }
+                assert!(fresh_count >= 3, "the later explicit A needs a fresh slot");
+            }
+        });
+    }
+
+    fn w53_seed_collection(app: &mut crate::app::SteamApp, hidden: &[AppId]) {
+        use extensions::Extension;
+        app.demo = false;
+        app.state.account = "m33i-fixture".into();
+        app.state.link = client::Link::Offline;
+        let saved = serde_json::json!({
+            "collections_base":[42,{}], "collection_owner":42, "hidden":hidden,
+            "custom":[{"owner_account_id":42, "name":"Portal","exe":"fixture-a"},
+                      {"owner_account_id":42, "name":"Portal","exe":"fixture-b"}]
+        }).to_string();
+        with_library(app, &mut Vec::new(), |lib, cx| {
+            lib.load(&saved);
+            // ARM parks the saved profile on load; its synthetic login event
+            // reinstates it just as the Windows provider binds its saved base.
+            lib.on_event(&client::Event::LoggedIn { steam_id: 42, account:"m33i-fixture".into() }, cx);
+            assert_eq!(lib.managed_hidden(42, 42).unwrap().len(), hidden.len());
+        }).expect("isolated native Library adapter");
+    }
+
+    fn installed(id: AppId, name: &str) -> model::InstalledGame {
+        model::InstalledGame { app_id:id, name:name.into(), install_dir:Default::default(),
+            library:Default::default(), size_on_disk:0, last_updated:None, last_update_bytes:None,
+            last_played:None, playtime_minutes:None, state:model::InstallState::Installed }
+    }
+
+    #[test]
+    fn w53_library_search_local_and_hidden_rank_parity() {
+        isolated("w53_library_search_local_and_hidden_rank_parity", |app| {
+            app.state.apps = Some([(10,"Super Portal"),(20,"Portal Stories"),(21,"Portal")]
+                .map(|(id,n)| (id, owned(id, n.into()))).into_iter().collect());
+            app.local.games = vec![installed(10,"Super Portal"), installed(20,"Portal")];
+            app.state.player_games.insert(42, Ok(vec![model::PlayerGame {app_id:20,
+                name:"星海".into(), ..Default::default()}]));
+            w53_seed_collection(app, &[20,21]);
+            let shortcuts = with_library(app, &mut Vec::new(), |lib, cx| lib.shortcut_rows(cx)).unwrap();
+            let keys: Vec<_> = shortcuts.iter().filter(|r|r.name=="Portal").map(|r|r.key).collect();
+            assert_eq!(keys.len(), 2);
+            assert_ne!(keys[0], keys[1]);
+            let mut bp = BigPicture::default(); bp.active=true;
+            bp.open(Page::Search,1.); bp.search_osk_open=false;
+            bp.query="Portal".into(); bp.query_changed=1.;
+            let mut frames = Frames::new(100);
+            for (lang, pct) in [(i18n::Lang::English,100),(i18n::Lang::SimplifiedChinese,150)] {
+                i18n::set_language(lang);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&frames.ctx, pct);
+                for tab in [SearchTab::All,SearchTab::Library] {
+                    frames.entry(app, &mut bp, false, tab, None);
+                    let v = frames.visit();
+                    let row = FocusAnchor::Row(v.key(Source::Library,10));
+                    let a = FocusAnchor::Shortcut(v.shortcut_key(keys[0]).unwrap());
+                    let b = FocusAnchor::Shortcut(v.shortcut_key(keys[1]).unwrap());
+                    let mut slots = Vec::new();
+                    for anchor in [a,b,row] {
+                        bp.focus.current=Some(focus_id(anchor));
+                        frames.entry(app, &mut bp, false, tab, None);
+                        let stamp=frames.ctx.data(|d|d.get_temp::<SearchTabExt>(ext_key())).unwrap().grid_focus.unwrap();
+                        assert_eq!(stamp.anchor,anchor);
+                        slots.push(stamp.slot);
+                    }
+                    assert!(slots[0] < slots[2] && slots[1] < slots[2] && slots[0] != slots[1]);
+                    let ext=frames.ctx.data(|d|d.get_temp::<SearchTabExt>(ext_key())).unwrap();
+                    assert_eq!(ext.library_games_count,Some(3));
+                    assert_eq!(frames.visit().pill_count(Scope::Store),None);
+                }
+                frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+                assert_eq!(frames.visit().pill_count(Scope::Hidden),Some(2));
+                for (id,index) in [(20,0),(21,1)] {
+                    let a=FocusAnchor::Row(frames.visit().key(Source::Hidden,id));
+                    bp.focus.current=Some(focus_id(a));
+                    frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+                    let stamp=frames.ctx.data(|d|d.get_temp::<SearchTabExt>(ext_key())).unwrap().grid_focus.unwrap();
+                    assert_eq!((stamp.anchor,stamp.slot),(a,index));
+                }
+            }
+            // Split-language aliases are usable only within the same hidden
+            // identity. A non-matching ID and another account get no alias.
+            bp.query="Portal 星海".into(); bp.query_changed+=1.;
+            frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+            assert_eq!(frames.visit().pill_count(Scope::Hidden),Some(1));
+            bp.query="Portal".into(); bp.query_changed+=1.;
+            frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+            let hidden=FocusAnchor::Row(frames.visit().key(Source::Hidden,20));
+            bp.focus.current=Some(focus_id(hidden));
+            frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+            w53_seed_collection(app, &[21]);
+            frames.entry(app,&mut bp,false,SearchTab::Hidden,None);
+            assert_eq!(frames.visit().pill_count(Scope::Hidden),Some(1));
+            assert_eq!(bp.focus.current,Some(tab_focus_id(SearchTab::Hidden)));
+            assert!(frames.visit().focus_anchor().is_none());
+            let proof=LibraryVisibility::new(99,1,[20].into_iter().collect());
+            assert!(hidden_library_rows(&app.state,&app.local,&proof,"Portal",true).is_none());
+            app.state.apps=None; app.apps_rev+=1;
+            frames.entry(app,&mut bp,false,SearchTab::Library,None);
+            let v=frames.visit();
+            assert!(v.pill_count(Scope::Store).is_none());
+            assert_eq!(v.scope,Scope::Library);
+        });
     }
 }
 

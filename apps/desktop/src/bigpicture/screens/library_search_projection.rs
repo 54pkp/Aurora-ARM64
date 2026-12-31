@@ -247,15 +247,13 @@ impl Visit {
     pub(super) fn only_store_authority_changed(
         &self, owner: &Owner, query: &str, edit_epoch: u64, arrival: u64,
     ) -> bool {
-        self.arrival == Some(arrival)
-            && self.query == query
-            && self.edit_epoch == edit_epoch
-            && self.owner.as_ref().is_some_and(|old| old != owner && old.keeps_category_for(owner))
+        self.arrival == Some(arrival) && self.store_authority_changed(owner, query, edit_epoch)
     }
 
     /// Carry a paint-only non-Store focus target across a Store authority change.
     /// The old input key and all Store projection state still retire in sync;
     /// only the current grid can attest that the re-keyed row still exists.
+    #[cfg(test)]
     pub(super) fn sync_with_local_focus(
         &mut self,
         owner: Owner,
@@ -265,10 +263,27 @@ impl Visit {
         back: bool,
         focused: Option<FocusAnchor>,
     ) -> (bool, bool, Option<FocusAnchor>) {
+        self.sync_local(owner, query, edit_epoch, arrival, back, focused, false)
+    }
+
+    // Only the native Search opener can attest to a direct detail round-trip.
+    // The ordinary sync API deliberately rejects a changed arrival, even
+    // when its caller passes back=true and the old row still exists.
+    pub(super) fn store_authority_changed(&self, owner: &Owner, query: &str, edit_epoch: u64) -> bool {
+        self.query == query && self.edit_epoch == edit_epoch
+            && self.owner.as_ref().is_some_and(|old| old != owner && old.keeps_category_for(owner))
+    }
+
+    pub(super) fn sync_local(
+        &mut self, owner: Owner, query: &str, edit_epoch: u64, arrival: u64,
+        back: bool, focused: Option<FocusAnchor>, direct_detail_back: bool,
+    ) -> (bool, bool, Option<FocusAnchor>) {
+        let detail_back = back && direct_detail_back &&
+            self.store_authority_changed(&owner, query, edit_epoch);
         let local = focused.filter(|&anchor| {
             self.focus_anchor == Some(anchor)
                 && self.anchor_current(anchor)
-                && self.only_store_authority_changed(&owner, query, edit_epoch, arrival)
+                && (detail_back || self.only_store_authority_changed(&owner, query, edit_epoch, arrival))
                 && matches!(
                     anchor,
                     FocusAnchor::Row(RowKey { source: Source::Library, .. })
@@ -284,7 +299,7 @@ impl Visit {
                 .map(|key| FocusAnchor::Friend { key, slot }),
             _ => None,
         });
-        (changed, returned, local)
+        (changed, returned || detail_back, local)
     }
 
     pub(super) fn fresh_store_slot(&self) -> bool {
