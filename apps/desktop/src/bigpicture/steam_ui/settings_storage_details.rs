@@ -688,15 +688,9 @@ pub(super) enum DetailGameKind {
 
 impl DetailGameKind {
     fn label(self) -> &'static str {
-        let (key, localized, zh) = match self {
-            Self::InstalledGame => ("Installed game", t!("Installed game"), "已安装游戏"),
-            Self::SteamToolOrRuntime => ("Steam tool/runtime", t!("Steam tool/runtime"), "Steam 工具/运行时"),
-        };
-        // Keep this scope local until the shared translations are integrated.
-        if localized == key && i18n::language() == i18n::Lang::SimplifiedChinese {
-            zh
-        } else {
-            localized
+        match self {
+            Self::InstalledGame => t!("Installed game"),
+            Self::SteamToolOrRuntime => t!("Steam tool/runtime"),
         }
     }
 }

@@ -2142,25 +2142,10 @@ fn idle_dim_deadline_note(
         return None;
     }
 
-    // The scoped Chinese fallback stays here until these keys are integrated
-    // into the shared locale table. Other languages use the usual fallback.
-    let (note, english, chinese) = if sleep == dim {
-        (
-            t!("Same deadline. Sleep skips dimming.", @lang lang),
-            "Same deadline. Sleep skips dimming.",
-            "同时到期，睡眠优先，不调暗。",
-        )
+    Some(if sleep == dim {
+        t!("Same deadline. Sleep skips dimming.", @lang lang)
     } else {
-        (
-            t!("Sleep due sooner. Dimming skipped.", @lang lang),
-            "Sleep due sooner. Dimming skipped.",
-            "睡眠计时先到，本轮不调暗。",
-        )
-    };
-    Some(if lang == i18n::Lang::SimplifiedChinese && note == english {
-        chinese
-    } else {
-        note
+        t!("Sleep due sooner. Dimming skipped.", @lang lang)
     })
 }
 
