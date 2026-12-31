@@ -19114,17 +19114,29 @@ mod m30zp_screens_anchor_tests {
     fn m35g_hidden_manager_success_recovers_fresh_scoped_visible_destination() {
         isolated("m35g_hidden_manager_success_recovers_fresh_scoped_visible_destination", |ctx, app, commands| {
             use extensions::Extension;
-                        use super::super::steam_ui::library::LibraryTab;
+            use super::super::steam_ui::library::LibraryTab;
             use super::super::system::display_ergonomics::ViewScalePreference;
+            // Only synthetic logins may enqueue these three reads/settings.
+            // Check the queue at both boundaries so a UI command cannot be
+            // mistaken for the next fixture login, including on early exits.
+            fn expect_login_setup(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
+                assert!(matches!(commands.try_recv(), Ok(Command::CloudPreferences { account: OWNER, .. })));
+                assert!(matches!(commands.try_recv(), Ok(Command::LoadSteamCollections)));
+                assert!(matches!(commands.try_recv(), Ok(Command::LoadPlayerGames { steam_id: OWNER, language })
+                    if language == i18n::language().steam_name()));
+                assert!(matches!(commands.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            }
             let mut textures=crate::test_textures::FrameTextures::default();
             let event=login(&mut app.state,OWNER,9);
             app.state.apps=Some([10,11].into_iter().map(|id|(id,model::OwnedApp{app_id:id,kind:"game".into(),
                 name:"Same synthetic hidden title".into(),..Default::default()})).collect());
             let mut library=Library::default();let mut actions=Vec::new();let theme=ui::Theme::default();
             library.on_event(&event,&mut extensions::Ctx::new(&app.state,&app.local,&theme,1.,&app.client,&mut app.registry,&mut actions));
-            app.registry.register(library);while commands.try_recv().is_ok(){}
+            expect_login_setup(commands);
+            app.registry.register(library);
             publish_active_skin(ctx,ActiveSkin::SteamGameMode);
-            let seed=|app:&mut SteamApp,ids:&[AppId],cache_owner:u64| {
+            let mut seed=|app:&mut SteamApp,ids:&[AppId],cache_owner:u64| {
+                assert!(matches!(commands.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
                 let mut actions=Vec::new();
                 with_library(app, &mut actions, |lib, ctx| {
                     lib.load(&serde_json::json!({
@@ -19134,6 +19146,7 @@ mod m30zp_screens_anchor_tests {
                     // snapshot must stay unavailable, not become an empty list.
                     if cache_owner == OWNER {
                         lib.on_event(&event, ctx);
+                        expect_login_setup(commands);
                         let hidden = lib.managed_hidden(OWNER, OWNER).expect("reactivated fixture profile");
                         assert_eq!(hidden.len(), ids.len());
                         assert!(ids.iter().all(|id| hidden.contains(id)));
