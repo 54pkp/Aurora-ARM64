@@ -6604,6 +6604,9 @@ pub struct SteamApp {
     saved_tx: mpsc::Sender<Vec<SavedAccount>>,
     saved_rx: mpsc::Receiver<Vec<SavedAccount>>,
     initial_saved_pending: bool,
+    startup_offline_probe: Option<StartupOfflineProbe>,
+    #[cfg(test)]
+    startup_offline_test_inspect: Option<StartupOfflineTestInspect>,
     startup_boot: std::time::Instant,
     startup_scheduler: crate::bigpicture::startup_scheduler::StartupScheduler,
     theme_init_rx: Option<mpsc::Receiver<(themes::ThemeManager, Option<String>)>>,
@@ -6951,6 +6954,47 @@ fn interrupts_initial_saved_splash(event: &Event) -> bool {
         | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }))
 }
 
+// A startup-only readiness result is not authorization to open a cache. It
+// belongs to one saved owner and either the originating splash or its exact
+// admitted actor failure card. Looping, login dispatch and disk data stay out.
+struct StartupOfflineProbe {
+    owner: u64,
+    account: String,
+    visit: StartupOfflineVisit,
+    result: tokio::sync::oneshot::Receiver<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum StartupOfflineVisit {
+    Splash { visit: u64, attempt: Option<u64> },
+    Failure(u64),
+}
+
+#[cfg(test)]
+type StartupOfflineTestInspect = Arc<dyn Fn(u64, &str) -> bool + Send + Sync>;
+
+fn spawn_startup_offline_probe(
+    rt: &tokio::runtime::Runtime,
+    ctx: &egui::Context,
+    owner: u64,
+    account: String,
+    inspect: impl FnOnce(u64, &str) -> bool + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ctx = ctx.clone();
+    rt.spawn(async move {
+        if tx.is_closed() { return; }
+        // A worker failure is also a negative answer and must wake the card.
+        // Changing visits does not wait for an in-flight filesystem call.
+        let ready = tokio::task::spawn_blocking(move || inspect(owner, &account))
+            .await.unwrap_or(false);
+        if tx.send(ready).is_ok() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 mod initial_saved_splash_tests {
     use super::*;
@@ -6962,6 +7006,280 @@ mod initial_saved_splash_tests {
         login.signing_in = Some("fixture".into());
         login.loading_offline = offline;
         login
+    }
+
+    const BOOT_OFFLINE_CHILD: &str = "AURORA_TEST_W53_BOOT_OFFLINE_CHILD";
+    const BOOT_OFFLINE_TEST: &str =
+        "app::initial_saved_splash_tests::w53_boot_offline_readiness_never_blocks_root_or_borrows_old_splash";
+    const BOOT_OFFLINE_OK: &str = "w53_boot_offline_fixture_complete";
+
+    fn saved(owner: u64, name: &str) -> SavedAccount {
+        SavedAccount {
+            steam_id: owner, account_name: name.into(), persona_name: name.into(),
+            avatar_hash: None, refresh_token: String::new(), guard_data: None,
+        }
+    }
+
+    struct BootOfflineFixture {
+        ctx: egui::Context,
+        app: SteamApp,
+        feed: mpsc::Sender<(Event, Option<crate::bigpicture::FamilyReceiptStamp>)>,
+        commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        textures: crate::test_textures::FrameTextures,
+    }
+
+    impl BootOfflineFixture {
+        fn new(lang: i18n::Lang, scale: f32) -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            assert!(app.demo, "fixture constructor did not isolate the actor");
+            i18n::set_language(lang);
+            let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+            app.client = Client::from_sender(tx);
+            app.demo = false; // Only after replacing the demo with a command recorder.
+            app.registry = Registry::default();
+            app.login = cold(false);
+            app.prefs.auto_login = Some("fixture".into());
+            app.prefs.ask_account = false;
+            app.prefs.wants_offline = false;
+            app.prefs.auto_offline = false;
+            app.ask_language = None;
+            let (tx, rx) = mpsc::channel();
+            app.saved_tx = tx;
+            app.saved_rx = rx; // Constructor's worker cannot replace the synthetic rows.
+            let (feed, events) = mpsc::channel();
+            app.events = events;
+            Self { ctx, app, feed, commands, textures: Default::default() }
+        }
+
+        fn block_inspection(&mut self) -> (mpsc::Receiver<(u64, String)>, mpsc::Sender<bool>, Arc<std::sync::atomic::AtomicUsize>) {
+            let (entered, witness) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            self.app.startup_offline_test_inspect = Some(Arc::new(move |owner, account| {
+                assert_eq!(counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+                entered.send((owner, account.to_owned())).unwrap();
+                gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
+            }));
+            (witness, release, calls)
+        }
+
+        fn frame(&mut self, escape: bool) -> Vec<String> {
+            let mut events = Vec::new();
+            if escape {
+                events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+            let mut output = self.ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 450.0))),
+                events, focused: true, ..Default::default()
+            }, |ui| {
+                let ctx = ui.ctx().clone();
+                self.app.drain_events(&ctx, &mut Vec::new());
+                crate::login::show(&mut self.app, ui);
+                self.app.finish_startup_root_frame(&ctx, true);
+            });
+            self.textures.finish(&mut output);
+            fn collect(shape: &egui::Shape, labels: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => labels.push(text.galley.job.text.clone()),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, labels)),
+                    _ => {}
+                }
+            }
+            let mut labels = Vec::new();
+            for shape in &output.shapes { collect(&shape.shape, &mut labels); }
+            labels
+        }
+
+        fn take_commands(&mut self) -> Vec<Command> {
+            let mut result = Vec::new();
+            while let Ok(cmd) = self.commands.try_recv() {
+                if matches!(&cmd, Command::LoginSaved { .. } | Command::CancelLogin | Command::StartOffline { .. }) {
+                    result.push(cmd);
+                }
+            }
+            result
+        }
+
+        fn start(&mut self) -> Vec<String> {
+            self.app.saved_tx.send(vec![saved(7, "fixture")]).unwrap();
+            self.frame(false)
+        }
+
+        fn finish_inspection(&mut self) -> Vec<String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while self.app.startup_offline_probe.is_some() {
+                assert!(std::time::Instant::now() < deadline, "readiness not consumed");
+                self.frame(false);
+                std::thread::yield_now();
+            }
+            self.frame(false) // Paint the result on the next ROOT frame.
+        }
+    }
+
+    #[test]
+    fn w53_boot_offline_readiness_never_blocks_root_or_borrows_old_splash() {
+        if std::env::var_os(BOOT_OFFLINE_CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "--nocapture", BOOT_OFFLINE_TEST, "--", "--demo", "--no-local"])
+                .env(BOOT_OFFLINE_CHILD, "1").env("AURORA_ISOLATED_PROBE", "1")
+                .env_remove("AURORA_ODIN_SESSION").env_remove("AURORA_SWAY_PID").env_remove("SWAYSOCK");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT", "TMP", "TEMP", "TMPDIR"] {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(BOOT_OFFLINE_OK),
+                "{output:?}");
+            return;
+        }
+        assert!(std::env::args().any(|arg| arg == "--demo"));
+        assert!(std::env::args().any(|arg| arg == "--no-local"));
+        let _profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"]).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+
+        use i18n::Lang::{English, SimplifiedChinese};
+        for (lang, scale, ready) in [
+            (English, 1.0, true), (English, 1.5, false),
+            (SimplifiedChinese, 1.0, false), (SimplifiedChinese, 1.5, true),
+        ] {
+            let mut f = BootOfflineFixture::new(lang, scale);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { f.app.boot_net = Some(odin_boot_net::Wait::expired_for_test("fixture", 7)); }
+            let (entered, release, calls) = f.block_inspection();
+            let labels = f.start();
+            assert_eq!(entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), (7, "fixture".to_owned()));
+            assert!(f.app.startup_scheduler.is_first_frame_painted());
+            assert!(f.app.startup_offline_probe.is_some(), "still waiting on worker after painted ROOT");
+            let cancel = i18n::tr_for_language(lang, "Cancel");
+            let offline = i18n::tr_for_language(lang, "Start in offline mode");
+            assert!(labels.iter().any(|label| label == cancel), "{lang:?}/{scale}: {labels:?}");
+            assert!(!labels.iter().any(|label| label == offline));
+            // ARM obtains this exact command from its actual post-frame
+            // route gate; other platforms submit directly in saved-load.
+            assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { account }] if account == "fixture"));
+            f.app.saved_tx.send(vec![saved(7, "fixture")]).unwrap();
+            f.frame(false);
+            assert!(f.take_commands().is_empty(), "saved-list refresh must not reissue login");
+            release.send(ready).unwrap();
+            let labels = f.finish_inspection();
+            assert_eq!(labels.iter().any(|label| label == offline), ready, "{lang:?}/{scale}: {labels:?}");
+            assert!(f.take_commands().is_empty(), "readiness alone cannot authorize offline or login");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        for revocation in ["cancel", "replacement", "duplicate", "exit", "login"] {
+            let mut f = BootOfflineFixture::new(English, 1.0);
+            let (entered, release, _) = f.block_inspection();
+            f.start();
+            entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+            f.take_commands();
+            match revocation {
+                "cancel" => {
+                    f.frame(true); // Real ROOT input executes the production Cancel handler.
+                    assert!(matches!(f.take_commands().as_slice(), [Command::CancelLogin]));
+                }
+                "replacement" => {
+                    f.app.saved_tx.send(vec![saved(8, "other")]).unwrap();
+                    f.app.prefs.auto_login = Some("other".into());
+                    f.app.login.signing_in = Some("other".into());
+                    f.app.login.saved_focus = Some(8);
+                }
+                "duplicate" => {
+                    f.app.saved_tx.send(vec![saved(7, "fixture"), saved(8, "FIXTURE")]).unwrap();
+                }
+                "exit" => f.app.confirm_exit = true,
+                "login" => f.feed.send((Event::LoggedIn { steam_id: 7, account: "fixture".into() }, None)).unwrap(),
+                _ => unreachable!(),
+            }
+            f.frame(false);
+            release.send(true).unwrap();
+            assert!(f.app.startup_offline_probe.is_none(), "{revocation}");
+            assert!(!f.app.login.splash_offline_ready, "{revocation}");
+            f.frame(false);
+            assert!(!f.app.login.splash_offline_ready);
+            assert!(f.take_commands().is_empty());
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        covers_early_startup_offline_actor_failure();
+        println!("{BOOT_OFFLINE_OK}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn covers_early_startup_offline_actor_failure() {
+        use crate::odin_resume::recovery::CurrentState;
+        for case in ["ready", "corrupt", "back", "cancel", "owner", "retry", "replacement-actor"] {
+            let mut f = BootOfflineFixture::new(i18n::Lang::English, 1.5);
+            let (entered, release, _) = f.block_inspection();
+            f.start();
+            entered.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+            assert!(matches!(f.take_commands().as_slice(), [Command::LoginSaved { .. }]));
+            // Use only the pure grace transition, never apply display, power
+            // or input effects. Its real fallback can compete for this error.
+            let grace = f.app.resume_recovery.on_wake(std::time::Instant::now(), CurrentState {
+                playing_app: None, shortcut_running: false, shortcut_profile: None,
+                bigpicture_active: false, launcher_hidden: false,
+                is_online: false, is_reconnecting: true, wants_offline: false, demo: false,
+            }, false);
+            assert!(grace.reconnect_grace_started);
+            f.feed.send((Event::ConnectingScoped { attempt: 17 }, None)).unwrap();
+            f.feed.send((Event::ConnectionErrorScoped {
+                attempt: 16, account: "fixture".into(), message: "stale".into(), offline_ready: true,
+            }, None)).unwrap();
+            f.frame(false);
+            assert!(f.app.login.connection_error.is_none());
+            f.feed.send((Event::ConnectionErrorScoped {
+                attempt: 17, account: "fixture".into(), message: "DNS error".into(), offline_ready: true,
+            }, None)).unwrap();
+            f.frame(false);
+            assert!(f.app.startup_offline_failure_pending());
+            assert!(f.app.login.connection_error.as_ref().is_some_and(|card|
+                card.message == "DNS error" && !card.offline_ready));
+            assert!(f.app.login.recovery_notice.is_none());
+            assert!(f.app.resume_recovery.deferred_account().is_none());
+            assert!(f.take_commands().is_empty());
+            match case {
+                "back" => f.app.login.back_from_recovery(),
+                "cancel" => { let _ = f.app.login.cancel_login(); }
+                "owner" => {
+                    f.app.saved_tx.send(vec![saved(8, "fixture")]).unwrap();
+                    f.app.login.saved_focus = Some(8);
+                }
+                "retry" => {
+                    assert!(f.app.login.enqueue_recovery("fixture".into(), 7, RecoveryIntent::Retry,
+                        |command| matches!(command, Command::LoginSaved { .. })));
+                }
+                "replacement-actor" => {
+                    f.feed.send((Event::ConnectingScoped { attempt: 18 }, None)).unwrap();
+                }
+                _ => {}
+            }
+            release.send(case != "corrupt").unwrap();
+            f.finish_inspection();
+            assert!(f.take_commands().is_empty(), "{case}: worker must not replay LoginSaved");
+            assert_eq!(f.app.resume_recovery.deferred_account(),
+                (case == "corrupt").then_some("fixture"));
+            match case {
+                // The fixture's transport cannot admit a real offline command.
+                // QueueRejected proves the original guarded one-time path was
+                // considered, without pretending to have opened an offline library.
+                "ready" => assert_eq!(f.app.login.recovery_notice, Some(crate::login::RecoveryNotice::QueueRejected)),
+                "corrupt" | "back" => assert!(f.app.login.connection_error.is_none()),
+                "replacement-actor" | "owner" => assert!(f.app.login.connection_error.as_ref()
+                    .is_some_and(|card| !card.offline_ready)),
+                "cancel" => assert!(f.app.login.cancelling && f.app.login.connection_error.is_none()),
+                "retry" => assert!(f.app.login.manual_connection_retry && f.app.login.signing_in.is_some()),
+                _ => unreachable!(),
+            }
+            assert!(!f.app.login.loading_offline);
+        }
     }
 
     #[test]
@@ -7461,6 +7779,9 @@ impl SteamApp {
             saved_tx,
             saved_rx,
             initial_saved_pending: true,
+            startup_offline_probe: None,
+            #[cfg(test)]
+            startup_offline_test_inspect: None,
             startup_boot,
             startup_scheduler,
             theme_init_rx: None,
@@ -7992,7 +8313,7 @@ impl SteamApp {
         });
     }
 
-    fn finish_initial_saved_load(&mut self, can_submit: bool) {
+    fn finish_initial_saved_load(&mut self, can_submit: bool, ctx: &egui::Context) {
         if !self.saved.is_empty() {
             self.ask_language = None;
         }
@@ -8041,12 +8362,31 @@ impl SteamApp {
                         .map(|a| a.steam_id);
                     self.login.saved_focus = auto_owner;
                     self.login.loading_offline = self.prefs.wants_offline;
-                    self.login.splash_offline_ready = !self.login.loading_offline
-                        && auto_owner.is_some_and(|owner| {
-                            client::offline::load_account(owner)
-                                .is_some_and(|cache| cache.account.eq_ignore_ascii_case(&acc))
+                    self.login.splash_offline_ready = false;
+                    self.login.signing_in = Some(acc.clone());
+                    if !self.login.loading_offline
+                        && crate::offline_ui::recovery_account(self, &acc)
+                            .is_some_and(|row| row.steam_id == saved_steam_id)
+                    {
+                        #[cfg(test)]
+                        let synthetic = self.startup_offline_test_inspect.clone();
+                        let result = spawn_startup_offline_probe(
+                            &self._rt, ctx, saved_steam_id, acc.clone(), move |owner, account| {
+                                #[cfg(test)]
+                                if let Some(inspect) = synthetic { return inspect(owner, account); }
+                                client::offline::inspect_account_for(owner, account).is_ok()
+                            },
+                        );
+                        self.startup_offline_probe = Some(StartupOfflineProbe {
+                            owner: saved_steam_id,
+                            account: acc,
+                            visit: StartupOfflineVisit::Splash {
+                                visit: self.login.splash_recovery_visit(),
+                                attempt: None,
+                            },
+                            result,
                         });
-                    self.login.signing_in = Some(acc);
+                    }
                     return;
                 }
             }
@@ -8054,6 +8394,129 @@ impl SteamApp {
         if self.login.signing_in == self.prefs.auto_login {
             self.login.signing_in = None;
             self.login.loading_offline = false;
+        }
+    }
+
+    fn startup_offline_owner_current(&self, probe: &StartupOfflineProbe) -> bool {
+        !self.demo && !self.hidden && !self.exiting && !self.confirm_exit
+            && self.state.steam_id == 0
+            && !self.prefs.ask_account && !self.prefs.wants_offline
+            && self.prefs.auto_login.as_deref() == Some(probe.account.as_str())
+            && !self.login.cancelling && !self.login.adding && !self.login.submitted
+            && !self.login.loading_offline && !self.login.manual_connection_retry
+            && self.login.recovery_notice.is_none()
+            && self.login.offline_once == crate::login::OfflineOnce::Normal
+            && self.login.saved_focus == Some(probe.owner)
+            && crate::offline_ui::recovery_account(self, &probe.account)
+                .is_some_and(|row| row.steam_id == probe.owner)
+    }
+
+    fn startup_offline_splash_current(&mut self, account: &str, visit: u64) -> bool {
+        matches!(self.state.phase, Phase::LoggedOut | Phase::Connecting)
+            && self.login.connection_error.is_none()
+            && self.login.awaiting_saved(account)
+            && self.login.splash_recovery_visit() == visit
+    }
+
+    fn observe_startup_offline_event(&mut self, actual: &Event) {
+        let Some(probe) = self.startup_offline_probe.as_mut() else { return; };
+        let retire = match actual {
+            Event::ConnectingScoped { attempt } => match &mut probe.visit {
+                StartupOfflineVisit::Splash { attempt: current @ None, .. } if *attempt != 0 => {
+                    *current = Some(*attempt);
+                    false
+                }
+                _ => true,
+            },
+            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled
+            | Event::LoginFailed(_) | Event::QrChallenge { .. } | Event::GuardRequired { .. } => true,
+            _ => false,
+        };
+        if retire {
+            self.startup_offline_probe = None;
+        }
+    }
+
+    // Called before the admitted error creates its recovery card. A legacy or
+    // replacement actor error must not borrow this startup attempt's worker.
+    pub(crate) fn startup_offline_waits_for_error(&mut self, account: &str, attempt: u64) -> bool {
+        let Some(probe) = self.startup_offline_probe.as_ref() else { return false; };
+        let StartupOfflineVisit::Splash { visit, attempt: Some(current) } = probe.visit else {
+            return false;
+        };
+        current == attempt && probe.account.eq_ignore_ascii_case(account)
+            && self.startup_offline_owner_current(probe)
+            && self.startup_offline_splash_current(account, visit)
+    }
+
+    pub(crate) fn bind_startup_offline_error(&mut self, visit: u64) {
+        if let Some(probe) = self.startup_offline_probe.as_mut() {
+            probe.visit = StartupOfflineVisit::Failure(visit);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn startup_offline_failure_pending(&self) -> bool {
+        self.startup_offline_probe.as_ref().is_some_and(|probe| {
+            self.startup_offline_owner_current(probe)
+                && matches!(probe.visit, StartupOfflineVisit::Failure(visit)
+                    if self.login.owns_connection_visit(visit))
+        })
+    }
+
+    fn finish_startup_offline_probe(&mut self, ctx: &egui::Context) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+        let Some(mut probe) = self.startup_offline_probe.take() else { return; };
+        if ctx.input(|input| input.viewport().close_requested())
+            || !self.startup_offline_owner_current(&probe)
+        {
+            return;
+        }
+        let current = match probe.visit {
+            StartupOfflineVisit::Splash { visit, .. } =>
+                self.startup_offline_splash_current(&probe.account, visit),
+            StartupOfflineVisit::Failure(visit) =>
+                self.state.phase == Phase::LoggedOut && self.login.signing_in.is_none()
+                    && self.login.owns_connection_visit(visit)
+                    && self.login.connection_error.as_ref()
+                        .is_some_and(|card| card.account.eq_ignore_ascii_case(&probe.account)),
+        };
+        if !current { return; }
+        let ready = match probe.result.try_recv() {
+            Ok(ready) => ready,
+            Err(TryRecvError::Closed) => false,
+            Err(TryRecvError::Empty) => {
+                self.startup_offline_probe = Some(probe);
+                return;
+            }
+        };
+        match probe.visit {
+            StartupOfflineVisit::Splash { .. } => self.login.splash_offline_ready = ready,
+            StartupOfflineVisit::Failure(_) =>
+                crate::offline_ui::finish_startup_connection_error(self, probe.owner, ready),
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    // Shared between attached post_frame and the headless ROOT fixture,
+    // which supplies a synthetic first-paint flag, not an attached window.
+    fn finish_startup_root_frame(&mut self, ctx: &egui::Context, visible_root: bool) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+        let now_ms = self.startup_boot.elapsed().as_millis() as u64;
+        if self.startup_scheduler.observe_first_root_paint(now_ms, visible_root) {
+            use crate::bigpicture::startup_scheduler::StartupTaskId;
+            // Arm the existing local theme worker's exact deadline once.
+            if let Some(delay) = self.startup_scheduler
+                .background_due_in_ms(StartupTaskId::ConnectSteamSession, now_ms)
+            {
+                ctx.request_repaint_after_for(std::time::Duration::from_millis(delay), egui::ViewportId::ROOT);
+            }
+        }
+        self.finish_startup_offline_probe(ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.boot_net.is_some() {
+            odin_boot_net::finish_frame(self, ctx);
         }
     }
 
@@ -8250,6 +8713,10 @@ impl SteamApp {
                 self.native_launcher_exit.clear();
                 continue;
             }
+            let actual = login_source.as_ref().unwrap_or(&e);
+            // A newer, reducer-admissible actor attempt revokes the old worker
+            // even if the old card itself declines to display that new attempt.
+            self.observe_startup_offline_event(actual);
             let cancelling = self.login.cancelling;
             if !self.login.admit_event(&e) {
                 self.native_launcher_exit.clear();
@@ -8318,7 +8785,11 @@ impl SteamApp {
             }
             let once = self.login.offline_once;
             if !cancelling {
-                crate::offline_ui::on_event(self, &e, now);
+                let startup_attempt = match actual {
+                    Event::ConnectionErrorScoped { attempt, .. } => Some(*attempt),
+                    _ => None,
+                };
+                crate::offline_ui::on_event(self, &e, now, startup_attempt);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
@@ -9131,7 +9602,7 @@ impl SteamApp {
             );
             if saved_updated {
                 self.initial_saved_pending = false;
-                self.finish_initial_saved_load(can_submit);
+                self.finish_initial_saved_load(can_submit, ctx);
             }
         }
         self.sync_active_game_app_id();
@@ -11897,13 +12368,19 @@ impl SteamApp {
             ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         }
 
-        let tick = self.resume_recovery.tick_reconnect(
-            now,
-            odin_boot_net::has_default_route,
-            current.is_online,
-            current.is_reconnecting,
-            self.prefs.wants_offline,
-        );
+        let tick = if self.startup_offline_failure_pending() {
+            // Keep any pre-existing wake retry from overtaking the same
+            // current actor failure. Its original deadline is not extended.
+            None
+        } else {
+            self.resume_recovery.tick_reconnect(
+                now,
+                odin_boot_net::has_default_route,
+                current.is_online,
+                current.is_reconnecting,
+                self.prefs.wants_offline,
+            )
+        };
         match tick {
             Some(ReconnectTick::Wait(delay)) => {
                 ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
@@ -12583,7 +13060,6 @@ impl eframe::App for SteamApp {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
-        let now_ms = self.startup_boot.elapsed().as_millis() as u64;
         let visible_root = ctx.viewport_id() == egui::ViewportId::ROOT
             && frame.is_window_attached()
             && !self.hidden
@@ -12591,20 +13067,7 @@ impl eframe::App for SteamApp {
             && ctx.input(|i| {
                 i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)
             });
-        if self.startup_scheduler.observe_first_root_paint(now_ms, visible_root) {
-            // The existing ConnectSteamSession slot dispatches the local theme
-            // worker here. Arm its exact deadline once, even when ROOT is idle.
-            use crate::bigpicture::startup_scheduler::StartupTaskId;
-            if let Some(delay) = self.startup_scheduler
-                .background_due_in_ms(StartupTaskId::ConnectSteamSession, now_ms)
-            {
-                ctx.request_repaint_after_for(std::time::Duration::from_millis(delay), egui::ViewportId::ROOT);
-            }
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.boot_net.is_some() {
-            odin_boot_net::finish_frame(self, ctx);
-        }
+        self.finish_startup_root_frame(ctx, visible_root);
         if self.tray.wayland() && frame.is_window_attached() {
             // The EGL backend may have fallen back to minimizing.
             self.hidden = false;

@@ -107,6 +107,14 @@ impl Wait {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn expired_for_test(account: &str, owner: u64) -> Self {
+        let now = Instant::now();
+        let mut wait = Self::new(account, owner, now);
+        wait.deadline = now; // No real route or system query.
+        wait
+    }
+
     fn new(account: &str, owner: u64, now: Instant) -> Self {
         Self {
             account: account.to_owned(),
@@ -233,6 +241,12 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
     // first, then retry only if that exact card remains current after input.
     if wait.dispatched && (wait.retry.is_some() || app.login.connection_error.is_some()) {
         if !wanted_now || app.resume.as_ref().is_some_and(|r| r.preparing() || r.has_pending()) {
+            return;
+        }
+        if app.startup_offline_failure_pending() {
+            // A full readiness probe may still select the original one-time
+            // fallback for this same failure. Never enqueue a retry over it.
+            app.boot_net = Some(wait);
             return;
         }
         let client = &app.client;
