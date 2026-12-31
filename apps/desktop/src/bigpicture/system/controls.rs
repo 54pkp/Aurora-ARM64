@@ -78,6 +78,7 @@ const ETHERNET_VALID: Duration = Duration::from_secs(7);
 const ETHERNET_PROBE_BUDGET: Duration = Duration::from_millis(1200);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
 static NEXT_QAM_RADIO_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_BT_QUICK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIFI_JOIN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIFI_DISCONNECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WIFI_DETAILS_ASSOCIATION: AtomicU64 = AtomicU64::new(1);
@@ -903,6 +904,9 @@ pub struct Controls {
     pending_wifi_radio: bool,
     pending_bluetooth_radio: bool,
     pub radio_error: RadioError,
+    bt_quick_issue: Option<BtQuickIssue>,
+    bt_quick_is_primary: bool,
+    bt_quick_in_flight: bool,
     qam_radio_receipt: Option<QamRadioReceipt>,
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
@@ -1026,6 +1030,18 @@ fn m29ye_nav_output_route_tracks_current_endpoint_only_across_inventory_and_unkn
 }
 
 impl Controls {
+    pub(in crate::bigpicture) fn quick_connect_pending(&self) -> bool {
+        self.bt_quick_in_flight
+    }
+
+    pub(in crate::bigpicture) fn quick_connect_note(&self) -> Option<&'static str> {
+        self.bt_quick_issue.map(BtQuickIssue::note)
+    }
+
+    pub(in crate::bigpicture) fn quick_connect_error(&self) -> Option<RadioError> {
+        self.bt_quick_issue.filter(|_| self.bt_quick_is_primary).map(BtQuickIssue::radio)
+    }
+
     pub(crate) fn wifi_scanning(&self) -> bool { self.wifi_scanning }
 
     pub(crate) fn wifi_hidden_join_pending(&self) -> bool { self.wifi_hidden_join_pending }
@@ -2013,11 +2029,15 @@ struct Report {
 
 impl Request {
     fn valid_for(&self, audio: &Audio, require_muted: bool) -> bool {
+        // An intermediate node is never physical read/write authority.
+        if mono_inlet_target(&audio.current.target) { return false; }
         match self {
             Self::LimitSpeaker { target, .. } => audio.current.target == *target
-                && output_to_mixer_device(&audio.current, audio.volume, audio.muted).device_kind == AudioDeviceKind::BuiltInSpeakers,
+                && output_to_mixer_device(&audio.current, audio.volume, audio.muted)
+                    .is_some_and(|dev| dev.device_kind == AudioDeviceKind::BuiltInSpeakers),
             Self::Switch { from, to } | Self::SpeakerFallback { from, to, .. } => {
-                audio.current.target == *from && audio.outputs.iter().any(|o| o.target == *to)
+                audio.current.target == *from && !mono_inlet_target(to)
+                    && audio.outputs.iter().any(|o| o.target == *to)
             }
             Self::QamOutput { ticket, action } => ticket.key.from.target == audio.current.target
                 && ticket.before.is_none_or(|before| before == (audio.volume, audio.muted))
@@ -2037,10 +2057,11 @@ impl Request {
 /// revoked and a bounded fast recovery read restores a valid sink.
 fn reconcile_audio_snapshot(audio: Option<Audio>) -> Option<Audio> {
     let mut audio = audio?;
+    if mono_inlet_target(&audio.current.target) { return None; }
     if !audio.outputs.is_empty() {
         let mut deduped = Vec::with_capacity(audio.outputs.len());
         for output in audio.outputs {
-            if !deduped.iter().any(|seen: &Output| seen.target == output.target) {
+            if !mono_inlet_target(&output.target) && !deduped.iter().any(|seen: &Output| seen.target == output.target) {
                 deduped.push(output);
             }
         }
@@ -2052,7 +2073,15 @@ fn reconcile_audio_snapshot(audio: Option<Audio>) -> Option<Audio> {
     Some(audio)
 }
 
+fn mono_inlet_target(target: &Target) -> bool {
+    let name = match target {
+        Target::Pulse { name, .. } | Target::PulsePort { name, .. } | Target::Wire { name, .. } => name,
+    };
+    audio_mixer::mono::auxiliary_inlet(Some(name))
+}
+
 fn is_preferred_internal_audio(output: &Output) -> bool {
+    if mono_inlet_target(&output.target) { return false; }
     let text = match &output.target {
         Target::Pulse { name, .. } => format!("{name} {}", output.label),
         Target::PulsePort { name, port, .. } => format!("{name} {port} {}", output.label),
@@ -2084,7 +2113,7 @@ pub(crate) fn select_fallback_audio_output<'a>(
 ) -> Option<&'a Output> {
     let mut first_valid: Option<&'a Output> = None;
     for output in outputs {
-        if output.target == *unplugged {
+        if output.target == *unplugged || mono_inlet_target(&output.target) {
             continue;
         }
         if is_preferred_internal_audio(output) {
@@ -2610,7 +2639,8 @@ fn observed_bluetooth_power(power: BluetoothPower) -> RadioState {
     }
 }
 
-fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOutputDevice {
+fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> Option<AudioOutputDevice> {
+    if mono_inlet_target(&output.target) { return None; }
     let (id, combined) = match &output.target {
         Target::Pulse { name, .. } => (name.clone(), format!("{name} {}", output.label)),
         Target::PulsePort { name, port, .. } => (name.clone(), format!("{name} {port} {}", output.label)),
@@ -2632,7 +2662,7 @@ fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOut
     } else {
         AudioDeviceKind::BuiltInSpeakers
     };
-    AudioOutputDevice {
+    Some(AudioOutputDevice {
         id,
         friendly_name: output.label.clone(),
         device_kind,
@@ -2640,7 +2670,7 @@ fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOut
         muted,
         is_default: true,
         bluetooth_codec: None,
-    }
+    })
 }
 
 // The budget applies to the complete set of read-only audio commands, not once per child.
@@ -3149,6 +3179,13 @@ struct AmbientReceipt {
 
 #[derive(Default)]
 struct State {
+    // Independent of generic radio refresh errors: a failed explicit
+    // quick-connect remains visible until a later success/manual refresh.
+    bt_quick_pending: Option<u64>,
+    // A revoked pending visit still owns this physical worker until it exits.
+    // Prevent overlapping native Connect while a wake/exit cancels its scope.
+    bt_quick_worker: Option<u64>,
+    bt_quick_issue: Option<BtQuickIssue>,
     ambient: ambient_light::Cache,
     held_ambient: Option<AmbientReceipt>,
     adaptive: adaptive::Adaptive,
@@ -3246,7 +3283,113 @@ struct State {
     unavailable: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtQuickIssue {
+    NoCandidate, TargetChanged, TimedOut, Failed, Unavailable, PermissionDenied, Unconfirmed,
+}
+impl BtQuickIssue {
+    fn radio(self) -> RadioError {
+        match self {
+            Self::NoCandidate | Self::Unavailable | Self::PermissionDenied => RadioError::Unavailable,
+            _ => RadioError::Unconfirmed,
+        }
+    }
+    fn note(self) -> &'static str {
+        match self {
+            Self::NoCandidate => i18n::t!("No disconnected paired Bluetooth devices"),
+            Self::TargetChanged => i18n::t!("Bluetooth device changed or pairing was lost"),
+            Self::TimedOut => i18n::t!("Bluetooth operation timed out"),
+            Self::Failed => i18n::t!("Bluetooth operation failed"),
+            Self::Unavailable => i18n::t!("Bluetooth unavailable"),
+            Self::PermissionDenied => i18n::t!("Permission denied"),
+            Self::Unconfirmed => i18n::t!("Wireless change not confirmed."),
+        }
+    }
+}
+impl From<super::bluez_manager::BtNativeFailure> for BtQuickIssue {
+    fn from(error: super::bluez_manager::BtNativeFailure) -> Self {
+        use super::bluez_manager::BtNativeFailure as E;
+        match error {
+            E::TimedOut => Self::TimedOut,
+            E::TargetChanged => Self::TargetChanged,
+            E::DaemonNotRunning | E::ControllerMissing => Self::Unavailable,
+            E::PermissionDenied => Self::PermissionDenied,
+            E::Unconfirmed | E::Cancelled | E::PromptExpired => Self::Unconfirmed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+fn quick_connect_witness(
+    adapter: &str, explicit_mac: Option<&str>,
+    controller: super::bluez_manager::BluetoothAdapterState,
+    devices: &[super::bluez_manager::BluetoothDeviceInfo],
+    witnesses: &[super::bluez_manager::BtDeviceWitness],
+) -> Result<super::bluez_manager::BtDeviceWitness, BtQuickIssue> {
+    if !controller.powered || controller.is_blocked() { return Err(BtQuickIssue::Unavailable); }
+    let candidate = if let Some(mac) = explicit_mac {
+        devices.iter().find(|d| d.mac == mac && d.paired).ok_or(BtQuickIssue::TargetChanged)?
+    } else {
+        devices.iter().find(|d| d.paired && !d.connected).ok_or(BtQuickIssue::NoCandidate)?
+    };
+    if devices.iter().filter(|d| d.mac.eq_ignore_ascii_case(&candidate.mac)).count() != 1 {
+        return Err(BtQuickIssue::TargetChanged);
+    }
+    let path = format!("/org/bluez/{adapter}/dev_{}", candidate.mac.replace(':', "_"));
+    let mut matches = witnesses.iter().filter(|w|
+        w.mac.eq_ignore_ascii_case(&candidate.mac) || w.path == path);
+    let witness = matches.next().ok_or(BtQuickIssue::TargetChanged)?;
+    if matches.next().is_some() || witness.adapter != adapter || witness.path != path
+        || witness.mac != candidate.mac || !witness.paired || witness.connected != candidate.connected
+        || witness.owner.is_empty() || witness.adapter_address.is_empty()
+    {
+        return Err(BtQuickIssue::TargetChanged);
+    }
+    Ok(witness.clone())
+}
+
 impl State {
+    fn quick_connect_live(&self, id: u64) -> bool {
+        self.bt_quick_pending == Some(id) && !self.shutdown && !self.unavailable && self.current()
+    }
+
+    fn cutover_quick_bluetooth(&mut self, now: Instant) {
+        // Retire even an old allocated worker that has not captured yet.
+        self.network_generation = self.network_generation.saturating_add(1);
+        self.bluetooth_cutover = Some(NetworkObservation { generation: self.network_generation, at: now });
+        self.bluetooth_live.revoke(false);
+        self.bluetooth_observation = None;
+        self.report.health.clear_bluetooth(BluetoothPower::Unknown);
+    }
+
+    fn admit_bt_quick(&mut self, now: Instant) -> Option<u64> {
+        if self.bt_quick_worker.is_some() || self.active.radio.is_some() || self.queued.radio.is_some()
+            || self.shutdown || self.unavailable || !self.current()
+        { return None; }
+        let id = NEXT_BT_QUICK_ID.fetch_add(1, Ordering::Relaxed);
+        self.bt_quick_pending = Some(id);
+        self.bt_quick_worker = Some(id);
+        self.cutover_quick_bluetooth(now);
+        Some(id)
+    }
+
+    fn finish_bt_quick(&mut self, id: u64, result: Result<(), BtQuickIssue>, now: Instant) -> bool {
+        if self.bt_quick_worker != Some(id) { return false; }
+        let accepted = self.quick_connect_live(id);
+        self.bt_quick_worker = None;
+        if self.bt_quick_pending == Some(id) { self.bt_quick_pending = None; }
+        if self.shutdown || self.unavailable || !self.current() { return false; }
+        if accepted { self.bt_quick_issue = result.err(); }
+        // Even on a retired visit request a fresh inventory; never publish its
+        // old action outcome. This worker no longer owns the physical lane.
+        self.cutover_quick_bluetooth(now);
+        // Fresh inventory is useful even on error, but cannot clear that error.
+        self.queued.read_radios = true;
+        self.queued.read_sysfs = true;
+        self.queue_health_live(now);
+        true
+    }
+
     fn queue_snapshot_sysfs(
         &mut self,
         want_audio: bool,
@@ -3487,6 +3630,7 @@ impl State {
     }
 
     fn bluetooth_mutating(&self) -> bool {
+        self.bt_quick_worker.is_some() ||
         [self.queued.radio, self.active.radio].into_iter().flatten().any(RadioRequest::affects_bluetooth)
     }
 
@@ -3731,7 +3875,8 @@ impl State {
             if self.wifi_observation.is_none_or(|wifi| next.generation >= wifi.generation) && wifi_changed {
                 self.wifi_cutover = Some(next);
             }
-            if self.bluetooth_observation.is_none_or(|health| next.generation >= health.generation) && bt_changed {
+            if self.bluetooth_observation.is_none_or(|health| next.generation >= health.generation)
+                && self.bluetooth_cutover.is_none_or(|old| next.supersedes(old)) && bt_changed {
                 self.bluetooth_cutover = Some(next);
             }
             self.report.radios = Some(radios);
@@ -3746,7 +3891,7 @@ impl State {
                 self.battery_observation = Some(next);
                 super::telemetry::publish_battery_readback(next.at, battery);
             }
-            if self.bluetooth_observation.is_none_or(|old| next.supersedes(old))
+            if !self.bluetooth_mutating() && self.bluetooth_observation.is_none_or(|old| next.supersedes(old))
                 && self.bluetooth_cutover.is_none_or(|edge| next.follows(edge)) {
                 self.report.health.bluetooth = health.bluetooth;
                 self.bluetooth_observation = Some(next);
@@ -4023,7 +4168,7 @@ impl State {
     fn admit_radio(&mut self, req: RadioRequest, with_receipt: bool, now: Instant)
         -> Result<Option<u64>, RadioError>
     {
-        if self.active.radio.is_some() || self.queued.radio.is_some()
+        if self.bt_quick_worker.is_some() || self.active.radio.is_some() || self.queued.radio.is_some()
             || with_receipt && matches!(req, RadioRequest::Wifi(_))
                 && (self.active.wifi.is_some() || self.queued.wifi.is_some())
         {
@@ -4393,15 +4538,17 @@ impl State {
             } else {
                 None
             };
-            // An open is a level-only read. Leave hotplug preferences and guard history
-            // to full route refreshes; do not read settings or enqueue a write here.
-            if !job.read_levels && let Some(audio) = self.report.audio.clone() {
+            // Losing a provable physical default (including a Mono inlet)
+            // burns old restore authority but keeps the latest physical history.
+            if self.report.audio.is_none() || !audio_mixer::mono::mixer_stable() {
+                let _ = self.unplug_guard.observe_active_output(None, false);
+            } else if !job.read_levels && let Some(audio) = self.report.audio.clone() {
                 let prefs = self.live_audio_prefs();
                 let dev = output_to_mixer_device(&audio.current, audio.volume, audio.muted);
                 // Only auto-mute speakers on passive hotplug refreshes when user enabled auto_mute_on_unplug.
                 let allow_auto_mute =
                     job.read_audio && job.audio.is_none() && prefs.auto_mute_on_unplug;
-                let mute = self.unplug_guard.observe_active_output(Some(&dev), allow_auto_mute).is_some();
+                let mute = self.unplug_guard.observe_active_output(dev.as_ref(), allow_auto_mute).is_some();
                 if self.queued.audio.is_none() {
                     let ceiling = prefs.max_safe_volume_pct;
                     if self.unplug_guard.speaker_needs_cap
@@ -4487,6 +4634,9 @@ impl State {
                 }
             }
             self.report.radio_error = err;
+            if job.radio.is_some_and(RadioRequest::affects_bluetooth) && err == RadioError::None {
+                self.bt_quick_issue = None;
+            }
         }
         if job.read_clock {
             self.report.clock = report.clock;
@@ -5187,6 +5337,8 @@ impl State {
             state.pending_wifi_radio |= request.affects_wifi();
             state.pending_bluetooth_radio |= request.affects_bluetooth();
         }
+        state.bt_quick_in_flight = self.bt_quick_worker.is_some();
+        state.pending_bluetooth_radio |= state.bt_quick_in_flight;
         state.pending_radio = state.pending_wifi_radio || state.pending_bluetooth_radio;
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
         state.wifi_scanning = [&self.active, &self.queued].into_iter()
@@ -5201,7 +5353,11 @@ impl State {
             status.health.wifi_details.ssid = None;
             status.health.wifi_details.signal = None;
         }
-        state.radio_error = self.report.radio_error;
+        state.bt_quick_issue = self.bt_quick_issue;
+        state.bt_quick_is_primary = self.report.radio_error == RadioError::None;
+        state.radio_error = if self.report.radio_error == RadioError::None {
+            self.bt_quick_issue.map_or(RadioError::None, BtQuickIssue::radio)
+        } else { self.report.radio_error };
         state.qam_radio_receipt = self.qam_radio_receipt.map(|receipt| receipt.current(now));
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
@@ -5410,6 +5566,42 @@ fn w52_ambient_job_stays_on_existing_slow_lane_and_rejects_other_ticket() {
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
+
+async fn drive_bt_quick_connect(
+    live: &dyn Fn() -> bool, budget: Duration,
+    work: impl std::future::Future<Output = Result<(), BtQuickIssue>>,
+) -> Result<(), BtQuickIssue> {
+    let revoked = async {
+        while live() { tokio::time::sleep(Duration::from_millis(25)).await; }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked => Err(BtQuickIssue::TargetChanged),
+        outcome = tokio::time::timeout(budget, work) =>
+            outcome.unwrap_or(Err(BtQuickIssue::TimedOut)),
+    }
+}
+
+async fn run_bt_quick_connect(
+    shared: &Shared, id: u64, adapter: &str, mac: Option<&str>,
+) -> Result<(), BtQuickIssue> {
+    use super::bluez_manager::native;
+    let live = || shared.0.lock().is_ok_and(|state| state.quick_connect_live(id));
+    let work = async {
+        if !live() { return Err(BtQuickIssue::TargetChanged); }
+        let bus = zbus::Connection::system().await
+            .map_err(|e| BtQuickIssue::from(native::native_failure(&e)))?;
+        let (controller, devices, witnesses, _) = native::bound_snapshot(&bus, adapter).await?;
+        let selected = quick_connect_witness(adapter, mac, controller, &devices, &witnesses)?;
+        if !live() { return Err(BtQuickIssue::TargetChanged); }
+        let cmd = build_hci_quick_connect_cmd(adapter, &selected.mac).map_err(|_| BtQuickIssue::TargetChanged)?;
+        // This existing native method owns DeviceScopeMonitor, exact prewrite
+        // Paired/Connected comparison, single mutation and bound confirmation.
+        native::bound_device_action(&bus, adapter, &cmd, &selected, None).await?;
+        Ok(())
+    };
+    drive_bt_quick_connect(&live, Duration::from_secs(3), work).await
+}
 
 #[cfg(test)]
 fn run<E: host::Executor>(shared: Shared, host: host::Host<E>) {
@@ -6161,6 +6353,8 @@ impl SystemMonitor {
         state.active = Job::default();
         state.active_fast = Job::default();
         state.queued = Job::default();
+        state.bt_quick_pending = None;
+        state.bt_quick_issue = None;
         state.audio_gen = state.audio_gen.wrapping_add(1);
         state.settings_output_generation=state.settings_output_generation.wrapping_add(1);
         if let Some(old)=state.settings_output_lease.take(){old.retire();}
@@ -6228,6 +6422,7 @@ impl SystemMonitor {
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {
         self.update(ctx, |s| {
+            s.bt_quick_issue = None; // explicit acknowledgement; a live pending action still reports its own result
             if s.health_live_enabled {
                 s.battery_live.request();
                 s.bluetooth_live.request();
@@ -6843,67 +7038,41 @@ impl SystemMonitor {
         self.queue_radio(RadioRequest::Bluetooth(enable), true, ctx)?.ok_or(RadioError::Unconfirmed)
     }
 
-    /// Triggers a bounded, strictly `hci*`-only Bluetooth quick-connect off-thread
-    /// so paired Bluetooth peripherals reconnect without ever touching Wi-Fi (`phy0`)
-    /// or blocking the UI thread.
+    /// One explicitly selected, bounded and owner-bound BlueZ quick connect.
     pub fn quick_connect_bluetooth(&mut self, adapter: &str, mac: Option<&str>, ctx: &egui::Context) -> bool {
         use super::bluez_manager;
-        if !bluez_manager::is_valid_hci_adapter(adapter) {
-            return false;
-        }
-        let prevalidated_cmd = match mac {
-            Some(addr) => match build_hci_quick_connect_cmd(adapter, addr) {
-                Ok(cmd) => Some(cmd),
+        if !bluez_manager::is_valid_hci_adapter(adapter) { return false; }
+        let mac = match mac {
+            Some(mac) => match build_hci_quick_connect_cmd(adapter, mac) {
+                Ok(cmd) => Some(cmd.args[1].clone()),
                 Err(_) => return false,
             },
             None => None,
         };
+        let mut ticket = None;
+        self.update(Some(ctx), |state| ticket = state.admit_bt_quick(Instant::now()));
+        let Some(id) = ticket else { return false; };
         let wake = ctx.clone();
         let shared = Arc::clone(&self.shared);
-        let adapter_owned = adapter.to_owned();
-        std::thread::Builder::new()
-            .name("bp-bt-quick-conn".into())
-            .spawn(move || {
-                // An hci0 label passed to an unscoped bluetoothctl subprocess
-                // does not bind its default controller. Use the actual BlueZ path.
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    let _ = rt.block_on(async {
-                        tokio::time::timeout(Duration::from_secs(3), async {
-                            let cmd = match prevalidated_cmd {
-                                Some(c) => c,
-                                None => {
-                                    let (_, devices) = bluez_manager::native::snapshot(&adapter_owned).await.ok()?;
-                                    let candidate = devices.into_iter().find(|d| d.paired && !d.connected)?;
-                                    build_hci_quick_connect_cmd(&adapter_owned, &candidate.mac).ok()?
-                                }
-                            };
-                            let bus = zbus::Connection::system().await.ok()?;
-                            bluez_manager::native::device_action(&bus, &adapter_owned, &cmd).await.ok()
-                        }).await
-                    });
-                }
-                {
-                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.shutdown && !st.unavailable {
-                        st.queued.read_radios = true;
-                        st.queued.read_sysfs = true;
-                        // The existing real quick-connect completion asks for
-                        // current device inventory, not an old periodic list.
-                        if st.health_live_enabled && st.current() {
-                            st.bluetooth_live.revoke(false);
-                            st.bluetooth_observation = None;
-                            st.report.health.clear_bluetooth(BluetoothPower::Unknown);
-                            st.queue_health_live(Instant::now());
-                        }
-                        if !st.wake.contains(&wake) {
-                            st.wake.push(wake.clone());
-                        }
-                        shared.1.notify_all();
-                    }
-                }
+        let adapter = adapter.to_owned();
+        let started = std::thread::Builder::new().name("bp-bt-quick-conn".into()).spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt.block_on(run_bt_quick_connect(&shared, id, &adapter, mac.as_deref())),
+                Err(_) => Err(BtQuickIssue::Unavailable),
+            };
+            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.finish_bt_quick(id, result, Instant::now()) {
+                if !state.wake.contains(&wake) { state.wake.push(wake.clone()); }
+                shared.1.notify_all();
+                drop(state);
                 wake.request_repaint_of(egui::ViewportId::ROOT);
-            })
-            .is_ok()
+            }
+        }).is_ok();
+        if !started {
+            self.update(Some(ctx), |state| { state.finish_bt_quick(id, Err(BtQuickIssue::Unavailable), Instant::now()); });
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        started
     }
 
     #[cfg(test)]
@@ -7107,6 +7276,88 @@ pub(crate) fn build_hci_quick_connect_cmd(
     let cmd = bluez_manager::build_connect_cmd(mac)?;
     bluez_manager::validate_safe_radio_command(&cmd, &[])?;
     Ok(cmd)
+}
+
+#[test]
+fn w53_m33f_bt_quick_connect_single_flight_bound_witness_and_sticky_receipt() {
+    use super::bluez_manager::{BluetoothAdapterState, BluetoothDeviceInfo, BluetoothDeviceKind, BtDeviceWitness, BtNativeFailure};
+    let mut device = BluetoothDeviceInfo { mac:"02:00:00:00:00:02".into(), name:"Synthetic".into(),
+        kind:BluetoothDeviceKind::Audio, paired:true, connected:false, rssi:None, battery_pct:None };
+    let mut witness = BtDeviceWitness { owner:":1.7".into(), adapter:"hci0".into(),
+        adapter_address:"02:00:00:00:00:01".into(), path:"/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+        mac:device.mac.clone(), address_type:"public".into(), paired:true, connected:false };
+    let controller = BluetoothAdapterState { powered:true, ..Default::default() };
+    let selected = |device: &BluetoothDeviceInfo, witness: &[BtDeviceWitness]| {
+        quick_connect_witness("hci0", None, controller, std::slice::from_ref(device), witness)
+    };
+    assert_eq!(selected(&device, std::slice::from_ref(&witness)), Ok(witness.clone()));
+    assert_eq!(quick_connect_witness("hci0", None, controller, &[], &[]), Err(BtQuickIssue::NoCandidate));
+    assert_eq!(selected(&device, &[]), Err(BtQuickIssue::TargetChanged));
+    assert_eq!(selected(&device, &[witness.clone(), witness.clone()]), Err(BtQuickIssue::TargetChanged));
+    witness.paired = false; // pairing lost between visible device row and witness
+    assert_eq!(selected(&device, std::slice::from_ref(&witness)), Err(BtQuickIssue::TargetChanged));
+    assert_eq!(selected(&device, std::slice::from_ref(&witness)).unwrap_err().radio(), RadioError::Unconfirmed);
+    device.paired = false;
+    assert_eq!(quick_connect_witness("hci0", Some(&device.mac), controller,
+        std::slice::from_ref(&device), std::slice::from_ref(&witness)), Err(BtQuickIssue::TargetChanged));
+    assert_eq!(selected(&device, std::slice::from_ref(&witness)), Err(BtQuickIssue::NoCandidate));
+    device.paired = true; device.connected = true; witness.paired = true; witness.connected = true;
+    assert_eq!(selected(&device, std::slice::from_ref(&witness)), Err(BtQuickIssue::NoCandidate));
+    assert_eq!(quick_connect_witness("hci0", Some(&device.mac), controller,
+        std::slice::from_ref(&device), std::slice::from_ref(&witness)), Ok(witness.clone()));
+    assert_eq!(BtQuickIssue::from(BtNativeFailure::TimedOut), BtQuickIssue::TimedOut);
+    assert_eq!(BtQuickIssue::from(BtNativeFailure::TargetChanged), BtQuickIssue::TargetChanged);
+    assert_eq!(BtQuickIssue::from(BtNativeFailure::Failed), BtQuickIssue::Failed);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let timeout = rt.block_on(drive_bt_quick_connect(&|| true, Duration::from_millis(1), std::future::pending()));
+    assert_eq!(timeout, Err(BtQuickIssue::TimedOut));
+    let cancelled = rt.block_on(drive_bt_quick_connect(&|| false, Duration::from_secs(1), async { panic!("retired operation") }));
+    assert_eq!(cancelled, Err(BtQuickIssue::TargetChanged));
+
+    for issue in [BtQuickIssue::NoCandidate, BtQuickIssue::TargetChanged,
+        BtQuickIssue::TimedOut, BtQuickIssue::Failed, BtQuickIssue::Unavailable] {
+        let mut monitor = SystemMonitor::offline_test_monitor();
+        let mut state = monitor.shared.0.lock().unwrap();
+        let now = Instant::now();
+        state.queued.read_radios = true;
+        let (old_read, ag, lg) = state.next_slow();
+        let old = state.admit_bt_quick(now).unwrap();
+        assert!(state.admit_bt_quick(now).is_none());
+        assert!(state.cached().controls.pending_radio && state.bluetooth_mutating());
+        assert!(state.admit_radio(RadioRequest::Bluetooth(false), false, now).is_err());
+        assert!(state.finish_bt_quick(old, Err(issue), now));
+        let view = state.cached().controls;
+        assert_eq!(view.radio_error, issue.radio());
+        assert_eq!(view.quick_connect_note(), Some(issue.note()));
+        assert!(!view.pending_radio);
+        state.complete_slow(Report { network_generation:old_read.network_generation,
+            radios:Some(Radios::default()), radio_sampled_at:Some(now - Duration::from_millis(1)),
+            ..Default::default() }, ag, lg);
+        assert_eq!(state.cached().controls.radio_error, issue.radio());
+        let new = state.admit_bt_quick(now).unwrap();
+        assert!(!state.finish_bt_quick(old, Ok(()), now), "old success cannot clear newer pending");
+        assert!(state.cached().controls.pending_radio);
+        assert_eq!(state.cached().controls.radio_error, issue.radio());
+        assert!(state.finish_bt_quick(new, Ok(()), now));
+        assert_eq!(state.cached().controls.radio_error, RadioError::None);
+        let failed = state.admit_bt_quick(now).unwrap();
+        assert!(state.finish_bt_quick(failed, Err(issue), now));
+        drop(state);
+        monitor.refresh_now(None); // existing real manual refresh entry, offline monitor starts no worker
+        let state = monitor.shared.0.lock().unwrap();
+        assert_eq!(state.cached().controls.radio_error, RadioError::None);
+        assert!(state.cached().controls.quick_connect_note().is_none());
+    }
+    let monitor = SystemMonitor::offline_test_monitor();
+    let retired = monitor.shared.0.lock().unwrap().admit_bt_quick(Instant::now()).unwrap();
+    monitor.invalidate_status();
+    let mut state = monitor.shared.0.lock().unwrap();
+    assert!(!state.quick_connect_live(retired));
+    assert!(state.admit_bt_quick(Instant::now()).is_none(), "revoked worker still owns the single-flight lane");
+    assert!(state.finish_bt_quick(retired, Err(BtQuickIssue::Failed), Instant::now()));
+    assert_eq!(state.cached().controls.radio_error, RadioError::None, "old lifecycle cannot publish failure");
+    assert!(state.admit_bt_quick(Instant::now()).is_some());
 }
 
 #[test]
