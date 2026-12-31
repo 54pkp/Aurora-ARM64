@@ -9097,10 +9097,34 @@ impl SettingsState {
         ctx: &egui::Context,
         _clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
+        self.confirmed_color_pass_plan(ctx, true)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(in crate::bigpicture) fn native_drawer_color_pass_plan(
+        &mut self,
+        main: &egui::Context,
+        drawer: &egui::Context,
+    ) -> color_pass::ColorPassPlan {
+        // This painter owns only the bounded Tier 2 tint. Wake ROOT for the
+        // confirmed schedule without preparing an advanced root pass here.
+        let plan = self.confirmed_color_pass_plan(main, false);
+        // Keep the drawer's existing text-scale projection independent of tint.
+        super::super::steam_ui::settings_paint::publish_native_text_scale(drawer, self.accessibility_cfg.ui_text_scale_pct);
+        plan
+    }
+
+    fn confirmed_color_pass_plan(
+        &mut self,
+        ctx: &egui::Context,
+        prepare_advanced: bool,
+    ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
-        let text_pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
-        super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
+        let pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
+        if prepare_advanced {
+            super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, pct);
+        }
         // No viewport-local draft or stale runtime guard may replace the
         // confirmed global preference.
         let wake_epoch = current_wake_epoch();
@@ -9118,7 +9142,11 @@ impl SettingsState {
             color_pass::live_compositor_supports_ctm(),
             direct_scanout_protected(feedback, color_pass::live_direct_scanout_active()),
         );
-        color_pass::with_advanced_night(ctx, plan, cfg.advanced, strength, &curve)
+        if prepare_advanced {
+            color_pass::with_advanced_night(ctx, plan, cfg.advanced, strength, &curve)
+        } else {
+            plan
+        }
     }
 }
 

@@ -1086,6 +1086,19 @@ impl GameMenu {
         changed
     }
 
+    fn retire_bridge_passive_hud(&mut self, main: &Context, overlay: &mut crate::overlay::Overlay) {
+        if let Some(mut toast) = self.toast_layer.take() {
+            toast.close();
+            toast.retire_managed_hud(main, overlay, true);
+        } else {
+            // A receipt can outlive the passive worker, even on the early-return path.
+            clear_steam_hud_binding(overlay, main);
+            overlay.sync_managed_shortcut_hud(main, None, None, false);
+        }
+        self.managed_hud_context = None;
+        self.managed_shortcut_context = None;
+    }
+
     pub(super) fn managed_game_hud_context(&self) -> Option<(u64, bool)> {
         let (output, proof) = self.managed_hud_context.as_ref()?;
         let permitted = self.managed_hud_owner.is_some_and(|scope| {
@@ -1847,6 +1860,40 @@ fn clear_qam_configure_generation(ctx:&Context) {
     ctx.data_mut(|d|{d.remove_temp::<u64>(qam_epoch_id());});
     super::publish_qam_configure_generation(ctx,None);
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DismissFocusScope {
+    app_id: u32,
+    owner: KeyboardOwner,
+    launch_epoch: u64,
+    session: (u64, u64),
+    wake: u64,
+}
+
+impl DismissFocusScope {
+    fn current(app: &SteamApp, playback: Playback) -> Option<Self> {
+        let Playback::Steam(app_id) = playback else { return None; };
+        let owner = Drawer::keyboard_epoch(app);
+        if app_id == 0 || app.state.playing != Some(app_id) || owner.0 == 0 || !owner.1
+            || app.demo || app.exiting || app.resume.as_ref().is_some_and(|r| r.has_pending())
+        {
+            return None;
+        }
+        Some(Self {
+            app_id,
+            owner,
+            launch_epoch: app.state.launch_epoch,
+            session: app.qam_identity_epochs(),
+            wake: crate::odin_resume::recovery::global_wake_epoch(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingDismissFocus {
+    scope: DismissFocusScope,
+    ticket: u64,
+}
+
 struct Drawer {
     runtime: Option<WarmLayer>,
     // The visible sheet/editor is cleared by close(), before late worker ACKs.
@@ -1902,7 +1949,10 @@ struct Drawer {
     pending_commit_draft: Option<RecoverableGameDraft>,
     commit_waiting: bool,
     commit_refused: bool,
+    // Logical focus returns synchronously. The compositor ticket is separate.
     focus_returned_on_dismiss: bool,
+    pending_dismiss_focus: Option<PendingDismissFocus>,
+    worker_closed: bool,
     ime: pinyin_probe::Trial,
     editor: Option<game_keyboard::Editor>,
     trace: bool,
@@ -2471,6 +2521,8 @@ impl Drawer {
             commit_waiting: false,
             commit_refused: false,
             focus_returned_on_dismiss: false,
+            pending_dismiss_focus: None,
+            worker_closed: false,
             ime: Default::default(),
             trace,
             tcg,
@@ -2543,6 +2595,40 @@ impl Drawer {
         self.runtime.as_ref().and_then(|rt| rt.host.keyboard_ticket())
     }
 
+    fn begin_game_dismiss(&mut self, key: &TextRequestKey, pending: Option<PendingDismissFocus>) -> bool {
+        let Some(editor) = self.editor.as_mut().filter(|ed| ed.matches_steamworks_request(key)) else {
+            return false;
+        };
+        editor.dismiss_from_game();
+        self.warm = false;
+        let reply = self.close(None);
+        debug_assert!(reply.is_none(), "game-initiated dismiss must not emit a duplicate TextInputReply");
+        self.focus_returned_on_dismiss = true;
+        self.pending_dismiss_focus = pending;
+        true
+    }
+
+    fn finish_worker_exit(&mut self, exit: Result<Message, mpsc::TryRecvError>) {
+        // Closed is sent after the worker drops this exact Wayland ticket.
+        // Hidden, EOF and drain timeout are not substitute acknowledgments.
+        self.worker_closed = matches!(exit, Ok(Message::Closed));
+        self.resolve_commit(false);
+        self.parked = false;
+    }
+
+    fn take_dismiss_focus(&mut self, root: &BigPicture, current: Option<DismissFocusScope>) -> Option<PendingDismissFocus> {
+        if !self.worker_closed { return None; }
+        let pending = self.pending_dismiss_focus.take()?;
+        let game = ForegroundLayer::InGameActive { app_id: pending.scope.app_id };
+        (current == Some(pending.scope) && root.active && root.focus_arbitrator.active_layer() == game
+            && root.menu.is_none() && root.quick_access.is_none() && !root.osk_open()
+            && !root.pin_modal_open() && !root.is_lock_screen_active() && !root.cloud_conflict.is_open()
+            && !root.activate_product.is_open() && !root.launch_dialog && !root.guide_chord_sheet
+            && root.game_gear_menu.is_none() && root.library_filter_drawer.is_none()
+            && root.shortcut_picker.is_none() && !root.chat_input_blocked)
+            .then_some(pending)
+    }
+
     fn has_open_text_request(&self, key: &TextRequestKey) -> bool {
         !self.closing && self.editor.as_ref().is_some_and(|ed| {
             ed.matches_steamworks_request(key) && ed.label().is_some()
@@ -2566,10 +2652,9 @@ impl Drawer {
                     self.parked = self.warm;
                     return false;
                 }
-                Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.resolve_commit(false);
+                exit @ (Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.finish_worker_exit(exit);
                     eprintln!("aurora-layer: drawer closed reason=closed_or_disconnected");
-                    self.parked = false;
                     return false;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -2863,9 +2948,8 @@ impl Drawer {
         if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
             if !rt.host.wake_at(at) { return false; }
         }
-        // A broker OUTPUT/wake revocation can wake ROOT rather than the
-        // private native egui context. Consult it before the idle/slot gate,
-        // otherwise the last SDR tint can remain in the retained layer.
+        // Output revocation and a confirmed plan change can both wake ROOT
+        // with no native input. Observe visible tint before the idle/slot gate.
         use super::color_pass::native_drawer::PaintOutput;
         let color_output = (!probe && !app.demo && !app.exiting && self.mapped
             && self.input_epoch != 0 && self.editor.is_none() && self.sheet.active
@@ -2873,6 +2957,8 @@ impl Drawer {
             && self.keyboard_focus != Some(false) && crate::odin_session::is_drm_session()
             && native_color_peer(self.navigation.as_ref(), app))
             .then(PaintOutput::capture);
+        let color_plan = color_output.map(|_| root.settings.native_drawer_color_pass_plan(main, &rt.ctx));
+        let color_output = color_output.zip(color_plan).map(|(out, plan)| out.with_plan(&plan));
         self.dirty |= PaintOutput::observe(&mut self.color_output, color_output);
         // Record the final due frame even across compositor backpressure.
         // Input/Configure/Ready still come from receive(); the timer owns
@@ -3367,13 +3453,10 @@ impl Drawer {
                 quick_access::perf_profile::retire_native_refresh_retry(ui.ctx());
             }
             if let Some(panel) = color_panel
-                && let Some(observed) = color_output
+                && let Some((observed, plan)) = color_output.zip(color_plan)
                 && native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some()) == color_side
                 && color_uncovered(bp) && !app.exiting && native_color_peer(self.navigation.as_ref(), app)
             {
-                // Exactly one canonical confirmed ROOT plan for the real
-                // painted side. No whole-viewport color layer on this host.
-                let plan = root.active_color_pass_plan(ui.ctx());
                 panel.paint(ui, &plan, observed, native_color_peer(self.navigation.as_ref(), app));
             }
             if let Some(wait) = self.native_decky_input.finish_paint(shield_now, saw_input) {
@@ -4981,8 +5064,16 @@ impl ToastOverlay {
         ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
         t.apply(&ctx);
         ctx.set_pixels_per_point(layer_pixels_per_point(main));
+        let birth_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
+        Ok(Self::from_host(host, ctx, birth_owner, app.qam_identity_epochs().0, shortcut))
+    }
+
+    fn from_host(
+        host: Host, ctx: Context, birth_owner: (u64, u64, Option<u32>, u64),
+        birth_login: u64, shortcut: Option<ShortcutRunLease>,
+    ) -> Self {
         let opened = Instant::now();
-        Ok(Self {
+        Self {
             host,
             ctx,
             size: None,
@@ -5000,8 +5091,8 @@ impl ToastOverlay {
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
-            birth_owner: (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
-            birth_login: app.qam_identity_epochs().0,
+            birth_owner,
+            birth_login,
             managed_ack: None,
             managed_last: None,
             shortcut_visit: shortcut.map(ShortcutHudVisit::new),
@@ -5010,7 +5101,7 @@ impl ToastOverlay {
             hud_timer: Default::default(),
             last_corner: None,
             damage: damage::Damage::default(),
-        })
+        }
     }
 
     fn close(&mut self) {
@@ -5029,12 +5120,12 @@ impl ToastOverlay {
         }
     }
 
-    fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
+    fn retire_managed_hud(&mut self, main: &Context, overlay: &mut crate::overlay::Overlay, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
             self.managed_sample.retire_epoch();
             self.managed_wake = None;
-            clear_steam_hud_binding(&mut app.overlay, main);
-            app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+            clear_steam_hud_binding(overlay, main);
+            overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
         self.managed_sample.clear_pending();
         self.managed_ack = None;
@@ -5112,16 +5203,16 @@ impl ToastOverlay {
         scaler: &game_scaling::Controller, steam_foreground: Option<game_scaling::Scope>) -> bool {
         let mut binding_reset = false;
         if !self.receive(&mut binding_reset) {
-            self.retire_managed_hud(main, app, managed_key.is_some());
+            self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
             return false;
         }
         if self.closing {
-            self.retire_managed_hud(main, app, managed_key.is_some());
+            self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
             return true;
         }
         if let Some(visit) = self.shortcut_visit.as_mut() {
             if !visit.tick(&mut self.host, self.managed_output) {
-                self.retire_managed_hud(main, app, true);
+                self.retire_managed_hud(main, &mut app.overlay, true);
                 self.close();
                 return false;
             }
@@ -5143,7 +5234,7 @@ impl ToastOverlay {
                 self.dirty = true;
                 self.damage.reset();
             }
-            self.retire_managed_hud(main, app, lost_binding && managed_key.is_some());
+            self.retire_managed_hud(main, &mut app.overlay, lost_binding && managed_key.is_some());
         }
         let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
             .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
@@ -5236,14 +5327,14 @@ impl ToastOverlay {
         ].into_iter().flatten().min();
         if let Some(at) = next_layer_wake(&mut self.next_wake, now_instant, delay) {
             if !self.host.wake_at(at) {
-                self.retire_managed_hud(main, app, managed_key.is_some());
+                self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
                 self.close();
                 return true;
             }
         }
         let Some([w, h]) = self.size else {
             if now_instant >= self.configure_deadline {
-                self.retire_managed_hud(main, app, managed_key.is_some());
+                self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
                 self.close();
             }
             return true;
@@ -5362,7 +5453,7 @@ impl ToastOverlay {
                     // This host is closing without consuming the generated
                     // texture operations; do not carry them into another scope.
                     out.textures_delta.clear();
-                    self.retire_managed_hud(main, app, managed_key.is_some());
+                    self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
                     self.close();
                     return true;
                 }
@@ -5404,11 +5495,11 @@ impl ToastOverlay {
                         ManagedHudTarget::Shortcut(key) => app.overlay.retire_managed_shortcut_hud_layer_presented(key, level),
                     }
                 } else {
-                    self.retire_managed_hud(main, app, false);
+                    self.retire_managed_hud(main, &mut app.overlay, false);
                 }
             }
         } else {
-            self.retire_managed_hud(main, app, managed_key.is_some());
+            self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
             self.close();
         }
         true
@@ -5526,46 +5617,29 @@ pub(crate) fn open_game_keyboard_for_request(
     }
 }
 
+fn end_game_dismiss_logically(root: &mut BigPicture) -> Option<client::Command> {
+    root.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseNativeDrawer(ForegroundLayer::OnScreenKeyboard));
+    let app_id = root.focus_arbitrator.active_game_for_focus_restore()?;
+    Some(client::Command::OverlayActivated { app_id, active: false, user_initiated: false })
+}
+
 pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextRequestKey) {
-    let matched = app
-        .bigpicture
-        .odin
-        .drawer
-        .as_ref()
-        .and_then(|d| d.editor.as_ref())
-        .is_some_and(|ed| ed.matches_steamworks_request(key));
-    if !matched {
-        return;
+    let scope = if !app.bigpicture.odin.paused
+        && app.bigpicture.focus_arbitrator.active_layer() == ForegroundLayer::OnScreenKeyboard
+    {
+        DismissFocusScope::current(app, app.bigpicture.playback).filter(|scope| scope.app_id == key.app_id)
+    } else {
+        None
+    };
+    let Some(drawer) = &mut app.bigpicture.odin.drawer else { return; };
+    let retire_bridge = !drawer.closing && drawer.bridge_owned;
+    let pending = scope.zip(drawer.text_focus_ticket()).map(|(scope, ticket)| PendingDismissFocus { scope, ticket });
+    if !drawer.begin_game_dismiss(key, pending) { return; }
+    if retire_bridge && let Some(bridge) = &mut app.bigpicture.odin.controller {
+        bridge.notify(plumber::RETIRE);
     }
-    let focus_ticket = app.bigpicture.odin.drawer.as_ref().and_then(Drawer::text_focus_ticket);
-    if let Some(drawer) = &mut app.bigpicture.odin.drawer {
-        let was_closing = drawer.closing;
-        let bridge_owned = drawer.bridge_owned;
-        if let Some(ed) = &mut drawer.editor {
-            ed.dismiss_from_game();
-        }
-        let reply = drawer.close(None);
-        drawer.focus_returned_on_dismiss = true;
-        debug_assert!(reply.is_none(), "game-initiated dismiss must not emit a duplicate TextInputReply");
-        if !was_closing
-            && bridge_owned
-            && let Some(bridge) = &mut app.bigpicture.odin.controller
-        {
-            bridge.notify(plumber::RETIRE);
-        }
-    }
-    app.bigpicture
-        .apply_focus_event(super::focus_arbitrator::FocusEvent::CloseNativeDrawer(ForegroundLayer::OnScreenKeyboard));
-    if let Some(app_id) = app.bigpicture.focus_arbitrator.active_game_for_focus_restore() {
-        app.client.send(client::Command::OverlayActivated {
-            app_id,
-            active: false,
-            user_initiated: false,
-        });
-        let _ = match focus_ticket {
-            Some(ticket) => crate::odin_sway::text_target::restore_keyboard_focus_via_sway(Some(app_id), ticket),
-            None => crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id)),
-        };
+    if let Some(command) = end_game_dismiss_logically(&mut app.bigpicture) {
+        app.client.send(command);
     }
 }
 
@@ -6043,7 +6117,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         buttons.retain(|(_, from_bridge, _, _, _, _)| !*from_bridge);
         bridge_pressed = false;
         let failed_drawer = state.drawer.take_if(|drawer| drawer.bridge_owned);
-        state.toast_layer = None;
+        state.retire_bridge_passive_hud(main, &mut app.overlay);
         state.warm = None;
         state.controller = None;
         let warn = if target != Playback::Idle {
@@ -6477,6 +6551,18 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             if layer.drawer.is_none() {
                 publish_drawer_return(&app.client, retired.game_return(&bp,
                     playing, was_closing, app.state.playing_revision, probe), focus_ticket);
+                let current = if !probe && !layer.paused && app.overlay.ingame.is_none() {
+                    DismissFocusScope::current(app, playing)
+                } else {
+                    None
+                };
+                if let Some(pending) = retired.take_dismiss_focus(&bp, current) {
+                    // This validates the original surface/seat and the same Home
+                    // again, or leaves focus alone. Never search by AppID here.
+                    let _ = crate::odin_sway::text_target::restore_keyboard_focus_via_sway(
+                        Some(pending.scope.app_id), pending.ticket,
+                    );
+                }
                 if bridge_owned
                     && let Some(bridge) = &mut layer.controller
                 {
@@ -6525,7 +6611,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         bp.manual_transition_toast.as_ref());
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
     let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
-    let managed_foreground = game_levels && !opening && !layer.paused && layer.drawer.is_none()
+    let managed_foreground = !failed && game_levels && !opening && !layer.paused && layer.drawer.is_none()
         && app.overlay.ingame.is_none() && (foreground_live() || shortcut_live());
     if (managed_key.is_some() || managed_probe) && !managed_foreground {
         clear_steam_hud_binding(&mut app.overlay, main);
@@ -6606,7 +6692,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // Receive() may have changed the real output during this very logic
     // pass; the next root caller must see the new generation, not a stale one.
     let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
-    let next_output = owned.filter(|_| visible && game_levels && !opening && !layer.paused
+    let next_output = owned.filter(|_| !failed && visible && game_levels && !opening && !layer.paused
         && layer.drawer.is_none() && live_owner == running_owner && foreground_live())
         .and_then(|scope| {
             if hook_bound {
@@ -8604,6 +8690,8 @@ mod tests {
             commit_waiting: false,
             commit_refused: false,
             focus_returned_on_dismiss: false,
+            pending_dismiss_focus: None,
+            worker_closed: false,
             ime: Default::default(),
             editor,
             trace: false,
@@ -8904,6 +8992,54 @@ mod tests {
     }
 
     #[test]
+    fn m29yz_bridge_loss_hides_toast_layer_and_retires_managed_hud_binding() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.42);
+        let steam = ManagedGameHudKey { app_id: 17, launch_revision: 3, output_generation: 4 };
+        let shortcut = ManagedShortcutHudKey {
+            owner: 77, launch_epoch: 2, shortcut: egui::Id::new("private-fixture"),
+            serial: 3, pid: 42, start_ticks: 5, window: 6, workspace: 7,
+            compositor_pid: 8, compositor_birth: 9, output_activation: 10, output_generation: 4,
+        };
+        for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+            for shortcut_active in [false, true] {
+                let mut layer = GameMenu::default();
+                let (host, hidden_before_close) = Host::passive_lifecycle_fixture();
+                layer.toast_layer = Some(ToastOverlay::from_host(
+                    host, Context::default(), (77, 2, (!shortcut_active).then_some(steam.app_id), 3), 5, None,
+                ));
+                let mut overlay = crate::overlay::Overlay::native_hud_fixture();
+                if shortcut_active {
+                    overlay.sync_managed_shortcut_hud(&ctx, Some(shortcut), Some(level), true);
+                    overlay.note_managed_shortcut_hud_layer_presented(shortcut, level, 22);
+                    assert_eq!(overlay.managed_shortcut_hud_layer(shortcut), Some(level));
+                    assert_eq!(overlay.managed_shortcut_hud_receipt(shortcut).unwrap().presented_sequence, Some(22));
+                } else {
+                    overlay.game = Some((steam.app_id, Instant::now()));
+                    overlay.set_managed_game_hud_path(&ctx, Some(crate::overlay::ManagedGameHudPath::NativeLayer));
+                    overlay.sync_managed_game_hud(&ctx, Some(steam), Some(level), true);
+                    overlay.note_managed_game_hud_layer_presented(steam, level, 21);
+                    assert_eq!(overlay.managed_game_hud_layer(steam), Some(level));
+                    assert_eq!(overlay.managed_game_hud_receipt(steam).unwrap().presented_sequence, Some(21));
+                }
+
+                // This is the synchronous failed-bridge operation, before the
+                // caller can return early or process more input.
+                layer.retire_bridge_passive_hud(&ctx, &mut overlay);
+                assert!(hidden_before_close());
+                assert!(layer.toast_layer.is_none());
+                assert!(layer.managed_hud_context.is_none() && layer.managed_shortcut_context.is_none());
+                // A queued late presentation cannot re-grant a retired binding.
+                overlay.note_managed_game_hud_layer_presented(steam, level, 23);
+                overlay.note_managed_shortcut_hud_layer_presented(shortcut, level, 23);
+                assert!(overlay.managed_game_hud_layer(steam).is_none() && overlay.managed_game_hud_receipt(steam).is_none());
+                assert!(overlay.managed_shortcut_hud_layer(shortcut).is_none() && overlay.managed_shortcut_hud_receipt(shortcut).is_none());
+                layer.retire_bridge_passive_hud(&ctx, &mut overlay); // a repeated loss is idempotent
+            }
+        }
+    }
+
+    #[test]
     fn m29h_bridge_failure_unwinds_drawer_focus_and_overlay_state() {
         use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
         let game = Playback::Steam(17);
@@ -9000,6 +9136,69 @@ mod tests {
         }
     }
 
+    fn dismiss_focus_fixture() -> (BigPicture, Drawer, TextRequestKey, PendingDismissFocus) {
+        use super::super::focus_arbitrator::FocusEvent;
+        let req = SteamworksTextInputRequest {
+            app_id: 17, token: "dismiss-fixture".into(), pid: 71, request_id: 18, floating: false,
+            password: false, multiline: false, description: String::new(),
+            char_max: 12, existing_text: String::new(), rect: None,
+        };
+        let key = req.key();
+        let pending = PendingDismissFocus { scope: DismissFocusScope {
+            app_id: req.app_id, owner: (77, true, 3), launch_epoch: 12, session: (5, 6), wake: 7,
+        }, ticket: 24 };
+        let mut root = BigPicture::default();
+        root.active = true;
+        root.apply_focus_event(FocusEvent::GameStarted { app_id: req.app_id });
+        root.apply_focus_event(FocusEvent::OpenOsk);
+        let drawer = test_steamworks_drawer(req);
+        (root, drawer, key, pending)
+    }
+
+    #[test]
+    fn w53_native_game_dismiss_waits_for_exact_retired_osk_focus() {
+        use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
+        for (exit, next, changed_session, focus_expected) in [
+            (Ok(Message::Closed), None, false, true),
+            (Err(mpsc::TryRecvError::Disconnected), None, false, false),
+            (Ok(Message::Closed), Some(FocusEvent::OpenLeftMenu), false, false),
+            (Ok(Message::Closed), Some(FocusEvent::OpenRightQam), false, false),
+            (Ok(Message::Closed), Some(FocusEvent::OpenModal), false, false),
+            (Ok(Message::Closed), Some(FocusEvent::OpenOsk), false, false),
+            (Ok(Message::Closed), None, true, false),
+        ] {
+            let (mut root, mut drawer, key, pending) = dismiss_focus_fixture();
+            let mut overlay_events = Vec::new();
+            let foreign = TextRequestKey { request_id: key.request_id + 1, ..key.clone() };
+            for key in [&foreign, &key, &key] {
+                if drawer.begin_game_dismiss(key, Some(pending)) {
+                    overlay_events.extend(end_game_dismiss_logically(&mut root));
+                }
+            }
+            assert_eq!(overlay_events.len(), 1);
+            assert!(matches!(&overlay_events[0], client::Command::OverlayActivated {
+                app_id: 17, active: false, user_initiated: false,
+            }));
+            assert_eq!(root.focus_arbitrator.routing_target(), InputRoutingTarget::RunningGame);
+            assert!(drawer.editor.is_none() && drawer.closing && !drawer.warm);
+            assert!(drawer.close(None).is_none()); // no delayed TextInputReply
+            assert!(drawer.take_dismiss_focus(&root, Some(pending.scope)).is_none());
+            assert_eq!(drawer.pending_dismiss_focus, Some(pending));
+
+            if let Some(next) = next { root.apply_focus_event(next); }
+            drawer.finish_worker_exit(exit);
+            assert!(drawer.finish(&mut root, true, |_, _| panic!("unexpected OSK handoff")).unwrap().is_none());
+            let current = if changed_session {
+                DismissFocusScope { session: (5, 7), ..pending.scope }
+            } else {
+                pending.scope
+            };
+            assert_eq!(drawer.take_dismiss_focus(&root, Some(current)), focus_expected.then_some(pending));
+            assert!(drawer.take_dismiss_focus(&root, Some(pending.scope)).is_none());
+            assert!(drawer.game_return(&root, Playback::Steam(17), true, 3, false).is_none());
+        }
+    }
+
     #[test]
     fn w9a_dismiss_does_not_pop_the_next_overlay_on_delayed_worker_exit() {
         use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer};
@@ -9014,6 +9213,16 @@ mod tests {
         root.apply_focus_event(FocusEvent::OpenRightQam);
         assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
         assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+
+        let (mut root, mut drawer, key, pending) = dismiss_focus_fixture();
+        assert!(drawer.begin_game_dismiss(&key, Some(pending)));
+        assert!(end_game_dismiss_logically(&mut root).is_some());
+        root.apply_focus_event(FocusEvent::OpenRightQam);
+        drawer.finish_worker_exit(Ok(Message::Closed));
+        assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
+        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+        assert!(drawer.take_dismiss_focus(&root, Some(pending.scope)).is_none());
+        assert!(drawer.pending_dismiss_focus.is_none());
     }
 
     #[test]

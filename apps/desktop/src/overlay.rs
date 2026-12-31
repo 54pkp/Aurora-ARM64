@@ -2549,6 +2549,22 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
+        Self::from_components(
+            manager, hotkey, shot_hotkey, pressed, shot_pressed,
+            std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
+            GuideBookmarkStore::load_default(),
+        )
+    }
+
+    fn from_components(
+        manager: Option<GlobalHotKeyManager>,
+        hotkey: HotKey,
+        shot_hotkey: HotKey,
+        pressed: Arc<AtomicBool>,
+        shot_pressed: Arc<AtomicBool>,
+        preview: Option<String>,
+        guide_bookmarks: GuideBookmarkStore,
+    ) -> Self {
         Self {
             open: false,
             suspended: false,
@@ -2593,7 +2609,7 @@ impl Overlay {
             achievement_notifications: Default::default(),
             achievement_window_visible: false,
             achievement_window_signature: [0; achievement_notifications::MAX_VISIBLE_TOASTS],
-            preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
+            preview,
             ingame: None,
             next_renderer: None,
             pending: Vec::new(),
@@ -2626,7 +2642,7 @@ impl Overlay {
             editor_epoch: 0,
             controller_bridge: ControllerBridgeStatus::default(),
             timer: OverlayTimerState::new(),
-            guide_bookmarks: GuideBookmarkStore::load_default(),
+            guide_bookmarks,
             guide_toc_open: false,
             guide_toc_selected: None,
             recording_toolbar_open: false,
@@ -2635,6 +2651,18 @@ impl Overlay {
             achievement_cues: Default::default(),
             hud_quiet: Default::default(),
         }
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn native_hud_fixture() -> Self {
+        // Real selection and presentation state, no profile or global hotkeys.
+        let mut overlay = Self::from_components(
+            None, HotKey::new(Some(Modifiers::SHIFT), Code::Tab), HotKey::new(None, Code::F12),
+            Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), None,
+            GuideBookmarkStore::default(),
+        );
+        overlay.enabled = true;
+        overlay
     }
 
     pub fn set_controller_route(&mut self, app_id: AppId, enabled: bool) {
