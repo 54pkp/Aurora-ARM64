@@ -2062,9 +2062,16 @@ mod w15_managed_game_hud_tests {
         ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures,
         ppp: f32,
-        mut paint: impl FnMut(&egui::Context, Rect) -> R,
+        paint: impl FnMut(&egui::Context, Rect) -> R,
     ) -> (R, egui::FullOutput) {
-        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        managed_readback_test_frame_in(ctx, textures, ppp, vec2(1600.0, 1000.0), paint)
+    }
+
+    fn managed_readback_test_frame_in<R>(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        ppp: f32, size: egui::Vec2, mut paint: impl FnMut(&egui::Context, Rect) -> R,
+    ) -> (R, egui::FullOutput) {
+        let viewport = Rect::from_min_size(Pos2::ZERO, size);
         let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut value = None;
@@ -2077,6 +2084,11 @@ mod w15_managed_game_hud_tests {
 
     #[test]
     fn w53_m34f_managed_hud_saved_corners_survive_hook_native_route_return() {
+        // Keep the measured fixture independent of language left by other UI tests.
+        crate::builtin::with_language(i18n::Lang::English, check_managed_hud_corner_return);
+    }
+
+    fn check_managed_hud_corner_return() {
         use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot};
         use crate::builtin::settings::FpsCorner;
         let ctx = egui::Context::default();
@@ -2088,11 +2100,16 @@ mod w15_managed_game_hud_tests {
         let resumed = ManagedGameHudKey { output_generation: original.output_generation + 1, ..original };
         let mut overlay = Overlay::native_hud_fixture();
         overlay.game = Some((original.app_id, Instant::now()));
-        for (level, saved, anchor) in [
-            (PerfOverlayLevel::FpsOnly, FpsCorner::BottomRight, HudCorner::BottomRight),
-            (PerfOverlayLevel::FpsOnly, FpsCorner::TopRight, HudCorner::TopRight),
-            (PerfOverlayLevel::FpsOnly, FpsCorner::Off, HudCorner::TopLeft),
-            (PerfOverlayLevel::HorizontalBar, FpsCorner::BottomRight, HudCorner::TopLeft),
+        let wide = vec2(1600.0, 1000.0);
+        let narrow = vec2(240.0, 400.0);
+        for (level, saved, anchor, size) in [
+            (PerfOverlayLevel::FpsOnly, FpsCorner::BottomRight, HudCorner::BottomRight, wide),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::TopRight, HudCorner::TopRight, wide),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::Off, HudCorner::TopLeft, wide),
+            (PerfOverlayLevel::HorizontalBar, FpsCorner::BottomRight, HudCorner::TopLeft, wide),
+            (PerfOverlayLevel::HorizontalBar, FpsCorner::BottomRight, HudCorner::TopLeft, narrow),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::BottomLeft, HudCorner::BottomLeft, wide),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::TopLeft, HudCorner::TopLeft, wide),
         ] {
             let mut previous = None;
             for (path, key) in [
@@ -2104,7 +2121,7 @@ mod w15_managed_game_hud_tests {
                 overlay.set_managed_game_hud_path(&ctx, Some(path));
                 overlay.sync_managed_game_hud(&ctx, Some(key), Some(level), true);
                 let launch = (key.app_id, key.launch_revision);
-                let ((draw, viewport), out) = managed_readback_test_frame(&ctx, &mut textures, 1.0,
+                let ((draw, viewport), out) = managed_readback_test_frame_in(&ctx, &mut textures, 1.0, size,
                     |ctx, viewport| {
                         let draw = if bound {
                             overlay.managed_game_hud.selection(key, true).and_then(|(level, _)| {
@@ -2118,15 +2135,37 @@ mod w15_managed_game_hud_tests {
                         };
                         (draw, viewport)
                     });
-                let panel = draw.expect("authorized managed route must paint").panel_rect;
+                let draw = draw.expect("authorized managed route must paint");
+                let panel = draw.panel_rect;
+                let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+                let painted: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == background => Some(r.rect.intersect(s.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(painted, [panel], "only the current route may paint a backing");
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == "60" && s.shape.visual_bounding_rect()
+                        .intersect(s.clip_rect).intersect(panel).is_positive())), "real FPS ink");
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
                 assert!(viewport.contains_rect(panel));
                 assert_eq!(managed_hud_corner(level, saved), anchor);
                 if level == PerfOverlayLevel::HorizontalBar {
-                    assert!(panel.top() < viewport.center().y && panel.width() > viewport.width() * 0.9);
+                    let margin = (14.0 * draw.scale).round();
+                    assert_eq!(panel.min, viewport.min + vec2(margin, margin));
+                    if size == narrow {
+                        // A wrapped bar still needs its full top lane.
+                        assert!(panel.top() < viewport.center().y && panel.width() > viewport.width() * 0.9);
+                        assert!(draw.rows.len() > 1);
+                    } else {
+                        // On a wide surface the game stays visible beyond the measured row.
+                        assert_eq!(draw.rows.len(), 1);
+                        assert!(panel.right() < viewport.center().x);
+                    }
                 } else {
-                    assert_eq!(panel.center().x > viewport.center().x, anchor != HudCorner::TopLeft);
-                    assert_eq!(panel.center().y > viewport.center().y, anchor == HudCorner::BottomRight);
+                    assert_eq!(panel.center().x > viewport.center().x,
+                        matches!(anchor, HudCorner::TopRight | HudCorner::BottomRight));
+                    assert_eq!(panel.center().y > viewport.center().y,
+                        matches!(anchor, HudCorner::BottomLeft | HudCorner::BottomRight));
                 }
                 if let Some(previous) = previous { assert_eq!(panel, previous); }
                 previous = Some(panel);
