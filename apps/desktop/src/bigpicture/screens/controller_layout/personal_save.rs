@@ -631,14 +631,6 @@ pub(super) enum DuplicateMatch {
     Ambiguous,
 }
 
-fn personal_record_title_matches(record: &PersonalTemplate, folded: &str) -> bool {
-    match &record.content {
-        PersonalContent::Document(_) => record.document().is_some_and(|doc|
-            doc.title().is_some_and(|name| name.to_lowercase() == folded)),
-        PersonalContent::Preview(layout) => layout.template_id.name_en().to_lowercase() == folded,
-    }
-}
-
 pub(super) fn find_duplicate_target(
     rows: &[PersonalTemplate],
     scope: &PersonalScope,
@@ -650,7 +642,7 @@ pub(super) fn find_duplicate_target(
     let folded = title.to_lowercase();
     let mut matches = rows
         .iter()
-        .filter(|record| &record.scope == scope && personal_record_title_matches(record, &folded));
+        .filter(|record| &record.scope == scope && record.matches_folded_title(&folded));
     let Some(first) = matches.next() else {
         return DuplicateMatch::None;
     };
@@ -839,7 +831,9 @@ impl TemplateCopyPending {
                         &title,
                         &current,
                         || templates::personal_templates(&proof.scope),
-                        || templates::save_personal_template(&proof.scope, Some(&existing), origin, content),
+                        || templates::overwrite_personal_template_copy(
+                            &proof.scope, &existing, &title, origin, content, &current,
+                        ),
                     )
                 } else {
                     let (origin, content) = source.clone().payload(&proof);
