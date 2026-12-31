@@ -7,8 +7,13 @@ struct Scope {
     connection_floor: u64,
 }
 
+// Both the live friend actions and the editor's admission use this rule.
+pub(super) fn entry_allowed(bp: &BigPicture) -> bool {
+    !bp.in_game()
+}
+
 fn scope(bp: &BigPicture, app: &SteamApp, friend: model::SteamId) -> Option<Scope> {
-    if bp.in_game() || bp.pin_modal_open() || bp.is_lock_screen_active()
+    if !entry_allowed(bp) || bp.pin_modal_open() || bp.is_lock_screen_active()
         || bp.menu.is_some() || bp.quick_access.is_some() || bp.cloud_conflict.is_open()
         || bp.launch_dialog || bp.launch_modal_owns_input() || app.state.connection_attempt.is_some()
         || bp.activate_product.is_open() || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some()
@@ -16,6 +21,24 @@ fn scope(bp: &BigPicture, app: &SteamApp, friend: model::SteamId) -> Option<Scop
         || app.state.launch_epoch == 0 { return None; }
     Some(Scope { friend: friend_page_scope(bp,app,friend)?,
         connection_floor:app.state.connection_attempt_floor })
+}
+
+const NICKNAME_MAX_BYTES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftProblem {
+    Blank,
+    TooLong,
+    Control,
+}
+
+impl DraftProblem {
+    fn notice(self) -> String {
+        match self {
+            Self::TooLong => format!("{} (UTF-8 ≤ {NICKNAME_MAX_BYTES})", t!("Text too long")),
+            Self::Blank | Self::Control => t!("Invalid value").to_owned(),
+        }
+    }
 }
 
 enum Stage {
@@ -79,9 +102,21 @@ impl Editor {
         self.revision=self.revision.wrapping_add(1);
     }
 
+    fn draft_value(&self) -> Result<&str, DraftProblem> {
+        let value = self.text.trim();
+        if value.is_empty() {
+            Err(DraftProblem::Blank)
+        } else if value.len() > NICKNAME_MAX_BYTES {
+            Err(DraftProblem::TooLong)
+        } else if value.chars().any(char::is_control) {
+            Err(DraftProblem::Control)
+        } else {
+            Ok(value)
+        }
+    }
+
     fn desired(&self) -> Option<String> {
-        let value=self.text.trim();
-        (!value.is_empty() && value.len()<=512 && !value.chars().any(char::is_control)).then(||value.to_owned())
+        self.draft_value().ok().map(str::to_owned)
     }
 
     fn observe_ime(&mut self, ui: &Ui) { self.route_native_ime(ui.ctx()); }
@@ -366,7 +401,7 @@ fn note(ui:&Ui,f:&Frame,y:&mut f32,msg:&str) {
 }
 
 fn nickname_reviewable(text: &str) -> bool {
-    !text.trim().is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
+    !text.trim().is_empty() && text.len() <= NICKNAME_MAX_BYTES && !text.chars().any(char::is_control)
 }
 
 fn nickname_review_layout(p:&egui::Painter,text:&str,font:egui::FontId,color:Color32,width:f32)
@@ -439,8 +474,16 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
             // Never route a private nickname through compact_row's generic
             // value/QA label path. The local draft is painted separately.
             let open_field = row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),"");
-            if !edit.keyboard && !edit.text.is_empty() {
-                paint_private_review(ui, f, &mut y, &edit.text);
+            if !edit.keyboard {
+                match edit.draft_value() {
+                    Ok(value) => paint_private_review(ui, f, &mut y, value),
+                    Err(problem) if !edit.text.is_empty() => {
+                        // Leave the draft intact. The same field reopens editing;
+                        // the notice never includes the private text or its length.
+                        note(ui, f, &mut y, &problem.notice());
+                    }
+                    Err(_) => {}
+                }
             }
             if open_field && !edit.keyboard {
                 edit.keyboard=true;
@@ -562,6 +605,184 @@ mod tests {
         let scope=Scope {friend:FriendInviteScope{owner:7,login:8,launch:9,visit:bp.page_focus_epoch,recipient:13},connection_floor:2};
         bp.friend_nickname=Some(Editor::new(scope,12,Some("旧备注 fixture".to_owned()),opener));
         (bp,opener)
+    }
+
+    // Keep the real painter, focus registry and Back routes. Demo/no-local
+    // startup installs a synthetic client in a separate, temporary profile;
+    // only its in-memory state impersonates a live friend readback.
+    fn with_nickname_demo(
+        test: &str,
+        child_key: &str,
+        scenario: impl FnOnce(&egui::Context, &mut SteamApp),
+    ) {
+        if std::env::var_os(child_key).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &format!("{module}::{test}"), "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(child_key, "1").env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout)
+                .contains("NICKNAME_DEMO_TEST_RAN"), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        app.demo = false; // Only the UI branch changes; the client is still the demo client.
+        app.state = client::State::default();
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.steam_id = 7;
+        app.state.account = "synthetic-fixture".into();
+        app.state.launch_epoch = 9;
+        for id in [13, 17] {
+            app.state.friends.insert(id, model::Relationship::Friend);
+            app.state.personas.insert(id, model::Persona {
+                steam_id: id, name: "Same fixture name".into(), ..Default::default()
+            });
+        }
+        scenario(&ctx, &mut app);
+        println!("NICKNAME_DEMO_TEST_RAN");
+    }
+
+    fn nickname_frame(
+        ctx: &egui::Context, textures: &mut FrameTextures, bp: &mut BigPicture,
+        app: &mut SteamApp, scale: f32, a: bool, events: Vec<egui::Event>,
+    ) -> (Vec<String>, Option<Rect>) {
+        let Page::Friend(recipient) = bp.page() else { panic!("friend fixture page") };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 900.0));
+        let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+        let mut actions = Vec::new();
+        let mut focused = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+        }, |ui| {
+            bp.recording_fresh_a = a;
+            bp.focus.begin(ui, None, a);
+            let mut f = Frame {
+                app, actions: &mut actions, t: ui::Theme::default(), s: scale, view: screen,
+                pad: 24.0, now, x: false, y: false, lb: false, rb: false, lt: false,
+                rt: false, start: false, stick_scroll: 0.0,
+            };
+            super::super::friend_page(bp, ui, &mut f, 16.0, recipient);
+            paint_keyboard_field(bp, ui, screen, &f.t, scale, now);
+            focused = bp.focus.focused().map(|(rect, _)| rect);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        let labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        (labels, focused)
+    }
+
+    #[test]
+    fn w53_nickname_invalid_draft_has_private_actionable_feedback() {
+        with_nickname_demo("w53_nickname_invalid_draft_has_private_actionable_feedback",
+            "AURORA_W53_NICKNAME_LIMIT_CHILD", |ctx, app| {
+            let mut textures = FrameTextures::default();
+            let opener = Id::unique(("bp-friend-act", "nickname"));
+            for (recipient, language, scale, dock_top) in [
+                (13, i18n::Lang::English, 1.0, false),
+                (17, i18n::Lang::SimplifiedChinese, 1.5, true),
+            ] {
+                i18n::set_language(language);
+                let mut bp = BigPicture::default();
+                bp.open(Page::Friend(recipient), 1.0);
+                bp.focus.current = Some(opener);
+                nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
+                nickname_frame(ctx, &mut textures, &mut bp, app, scale, true, vec![]);
+                let edit = bp.friend_nickname.as_mut().expect("real launcher Add nickname");
+                assert_eq!(edit.scope.friend.recipient, recipient);
+                assert!(edit.original.is_none() && edit.text.is_empty());
+
+                let too_long = "\u{4e2d}".repeat(171);
+                assert_eq!(too_long.len(), 513);
+                edit.text = too_long.clone();
+                bp.osk.avoid_rect = Some(Rect::from_center_size(
+                    pos2(500.0, if dock_top { 750.0 } else { 150.0 }), vec2(40.0, 40.0)));
+                nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
+                assert!(close_keyboard(&mut bp));
+                let edit = bp.friend_nickname.as_ref().unwrap();
+                let field = edit.id("field");
+                bp.focus.current = Some(edit.id("save"));
+                let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, scale, true, vec![]);
+                assert!(labels.iter().any(|label| label == &DraftProblem::TooLong.notice()));
+                assert!(!labels.iter().any(|label| label == t!("Save")
+                    || label == t!("Remove nickname") || label == &too_long));
+                assert_eq!(bp.focus.current, Some(field));
+                assert_eq!(bp.friend_nickname.as_ref().unwrap().text, too_long);
+
+                for invalid in ["  \t ", "a\u{0007}b"] {
+                    bp.friend_nickname.as_mut().unwrap().text = invalid.into();
+                    let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
+                    assert!(labels.iter().any(|label| label == t!("Invalid value")));
+                    assert!(!labels.iter().any(|label| label == t!("Save") || label == t!("Remove nickname")));
+                }
+
+                let limit = format!("{}ab", "\u{4e2d}".repeat(170));
+                assert_eq!(limit.len(), 512);
+                bp.friend_nickname.as_mut().unwrap().text = limit.clone();
+                let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
+                assert!(labels.iter().any(|label| label == t!("Save")));
+                assert!(!labels.iter().any(|label| label == &DraftProblem::TooLong.notice()));
+                let edit = bp.friend_nickname.as_ref().unwrap();
+                let desired = Some(limit);
+                let mut stale = edit.scope;
+                stale.friend.recipient = if recipient == 13 { 17 } else { 13 };
+                assert!(!edit.request_ready(Some(stale), Some(&None), u64::MAX, &desired));
+                assert!(edit.request_ready(Some(edit.scope), Some(&None), u64::MAX, &desired));
+                assert!(back(&mut bp));
+                assert_eq!(bp.focus.current, Some(opener));
+            }
+        });
+    }
+
+    #[test]
+    fn w53_friend_nickname_drawer_never_admits_a_dead_button() {
+        with_nickname_demo("w53_friend_nickname_drawer_never_admits_a_dead_button",
+            "AURORA_W53_NICKNAME_DRAWER_CHILD", |ctx, app| {
+            let mut textures = FrameTextures::default();
+            let opener = Id::unique(("bp-friend-act", "nickname"));
+            let mut launcher = BigPicture::default();
+            launcher.open(Page::Friend(13), 1.0);
+            launcher.focus.current = Some(opener);
+            let (labels, rect) = nickname_frame(ctx, &mut textures, &mut launcher, app, 1.0, false, vec![]);
+            assert!(labels.iter().any(|label| label == t!("Add nickname…")));
+            let old_hit = rect.expect("launcher nickname focus registration").center();
+
+            for (pages, recipient) in [(false, 13), (true, 17)] {
+                let mut bp = BigPicture::game_drawer();
+                bp.switch_tab(Tab::Friends, 0.1, true);
+                if pages { bp.select_page(); }
+                bp.open(Page::Friend(recipient), 1.0);
+                bp.focus.current = Some(opener); // stale launcher focus, never a live drawer item
+                for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                    let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(7),
+                        id: egui::TouchId(1), phase, pos: old_hit, force: None };
+                    let (labels, rect) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0,
+                        false, vec![touch]);
+                    assert!(rect.is_none());
+                    assert!(!labels.iter().any(|label| label == t!("Add nickname…")));
+                    assert!(labels.iter().any(|label| label == t!("Send a message")));
+                }
+                let (_, rect) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+                assert!(rect.is_none() && bp.friend_nickname.is_none());
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+            }
+        });
     }
 
     #[test]

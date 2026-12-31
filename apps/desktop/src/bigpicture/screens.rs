@@ -31128,13 +31128,17 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
             ui.ctx().request_repaint();
         }
 
-        let action=static_action("nickname");
-        let controller_before=bp.focus.controller_press_on(action);
-        let (rect,hit)=next(bp,ui,f,action,icons::USER_CIRCLE,t!("Add nickname…"),Kind::Secondary);
-        let shown=FriendInvitePresentation {scope,action:(),rect,clip:friend_action_clip(ui,f)};
-        if friend_invite_accepts(bp,ui,f,shown,10,&hit,controller_before) {
-            friend_nickname::open(bp,ui,f,id,action);
-            return y+112.0*s-top;
+        // The native in-game Drawer and Pages surfaces cannot edit private
+        // nicknames. Do not paint an actionable row that open would reject.
+        if friend_nickname::entry_allowed(bp) {
+            let action=static_action("nickname");
+            let controller_before=bp.focus.controller_press_on(action);
+            let (rect,hit)=next(bp,ui,f,action,icons::USER_CIRCLE,t!("Add nickname…"),Kind::Secondary);
+            let shown=FriendInvitePresentation {scope,action:(),rect,clip:friend_action_clip(ui,f)};
+            if friend_invite_accepts(bp,ui,f,shown,10,&hit,controller_before) {
+                friend_nickname::open(bp,ui,f,id,action);
+                return y+112.0*s-top;
+            }
         }
 
         let mut sent = false;
