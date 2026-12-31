@@ -277,10 +277,29 @@ impl ActionLayout {
         // At equal ordering, treat potentially overlapping layers as
         // obscurers rather than guessing whether focus still grants consent.
         let foreground = ctx.memory(|m| m.areas().visible_layer_ids());
+        let viewport_rect = ctx.content_rect();
         let targets = [cancel.rect, open.rect];
         foreground.into_iter().filter(|l| *l != layer && l.order >= layer.order).any(|l| {
             let to_global = ctx.layer_transform_to_global(l);
-            ctx.graphics(|g| g.get(l).is_some_and(|paint| paint.all_entries().any(|entry| {
+            // A newly shown egui Modal registers its input-blocking backdrop
+            // before it has visible paint. During Area sizing the child is
+            // invisible, so neither the old top-modal flag nor paint alone
+            // can establish that this lower notice still owns Back.
+            let has_current_backdrop = viewport_rect.is_finite()
+                && viewport_rect.is_positive()
+                && ctx.viewport(|viewport| {
+                    viewport.this_pass.widgets.get_layer(l).any(|widget| {
+                        if widget.parent_id != l.id
+                            || widget.sense != (egui::Sense::CLICK | egui::Sense::DRAG)
+                        {
+                            return false;
+                        }
+                        let bounds = widget.interact_rect.intersect(widget.rect);
+                        let bounds = to_global.map_or(bounds, |transform| transform * bounds);
+                        bounds.is_finite() && bounds.contains_rect(viewport_rect)
+                    })
+                });
+            has_current_backdrop || ctx.graphics(|g| g.get(l).is_some_and(|paint| paint.all_entries().any(|entry| {
                 let bounds = entry.clip_rect.intersect(entry.shape.visual_bounding_rect());
                 let bounds = to_global.map_or(bounds, |t| t * bounds);
                 targets.iter().any(|r| r.intersect(bounds).is_positive())
@@ -799,8 +818,8 @@ mod tests {
     }
 
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum W53Cover { None, Popup, Higher, Discard }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum W53Cover { None, Popup, Higher, Discard, SmallForegroundArea }
 
     struct W53Notice {
         ctx: Context,
@@ -839,6 +858,7 @@ mod tests {
             self.time += 0.1;
             let mut decision = None;
             let mut saw_cover = false;
+            let mut cold_higher_without_ink = false;
             let mut escape_left = false;
             let mut output = ctx.run_ui(raw, |_| {
                 publish_native_text_scale(ctx, self.text_pct);
@@ -869,6 +889,35 @@ mod tests {
                             .area(egui::Modal::default_area(higher).order(egui::Order::Tooltip))
                             .show(ctx, |ui| ui.label("Higher-priority notice"));
                         saw_cover |= top.response.layer_id != modal.response.layer_id;
+                        if ctx.current_pass_index() == 0 {
+                            let layer = top.response.layer_id;
+                            let backdrop = ctx.viewport(|v| {
+                                v.this_pass.widgets.get(top.backdrop_response.id).copied()
+                            });
+                            let has_ink = ctx.graphics(|g| g.get(layer).is_some_and(|p| {
+                                p.all_entries().any(|e| {
+                                    e.clip_rect.intersect(e.shape.visual_bounding_rect()).is_positive()
+                                })
+                            }));
+                            cold_higher_without_ink = !has_ink && backdrop.is_some_and(|w| {
+                                w.layer_id == layer && !w.visible
+                                    && w.sense.senses_click() && w.sense.senses_drag()
+                            });
+                        }
+                    }
+                    W53Cover::SmallForegroundArea => {
+                        let area = egui::Area::new(higher)
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(ctx.content_rect().min + egui::vec2(8.0, 8.0))
+                            .show(ctx, |ui| {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(24.0, 24.0), egui::Sense::CLICK | egui::Sense::DRAG,
+                                );
+                                ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                            });
+                        saw_cover |= area.response.layer_id != modal.response.layer_id
+                            && !area.response.rect.intersects(modal.inner.0.rect)
+                            && !area.response.rect.intersects(modal.inner.1.rect);
                     }
                     W53Cover::Discard if ctx.current_pass_index() == 0 => {
                         ctx.request_discard("w53 abandoned owner pass");
@@ -884,6 +933,9 @@ mod tests {
                 }
             });
             self.textures.finish(&mut output);
+            if cover == W53Cover::Higher {
+                assert!(cold_higher_without_ink, "must exercise a real higher modal with a sizing backdrop and no ink");
+            }
             (decision, saw_cover, escape_left)
         }
 
@@ -923,8 +975,8 @@ mod tests {
                         let back = Input { back: !physical, ..Default::default() };
                         let raw = if physical { w53_escape(true, egui::Modifiers::NONE) } else { Default::default() };
                         let (decision, observed_cover, escape_left) = view.frame(&mut gate, back, raw, cover);
-                        assert!(observed_cover);
-                        assert_eq!(decision, None);
+                        assert!(observed_cover, "{cover:?} at {scale}%, zh={zh}");
+                        assert_eq!(decision, None, "{cover:?} at {scale}%, zh={zh}, physical={physical}");
                         assert!(!physical || escape_left, "lower notice must not consume Escape");
                         assert!(gate.selected.is_none() && gate.held.is_none());
                         view.warm(&mut gate);
@@ -938,6 +990,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w53_handoff_back_stays_owned_with_a_small_foreground_area() {
+        for physical in [false, true] {
+            let mut view = W53Notice::new(false, 150);
+            let mut gate = Consent::default();
+            view.warm(&mut gate);
+            for _ in 0..2 {
+                let (decision, observed_area, _) = view.frame(
+                    &mut gate, Input::default(), Default::default(), W53Cover::SmallForegroundArea,
+                );
+                assert_eq!(decision, None);
+                assert!(observed_area);
+            }
+            let back = Input { back: !physical, ..Default::default() };
+            let raw = if physical { w53_escape(true, egui::Modifiers::NONE) } else { Default::default() };
+            assert_eq!(
+                view.frame(&mut gate, back, raw, W53Cover::SmallForegroundArea),
+                (Some(false), true, false),
+            );
+            let duplicate = Input { back: true, ..Default::default() };
+            assert_eq!(
+                view.frame(&mut gate, duplicate, Default::default(), W53Cover::SmallForegroundArea).0,
+                None,
+            );
         }
     }
 
