@@ -2143,9 +2143,9 @@ fn idle_dim_deadline_note(
     }
 
     Some(if sleep == dim {
-        t!("Same deadline. Sleep skips dimming.", @lang lang)
+        t!("Same timer. Sleep takes priority.", @lang lang)
     } else {
-        t!("Sleep due sooner. Dimming skipped.", @lang lang)
+        t!("Sleep timer ends before dimming.", @lang lang)
     })
 }
 
@@ -4080,8 +4080,8 @@ mod w16_charge_pref_tests{
             ..Default::default()
         };
         for (lang, earlier, tied) in [
-            (English, "Sleep due sooner. Dimming skipped.", "Same deadline. Sleep skips dimming."),
-            (SimplifiedChinese, "睡眠计时先到，本轮不调暗。", "同时到期，睡眠优先，不调暗。"),
+            (English, "Sleep timer ends before dimming.", "Same timer. Sleep takes priority."),
+            (SimplifiedChinese, "睡眠计时早于调暗计时到期。", "同时到期，睡眠优先。"),
         ] {
             assert_eq!(idle_dim_deadline_note(Some(confirmed), Ac, lang), Some(earlier));
             assert_eq!(idle_dim_deadline_note(Some(confirmed), Battery, lang), None);
@@ -4097,6 +4097,46 @@ mod w16_charge_pref_tests{
             }
             assert_eq!(idle_dim_deadline_note(None, Ac, lang), None);
             assert_eq!(idle_dim_deadline_note(None, Battery, lang), None);
+        }
+    }
+
+    #[test]
+    fn w53_idle_sleep_priority_does_not_undo_an_earlier_dim_on_another_source() {
+        use crate::bigpicture::system::display_ergonomics::{IdlePowerAction as A, IdlePowerState};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        for on_ac in [false, true] {
+            for dim in [10, 15] {
+                let mut policy = PowerSleepPolicy {
+                    ac_dim_mins: 5, ac_sleep_mins: 30,
+                    battery_dim_mins: 5, battery_sleep_mins: 30,
+                    ..Default::default()
+                };
+                if on_ac {
+                    policy.ac_dim_mins = dim;
+                    policy.ac_sleep_mins = 10;
+                } else {
+                    policy.battery_dim_mins = dim;
+                    policy.battery_sleep_mins = 10;
+                }
+                let tick = |state: &mut IdlePowerState, secs, ac, raw| {
+                    state.tick(start + Duration::from_secs(secs), policy, ac, false, Some(raw), 4095)
+                };
+                let mut steady = IdlePowerState::new(start);
+                assert_eq!(tick(&mut steady, 300, on_ac, 2048), A::None);
+                assert_eq!(tick(&mut steady, 600, on_ac, 2048), A::TriggerAutoSleep);
+
+                let mut switched = IdlePowerState::new(start);
+                assert_eq!(tick(&mut switched, 300, !on_ac, 2048), A::DimBacklight { target_raw: 41 });
+                assert_eq!(tick(&mut switched, 301, !on_ac, 41), A::None);
+                let mut early = switched;
+                assert_eq!(tick(&mut early, 599, on_ac, 41), A::RestoreBacklight { target_raw: 2048 });
+                // At the deadline the other source has already dimmed the screen.
+                // Sleep wins this tick; the prior dim was real and no restore ran.
+                assert_eq!(tick(&mut switched, 600, on_ac, 41), A::TriggerAutoSleep);
+                assert_eq!(tick(&mut switched, 601, on_ac, 41), A::None);
+            }
         }
     }
 
