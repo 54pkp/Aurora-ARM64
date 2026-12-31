@@ -14855,9 +14855,8 @@ impl BigPicture {
             pane:view,pixels_per_point:ctx.pixels_per_point(),layer:ui.layer_id(),
         });
         self.top_level_motion.observe(top_scope,self.page_focus_epoch,ctx.cumulative_frame_nr(),top_elapsed);
-        let (top_exit,top_enter)=if self.top_level_motion.sliding {
-            top_level_poses(top_elapsed)
-        } else {(None,TopLevelPose::SETTLED)};
+        let top_enter = if self.top_level_motion.sliding { top_level_poses(top_elapsed).1 }
+            else { TopLevelPose::SETTLED };
         // The first animated frame can begin after input navigation. Even
         // if a widget's own handler checks raw focus, there is no live press
         // or shortcut behind a translated/transparent page. Disable the
@@ -15015,21 +15014,9 @@ impl BigPicture {
             .then(||self.detail_reader_scope(&ctx,f.app)).flatten();
         focus::reader::begin_detail_selection(&ctx,detail_scope);
         let motion_layer=content.layer_id();
-        let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
-            let list=g.entry(motion_layer);
-            let start=list.next_idx();
-            if let Some(pose)=top_exit {
-                for saved in &self.top_level_motion.outgoing {
-                    let mut entry=saved.clone();
-                    top_level_pose_shape(&mut entry,screen,pose);
-                    if entry.clip_rect.is_positive() && !matches!(entry.shape,egui::Shape::Noop) {
-                        let idx=list.add(entry.clip_rect,entry.shape);
-                        list.mutate_shape(idx,|item|item.transform_after_tessellation=entry.transform_after_tessellation);
-                    }
-                }
-            }
-            (start,list.next_idx())
-        }));
+        let top_paint = self.top_level_motion.scope.is_some().then(|| {
+            self.top_level_motion.begin_paint(&ctx, motion_layer, screen, top_elapsed)
+        });
         if qa_state::downloads_frame_enabled() {
             let visible_body = steam_skin && !overlay_blocks_bg && !top_block_body
                 && content.is_enabled() && content.is_visible() && content.is_rect_visible(page_view)
@@ -15134,42 +15121,19 @@ impl BigPicture {
             self.focus.pause_frame();
         }
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
-        if let Some((start,live))=top_paint {
+        if let Some(paint) = top_paint {
             let (boundary, blocked) = steam_ui::content_transition::tab_motion_boundary(&ctx);
             let current_domain = self.top_level_motion.scope.is_some_and(|scope|
                 scope.login_epoch == f.app.state.launch_epoch
                     && scope.owner == (f.app.state.steam_id, f.app.state.phase == client::state::Phase::LoggedIn)
                     && scope.text_pct == steam_ui::settings_paint::native_text_scale_pct(&ctx)
                     && scope.viewport == ctx.viewport_id() && scope.boundary == boundary && !blocked);
-            if !current_domain || overlay_blocks_bg || !self.active || self.launch_dialog
-                || settings::quick_chat_host::private_surface(self,&ctx)
-                || !self.page_focus_frame_current(&painted_page,painted_focus_epoch) {
-                // A draw-time navigation or new cover retires old visuals.
-                ctx.graphics_mut(|g| {
-                    let list=g.entry(motion_layer);
-                    for i in start.0..live.0 {
-                        list.mutate_shape(egui::layers::ShapeIdx(i),|s|s.shape=egui::Shape::Noop);
-                    }
-                });
-                self.top_level_motion=TopLevelMotion::default();
-            } else {
-                self.top_level_motion.painted=ctx.graphics_mut(|g| {
-                    let list=g.entry(motion_layer);
-                    let end=list.next_idx().0;
-                    if top_enter!=TopLevelPose::SETTLED {
-                        for i in live.0..end {
-                            list.mutate_shape(egui::layers::ShapeIdx(i),|s|top_level_pose_shape(s,screen,top_enter));
-                        }
-                    }
-                    capture_top_level_paint(list.all_entries(), start.0, live.0, end, top_enter)
-                });
-                self.top_level_motion.painted_frame = Some(root_frame);
-                if ctx.will_discard() {
-                    self.top_level_motion.painted.clear();
-                }
-                if let Some(delay) = top_level_repaint_delay(self.top_level_motion.sliding, top_elapsed) {
-                    ctx.request_repaint_after(delay);
-                }
+            let may_present = current_domain && !overlay_blocks_bg && self.active && !self.launch_dialog
+                && !settings::quick_chat_host::private_surface(self,&ctx)
+                && self.page_focus_frame_current(&painted_page,painted_focus_epoch);
+            self.top_level_motion.finish_paint(&ctx, motion_layer, screen, paint, root_frame, may_present);
+            if let Some(delay) = top_level_repaint_delay(self.top_level_motion.sliding, top_elapsed) {
+                ctx.request_repaint_after(delay);
             }
         }
         if self.pin_controller.as_ref().map(|c| c.policy()) != pin_policy_before {
@@ -16823,7 +16787,47 @@ fn top_level_poses(elapsed: f64) -> (Option<TopLevelPose>, TopLevelPose) {
     (None, TopLevelPose { scale: 0.95 + 0.05 * p, alpha: p })
 }
 
+// Root snapshots are paint records, not owners. Never retain a TextureHandle:
+// forgetting the last artwork reference must invalidate the entire old range.
+type RootTextureManager = egui::epaint::mutex::RwLock<egui::epaint::TextureManager>;
+
+fn root_texture_live(textures: &egui::epaint::TextureManager, id: egui::TextureId) -> bool {
+    matches!(id, egui::TextureId::Managed(_))
+        && textures.meta(id).is_some_and(|meta| meta.size[0] != 0 && meta.size[1] != 0)
+}
+
+fn root_shape_textures(shape: &egui::Shape, ids: &mut std::collections::BTreeSet<egui::TextureId>) {
+    match shape {
+        egui::Shape::Vec(v) => v.iter().for_each(|s| root_shape_textures(s, ids)),
+        egui::Shape::Noop | egui::Shape::Callback(_) => {}
+        _ => { ids.insert(shape.texture_id()); } // includes rect brushes and the real text atlas
+    }
+}
+
+fn root_shape_replayable(shape: &egui::Shape, textures: &egui::epaint::TextureManager) -> bool {
+    use egui::{Shape, TextureId};
+    let live = |id| root_texture_live(textures, id);
+    match shape {
+        Shape::Noop => true,
+        Shape::Callback(_) => false,
+        Shape::Vec(items) => items.len() <= 64 && items.iter().all(|s| root_shape_replayable(s, textures)),
+        Shape::Mesh(mesh) => live(mesh.texture_id) && mesh.indices.len() % 3 == 0 && mesh.is_valid()
+            && mesh.vertices.iter().all(|v| v.pos.is_finite() && v.uv.is_finite()),
+        // The glyph UVs are atlas pixel coordinates; tessellation normalizes them.
+        Shape::Text(text) => live(TextureId::default()) && text.pos.is_finite()
+            && text.angle.is_finite() && text.opacity_factor.is_finite(),
+        Shape::Rect(r) => r.brush.as_ref().map_or_else(|| live(TextureId::default()), |brush| {
+            // UVs may flip, repeat or sample a single texel. Only the
+            // destination needs two positive axes; both mappings must be finite.
+            live(brush.fill_texture_id) && r.rect.is_finite() && r.rect.is_positive()
+                && r.rect.size().is_finite() && brush.uv.is_finite() && brush.uv.size().is_finite()
+        }),
+        _ => live(TextureId::default()),
+    }
+}
+
 fn capture_top_level_paint<'a>(
+    textures: &egui::epaint::TextureManager,
     entries: impl Iterator<Item = &'a egui::epaint::ClippedShape>,
     start: usize,
     live: usize,
@@ -16838,10 +16842,17 @@ fn capture_top_level_paint<'a>(
     if len > TOP_LEVEL_PAINT_MAX_SHAPES {
         return Vec::new();
     }
-    entries.skip(start).take(len)
-        .filter(|s| s.clip_rect.is_positive() && !matches!(s.shape, egui::Shape::Noop)
-            && steam_ui::modals::zoo::native_shape_can_animate(&s.shape))
-        .cloned().collect()
+    let mut picture = Vec::new();
+    for entry in entries.skip(start).take(len) {
+        if !entry.clip_rect.is_positive() || matches!(entry.shape, egui::Shape::Noop) {
+            continue;
+        }
+        if !root_shape_replayable(&entry.shape, textures) {
+            return Vec::new(); // never construct a partial picture by filtering bad siblings
+        }
+        picture.push(entry.clone());
+    }
+    picture
 }
 
 #[derive(Clone,Copy,PartialEq)]
@@ -17195,27 +17206,32 @@ fn m34p_top_level_wheel_retires_real_egui_remainder_before_first_fresh_packet() 
         "missing End cannot disable a later independent gesture");
 }
 
+// Reuse the existing isolated demo lane, including its child-only stack.
+// No real game, account, network, device or user directories are involved.
+#[cfg(test)]
+fn isolated_root_paint_fixture(child_flag: &str, name: &str, success: &str) -> bool {
+    if std::env::var_os(child_flag).is_some() { return true; }
+    let home = tempfile::tempdir().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::{name}");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &test, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+        .env(child_flag, "1").env("AURORA_WAYLAND_PROBE", "1").env("AURORA_ISOLATED_PROBE", "1")
+        .env("RUST_MIN_STACK", "8388608");
+    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { child.env(key, home.path()); }
+    let out = child.output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(success), "{out:?}");
+    false
+}
+
 #[test]
 fn m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner() {
     use egui::{Event, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase as Phase};
     use system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
-    // Isolated demo subprocess as in the adjacent real painter fixtures.
-    const CHILD: &str = "AURORA_M34P_MT01_RETURN_CHILD";
     const DONE: &str = "M34P_MT01_RETURN_OK";
-    if std::env::var_os(CHILD).is_none() {
-        let home = tempfile::tempdir().unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let test = format!("{module}::m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", &test, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
-            .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("AURORA_ISOLATED_PROBE", "1")
-            .env("RUST_MIN_STACK", "8388608");
-        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { child.env(key, home.path()); }
-        let out = child.output().unwrap();
-        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
-        return;
-    }
+    if !isolated_root_paint_fixture("AURORA_M34P_MT01_RETURN_CHILD",
+        "m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner", DONE) { return; }
     let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
     store::disable_for_preview().unwrap();
     const APP: AppId = 4_000_035;
@@ -17389,8 +17405,20 @@ fn disable_top_level_ui(ui: &mut Ui) {
     ui.set_opacity(opacity);
 }
 
+struct RootPaintRange {
+    first: usize,
+    live: usize,
+    enter: TopLevelPose,
+}
+
 #[derive(Default)]
 struct TopLevelMotion {
+    // Numeric Managed IDs are local to their manager. Weak identity does not
+    // keep the previous Context, its loaders or the artwork alive.
+    texture_manager: Option<std::sync::Weak<RootTextureManager>>,
+    // Release the large exit shapes at their usual boundary. IDs alone keep
+    // the live-entry tail cancellable even if its first sample skips the exit.
+    departing_ids: std::collections::BTreeSet<egui::TextureId>,
     scope: Option<TopLevelScope>,
     epoch: u64,
     frame: u64,
@@ -17401,6 +17429,85 @@ struct TopLevelMotion {
     sliding: bool,
 }
 impl TopLevelMotion {
+    fn retire_picture(&mut self) {
+        self.departing_ids.clear();
+        self.outgoing.clear();
+        self.painted.clear();
+        self.painted_frame = None;
+        self.sliding = false;
+    }
+
+    fn begin_paint(&mut self, ctx: &egui::Context, layer: egui::LayerId, screen: Rect, elapsed: f64) -> RootPaintRange {
+        let manager = ctx.tex_manager(); // never call a Context getter from graphics_mut
+        let source = std::sync::Arc::downgrade(&manager);
+        if self.texture_manager.as_ref().is_some_and(|old| !old.ptr_eq(&source)) {
+            self.retire_picture();
+        }
+        self.texture_manager = Some(source);
+        ctx.graphics_mut(|graphics| {
+            let textures = manager.read();
+            if !self.departing_ids.iter().all(|id| root_texture_live(&textures, *id))
+                || !self.outgoing.iter().all(|s| root_shape_replayable(&s.shape, &textures))
+            {
+                self.retire_picture();
+            }
+            let (exit, enter) = if self.sliding { top_level_poses(elapsed) } else { (None, TopLevelPose::SETTLED) };
+            let list = graphics.entry(layer);
+            let first = list.next_idx().0;
+            if let Some(pose) = exit {
+                for saved in &self.outgoing {
+                    let mut entry = saved.clone();
+                    top_level_pose_shape(&mut entry, screen, pose);
+                    if entry.clip_rect.is_positive() && !matches!(entry.shape, egui::Shape::Noop) {
+                        let idx = list.add(entry.clip_rect, entry.shape);
+                        list.mutate_shape(idx, |s| s.transform_after_tessellation = entry.transform_after_tessellation);
+                    }
+                }
+            }
+            RootPaintRange { first, live: list.next_idx().0, enter }
+        })
+    }
+
+    fn finish_paint(&mut self, ctx: &egui::Context, layer: egui::LayerId, screen: Rect, range: RootPaintRange,
+        frame: u64, may_present: bool) {
+        let manager = ctx.tex_manager();
+        let discarded = ctx.will_discard();
+        ctx.graphics_mut(|graphics| {
+            let textures = manager.read();
+            let list = graphics.entry(layer);
+            let RootPaintRange { first, live, mut enter } = range;
+            let end = list.next_idx().0;
+            // screens::draw has already run once. Its loader may just have
+            // forgotten the last owner, even though the renderer frees after
+            // this frame. Do not transform the live page until validation.
+            let safe = may_present && (!self.sliding || (
+                self.departing_ids.iter().all(|id| root_texture_live(&textures, *id))
+                && list.all_entries().skip(live).all(|e|
+                    !e.clip_rect.is_positive() || root_shape_replayable(&e.shape, &textures))
+            ));
+            if !safe {
+                for i in first..live {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.shape = egui::Shape::Noop);
+                }
+                self.retire_picture();
+                if !may_present {
+                    *self = Self::default();
+                    return;
+                }
+                enter = TopLevelPose::SETTLED;
+            }
+            if enter != TopLevelPose::SETTLED {
+                for i in live..end {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |s| top_level_pose_shape(s, screen, enter));
+                }
+            }
+            self.painted = if discarded { Vec::new() } else {
+                capture_top_level_paint(&textures, list.all_entries(), if safe { first } else { live }, live, end, enter)
+            };
+            self.painted_frame = Some(frame);
+        });
+    }
+
     fn input_unsettled(&self, epoch: u64, elapsed: f64, can_start: bool) -> bool {
         // Sliding means the last visible paint was not settled. Do not
         // infer that it changed just because the clock crossed its deadline.
@@ -17423,10 +17530,13 @@ impl TopLevelMotion {
         if self.epoch!=epoch {
             self.epoch=epoch;
             self.outgoing=std::mem::take(&mut self.painted);
+            self.departing_ids.clear();
+            for entry in &self.outgoing { root_shape_textures(&entry.shape, &mut self.departing_ids); }
             self.sliding=!self.outgoing.is_empty();
         }
         if !top_level_active(elapsed) {
             self.sliding=false;
+            self.departing_ids.clear();
             self.outgoing.clear();
         } else if elapsed >= TOP_LEVEL_EXIT_SECS {
             self.outgoing.clear();
@@ -17882,7 +17992,12 @@ fn w120_top_level_mt01_hidden_enter_does_not_evict_visible_outgoing_on_retarget(
         .collect::<Vec<_>>();
     let mut motion = TopLevelMotion::default();
     motion.observe(Some(scope), 1, 1, 0.1);
-    motion.painted = capture_top_level_paint(entries.iter(), 1, 2, entries.len(), enter);
+    let ctx = egui::Context::default();
+    let mut frames = crate::test_textures::FrameTextures::default();
+    let mut warm = ctx.run_ui(Default::default(), |ui| { ui.label("live atlas"); });
+    frames.finish(&mut warm);
+    let mgr = ctx.tex_manager();
+    motion.painted = capture_top_level_paint(&mgr.read(), entries.iter(), 1, 2, entries.len(), enter);
     assert_eq!(motion.painted.len(), 1);
     assert_eq!(motion.painted[0].clip_rect, outgoing.clip_rect);
     assert_eq!(motion.painted[0].transform_after_tessellation, outgoing.transform_after_tessellation);
@@ -17895,8 +18010,281 @@ fn w120_top_level_mt01_hidden_enter_does_not_evict_visible_outgoing_on_retarget(
     // retained even during an eligible, unoccluded settled frame.
     let oversized = std::iter::repeat_n(&shape, TOP_LEVEL_PAINT_MAX_SHAPES + 1);
     assert!(capture_top_level_paint(
-        oversized, 0, 0, TOP_LEVEL_PAINT_MAX_SHAPES + 1, TopLevelPose::SETTLED,
+        &mgr.read(), oversized, 0, 0, TOP_LEVEL_PAINT_MAX_SHAPES + 1, TopLevelPose::SETTLED,
     ).is_empty());
+}
+
+
+
+#[test]
+fn m36h_root_library_detail_back_retires_real_cover_before_exit_and_during_draw() {
+    use egui::{TextureHandle, TextureId, epaint::Primitive, load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll}};
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    const APP: AppId = 4_000_036;
+    const DONE: &str = "M36H_ROOT_TEXTURE_OK";
+    if !isolated_root_paint_fixture("AURORA_M36H_ROOT_TEXTURE_CHILD",
+        "m36h_root_library_detail_back_retires_real_cover_before_exit_and_during_draw", DONE) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    struct FixtureArt {
+        cover_uri: String,
+        hero_uris: Vec<String>,
+        cover: Mutex<Option<TextureHandle>>,
+        hero: SizedTexture,
+        retire_in_hero: AtomicBool,
+        dropped_in_hero: AtomicBool,
+    }
+    impl TextureLoader for FixtureArt {
+        fn id(&self) -> &str { "m36h-root-offline-only" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+            let raw = w::parse_sized(uri).map_or(uri, |(s, ..)| s);
+            if raw == self.cover_uri {
+                if let Some(handle) = self.cover.lock().unwrap().as_ref() {
+                    return Ok(TexturePoll::Ready { texture: SizedTexture::from_handle(handle) });
+                }
+            } else if self.hero_uris.iter().any(|s| s == raw) {
+                if self.retire_in_hero.swap(false, Ordering::SeqCst) {
+                    let retired = self.cover.lock().unwrap().take().is_some();
+                    self.dropped_in_hero.store(retired, Ordering::SeqCst);
+                }
+                return Ok(TexturePoll::Ready { texture: self.hero });
+            }
+            // Terminal offline answer, not a fall-through to the network or disk loaders.
+            Err(LoadError::Loading("missing synthetic art".into()))
+        }
+        fn forget(&self, uri: &str) { if uri == self.cover_uri { self.cover.lock().unwrap().take(); } }
+        fn forget_all(&self) { self.cover.lock().unwrap().take(); }
+        fn byte_size(&self) -> usize { 0 }
+    }
+    fn has_id(s: &egui::Shape, id: TextureId) -> bool {
+        match s { egui::Shape::Vec(v) => v.iter().any(|s| has_id(s, id)), _ => s.texture_id() == id }
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum DropAt { Before, Between, Inside }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Check { Warm, Library, Exit, Snap, NoOld }
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 761.0));
+    for phase in [DropAt::Before, DropAt::Between, DropAt::Inside] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.registry = extensions::Registry::default();
+        app.prefs.ui_nav_sounds = false;
+        app.state = client::State::default();
+        app.state.apps = Some([(APP, model::OwnedApp { app_id: APP, name: "Synthetic root return".into(),
+            kind: "game".into(), ..Default::default() })].into_iter().collect());
+        let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
+        bp.surface = PictureSurface::Launcher;
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.steam_library_tab = steam_ui::library::LibraryTab::AllGames;
+        bp.settings.publish_view_scale_config(system::accessibility::AccessibilityConfig {
+            reduced_motion: false, ..Default::default()
+        });
+        let options = egui::TextureOptions::LINEAR;
+        let cover_pixels = egui::ColorImage::filled([4, 6], Color32::GREEN);
+        let cover = ctx.load_texture("synthetic root library cover", cover_pixels.clone(), options);
+        let cover_id = cover.id();
+        let hero = ctx.load_texture("synthetic root Details hero", egui::ColorImage::filled([8, 3], Color32::BLUE), options);
+        let hero_id = hero.id();
+        let cover_uri = model::art::capsule(APP);
+        let mut hero_uris = model::art::hero_candidates(APP, "english");
+        hero_uris.extend([model::art::hero(APP), model::art::hero_for_locale(APP, "english")]);
+        let fixture = Arc::new(FixtureArt { cover_uri: cover_uri.clone(), hero_uris,
+            cover: Mutex::new(Some(cover)), hero: SizedTexture::from_handle(&hero),
+            retire_in_hero: AtomicBool::new(false), dropped_in_hero: AtomicBool::new(false) });
+        ctx.add_texture_loader(fixture.clone());
+        let mut draw = |bp: &mut BigPicture, at, check, presses: Vec<Press>, events| {
+            bp.queued.extend(presses);
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), focused: true,
+                events, ..Default::default() }, |ui| bp.frame(&mut app, ui, &mut actions));
+            textures.with_frame(&mut out, |frame, out| {
+                let cover_shape = out.shapes.iter().any(|c| has_id(&c.shape, cover_id) && c.clip_rect.is_positive());
+                let primitives = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                let has_mesh = |id| primitives.iter().any(|p| p.clip_rect.is_positive()
+                    && matches!(&p.primitive, Primitive::Mesh(m) if m.texture_id == id && !m.indices.is_empty()));
+                if check == Check::Warm {
+                    assert!(out.textures_delta.set.contains_key(&cover_id));
+                }
+                if matches!(check, Check::Library | Check::Exit) {
+                    assert!(cover_shape && has_mesh(cover_id), "actual Library card or its replay");
+                    assert_eq!(frame.image(cover_id), Some(&cover_pixels));
+                    assert_eq!(frame.options(cover_id), Some(options));
+                    if check == Check::Exit { assert!(bp.top_level_motion.sliding); }
+                } else if check != Check::Warm {
+                    assert!(!cover_shape && !has_mesh(cover_id), "no retired cover in shape or renderer command");
+                    if check == Check::Snap {
+                        assert!(out.textures_delta.free.contains(&cover_id) && frame.image(cover_id).is_some());
+                        assert!(out.shapes.iter().any(|c| has_id(&c.shape, hero_id)
+                            && c.transform_after_tessellation == egui::emath::TSTransform::IDENTITY));
+                        assert!(has_mesh(hero_id) && frame.image(hero_id).is_some(), "settled live Details ink");
+                        assert!(!bp.top_level_motion.sliding && bp.top_level_motion.outgoing.is_empty());
+                        assert!(bp.top_level_motion.painted.iter().all(|s| !has_id(&s.shape,cover_id)));
+                    }
+                }
+            });
+            if matches!(check, Check::Snap | Check::NoOld) { assert!(textures.image(cover_id).is_none()); }
+        };
+        draw(&mut bp, 1.0, Check::Warm, vec![], vec![]);
+        draw(&mut bp, 1.1, Check::Library, vec![], vec![]);
+        assert!(bp.top_level_motion.painted.iter().any(|c| has_id(&c.shape, cover_id)));
+        if phase == DropAt::Before { ctx.forget_image(&cover_uri); }
+        bp.open(Page::Game(APP), 2.0);
+        if phase == DropAt::Inside { fixture.retire_in_hero.store(true, Ordering::SeqCst); }
+        if phase == DropAt::Between {
+            draw(&mut bp, 2.03, Check::Exit, vec![], vec![]);
+            ctx.forget_image(&cover_uri);
+        }
+        draw(&mut bp, 2.06, Check::Snap, vec![], vec![]);
+        assert_eq!(fixture.dropped_in_hero.load(Ordering::SeqCst), phase == DropAt::Inside);
+        assert_eq!(bp.page(), Page::Game(APP));
+        draw(&mut bp, 2.1, Check::NoOld, vec![Press::B, Press::A], vec![]);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library), "retarget cannot replay retired art or activate restored card");
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+            pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        draw(&mut bp, 2.12, Check::NoOld, vec![], vec![enter(true)]);
+        draw(&mut bp, 3.01, Check::NoOld, vec![], vec![enter(false)]);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library), "release from moving picture is not a new confirm");
+        draw(&mut bp, 3.05, Check::NoOld, vec![Press::B], vec![]);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home), "first independent Back works");
+    }
+    println!("{DONE}");
+}
+
+#[test]
+fn m36h_root_capture_rejects_the_whole_mixed_batch_and_checks_text_atlas() {
+    use egui::{Shape, TextureId, epaint::{ClippedShape, RectShape}};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let image = egui::ColorImage::filled([2, 3], Color32::GREEN);
+    let art = ctx.load_texture("synthetic root mesh", image.clone(), egui::TextureOptions::NEAREST);
+    let id = art.id();
+    let mut warm = ctx.run_ui(Default::default(), |ui| { ui.label("atlas witness"); });
+    let text = textures.with_frame(&mut warm, |frame, out| {
+        assert_eq!(frame.image(id), Some(&image));
+        assert_eq!(frame.options(id), Some(egui::TextureOptions::NEAREST));
+        out.shapes.iter().find(|c| matches!(c.shape, Shape::Text(_))).expect("real text galley").shape.clone()
+    });
+    let r = Rect::from_min_size(pos2(2.0, 3.0), vec2(21.0, 29.0));
+    // Finite, reversed/outside UVs are legal for clamped or repeating art.
+    let uv = Rect::from_min_max(pos2(1.25, 0.75), pos2(-0.25, 0.75));
+    let brush = |id, rect, uv| Shape::Rect(RectShape::filled(rect, 0, Color32::WHITE).with_texture(id, uv));
+    let mesh = |id| Shape::image(id, r, uv, Color32::WHITE);
+    let valid = Shape::Vec(vec![text.clone(), Shape::Vec(vec![mesh(id), brush(id, r, uv)])]);
+    let manager = ctx.tex_manager();
+    let capture = |shapes: Vec<Shape>| {
+        let batch = shapes.into_iter().map(|s| ClippedShape::new(r, s)).collect::<Vec<_>>();
+        capture_top_level_paint(&manager.read(), batch.iter(), 0, 0, batch.len(), TopLevelPose::SETTLED)
+    };
+    assert_eq!(capture(vec![valid.clone()]).len(), 1);
+    assert!(!root_shape_replayable(&text, &egui::epaint::TextureManager::default()), "missing atlas");
+    let user = TextureId::User(17);
+    let malformed = Rect::from_min_max(pos2(0.0, 0.0), pos2(f32::NAN, 1.0));
+    let mut broken_mesh = egui::Mesh::with_texture(id);
+    broken_mesh.indices = vec![0, 1, 2];
+    for bad in [
+        brush(user, r, uv), mesh(user), brush(id, r, malformed), brush(id, Rect::ZERO, uv),
+        Shape::Mesh(std::sync::Arc::new(broken_mesh)),
+        Shape::Callback(egui::PaintCallback { rect: r, callback: std::sync::Arc::new(()) }),
+    ] {
+        assert!(capture(vec![text.clone(), Shape::Vec(vec![valid.clone(), bad])]).is_empty());
+    }
+    drop(art);
+    assert!(capture(vec![text, valid]).is_empty(), "last owner invalidates all siblings");
+    let mut retired = ctx.run_ui(Default::default(), |_| {});
+    textures.with_frame(&mut retired, |frame, out| {
+        assert!(out.textures_delta.free.contains(&id));
+        assert_eq!(frame.image(id), Some(&image), "free takes effect after drawing");
+    });
+    assert!(textures.image(id).is_none());
+}
+
+#[test]
+fn m36h_root_nested_mesh_and_brush_preserve_clip_alpha_until_last_owner_drops() {
+    use egui::{Shape, TextureId, epaint::{Primitive, RectShape}};
+    for release_elapsed in [0.12, 0.25] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let image = egui::ColorImage::filled([2, 3], Color32::RED);
+        let mut handle = Some(ctx.load_texture("synthetic root picture", image.clone(), egui::TextureOptions::NEAREST));
+        let id = handle.as_ref().unwrap().id();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let clip = screen.shrink(19.0);
+        let card = Rect::from_min_size(pos2(90.0, 90.0), vec2(32.0, 50.0));
+        let uv = Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75));
+        let mut motion = TopLevelMotion::default();
+        let live_color = Color32::from_rgb(23, 166, 127);
+        for (tick, epoch, elapsed, old_page, release) in [
+            (1.0, 1, 1.0, true, false), (1.1, 1, 1.1, true, false),
+            (2.1, 2, 0.1, false, false), (2.0+release_elapsed, 2, release_elapsed, false, true),
+            (2.02+release_elapsed, 3, 0.0, false, false), (3.0, 3, 1.0, false, false),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(tick), ..Default::default() }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                let layer = ui.layer_id();
+                let scope = TopLevelScope { owner: (1,true), login_epoch: 1, text_pct: 100, viewport: egui::ViewportId::ROOT,
+                    boundary: Default::default(), pane: screen, pixels_per_point: 1.0, layer };
+                motion.observe(Some(scope), epoch, frame, elapsed);
+                let range = motion.begin_paint(&ctx, layer, screen, elapsed);
+                let painter = ui.painter().with_clip_rect(clip);
+                if old_page {
+                    painter.add(Shape::Vec(vec![Shape::Vec(vec![
+                        Shape::Rect(RectShape::filled(card, 0, Color32::WHITE).with_texture(id, uv)),
+                        Shape::image(id, card.translate(vec2(54.0, 0.0)), uv, Color32::WHITE),
+                    ])]));
+                } else {
+                    painter.rect_filled(card, 0, live_color);
+                }
+                if release { drop(handle.take()); }
+                motion.finish_paint(&ctx, layer, screen, range, frame, true);
+            });
+            textures.with_frame(&mut out, |frame, out| {
+                let primitives = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                let selected: Vec<_> = primitives.iter().filter_map(|p| match &p.primitive {
+                    Primitive::Mesh(m) if m.texture_id == id => Some((p.clip_rect, m)),
+                    _ => None,
+                }).collect();
+                if old_page || (epoch == 2 && !release) {
+                    assert_eq!(frame.image(id), Some(&image));
+                    assert_eq!(frame.options(id), Some(egui::TextureOptions::NEAREST));
+                    let pose = if old_page { TopLevelPose::SETTLED } else { top_level_poses(elapsed).0.unwrap() };
+                    let tx = egui::emath::TSTransform { scaling: pose.scale, translation: screen.center().to_vec2()*(1.0-pose.scale) };
+                    let expected_clip = tx.mul_rect(clip).intersect(screen);
+                    let expected_color = Color32::WHITE.gamma_multiply(pose.alpha);
+                    assert!(out.shapes.iter().any(|c| c.clip_rect == expected_clip
+                        && matches!(&c.shape, Shape::Vec(level) if matches!(level.as_slice(), [Shape::Vec(items)]
+                            if matches!(items.as_slice(), [Shape::Rect(b), Shape::Mesh(m)]
+                                if b.brush.as_ref().is_some_and(|b| b.fill_texture_id == id && b.uv == uv)
+                                    && b.fill == expected_color && m.texture_id == id
+                                    && m.vertices.iter().all(|v| v.color == expected_color))))));
+                    for bounds in [card, card.translate(vec2(54.0, 0.0))] {
+                        let region = tx.mul_rect(bounds).expand(1.0);
+                        assert!(selected.iter().any(|(c,m)| *c == expected_clip
+                            && m.vertices.iter().any(|v| region.contains(v.pos) && v.color == expected_color)));
+                    }
+                } else {
+                    assert!(selected.is_empty(), "no old textured primitive after free or retarget");
+                    if release {
+                        assert!(out.textures_delta.free.contains(&id));
+                        assert!(frame.image(id).is_some());
+                        assert!(!motion.sliding && motion.outgoing.is_empty());
+                        assert!(top_level_repaint_delay(motion.sliding, elapsed).is_none());
+                        assert!(out.shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r)
+                            if r.rect == card && r.fill == live_color) && c.clip_rect == clip
+                            && c.transform_after_tessellation == egui::emath::TSTransform::IDENTITY));
+                        assert!(!motion.painted.is_empty() && motion.painted.iter().all(|c| c.shape.texture_id() == TextureId::default()));
+                    }
+                }
+            });
+            if release { assert!(textures.image(id).is_none()); }
+        }
+    }
 }
 
 #[test]
