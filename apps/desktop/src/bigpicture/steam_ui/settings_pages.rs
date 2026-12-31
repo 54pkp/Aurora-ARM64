@@ -5017,9 +5017,33 @@ mod row_renderer {
         ui::install_fonts(&ctx);
         let mut textures = crate::test_textures::FrameTextures::default();
         for (width, scale, text) in [(620.0, 1.0, 1.0), (285.0, 1.42, 1.0), (285.0, 1.5, 1.5)] {
+            let labels = [("Kernel", "linux-arm64-"), ("操作系统版本", "设备更新版本")];
+            // Lay out the full fixture before choosing its aperture. At 150%
+            // the two long synthetic readbacks need a scroll extent that is
+            // not a fixed 1120-pixel second origin or a fixed 2400-pixel screen.
+            // Measure the very same production layout, then paint both
+            // naturally consecutive rows with the original strict clip test.
+            let mut measured_height = 18.0;
+            let mut measure = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 2400.0))),
+                ..Default::default()
+            }, |ui| {
+                measured_height = 18.0;
+                for (label, suffix) in labels {
+                    let value = format!("6.12.0-{}-FINAL-SUFFIX", suffix.repeat(20));
+                    let layout = SettingsPageLayout::layout_steam_system_status_fields(
+                        ui.painter(), label, &value, width, scale, true, Some(text));
+                    let following = SettingsPageLayout::layout_steam_system_status_fields(
+                        ui.painter(), "Aurora version", "0.1.0", width, scale, false, Some(text));
+                    measured_height += layout.height + following.height + 12.0 * scale;
+                }
+            });
+            textures.finish(&mut measure);
+            let viewport_height = (measured_height + 18.0).ceil();
+            assert!(viewport_height.is_finite() && viewport_height > 0.0);
             let mut evidence = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 2400.0))),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, viewport_height))),
                 ..Default::default()
             }, |ui| {
                 evidence.clear();
@@ -5028,12 +5052,12 @@ mod row_renderer {
                     p, "Kernel", "6.12.1", 620.0, 1.0, false, Some(1.0));
                 let old_short = SettingsPageLayout::layout_steam_system_status_fields(
                     p, "Kernel", "6.12.1", 620.0, 1.0, false, None);
-                for (label, suffix) in [("Kernel", "linux-arm64-"), ("操作系统版本", "设备更新版本")] {
+                let mut y = 18.0;
+                for (label, suffix) in labels {
                     let value = format!("6.12.0-{}-FINAL-SUFFIX", suffix.repeat(20));
                     let layout = SettingsPageLayout::layout_steam_system_status_fields(
                         p, label, &value, width, scale, true, Some(text));
-                    let origin = if label == "Kernel" { pos2(20.0, 18.0) } else { pos2(20.0, 1120.0) };
-                    let row = Rect::from_min_size(origin, vec2(width, layout.height));
+                    let row = Rect::from_min_size(pos2(20.0, y), vec2(width, layout.height));
                     let next = SettingsPageLayout::layout_steam_system_status_fields(
                         p, "Aurora version", "0.1.0", width, scale, false, Some(text));
                     let next_row = Rect::from_min_size(pos2(row.left(), row.bottom() + 6.0 * scale),
@@ -5043,10 +5067,13 @@ mod row_renderer {
                         short.stacked, short.height, old_short.height));
                     SettingsPageLayout::paint_steam_system_status(p, row, layout);
                     SettingsPageLayout::paint_steam_system_status(p, next_row, next);
+                    y = next_row.bottom() + 6.0 * scale;
                 }
             });
             textures.with_frame(&mut out, |_, out| {
                 assert_eq!(evidence.len(), 2);
+                assert!(evidence[0].2.bottom() < evidence[1].1.top());
+                assert!(evidence[1].2.bottom() < viewport_height);
                 for (value, row, next_row, stacked, label_h, meta, short_stacked, short_h, old_h) in &evidence {
                     let (elided, lines, height) = meta.expect("actual value galley");
                     assert!(!elided && lines > 3, "{value}");
@@ -5594,6 +5621,19 @@ mod row_renderer {
         }
     }
 
+    fn calibrated_native_field_height(label_h: f32, note_h: f32, has_note: bool,
+        control_scale: f32, gap2: bool) -> f32 {
+        let compact_css = if gap2 { 46.5 } else { 46.0 };
+        let min_h = (if has_note { 64.0 } else { compact_css } * control_scale)
+            .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+        let content_h = if has_note {
+            label_h + 3.0 * control_scale + note_h + 18.0 * control_scale
+        } else {
+            label_h + 18.0 * control_scale
+        };
+        content_h.max(min_h)
+    }
+
     fn ordinary_controller_mixed_label(
         p: &egui::Painter, label: &str, font: egui::FontId, ink: Color32, width: f32, scale: f32,
     ) -> (f32, f32, std::sync::Arc<egui::Galley>) {
@@ -5740,11 +5780,56 @@ mod row_renderer {
                     {
                         let ctx = egui::Context::default();
                         let mut textures = crate::test_textures::FrameTextures::default();
-                        let clip = Rect::from_min_size(pos2(0., 0.), vec2(1200., 1400.));
-                        let rect = Rect::from_min_size(pos2(25., 35.), vec2(width, 900.));
                         let id = Id::unique(("bp-set-row", NOTIFICATIONS,
                             notifications::NOTIFICATION_PAIR_KEYS[1][index]));
                         let channel = [Popup, Sound, WhilePlaying][index];
+                        let make_policy = |reverse: bool, master: bool| {
+                            let mut policy = NotificationPolicy::default();
+                            policy.play_popup_sounds = master;
+                            let pair = if reverse { [false, true] } else { [true, false] };
+                            for (category, on) in [ControllerConnected, ControllerDisconnected].into_iter().zip(pair) {
+                                if policy.cell_value(category, channel) != Some(on) {
+                                    assert!(policy.toggle_cell(category, channel));
+                                }
+                            }
+                            assert_eq!(policy.controller_connection_cell(channel), pair);
+                            policy
+                        };
+                        // The real host derives the entire field height from
+                        // its galley. Use the maximum actual measured host
+                        // height over this fixture's presentations to keep a
+                        // deliberately identical hit rectangle for the ABA.
+                        // This keeps the semantic fence test strong without
+                        // silently clipping the long disabled-reason text.
+                        let mut measured_h = 0.0f32;
+                        let mut measure = ctx.run_ui(egui::RawInput {
+                            focused: true,
+                            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1200., 1400.))),
+                            ..Default::default()
+                        }, |ui| {
+                            measured_h = 0.0;
+                            for reverse in [false, true] {
+                                for master in [false, true] {
+                                    let policy = make_policy(reverse, master);
+                                    for readable in [false, true] {
+                                        let (label, _) = notifications::ordinary_controller_mixed_fixture(
+                                            &policy, readable, paired, notifications::ControllerMixedColumn::ALL[index]);
+                                        for text_scale in [scale, scale + 0.25] {
+                                            let (_, _, galley) = ordinary_controller_mixed_label(
+                                                ui.painter(), &label, w::font(16. * text_scale),
+                                                Color32::WHITE, width, scale);
+                                            measured_h = measured_h.max(calibrated_native_field_height(
+                                                galley.size().y, 0.0, false, scale, false));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        textures.finish(&mut measure);
+                        assert!(measured_h.is_finite() && measured_h > 0.0);
+                        let rect = Rect::from_min_size(pos2(25., 35.), vec2(width, measured_h));
+                        let clip = Rect::from_min_size(pos2(0., 0.), vec2(1200., (rect.bottom() + 35.).max(1400.)));
+                        assert!(clip.contains_rect(rect));
                         let point = rect.center();
                         assert_eq!(settings_paint::notification_matrix_geometry(rect, scale).is_some(), paired);
                         let edge = |pressed| egui::Event::PointerButton { pos: point, pressed,
@@ -5754,14 +5839,8 @@ mod row_renderer {
                         let mut receipts = Vec::new();
                         let mut step = |events: Vec<egui::Event>, press, reverse, master, readable,
                             active, visit: u64, text_scale: f32| {
-                            let mut policy = NotificationPolicy::default();
-                            policy.play_popup_sounds = master;
+                            let policy = make_policy(reverse, master);
                             let pair = if reverse { [false, true] } else { [true, false] };
-                            for (category, on) in [ControllerConnected, ControllerDisconnected].into_iter().zip(pair) {
-                                if policy.cell_value(category, channel) != Some(on) {
-                                    assert!(policy.toggle_cell(category, channel));
-                                }
-                            }
                             assert_eq!(policy.controller_connection_cell(channel), pair);
                             let before = policy.clone();
                             let (label, face) = notifications::ordinary_controller_mixed_fixture(
@@ -5783,6 +5862,8 @@ mod row_renderer {
                                 let (_, _, galley) = ordinary_controller_mixed_label(
                                     ui.painter(), &label, w::font(16. * text_scale), Color32::WHITE, width, scale);
                                 assert!(galley.size().x.is_finite() && galley.size().y < rect.height());
+                                assert!(calibrated_native_field_height(galley.size().y, 0.0, false, scale, false)
+                                    <= rect.height());
                                 let (enabled, hit, activation) = controller_mixed_notice_hit(
                                     ui, &mut focus, &body, id, rect, clip, (scale, text_scale),
                                     Some((Id::unique(("synthetic-live-owner", visit)), face)));
@@ -5940,15 +6021,7 @@ mod row_renderer {
                     // described/standard controls and 46/46.5 CSS px (65.3/66.0px @ 1.42) for compact rows.
                     // SteamOS `.Field` uses ~9 CSS px vertical inset + 3 CSS px label-note gap so
                     // single-line described cards stay locked to exact 64 CSS px while multi-line notes expand.
-                    let compact_css = if gap2 { 46.5 } else { 46.0 };
-                    let min_h = (if has_note { 64.0 } else { compact_css } * control_scale)
-                        .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                    let content_h: f32 = if has_note {
-                        label_h + 3.0 * control_scale + note_h + 18.0 * control_scale
-                    } else {
-                        label_h + 18.0 * control_scale
-                    };
-                    content_h.max(min_h)
+                    calibrated_native_field_height(label_h, note_h, has_note, control_scale, gap2)
                 } else if let Some(style) = gap_style {
                     let min = if has_note { 122.0 } else { 87.0 } * style.unit;
                     steam_field_height(label_h, note_h, has_note, s).max(min)
