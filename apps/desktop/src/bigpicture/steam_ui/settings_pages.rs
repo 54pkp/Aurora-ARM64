@@ -91,6 +91,126 @@ fn startup_movie_return_target(pending: StartupMovieReturn, scope: Option<Startu
     Some(if duplicate_retry { None } else { retry })
 }
 
+// Only opaque, scope-bound row ids from OwnedRow::key. Cache and selection
+// use the same resource/art witness; Preview has its own distinct identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MovieFocusRow {
+    id: egui::Id,
+    selection: egui::Id,
+    cache: bool,
+}
+fn movie_focus_rows(rows: &[Row]) -> Vec<MovieFocusRow> {
+    rows.iter().filter_map(|row| {
+        let Row::Button { key, .. } = row else { return None; };
+        let (stamp, suffix) = key.strip_prefix("startup-movie-")?.split_once('-')?;
+        if stamp.len() != 16 || !stamp.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let (verb, movie) = suffix.rsplit_once('-')?;
+        let item: u64 = movie.parse().ok()?;
+        if item == 0 || item.to_string() != movie { return None; }
+        let cache = matches!(verb, "cache-download" | "cache-cancel" | "cache-retry");
+        if !cache && verb != "select" { return None; }
+        let selection = format!("startup-movie-{stamp}-select-{movie}");
+        let id = |key: &str| egui::Id::unique(("bp-set-row", host::APPEARANCE, key));
+        Some(MovieFocusRow { id: id(key), selection: id(&selection), cache })
+    }).collect()
+}
+
+#[derive(Clone, Debug)]
+struct MovieFocusVisit {
+    scope: Option<StartupMovieVisit>,
+    frame: u64,
+    rows: Vec<MovieFocusRow>,
+    blocked_frame: Option<u64>,
+    held_pointer: bool,
+}
+
+// None = no cache-specific reconciliation. Some(None) = safe rail.
+// Never resolve by catalog index, title, AppID or the Preview ticket.
+fn movie_cache_target(old: &MovieFocusVisit, scope: Option<StartupMovieVisit>,
+    frame: u64, rows: &[MovieFocusRow], source: Option<egui::Id>,
+) -> Option<Option<egui::Id>> {
+    let source = source?;
+    let mut matches = old.rows.iter().filter(|row| row.cache && row.id == source);
+    let witness = matches.next()?;
+    if matches.next().is_some() || scope.is_none() || old.scope != scope
+        || frame < old.frame || frame > old.frame.saturating_add(1) {
+        return Some(None);
+    }
+    let family = |row: &&MovieFocusRow| row.selection == witness.selection;
+    let previous_select = old.rows.iter().filter(family).filter(|row| !row.cache).count();
+    let previous_cache = old.rows.iter().filter(family).filter(|row| row.cache).count();
+    let select = rows.iter().filter(family).filter(|row| !row.cache).count();
+    let mut cache = rows.iter().filter(family).filter(|row| row.cache);
+    let next = cache.next().map(|row| row.id);
+    if previous_select != 1 || previous_cache != 1 || select != 1 || cache.next().is_some() {
+        return Some(None);
+    }
+    Some(Some(next.unwrap_or(witness.selection)))
+}
+
+fn movie_focus_visit(previous: Option<&MovieFocusVisit>, scope: Option<StartupMovieVisit>,
+    frame: u64, rows: Vec<MovieFocusRow>, down: bool, released: bool,
+) -> (MovieFocusVisit, bool, bool) {
+    let changed = previous.is_some_and(|old| old.scope != scope || old.rows != rows
+        || frame < old.frame || frame > old.frame.saturating_add(1));
+    let mut held = previous.is_some_and(|old| old.held_pointer)
+        || (changed && (down || released));
+    let blocked = changed || previous.is_some_and(|old| old.blocked_frame == Some(frame))
+        || (held && (down || released));
+    if !down && !released { held = false; }
+    (MovieFocusVisit { scope, frame, rows, blocked_frame: blocked.then_some(frame),
+        held_pointer: held }, blocked, changed)
+}
+
+// Retarget before the current body sees old input. Resolve the resulting
+// real row bounds only after that body has registered its geometry.
+fn apply_movie_cache_focus(bp: &mut host::BigPicture, target: Option<egui::Id>) {
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    if let Some(id) = target {
+        bp.focus.redirect_direction(id);
+        bp.settings.last_focus = Some(id);
+    } else { host::SettingsPageLayout::focus_current_section_rail(bp); }
+}
+fn finish_movie_cache_focus(bp: &mut host::BigPicture, target: Option<egui::Id>,
+    rows: &[(egui::Id, f32, f32)]) -> Option<(egui::Id, f32, f32)> {
+    if let Some(id) = target {
+        let mut matching = rows.iter().enumerate().filter(|(_, (row, _, _))| *row == id);
+        if let Some((idx, bounds)) = matching.next() && matching.next().is_none() {
+            bp.settings.last_row_index = Some(idx);
+            return Some(*bounds);
+        }
+    }
+    host::SettingsPageLayout::focus_current_section_rail(bp);
+    None
+}
+
+fn movie_card_qa_status(card: startup_movie_cards::MovieCard,
+    source: crate::bigpicture::startup_movie::CardSourceStatus,
+) -> crate::bigpicture::paint::MovieCardQaStatus {
+    use startup_movie_cards::MovieCard as C;
+    use crate::bigpicture::startup_movie::{CardSourceStatus as S, owned_cache::CacheStatus as Cache};
+    use crate::bigpicture::paint::MovieCardQaStatus as Q;
+    match (card, source) {
+        (C::Default, _) => Q::Default,
+        (_, S::RecentFailure(_)) => Q::PlaybackFailed,
+        (C::UnavailableCached(..), _) | (C::OwnedCached(_, Cache::CachedOnly, _), S::Missing) => Q::CachedOnly,
+        (C::Unavailable(_), _) | (_, S::Missing) => Q::Unavailable,
+        (C::OwnedCached(_, cache, _), S::Unknown) => match cache {
+            Cache::CachedOnly => Q::CachedOnly,
+            Cache::Downloaded => Q::Downloaded,
+            Cache::Downloading => Q::Downloading,
+            Cache::Failed => Q::Failed,
+            Cache::NotDownloaded => Q::NotDownloaded,
+        },
+        (_, S::Unknown) => Q::Unknown,
+    }
+}
+
+fn movie_card_reader_label(title: &str, note: &str) -> String {
+    format!("{title}\n{note}")
+}
+
 // A current native Storage shortcut belongs to the actual, whole, focused
 // game-copy row, not its AppID, a previous title, or a generic footer label.
 #[derive(Clone, Debug, PartialEq)]
@@ -1578,6 +1698,45 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<&str> {
         rows.iter().filter_map(row_key).collect()
+    }
+
+    #[test]
+    fn w53_movie_cache_retarget_requires_same_visit_resource_and_unique_actual_rows() {
+        let key = |stamp: &str, verb: &str, item: u64| format!("startup-movie-{stamp}-{verb}-{item}");
+        let a = "0123456789abcdef";
+        let b = "1234567890abcdef";
+        let id = |stamp, verb, item| egui::Id::unique(("bp-set-row", host::APPEARANCE,
+            key(stamp, verb, item).as_str()));
+        let rows = |entries: &[(&str, &str, u64)]| movie_focus_rows(&entries.iter()
+            .map(|(stamp, verb, item)| button(&key(stamp, verb, *item))).collect::<Vec<_>>());
+        let scope = Some((11, 2, 8, 13));
+        let prior = rows(&[(b,"select",2),(b,"preview",2),(a,"select",1),(a,"preview",1),(a,"cache-download",1)]);
+        let (old, _, _) = movie_focus_visit(None, scope, 7, prior, false, false);
+        let target = |scope, frame, rows: &[MovieFocusRow]| movie_cache_target(&old, scope, frame, rows,
+            Some(id(a,"cache-download",1)));
+        let next = rows(&[(a,"select",1),(a,"preview",1),(a,"cache-cancel",1),(b,"select",2),(b,"preview",2)]);
+        assert_eq!(target(scope, 8, &next), Some(Some(id(a,"cache-cancel",1))));
+        let retry = rows(&[(a,"select",1),(a,"cache-retry",1),(b,"select",2)]);
+        assert_eq!(target(scope,8,&retry), Some(Some(id(a,"cache-retry",1))));
+        let complete = rows(&[(a,"select",1),(a,"preview",1),(b,"select",2),(b,"preview",2)]);
+        assert_eq!(target(scope,8,&complete), Some(Some(id(a,"select",1))));
+        assert_eq!(target(scope,8,&rows(&[(a,"unavailable",1),(b,"select",2)])), Some(None));
+        assert_eq!(target(scope,8,&rows(&[(b,"select",1),(b,"cache-cancel",1)])), Some(None));
+        assert_eq!(target(scope,8,&rows(&[(a,"select",1),(a,"cache-cancel",1),(a,"cache-retry",1)])), Some(None));
+        assert_eq!(target(scope,8,&rows(&[(a,"select",1),(a,"select",1)])), Some(None));
+        for wrong in [None, Some((12,2,8,13)), Some((11,3,8,13)), Some((11,2,9,13)), Some((11,2,8,14))] {
+            assert_eq!(target(wrong,8,&next), Some(None));
+        }
+        assert_eq!(target(scope,9,&next), Some(None));
+        assert_eq!(movie_cache_target(&old,scope,8,&next,Some(id(a,"preview",1))), None);
+        let (changed, blocked, did_change) = movie_focus_visit(Some(&old), scope, 8, next.clone(), true, false);
+        assert!(blocked && did_change);
+        let (repeat, blocked, _) = movie_focus_visit(Some(&changed), scope, 8, next.clone(), true, false);
+        assert!(blocked);
+        let (release, blocked, _) = movie_focus_visit(Some(&repeat), scope, 9, next.clone(), false, true);
+        assert!(blocked);
+        let (_, blocked, _) = movie_focus_visit(Some(&release), scope, 10, next, false, false);
+        assert!(!blocked);
     }
 
     #[test]
@@ -8039,20 +8198,26 @@ mod row_renderer {
                             && let Some(card) = super::startup_movie_cards::MovieCard::from_key(&key)
                             && (steam_skin || !card.enabled())
                         {
-                            let authenticated = !f.app.demo && !f.app.exiting &&
-                                f.app.state.phase == client::state::Phase::LoggedIn;
+                            let authenticated = !f.app.demo && !f.app.exiting && !bp.in_game()
+                                && f.app.state.account != "demo" && f.app.state.steam_id != 0
+                                && f.app.state.launch_epoch != 0 && f.app.state.phase == client::state::Phase::LoggedIn;
                             let current = if authenticated {
                                 f.app.state.owned_startup_movies()
                             } else { None };
                             use crate::bigpicture::startup_movie::CardSourceStatus;
-                            let status = card.id().map_or(CardSourceStatus::Unknown, |id|
+                            let status = card.id().filter(|_| authenticated).map_or(CardSourceStatus::Unknown, |id|
                                 bp.startup_movie.card_source_status(f.app.state.steam_id,
                                     f.app.state.launch_epoch, id, current, std::time::Instant::now()));
                             if let CardSourceStatus::RecentFailure(remaining) = status {
                                 child.ctx().request_repaint_after_for(remaining, egui::ViewportId::ROOT);
                             }
+                            let note = card.note(status);
+                            let reader_label = super::movie_card_reader_label(&label, &note);
+                            let qa_status = super::movie_card_qa_status(card, status);
+                            // Fail closed if the typed QA vocabulary ever drifts from the actual painted note.
+                            let qa_matches_paint = qa_status.label() == note;
                             let layout = super::startup_movie_cards::Layout::new(
-                                &q, width, control_scale, &label, card.note(status),
+                                &q, width, control_scale, &label, note,
                                 field_label_font.clone(), field_note_font.clone());
                             let paired = movie_preview_pairs.get(index).and_then(|key| key.as_ref());
                             let inline = paired.and_then(|_| layout.inline_preview(&q, width, field_label_font.clone()));
@@ -8064,10 +8229,18 @@ mod row_renderer {
                             }
                             let focused = if card.enabled() {
                                 let (id, hit, _) = register_row(bp, &child, &mut rendered_rows,
-                                    &mut first_row, &mut reveal, &key, primary, &label);
-                                if let Some(response) = &hit.response {
-                                    response.widget_info(|| egui::WidgetInfo::selected(
-                                        egui::Role::RadioButton, child.is_enabled(), checked, &label));
+                                    &mut first_row, &mut reveal, &key, primary, "");
+                                if !skin_overlay && child.is_visible() && child.is_enabled()
+                                    && !child.ctx().will_discard() && row_clip.contains_rect(primary) {
+                                    if let Some(response) = &hit.response {
+                                        response.widget_info(|| egui::WidgetInfo::selected(
+                                            egui::Role::RadioButton, child.is_enabled(), checked, &reader_label));
+                                    } else if !body_input.active {
+                                        // During a fenced roster transition the painted radio still
+                                        // has a current status; a hover-only response cannot accept input.
+                                        child.interact(primary, id, egui::Sense::hover()).widget_info(||
+                                            egui::WidgetInfo::selected(egui::Role::RadioButton, false, checked, &reader_label));
+                                    }
                                 }
                                 dispatch_body(&child, &mut picked, f.actions, id, &hit, primary, None,
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),
@@ -8078,9 +8251,21 @@ mod row_renderer {
                                 // registers an activation, even outside Steam skin.
                                 q.rect_filled(r, paint::radius(2.0*control_scale),
                                     Color32::from_rgb(35,38,46));
+                                let visible = r.intersect(row_clip);
+                                if !skin_overlay && child.is_visible() && child.is_enabled() && !child.ctx().will_discard()
+                                    && visible.is_positive() && row_clip.contains_rect(r) {
+                                    let id = Id::unique(("bp-set-row", section, key.as_str()));
+                                    // Hover-only label: no BP focus stop, selected state or click action.
+                                    child.interact(visible, id, egui::Sense::hover()).widget_info(||
+                                        egui::WidgetInfo::labeled(egui::Role::Label, child.is_enabled(), &reader_label));
+                                }
                                 false
                             };
                             layout.paint_with_primary(&child, &q, r, primary, card, checked, focused, current);
+                            if qa_matches_paint && !skin_overlay && child.is_visible() && child.is_enabled()
+                                && !child.ctx().will_discard() && row_clip.contains_rect(primary) {
+                                paint::qa_record_movie_card_status(&q, primary, qa_status);
+                            }
                             continue;
                         }
                         if steam_skin && section == CONTROLLER && key == controller::ALIAS_FIELD
@@ -10034,6 +10219,217 @@ mod columns {
     }
 
     #[test]
+    fn w53_movie_cache_retarget_reveals_actual_painted_cta_without_old_confirm() {
+        m29zi_isolated_settings_fixture("movie-cache-retarget", || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = crate::app::SteamApp::new(&cc, None);
+            assert!(app.demo);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,900.0));
+            let area = Rect::from_min_size(pos2(130.0,40.0),vec2(460.0,550.0));
+            let key = |stamp:&str,verb:&str,item:u64| format!("startup-movie-{stamp}-{verb}-{item}");
+            let id = |stamp,verb,item| Id::unique(("bp-set-row",APPEARANCE,key(stamp,verb,item).as_str()));
+            let a = "0123456789abcdef";
+            let b = "1234567890abcdef";
+            let build = |entries:&[(&str,&str,u64)]| entries.iter().map(|(stamp,verb,item)|
+                Row::Button { key:key(stamp,verb,*item),icon:icons::PLAY,label:"Synthetic title".repeat(6),
+                    danger:false,checked:false,act:act(|_,_,_| panic!("stale edge")) }).collect::<Vec<_>>();
+            let before = [(b,"select",2),(b,"preview",2),(a,"select",1),(a,"preview",1),(a,"cache-download",1)];
+            let while_downloading = [(a,"select",1),(a,"preview",1),(a,"cache-cancel",1),(b,"select",2),(b,"preview",2)];
+            let complete = [(a,"select",1),(a,"preview",1),(b,"select",2),(b,"preview",2)];
+            for s in [1.0,1.42,1.5] {
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(APPEARANCE,1.0);
+                apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.focus.current = Some(id(a,"cache-download",1));
+                let scope = Some((11,2,8,13));
+                let mut previous = None;
+                for (frame,entries,expected) in [
+                    (1,&before[..],id(a,"cache-download",1)),
+                    (2,&while_downloading[..],id(a,"cache-cancel",1)),
+                    (3,&complete[..],id(a,"select",1)),
+                ] {
+                    let rows = build(entries);
+                    let (mut next,block,changed) = super::movie_focus_visit(previous.as_ref(),scope,frame,
+                        super::movie_focus_rows(&rows),false,false);
+                    let target = if changed { previous.as_ref().and_then(|old|
+                        super::movie_cache_target(old,scope,frame,&next.rows,bp.focus.current)) } else { None };
+                    let mut outcome = None;
+                    let mut rows = Some(rows);
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,
+                        ..Default::default()}, |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame {app:&mut app,actions:&mut actions,t:ui::Theme::default(),s,
+                            view:screen,pad:24.0,now:frame as f64,x:false,y:false,lt:false,rt:false,lb:false,
+                            rb:false,start:false,stick_scroll:0.0};
+                        // An A edge from the old cache row arrives with the roster change.
+                        bp.focus.begin(ui,None,block);
+                        if block {
+                            bp.focus.take_press();
+                            bp.focus.retire_drawer_pointer_for_repaint();
+                        }
+                        if let Some(target)=target { super::apply_movie_cache_focus(&mut bp,target); }
+                        let pass = SettingsRowPass {area,rows_top:area.top(),x:area.left(),width:area.width(),
+                            header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                            launcher_page_scale:Some(s),reference:None,gap_style:None,gap_group:None,gap2:false,
+                            gap2_system:false,gap7_screen:false,gap8_downloads:false,gap1b_cards:false,
+                            gap19_security:false,download_unit:None,controller_inventory:false,
+                            visible_controller_cards:0,gap18_inventory:false,gap18_advanced:false,
+                            security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                            skin_overlay:false,dir:None};
+                        let body = dropdowns::W21BodyInput {native:true,active:!block,scrolling:false,
+                            direction:None,clip:area.intersect(ui.clip_rect()),reveal:std::cell::Cell::new(None)};
+                        let painted = pass.render(&mut bp,ui,&mut f,rows.take().unwrap_or_else(||build(entries)),&body);
+                        next.rows.retain(|row|painted.rendered_rows.iter().any(|(id,_,_)|*id==row.id));
+                        let reveal = target.and_then(|target|super::finish_movie_cache_focus(&mut bp,target,&painted.rendered_rows))
+                            .or(painted.reveal);
+                        outcome = Some((reveal,bp.focus.current,painted.picked.is_some()||painted.picked_step.is_some()));
+                        bp.focus.end(&[nav_id(APPEARANCE)],nav_id(APPEARANCE));
+                    });
+                    textures.finish(&mut out);
+                    let (reveal,current,picked)=outcome.expect("rendered actual cache row");
+                    assert!(!picked);
+                    assert_eq!(current,Some(expected));
+                    let (row,top,bottom)=reveal.expect("actual registered focus bounds");
+                    assert_eq!(row,expected);
+                    assert!(bottom>top);
+                    previous=Some(next);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn w53_movie_card_reader_and_qa_use_current_painted_status_without_exporting_titles() {
+        m29zi_isolated_settings_fixture("movie-card-reader", || {
+            use crate::bigpicture::startup_movie::{CardSourceStatus as Source, owned_cache::{self, CacheStatus as Cache}};
+            use super::startup_movie_cards::MovieCard;
+            use egui::accesskit::{Action as AccessAction, Toggled};
+            let cc_ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(cc_ctx.clone());
+            let mut app = crate::app::SteamApp::new(&cc, None);
+            assert!(app.demo);
+            let title = "synthetic private owner /private/fixture https://example.invalid/ ".repeat(4);
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                i18n::set_language(lang);
+                // Real note and typed QA vocab must be identical for every projection,
+                // including source failure override and unknown after cooldown expiry.
+                for (card, source) in [
+                    (MovieCard::Default,Source::Unknown),
+                    (MovieCard::Owned(1),Source::Unknown),
+                    (MovieCard::Owned(1),Source::Missing),
+                    (MovieCard::Unavailable(1),Source::Unknown),
+                    (MovieCard::UnavailableCached(1,8),Source::Unknown),
+                    (MovieCard::OwnedCached(1,Cache::CachedOnly,8),Source::Missing),
+                    (MovieCard::OwnedCached(1,Cache::Downloaded,8),Source::RecentFailure(std::time::Duration::from_secs(1))),
+                    (MovieCard::OwnedCached(1,Cache::Downloaded,8),Source::Unknown),
+                    (MovieCard::OwnedCached(1,Cache::Downloading,8),Source::Unknown),
+                    (MovieCard::OwnedCached(1,Cache::Failed,8),Source::Unknown),
+                    (MovieCard::OwnedCached(1,Cache::NotDownloaded,8),Source::Unknown),
+                ] {
+                    assert_eq!(super::movie_card_qa_status(card,source).label(), card.note(source));
+                }
+                for s in [1.0, 1.42, 1.5] {
+                    for (cache, passive, overlay, hidden) in [
+                        (Some(Cache::NotDownloaded),false,false,false),
+                        (Some(Cache::Downloading),false,false,false),
+                        (Some(Cache::Downloaded),false,false,false),
+                        (Some(Cache::Failed),false,false,false),
+                        (None,false,false,false),
+                        (Some(Cache::CachedOnly),true,false,false),
+                        (None,true,false,false),
+                        (Some(Cache::Downloaded),false,true,false),
+                        (Some(Cache::Failed),true,false,true),
+                    ] {
+                        let ctx = egui::Context::default();
+                        ctx.enable_accesskit();
+                        ui::install_fonts(&ctx);
+                        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,900.0));
+                        let area = Rect::from_min_size(pos2(130.0,40.0),vec2(460.0,800.0));
+                        let verb = if passive {"unavailable"} else {"select"};
+                        let key = format!("startup-movie-0123456789abcdef-{verb}-1");
+                        let id = Id::unique(("bp-set-row",APPEARANCE,key.as_str()));
+                        let mut bp = BigPicture::default();
+                        bp.open_settings_at(APPEARANCE,1.0);
+                        apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+                        bp.sync_skin_with_ctx(&ctx);
+                        if hidden {
+                            bp.scroller("rows").pos = 1200.0;
+                            bp.scroller("rows").target = 1200.0;
+                        }
+                        bp.focus.current = Some(id);
+                        owned_cache::clear_card_readouts();
+                        if let Some(status) = cache { owned_cache::publish_card_readout(key.clone(),1,status,None); }
+                        let card = MovieCard::from_key(&key).unwrap();
+                        let note = card.note(Source::Unknown);
+                        let expected = super::movie_card_reader_label(&title,&note);
+                        let mut qa_label = None;
+                        let mut listed = false;
+                        let mut picked = false;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),focused:true,
+                            ..Default::default() }, |ui| {
+                            paint::qa_begin_frame(true);
+                            let mut actions = Vec::new();
+                            let mut f = Frame { app:&mut app,actions:&mut actions,t:ui::Theme::default(),s,
+                                view:screen,pad:24.0,now:1.0,x:false,y:false,lt:false,rt:false,lb:false,rb:false,
+                                start:false,stick_scroll:0.0 };
+                            bp.focus.begin(ui,None,false);
+                            let pass = SettingsRowPass {area,rows_top:area.top(),x:area.left(),width:area.width(),
+                                header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                                launcher_page_scale:Some(s),reference:None,gap_style:None,gap_group:None,gap2:false,
+                                gap2_system:false,gap7_screen:false,gap8_downloads:false,gap1b_cards:false,
+                                gap19_security:false,download_unit:None,controller_inventory:false,
+                                visible_controller_cards:0,gap18_inventory:false,gap18_advanced:false,
+                                security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                                skin_overlay:overlay,dir:None};
+                            let body = dropdowns::W21BodyInput {native:true,active:!overlay,scrolling:false,
+                                direction:None,clip:area.intersect(ui.clip_rect()),reveal:std::cell::Cell::new(None)};
+                            let rows = vec![Row::Button{key:key.clone(),icon:icons::PLAY,label:title.clone(),
+                                danger:false,checked:!passive,act:act(|_,_,_| panic!("synthetic readout must never activate"))}];
+                            let rendered = pass.render(&mut bp,ui,&mut f,rows,&body);
+                            listed = rendered.rendered_rows.iter().any(|(row,_,_)| *row == id);
+                            picked = rendered.picked.is_some() || rendered.picked_step.is_some();
+                            // One card in the first row; query its actual measured
+                            // extent (passive rows deliberately have no focus stop).
+                            let height = rendered.height.min(area.height());
+                            let rect = Rect::from_min_size(area.min,vec2(area.width(),height.max(1.0)));
+                            qa_label = paint::qa_lookup_label(rect);
+                            paint::qa_begin_frame(false);
+                            bp.focus.end(&[nav_id(APPEARANCE)],nav_id(APPEARANCE));
+                        });
+                        crate::test_textures::finish_frame(&ctx,&mut out);
+                        owned_cache::clear_card_readouts();
+                        assert!(!picked);
+                        assert_eq!(listed,!passive);
+                        let update = out.platform_output.accesskit_update.expect("AccessKit frame");
+                        let node = update.nodes.iter().find(|(key,_)| *key==id.accesskit_id()).map(|(_,node)|node);
+                        if overlay || hidden {
+                            assert!(node.is_none_or(|n| n.label()!=Some(expected.as_str()) && n.value()!=Some(expected.as_str())));
+                            assert_eq!(qa_label,None);
+                        } else {
+                            let node = node.expect("painted card");
+                            if passive {
+                                assert_eq!(node.role(),egui::Role::Label);
+                                assert_eq!(node.value(),Some(expected.as_str()));
+                                assert!(!node.supports_action(AccessAction::Click) && !node.supports_action(AccessAction::Focus));
+                            } else {
+                                assert_eq!(node.role(),egui::Role::RadioButton);
+                                assert_eq!(node.label(),Some(expected.as_str()));
+                                assert_eq!(node.toggled(),Some(Toggled::True));
+                            }
+                            assert_eq!(qa_label,crate::bigpicture::qa_state::safe_title(&note));
+                            assert!(!qa_label.as_deref().unwrap_or_default().contains("private"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn w52_manual_root_controller_advanced_and_help_keep_real_back_bookmarks() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
         let ctx = egui::Context::default();
@@ -10928,6 +11324,47 @@ mod columns {
                     ctx.request_repaint();
                 }
             }
+            // Compare the current projection to the prior *rendered* movie
+            // cache roster, before the generic index fallback or dispatch.
+            // Do not consume or change the existing preview-return ticket.
+            let movie_focus_key = Id::unique(("w53-movie-cache-focus", ctx.viewport_id()));
+            let mut movie_focus_next = None;
+            let mut movie_cache_block = false;
+            let mut movie_cache_target = None;
+            if steam_skin && steam_launcher && bp.settings.section == APPEARANCE
+                && root_owns_input && !mixed_section && !skin_overlay
+                && !bp.settings.steam_theme_nav.is_open() && matches!(bp.page(), Page::Settings)
+                && ui.is_enabled() && crate::bigpicture::handoff::focused(ctx)
+                && !movie_return_block
+            {
+                let state = &f.app.state;
+                let scope = (!f.app.demo && !f.app.exiting && !bp.in_game()
+                    && state.account != "demo" && state.steam_id != 0 && state.launch_epoch != 0
+                    && state.phase == client::state::Phase::LoggedIn)
+                    .then_some((state.steam_id, state.launch_epoch, bp.page_focus_epoch, bp.page_since.to_bits()));
+                let previous = ctx.data(|d| d.get_temp::<super::MovieFocusVisit>(movie_focus_key));
+                let frame = ctx.cumulative_frame_nr();
+                let rows = super::movie_focus_rows(&list_rows);
+                let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                let (next, blocked, changed) = super::movie_focus_visit(previous.as_ref(), scope, frame, rows, down, released);
+                movie_cache_block = blocked;
+                if changed && column_move == SettingsColumnMove::Stay {
+                    movie_cache_target = previous.as_ref().and_then(|old|
+                        super::movie_cache_target(old, scope, frame, &next.rows, was.or(bp.focus.current)));
+                }
+                if movie_cache_block {
+                    bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.settings.pending_step = None;
+                    if let Some(target) = movie_cache_target {
+                        super::apply_movie_cache_focus(bp,target);
+                    }
+                    if !down { ctx.request_repaint(); }
+                }
+                movie_focus_next = Some(next);
+            } else if bp.settings.section != APPEARANCE || !steam_skin || !steam_launcher {
+                ctx.data_mut(|d| d.remove::<super::MovieFocusVisit>(movie_focus_key));
+            }
             // Resolve the projected Controller roster before stale previous
             // geometry or a cached row index can admit a same-frame action.
             let mut controller_focus=None;
@@ -11115,7 +11552,7 @@ mod columns {
             // geometry and directional source were chosen. Keep the
             // destination title/content current, but discard motion and
             // cached row witnesses from the departing section.
-            let body_scroll_blocked = mixed_section || storage_block_input || hotkey_route_block;
+            let body_scroll_blocked = mixed_section || storage_block_input || hotkey_route_block || movie_cache_block;
             let body_direction = if body_scroll_blocked || queue_focus_retargeted || movie_return_block || hotkey_route_block {
                 None
             } else {
@@ -11131,7 +11568,7 @@ mod columns {
                 native: steam_skin || movie_return_block,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
                     && !controller_block_input && !storage_block_input && !queue_focus_retargeted
-                    && !movie_return_block && !hotkey_route_block
+                    && !movie_return_block && !hotkey_route_block && !movie_cache_block
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
                 direction: body_direction,
@@ -11147,6 +11584,16 @@ mod columns {
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                     dir: body_direction,
                 }.render(bp, ui, f, list_rows, &body_input);
+            if let Some(mut next) = movie_focus_next {
+                // Actual rendered IDs and bounds, not the projected index.
+                next.rows.retain(|row| rendered_rows.iter().any(|(id, _, _)| *id == row.id));
+                if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+                    ctx.data_mut(|d| d.insert_temp(movie_focus_key, next));
+                }
+            }
+            if let Some(target) = movie_cache_target {
+                reveal = super::finish_movie_cache_focus(bp,target,&rendered_rows);
+            }
             if steam_skin {
                 bp.settings.pending_step = None;
             }
@@ -11224,7 +11671,7 @@ mod columns {
                 { reveal = Some((id, top, bottom.max(next_bottom))); }
             }
             // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
-            if !hotkey_route_block && !mixed_section && column_move == SettingsColumnMove::Stay && from_row
+            if !hotkey_route_block && movie_cache_target.is_none() && !mixed_section && column_move == SettingsColumnMove::Stay && from_row
                 && !is_nav(bp.focus.current)
                 && !is_tab(bp.focus.current)
                 && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
@@ -11270,7 +11717,7 @@ mod columns {
             // A deliberate activation on the new rail item still enters its
             // body. An inferred Right step from the old column does not.
             let mut entry = first_row.filter(|_| (enter_rows || (!mixed_section && into_rows))
-                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block && !hotkey_route_block);
+                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block && !movie_cache_block && !hotkey_route_block);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -11348,7 +11795,7 @@ mod columns {
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
                 entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
-                    || hotkey_route_block || mail_anchor_reveal
+                    || hotkey_route_block || movie_cache_target.is_some() || mail_anchor_reveal
                     || (body_direction.is_some() && !controller_block_input)
                     || activated_row || reveal_only.is_some(),
             );
