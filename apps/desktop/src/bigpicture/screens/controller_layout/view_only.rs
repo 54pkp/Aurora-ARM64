@@ -121,6 +121,8 @@ pub(super) struct ViewSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentBinding {
+    // Parsed machine provenance, not a localized/truncated label or row index.
+    focus_key: Option<Id>,
     source: String,
     input: String,
     label: String,
@@ -156,6 +158,7 @@ enum AuthoredDevice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentView {
+    focus_key: Id,
     kind: Option<AuthoredDevice>,
     controller_type: String,
     groups: Vec<DocumentGroup>,
@@ -226,7 +229,9 @@ impl DocumentView {
         let verified = doc.editable_action_sets().ok();
         let mut desktop_candidates = Vec::new();
         let mut gamepad_groups = Vec::new();
-        let (_, summaries) = client::parse_vdf_summary(&doc.write());
+        let raw = doc.write();
+        let focus_key = Id::new(("view-layout-document", &raw));
+        let (_, summaries) = client::parse_vdf_summary(&raw);
         let mut groups = Vec::new();
         let mut preset_keys = Vec::new();
         for (index, preset) in mappings.iter().filter(|(key, _)| key.eq_ignore_ascii_case("preset"))
@@ -259,14 +264,16 @@ impl DocumentView {
                 let Some(group) = definitions.get(id) else { mapping_uncertain = true; continue; };
                 if let Some(actions) = group.obj("gameactions") {
                     for (set, action) in actions.iter().filter_map(|(set, v)| Some((set, v.as_str()?))) {
-                        bindings.push(DocumentBinding { source: binding_caption(source),
+                        bindings.push(DocumentBinding { focus_key: Some(Id::new(("action", id, source, set, action))),
+                            source: binding_caption(source),
                             input: binding_caption(group.str("mode").unwrap_or_default()),
                             label: format!("{} · {}", binding_caption(set), binding_caption(action)),
                             control: Control::from_steam(source, "") });
                     }
                 } else if let Some(mode) = group.str("mode").filter(|mode| !mode.trim().is_empty()) {
                     if matches!(source, "left_joystick" | "right_joystick" | "gyro" | "left_trackpad" | "right_trackpad") {
-                        bindings.push(DocumentBinding { source: binding_caption(source), input: String::new(),
+                        bindings.push(DocumentBinding { focus_key: Some(Id::new(("mode", id, source, mode))),
+                            source: binding_caption(source), input: String::new(),
                             label: binding_caption(mode), control: Control::from_steam(source, "") });
                     }
                 }
@@ -275,16 +282,25 @@ impl DocumentView {
                     let commands: Vec<_> = activators.iter().filter_map(|(kind, act)| {
                         let outputs: Vec<_> = act.as_obj()?.obj("bindings")?.iter()
                             .filter_map(|(key, value)| value.as_str().filter(|_| key.eq_ignore_ascii_case("binding")))
-                            .map(binding_label).filter(|label| !label.is_empty()).collect();
-                        (!outputs.is_empty()).then(|| (kind, outputs.join(" + ")))
+                            .filter_map(|raw| {
+                                let label = binding_label(raw);
+                                (!label.is_empty()).then_some((raw, label))
+                            }).collect();
+                        (!outputs.is_empty()).then(|| {
+                            let raw: Vec<_> = outputs.iter().map(|(raw, _)| *raw).collect();
+                            let key = Id::new(("binding", id, source, input, kind, raw));
+                            let captions: Vec<_> = outputs.iter().map(|(_, label)| label.as_str()).collect();
+                            (kind, captions.join(" + "), key)
+                        })
                     }).collect();
                     let multiple = commands.len() > 1;
-                    for (kind, chord) in commands {
+                    for (kind, chord, key) in commands {
                         // Do not turn distinct press timings into a single chord.
                         let label = if let Some(kind) = activator_caption(kind, multiple) {
                             format!("{kind} · {chord}")
                         } else { chord };
-                        bindings.push(DocumentBinding { source: binding_caption(source), input: binding_caption(input),
+                        bindings.push(DocumentBinding { focus_key: Some(key),
+                            source: binding_caption(source), input: binding_caption(input),
                             label, control: Control::from_steam(source, input) });
                     }
                 }
@@ -307,7 +323,8 @@ impl DocumentView {
         // each native preset. Keep separate so set changes never mix inputs.
         let overrides: Vec<_> = doc.overrides().map(|(control, output)| {
             let (source, input) = control.steam();
-            DocumentBinding { source: source.into(), input: input.into(), label: output.display_label(), control: Some(control) }
+            DocumentBinding { focus_key: Some(Id::new(("override", source, input, output.display_label()))),
+                source: source.into(), input: input.into(), label: output.display_label(), control: Some(control) }
         }).collect();
         if !overrides.is_empty() {
             gamepad_groups.push(groups.len());
@@ -322,7 +339,7 @@ impl DocumentView {
             [(index, true)] => Some(*index),
             _ => None,
         };
-        Self { kind, controller_type, groups, preset_keys, gamepad_groups, desktop_group }
+        Self { focus_key, kind, controller_type, groups, preset_keys, gamepad_groups, desktop_group }
     }
 
     fn group_index(&self, selection:ViewSelection)->Option<usize>{
@@ -743,6 +760,8 @@ impl ViewLayoutSnapshot {
             if let Some(label) = label.as_deref().filter(|label| !label.trim().is_empty())
                 .or_else(||view.unsupported[index].then(||t!("Unsupported"))) {
                 merged.bindings.push(DocumentBinding {
+                    focus_key: Some(Id::new(("saved-rear", view.device_key.as_deref(),
+                        control.name(), label, view.unsupported[index]))),
                     source: control.name().into(), input: String::new(),
                     label: format!("{}: {label}", t!("Saved")), control: Some(control),
                 });
@@ -1254,6 +1273,7 @@ fn local_button_control(key: &str) -> Option<Control> {
 fn local_button_group(rows: &[(&'static str, String)]) -> DocumentGroup {
     DocumentGroup {title: String::new(), is_layer: None, mapping_uncertain: true,
         bindings: rows.iter().map(|(key, token)| DocumentBinding {
+            focus_key: None,
             source: (*key).to_owned(), input: (*key).to_owned(), label: format!("SDL {token}"),
             control: local_button_control(key),
         }).collect()}
@@ -1581,6 +1601,101 @@ fn protect_empty_view_control(
     }
 }
 
+fn lower_rows(
+    snapshot: &ViewLayoutSnapshot,
+    scope: ReadOnlyVisit,
+    selection: ViewSelection,
+    doc: Option<&DocumentView>,
+    group: Option<&DocumentGroup>,
+) -> (Id, Vec<(Row, Option<Id>)>) {
+    let namespace = scope.back_id().with(("lower-read-only", selection.surface == ViewSurface::Desktop,
+        selection.group, doc.map(|doc| (doc.focus_key, doc.group_index(selection))),
+        snapshot.document.is_some()));
+    let mut rows = Vec::new();
+    let mut occurrences = std::collections::HashMap::<Id, usize>::new();
+    let mut add = |row: Row, key: Id| {
+        let id = (!row.section).then(|| {
+            let occurrence = occurrences.entry(key).or_default();
+            let id = namespace.with((key, *occurrence));
+            *occurrence += 1;
+            id
+        });
+        rows.push((row, id));
+    };
+    if let Some(group) = group {
+        add(Row { text: group.caption(), section: true }, Id::new("group-heading"));
+        if doc.is_some_and(|doc| doc.group(selection).is_some())
+            && (group.mapping_uncertain || group.bindings.is_empty()) {
+            let text = empty_callout(Some(group));
+            add(Row { text: text.into(), section: false }, Id::new(("binding-status", text)));
+        }
+        for binding in &group.bindings {
+            let source = binding.control.map_or_else(|| {
+                if binding.input.is_empty() { binding.source.clone() }
+                else { format!("{} · {}", binding.source, binding.input) }
+            }, |control| control.name().into());
+            let key = binding.focus_key.unwrap_or_else(|| Id::new(("fixture-or-local",
+                &binding.source, &binding.input, &binding.label, binding.control.map(|c| c.name()))));
+            add(Row { text: format!("{source}  →  {}", binding.label), section: false }, key);
+        }
+    }
+    if selection.surface == ViewSurface::Gamepad {
+        let mut section = "";
+        for row in &snapshot.details {
+            if row.section { section = row.text.as_str(); }
+            add(row.clone(), Id::new(("saved-detail", section, &row.text)));
+        }
+    }
+    let mut section = String::new();
+    for row in snapshot.gyro_readback_rows(scope, selection) {
+        if row.section { section.clone_from(&row.text); }
+        let key = Id::new(("gyro-readback", &section, &row.text));
+        add(row, key);
+    }
+    (namespace, rows)
+}
+
+#[derive(Clone)]
+struct LowerFocusRoster {
+    visit: Id,
+    group: Id,
+    rows: Vec<Id>,
+}
+
+/// Retire a displaced input before drawing any actionable control. Exact
+/// rows can keep their focus and host scroll; a removed row never occupies a
+/// reused ordinal, and can only fall back to a surviving same-group row.
+fn reconcile_lower_focus(
+    ui: &Ui,
+    focus: &mut Focus,
+    scope: ReadOnlyVisit,
+    selection: ViewSelection,
+    group: Id,
+    rows: Vec<Id>,
+) -> bool {
+    if !ui.is_visible() || !ui.is_enabled() || ui.ctx().will_discard() { return false; }
+    let state_id = Id::new(("view-layout-lower-roster", ui.ctx().viewport_id()));
+    let visit = scope.back_id();
+    let old = ui.ctx().data(|d| d.get_temp::<LowerFocusRoster>(state_id));
+    let changed = old.as_ref().is_some_and(|old| old.visit == visit && old.rows != rows);
+    if let Some(old) = old.filter(|old| old.visit == visit && changed) {
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+        if let Some(current) = focus.current
+            && !rows.contains(&current)
+            && let Some(index) = old.rows.iter().position(|id| *id == current)
+        {
+            let same_group = (old.group == group).then(|| old.rows.iter().enumerate()
+                .filter(|(_, id)| rows.contains(id))
+                .min_by_key(|(candidate, _)| candidate.abs_diff(index))
+                .map(|(_, id)| *id)).flatten();
+            focus.redirect_direction(same_group.unwrap_or_else(|| scope.surface_id(selection.surface)));
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, LowerFocusRoster { visit, group, rows }));
+    changed
+}
+
 /// Only page-local surface/group selection, read-only Browse navigation and Back can leave the renderer.
 pub(super) fn draw_selected(
     ui: &Ui,
@@ -1615,9 +1730,17 @@ pub(super) fn draw_selected(
     if !clip.is_finite() || !clip.is_positive() || !width.is_finite() || width <= 0.0 {
         return (0.0, None);
     }
+    let doc = snapshot.displayed_document(selection);
+    let source_group = doc.and_then(|doc| doc.group(selection));
+    let rear = snapshot.rear_group(selection, source_group);
+    let group = rear.as_ref().or(source_group);
+    let (lower_group, selected_rows) = lower_rows(snapshot, scope, selection, doc, group);
+    let lower_changed = reconcile_lower_focus(ui, focus, scope, selection, lower_group,
+        selected_rows.iter().filter_map(|(_, id)| *id).collect());
+
     let column = Rect::from_min_max(pos2(left, clip.top()), pos2(right, clip.bottom()));
     let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
-    let armed = armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+    let armed = armed && !lower_changed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
     // A drag-only background can own the contact immediately, reporting a
     // drag stop even for a stationary tab tap. Give egui the same click/drag
@@ -1688,10 +1811,6 @@ pub(super) fn draw_selected(
     // left-tab click must not erase the other receipt on its retiring pass.
     if let Some(intent)=surface_intent {return (y+pill_h-top,Some(intent));}
     y += pill_h+gap;
-    let doc = snapshot.displayed_document(selection);
-    let source_group = doc.and_then(|doc| doc.group(selection));
-    let rear = snapshot.rear_group(selection, source_group);
-    let group = rear.as_ref().or(source_group);
     let preview_identity = snapshot.preview_identity.as_ref().filter(|_| selection.surface == ViewSurface::Gamepad);
     let mut status = if let Some(identity) = preview_identity {
         let preview = format!("{}\n{identity}", t!("Preview only. No settings will be written."));
@@ -1866,26 +1985,7 @@ pub(super) fn draw_selected(
         y=footer_bottom;
         if back{return (y-top,Some(ViewLayoutIntent::Back));}
     }
-    let mut selected_rows: Vec<Row> = Vec::new();
-    if let Some(group) = group {
-        selected_rows.push(Row { text: group.caption(), section:true });
-        if show_diagram && (group.mapping_uncertain || group.bindings.is_empty()) {
-            selected_rows.push(Row { text: empty_callout(Some(group)).into(), section:false });
-        }
-        for binding in &group.bindings {
-            let source=binding.control.map_or_else(|| {
-                if binding.input.is_empty() { binding.source.clone() } else { format!("{} · {}",binding.source,binding.input) }
-            },|control|control.name().into());
-            selected_rows.push(Row { text:format!("{source}  →  {}",binding.label),section:false });
-        }
-    }
-    if selection.surface==ViewSurface::Gamepad {
-        selected_rows.extend(snapshot.details.iter().cloned());
-    }
-    // Append only after existing source/detail rows so their focus IDs and
-    // Back/shoulder navigation remain stable. These are read-only text rows.
-    selected_rows.extend(snapshot.gyro_readback_rows(scope,selection));
-    for (index, row) in selected_rows.iter().enumerate() {
+    for (row, id) in &selected_rows {
         let size = (if row.section { 22.0 } else { 18.0 }) * s;
         let max_w = (width - 16.0 * s).max(1.0);
         let text_pos = pos2(left + 8.0 * s, y + 6.0 * s);
@@ -1895,11 +1995,18 @@ pub(super) fn draw_selected(
             pos2(left + width, (text_pos.y + galley.size().y + 6.0 * s).max(y + 44.0)),
         );
         let mut focused_steam = false;
-        if !row.section {
+        if let Some(id) = *id {
             // Register even if clipped, so the page's existing Focus scroll
             // can reveal every genuine binding without an edit affordance.
-            let hit = focus.item(ui, scope.key(index + 1), rect, ui.clip_rect(), Place::Page);
+            let hit = focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
             if hit.focused {
+                // Keep a still-visible source at the existing offset. If the
+                // roster shifted its ink out of view, reveal that same ID
+                // through the host's existing scroll rather than its old index.
+                if lower_changed && rect.intersect(ui.clip_rect()).height()
+                    < rect.height().min(ui.clip_rect().height()) {
+                    focus.moved = true;
+                }
                 if steam_skin {
                     p.rect_filled(rect, egui::CornerRadius::ZERO, SpPalette::FOCUS_BG);
                     focus.hide_ring();
@@ -2106,12 +2213,14 @@ mod tests {
             mapping_uncertain: false,
             bindings: vec![
                 DocumentBinding {
+                    focus_key: None,
                     source: "switch".into(),
                     input: "left_bumper".into(),
                     label: "Fixture binding".into(),
                     control: Some(Control::LB),
                 },
                 DocumentBinding {
+                    focus_key: None,
                     source: "right_trackpad".into(),
                     input: "touch".into(),
                     label: "Pad".into(),
@@ -2144,6 +2253,7 @@ mod tests {
             is_layer: Some(false),
             mapping_uncertain: false,
             bindings: (0..7).map(|index| DocumentBinding {
+                focus_key: None,
                 source: "button_diamond".into(),
                 input: "button_a".into(),
                 label: format!("command {index} {} END{index}", "e\u{301} ".repeat(160)),
@@ -2651,9 +2761,9 @@ mod tests {
             ui::install_fonts(&ctx);
             let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
             let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),mapping_uncertain: false,bindings:vec![
-                DocumentBinding {source:"button_diamond".into(),input:"button_a".into(),
+                DocumentBinding {focus_key: None,source:"button_diamond".into(),input:"button_a".into(),
                     control:Some(Control::A),label:format!("{} END-OF-REAL-BINDING", "long command ".repeat(80))},
-                DocumentBinding {source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
+                DocumentBinding {focus_key: None,source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
             ]};
             let mut end=0.0;
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(narrow),..Default::default()},|ui| {
@@ -3017,6 +3127,7 @@ mod tests {
                 (Control::RightStickUp, "right_stick_up", "W52-neighbour-stick"),
                 (Control::Gyro, "gyro", "W52-neighbour-gyro"),
             ].into_iter().map(|(control, input, label)| DocumentBinding {
+                focus_key: None,
                 source: "button_diamond".into(),
                 input: input.into(),
                 control: Some(control),
@@ -3586,6 +3697,7 @@ Details"}else{"Ready"};
             is_layer: None,
             mapping_uncertain: false,
             bindings: vec![DocumentBinding {
+                focus_key: None,
                 source: "left_trackpad".into(),
                 input: String::new(),
                 control: None,
@@ -3660,6 +3772,7 @@ Details"}else{"Ready"};
             title: "Synthetic layout".into(), is_layer: None,
             mapping_uncertain: false,
             bindings: vec![DocumentBinding {
+                focus_key: None,
                 source: "left_trackpad".into(), input: String::new(),
                 control: None, label: label.clone(),
             }],
@@ -3770,6 +3883,118 @@ Details"}else{"Ready"};
 
     fn visit() -> ReadOnlyVisit {
         ReadOnlyVisit { visit: ViewVisit { owner: 5, game: 42, opened: 19 }, wake: None, generation: 9 }
+    }
+
+    #[test]
+    fn w53_view_lower_binding_id_survives_same_visit_rear_projection_churn() {
+        use super::super::{ReadState, RearViewReadback as R};
+        let raw = W26_LAYOUT.replace("\"2\" \"button_diamond inactive\"", "\"2\" \"button_diamond active\"");
+        let doc = LayoutDocument::parse(&raw).unwrap();
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let selection = ViewSelection::default();
+
+        for (language, width, scale) in [
+            (i18n::Lang::English, 780.0, 1.0),
+            (i18n::Lang::SimplifiedChinese, 420.0, 1.5),
+        ] {
+            crate::builtin::with_language(language, || {
+                let mut snapshot = ViewLayoutSnapshot::from_resolved_snapshot(scope, "Fixture", &choice,
+                    Some(&doc), None, None, None, language.code()).unwrap();
+                let doc_view = snapshot.displayed_document(selection).unwrap();
+                let source_group = doc_view.group(selection).unwrap();
+                assert_eq!(source_group.bindings.len(), 2);
+                let proof = EffectiveRearView {
+                    digest: snapshot.resolved_digest.clone(),
+                    preset: Some(doc_view.preset_key(selection).unwrap().clone()),
+                    labels: [Some("L4-fixture-bound".into()), None, None, None],
+                    unsupported: [false; 4],
+                    device_key: Some("fixture-device".into()),
+                };
+                let layout = |snapshot: &ViewLayoutSnapshot, selection| {
+                    let doc = snapshot.displayed_document(selection);
+                    let authored = doc.and_then(|doc| doc.group(selection));
+                    let rear = snapshot.rear_group(selection, authored);
+                    lower_rows(snapshot, scope, selection, doc, rear.as_ref().or(authored)).1
+                };
+                let bare = layout(&snapshot, selection);
+                // The two source bindings must have distinct true keys.
+                let a = bare[1].1.unwrap();
+                let b = bare[2].1.unwrap();
+                assert_ne!(a, b);
+                let source_caption = bare[1].0.text.clone();
+                snapshot.set_rear_readback(Some(proof.clone()));
+                snapshot.set_rear_status(Some(ReadState::Ready), R::SavedUnverified);
+                let partial = layout(&snapshot, selection);
+                assert_eq!(partial[1].0.text, t!("Unknown"));
+                let unknown_id = partial[1].1.unwrap();
+                assert_eq!(partial[2].1, Some(a), "Unknown cannot own the former source ID");
+                assert_eq!(partial[3].1, Some(b));
+                let saved = partial[4].1.unwrap();
+
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 40.0, 1500.0));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut frame = |snapshot: &ViewLayoutSnapshot, preferred: Option<Id>, press, back| {
+                    if let Some(id) = preferred { focus.current = Some(id); }
+                    let mut observed = None;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, press);
+                        let intent = draw_selected(ui, &mut focus, 20.0, -235.0, width, scale,
+                            scope, snapshot, &choice, selection, back, true).1;
+                        observed = Some((focus.current, focus.exists(a), focus.exists(b),
+                            focus.exists(saved), focus.exists(unknown_id), intent));
+                    });
+                    textures.finish(&mut output);
+                    let paints = |caption: &str| output.shapes.iter().any(|shape|
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == caption));
+                    (observed.unwrap(), paints(&source_caption))
+                };
+                let (first, paints_a) = frame(&snapshot, Some(a), false, false);
+                assert_eq!(first, (Some(a), true, true, true, true, None));
+                assert!(paints_a);
+
+                // Temporarily losing this overlay does not revoke the parsed
+                // group. The same source stays selected, even with a stale A.
+                snapshot.set_rear_readback(None);
+                snapshot.set_rear_status(Some(ReadState::Ready), R::ScopeUnavailable);
+                let (retired, paints_a) = frame(&snapshot, None, true, false);
+                assert_eq!(retired, (Some(a), true, true, false, false, None));
+                assert!(paints_a);
+
+                snapshot.set_rear_readback(Some(proof.clone()));
+                snapshot.set_rear_status(Some(ReadState::Ready), R::SavedUnverified);
+                let (restored, _) = frame(&snapshot, None, false, false);
+                assert_eq!(restored, first);
+
+                // If the exact selected rear row disappears, fallback stays
+                // in this group and a later matching restoration cannot steal it.
+                let (focused_rear, _) = frame(&snapshot, Some(saved), false, false);
+                assert_eq!(focused_rear.0, Some(saved));
+                snapshot.set_rear_readback(None);
+                snapshot.set_rear_status(Some(ReadState::Ready), R::ScopeUnavailable);
+                let (fallback, _) = frame(&snapshot, None, true, false);
+                assert_eq!(fallback, (Some(b), true, true, false, false, None));
+                snapshot.set_rear_readback(Some(proof.clone()));
+                snapshot.set_rear_status(Some(ReadState::Ready), R::SavedUnverified);
+                assert_eq!(frame(&snapshot, None, false, false).0.0, Some(b));
+
+                // A failed authoritative read still forbids same-visit resurrection.
+                snapshot.set_rear_status(Some(ReadState::Ready), R::ReadUnavailable);
+                snapshot.set_rear_readback(Some(proof));
+                assert_eq!(frame(&snapshot, None, false, false).0.3, false);
+                let other = layout(&snapshot, snapshot.shoulder_target(selection, 1));
+                assert!(other.iter().all(|(_, key)| *key != Some(a) && *key != Some(b)));
+                assert_eq!(frame(&snapshot, None, false, true).0.5, Some(ViewLayoutIntent::Back));
+                assert_eq!(doc.write(), LayoutDocument::parse(&raw).unwrap().write());
+            });
+        }
     }
 
     #[test]
