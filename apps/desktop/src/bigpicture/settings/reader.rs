@@ -133,7 +133,7 @@ fn set_owner(ctx:&egui::Context,owner:Option<PreferenceOwner>){
 }
 
 #[derive(Clone,Copy)]
-struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,confirmed:Option<ReaderSettings>,failed_write:bool,frame:u64,revision:u64}
+struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,confirmed:Option<ReaderSettings>,failed_write:bool,frame:u64,receipt_frame:u64,revision:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
     set_status_result(ctx,scope,known,false,None);
@@ -144,7 +144,7 @@ fn set_status_result(ctx:&egui::Context,scope:Scope,known:bool,failed_write:bool
     let owner=current_owner(ctx);
     ctx.data_mut(|d|{
         let revision=d.get_temp::<ReadStatus>(id).map_or(1,|old|old.revision.wrapping_add(1));
-        d.insert_temp(id,ReadStatus{scope,owner,known,confirmed,failed_write,frame,revision});
+        d.insert_temp(id,ReadStatus{scope,owner,known,confirmed,failed_write,frame,receipt_frame:frame,revision});
     });
     crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
@@ -154,6 +154,29 @@ fn known_readback(ctx:&egui::Context,scope:Scope)->Option<ReadStatus>{
     let owner=current_owner(ctx);
     ctx.data(|d|d.get_temp::<ReadStatus>(id)).filter(|v|v.scope==scope&&v.owner==owner&&v.known
         &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderSaveFeedback { ConfirmedFailure }
+
+impl ReaderSaveFeedback {
+    fn reason(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::ConfirmedFailure => i18n::tr_for_language(lang, "Could not save accessibility settings."),
+        }
+    }
+}
+
+fn confirmed_save_feedback(ctx: &egui::Context, scope: Scope, prefs: ReaderSettings) -> Option<ReaderSaveFeedback> {
+    let receipt = known_readback(ctx, scope)?;
+    let frame = ctx.cumulative_frame_nr();
+    // Only the fresh, authenticated readback of a write failure is eligible.
+    // Its own frame is intentionally revoked. A contiguous paint may retain
+    // the visual note, but must never renew the one-pass speech witness.
+    (scope.owner.is_some() && scope.owner == current_owner(ctx)
+        && receipt.confirmed == Some(prefs) && prefs.enabled && receipt.failed_write
+        && receipt.frame == frame && receipt.receipt_frame.checked_add(1) == Some(frame) && flight(ctx).is_none())
+        .then_some(ReaderSaveFeedback::ConfirmedFailure)
 }
 
 fn read_known(ctx:&egui::Context,scope:Scope)->bool{
@@ -187,7 +210,7 @@ pub(in crate::bigpicture::settings) fn seed_test_rail_readback(bp:&BigPicture,ct
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
     let owner=current_owner(ctx);
-    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known:true,confirmed:None,failed_write:false,frame,revision}));
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known:true,confirmed:None,failed_write:false,frame,receipt_frame:frame,revision}));
 }
 
 struct PreferenceOutcome { confirmed:Option<AccessibilityConfig>, failed_write:bool }
@@ -313,6 +336,9 @@ pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context
                     let prefs=confirmed.reader_settings();
                     bp.settings.publish_view_scale_config(confirmed);
                     set_status_result(ctx,scope,true,outcome.failed_write,Some(prefs));
+                    // The provider boundary revoked the confirmation frame.
+                    // Permit the immediately following fresh retained paint.
+                    if outcome.failed_write && prefs.enabled { ctx.request_repaint(); }
                 }else{
                     set_status_result(ctx,scope,false,outcome.failed_write,None);
                 }
@@ -689,6 +715,15 @@ fn public_row_label(
     Some((Id::unique(("bp-set-row", ACCESSIBILITY, key)), label))
 }
 
+// The actual visible toggle must agree with the confirmed value and
+// fixed localized visual note. Never copy arbitrary Row/provider text.
+fn matches_save_feedback_row(row: &Row, cfg: &AccessibilityConfig, feedback: ReaderSaveFeedback,
+    lang: i18n::Lang) -> bool {
+    matches!(row, Row::Toggle { key, note, on: true, enabled: true, .. }
+        if key == "disp-reader-enabled" && cfg.reader_settings().enabled
+            && note.as_str() == feedback.reason(lang))
+}
+
 // Accessibility uses the shared layout preference and its own public row
 // IDs. Never speak an unverified note or a stored Auto restore size as current.
 fn accessibility_layout_label(row: &Row, saved: Option<ViewScalePreference>, effective: Option<f32>,
@@ -748,6 +783,12 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
         rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct,
             text_preview, filter_feedback).or_else(|| accessibility_layout_label(row, saved_view, effective, preview))).collect()
     }else{Vec::new()};
+    let failure = allowed && Scope::capture(bp,ctx)
+        .and_then(|scope| confirmed_save_feedback(ctx,scope,cfg.reader_settings()))
+        .is_some_and(|feedback| rows.iter().filter(|row|
+            matches!(row, Row::Toggle { key, .. } if key == "disp-reader-enabled")).count() == 1
+            && rows.iter().any(|row| matches_save_feedback_row(row, cfg, feedback, i18n::language())));
+    crate::bigpicture::focus::reader::set_reader_save_failure(ctx, failure);
     publish_label_map(ctx,labels);
 }
 // Display uses the same retained-pass focus witness as Accessibility, but
@@ -850,6 +891,69 @@ mod tests{
         let mut wrong = row;
         if let Row::Choice { slider_fraction, .. } = &mut wrong { *slider_fraction = Some(0.2); }
         assert!(accessibility_layout_label(&wrong, Some(auto), None, None).is_none());
+    }
+
+    #[test]
+    fn m34e_reader_save_feedback_requires_fresh_confirmed_owner_scope_and_matching_toggle() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let owner = PreferenceOwner { owner: 1, login: 2, launch: 3 };
+        let scope = Scope { viewport: egui::ViewportId::ROOT, owner: Some(owner),
+            visit: 4, since: 5, wake: 6, in_game: false };
+        for view in [ViewScalePreference::Auto { restore: 1.0 }, ViewScalePreference::Manual(1.25)] {
+            let mut cfg = AccessibilityConfig::default();
+            cfg.ui_view_scale = Some(view);
+            cfg.ui_text_scale_pct = if view.is_auto() { 100 } else { 150 };
+            let prefs = ReaderSettings { enabled: true, ..Default::default() };
+            cfg.set_reader_settings(prefs);
+            let mut desired = prefs;
+            desired.enabled = false;
+            let failed = persist_reader_edit_with(&cfg, prefs, desired,
+                || Ok(cfg.clone()), |_, _| Err(std::io::ErrorKind::PermissionDenied.into()));
+            assert!(failed.failed_write);
+            assert_eq!(failed.confirmed.unwrap().reader_settings(), prefs);
+            for phase in 0..3 {
+                let mut got = None;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    let frame = ctx.cumulative_frame_nr();
+                    set_owner(ctx, Some(owner));
+                    if phase == 0 { set_status_result(ctx, scope, true, true, Some(prefs)); }
+                    else { let _ = retain_contiguous_status(ctx, scope, Some(owner), frame); }
+                    let feedback = confirmed_save_feedback(ctx, scope, prefs);
+                    let foreign = confirmed_save_feedback(ctx, Scope { visit: scope.visit + 1, ..scope }, prefs);
+                    let wake = confirmed_save_feedback(ctx, Scope { wake: scope.wake + 1, ..scope }, prefs);
+                    let wrong = confirmed_save_feedback(ctx, scope, desired);
+                    let built = rows_for_scope(ctx, scope, prefs);
+                    let matching = built.iter().any(|row| matches_save_feedback_row(row, &cfg,
+                        ReaderSaveFeedback::ConfirmedFailure, i18n::language()));
+                    set_owner(ctx, Some(PreferenceOwner { login: owner.login + 1, ..owner }));
+                    let other_owner = confirmed_save_feedback(ctx, scope, prefs);
+                    set_owner(ctx, Some(owner));
+                    got = Some((feedback, foreign, wake, wrong, matching, other_owner));
+                });
+                textures.finish(&mut out);
+                let (feedback, foreign, wake, wrong, matching, other_owner) = got.unwrap();
+                assert_eq!(feedback, (phase == 1).then_some(ReaderSaveFeedback::ConfirmedFailure));
+                assert!(foreign.is_none() && wake.is_none() && wrong.is_none() && other_owner.is_none());
+                assert!(matching);
+            }
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                let feedback = ReaderSaveFeedback::ConfirmedFailure;
+                let reason = feedback.reason(lang);
+                let row = toggle("disp-reader-enabled", "private fixture", reason, true, act(|_,_,_| {}));
+                assert!(matches_save_feedback_row(&row, &cfg, feedback, lang));
+                let wrong = toggle("disp-reader-enabled", "private fixture", "private provider error", true, act(|_,_,_| {}));
+                assert!(!matches_save_feedback_row(&wrong, &cfg, feedback, lang));
+                let wrong = toggle("disp-reader-enabled", "private fixture", reason, false, act(|_,_,_| {}));
+                assert!(!matches_save_feedback_row(&wrong, &cfg, feedback, lang));
+            }
+        }
+        let prefs = ReaderSettings { enabled: true, ..Default::default() };
+        set_status_result(&ctx, scope, false, true, None);
+        assert!(confirmed_save_feedback(&ctx, scope, prefs).is_none());
+        set_status_result(&ctx, scope, true, false, Some(prefs));
+        assert!(confirmed_save_feedback(&ctx, scope, prefs).is_none());
     }
 
     #[test]
