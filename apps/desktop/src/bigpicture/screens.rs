@@ -4092,9 +4092,129 @@ fn w53_home_news_installed_without_history_keeps_only_eligible_games() {
     assert!(home_news_candidates(None, [], None, eligible).is_empty());
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct HomeNewsSourceScope {
+    owner: model::SteamId,
+    account: String,
+    launch: u64,
+    login: u64,
+    visit: u64,
+    country: String,
+    language: &'static str,
+    updates_only: bool,
+}
+
+#[derive(Clone)]
+struct HomeNewsSourceWitness {
+    scope: HomeNewsSourceScope,
+    frame: u64,
+    source: crate::builtin::library::whats_new::PreferredNewsSource,
+}
+
+fn home_news_source_scope(bp: &BigPicture, app: &SteamApp, updates_only: bool) -> Option<HomeNewsSourceScope> {
+    use super::steam_ui::home::HomeTab;
+    let state = &app.state;
+    let login = app.qam_identity_epochs().0;
+    if app.demo || app.exiting || bp.in_game() || bp.steam_home_tab != HomeTab::WhatsNew
+        || !state.online() || state.steam_id == 0 || state.launch_epoch == 0 || login == 0
+        || crate::offline_ui::session_owner(state) != Some(state.steam_id) {
+        return None;
+    }
+    let country = match state.country.trim() {
+        "" => "us".to_owned(),
+        code => code.to_ascii_lowercase(),
+    };
+    Some(HomeNewsSourceScope {
+        owner: state.steam_id, account: state.account.clone(), launch: state.launch_epoch,
+        login, visit: bp.page_focus_epoch, country, language: i18n::language().steam_name(),
+        updates_only,
+    })
+}
+
+impl HomeNewsSourceWitness {
+    fn adjacent_to(&self, scope: &HomeNewsSourceScope, frame: u64) -> bool {
+        &self.scope == scope && self.frame.checked_add(1) == Some(frame)
+    }
+}
+
+fn home_news_source_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-home-scoped-news-source-witness", ctx.viewport_id()))
+}
+
+#[test]
+fn m35s_home_news_source_preference_retires_visit_scope_and_frame() {
+    use crate::builtin::library::whats_new::PreferredNewsSource;
+    let scope = HomeNewsSourceScope {
+        owner: 7, account: "synthetic-owner".into(), launch: 1, login: 2, visit: 3,
+        country: "us".into(), language: "english", updates_only: false,
+    };
+    let event = store::events::GameEvent {
+        gid: "synthetic-g".into(), title: "Synthetic post".into(),
+        kind: store::events::EventKind::Update, time: 50, capsule: None, header: None,
+        body: Vec::new(), summary: String::new(), votes_up: 0, comments: 0,
+    };
+    let witness = HomeNewsSourceWitness {
+        scope: scope.clone(), frame: 20, source: PreferredNewsSource { app_id: 42, event },
+    };
+    assert!(witness.adjacent_to(&scope, 21));
+    assert!(!witness.adjacent_to(&scope, 20));
+    assert!(!witness.adjacent_to(&scope, 22));
+    for changed in [
+        HomeNewsSourceScope { owner: 8, ..scope.clone() },
+        HomeNewsSourceScope { account: "different".into(), ..scope.clone() },
+        HomeNewsSourceScope { launch: 2, ..scope.clone() },
+        HomeNewsSourceScope { login: 3, ..scope.clone() },
+        HomeNewsSourceScope { visit: 4, ..scope.clone() },
+        HomeNewsSourceScope { country: "cn".into(), ..scope.clone() },
+        HomeNewsSourceScope { language: "schinese", ..scope.clone() },
+        HomeNewsSourceScope { updates_only: true, ..scope.clone() },
+    ] {
+        assert!(!witness.adjacent_to(&changed, 21));
+    }
+}
+
+fn preferred_home_news_source(
+    ctx: &egui::Context, scope: Option<&HomeNewsSourceScope>,
+) -> Option<crate::builtin::library::whats_new::PreferredNewsSource> {
+    let scope = scope?;
+    let (key, frame) = (home_news_source_key(ctx), ctx.cumulative_frame_nr());
+    ctx.data(|d| d.get_temp::<HomeNewsSourceWitness>(key))
+        .filter(|w| w.adjacent_to(scope, frame))
+        .map(|w| w.source)
+}
+
+fn finish_home_news_source(
+    ctx: &egui::Context, scope: Option<HomeNewsSourceScope>, news: &HomeNewsInputs,
+) {
+    use super::steam_ui::home::take_presented_home_news_source;
+    use crate::builtin::library::whats_new::PreferredNewsSource;
+    let painted = take_presented_home_news_source(ctx);
+    if ctx.will_discard() { return; }
+    let (key, frame) = (home_news_source_key(ctx), ctx.cumulative_frame_nr());
+    let next = scope.zip(painted).and_then(|(scope, paint)| {
+        if !news.enabled || paint.frame != frame || paint.visit != scope.visit
+            || paint.owner != scope.owner || paint.login != scope.login
+            || paint.country != scope.country || paint.language != scope.language {
+            return None;
+        }
+        let mut matches = news.posts.iter().take(12).filter(|(app, index, event)|
+            *app == paint.app && *index == paint.index && event.gid == paint.gid);
+        let (app, _, event) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        Some(HomeNewsSourceWitness {
+            scope, frame, source: PreferredNewsSource { app_id: *app, event: event.clone() },
+        })
+    });
+    ctx.data_mut(|d| {
+        d.remove::<HomeNewsSourceWitness>(key);
+        if let Some(next) = next { d.insert_temp(key, next); }
+    });
+}
+
 fn home_news_inputs(
     f: &mut Frame, installed: Option<&InstalledRows>, recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>, updates_only: bool,
+    preference: Option<&crate::builtin::library::whats_new::PreferredNewsSource>,
 ) -> HomeNewsInputs {
     let enabled = f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new;
     if !enabled { return HomeNewsInputs { enabled, loading: false, posts: Vec::new() }; }
@@ -4107,7 +4227,7 @@ fn home_news_inputs(
     let ids = home_news_candidates(first, recent.iter().map(|g| g.0), installed,
         |id| !hidden.contains(&id) && !is_soundtrack_app(&f.app.state, &f.app.local, id));
     let (posts, loading) = with_library(f.app, f.actions, |lib, _|
-        lib.selected_home_news_posts(&ids, updates_only)).unwrap_or_default();
+        lib.preferred_home_news_posts(&ids, updates_only, preference)).unwrap_or_default();
     HomeNewsInputs { enabled, loading, posts }
 }
 
@@ -5149,7 +5269,7 @@ fn w53_home_recent_name_uses_only_current_exact_owned_catalog() {
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
-    news_inputs: HomeNewsInputs,
+    news_inputs: &HomeNewsInputs,
     installed: Option<&InstalledRows>,
     home_builds: Option<&std::collections::BTreeMap<AppId, (u64, String)>>,
     recent: &[(AppId, String, u64)],
@@ -5289,38 +5409,40 @@ fn build_home_model(
 
     // Tab 1: What's New posts via existing library aggregator.
     let HomeNewsInputs { enabled: show_whats_new, loading, posts } = news_inputs;
+    let show_whats_new = *show_whats_new;
     let (news_loading, news) = if show_whats_new {
         let now_ts = now_unix();
         let local_now = news_local_wall_time(now_ts);
-        let cards = posts.into_iter()
+        let cards = posts.iter()
             .take(12)
             .map(|(app_id, post_index, e)| {
+                let (app_id, post_index) = (*app_id, *post_index);
                 let copy = installed.and_then(|rows| rows.get(&app_id))
                     .and_then(|&index| folder_rows(f.app).get(index))
                     .map(|row| (row.app_id, row.name.as_str()));
                 let source_label = home_news_source_label(f.app.state.app_name(app_id), app_id, copy, recent).to_owned();
                 let date_label = news_date_label(e.time, now_ts, local_now);
                 let mut image_urls = Vec::with_capacity(3);
-                if let Some(u) = e.capsule {
-                    image_urls.push(u);
+                if let Some(u) = &e.capsule {
+                    image_urls.push(u.clone());
                 }
-                if let Some(u) = e.header {
-                    image_urls.push(u);
+                if let Some(u) = &e.header {
+                    image_urls.push(u.clone());
                 }
                 image_urls.push(art::header(app_id));
                 HomeNewsCard {
                     app_id,
                     post_index,
-                    gid: e.gid,
-                    title: e.title,
-                    summary: e.summary,
+                    gid: e.gid.clone(),
+                    title: e.title.clone(),
+                    summary: e.summary.clone(),
                     source_label,
                     date_label,
                     image_urls,
                 }
             })
             .collect();
-        (loading, cards)
+        (*loading, cards)
     } else {
         (false, Vec::new())
     };
@@ -5823,7 +5945,10 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
-        let news = home_news_inputs(f, installed, &recent, &hidden, updates_only);
+        let source_scope = home_news_source_scope(bp, f.app, updates_only);
+        let preference = preferred_home_news_source(ui.ctx(), source_scope.as_ref());
+        let _ = super::steam_ui::home::take_presented_home_news_source(ui.ctx());
+        let news = home_news_inputs(f, installed, &recent, &hidden, updates_only, preference.as_ref());
         use super::steam_ui::home::{HomeFriendActivity, HomeTab};
         let owner = home_friend_owner(f.app);
         let language = i18n::language().steam_name();
@@ -5843,7 +5968,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
-                let model = std::sync::Arc::new(build_home_model(bp, f, news, installed, folders.home_builds.get(),
+                let model = std::sync::Arc::new(build_home_model(bp, f, &news, installed, folders.home_builds.get(),
                     &recent, &hidden, owner, &pinned, activity, specials, store_recommendations));
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
@@ -5887,6 +6012,8 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         let notice = home_recs_notice(ui.ctx(), f.app, bp.steam_home_tab, model.store_unconfirmed, confirmed_empty);
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref(), notice);
+        let current_scope = home_news_source_scope(bp, f.app, updates_only);
+        finish_home_news_source(ui.ctx(), source_scope.filter(|scope| Some(scope) == current_scope.as_ref()), &news);
         if let Some(act) = action {
             apply_home_action(bp, ui, f, act, model.as_ref());
         }
@@ -19327,7 +19454,7 @@ mod m30zp_screens_anchor_tests {
                                     let owner = crate::offline_ui::session_owner(&f.app.state);
                                     let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
                                         now/60, &[], &activity, &specials, &store);
-                                    let model = Arc::new(build_home_model(bp, &mut f, news, folders.ready.get(),
+                                    let model = Arc::new(build_home_model(bp, &mut f, &news, folders.ready.get(),
                                         folders.home_builds.get(), &recent, &hidden, owner, &[], activity, specials, store));
                                     let (_, action) = super::super::steam_ui::home::draw(bp, ui, &mut f, view.top(), &model, Default::default());
                                     let first:Vec<_> = bp.preferred.into_iter().collect();

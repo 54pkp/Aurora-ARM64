@@ -11489,6 +11489,13 @@ impl Library {
     {
         self.selected_news_posts_with_limit(ids, whats_new::DEFAULT_PER_APP, whats_new::DEFAULT_MAX_AGE_SECS, updates_only)
     }
+
+    pub(crate) fn preferred_home_news_posts(
+        &mut self, ids: &[AppId], updates_only: bool, preference: Option<&whats_new::PreferredNewsSource>,
+    ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
+        self.selected_news_posts_with_preference(ids, whats_new::DEFAULT_PER_APP,
+            whats_new::DEFAULT_MAX_AGE_SECS, updates_only, preference)
+    }
     pub(crate) fn whats_new_posts(&mut self, ids:&[AppId])->(Vec<(AppId,usize,store::events::GameEvent)>,bool){
         self.home_whats_new_posts(ids)
     }
@@ -11510,6 +11517,13 @@ impl Library {
     fn selected_news_posts_with_limit(
         &mut self, ids: &[AppId], per_app: usize, max_age_secs: u64, updates_only: bool,
     ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
+        self.selected_news_posts_with_preference(ids, per_app, max_age_secs, updates_only, None)
+    }
+
+    fn selected_news_posts_with_preference(
+        &mut self, ids: &[AppId], per_app: usize, max_age_secs: u64, updates_only: bool,
+        preference: Option<&whats_new::PreferredNewsSource>,
+    ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
         let unique_ids = whats_new::candidate_apps(
             ids.iter().copied(),
             std::iter::empty(),
@@ -11528,7 +11542,10 @@ impl Library {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let posts = if updates_only {
+        let posts = if preference.is_some() {
+            whats_new::merge_selected_events_preferred(&batches, active_locale, now, per_app,
+                max_age_secs, updates_only, preference)
+        } else if updates_only {
             whats_new::merge_selected_events(&batches, active_locale, now, per_app, max_age_secs, true)
         } else {
             whats_new::merge_localized_events(&batches, active_locale, now, per_app, max_age_secs)
