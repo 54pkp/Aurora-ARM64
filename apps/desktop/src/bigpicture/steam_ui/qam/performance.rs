@@ -243,6 +243,30 @@ pub(crate) fn draw_battery_hero(
     );
 }
 
+/// Only pixels: no card, dismissal hit, focus or readback receipt.
+pub(crate) fn paint_battery_exit_veil(ui: &Ui, aperture: Rect) -> bool {
+    let clip = aperture.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    let ctx = ui.ctx();
+    if !clip.is_finite() || !clip.is_positive() || ctx.will_discard()
+        || ui.is_sizing_pass() || !ui.is_visible() || !ui.is_enabled()
+    {
+        return false;
+    }
+    let key = ui.id().with(("qam-battery-exit-veil", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let fresh = ctx.data_mut(|data| {
+        if data.get_temp::<u64>(key) == Some(pass) { return false; }
+        data.insert_temp(key, pass);
+        true
+    });
+    if fresh {
+        // Same painter, opacity and palette as the live full-battery shell.
+        ui.painter().with_clip_rect(clip)
+            .rect_filled(clip, egui::CornerRadius::ZERO, SpPalette::MODAL_SCRIM_40);
+    }
+    fresh
+}
+
 /// Read-only details of a current confirmed full sample. The QAM host owns
 /// the source, all input admission, and restoration of the hero's focus.
 pub(crate) fn draw_full_battery_details(

@@ -2894,7 +2894,14 @@ struct QamBatteryDetails {
     source: perf_status::FullBatterySource,
     focus: Focus,
     presented: bool,
+    presented_aperture: Option<Rect>,
     confirm: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QamBatteryExitVeil {
+    source: perf_status::FullBatterySource,
+    aperture: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4044,6 +4051,42 @@ fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback
     assert!(bp.qam_soundtrack_return.is_none());
 }
 
+#[cfg(test)]
+fn qam_painter_test_child(name: &str) -> bool {
+    const VAR: &str = "AURORA_W53_QAM_PAINTER_CASE";
+    if std::env::var_os(VAR).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        return true;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::{name}");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+            "--skip", "--no-local", "--skip", "--no-auto-login"])
+        .env(VAR, name).env("AURORA_WAYLAND_PROBE", "1")
+        .env("AURORA_ISOLATED_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
+    {
+        child.env(key, home.path());
+    }
+    let out = child.output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout)
+        .contains(&format!("W53_QAM_PAINTER_OK:{name}")), "{out:?}");
+    false
+}
+
+#[cfg(test)]
+fn qam_painter_test_app(ctx: &egui::Context) -> crate::app::SteamApp {
+    let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+    assert!(app.demo && app.local.games.is_empty(), "the fixture must not load a real client");
+    app.demo = false;
+    app.prefs.bigpicture_instant_menus = true;
+    app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
+    app
+}
+
 #[test]
 fn m29v_soundtrack_return_retires_across_pin_lock_and_wake() {
     use super::system::family_pin::{
@@ -4621,6 +4664,9 @@ pub struct QuickAccess {
     battery_details: Option<QamBatteryDetails>,
     battery_retired_frame: Option<(egui::ViewportId, u64)>,
     battery_exit_scope: Option<QamBatteryVisit>,
+    battery_exit_veil: Option<QamBatteryExitVeil>,
+    #[cfg(test)]
+    battery_fixture: Option<(perf_status::FullBatterySource, &'static str)>,
     perf_status: perf_status::Panel,
     recording_notice: Option<QamRecordingNotice>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4767,6 +4813,9 @@ impl QuickAccess {
             battery_details: None,
             battery_retired_frame: None,
             battery_exit_scope: None,
+            battery_exit_veil: None,
+            #[cfg(test)]
+            battery_fixture: None,
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4924,6 +4973,7 @@ impl QuickAccess {
         self.perf_status.leave();
         self.battery_details = None;
         self.battery_retired_frame = None;
+        self.battery_exit_veil = None;
         self.perf_profile.preset_preview.dismiss();
         self.perf_profile.dismiss_launch_help();
         self.reset_help_visit();
@@ -5440,6 +5490,7 @@ impl QuickAccess {
         if !self.help_active && self.section == Section::Performance {
             self.battery_details = None;
             self.battery_retired_frame = None;
+            self.battery_exit_veil = None;
             self.perf_profile.preset_preview.dismiss();
             self.perf_profile.dismiss_launch_help();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5794,6 +5845,7 @@ impl QuickAccess {
     ) {
         let Some(child) = self.battery_details.take() else { return };
         self.battery_exit_scope = (restore && child.presented).then_some(child.scope);
+        self.battery_exit_veil = None;
         self.footer_witness = None;
         self.battery_retired_frame = retired;
         if restore && self.section == Section::Performance && !self.help_active {
@@ -6855,7 +6907,7 @@ fn w52_full_battery_child_owns_back_drain_and_restores_same_hero_only() {
     drawer.sections[state].focus.current = Some(elsewhere);
     drawer.battery_details = Some(QamBatteryDetails {
         scope, source: perf_status::FullBatterySource::Snapshot(now),
-        focus: Focus::default(), presented: false, confirm: false,
+        focus: Focus::default(), presented: false, presented_aperture: None, confirm: false,
     });
     drawer.input(&[(Press::A, false)], 0.5);
     assert!(!drawer.battery_details.as_ref().unwrap().confirm && !drawer.pending.press);
@@ -6875,7 +6927,7 @@ fn w52_full_battery_child_owns_back_drain_and_restores_same_hero_only() {
     drawer.sections[state].focus.current = Some(elsewhere);
     drawer.battery_details = Some(QamBatteryDetails {
         scope, source: perf_status::FullBatterySource::Snapshot(now),
-        focus: Focus::default(), presented: true, confirm: false,
+        focus: Focus::default(), presented: true, presented_aperture: None, confirm: false,
     });
     drawer.close_battery_details(false, Some((viewport, 8)));
     assert_eq!(drawer.sections[state].focus.current, Some(elsewhere), "different visit cannot steal focus");
@@ -8052,9 +8104,149 @@ fn native_qam_battery_modal_reserves_scaled_footer_without_parent_authority() {
                     _=>None,
                 }).expect("real child body was painted");
                 assert!(aperture.contains_rect(body));
+                let scrims: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == SpPalette::MODAL_SCRIM_40 =>
+                        Some(rect.rect.intersect(shape.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(scrims, [aperture], "live and A-dismiss paths have one scrim, not the footer");
             });
         }
     }
+}
+
+#[test]
+fn qam_battery_back_keeps_one_veil_on_real_host() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    const NAME: &str = "qam_battery_back_keeps_one_veil_on_real_host";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+        for pct in [100_u8, 150] {
+            for scenario in ["B", "discard-before", "discard-after", "A", "touch", "pack", "cover"] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut app = qam_painter_test_app(&ctx);
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.surface = super::PictureSurface::Drawer;
+                bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let mut cfg = super::system::accessibility::AccessibilityConfig::default();
+                cfg.set_ui_text_scale_pct(pct);
+                bp.settings.set_accessibility_for_test(cfg);
+                let now = Instant::now();
+                let source = perf_status::FullBatterySource::Snapshot(now);
+                let mut drawer = QuickAccess::new(0.0, Section::Performance);
+                drawer.steam_mode = true;
+                let scope = (QamPresetFrameScope {
+                    owner: app.state.steam_id, launch_epoch: app.state.launch_epoch, playing: app.state.playing,
+                    revision: app.state.playing_revision, page_epoch: bp.page_focus_epoch,
+                    wake_epoch: current_wake_epoch(), viewport: ctx.viewport_id(),
+                }, drawer.visit, app.qam_identity_epochs());
+                let label = "合成电池读回：100%";
+                drawer.battery_fixture = Some((source, label));
+                drawer.battery_details = Some(QamBatteryDetails { scope, source,
+                    focus: Focus::default(), presented: false, presented_aperture: None, confirm: false });
+                bp.quick_access = Some(drawer);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+                let mut time = 1.0;
+                let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                    events, repeat: bool, discard: &str| {
+                    time += 0.03;
+                    let mut receipt = None;
+                    let mut passes = 0;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        let discard_first = ui.ctx().current_pass_index() == 0;
+                        passes += 1;
+                        bp.sync_skin_with_ctx(ui.ctx());
+                        if discard_first && discard == "discard-before" {
+                            ui.ctx().request_discard("synthetic battery pass");
+                        }
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app, actions: &mut actions, t: Theme::daylight(),
+                            s: 1.42, view: screen, pad: 0.0, now: time, x: false, y: false,
+                            lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        receipt = show_with_native_paint(bp, ui, &mut f, screen, true)
+                            .and_then(|paint| paint.footer_for(ui.ctx()).map(|(footer, scale)|
+                                (footer, scale, paint.battery_child, paint.readback)));
+                        if repeat && !(discard_first && discard == "discard-before") {
+                            let second = show_with_native_paint(bp, ui, &mut f, screen, true)
+                                .and_then(|paint| paint.footer_for(ui.ctx()).map(|(footer, scale)|
+                                    (footer, scale, paint.battery_child, paint.readback)));
+                            assert_eq!(second, receipt, "same-pass footer is unchanged");
+                        }
+                        if discard_first && discard == "discard-after" {
+                            ui.ctx().request_discard("synthetic battery pass after painting");
+                        }
+                        assert!(actions.is_empty(), "rendering/return must not dispatch an action");
+                    });
+                    let shape_proof = textures.with_frame(&mut out, |_, out| {
+                        let veils: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if rect.fill == SpPalette::MODAL_SCRIM_40
+                                && rect.rect.contains(pos2(15.0, 15.0)) => Some(rect.rect.intersect(shape.clip_rect)),
+                            _ => None,
+                        }).collect();
+                        let previous_label = out.shapes.iter().any(|shape|
+                            matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label));
+                        (veils, previous_label)
+                    });
+                    (receipt, passes, shape_proof)
+                };
+                frame(&mut bp, &mut app, vec![], false, "");
+                let (live, _, (veils, old_text)) = frame(&mut bp, &mut app, vec![], false, "");
+                let (footer, scale, child, readback) = live.expect("stable child and real footer");
+                let aperture = Rect::from_min_max(screen.min, pos2(screen.right(), footer.top()));
+                assert!((scale - 1.42 * f32::from(pct) / 100.0).abs() < 0.001);
+                assert!(child && !readback && old_text);
+                assert_eq!(veils, [aperture]);
+                let ok = bp.quick_access.as_ref().unwrap().battery_details.as_ref().unwrap()
+                    .focus.focused().expect("actually laid-out OK").0.center();
+                let contact = |pressed| vec![
+                    Event::Touch { pos: ok, device_id: TouchDeviceId(11), id: TouchId(2), force: None,
+                        phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+                    Event::PointerMoved(ok),
+                    Event::PointerButton { pos: ok, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+                ];
+                let events = if scenario == "touch" {
+                    frame(&mut bp, &mut app, vec![Event::PointerMoved(ok)], false, "");
+                    frame(&mut bp, &mut app, contact(true), false, "");
+                    contact(false)
+                } else {
+                    let drawer = bp.quick_access.as_mut().unwrap();
+                    drawer.input(&[(if scenario == "A" { Press::A } else { Press::B }, false)], 1.03);
+                    if scenario == "pack" {
+                        drawer.battery_fixture = Some((perf_status::FullBatterySource::Snapshot(
+                            now + Duration::from_millis(1)), label));
+                    } else if scenario == "cover" {
+                        bp.launch_dialog = true;
+                    }
+                    vec![]
+                };
+                let (exit, passes, (veils, old_text)) = frame(&mut bp, &mut app, events,
+                    matches!(scenario, "B" | "discard-before" | "discard-after"), scenario);
+                assert_eq!(passes, if scenario.starts_with("discard") { 2 } else { 1 });
+                if matches!(scenario, "pack" | "cover") {
+                    assert!(veils.is_empty() && !old_text);
+                } else {
+                    assert_eq!(exit, live);
+                    assert_eq!(veils, [aperture], "{scenario}: exactly one original-opacity veil");
+                    assert_eq!(old_text, matches!(scenario, "A" | "touch"));
+                }
+                let drawer = bp.quick_access.as_ref().unwrap();
+                assert!(drawer.battery_details.is_none(), "{scenario}: no old card or actionable focus");
+                assert!(drawer.footer_witness.is_none());
+                bp.launch_dialog = false;
+                app.demo = true; // next parent frame must not start real performance sampling
+                let (parent, _, (_, old_text)) = frame(&mut bp, &mut app, vec![], false, "");
+                assert!(!old_text && parent.is_some_and(|(_, _, child, _)| !child));
+            }
+        }
+    });
+    println!("W53_QAM_PAINTER_OK:{NAME}");
 }
 
 #[test]
@@ -8207,7 +8399,7 @@ pub(super) fn show(
     let _ = show_with_geometry(bp, ui, f, screen, Some(launcher), false);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn show_with_native_paint(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, fast_native_motion: bool,
 ) -> Option<NativeQamPaint> {
@@ -8404,30 +8596,62 @@ fn show_with_geometry(
     // child bypasses no parent/seat input gate and paints no live body beneath.
     let battery_scope = (preset_scope, drawer.visit, f.app.qam_identity_epochs());
     let battery_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
-    let child_uncovered = allow_preset_preview && !f.app.demo && native_qam_uncovered(bp, ui.ctx())
-        && !ui.ctx().will_discard() && !ui.is_sizing_pass() && ui.is_visible() && ui.is_enabled();
+    let child_owner_current = allow_preset_preview && !f.app.demo && native_qam_uncovered(bp, ui.ctx());
+    let child_pass_retired = ui.ctx().will_discard() || ui.is_sizing_pass();
+    let child_uncovered = child_owner_current && !child_pass_retired && ui.is_visible() && ui.is_enabled();
+    #[cfg(test)]
+    let battery_fixture = drawer.battery_fixture;
+    let battery_readback = |panel: &perf_status::Panel, source| {
+        // Test replaces only the external, already formatted sample. The
+        // real host still owns geometry, transitions, focus and input.
+        #[cfg(test)]
+        if let Some((current, text)) = battery_fixture {
+            return (current == source).then(|| text.to_owned());
+        }
+        panel.full_battery_details(source, std::time::Instant::now())
+    };
     let battery_geometry = || painted_scope.zip(steam_layout).and_then(|(scope, layout)| {
         native_battery_aperture(scope, qam_screen, layout.panel_rect,
             ui.clip_rect().intersect(ui.painter().clip_rect()), f.s, s, ui_text_scale_pct)
     });
     if drawer.battery_retired_frame == Some(battery_frame) {
         ui.ctx().request_repaint();
-        let footer = (child_uncovered && drawer.battery_exit_scope == Some(battery_scope))
-            .then(battery_geometry).flatten().map(|(_, footer)| footer);
+        let geometry = (child_uncovered && drawer.battery_exit_scope == Some(battery_scope))
+            .then(battery_geometry).flatten();
+        if let Some(exit) = drawer.battery_exit_veil {
+            if geometry.as_ref().is_some_and(|(aperture, _)| *aperture == exit.aperture)
+                && battery_readback(&drawer.perf_status, exit.source).is_some()
+            {
+                qam::performance::paint_battery_exit_veil(ui, exit.aperture);
+            } else if !child_pass_retired || !child_owner_current || drawer.battery_exit_scope != Some(battery_scope) {
+                drawer.battery_exit_veil = None;
+            }
+        }
         bp.quick_access = Some(drawer);
-        return footer;
+        return geometry.map(|(_, footer)| footer);
     }
     drawer.battery_retired_frame = None;
     drawer.battery_exit_scope = None;
+    drawer.battery_exit_veil = None;
     if let Some(details) = drawer.battery_details.as_mut() {
+        let dismiss = drawer.pending.perf_battery_back;
+        let owns = child_owner_current && details.scope == battery_scope;
+        if dismiss && owns && child_pass_retired {
+            // Keep the pending B edge for this frame's eligible pass. Do not
+            // paint a discarded pass or retire the child's presentation here.
+            drawer.scoped_input = QamPresentedGate::default();
+            drawer.footer_witness = None;
+            bp.quick_access = Some(drawer);
+            return None;
+        }
         let same_visit = child_uncovered && details.scope == battery_scope;
         let previously_painted = details.presented;
         let geometry = same_visit.then(battery_geometry).flatten();
         let aperture = geometry.as_ref().map_or(screen, |(rect, _)| *rect);
-        let readback = same_visit.then(|| drawer.perf_status.full_battery_details(
-            details.source, std::time::Instant::now(),
-        )).flatten();
-        let dismiss = drawer.pending.perf_battery_back;
+        let readback = same_visit.then(|| battery_readback(&drawer.perf_status, details.source)).flatten();
+        let exit_veil = geometry.as_ref().filter(|(current, _)| dismiss && previously_painted && readback.is_some()
+            && details.presented_aperture == Some(*current))
+            .map(|(aperture, _)| QamBatteryExitVeil { source: details.source, aperture: *aperture });
         let outcome = if dismiss { Some(true) } else { readback.as_deref().and_then(|text| {
             if drawer_surface && geometry.is_none() { return None; }
             qam::performance::draw_full_battery_details(ui, &mut details.focus, aperture, s, text,
@@ -8435,11 +8659,16 @@ fn show_with_geometry(
         }) };
         if outcome == Some(false) {
             details.presented = true;
+            details.presented_aperture = geometry.as_ref().map(|(aperture, _)| *aperture);
             // Validate the current cached state while open, without adding
             // any underlying telemetry poll or refreshing a stale sample.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         } else {
             drawer.close_battery_details(same_visit, Some(battery_frame));
+            drawer.battery_exit_veil = exit_veil;
+            if let Some(exit) = exit_veil {
+                qam::performance::paint_battery_exit_veil(ui, exit.aperture);
+            }
             if let Some(cue) = drawer.pending_sound.take() { play_sound(ui.ctx(), bp, f, cue); }
             ui.ctx().request_repaint();
         }
@@ -9196,7 +9425,8 @@ fn show_with_geometry(
                 group_entry,
             )
         } else {
-            let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f, pad_mode);
+            let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f,
+                input::active_pad_glyph_family());
             if input.help_back { Some(HelpNav::Back) } else { nav }
         };
         if help_nav == Some(HelpNav::Enter(HelpEntry::Support))
@@ -10109,7 +10339,7 @@ fn show_with_geometry(
         && !ui.ctx().will_discard()
     {
         drawer.battery_details = Some(QamBatteryDetails {
-            scope: battery_scope, source, focus: Focus::default(), presented: false, confirm: false,
+            scope: battery_scope, source, focus: Focus::default(), presented: false, presented_aperture: None, confirm: false,
         });
         drawer.scoped_input = QamPresentedGate::default();
         ui.ctx().request_repaint();
@@ -15207,11 +15437,12 @@ fn steam_quick_settings_rows(
         None,
     );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let brightness_disabled = if sys.controls.pending_light { Some(t!("Brightness change pending.")) }
-        else if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
-        else if !can_set_brightness { Some(t!("Read-only")) } else { None };
+    let brightness_pending = sys.controls.pending_light && !sys.controls.unavailable
+        && !sys.controls.loading && !f.app.demo && !f.app.exiting;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let brightness_disabled = if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
+    let brightness_pending = false;
+    let brightness_disabled = if brightness_pending { Some(t!("Brightness change pending.")) }
+        else if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
         else if !can_set_brightness { Some(t!("Read-only")) } else { None };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (airplane_disabled, wifi_disabled, bluetooth_disabled) = {
@@ -15266,7 +15497,7 @@ fn steam_quick_settings_rows(
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
         audio_navigation_available,
-        brightness_disabled, microphone_disabled, microphone_placeholder,
+        brightness_disabled, brightness_pending, microphone_disabled, microphone_placeholder,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         microphone_muted: mic_readback.and_then(|(_, _, gain, muted)| {
             let observed = gain?.min(100);
@@ -19004,6 +19235,8 @@ fn steam_notification_rows(
             rows.note(note);
         }
     }
+    let mut invite_alias_slots = std::collections::HashSet::new();
+    let can_open_invites = read_scope.current(state) && !f.app.demo && !f.app.exiting;
     let model = NotificationsModel {
         owner_epoch: (actor != 0 && state.launch_epoch != 0).then_some((actor, state.launch_epoch)),
         refresh: state.notification_refresh,
@@ -19029,6 +19262,11 @@ fn steam_notification_rows(
                     };
                 }
                 let invite = invite_index.resolve(notice, &incoming);
+                if can_open_invites && matches!(invite, QamInviteNotice::Card(_))
+                    && state.notification_read_status(Some(notice.id)) != client::NotificationReadStatus::Unknown
+                {
+                    invite_alias_slots.insert(index);
+                }
                 let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
                 let age = ui::ago(notice.time);
                 NotificationRowItem {
@@ -19046,6 +19284,7 @@ fn steam_notification_rows(
                 }
             })
             .collect(),
+        invite_alias_slots,
         service_available: data.is_some(),
     };
     let theme = rows.theme;
@@ -20076,7 +20315,7 @@ fn help_paragraph(rows: &mut DrawerRows<'_>, caption: &str) {
 
 fn draw_help_visit(
     rows: &mut DrawerRows<'_>, style: Option<Gap12>, visit: &mut HelpVisit,
-    bp: &BigPicture, f: &Frame<'_>, pad_mode: bool,
+    bp: &BigPicture, f: &Frame<'_>, observed: Option<paint::GlyphFamily>,
 ) -> Option<HelpNav> {
     let Some(origin) = visit.origin() else { return help_root_rows(rows, style); };
     help_caption(rows, &origin.label());
@@ -20112,7 +20351,7 @@ fn draw_help_visit(
             // Keep Back before the scrollable list so it remains the landing
             // target; the guide reuses the production route-aware chords.
             let back = help_button(rows, style, qa_id("help-detail-back"), t!("Back"));
-            steam_help_rows(rows, bp, f, pad_mode);
+            steam_help_rows(rows, bp, f, observed);
             return back.then_some(HelpNav::Back);
         }
     }
@@ -20120,6 +20359,202 @@ fn draw_help_visit(
     if back { Some(HelpNav::Back) } else { next }
 }
 
+
+#[test]
+fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use super::input::ButtonHintMode;
+    use super::steam_ui::glyphs::HintInputContext;
+    const NAME: &str = "w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut app = qam_painter_test_app(&ctx);
+    let mut time = 1.0;
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Spanish] {
+        crate::builtin::with_language(lang, || for s in [1.42, 1.42 * 1.5] {
+            let full = Rect::from_min_size(pos2(0., 0.), vec2(900., 550.));
+            let clip = Rect::from_min_size(pos2(455., 30.), vec2(420., 490.));
+            let mut drawer = QuickAccess::new(0., Section::System);
+            drawer.steam_mode = true;
+            drawer.help_active = true;
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.surface = super::PictureSurface::Launcher;
+            bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let guide = HelpEntry::Guide.id();
+            let next = qa_id("help-guide-next");
+            let chord = qa_id("help-chord-0");
+            let back = qa_id("help-detail-back");
+            let theme = Theme::daylight();
+            let mut frame = |drawer: &mut QuickAccess, bp: &BigPicture, observed, selected,
+                             press, offset, events: Vec<Event>| {
+                time += 0.03;
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(full),
+                    time: Some(time), events, ..Default::default() }, |ui| {
+                    let mut actions = Vec::new();
+                    let f = Frame { app: &mut app, actions: &mut actions, t: theme.clone(), s,
+                        view: full, pad: 0., now: time, x: false, y: false, lt: false, rt: false,
+                        lb: false, rb: false, start: false, stick_scroll: 0. };
+                    let body = clipped_child(ui, clip, clip);
+                    let mut visit = std::mem::replace(&mut drawer.help_visit, HelpVisit::Root);
+                    let focus = drawer.active_focus_mut();
+                    if let Some(id) = selected { focus.current = Some(id); }
+                    focus.begin(&body, None, press);
+                    let mut rows = DrawerRows { ui: &body, theme: &theme, focus, clip,
+                        span: clip.x_range(), y: clip.top() - offset, s,
+                        active: true, place: Place::Page, open_style: true };
+                    let route = draw_help_visit(&mut rows, None, &mut visit, bp, &f, observed);
+                    let focused = rows.focus.focused().map(|(r, _)| r);
+                    let current = rows.focus.current;
+                    let physical = rows.focus.exists(chord);
+                    drawer.help_visit = visit;
+                    drawer.record_footer_focus(&body, clip, full, true);
+                    result = Some((route, focused, current, physical, drawer.footer_scope(ui.ctx()).target_rect()));
+                    assert!(actions.is_empty());
+                });
+                let ink = textures.with_frame(&mut out, |_, out| out.shapes.iter().filter_map(|entry|
+                    match &entry.shape { egui::Shape::Text(t) => Some((t.galley.text().to_owned(), entry.clip_rect)),
+                        _ => None }).collect::<Vec<_>>());
+                (result.unwrap(), ink)
+            };
+            frame(&mut drawer, &bp, None, Some(guide), false, 0.0, vec![]);
+            let (root, _) = frame(&mut drawer, &bp, None, Some(guide), true, 0.0, vec![]);
+            assert_eq!(root.0, Some(HelpNav::Enter(HelpEntry::Guide)));
+            apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, root.0.unwrap(), HelpSupport::SignIn);
+            let (first, _) = frame(&mut drawer, &bp, None, Some(next), false, 0.0, vec![]);
+            let next_rect = first.1.expect("actual next target was laid out");
+            let offset = if clip.contains_rect(next_rect) { 0.0 } else { next_rect.top() - clip.top() - 4.0 };
+            frame(&mut drawer, &bp, None, Some(next), false, offset, vec![]);
+            let (second, _) = frame(&mut drawer, &bp, None, Some(next), true, offset, vec![]);
+            assert_eq!(second.0, Some(HelpNav::ShowShortcuts));
+            apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, second.0.unwrap(), HelpSupport::SignIn);
+            assert!(matches!(&drawer.help_visit, HelpVisit::Guide { shortcuts: true }));
+
+            let (keys, ink) = frame(&mut drawer, &bp, None, Some(back), false, 0.0, vec![]);
+            assert!(keys.4.is_some() && !keys.3, "only the real Back owns Select");
+            let (line, hint_clip) = ink.iter().find(|(text, visible)| text.starts_with("F2")
+                && visible.is_positive()).expect("mapped shortcut actually painted");
+            assert!(line.contains(t!("Quick Access")));
+            let pos = hint_clip.center();
+            let touch = |pressed| vec![
+                Event::Touch { pos, device_id: TouchDeviceId(1), id: TouchId(11), force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+                Event::PointerMoved(pos),
+                Event::PointerButton { button: PointerButton::Primary, pos, pressed, modifiers: Modifiers::NONE },
+            ];
+            assert_eq!(frame(&mut drawer, &bp, None, None, false, 0.0, touch(true)).0.0, None);
+            assert_eq!(frame(&mut drawer, &bp, None, None, false, 0.0, touch(false)).0.0, None);
+
+            bp.pads = 1;
+            assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+            let (pad, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::Nintendo),
+                Some(chord), true, 0.0, vec![]);
+            assert!(pad.3 && pad.4.is_none() && pad.0.is_none(), "instruction has no Select");
+            bp.steam_hint_context = HintInputContext::Keyboard;
+            assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+            let (auto, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::PlayStation),
+                Some(chord), false, 0.0, vec![]);
+            assert!(auto.3, "Auto keyboard footer is not a pad-disconnect event");
+            bp.pads = 0;
+            let (unplug, ink) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::PlayStation),
+                Some(chord), true, 0.0, vec![]);
+            assert_eq!((unplug.0, unplug.2, unplug.3), (None, Some(back), false));
+            assert!(ink.iter().any(|(text, _)| text.starts_with("Esc")));
+            let (fresh, _) = frame(&mut drawer, &bp, None, Some(back), true, 0.0, vec![]);
+            assert_eq!(fresh.0, Some(HelpNav::Back));
+        });
+    }
+    println!("W53_QAM_PAINTER_OK:{NAME}");
+}
+
+#[test]
+fn w53_qam_force_quit_hint_describes_covered_and_real_receiver() {
+    const NAME: &str = "w53_qam_force_quit_hint_describes_covered_and_real_receiver";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut app = qam_painter_test_app(&ctx);
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(860.0, 660.0));
+    let clip = Rect::from_min_size(pos2(520., 0.), vec2(310.0, 645.0));
+    for (lang, precondition) in [
+        (i18n::Lang::SimplifiedChinese, "先关闭快捷访问"),
+        (i18n::Lang::French, "Fermez l’accès rapide"),
+        (i18n::Lang::Spanish, "Cierra el acceso rápido"),
+    ] {
+        crate::builtin::with_language(lang, || {
+            // Every locale starts with the old game before switching to the
+            // new one; do not let the previous case's revision satisfy this one.
+            app.state.playing = Some(42);
+            app.state.playing_revision = 1;
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.surface = super::PictureSurface::Launcher;
+            bp.pads = 1;
+            bp.quick_access = Some(QuickAccess::new(0., Section::System));
+            let scope = super::menu::ForceQuitIdentity::current(&app).unwrap();
+            let ticket = input::ForceQuitTicket::fixture(8, 1);
+            bp.force_quit = Some(super::menu::ForceQuitAdmission::new(&bp, scope, ticket));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                assert!(super::menu::force_quit_reviewable_after_qam(&bp, ui, &app));
+                assert!(!super::menu::open_force_quit(&mut bp, ui, &app, 1.), "QAM still owns the input");
+                assert!(bp.menu.is_none());
+                let stop = qa_id("help-chord-6");
+                let mut focus = Focus::default();
+                focus.current = Some(stop);
+                focus.begin(ui, None, true);
+                let mut actions = Vec::new();
+                let f = Frame { app: &mut app, actions: &mut actions, t: Theme::daylight(), s: 2.13,
+                    view: screen, pad: 0., now: 1., x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0. };
+                let theme = Theme::daylight();
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                    span: clip.x_range(), y: -100.0, s: 2.13, active: true, place: Place::Page, open_style: true };
+                steam_help_rows(&mut rows, &bp, &f, Some(paint::GlyphFamily::Nintendo));
+                assert!(rows.focus.exists(stop));
+                assert!(ui.ctx().viewport(|v| v.this_pass.widgets.get(stop).is_none()),
+                    "read-only explanation creates no interaction widget");
+                assert!(actions.is_empty());
+            });
+            textures.with_frame(&mut out, |_, output| {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text().contains(precondition))),
+                    "the real caption must name the closure prerequisite");
+                assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == t!("Force quit current game"))));
+            });
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                bp.quick_access = None;
+                assert!(!super::menu::open_force_quit(&mut bp, ui, &app, 2.),
+                    "closing QAM cannot reuse its covered ticket");
+                bp.force_quit = Some(super::menu::ForceQuitAdmission::new(&bp, scope, ticket));
+                app.state.playing = Some(43);
+                app.state.playing_revision = 2;
+                assert!(!super::menu::open_force_quit(&mut bp, ui, &app, 2.), "old game cannot receive it");
+                app.state.playing_revision = 0;
+                assert!(!super::menu::force_quit_reviewable_after_qam(&bp, ui, &app));
+                app.state.playing_revision = 2;
+                let new_scope = super::menu::ForceQuitIdentity::current(&app).unwrap();
+                bp.force_quit = Some(super::menu::ForceQuitAdmission::new(&bp, new_scope,
+                    input::ForceQuitTicket::fixture(11, 2)));
+                assert!(super::menu::open_force_quit(&mut bp, ui, &app, 2.),
+                    "only a fresh exact producer ticket opens the existing Stop review");
+                assert!(bp.menu.is_some());
+            });
+            textures.finish(&mut out);
+        });
+    }
+    println!("W53_QAM_PAINTER_OK:{NAME}");
+}
 
 #[test]
 fn m28li_help_partial_back_retires_footer_select_before_reveal() {
@@ -21278,11 +21713,17 @@ pub(super) fn help_chord_model(
     route.model(family, input::swapped_ab(), cfg!(all(target_os = "linux", target_arch = "aarch64")))
 }
 
-fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
-    let observed = pad_mode.then(input::active_pad_glyph_family).flatten();
+fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>,
+    observed: Option<paint::GlyphFamily>,
+) {
+    // Footer keycap preference and the controller actually seen by the
+    // launcher are independent. A preference never supplies a controller.
     let model = help_chord_model(bp, f, observed);
-    rows.y = super::steam_ui::qam::help::draw_help(
+    let reviewable_after_close = model.can_review_force_quit()
+        && super::menu::force_quit_reviewable_after_qam(bp, rows.ui, f.app);
+    rows.y = qam::help::draw_qam_help(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place, &model,
+        reviewable_after_close,
     );
 }
 

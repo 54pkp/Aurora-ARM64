@@ -1014,12 +1014,14 @@ impl ForceQuitIdentity {
 impl StopScope {
     fn current_for(bp: &BigPicture, app: &super::SteamApp, id: AppId) -> Option<Self> {
         let identity = ForceQuitIdentity::current(app)?;
-        (identity.app == id
-            && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-            && !bp.launch_dialog && !bp.guide_chord_sheet
-            && bp.game_gear_menu.is_none() && bp.quick_access.is_none())
+        (identity.app == id && Self::uncovered_except_qam(bp) && bp.quick_access.is_none())
             .then(|| identity.scope(bp))
+    }
+
+    fn uncovered_except_qam(bp: &BigPicture) -> bool {
+        !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.guide_chord_sheet && bp.game_gear_menu.is_none()
     }
 
     fn current(bp: &BigPicture, f: &Frame, id: AppId) -> Option<Self> {
@@ -1150,22 +1152,38 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
     true
 }
 
+fn force_quit_receiver_ready(bp: &BigPicture, ui: &Ui) -> bool {
+    bp.active && bp.menu.is_none() && !bp.chat_input_blocked && !bp.launch_modal_owns_input()
+        && bp.library_filter_drawer.is_none() && bp.shortcut_picker.is_none()
+        && ui.is_enabled() && ui.is_visible() && super::handoff::focused(ui.ctx())
+}
+
+fn force_quit_review_route(app: &super::SteamApp, id: AppId) -> Option<GameStopReview> {
+    GameStopReview::capture_explicit_force(&app.state, id)
+        .or_else(|| GameStopReview::capture_with_info(&app.state, id))
+}
+
+/// Read-only evidence for Help: if QAM were closed, the current game and
+/// page would permit a new physical chord to request a Stop review. This
+/// neither grants a ticket nor makes the chord actionable through QAM.
+pub(super) fn force_quit_reviewable_after_qam(bp: &BigPicture, ui: &Ui, app: &super::SteamApp) -> bool {
+    force_quit_receiver_ready(bp, ui) && StopScope::uncovered_except_qam(bp)
+        && ForceQuitIdentity::current(app).is_some_and(|identity|
+            force_quit_review_route(app, identity.app).is_some())
+}
+
 /// A producer-verified chord enters the existing Stop review at the real
 /// originating page. It cannot pretend to have come from a Game detail row.
 pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamApp, now: f64) -> bool {
     let Some(mut admission) = bp.force_quit.take() else { return false; };
     let id = admission.scope.app;
-    if admission.opened || !bp.active || bp.menu.is_some()
-        || bp.chat_input_blocked || bp.launch_modal_owns_input()
-        || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some()
-        || !ui.is_enabled() || !ui.is_visible() || !super::handoff::focused(ui.ctx())
+    if admission.opened || !force_quit_receiver_ready(bp, ui)
         || ui.ctx().current_pass_index() != 0
         || StopScope::current_for(bp, app, id) != Some(admission.scope)
     {
         return false;
     }
-    let Some(route) = GameStopReview::capture_explicit_force(&app.state, id)
-        .or_else(|| GameStopReview::capture_with_info(&app.state, id)) else { return false; };
+    let Some(route) = force_quit_review_route(app, id) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(now);
     admission.opened = true;
