@@ -2080,6 +2080,21 @@ fn current_friend_row_game(state: &client::State, p: &Persona, presence: RemoteF
         && state.friends.get(&p.steam_id) == Some(&model::Relationship::Friend))
 }
 
+fn paint_friend_avatar(ui: &mut Ui, t: &Theme, url: &str, size: f32, status: egui::Color32) {
+    let (_, rect) = ui.allocate_space(egui::Vec2::splat(size));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let radius = egui::CornerRadius::same((size / 2.0) as u8);
+    if !w::paint_cover(ui, rect, url, radius) {
+        ui.painter().rect_filled(rect, radius, t.surface_hover);
+    }
+    let r = (size * 0.14).max(4.0);
+    let center = rect.right_bottom() - egui::Vec2::splat(r * 0.9);
+    ui.painter().circle_filled(center, r + 2.0, t.chrome);
+    ui.painter().circle_filled(center, r, status);
+}
+
 fn paint_friend_row(
     ui: &mut Ui, t: &Theme, state: &client::State, p: &Persona,
     actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle,
@@ -2117,15 +2132,17 @@ fn paint_friend_row(
     if !matches!(style, FriendRowStyle::Standard) {
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
     }
-    w::avatar(&mut child, t, &art::avatar(p.avatar_hash.as_deref()), if compact { 24.0 } else { 36.0 }, Some(color));
+    // Paint the avatar without an inner click sense so the row's own stable
+    // row_id owns clicks and context menus across the full row hit area.
+    paint_friend_avatar(&mut child, t, &art::avatar(p.avatar_hash.as_deref()), if compact { 24.0 } else { 36.0 }, color);
     child.add_space(4.0);
     child.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(1.0);
         let nc = if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text };
-        ui.add(egui::Label::new(w::text_medium(&name, if compact { 12.0 } else { 14.0 }, nc)).truncate());
+        ui.add(egui::Label::new(w::text_medium(&name, if compact { 12.0 } else { 14.0 }, nc)).truncate().selectable(false));
         // The game is a link to its page.
-        let label = ui.add(egui::Label::new(w::text(&status, if compact { 10.0 } else { 12.0 }, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate());
+        let label = ui.add(egui::Label::new(w::text(&status, if compact { 10.0 } else { 12.0 }, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate().selectable(false));
         if let Some(target) = game {
             let r = ui.interact(label.rect, row_id.with(("game-link", target)), Sense::click());
             // The game is a link of its own: underlined while the pointer is
