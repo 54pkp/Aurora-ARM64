@@ -361,15 +361,15 @@ fn receipt_label(
 enum PreviewResolve {
     Ready(PreviewImage),
     Loading,
-    Clipped(PreviewImage),
+    Clipped,
     Unavailable,
 }
 
 impl PreviewResolve {
-    fn into_image(self) -> Option<PreviewImage> {
+    fn image(&self) -> Option<PreviewImage> {
         match self {
-            Self::Ready(image) => Some(image),
-            Self::Loading | Self::Clipped(_) | Self::Unavailable => None,
+            Self::Ready(image) => Some(*image),
+            Self::Loading | Self::Clipped | Self::Unavailable => None,
         }
     }
 
@@ -378,14 +378,7 @@ impl PreviewResolve {
     }
 
     fn is_clipped(&self) -> bool {
-        matches!(self, Self::Clipped(_))
-    }
-
-    fn candidate(&self) -> Option<PreviewImage> {
-        match self {
-            Self::Ready(image) | Self::Clipped(image) => Some(*image),
-            Self::Loading | Self::Unavailable => None,
-        }
+        matches!(self, Self::Clipped)
     }
 
     fn is_loading(&self) -> bool {
@@ -403,10 +396,21 @@ fn preview_placeholder(paint_pending: bool, loading: bool) -> &'static str {
     }
 }
 
+// File selection is not an accepted save. Both foreground and passive
+// previews leave that message to the full-width Change row.
+fn artwork_preview_placeholder(receipt: Receipt, choosing: bool, loading: bool, clipped: bool) -> &'static str {
+    let saving = is_pending(receipt);
+    if clipped || (choosing && !saving) {
+        ""
+    } else {
+        preview_placeholder(saving, loading)
+    }
+}
+
 fn resolve_contained_texture(texture: egui::load::SizedTexture, bounds: Rect, visible: Rect) -> PreviewResolve {
     match contain(bounds, texture.size) {
         Some(target) if target.intersect(visible).is_positive() => PreviewResolve::Ready((texture, target)),
-        Some(target) => PreviewResolve::Clipped((texture, target)),
+        Some(_) => PreviewResolve::Clipped,
         None => PreviewResolve::Unavailable,
     }
 }
@@ -677,8 +681,7 @@ fn draw_bound(
             && source.as_deref().is_some_and(is_registered_uri)
             && visible.contains(preview.min)
             && visible.contains(preview.max);
-        let candidate = resolved.candidate();
-        let image = resolved.into_image();
+        let image = resolved.image();
         y += if odin_body {
             90.0 * s + card_gap
         } else {
@@ -793,9 +796,10 @@ fn draw_bound(
         if passive {
             let resolved = painted.as_mut().map_or(PreviewResolve::Unavailable, |painted|
                 painted.passive_image(ui.ctx(), index, kind, receipt, preview, visible));
-            let placeholder = if resolved.is_clipped() { "" }
-                else { preview_placeholder(is_pending(receipt), false) };
-            draw_preview(ui, preview, visible, resolved.into_image(), placeholder, odin_body, s);
+            let placeholder = artwork_preview_placeholder(
+                receipt, picker.kind() == Some(kind), false, resolved.is_clipped(),
+            );
+            draw_preview(ui, preview, visible, resolved.image(), placeholder, odin_body, s);
             continue;
         }
 
@@ -820,13 +824,15 @@ fn draw_bound(
         };
         let placeholder = if !bound {
             t!("Unavailable")
-        } else if clipped {
-            ""
         } else {
-            preview_placeholder(is_pending(latest.receipt) || picker.kind() == Some(kind), loading)
+            artwork_preview_placeholder(latest.receipt, picker.kind() == Some(kind), loading, clipped)
         };
+        draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
+        // An upload/contained texture is not a painted witness. In particular,
+        // a fully clipped brush must not become visible merely by moving the
+        // viewport while a native chooser has taken focus.
         if let (Some(painted), Some((texture, _)), Some(source)) =
-            (painted.as_mut(), candidate.as_ref().filter(|_| image.is_some() || clipped), source.as_deref())
+            (painted.as_mut(), image, source.as_deref())
         {
             let still_owner = ui.ctx().tex_manager().read().meta(texture.id).and_then(|meta| {
                 let name = meta.name.as_str();
@@ -834,12 +840,11 @@ fn draw_bound(
                     .then(|| meta.name.clone())
             });
             painted.rows[index] = Some(PaintedPreview {
-                texture: *texture,
+                texture,
                 custom: latest.custom.clone(),
                 still_owner,
             });
         }
-        draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
     }
     if let Some(painted) = painted {
         painted.save(ui.ctx());
@@ -1216,7 +1221,7 @@ mod tests {
                 let mut fit = None;
                 let mut cover = None;
                 let mut out = ctx.run_ui(Default::default(), |ui| {
-                    fit = resolve_preview(ui, bounds, bounds, Some(&art.uri)).into_image();
+                    fit = resolve_preview(ui, bounds, bounds, Some(&art.uri)).image();
                     let cover_slot = bounds.translate(vec2(60.0, 0.0));
                     cover = w::cover_texture_first_for_size(ui, cover_slot.size(), &[&art.uri]).1;
                     draw_preview(ui, bounds, bounds, fit, "", false, 1.0);
@@ -1357,12 +1362,12 @@ mod tests {
                     let mut result = None;
                     let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
                         let resolved = resolve_contained_texture(texture, bounds, visible);
-                        draw_preview(ui, bounds, visible, resolved.candidate().filter(|_| resolved.is_ready()),
+                        draw_preview(ui, bounds, visible, resolved.image(),
                             if resolved.is_clipped() { "" } else { preview_placeholder(false, false) }, true, scale);
                         result = Some(resolved);
                     });
                     textures.with_frame(&mut out, |frame, output| {
-                        assert!(matches!(result, Some(PreviewResolve::Clipped(_))));
+                        assert!(matches!(result, Some(PreviewResolve::Clipped)));
                         assert!(frame.image(handle.id()).is_some());
                         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                             if rect.rect == bounds && shape.clip_rect == visible)));
@@ -1374,23 +1379,49 @@ mod tests {
     }
 
     #[test]
+    fn m34j_artwork_picker_and_receipt_use_distinct_preview_labels() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let import = ChangeOperation::Import;
+                for loading in [false, true] {
+                    assert_eq!(artwork_preview_placeholder(None, true, loading, false), "");
+                }
+                assert_eq!(artwork_preview_placeholder(None, false, false, false), t!("Preview unavailable"));
+                assert_eq!(artwork_preview_placeholder(None, false, true, false), t!("Loading…"));
+                let pending = Some((import, ChangeStatus::Pending));
+                assert_eq!(artwork_preview_placeholder(pending, false, false, false), t!("Saving…"));
+                assert_eq!(artwork_preview_placeholder(pending, true, true, false), t!("Saving…"));
+                assert_eq!(artwork_preview_placeholder(pending, false, false, true), "");
+                let failed = Some((import, ChangeStatus::Failed(ChangeError::Source)));
+                assert_eq!(artwork_preview_placeholder(failed, false, false, false), t!("Preview unavailable"));
+                assert_eq!(receipt_label(failed, false, false), Some(t!("Could not read the selected image")));
+                assert_eq!(receipt_label(None, false, false), None);
+                assert_eq!(receipt_label(Some((import, ChangeStatus::Applied)), true, false), None);
+            });
+        }
+    }
+
+    #[test]
     fn w53_properties_art_chooser_blur_is_passive_and_cancel_retires_prior_feedback() {
         use crate::local_art::preview_test_art::Registration;
         const KINDS: [&str; 3] = ["capsule", "hero", "logo"];
-        let png = |color: [u8; 4]| {
+        let png = |w, h, color: [u8; 4]| {
             let mut bytes = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(64, 48, image::Rgba(color)))
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(color)))
                 .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
             bytes.into_inner()
         };
         for (case, lang, scale) in [
             (0, i18n::Lang::SimplifiedChinese, 1.0_f32),
             (1, i18n::Lang::Russian, 1.5_f32),
+            (2, i18n::Lang::English, 1.5_f32),
         ] {
             crate::builtin::with_language(lang, || {
                 let app = 4_210_201_124 + case;
-                let mut sources = KINDS.map(|kind|
-                    Some(Registration::new(app, kind, "png", png([26, 160, 38, 255]), [64, 48])));
+                let mut sources = KINDS.map(|kind| {
+                    let [w, h] = if kind == "hero" { [256, 16] } else { [64, 48] };
+                    Some(Registration::new(app, kind, "png", png(w, h, [26, 160, 38, 255]), [w, h]))
+                });
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 ui::install_fonts(&ctx);
@@ -1408,11 +1439,15 @@ mod tests {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
                 let cell = picker_cell(&ctx);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1450.0, 1250.0));
-                let start = |_: &mut ArtworkPicker, _: &egui::Context, _: Binding,
-                    _: &'static str, _: Option<String>| -> Result<(), ChangeError> {
-                    panic!("old input must never open a native chooser");
+                let allow_fresh_pick = std::cell::Cell::new(false);
+                let start = |picker: &mut ArtworkPicker, ctx: &egui::Context, scope: Binding,
+                    kind: &'static str, previous: Option<String>| -> Result<(), ChangeError> {
+                    assert!(allow_fresh_pick.replace(false) && kind == "hero",
+                        "old input must never open a native chooser");
+                    picker.start_buffered_test_pick(ctx, &rt, scope, kind, previous, Err(ChangeError::Source));
+                    Ok(())
                 };
-                let mut render = |bp: &mut BigPicture, focused, cover, press| {
+                let mut render = |bp: &mut BigPicture, focused, cover, press, clip| {
                     let mut out = ctx.run_ui(egui::RawInput {
                         focused, screen_rect: Some(screen), ..Default::default()
                     }, |ui| {
@@ -1420,7 +1455,7 @@ mod tests {
                         draw_bound(bp, ui, DrawAuthority {
                             owner: 7, launch_epoch: 3, allowed: true, start_picker: &start,
                             reset_art: |_, _, _| panic!("test must never write artwork"),
-                        }, app, Some(7), cover, 22.0, 25.0, 1060.0, screen, scale,
+                        }, app, Some(7), cover, 22.0, 25.0, 1060.0, clip, scale,
                             true, 6.0, 44.0 * scale, 48.0 * scale, false, false);
                     });
                     textures.with_frame(&mut out, |frame, output| {
@@ -1442,12 +1477,16 @@ mod tests {
                         assert!(ids.is_subset(&mesh_ids));
                         let waiting = output.shapes.iter().any(|shape| matches!(&shape.shape,
                             egui::Shape::Text(text) if text.galley.text() == t!("Waiting for file selection")));
+                        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Saving…")
+                                || text.galley.text() == t!("Artwork saved"))),
+                            "selection, clipping, and rejected replies are not saves");
                         (ids, waiting)
                     })
                 };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 let warm = loop {
-                    let (ids, _) = render(&mut bp, true, false, false);
+                    let (ids, _) = render(&mut bp, true, false, false, screen);
                     if ids.len() == 3 { break ids; }
                     assert!(std::time::Instant::now() < deadline, "three registered previews did not paint");
                     std::thread::sleep(std::time::Duration::from_millis(8));
@@ -1462,11 +1501,11 @@ mod tests {
                     );
                 };
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
-                let (blur, waiting) = render(&mut bp, false, false, true);
+                let (blur, waiting) = render(&mut bp, false, false, true, screen);
                 assert_eq!(blur, warm);
                 assert!(waiting, "a buffered cancel cannot be read while blurred");
                 assert_eq!(cell.lock().unwrap().kind(), Some("hero"));
-                let change_retired = render(&mut bp, true, false, true);
+                let change_retired = render(&mut bp, true, false, true, screen);
                 assert_eq!(change_retired, (warm.clone(), false));
                 assert_eq!(bp.focus.current, Some(hero_row));
                 assert_eq!(bp.preferred, Some(hero_row));
@@ -1480,34 +1519,72 @@ mod tests {
                 }
 
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Err(ChangeError::Source));
-                assert_eq!(render(&mut bp, false, false, false), (warm.clone(), true));
+                assert_eq!(render(&mut bp, false, false, false, screen), (warm.clone(), true));
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"), None);
                 bp.focus.current = None;
                 bp.preferred = None;
-                assert_eq!(render(&mut bp, true, false, true), (warm.clone(), false));
+                assert_eq!(render(&mut bp, true, false, true, screen), (warm.clone(), false));
                 assert_eq!(bp.focus.current, Some(hero_row));
                 assert_eq!(bp.preferred, Some(hero_row));
                 assert_eq!(cell.lock().unwrap().kind(), None, "old confirm cannot reopen the failed chooser");
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
                     Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
 
+                // Only the bottom of the wide hero's container is visible in
+                // this pass, not the centered brush. The logo really paints.
+                let painted_key = PaintedPreviews::key(&ctx);
+                let [hero, logo] = ctx.data(|data| {
+                    let painted = data.get_temp::<PaintedPreviews>(painted_key).unwrap();
+                    [1, 2].map(|i| painted.rows[i].as_ref().unwrap().texture.id)
+                });
+                let hero_top = 25.0 + 3.0 * (48.0 * scale + 6.0) + 90.0 * scale + 6.0;
+                let clipped_hero = Rect::from_min_max(pos2(0.0, hero_top + 75.0 * scale), screen.max);
+                let (clipped_ids, _) = render(&mut bp, true, false, false, clipped_hero);
+                assert!(!clipped_ids.contains(&hero) && clipped_ids.contains(&logo));
+                start_buffered(sources[2].as_ref().unwrap(), "logo", Ok(None));
+                let (expanded_blur, waiting) = render(&mut bp, false, false, false, screen);
+                assert!(waiting && expanded_blur.contains(&logo));
+                assert!(!expanded_blur.contains(&hero), "clipped-but-loaded hero never painted");
+                assert_eq!(render(&mut bp, true, false, false, screen), (warm.clone(), false));
+
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
                 let old = sources[2].take().unwrap();
                 let retired = old.uri.clone();
                 drop(old);
-                sources[2] = Some(Registration::new(app, "logo", "png", png([26, 160, 38, 255]), [64, 48]));
+                sources[2] = Some(Registration::new(app, "logo", "png", png(64, 48, [26, 160, 38, 255]), [64, 48]));
                 assert_ne!(sources[2].as_ref().unwrap().uri, retired);
-                let (blur, waiting) = render(&mut bp, false, false, false);
+                let (blur, waiting) = render(&mut bp, false, false, false, screen);
                 assert!(waiting && blur.len() == 2 && blur.is_subset(&warm));
-                assert_eq!(render(&mut bp, false, true, false), (Default::default(), false));
+                assert_eq!(render(&mut bp, false, true, false, screen), (Default::default(), false));
                 assert_eq!(cell.lock().unwrap().kind(), None, "covered chooser must retire without consuming");
+                assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
+                    Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
+
+                // Replay a fresh Change press on an in-memory invalid image.
+                // The first foreground pass used to claim Saving immediately
+                // after opening the chooser, before it had selected anything.
+                drop(sources[1].take());
+                let invalid = Registration::new(app, "hero", "png", vec![0x00], [256, 16]);
+                sources[1] = Some(invalid);
+                bp.focus.current = Some(hero_row);
+                for _ in 0..3 {
+                    let (ids, waiting) = render(&mut bp, true, false, false, screen);
+                    assert!(!ids.contains(&hero) && !waiting);
+                }
+                allow_fresh_pick.set(true);
+                render(&mut bp, true, false, true, screen);
+                assert!(!allow_fresh_pick.get(), "press must open exactly the buffered picker");
+                assert_eq!(cell.lock().unwrap().kind(), Some("hero"));
+                let (no_hero, waiting) = render(&mut bp, false, false, false, screen);
+                assert!(waiting && !no_hero.contains(&hero));
+                assert!(!render(&mut bp, true, false, false, screen).1);
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
                     Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
 
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
                 bp.open(Page::GameManage(app + 20), 2.0);
                 bp.manage.property_tab = GamePropertiesTab::Customization;
-                assert_eq!(render(&mut bp, true, false, false), (Default::default(), false));
+                assert_eq!(render(&mut bp, true, false, false, screen), (Default::default(), false));
                 assert_eq!(cell.lock().unwrap().kind(), None, "another game cannot receive old Cancel");
                 assert_ne!(bp.focus.current, Some(hero_row));
             });
