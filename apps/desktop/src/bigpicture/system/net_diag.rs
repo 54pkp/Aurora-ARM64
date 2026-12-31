@@ -508,6 +508,17 @@ pub(crate) struct ScopedWifiReadback {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ScopedWifiReadback {
+    /// Only a sample started strictly after this visit opened can supply
+    /// addresses. Keep the same cache entry available to the Internet root.
+    pub(crate) fn for_visit(
+        receipt: Option<&(Self, std::time::Instant)>, opened: std::time::Instant,
+    ) -> Option<&Self> {
+        receipt.filter(|(_, sampled_at)| *sampled_at > opened).map(|(network, _)| network)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WifiBroadcast {
     pub(crate) ssid: String,

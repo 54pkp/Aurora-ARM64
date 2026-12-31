@@ -1317,9 +1317,7 @@ impl Controls {
     /// The page's visit floor further restricts the already admitted group.
     /// This is the start of the worker observation, not receipt delivery.
     pub(crate) fn scoped_wifi_readback_after(&self, opened: Instant) -> Option<&ScopedWifiReadback> {
-        self.scoped_wifi_readback.as_ref()
-            .filter(|(_, sampled_at)| *sampled_at > opened)
-            .map(|(group, _)| group)
+        ScopedWifiReadback::for_visit(self.scoped_wifi_readback.as_ref(), opened)
     }
 
     /// Only a confirmed idle radio can be toggled; queue_radio and its

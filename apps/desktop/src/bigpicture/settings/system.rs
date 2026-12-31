@@ -13179,7 +13179,7 @@ fn draw_projected_network_details(
         Some(ipv6), ethernet, projected.route_readouts.clone(), projected.no_dns_reported);
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn draw_live_network_details_from_cache(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     hide_host: bool, clock: Option<&str>,
@@ -13224,6 +13224,7 @@ mod w41_network_settings_tests {
         details_frame_with_size(bp, ctx, textures, covered, vec2(1080.0, 1770.0), draw)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn live_details_frame_size(bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool, size: egui::Vec2) -> Vec<String> {
         details_frame_with_size(bp, ctx, textures, covered, size, |bp, ui, screen| {
@@ -13273,6 +13274,7 @@ mod w41_network_settings_tests {
         })
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn live_details_frame(
         bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
@@ -13280,6 +13282,32 @@ mod w41_network_settings_tests {
         details_frame_with(bp, ctx, textures, covered, |bp, ui, screen| {
             draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
         })
+    }
+
+    // Exercise the exact worker-to-visit boundary without constructing an
+    // Odin SystemMonitor. Late delivery does not change the observation time.
+    #[test]
+    fn w53_wifi_details_portable_visit_filters_stale_equal_and_missing_receipts() {
+        use net_diag::ScopedWifiReadback;
+        let observed = Instant::now();
+        let step = Duration::from_millis(1);
+        let mut sample = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+        sample.network.detail.dns = vec!["192.0.2.53".into()];
+        let receipt = (sample, observed + step);
+        let project = |opened| project_scoped_network_details(
+            Wifi::Connected, false, ScopedWifiReadback::for_visit(Some(&receipt), opened), false, None,
+        );
+        let fresh = project(observed);
+        assert!(fresh.receipt_current);
+        assert_eq!(fresh.ipv4, "192.0.2.27/24");
+        assert!(!fresh.dns.is_empty());
+        for opened in [observed + step, observed + step * 2] {
+            let stale = project(opened);
+            assert!(stale.connected && !stale.receipt_current);
+            assert!(stale.ipv4.is_empty() && stale.dns.is_empty() && stale.observed_ssid.is_none());
+            assert!(ScopedWifiReadback::for_visit(None, opened).is_none());
+        }
+        assert_eq!(receipt.0.network.detail.ip4_address, "192.0.2.27/24");
     }
 
     #[test]
@@ -13431,6 +13459,7 @@ mod w41_network_settings_tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w53_network_details_visit_refresh_paints_only_post_open_samples() {
         use crate::bigpicture::system::SystemMonitor;
@@ -13494,6 +13523,7 @@ mod w41_network_settings_tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w53_wifi_details_reentry_waits_for_post_open_observation() {
         use net_diag::WifiReachability::{Full, NoInternet, Portal};
