@@ -32,6 +32,12 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     }
 }
 
+/// An update-required current copy has no launch route to advertise. This
+/// passive reason never implies that a route, dependency, or Play is ready.
+pub(crate) fn detail_update_required_preview() -> String {
+    t!("An update is required before this game can launch. The launch method will be checked again after the update.").to_owned()
+}
+
 /// The current-copy native Game Info uses the same existing launch wording,
 /// but a bounded passive reading surface. A cold/stale observation is never a
 /// failure or a successful launch. Preserve localized known reasons and trim
@@ -138,6 +144,17 @@ fn pending() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m35t_update_preview_does_not_advertise_a_ready_route() {
+        let route=LaunchMode::NoSteam{reason:"Runs with Synthetic-Proton".into()};
+        assert!(detail_copy_preview(Some(&route)).contains("Synthetic-Proton"));
+        let blocked=detail_update_required_preview();
+        assert_eq!(blocked,t!("An update is required before this game can launch. The launch method will be checked again after the update."));
+        assert_ne!(blocked,detail_copy_preview(Some(&route)));
+        assert_ne!(blocked,detail_copy_preview(None));
+        assert!(!blocked.contains("Synthetic-Proton"));
+    }
 
     #[test]
     fn w53_game_info_launch_preview_keeps_current_wording_and_bounds_opaque_text() {
