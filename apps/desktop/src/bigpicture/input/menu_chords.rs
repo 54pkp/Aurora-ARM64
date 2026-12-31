@@ -956,8 +956,32 @@ mod tests {
         let mut minimized_viewport = egui::RawInput { events: vec![f12(true)], ..Default::default() };
         minimized_viewport.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
         let secondary = ViewportId::from_hash_of("w53-direct-screenshot-secondary");
-        let mut secondary_raw = egui::RawInput { events: vec![f12(true)], ..Default::default() };
-        secondary_raw.viewport_id = secondary;
+        let mut secondary_raw = egui::RawInput {
+            viewport_id: secondary,
+            events: vec![f12(true)],
+            ..Default::default()
+        };
+        // As in the native backend, changing the active ID must also supply
+        // that viewport's metadata. Keep the child and root in the map.
+        secondary_raw.viewports.insert(secondary, egui::ViewportInfo {
+            parent: Some(ViewportId::ROOT),
+            focused: Some(true),
+            ..Default::default()
+        });
+        secondary_raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(false);
+
+        let mut check_edge = |raw: egui::RawInput, expected| {
+            let viewport = raw.viewport_id;
+            let mut observed = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() == 0 {
+                    observed = Some((ctx.viewport_id(), direct_screenshot_edge(ctx)));
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(observed, Some((viewport, expected)));
+        };
 
         for raw in [
             egui::RawInput { events: vec![f12(true)], focused: false, ..Default::default() },
@@ -970,21 +994,19 @@ mod tests {
             },
             secondary_raw,
         ] {
-            let vp = raw.viewport_id;
-            let mut out = ctx.run_ui(raw, |ui| {
-                assert!(!direct_screenshot_edge(ui.ctx()));
-            });
-            textures.finish(&mut out);
-            let mut release = egui::RawInput { events: vec![f12(false)], ..Default::default() };
-            release.viewport_id = vp;
-            let mut out = ctx.run_ui(release, |_| {});
-            textures.finish(&mut out);
+            // The release belongs to the same viewport as the rejected edge.
+            // Retain its metadata while replacing the per-frame events.
+            let release = egui::RawInput { events: vec![f12(false)], ..raw.clone() };
+            check_edge(raw, false);
+            check_edge(release, false);
         }
 
-        let mut out = ctx.run_ui(egui::RawInput { events: vec![f12(true)], focused: true, ..Default::default() }, |ui| {
-            assert!(direct_screenshot_edge(ui.ctx()));
-        });
-        textures.finish(&mut out);
+        // Returning to ROOT must not dispatch an old edge. Only a fresh
+        // press is accepted, not a held repeat or the release.
+        check_edge(egui::RawInput::default(), false);
+        check_edge(egui::RawInput { events: vec![f12(true)], ..Default::default() }, true);
+        check_edge(egui::RawInput { events: vec![f12(true)], ..Default::default() }, false);
+        check_edge(egui::RawInput { events: vec![f12(false)], ..Default::default() }, false);
     }
 
     #[test]
