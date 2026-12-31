@@ -1629,8 +1629,58 @@ pub(super) mod native_drawer {
             }
         }
 
+        const FRACTIONAL_DRAWER_PPP: f32 = 1.42;
+
+        fn fractional_drawer_screen() -> Rect {
+            Rect::from_min_max(
+                pos2(0.0, 0.0),
+                pos2(1920.0 / FRACTIONAL_DRAWER_PPP, 1080.0 / FRACTIONAL_DRAWER_PPP),
+            )
+        }
+
+        fn fractional_drawer_input(screen: Rect, time: f64) -> egui::RawInput {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
+                Some(FRACTIONAL_DRAWER_PPP);
+            raw
+        }
+
+        #[test]
+        fn w53_native_drawer_rejects_unproved_full_height_at_fractional_dpr() {
+            let screen = fractional_drawer_screen();
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut observed = None;
+            let mut output = ctx.run_ui(fractional_drawer_input(screen, 1.0), |ui| {
+                let start = PaintStart::begin(ui, Side::Guide);
+                let plate = Rect::from_min_max(
+                    screen.min,
+                    pos2(480.0 / FRACTIONAL_DRAWER_PPP, screen.bottom()),
+                );
+                ui.painter().rect_filled(plate, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                // The old fixture asserted a bottom beyond egui's actual
+                // root clip. Do not let that unsupported backing claim tint.
+                let panel = start.map(|start| start.finish(ui, screen));
+                observed = panel.as_ref().map(|panel| (ui.clip_rect(), panel.is_some()));
+                if let Some(Some(panel)) = panel {
+                    panel.paint_checked(ui, Color32::from_rgba_unmultiplied(255, 176, 92, 24));
+                }
+            });
+            textures.finish(&mut output);
+            let (clip, accepted) = observed.expect("visible root paint starts");
+            assert!(clip.bottom() < screen.bottom());
+            assert!(!accepted, "a raw viewport must not replace a proved drawer band");
+            assert!(output.shapes.iter().all(|entry| !matches!(entry.shape, egui::Shape::Mesh(_))));
+        }
+
         #[test]
         fn w53_native_drawer_dirties_when_night_or_color_plan_changes_across_idle_frames() {
+            use crate::bigpicture::steam_ui::{main_menu, qam::rail};
+
             let plan = |params| evaluate_color_pipeline_for_scanout(&params, false, false, false);
             let base = DisplayColorParams::default();
             let neutral = plan(base);
@@ -1651,9 +1701,19 @@ pub(super) mod native_drawer {
             let hdr = PaintOutput { hdr_latched: true, ..sdr };
             let ctm = PaintOutput { ctm: true, ..sdr };
             let direct = PaintOutput { direct_latched: true, ..sdr };
-            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0 / 1.42, 1080.0 / 1.42));
-            let strip = |l: f32, r: f32| Rect::from_min_max(pos2(l / 1.42, 0.0), pos2(r / 1.42, screen.bottom()));
-            for side in [Side::Guide, Side::Qam] {
+            let screen = fractional_drawer_screen();
+            let guide = main_menu::compute_main_menu_layout(screen, 1.0, true);
+            let (qam, _) = rail::compute_calibrated_qam_layout(
+                screen, 1.0, FRACTIONAL_DRAWER_PPP, 100, false, 1.0, true,
+            );
+            // Native drawers paint their body above the footer, not to the
+            // unrounded RawInput screen edge. Match both production bands
+            // and the QAM's shared rail/content seam, without widening a clip.
+            let guide_plate = Rect::from_min_max(
+                guide.bounds.min,
+                pos2(guide.bounds.left() + guide.width, guide.bounds.bottom()),
+            );
+            for (side, band) in [(Side::Guide, guide.bounds), (Side::Qam, qam.bounds)] {
                 let ctx = Context::default();
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut last = None;
@@ -1681,30 +1741,35 @@ pub(super) mod native_drawer {
                         continue;
                     }
 
-                    let mut raw = egui::RawInput {
-                        screen_rect: Some(screen), time: Some((frame + 1) as f64), ..Default::default()
-                    };
-                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+                    let raw = fractional_drawer_input(screen, (frame + 1) as f64);
+                    let mut accepted = (false, false);
                     let mut rendered = ctx.run_ui(raw, |ui| {
-                        let start = PaintStart::begin(ui, side).unwrap();
-                        let duplicate = PaintStart::begin(ui, side).unwrap();
-                        let p = ui.painter();
+                        let start = PaintStart::begin(ui, side);
+                        let duplicate = PaintStart::begin(ui, side);
+                        let shell = SpPalette::GREYNEUTRAL_2;
                         match side {
-                            Side::Guide => { p.rect_filled(strip(0.0, 480.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2); }
+                            Side::Guide => {
+                                ui.painter().with_clip_rect(band)
+                                    .rect_filled(guide_plate, CornerRadius::ZERO, shell);
+                            }
                             Side::Qam => {
-                                p.rect_filled(strip(1428.0, 1496.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-                                p.rect_filled(strip(1496.0, 1920.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                                let p = ui.painter().with_clip_rect(qam.visible_panel());
+                                p.rect_filled(qam.content_pane, CornerRadius::ZERO, shell);
+                                p.rect_filled(qam.rail_rect, CornerRadius::ZERO, shell);
                             }
                         }
-                        let first = start.finish(ui, screen).unwrap();
-                        let second = duplicate.finish(ui, screen).unwrap();
+                        let first = start.and_then(|start| start.finish(ui, band));
+                        let second = duplicate.and_then(|start| start.finish(ui, band));
+                        accepted = (first.is_some(), second.is_some());
                         if let Some(tint) = current.tint {
-                            first.paint_checked(ui, tint);
-                            second.paint_checked(ui, tint);
+                            for panel in [first, second].into_iter().flatten() {
+                                panel.paint_checked(ui, tint);
+                            }
                         }
                     });
                     textures.finish(&mut rendered);
-                    assert!((rendered.pixels_per_point - 1.42).abs() < 0.001);
+                    assert!((rendered.pixels_per_point - FRACTIONAL_DRAWER_PPP).abs() < 0.001);
+                    assert_eq!(accepted, (true, true), "drawer body must be proved in frame {frame}");
                     let colors: Vec<_> = rendered.shapes.iter().filter_map(|shape| {
                         let egui::Shape::Mesh(mesh) = &shape.shape else { return None; };
                         let color = mesh.vertices.first().unwrap().color;
