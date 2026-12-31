@@ -500,17 +500,33 @@ mod tests {
     struct PreviewHarness {
         ctx: egui::Context,
         textures: crate::test_textures::FrameTextures,
-        bp: BigPicture,
-        app: crate::app::SteamApp,
+        bp: Box<BigPicture>,
+        app: Box<crate::app::SteamApp>,
         now: f64,
         scale: f32,
         screen: Rect,
     }
 
+    // The production host owns a BigPicture inside SteamApp as well as the
+    // independent Settings target used by this fixture. In unoptimized Windows
+    // tests moving both by value through keyboard_root() -> new() duplicates
+    // those large temporaries on the test stack. Allocate one object at a time
+    // in separate non-inlined constructor frames, retaining the real host.
+    #[inline(never)]
+    fn boxed_preview_app() -> Box<crate::app::SteamApp> {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        Box::new(crate::app::SteamApp::new(&cc, None))
+    }
+
+    #[inline(never)]
+    fn boxed_preview_picture() -> Box<BigPicture> {
+        Box::new(BigPicture::default())
+    }
+
     impl PreviewHarness {
         fn keyboard_root(language: OskInputLanguage, scale: f32) -> Self {
-            let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-            let mut app = crate::app::SteamApp::new(&cc, None);
+            let mut app = boxed_preview_app();
+            assert!(app.demo, "the fixture starts from its isolated offline profile");
             app.demo = false;
             app.prefs.bigpicture_instant_menus = true;
             app.state = client::State::default();
@@ -522,7 +538,7 @@ mod tests {
             ] { app.state.apply(&e); }
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
-            let mut bp = BigPicture::default();
+            let mut bp = boxed_preview_picture();
             bp.active = true;
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
@@ -574,6 +590,7 @@ mod tests {
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.scale);
             let mut presses: Vec<_> = press.map(|p| (p, false)).into_iter().collect();
+            let mut root_edge = root_confirm.unwrap_or(false);
             let mut actions = Vec::new();
             let mut live_osk = false;
             let mut out = self.ctx.run_ui(raw, |ui| {
@@ -584,10 +601,12 @@ mod tests {
                     s: self.scale, view, pad: 24.0, now: self.now,
                     x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
                 };
-                if let Some(confirm) = root_confirm {
+                if root_confirm.is_some() {
                     self.bp.settings.hw_probe = Some((std::time::Instant::now(), HardwareProbeSnapshot::default()));
                     let input = capture_settings_dropdown(&mut self.bp, ui.ctx(), &mut presses, true, true);
-                    self.bp.focus.begin(ui, None, confirm);
+                    let confirm = std::mem::take(&mut root_edge);
+                    if input.blocks_background { self.bp.focus.pause_frame(); }
+                    else { self.bp.focus.begin(ui, None, confirm); }
                     page(&mut self.bp, ui, &mut f);
                     draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                     self.bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
@@ -699,6 +718,9 @@ mod tests {
         let _profile = client::store::begin_demo_preview(std::env::args_os())
             .unwrap().expect("isolated profile");
         store::disable_for_preview().unwrap();
+        assert!(std::mem::size_of::<PreviewHarness>()
+            < std::mem::size_of::<BigPicture>() + std::mem::size_of::<crate::app::SteamApp>(),
+            "keep both large independently allocated fixture owners off the scenario stack");
         case();
         println!("{DONE}");
     }
@@ -840,10 +862,39 @@ mod tests {
         });
     }
 
+    #[derive(Default)]
+    struct PositionPaint {
+        option: Option<(Id, Rect)>,
+        root: Option<(Id, Rect)>,
+    }
+
+    fn current_position_hit(ctx: &egui::Context, id: Id) -> Option<(Id, Rect)> {
+        // Read the actual newly painted widget, not a cached response from
+        // the other egui pass or a neighbouring row with identical text.
+        let rect = ctx.viewport(|v| v.this_pass.widgets.get(id).map(|r| r.interact_rect))?;
+        (rect.is_positive() && rect.is_finite()).then_some((id, rect))
+    }
+
+    fn visible_position_label(shapes: &[egui::epaint::ClippedShape], label: &str, hit: Rect)
+        -> Option<egui::Pos2>
+    {
+        fn find(shape: &egui::Shape, label: &str, clip: Rect, hit: Rect) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let center = text.visual_bounding_rect().center();
+                    (clip.contains(center) && hit.contains(center)).then_some(center)
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|shape| find(shape,label,clip,hit)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|shape| find(&shape.shape,label,shape.clip_rect,hit))
+    }
+
     /// Actual root row rendering, capture, and final paint gates. The only
     /// substituted parts are the wake observer and the two preference writers.
     fn position_frame(h: &mut PreviewHarness, wake: u64, press: Option<Press>, events: Vec<egui::Event>)
-        -> (Vec<egui::epaint::ClippedShape>, usize)
+        -> (Vec<egui::epaint::ClippedShape>, usize, PositionPaint)
     {
         use crate::bigpicture::osk_prefs::{OskPositionMode, OskPositionSurface};
         h.now += 0.16;
@@ -852,8 +903,13 @@ mod tests {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(h.scale);
         let mut actions = Vec::new();
         let mut writes = 0;
+        let mut receipt = PositionPaint::default();
+        // Capture one synthetic physical batch per frame, not once per egui
+        // retry. Match the real host text-scale publication, too.
+        let mut presses: Vec<_> = press.map(|p| (p,false)).into_iter().collect();
         let mut out = osk_position_dropdown::with_position_wake_epoch(wake, || h.ctx.run_ui(raw, |ui| {
-            let mut presses: Vec<_> = press.map(|p| (p,false)).into_iter().collect();
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                ui.ctx(), h.bp.settings.accessibility_cfg.ui_text_scale_pct);
             let input = capture_settings_dropdown(&mut h.bp, ui.ctx(), &mut presses, true, true);
             h.bp.settings.hw_probe = Some((std::time::Instant::now(), HardwareProbeSnapshot::default()));
             if input.blocks_background {
@@ -862,6 +918,7 @@ mod tests {
                 let dir = presses.iter().find_map(|&(p,_)| if let Press::Move(d) = p { Some(d) } else { None });
                 h.bp.focus.begin(ui, dir, presses.iter().any(|&(p,_)| p == Press::A));
             }
+            presses.clear();
             let mut f = Frame { app: &mut h.app, actions: &mut actions, t: ui::Theme::default(),
                 s: h.scale, view: h.screen, pad: 24.0, now: h.now,
                 x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
@@ -879,10 +936,23 @@ mod tests {
                 resolve_osk_position_dropdown(&mut h.bp, ui, h.screen, h.scale, &input, |_| writes += 1);
             }
             h.bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+            receipt = PositionPaint::default();
+            if h.bp.settings.osk_position_dropdown.is_open() {
+                // This is the same public real option ID the dedicated desktop
+                // picker fixture observes; do not reach into its private focus.
+                let index = OskPositionMode::ALL.iter().position(|&mode| mode == OskPositionMode::DockTop);
+                receipt.option = index.and_then(|i| current_position_hit(ui.ctx(),
+                    Id::unique(("sp-dropdown-opt", t!("Keyboard position"), i))));
+            } else if h.bp.settings.listed_dropdown.is_open() {
+                receipt.option = h.bp.settings.listed_dropdown.focus.current
+                    .and_then(|id| current_position_hit(ui.ctx(), id));
+            } else {
+                receipt.root = h.bp.focus.current.and_then(|id| current_position_hit(ui.ctx(), id));
+            }
         }));
         h.textures.finish(&mut out);
         assert!(actions.is_empty());
-        (out.shapes, writes)
+        (out.shapes, writes, receipt)
     }
 
     #[test]
@@ -911,17 +981,31 @@ mod tests {
                             position_frame(h, wake, None, vec![]);
                         }
                         assert!(settings_dropdown_open(&h.bp), "actual {key} opened");
+                        if surface == OskPositionSurface::Desktop {
+                            assert!(h.bp.settings.osk_position_dropdown.is_open(), "native Desktop picker");
+                        } else {
+                            let (origin, _) = h.bp.settings.listed_dropdown.opened.as_ref()
+                                .expect("native Overlay listing");
+                            assert_eq!((origin.section, origin.row), (KEYBOARD,row));
+                        }
                     };
                     for _ in 0..2 { position_frame(&mut h, 20, None, vec![]); }
                     open(&mut h, 20);
                     position_frame(&mut h, 20, None, vec![]);
-                    let (shapes, writes) = position_frame(&mut h, 20, Some(Press::Move(Dir::Down)), vec![]);
+                    assert_eq!(position_frame(&mut h, 20, Some(Press::Move(Dir::Down)), vec![]).1, 0);
+                    // Resolve a distinct real painted position after moving,
+                    // with the old action already consumed. Reuse the actual
+                    // option focus registry, including composite paint shapes.
+                    let (shapes, writes, paint) = position_frame(&mut h, 20, None, vec![]);
                     assert_eq!(writes, 0);
-                    let top = shapes.iter().find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text() == Mode::DockTop.display_name(lang) =>
-                            Some(t.visual_bounding_rect().center()),
-                        _ => None,
-                    }).expect("actual alternate painted option");
+                    let (id, hit) = paint.option.expect("actual focused alternate row");
+                    if surface == OskPositionSurface::Desktop {
+                        assert_eq!(id, Id::unique(("sp-dropdown-opt", t!("Keyboard position"), 2)));
+                    }
+                    let top = visible_position_label(&shapes, Mode::DockTop.display_name(lang), hit)
+                        .unwrap_or_else(|| panic!("actual alternate painted option: {surface:?} {lang:?} scale={scale} hit={hit:?}"));
+                    assert!(h.screen.contains_rect(hit));
+                    assert!(hit.contains(top));
                     assert_eq!(position_frame(&mut h, 20, None, PreviewHarness::touch(top, true)).1, 0);
 
                     // Same root, paint, prefs and viewport; only the observer
@@ -937,17 +1021,13 @@ mod tests {
                     assert_eq!(position_frame(&mut h, 21, Some(Press::B), vec![]).1, 0);
                     assert!(!settings_dropdown_open(&h.bp));
                     assert_eq!(h.bp.settings.last_focus, Some(row));
-                    let (shapes, _) = position_frame(&mut h, 21, None, vec![]);
-                    // Capture the real painted current selector and hold
-                    // the root contact across a second wake before opening.
-                    let root = h.ctx.read_response(row).expect("active resumed position row").rect;
-                    let selector = shapes.iter().find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text() == Mode::DockBottom.display_name(lang) => {
-                            let center = t.visual_bounding_rect().center();
-                            (root.contains(center) && shape.clip_rect.contains(center)).then_some(center)
-                        }
-                        _ => None,
-                    }).expect("actual current-position control");
+                    let (shapes, _, paint) = position_frame(&mut h, 21, None, vec![]);
+                    // Capture the real current-pass selector, not the prior
+                    // response for the other row with the same Dock Bottom.
+                    let (id, root) = paint.root.expect("active resumed position row");
+                    assert_eq!(id,row);
+                    let selector = visible_position_label(&shapes, Mode::DockBottom.display_name(lang), root)
+                        .expect("actual current-position control");
                     assert_eq!(position_frame(&mut h, 21, None, PreviewHarness::touch(selector, true)).1, 0);
                     assert_eq!(position_frame(&mut h, 22, None, PreviewHarness::touch(selector, false)).1, 0);
                     assert!(!settings_dropdown_open(&h.bp), "stale root gesture must not reopen");

@@ -6216,7 +6216,23 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             display_ergonomics::ViewScalePreference as V,
         },
     };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FixtureViewer { Demo, Missing, Current }
     with_slim_settings_host(|_, app| {
+        // The isolated client stays offline; only give the local fixture the
+        // synthetic viewer identity that production Preview actually requires.
+        // Demo/no-owner must remain rejected, and no Store route is admitted.
+        assert!(app.demo);
+        app.demo = false;
+        app.state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: 17, account: "keyboard-scale-fixture".into() },
+            client::Event::LaunchEpoch { owner: 17, epoch: 3 },
+            client::Event::Link(client::Link::Offline),
+        ] { app.state.apply(&event); }
+        assert_eq!(crate::builtin::store::Store::native_theme_points_session(&app.state), None);
+        assert!(!app.state.online());
         app.prefs.bigpicture_scale = 1.0; // legacy value must not override committed mode
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let output = VerifiedOutputIdentity {
@@ -6261,8 +6277,11 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             let preview = osk_position_dropdown::theme_preview_focus_id();
             let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
             let mut now = 1.0;
-            let mut frame = |bp: &mut BigPicture, dir: Option<Dir>, b: bool, events| {
+            let mut frame = |bp: &mut BigPicture, dir: Option<Dir>, b: bool, events, viewer: FixtureViewer| {
                 now += 0.1;
+                app.demo = viewer == FixtureViewer::Demo;
+                app.state.steam_id = if viewer == FixtureViewer::Missing { 0 } else { 17 };
+                assert!(!app.state.online());
                 bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
                 let mut actions = Vec::new();
                 let mut presses = if b { vec![(Press::B, false)] } else { Vec::new() };
@@ -6302,6 +6321,10 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                         s, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
                         lb: false, rb: false, start: false, stick_scroll: 0.0,
                     };
+                    if viewer != FixtureViewer::Current {
+                        assert!(keyboard_preview::scope(bp, &f, ui.ctx()).is_none(),
+                            "the production preview gate rejects {viewer:?}");
+                    }
                     page(bp, ui, &mut f);
                     draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                     bp.focus.end(&[category], super::super::top_search_id());
@@ -6316,9 +6339,9 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                 assert!(!bp.settings.root_row_ids.contains(&shop), "offline Store row must not be actionable");
                 (receipt.unwrap(), bp.focus.current, bp.settings.keyboard_preview.is_open())
             };
-            frame(&mut bp, None, false, vec![]);
+            frame(&mut bp, None, false, vec![], FixtureViewer::Current);
             let ((committed, picture, glass, settings, view), focus, opened) =
-                frame(&mut bp, None, false, vec![]);
+                frame(&mut bp, None, false, vec![], FixtureViewer::Current);
             assert_eq!(committed, Some(mode));
             assert!((picture - root_px).abs() < 0.001, "{mode:?}, T={text}: {picture}");
             assert!((glass.unwrap() - chrome_px).abs() < 0.001);
@@ -6331,8 +6354,8 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             let rail = ctx.read_response(category).expect("painted Keyboard rail target").rect;
             assert!(view.expand(0.5).contains_rect(rail), "{mode:?}, T={text}: {rail:?}");
             assert!((40.0 * css_px - 1.0..=42.0 * css_px + 1.0).contains(&rail.height()));
-            assert_eq!(frame(&mut bp, Some(Dir::Right), false, vec![]).1, Some(theme));
-            frame(&mut bp, None, false, vec![]);
+            assert_eq!(frame(&mut bp, Some(Dir::Right), false, vec![], FixtureViewer::Current).1, Some(theme));
+            frame(&mut bp, None, false, vec![], FixtureViewer::Current);
             let button = ctx.read_response(preview).expect("visible native preview button").rect;
             assert!(button.left() > rail.right() && view.contains_rect(button));
             let pos = button.center();
@@ -6347,10 +6370,26 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                     modifiers: egui::Modifiers::NONE,
                 },
             ];
-            assert!(!frame(&mut bp, None, false, touch(true)).2);
-            assert!(frame(&mut bp, None, false, touch(false)).2);
-            frame(&mut bp, None, false, vec![]);
-            let (_, focus, opened) = frame(&mut bp, None, true, vec![]);
+            for denied in [FixtureViewer::Demo, FixtureViewer::Missing] {
+                // The visible button's previous permission is not a grant for
+                // a newly invalid owner. A late release and a distinct fresh
+                // contact must both be rejected on the actual Settings page.
+                assert!(!frame(&mut bp, None, false, touch(true), FixtureViewer::Current).2);
+                assert!(!frame(&mut bp, None, false, touch(false), denied).2);
+                frame(&mut bp, None, false, vec![], denied);
+                assert!(!frame(&mut bp, None, false, touch(true), denied).2);
+                assert!(!frame(&mut bp, None, false, touch(false), denied).2);
+                // Re-establish the production button's adjacent owner/rect
+                // witness across two distinct neutral frames, not a delay.
+                frame(&mut bp, None, false, vec![], FixtureViewer::Current);
+                frame(&mut bp, None, false, vec![], FixtureViewer::Current);
+                let current = ctx.read_response(preview).expect("repainted current-owner preview").rect;
+                assert_eq!(current, button);
+            }
+            assert!(!frame(&mut bp, None, false, touch(true), FixtureViewer::Current).2);
+            assert!(frame(&mut bp, None, false, touch(false), FixtureViewer::Current).2);
+            frame(&mut bp, None, false, vec![], FixtureViewer::Current);
+            let (_, focus, opened) = frame(&mut bp, None, true, vec![], FixtureViewer::Current);
             assert_eq!((focus, opened), (Some(preview), false));
         }
     });
