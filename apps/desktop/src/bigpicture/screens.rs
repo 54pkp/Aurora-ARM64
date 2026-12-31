@@ -2676,7 +2676,7 @@ fn soundtrack_input_projection(
     key: SoundtrackDetailKey, source: (u64, Id), playback: impl std::hash::Hash,
     clip: Rect, row: Rect, row_height: f32,
 ) -> Id {
-    Id::new((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
+    private_ui_id((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
 }
 
 fn draw_soundtrack_repeat_shuffle_rows(
@@ -3149,7 +3149,13 @@ fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
     let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
     let at = row.center();
     let focus_id = Id::new(("bp-soundtrack-toggle", key));
-    let playing = soundtrack_input_projection(key, source, Some((6, false, false, true)), row, row, row.height());
+    #[derive(Hash)]
+    struct OpaquePlayback(Option<(i32, bool, bool, bool)>);
+    let playback = Some((6, false, false, true));
+    let playing = soundtrack_input_projection(key, source, OpaquePlayback(playback), row, row, row.height());
+    assert_eq!(playing, Id::unique((
+        key, source, playback, soundtrack_rect_bits(row), soundtrack_rect_bits(row), row.height().to_bits(),
+    )));
     let paused = soundtrack_input_projection(key, source, Some((6, true, false, true)), row, row, row.height());
     let next = soundtrack_input_projection(key, source, Some((7, false, true, false)), row, row, row.height());
     assert_ne!(playing, paused);
@@ -19337,7 +19343,7 @@ struct BpCuratorsAppReturn {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BpCuratorsState {
-    session: (SteamId, u64),
+    session: (model::SteamId, u64),
     route: BpCuratorsRoute,
     entry_id: Id,
     return_curator_id: Option<Id>,
@@ -19369,13 +19375,13 @@ fn bp_curators_back_dir_id(clan_id: u64) -> Id {
     Id::unique(("bp-curators-back-dir", clan_id))
 }
 
-fn bp_curators_sync_session(state: &mut Option<BpCuratorsState>, owner: SteamId, launch_epoch: u64) {
+fn bp_curators_sync_session(state: &mut Option<BpCuratorsState>, owner: model::SteamId, launch_epoch: u64) {
     if state.as_ref().is_some_and(|s| s.session != (owner, launch_epoch)) {
         *state = None;
     }
 }
 
-fn bp_curators_open_directory(bp: &mut BigPicture, ctx: &egui::Context, owner: SteamId, launch_epoch: u64) {
+fn bp_curators_open_directory(bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId, launch_epoch: u64) {
     let state = BpCuratorsState {
         session: (owner, launch_epoch),
         route: BpCuratorsRoute::Directory,
@@ -19601,7 +19607,7 @@ fn store_curators_view(
                     pos2(left, y),
                     Align2::LEFT_TOP,
                     &tagline,
-                    w::font_reg(20.0 * s),
+                    w::font(20.0 * s),
                     f.t.text_dim,
                 );
                 y += 36.0 * s;
@@ -36606,6 +36612,11 @@ fn m29u_curators_route_and_focus_return_flow() {
     // 8. Account / launch_epoch change clears Curators state cleanly.
     bp_curators_open_directory(&mut bp, &ctx, owner, epoch);
     let mut active = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key()));
+    bp_curators_sync_session(&mut active, owner, epoch);
+    assert!(active.is_some());
+    let mut other_owner = active.clone();
+    bp_curators_sync_session(&mut other_owner, owner + 1, epoch);
+    assert!(other_owner.is_none());
     bp_curators_sync_session(&mut active, owner, epoch + 1);
     assert!(active.is_none());
 }
