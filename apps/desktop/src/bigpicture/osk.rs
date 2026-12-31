@@ -12727,14 +12727,31 @@ mod tests {
                         let cap=w41_cap_rect(&state,k(0,2)).center();
                         assert!(tick(&mut state,at,w18_osk_pointer_edge(cap,true),idle,false).0.is_empty());
                         assert!(state.last_caps.iter().any(|(key,_)|*key==id),"{id:?} must be live");
-                        state.focus.current=Some(id);
-                        let before=(state.shift,state.caps,state.current_language(),state.master_bar,state.fn_keys_page);
-                        let (ops,passes)=tick(&mut state,at+0.05,vec![],OskInput{confirm:true,rt:true,..idle},true);
-                        assert!(passes>=2 && ops.is_empty(),"{passes}: {ops:?}");
-                        let after=(state.shift,state.caps,state.current_language(),state.master_bar,state.fn_keys_page);
-                        assert_ne!(before,after,"the requested modifier must really have activated");
-                        assert!(tick(&mut state,at+0.1,w18_osk_pointer_edge(cap,false),idle,false).0.is_empty());
-                        tick(&mut state,at+0.2,vec![],idle,false);
+                        assert!(state.pointer_hold.is_some(), "the original number press must own a key");
+                        let pad = w34x_pad_click_on_cap(&ctx, &state, scale, screen, id);
+                        let read = |s: &OskState| (s.shift, s.caps, s.current_language(), s.master_bar, s.fn_keys_page);
+                        let before = read(&state);
+                        state.focus.current = Some(id);
+                        state.set_confirm_down(true);
+                        let (ops, passes) = tick(&mut state, at + 0.05, vec![],
+                            OskInput { confirm:true, rt:true, ..idle }, true);
+                        assert!(passes >= 2 && ops.is_empty(), "{passes}: {ops:?}");
+                        assert_eq!(read(&state), before, "A+RT cannot borrow the held pointer");
+                        state.set_confirm_down(false);
+                        state.update_touchpads(pad, true);
+                        let (ops, passes) = tick(&mut state, at + 0.10, vec![], idle, true);
+                        assert!(passes >= 2 && ops.is_empty(), "{passes}: {ops:?}");
+                        let after = read(&state);
+                        assert_ne!(before, after, "the distinct real pad press must activate the modifier");
+                        if id == k(3,0) { assert_ne!(before.0, after.0); }
+                        else if id == k(2,0) { assert_ne!(before.1, after.1); }
+                        else if id == k(4,1) { assert_ne!(before.2, after.2); }
+                        else if id == k(4,0) { assert_ne!(before.3, after.3); }
+                        else { assert_ne!(before.4, after.4); }
+                        state.update_touchpads(Default::default(), true);
+                        assert!(tick(&mut state, at + 0.15, vec![], idle, false).0.is_empty());
+                        assert!(tick(&mut state, at + 0.20, w18_osk_pointer_edge(cap, false), idle, false).0.is_empty());
+                        tick(&mut state, at + 0.25, vec![], idle, false);
                         at+=0.4;
                     }
                 }
@@ -12780,11 +12797,40 @@ mod tests {
     // not from hardcoded screenshot coordinates.
     fn w53_pad_grid(ctx: &egui::Context, state: &OskState, scale: f32) -> Rect {
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
-        let g=SteamOskGeometry::measure(effective_steam_osk_scale(ctx,screen,scale,state),state);
-        let panel=g.panel(screen,dock_at_top(state,screen));
-        let left=panel.left()+g.scale;
-        Rect::from_min_max(pos2(left,panel.top()+g.top),
-            pos2(left+(panel.width()-4.0*g.scale).max(0.0),panel.bottom()-g.bottom))
+        w34x_pad_grid(ctx, state, scale, screen)
+    }
+
+    fn w34x_pad_grid(ctx: &egui::Context, state: &OskState, scale: f32, screen: Rect) -> Rect {
+        if is_steam_skin(ctx) {
+            let g = SteamOskGeometry::measure(effective_steam_osk_scale(ctx, screen, scale, state), state);
+            let panel = g.panel(screen, g.dock_top(screen, state));
+            let left = panel.left() + g.scale;
+            Rect::from_min_max(pos2(left, panel.top() + g.top),
+                pos2(left + (panel.width() - 4.0 * g.scale).max(0.0), panel.bottom() - g.bottom))
+        } else {
+            let (h, _, _, _, pad_y) = overlay_metrics(screen, scale, state);
+            let w = (screen.width() - (28.0 * scale).clamp(16.0, 48.0)).min(1680.0 * scale).max(0.0);
+            let top = if dock_at_top(state, screen) { screen.top() } else { screen.bottom() - h };
+            Rect::from_center_size(pos2(screen.center().x, top + h * 0.5), vec2(w, h - 2.0 * pad_y))
+        }
+    }
+
+    // Aim a distinct real pad switch edge at a cap from the preceding live paint.
+    // Callers deliver its actual release in a separate frame, not a KeyOp injection.
+    pub(super) fn w34x_pad_click_on_cap(
+        ctx: &egui::Context, state: &OskState, scale: f32, screen: Rect, id: Id,
+    ) -> [client::TouchpadFinger; 2] {
+        let rect = w41_cap_rect(state, id);
+        let grid = w34x_pad_grid(ctx, state, scale, screen);
+        let gain = state.prefs.trackpad_sensitivity_factor();
+        let (side, finger) = (0..2).find_map(|side| {
+            w52_pad_contact_at(grid, side, rect.center(), gain).map(|finger| (side, finger))
+        }).expect("the live cap is reachable by a raw pad contact");
+        let click = client::TouchpadFinger { click: true, ..finger };
+        assert!(visible_trackpad_pos(grid, screen, side, click, gain).is_some_and(|p| rect.contains(p)));
+        let mut pads = [client::TouchpadFinger::default(); 2];
+        pads[side] = click;
+        pads
     }
 
     #[test]
@@ -12836,8 +12882,21 @@ mod tests {
                 tick(&mut state,1.9,idle);
                 state.update_touchpads([left,Default::default()],true);
                 tick(&mut state,2.0,idle);
-                let ops=tick(&mut state,2.1,OskInput{lt:true,physical_triggers:[true,false],..idle});
-                assert!(ops.is_empty() && state.shift!=shift);
+                let lt = OskInput { lt:true, physical_triggers:[true,false], ..idle };
+                let ops = tick(&mut state, 2.1, lt);
+                assert!(ops.is_empty() && state.shift == shift,
+                    "committing the right punctuation retired the same held left contact");
+                assert!(tick(&mut state, 2.2, idle).is_empty());
+                state.update_touchpads(Default::default(), true);
+                state.update_touchpads([left, Default::default()], true);
+                let ops = tick(&mut state, 2.3, lt);
+                assert!(ops.is_empty() && state.shift == shift,
+                    "a queued old edge cannot borrow a replacement contact in the lift batch");
+                state.update_touchpads(Default::default(), true);
+                assert!(tick(&mut state, 2.4, idle).is_empty());
+                state.update_touchpads([left, Default::default()], true);
+                let ops = tick(&mut state, 2.5, lt);
+                assert!(ops.is_empty() && state.shift != shift, "fresh off-cap LT preserves Shift");
                 assert!(!state.last_caps.is_empty() && state.layer_transition_on.is_some());
             }
         }
@@ -13014,7 +13073,20 @@ mod tests {
             both.handle_press(Press::Rt, false);
             let (actions, shapes) = frame(&mut state, 3.7, both);
             badges(&state, &shapes, [0, 0, 0]);
-            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_), OverlayAction::Char(_)]));
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]),
+                "Submit expires the held left, but not a fresh independent right: {actions:?}");
+            let surviving_right = actions[0];
+            assert_eq!(state.focus.current, state.last_hovered_key[1]);
+            assert!(!state.shift, "a retired left trigger cannot become Shift");
+
+            state.update_touchpads([neutral; 2], true);
+            assert!(frame(&mut state, 3.72, OskInput::default()).0.is_empty());
+            state.update_touchpads([contact; 2], true);
+            let (actions, shapes) = frame(&mut state, 3.76, both);
+            badges(&state, &shapes, [0, 0, 0]);
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(a), OverlayAction::Char(b)] if a != b),
+                "both fresh distinct contacts type exactly once: {actions:?}");
+            assert_eq!(actions[1], surviving_right);
 
             state.update_touchpads([neutral, contact], true);
             let (actions, shapes) = frame(&mut state, 3.8, input(Press::Lt, false));
@@ -15123,8 +15195,11 @@ mod tests {
                 Capture::Pointer => vec![egui::Event::PointerMoved(pos), button(true)],
                 Capture::Arrow => vec![arrow(true)],
                 Capture::Pad => {
-                    let left = client::TouchpadFinger { down: true, click: true, x: 0.16, y: 0.08 };
-                    state.update_touchpads([left, right_held], true);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+                    let grid = w34x_pad_grid(&ctx, &state, 1.0, screen);
+                    let gain = state.prefs.trackpad_sensitivity_factor();
+                    let left = w52_pad_contact_at(grid, 0, pos, gain).expect("left pad reaches the painted number");
+                    state.update_touchpads([client::TouchpadFinger { click:true, ..left }, right_held], true);
                     vec![]
                 }
             };
@@ -15145,13 +15220,23 @@ mod tests {
                 }
             };
             let actions = frame(&mut state, 2.7, release);
-            if matches!(capture, Capture::Arrow) {
-                assert!(actions.is_empty(), "navigation is not a text edit");
-            } else {
-                assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]),
-                    "the new short press should type exactly once");
+            match capture {
+                Capture::Arrow => assert!(actions.is_empty(), "navigation is not a text edit"),
+                Capture::Pad => assert_eq!(actions, [OverlayAction::Char('1')],
+                    "the independent left pad release types the number exactly once"),
+                Capture::Pointer => assert!(actions.is_empty(),
+                    "a symbol press that overlaps the other live pad click has no valid release"),
             }
             assert!(frame(&mut state, 3.2, vec![]).is_empty(), "held Backspace must not resume");
+            if matches!(capture, Capture::Pointer) {
+                state.update_touchpads([idle; 2], true);
+                assert!(frame(&mut state, 3.21, vec![]).is_empty(), "drain the old pad release");
+                assert!(frame(&mut state, 3.22, vec![egui::Event::PointerMoved(pos), button(true)]).is_empty());
+                assert!(state.pointer_hold.is_some_and(|h| h.id == one && h.symbol_pointer.is_some()),
+                    "the fresh physical press owns the painted number");
+                assert_eq!(frame(&mut state, 3.25, vec![button(false)]), [OverlayAction::Char('1')]);
+                assert!(frame(&mut state, 3.5, vec![]).is_empty(), "no repeat or duplicate release");
+            }
         }
     }
 
@@ -18368,14 +18453,34 @@ mod tests {
                         [OverlayAction::Hide]);
                 }
                 1 => {
-                    state.focus.current = Some(SteamExtraPage::Symbols.entry_id());
+                    // The old direct 123 ID is no longer on the keyboard. A
+                    // competing A cannot activate its live fallback while this
+                    // native finger stays down. Use the actual Emoji cap instead.
+                    let obsolete = SteamExtraPage::Symbols.entry_id();
+                    let emoji = SteamExtraPage::Emoji.entry_id();
+                    assert!(!state.last_caps.iter().any(|&(id, _)| id == obsolete));
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                    let pad = w34x_pad_click_on_cap(&ctx, &state, scale, screen, emoji);
+                    state.focus.current = Some(obsolete);
+                    state.set_confirm_down(true);
                     assert!(frame(&mut state, scale, 1.3, vec![], OskInput {confirm:true,..idle}).is_empty());
-                    assert_eq!(state.steam_extra_page, SteamExtraPage::Symbols);
+                    assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+                    state.set_confirm_down(false);
+                    state.update_touchpads(pad, true);
+                    assert!(frame(&mut state, scale, 1.35, vec![], idle).is_empty());
+                    assert_eq!(state.steam_extra_page, SteamExtraPage::Emoji);
+                    state.update_touchpads(Default::default(), true);
+                    assert!(frame(&mut state, scale, 1.4, vec![], idle).is_empty());
                 }
                 2 => {
-                    state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 0usize)));
-                    assert!(frame(&mut state, scale, 1.3, vec![], OskInput {confirm:true,..idle}).is_empty());
-                    assert_ne!(state.current_language(), En);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                    let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+                    let pad = w34x_pad_click_on_cap(&ctx, &state, scale, screen, globe);
+                    state.update_touchpads(pad, true);
+                    assert!(frame(&mut state, scale, 1.3, vec![], idle).is_empty());
+                    assert_eq!(state.current_language(), Fr, "the painted Globe must really switch EN to FR");
+                    state.update_touchpads(Default::default(), true);
+                    assert!(frame(&mut state, scale, 1.4, vec![], idle).is_empty());
                 }
                 3 => {
                     state.sync_target(Id::unique("symbol-other-owner"), "");
@@ -18428,6 +18533,19 @@ mod tests {
                 w52_native_extended_edge(pos, release_finger, TouchPhase::End), idle);
             assert!(released.is_empty(), "retirement {retirement} cannot type: {released:?}");
             assert!(frame(&mut state, scale, 2.1, vec![], idle).is_empty());
+            if retirement == 1 {
+                // After the independent native lift, the actual category
+                // rail responds to a fresh controller press. No dead 123 ID.
+                let symbols = emoji_category_id(EMOJI_SYMBOL_CATEGORY);
+                assert!(state.last_caps.iter().any(|&(id, _)| id == symbols));
+                state.focus.current = Some(symbols);
+                state.set_confirm_down(true);
+                assert!(frame(&mut state, scale, 2.2, vec![], OskInput {confirm:true,..idle}).is_empty());
+                assert_eq!(state.steam_extra_page, SteamExtraPage::Symbols);
+                assert_eq!(state.steam_emoji_category, EMOJI_SYMBOL_CATEGORY);
+                state.set_confirm_down(false);
+                assert!(frame(&mut state, scale, 2.3, vec![], idle).is_empty());
+            }
         }
     }
 
@@ -20280,7 +20398,8 @@ mod w53_m29s_osk_language_anchored_tests {
 mod w53_m30zd_keyboard_layers_tests {
     use super::*;
     use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
-    use super::tests::{m5_steam_context, preedit, w18_osk_pointer_edge, w41_cap_rect, w41_steam_fixture};
+    use super::tests::{m5_steam_context, preedit, w18_osk_pointer_edge, w34x_pad_click_on_cap,
+        w41_cap_rect, w41_steam_fixture};
 
     #[test]
     fn w53_non_default_theme_emoji_toggle_fences_rt_and_blocks_mixed_candidate_bar() {
@@ -20360,8 +20479,9 @@ mod w53_m30zd_keyboard_layers_tests {
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
 
-                // Part 1: Compose Pinyin, hold a pointer on 'q', then toggle Emoji with same-frame A+RT
-                // and a same-frame egui re-pass. RT must not submit, old holds/releases must be fenced.
+                // Part 1: A+RT cannot borrow a held pointer. A distinct
+                // physical pad edge on the Emoji cap still owns its own
+                // ToggleEmoji + RT frame and fences its egui re-pass.
                 preedit(&mut state, "ni");
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
                 assert!(state.last_caps.iter().any(|&(id, _)| id == Id::unique(("bp-osk-pinyin", 2usize))));
@@ -20369,13 +20489,20 @@ mod w53_m30zd_keyboard_layers_tests {
                 assert!(step(&mut state, scale, w18_osk_pointer_edge(q_pos, true), OskInput::default(), false).0.is_empty());
                 assert!(state.pointer_hold.is_some());
 
+                let pad = w34x_pad_click_on_cap(&ctx, &state, scale, screen, emoji_btn_id);
                 state.focus.current = Some(emoji_btn_id);
+                state.set_confirm_down(true);
+                let (mixed, _, mixed_passes) = step(
+                    &mut state, scale, vec![],
+                    OskInput { confirm:true, rt:true, ..Default::default() }, true,
+                );
+                assert!(mixed_passes >= 2 && mixed.is_empty());
+                assert!(!state.emoji_mode && state.composing(),
+                    "a competing A+RT cannot borrow the held pointer or commit the candidate");
+                state.set_confirm_down(false);
+                state.update_touchpads(pad, true);
                 let (toggle_actions, _, passes) = step(
-                    &mut state,
-                    scale,
-                    vec![],
-                    OskInput { confirm: true, rt: true, ..Default::default() },
-                    true,
+                    &mut state, scale, vec![], OskInput { rt:true, ..Default::default() }, true,
                 );
                 assert!(passes >= 2, "re-pass must execute to prove layer_transition_on fence");
                 assert!(toggle_actions.is_empty(), "same-frame RT+Emoji must not submit: {toggle_actions:?}");
@@ -20385,7 +20512,10 @@ mod w53_m30zd_keyboard_layers_tests {
                 assert!(state.ignore_pointer_release, "ToggleEmoji must arm stale release fence");
                 assert!(state.layer_transition_on.is_some());
 
-                // Releasing the old held pointer over the newly opened 4x8 emoji grid must not click a cell.
+                // Drain the pad's own release first, then release the old
+                // pointer over the newly opened 4x8 emoji grid.
+                state.update_touchpads(Default::default(), true);
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
                 let (stale_actions, _, _) =
                     step(&mut state, scale, w18_osk_pointer_edge(q_pos, false), OskInput::default(), false);
                 assert!(stale_actions.is_empty(), "stale release after ToggleEmoji must not emit: {stale_actions:?}");
@@ -20435,6 +20565,7 @@ mod w53_m30zd_keyboard_layers_tests {
                 // Part 3: Exit emoji_mode, re-enter Pinyin composition, and test pointer-release
                 // smiley tap + simultaneous RT (where draw_overlay_pass shortcut == Submit is live).
                 state.focus.current = Some(emoji_btn_id);
+                state.set_confirm_down(true);
                 let (exit_actions, _, _) = step(
                     &mut state,
                     scale,
@@ -20443,6 +20574,7 @@ mod w53_m30zd_keyboard_layers_tests {
                     true,
                 );
                 assert!(exit_actions.is_empty() && !state.emoji_mode);
+                state.set_confirm_down(false);
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
 
                 preedit(&mut state, "ni");
