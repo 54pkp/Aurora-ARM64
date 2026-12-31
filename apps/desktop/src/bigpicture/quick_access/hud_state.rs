@@ -245,8 +245,8 @@ mod tests {
                 paint_preview(&mut rows, PerfOverlayLevel::FullVertical, pct);
                 assert_eq!(rows.y, 100.0);
             });
-            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == caption)));
             crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == caption)));
         }
     }
 
