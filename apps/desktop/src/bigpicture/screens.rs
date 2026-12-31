@@ -4688,6 +4688,53 @@ fn home_store_platform_projection_filters_before_paging_and_skips_hidden_or_dupl
     assert_eq!(reads, HOME_STORE_SOURCE_WINDOW); // No unbounded evidence requests.
 }
 
+/// A late name receipt can complete a rendered recent entry, but it is
+/// not a new history row or a selection. Only the current account's exact
+/// owned catalogue entry is admissible here. The shared AppNames cache and
+/// other players' history are deliberately not consulted.
+fn home_recent_title(state: &client::State, app_id: AppId, title: String) -> String {
+    if !title.trim().is_empty() || app_id == 0 || crate::offline_ui::session_owner(state).is_none() {
+        return title;
+    }
+    // State retires the owned Apps catalogue on identity replacement; unlike
+    // the general app_name() lookup this cannot inherit an unscoped AppNames
+    // value. Offline current-owner catalogue readback is also legitimate.
+    state.apps.as_ref().and_then(|apps| apps.get(&app_id))
+        .filter(|row| row.app_id == app_id && !row.name.trim().is_empty())
+        .map(|row| row.name.clone()).unwrap_or(title)
+}
+
+#[test]
+fn w53_home_recent_name_uses_only_current_exact_owned_catalog() {
+    let mut state = client::State::default();
+    let id = 42;
+    let app = |app_id, name: &str| model::OwnedApp {
+        app_id, name: name.into(), kind: "game".into(), ..Default::default()
+    };
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Apps(vec![app(id + 1, "Neighbor title"), app(id, " ")]));
+    state.apply(&client::Event::AppNames(vec![(id, "Unscoped title".into())]));
+    assert_eq!(home_recent_title(&state, id, String::new()), "");
+    state.apply(&client::Event::Apps(vec![app(id, "Current true title")]));
+    assert_eq!(home_recent_title(&state, id, String::new()), "Current true title");
+    assert_eq!(home_recent_title(&state, id, "Prior real title".into()), "Prior real title");
+    assert_eq!(home_recent_title(&state, 0, String::new()), "");
+    state.apps.as_mut().unwrap().insert(id, app(id + 1, "Wrong ID payload"));
+    assert_eq!(home_recent_title(&state, id, String::new()), "");
+    state.apply(&client::Event::Apps(vec![app(id, "Current true title")]));
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(home_recent_title(&state, id, String::new()), "Current true title");
+    // The generic name dictionary is intentionally not treated as an owned
+    // receipt. A real identity replacement retires the previous catalogue.
+    state.apply(&client::Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+    assert!(state.apps.is_none());
+    assert_eq!(home_recent_title(&state, id, String::new()), "");
+    state.apply(&client::Event::Apps(vec![app(id, "Other owner's own title")]));
+    state.phase = client::state::Phase::Connecting;
+    assert_eq!(home_recent_title(&state, id, String::new()), "");
+}
+
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -4801,6 +4848,7 @@ fn build_home_model(
     let carousel: Vec<HomeCarouselCard> = raw_carousel
         .into_iter()
         .map(|(app_id, title, last_played, running)| {
+            let title = if running { title } else { home_recent_title(&f.app.state, app_id, title) };
             let is_inst = installed.is_some_and(|rows| rows.contains_key(&app_id));
             let owned_game = f.app.state.apps.as_ref().and_then(|apps| apps.get(&app_id))
                 .map_or(is_inst, |app| !app.is_dlc());
@@ -17334,6 +17382,265 @@ mod m30zp_screens_anchor_tests {
                 });
             }
             assert!(commands.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn w53_home_recent_name_receipt_preserves_live_focus_contact_and_history() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use crate::bigpicture::steam_ui::home::{HomeAction, HomeFriendActivity, HomeSpecials, HomeTab};
+        use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+        use std::sync::Arc;
+
+        struct PortraitOnly {
+            uri: String,
+            texture: egui::TextureId,
+            enabled: bool,
+        }
+        impl TextureLoader for PortraitOnly {
+            fn id(&self) -> &str { "w53-home-recent-name-portrait-only-fixture" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                let base = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+                if self.enabled && base.starts_with(&self.uri) {
+                    Ok(TexturePoll::Ready { texture: SizedTexture::new(self.texture, vec2(320.0, 480.0)) })
+                } else {
+                    Err(LoadError::Loading("HTTP 404 synthetic unavailable artwork".into()))
+                }
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        isolated("w53_home_recent_name_receipt_preserves_live_focus_contact_and_history", |_, app, commands| {
+            let a = 79001u32;
+            let b = 79002u32;
+            let prior_title = "Existing real B history title";
+            let now = now_unix();
+            let history = |owner, a_title: &str| client::Event::PlayerGames {
+                steam_id: owner,
+                result: Ok(vec![
+                    model::PlayerGame { app_id:a, name:a_title.into(), last_played:Some(now.saturating_sub(9*86400)),
+                        playtime_2weeks:60, ..Default::default() },
+                    model::PlayerGame { app_id:b, name:prior_title.into(), last_played:Some(now.saturating_sub(12*86400)),
+                        playtime_2weeks:30, ..Default::default() },
+                ]),
+            };
+            let catalogue = |name: &str| client::Event::Apps(vec![
+                model::OwnedApp { app_id:a, name:name.into(), kind:"game".into(), ..Default::default() },
+                model::OwnedApp { app_id:b, name:"Catalog B differs from the real history name".into(),
+                    kind:"game".into(), ..Default::default() },
+            ]);
+            let app_focus = super::super::steam_ui::home::recent_game_focus_id(a);
+            let b_focus = super::super::steam_ui::home::recent_game_focus_id(b);
+            let root_dir = app.local.steam_root.clone();
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    let title = if lang == i18n::Lang::English {
+                        "Receipt A - an actual late catalogue title long enough to exercise the real measured caption".to_owned()
+                    } else {
+                        format!("Receipt A - {}", "\u{771f}\u{5b9e}\u{76ee}\u{5f55}\u{8fdf}\u{5230}\u{6807}\u{9898}".repeat(7))
+                    };
+                    for (mode, scale) in [
+                        (ViewScalePreference::Auto{restore:1.42}, 1.42),
+                        (ViewScalePreference::Manual(1.0), 1.0),
+                        (ViewScalePreference::Manual(1.42), 1.42),
+                        (ViewScalePreference::Manual(1.5), 1.5),
+                    ] {
+                        // A as installed first hero (missing banner/cover), or
+                        // A as a normal recent after B's installed first hero
+                        // with only A's own genuine synthetic portrait.
+                        for installed_hero in [true, false] {
+                            app.state = client::State::default();
+                            login(&mut app.state, OWNER, 9);
+                            app.state.apply(&history(OWNER, ""));
+                            app.state.apply(&history(OWNER + 1, "Unrelated player's name"));
+                            app.state.apply(&client::Event::AppNames(vec![(a, "Unscoped old name".into())]));
+                            app.state.apply(&catalogue(""));
+                            app.apps_rev = app.apps_rev.wrapping_add(1);
+                            app.player_games_rev = app.player_games_rev.wrapping_add(1);
+                            app.local.accounts = vec![model::LocalAccount { steam_id:OWNER,
+                                most_recent:true, account_name:String::new(), persona_name:String::new(), last_login:None }];
+                            let installed_id = if installed_hero { a } else { b };
+                            let installed_name = if installed_hero { "" } else { prior_title };
+                            app.local.games = vec![model::InstalledGame { app_id:installed_id, name:installed_name.into(),
+                                install_dir:root_dir.join(format!("synthetic-{installed_id}")), library:root_dir.clone(),
+                                size_on_disk:0, last_updated:None, last_update_bytes:None,
+                                last_played:Some(now.saturating_sub(if installed_hero {9*86400} else {12*86400})),
+                                playtime_minutes:None, state:model::InstallState::Installed }];
+                            app.local_rev = app.local_rev.wrapping_add(1);
+                            app.registry = extensions::Registry::default();
+                            app.registry.register(crate::builtin::library::Library::default());
+                            app.prefs.bigpicture_hints = super::super::ButtonHintMode::Controller;
+                            app.prefs.bigpicture_scale = mode.effective_multiplier();
+                            app.prefs.bigpicture_instant_menus = true;
+                            app.prefs.bp_home_large_art = false;
+                            app.prefs.bp_home_store_recommendations = false;
+
+                            let ctx = egui::Context::default();
+                            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                            ui::install_fonts(&ctx);
+                            publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+                            let portrait = ctx.load_texture("synthetic recent A only portrait",
+                                egui::ColorImage::new([320,480], vec![Color32::from_rgb(40,70,110);320*480]),
+                                egui::TextureOptions::LINEAR);
+                            ctx.add_texture_loader(Arc::new(PortraitOnly { uri:art::capsule(a),
+                                texture:portrait.id(), enabled:!installed_hero }));
+                            let mut textures = crate::test_textures::FrameTextures::default();
+                            let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(1920.0,1080.0));
+                            let view = Rect::from_min_max(pos2(0.0,60.0), pos2(1920.0,1020.0));
+                            let mut bp = BigPicture::default();
+                            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                            bp.active = true;
+                            bp.switch_tab(Tab::Home, 0.0, true);
+                            bp.steam_home_tab = HomeTab::WhatsNew;
+                            bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                                reduced_motion:true, ui_text_scale_pct:100, ui_view_scale:Some(mode), ..Default::default()
+                            });
+                            bp.focus.current = Some(app_focus);
+
+                            // A ready, isolated folder observation for the
+                            // synthetic manifest; do not scan a real game disk.
+                            let folders = FolderCheck {
+                                probe_stamp:FolderProbeStamp { steam_id:OWNER, local_rev:app.local_rev,
+                                    launch_epoch:9, demo:false, apps_rev:app.apps_rev, apps_len:Some(2),
+                                    rows_ptr:0, rows_len:1 },
+                                fingerprint:17, ready:Default::default(), all_ready:Default::default(),
+                                #[cfg(all(target_os="linux", target_arch="aarch64"))]
+                                ready_volumes:Default::default(),
+                                home_builds:Default::default(), hash_passes:1,
+                            };
+                            folders.ready.set(InstalledRows::from([(installed_id,0)])).unwrap();
+                            folders.all_ready.set(std::collections::BTreeSet::from([0])).unwrap();
+                            folders.home_builds.set(std::collections::BTreeMap::from([(installed_id, (1, "public".into()))])).unwrap();
+
+                            let mut frame = |bp: &mut BigPicture, app: &mut SteamApp, press: bool, events: Vec<egui::Event>| {
+                                let frame_now = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
+                                let mut result = None;
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),
+                                    time:Some(frame_now), focused:true, events, ..Default::default() }, |ui| {
+                                    ui.set_clip_rect(view);
+                                    bp.preferred = None;
+                                    bp.focus.begin(ui, None, press);
+                                    bp.recording_fresh_a = press;
+                                    let mut actions = Vec::new();
+                                    let mut f = Frame { app, actions:&mut actions, t:ui::Theme::default(),
+                                        s:scale, view, pad:24.0, now:frame_now, x:false,y:false,lb:false,rb:false,
+                                        lt:false,rt:false,start:false,stick_scroll:0.0 };
+                                    // Real host history, cached fingerprint and
+                                    // build_home_model -- no substitute renderer.
+                                    let hidden = std::collections::BTreeSet::new();
+                                    let recent = cached_recent_games(ui, f.app, &hidden);
+                                    let news = HomeNewsInputs { enabled:false, loading:false, posts:vec![] };
+                                    let activity = HomeFriendActivity::Inactive;
+                                    let specials = HomeSpecials::Inactive;
+                                    let store = HomeStoreRecommendations::default();
+                                    let owner = crate::offline_ui::session_owner(&f.app.state);
+                                    let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
+                                        now/60, &[], &activity, &specials, &store);
+                                    let model = Arc::new(build_home_model(bp, &mut f, news, folders.ready.get(),
+                                        folders.home_builds.get(), &recent, &hidden, owner, &[], activity, specials, store));
+                                    let (_, action) = super::super::steam_ui::home::draw(bp, ui, &mut f, view.top(), &model);
+                                    let first:Vec<_> = bp.preferred.into_iter().collect();
+                                    bp.focus.end(&first, app_focus);
+                                    result = Some((fp, model, action));
+                                });
+                                textures.finish(&mut out);
+                                let (fp, model, action) = result.unwrap();
+                                let labels = out.shapes.iter().filter_map(|shape| {
+                                    let egui::Shape::Text(t) = &shape.shape else { return None; };
+                                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                                    (rect.intersect(shape.clip_rect).is_positive()).then(|| t.galley.job.text.clone())
+                                }).collect::<Vec<_>>();
+                                let texture_id = portrait.id();
+                                let shape_portrait = out.shapes.iter().any(|shape| match &shape.shape {
+                                    egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == texture_id),
+                                    egui::Shape::Mesh(m) => m.texture_id == texture_id, _ => false,
+                                });
+                                let mesh_portrait = ctx.tessellate(out.shapes, out.pixels_per_point).iter().any(|p|
+                                    matches!(&p.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture_id));
+                                (fp, model, action, labels, shape_portrait, mesh_portrait)
+                            };
+
+                            let _ = frame(&mut bp, app, false, vec![]);
+                            let _ = frame(&mut bp, app, false, vec![]);
+                            let (fp, before, act, labels, portrait_shape, portrait_mesh) = frame(&mut bp, app, false, vec![]);
+                            assert!(act.is_none());
+                            assert_eq!(bp.focus.current, Some(app_focus));
+                            let (hit, _) = bp.focus.focused().expect("real recent card");
+                            assert!(view.contains_rect(hit));
+                            let old = before.carousel.iter().find(|c| c.app_id == a).unwrap();
+                            assert_eq!(old.title, "");
+                            assert_eq!(before.carousel.iter().find(|c| c.app_id == b).unwrap().title, prior_title);
+                            assert!(!labels.iter().any(|text| text.contains("Unscoped old name") || text.contains("Unrelated player's name")));
+                            assert_eq!(portrait_shape, portrait_mesh);
+                            if !installed_hero { assert!(portrait_mesh, "only A's own portrait must be genuinely painted"); }
+                            let subtitle = if old.action == Some(MainAction::Play) && old.recent_minutes == Some(60) {
+                                t!("{time} past 2 weeks|steam-home", time=t!("{n} min", n=60))
+                            } else { old.status_label.clone() };
+                            assert!(!subtitle.is_empty());
+                            assert!(labels.iter().any(|text| text.contains(subtitle.as_str())), "old genuine status is painted");
+                            assert_eq!(frame(&mut bp, app, true, vec![]).2, Some(HomeAction::OpenGame(a)));
+                            let _ = frame(&mut bp, app, false, vec![]);
+                            let pos = hit.center();
+                            let pointer = |pressed| egui::Event::PointerButton {
+                                pos, pressed, button:egui::PointerButton::Primary, modifiers:egui::Modifiers::NONE
+                            };
+                            let (_, _, action_before, _, _, _) = frame(&mut bp, app, false,
+                                vec![egui::Event::PointerMoved(pos), pointer(true)]);
+                            assert!(action_before.is_none());
+
+                            // Apps is the real State event; the app host increments
+                            // apps_rev on this event (app.rs bump_state_revs). Keep
+                            // the same account, same history and same card geometry.
+                            app.state.apply(&catalogue(&title));
+                            app.apps_rev = app.apps_rev.wrapping_add(1);
+                            let (new_fp, after, click, names, _, _) = frame(&mut bp, app, false, vec![pointer(false)]);
+                            assert_ne!(fp, new_fp);
+                            assert!(HomeModelCache { fingerprint:fp, model:before.clone() }.matching(new_fp).is_none());
+                            assert_eq!(click, Some(HomeAction::OpenGame(a)));
+                            assert_eq!(bp.focus.current, Some(app_focus));
+                            assert_eq!(bp.focus.focused().unwrap().0, hit);
+                            assert_eq!(before.carousel.iter().map(|c| (c.app_id,c.focus_id)).collect::<Vec<_>>(),
+                                after.carousel.iter().map(|c| (c.app_id,c.focus_id)).collect::<Vec<_>>());
+                            let updated = after.carousel.iter().find(|c| c.app_id == a).unwrap();
+                            assert_eq!(updated.title, title);
+                            assert_eq!((&updated.status_label, updated.recent_minutes, updated.action, updated.installed,
+                                updated.running, updated.soundtrack, updated.options_available, updated.friends_playing),
+                                (&old.status_label, old.recent_minutes, old.action, old.installed,
+                                old.running, old.soundtrack, old.options_available, old.friends_playing));
+                            assert_eq!(after.carousel.iter().find(|c| c.app_id == b).unwrap().title, prior_title);
+                            let (_, _, _, next_names, _, _) = frame(&mut bp, app, false, vec![]);
+                            assert!(names.iter().chain(next_names.iter()).any(|text| text.contains("Receipt A")),
+                                "real focused title after Apps publication");
+                            assert!(names.iter().chain(next_names.iter()).any(|text| text.contains(subtitle.as_str())),
+                                "same real status/subtitle survives late title");
+                            assert!(frame(&mut bp, app, true, vec![]).2 == Some(HomeAction::OpenGame(a)));
+                            let _ = frame(&mut bp, app, false, vec![]);
+                            bp.focus.current = Some(b_focus);
+                            let _ = frame(&mut bp, app, false, vec![]);
+                            assert_eq!(frame(&mut bp, app, true, vec![]).2, Some(HomeAction::OpenGame(b)));
+
+                            // A same AppID in the next account's own history
+                            // cannot borrow the retired catalogue or global name.
+                            login(&mut app.state, OWNER + 1, 10);
+                            app.state.apply(&history(OWNER + 1, ""));
+                            app.apps_rev = app.apps_rev.wrapping_add(1);
+                            app.player_games_rev = app.player_games_rev.wrapping_add(1);
+                            bp.focus.current = Some(app_focus);
+                            let (other_fp, other, _, names, _, _) = frame(&mut bp, app, false, vec![]);
+                            assert_ne!(other_fp, new_fp);
+                            assert_eq!(other.carousel.iter().find(|c| c.app_id == a).unwrap().title, "");
+                            assert!(!names.iter().any(|text| text.contains("Receipt A")));
+                            drop(frame);
+                            drop(portrait);
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |_| {});
+                            textures.finish(&mut out);
+                        }
+                    }
+                });
+            }
+            assert!(commands.try_recv().is_err(), "Home painter proposes a detail route, never launches or sends a command");
         });
     }
 
