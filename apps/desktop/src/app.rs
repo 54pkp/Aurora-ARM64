@@ -2710,7 +2710,7 @@ impl ScreenshotFailureScope {
 enum ToastKind {
     Feedback,
     Screenshot { saved: bool },
-    ScopedScreenshotSaved(ScreenshotNoticeScope),
+    ScopedScreenshotSaved(ScreenshotNoticeScope, Option<u64>),
     ScopedScreenshotFailed(ScreenshotFailureScope),
     ReplayFeedback(ReplayFeedbackKey),
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
@@ -2877,7 +2877,7 @@ impl PopupPolicy {
 
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Screenshot { saved: true } | ToastKind::ScopedScreenshotSaved(_) => self.screenshots,
+            ToastKind::Screenshot { saved: true } | ToastKind::ScopedScreenshotSaved(..) => self.screenshots,
             ToastKind::ReplayFeedback(_) => self.replay.popup,
             ToastKind::Screenshot { saved: false } | ToastKind::ScopedScreenshotFailed(_) | ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
@@ -2895,7 +2895,7 @@ impl PopupPolicy {
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Screenshot { saved } => saved && self.screenshot_sound,
-            ToastKind::ScopedScreenshotSaved(_) => self.screenshot_sound,
+            ToastKind::ScopedScreenshotSaved(..) => self.screenshot_sound,
             ToastKind::ReplayFeedback(_) => self.replay.sound,
             ToastKind::ScopedScreenshotFailed(_) | ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
@@ -2997,7 +2997,7 @@ fn notification_toast_app(kind: ToastKind) -> Option<model::AppId> {
             FriendPresenceKind::Online => None,
         },
         ToastKind::ReplayFeedback(proof) => Some(proof.app_id),
-        ToastKind::ScopedScreenshotSaved(proof) => Some(proof.app),
+        ToastKind::ScopedScreenshotSaved(proof, _) => Some(proof.app),
         _ => None,
     }
 }
@@ -3325,7 +3325,7 @@ impl Toast {
     }
 
     pub(crate) fn is_screenshot(&self) -> bool {
-        matches!(self.kind, ToastKind::Screenshot { .. } | ToastKind::ScopedScreenshotSaved(_) | ToastKind::ScopedScreenshotFailed(_))
+        matches!(self.kind, ToastKind::Screenshot { .. } | ToastKind::ScopedScreenshotSaved(..) | ToastKind::ScopedScreenshotFailed(_))
     }
 
     pub(crate) fn is_feedback(&self) -> bool {
@@ -3336,10 +3336,30 @@ impl Toast {
         matches!(self.kind, ToastKind::ScopedScreenshotFailed(_))
     }
 
+    // This is a lease on an existing card, not a new receipt. Only the exact
+    // admitted stop marks it, while both the actor and overlay still know the
+    // original launch. Nested refreshes during renderer retirement see the
+    // same lease; neither receipt identity nor the popup's deadline changes.
+    fn mark_saved_shots_before_stop(queue: &mut [Self], state: &client::State,
+        game: Option<(model::AppId, std::time::Instant)>, login: u64, event: &Event, now: f64) {
+        let Event::GameStopped { app_id } = event else { return; };
+        if *app_id == 0 || login == 0 || state.playing != Some(*app_id) || state.playing_revision == 0
+            || game.map(|(id, _)| id) != Some(*app_id) { return; }
+        for toast in queue {
+            if let ToastKind::ScopedScreenshotSaved(scope, exit) = &mut toast.kind
+                && exit.is_none() && toast.until > now && scope.remains_current(state, game, login) {
+                *exit = Some(state.playing_revision);
+            }
+        }
+    }
+
     pub(crate) fn screenshot_scope_current(&self, state: &client::State,
         game: Option<(model::AppId, std::time::Instant)>, epochs: (u64,u64)) -> bool {
         match self.kind {
-            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, epochs.0),
+            ToastKind::ScopedScreenshotSaved(proof, None) => proof.remains_current(state, game, epochs.0),
+            ToastKind::ScopedScreenshotSaved(proof, Some(session)) =>
+                epochs.0 == proof.login_generation && game.is_none_or(|g| g == (proof.app, proof.launch))
+                    && ReplayFeedbackKey::same_exit(state, proof.owner, proof.epoch, session),
             ToastKind::ScopedScreenshotFailed(proof) => proof.remains_current(state, game, epochs),
             _ => true,
         }
@@ -3353,14 +3373,14 @@ impl Toast {
                 owner: p.id.owner, app: p.id.app, epoch: p.id.login, login_generation: p.id.login_generation,
                 launch: p.launch, receipt: ScreenshotNoticeReceipt::FailedTicket(p.serial),
             }),
-            ToastKind::ScopedScreenshotSaved(scope)
+            ToastKind::ScopedScreenshotSaved(scope, _)
                 if matches!(scope.receipt, ScreenshotNoticeReceipt::Ticket(_)) => Some(scope),
             _ => None,
         }
     }
 
     pub(crate) fn is_admitted_named_screenshot(&self) -> bool {
-        matches!(self.kind, ToastKind::ScopedScreenshotSaved(scope)
+        matches!(self.kind, ToastKind::ScopedScreenshotSaved(scope, _)
             if scope.receipt == ScreenshotNoticeReceipt::AdmittedNamed)
     }
 
@@ -3450,7 +3470,7 @@ impl Toast {
         title: &str, body: &str, until: f64) -> Self {
         Self { replay_output: None, account_popup: None, kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
             owner, app: 12, epoch, login_generation, launch, receipt,
-        }), title: title.into(), body: body.into(), until }
+        }, None), title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
@@ -4844,7 +4864,7 @@ mod popup_policy_tests {
         let launch = std::time::Instant::now();
         let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, login_generation: 4, launch,
             receipt: super::ScreenshotNoticeReceipt::Ticket(std::num::NonZeroU64::new(1).unwrap()) };
-        let capture = ToastKind::ScopedScreenshotSaved(scope);
+        let capture = ToastKind::ScopedScreenshotSaved(scope, None);
         for unscoped in [ToastKind::DownloadComplete, ToastKind::Chat,
             ToastKind::Screenshot { saved: true }, ToastKind::Steam(13, 1)]
         {
@@ -4886,6 +4906,108 @@ mod popup_policy_tests {
         state.launching = None;
         state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture".into() });
         assert!(!scope.remains_current(&state, None, 4));
+    }
+
+    #[test]
+    fn w53_verified_shot_card_keeps_deadline_through_accepted_stop() {
+        use super::{ScreenshotFailureScope, ScreenshotNoticeReceipt};
+        use crate::overlay::{RootShotFeedback, shot_route::Identity};
+        let start = std::time::Instant::now();
+        let launch = Some((12, start));
+        let epochs = (3, 4);
+        let ticket = ScreenshotNoticeReceipt::Ticket(std::num::NonZeroU64::new(5).unwrap());
+        let title_count = |shapes: &[egui::epaint::ClippedShape], expected: &str| {
+            fn count(shape: &egui::Shape, expected: &str) -> usize {
+                match shape {
+                    egui::Shape::Text(t) => usize::from(t.galley.job.text == expected),
+                    egui::Shape::Vec(v) => v.iter().map(|s| count(s, expected)).sum(),
+                    _ => 0,
+                }
+            }
+            shapes.iter().map(|s| count(&s.shape, expected)).sum::<usize>()
+        };
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            for scale in [1.0, 1.5] {
+                let mut state = client::State::default();
+                state.phase = client::state::Phase::LoggedIn;
+                state.link = client::Link::Online;
+                state.steam_id = 7;
+                state.launch_epoch = 1;
+                state.apply(&Event::GameStarted { app_id: 12 });
+                let id = Identity { owner: 7, login: 1, app: 12, revision: state.playing_revision,
+                    login_generation: epochs.0, game_instance: epochs.1, include_ui: false };
+                let fail = ScreenshotFailureScope::from_ticket(id, 6, start, &state, launch, epochs).unwrap();
+                let saved = i18n::tr_for_language(lang, "Screenshot saved");
+                let make = || Toast::scoped_screenshot_for_test(7, 1, epochs.0, start, ticket, saved, "source", 6.0);
+                let mut cards = vec![make(), Toast::scoped_root_shot_for_test(fail, RootShotFeedback::Unavailable, lang, 1.0)];
+                let failed = cards[1].title.clone();
+                let original_key = cards[0].screenshot_feedback_key();
+                let ctx = egui::Context::default();
+                ui::theme::install_fonts(&ctx);
+                ctx.set_zoom_factor(scale);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 840.0));
+                let mut paint = |cards: &mut Vec<Toast>, now: f64| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        time: Some(now), focused: true, ..Default::default() }, |ui| {
+                        crate::shell::render_controller_view_toasts_for_test(cards, ui.ctx(), 1.0, true, now);
+                    });
+                    textures.finish(&mut out);
+                    (title_count(&out.shapes, saved), title_count(&out.shapes, &failed))
+                };
+
+                let stop = Event::GameStopped { app_id: 12 };
+                // The production FIFO witnesses BOTH sides of the admitted event,
+                // then prunes while the retiring overlay still holds the original launch.
+                Toast::mark_saved_shots_before_stop(&mut cards, &state, launch, epochs.0,
+                    &Event::GameStopped { app_id: 99 }, 2.0);
+                assert!(matches!(cards[0].kind, ToastKind::ScopedScreenshotSaved(_, None)));
+                let _ = paint(&mut cards, 2.0);
+                assert_eq!(paint(&mut cards, 2.1), (1, 1));
+                let mut blocked = vec![make()];
+                let mut expired = vec![make()];
+                expired[0].until = 2.2;
+                for queue in [&mut cards, &mut blocked, &mut expired] {
+                    Toast::mark_saved_shots_before_stop(queue, &state, launch, epochs.0, &stop, 2.2);
+                }
+                assert!(matches!(expired[0].kind, ToastKind::ScopedScreenshotSaved(_, None)));
+                state.apply(&stop);
+                assert!(!make().screenshot_scope_current(&state, launch, epochs),
+                    "an ordinary mixed endpoint must not retain an unhanded card");
+                cards.retain(|c| c.screenshot_scope_current(&state, launch, epochs));
+                assert_eq!(cards.len(), 1, "failure retires before the overlay is cleared");
+                assert_eq!(cards[0].screenshot_feedback_key(), original_key);
+                assert_eq!(cards[0].until, 6.0);
+                assert!(!cards[0].screenshot_scope_current(&state, Some((12, start + std::time::Duration::from_secs(1))), epochs));
+                cards.retain(|c| c.screenshot_scope_current(&state, None, (epochs.0, epochs.1 + 1)));
+                let mut policy = PopupPolicy::new(false, true, true);
+                policy.hide_chat_previews = true;
+                Toast::refresh_visible_with(&mut cards, &state, |_| policy, true, true);
+                assert_eq!(cards.len(), 1);
+                assert!(cards[0].body.is_empty());
+                assert!(blocked[0].screenshot_scope_current(&state, None, epochs));
+                let mut off = policy;
+                off.screenshots = false;
+                Toast::refresh_visible_with(&mut blocked, &state, |_| off, false, true);
+                assert!(blocked.is_empty(), "an exact stop does not override the current notification rule");
+                let _ = paint(&mut cards, 2.3);
+                assert_eq!(paint(&mut cards, 2.4), (1, 0));
+                assert!(!cards[0].screenshot_scope_current(&state, None, (epochs.0 + 1, epochs.1)));
+                state.steam_id = 8;
+                assert!(!cards[0].screenshot_scope_current(&state, None, epochs));
+                state.steam_id = 7;
+                // No old card can be adopted by either another app or the same AppID
+                // launched again, even once its second stop also returns to ROOT.
+                for app_id in [12, 13] {
+                    state.apply(&Event::GameStarted { app_id });
+                    assert!(!cards[0].screenshot_scope_current(&state, Some((app_id, start)), epochs));
+                    state.apply(&Event::GameStopped { app_id });
+                    assert!(!cards[0].screenshot_scope_current(&state, None, epochs));
+                }
+                assert_eq!(paint(&mut cards, 6.0), (0, 0), "original expiry, not stop time plus five");
+                assert!(cards.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -7980,7 +8102,7 @@ impl SteamApp {
         let global = self.refresh_popups();
         let policy = self.live_event_popup_policy(Some(app), global);
         let body = if policy.hide_chat_previews { "" } else { detail };
-        self.deliver_media_feedback(policy, ToastKind::ScopedScreenshotSaved(proof), now,
+        self.deliver_media_feedback(policy, ToastKind::ScopedScreenshotSaved(proof, None), now,
             i18n::t!("Screenshot saved"), body);
     }
 
@@ -8842,6 +8964,8 @@ impl SteamApp {
                     crate::bigpicture::ReplayExitNotice::before_stop(self),
                 _ => None,
             };
+            Toast::mark_saved_shots_before_stop(&mut self.toasts, &self.state, self.overlay.game,
+                self.qam_login_generation, admitted, now);
             self.state.apply(admitted);
             if !self.demo && !self.exiting && !cancelling {
                 self.client.maybe_read_initial_family_running(&mut self.state, admitted);
