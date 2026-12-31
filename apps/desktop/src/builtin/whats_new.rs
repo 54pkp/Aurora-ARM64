@@ -47,6 +47,22 @@ pub(crate) fn candidate_apps(
     out
 }
 
+/// A preference is display-only, captured from one actually painted source.
+/// It cannot create a row or authorize opening an article.
+#[derive(Clone)]
+pub(crate) struct PreferredNewsSource {
+    pub app_id: AppId,
+    pub event: GameEvent,
+}
+
+fn same_news_payload(a: &GameEvent, b: &GameEvent) -> bool {
+    a.gid == b.gid && a.time == b.time && a.kind == b.kind
+        && a.title == b.title && a.summary == b.summary
+        && a.capsule == b.capsule && a.header == b.header && a.body == b.body
+        && a.votes_up == b.votes_up && a.comments == b.comments
+}
+
+#[derive(Clone, Copy)]
 struct MergedItem<'a> {
     app_id: AppId,
     app_priority: usize,
@@ -96,6 +112,18 @@ pub(crate) fn merge_selected_events(
     max_age_secs: u64,
     updates_only: bool,
 ) -> Vec<(AppId, usize, GameEvent)> {
+    merge_selected_events_preferred(batches, active_locale, now_unix, per_app, max_age_secs, updates_only, None)
+}
+
+pub(crate) fn merge_selected_events_preferred(
+    batches: &[(AppId, &str, Arc<Vec<GameEvent>>)],
+    active_locale: &str,
+    now_unix: u64,
+    per_app: usize,
+    max_age_secs: u64,
+    updates_only: bool,
+    preference: Option<&PreferredNewsSource>,
+) -> Vec<(AppId, usize, GameEvent)> {
     let active_locale = active_locale.trim();
     if per_app == 0 || active_locale.is_empty() {
         return Vec::new();
@@ -113,6 +141,16 @@ pub(crate) fn merge_selected_events(
             current.insert(*app, (priority, list, false));
         }
     }
+
+    // Use only a unique current source row. Conflicting or duplicate raw
+    // same-app GIDs must not become a remembered presentation authority.
+    let preference = preference.filter(|p| {
+        let gid = p.event.gid.trim();
+        !gid.is_empty() && current.get(&p.app_id).is_some_and(|(_, list, conflicted)| {
+            !*conflicted && list.iter().filter(|event| event.gid.trim() == gid).count() == 1
+                && list.iter().any(|event| same_news_payload(event, &p.event))
+        })
+    });
 
     // Rank all eligible raw source rows before capping. Do not clone long
     // articles until they survive the ranking, GID dedup and per-app budget.
@@ -136,10 +174,39 @@ pub(crate) fn merge_selected_events(
             .then_with(|| a.index.cmp(&b.index))
     });
 
+    // Keep the old source at its own original rank, not at A's higher
+    // priority rank. Every current eligible cross-post must be equivalent.
+    // If the preferred source no longer survives its budget, rerun ordinary
+    // selection instead of suppressing the real current GID.
+    let preference = preference.filter(|p| {
+        let gid = p.event.gid.trim();
+        candidates.iter().any(|item| item.app_id == p.app_id && same_news_payload(item.event, &p.event))
+            && candidates.iter().filter(|item| item.event.gid.trim() == gid)
+                .all(|item| same_news_payload(item.event, &p.event))
+    });
+    let items = if let Some(p) = preference {
+        let selected = select_ranked_news(&candidates, per_app, Some(p));
+        if selected.iter().any(|item| item.app_id == p.app_id && same_news_payload(item.event, &p.event)) {
+            selected
+        } else {
+            select_ranked_news(&candidates, per_app, None)
+        }
+    } else {
+        select_ranked_news(&candidates, per_app, None)
+    };
+    items.into_iter().map(|item| (item.app_id, item.index, item.event.clone())).collect()
+}
+
+fn select_ranked_news<'a>(
+    candidates: &[MergedItem<'a>], per_app: usize, preference: Option<&PreferredNewsSource>,
+) -> Vec<MergedItem<'a>> {
     let mut taken: HashMap<AppId, usize> = HashMap::new();
     let mut gids = HashSet::new();
     let mut items: Vec<MergedItem<'_>> = Vec::new();
-    for item in candidates {
+    for &item in candidates {
+        if preference.is_some_and(|p| item.app_id != p.app_id && item.event.gid == p.event.gid) {
+            continue;
+        }
         let count = taken.entry(item.app_id).or_default();
         if *count >= per_app { continue; }
         let gid = item.event.gid.trim();
@@ -154,7 +221,7 @@ pub(crate) fn merge_selected_events(
         *count += 1;
         items.push(item);
     }
-    items.into_iter().map(|item| (item.app_id, item.index, item.event.clone())).collect()
+    items
 }
 
 #[cfg(test)]
@@ -200,6 +267,56 @@ mod tests {
         let only = merge_selected_events(&feeds, "english", now, DEFAULT_PER_APP, DEFAULT_MAX_AGE_SECS, true);
         assert_eq!(only.iter().map(|(app, index, event)| (*app, *index, event.gid.as_str())).collect::<Vec<_>>(),
             [(42, 3, "gid-3")]);
+    }
+
+    #[test]
+    fn m35s_preferred_news_source_keeps_exact_tail_and_fails_closed() {
+        let now = 1_700_000_000;
+        let shared = make_event("synthetic-g", "Equivalent synthetic post", now - 200);
+        let preference = PreferredNewsSource { app_id: 20, event: shared.clone() };
+        let b = Arc::new(vec![make_event("b-top", "B top", now - 100), shared.clone()]);
+        let c = Arc::new(vec![make_event("c-top", "C top", now - 50)]);
+        let initial = [(30, "english", c.clone()), (20, "english", b.clone())];
+        let selected = |batches: &[(AppId, &str, Arc<Vec<GameEvent>>)], preferred: Option<&PreferredNewsSource>| {
+            merge_selected_events_preferred(batches, "english", now, 3, DEFAULT_MAX_AGE_SECS,
+                false, preferred).into_iter().map(|(app, index, event)| (app, index, event.gid)).collect::<Vec<_>>()
+        };
+        let before = selected(&initial, None);
+        assert_eq!(before.last().unwrap(), &(20, 1, "synthetic-g".into()));
+        let a = Arc::new(vec![shared.clone()]);
+        let equivalent = [(10, "english", a.clone()), (30, "english", c.clone()), (20, "english", b.clone())];
+        assert_eq!(selected(&equivalent, None).last().unwrap().0, 10);
+        for _ in 0..4 {
+            assert_eq!(selected(&equivalent, Some(&preference)), before);
+        }
+        let new_a = Arc::new(vec![shared.clone(), make_event("a-new", "A new", now - 10)]);
+        let with_new = [(10, "english", new_a), (30, "english", c.clone()), (20, "english", b.clone())];
+        let retained = selected(&with_new, Some(&preference));
+        assert_eq!(retained[0], (10, 1, "a-new".into()));
+        assert_eq!(retained.last().unwrap(), &(20, 1, "synthetic-g".into()));
+
+        let mut different = shared.clone();
+        different.summary = "Not an equivalent repost".into();
+        let changed_a = [(10, "english", Arc::new(vec![different.clone()])), (20, "english", b.clone())];
+        assert_eq!(selected(&changed_a, Some(&preference)), selected(&changed_a, None));
+        let changed_b = [(10, "english", a.clone()), (20, "english", Arc::new(vec![different]))];
+        assert_eq!(selected(&changed_b, Some(&preference)), selected(&changed_b, None));
+        let removed = [(10, "english", a.clone())];
+        assert_eq!(selected(&removed, Some(&preference)), selected(&removed, None));
+        let stale_locale = [(10, "english", a.clone()), (20, "schinese", b.clone())];
+        assert_eq!(selected(&stale_locale, Some(&preference)), selected(&stale_locale, None));
+        let duplicate_b = [(10, "english", a.clone()), (20, "english", Arc::new(vec![shared.clone(), shared.clone()]))];
+        assert_eq!(selected(&duplicate_b, Some(&preference)), selected(&duplicate_b, None));
+        let conflicting_b = [(10, "english", a.clone()), (20, "english", b.clone()), (20, "english", Arc::new(vec![shared.clone()]))];
+        assert_eq!(selected(&conflicting_b, Some(&preference)), selected(&conflicting_b, None));
+
+        // If B was replaced by newer posts from B and no longer has per-app
+        // capacity, preserve ordinary A rather than suppress the shared GID.
+        let capped = [(10, "english", a), (20, "english", b)];
+        let result = merge_selected_events_preferred(&capped, "english", now, 1,
+            DEFAULT_MAX_AGE_SECS, false, Some(&preference));
+        assert!(result.iter().any(|(app, _, event)| *app == 10 && event.gid == shared.gid));
+        assert_eq!(result.iter().filter(|(_, _, event)| event.gid == shared.gid).count(), 1);
     }
 
     #[test]

@@ -703,6 +703,54 @@ fn verified_news_gid<'a>(live: &'a HomeNewsLive, card: &HomeNewsCard) -> Option<
     (matching.next().is_none() && gid == &card.gid).then_some(gid.as_str())
 }
 
+// This is presentation evidence only. It is captured from the actual
+// focused, visible card with a current exact source observation. It never
+// participates in news_card_id, open intent, or gesture authorization.
+#[derive(Clone, Default)]
+pub(in crate::bigpicture) struct PresentedHomeNewsSource {
+    pub frame: u64,
+    pub visit: u64,
+    pub owner: SteamId,
+    pub login: u64,
+    pub country: String,
+    pub language: &'static str,
+    pub app: AppId,
+    pub index: usize,
+    pub gid: String,
+}
+
+fn presented_home_news_source_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-home-presented-news-source", ctx.viewport_id()))
+}
+
+pub(in crate::bigpicture) fn take_presented_home_news_source(ctx: &egui::Context) -> Option<PresentedHomeNewsSource> {
+    let key = presented_home_news_source_key(ctx);
+    ctx.data_mut(|d| d.remove_temp(key))
+}
+
+fn record_presented_home_news_source(
+    bp: &BigPicture, ui: &Ui, live: Option<&HomeNewsLive>, card: &HomeNewsCard,
+    focused: bool, rect: Rect, clip: Rect,
+) {
+    if !focused || !ui.is_enabled() || !ui.is_visible() || ui.ctx().will_discard()
+        || !rect.intersect(clip).intersect(ui.clip_rect()).is_positive() {
+        return;
+    }
+    let Some(observation) = live.filter(|v| v.online) else { return };
+    let Some(gid) = verified_news_gid(observation, card) else { return };
+    if bp.focus.current != Some(news_card_id(Some(observation), card)) {
+        return;
+    }
+    let key = presented_home_news_source_key(ui.ctx());
+    let evidence = PresentedHomeNewsSource {
+        frame: ui.ctx().cumulative_frame_nr(), visit: bp.page_focus_epoch,
+        owner: observation.owner, login: observation.login_epoch,
+        country: observation.country.clone(), language: observation.language,
+        app: card.app_id, index: card.post_index, gid: gid.to_owned(),
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(key, evidence));
+}
+
 fn news_card_id(live: Option<&HomeNewsLive>, card: &HomeNewsCard) -> Id {
     if let Some(live) = live {
         if let Some(gid) = verified_news_gid(live, card) {
@@ -5939,6 +5987,8 @@ fn draw_whats_new_cards(
                     w::font(SpTypography::ACTIVITY_META * s), SpPalette::LABEL_SUBTEXT, max_text_w);
             }
         }
+        record_presented_home_news_source(bp, ui, live.as_ref(), item,
+            hit.focused, shown, input.clip);
         if !rail.calibrated {
             p.rect_stroke(
                 shown,
@@ -9092,6 +9142,108 @@ mod tests {
         assert_ne!(first, news_card_id(Some(&live), &reordered));
         live.scope_valid = false;
         assert_eq!(news_card_id(Some(&live), &reordered), Id::unique(("bp-news", 42_u32, 0_usize)));
+    }
+
+    #[test]
+    fn m35s_home_duplicate_source_real_tail_preserves_focus_scroll_and_retires() {
+        use crate::builtin::library::whats_new::{merge_selected_events_preferred, PreferredNewsSource};
+        use std::sync::Arc;
+        use store::events::{GameEvent, EventKind};
+        let event = |gid: &str, time| GameEvent {
+            gid: gid.into(), title: gid.into(), kind: EventKind::Update, time,
+            capsule: None, header: None, body: Vec::new(), summary: String::new(),
+            votes_up: 0, comments: 0,
+        };
+        let now = 1000;
+        let shared = event("synthetic-g", 100);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let view = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 740.0));
+                let rail = NewsRail::calibrated(40.0, 390.0, 1.5);
+                let clip = Rect::from_min_max(pos2(40.0, 32.0), pos2(430.0, 700.0));
+                let mut bp = Box::new(BigPicture::default());
+                bp.tab = crate::bigpicture::Tab::Home;
+                bp.page_focus_epoch = 20;
+                let mut model = sample_home_model(HomeTab::WhatsNew);
+                model.news.clear();
+                let b = Arc::new(vec![event("b-first", 400), shared.clone()]);
+                let c = Arc::new(vec![event("c-first", 500)]);
+                let a = Arc::new(vec![shared.clone()]);
+                let language = lang.steam_name();
+                let mut preferred: Option<PreferredNewsSource> = None;
+                let mut old_id = None;
+                let mut tail_scroll = None;
+                let mut changed = shared.clone();
+                changed.summary = "Different synthetic body".into();
+                let changed = Arc::new(vec![changed]);
+                for stage in 0..5 {
+                    let mut batches = vec![(30, language, c.clone()), (20, language, b.clone())];
+                    if stage > 0 {
+                        batches.insert(0, (10, language, if stage == 4 { changed.clone() } else { a.clone() }));
+                    }
+                    let posts = merge_selected_events_preferred(&batches, language, now, 3, 10000,
+                        false, preferred.as_ref());
+                    model.news = posts.iter().map(|(app, index, event)| HomeNewsCard {
+                        app_id: *app, post_index: *index, gid: event.gid.clone(), title: event.title.clone(),
+                        summary: event.summary.clone(), source_label: format!("Synthetic {app}"),
+                        date_label: String::new(), image_urls: Vec::new(),
+                    }).collect();
+                    let live = HomeNewsLive {
+                        scope_valid: true, online: true, pending: stage == 0, failed: false,
+                        exhausted: false, owner: 7, login_epoch: 11, country: "us".into(), language,
+                        articles: posts.iter().map(|(app, index, event)| (*app, *index, event.gid.clone())).collect(),
+                        missing_return_origin: None,
+                    };
+                    assert_eq!(posts.iter().filter(|(_, _, event)| event.gid == "synthetic-g").count(), 1);
+                    let tail = model.news.iter().find(|card| card.gid == "synthetic-g").unwrap();
+                    let id = news_card_id(Some(&live), tail);
+                    if stage == 0 {
+                        old_id = Some(id);
+                        bp.focus.current = Some(id);
+                        let max = (model.news.len() as f32 * (rail.card_w + rail.gap) - rail.gap - rail.width).max(0.0);
+                        bp.scroller("steam-home-news").pos = max;
+                        bp.scroller("steam-home-news").target = max;
+                    }
+                    ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+                    let _ = take_presented_home_news_source(&ctx);
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), focused: true, ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, stage == 4);
+                        sync_news_focus(&mut bp, ui.ctx(), &model, Some(&live));
+                        begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((7, 1)), 1.5, false, stage == 4);
+                        (_, action) = draw_whats_new_panel(rail, &mut bp, ui, 60.0, clip, &model, true, 1.5);
+                    });
+                    textures.finish(&mut out);
+                    assert!(action.is_none(), "no confirm retargeting to replacement source");
+                    if stage < 4 {
+                        assert_eq!(tail.app_id, 20);
+                        assert_eq!(Some(id), old_id);
+                        assert_eq!(bp.focus.current, Some(id));
+                        let scroll = bp.scroller("steam-home-news").pos;
+                        if stage == 0 { tail_scroll = Some(scroll); }
+                        assert!((scroll - tail_scroll.unwrap()).abs() <= 0.1);
+                        let painted = take_presented_home_news_source(&ctx).expect("real focused tail visible");
+                        assert_eq!((painted.app, painted.gid.as_str()), (20, "synthetic-g"));
+                        let (_, _, row) = posts.iter().find(|(app, index, event)|
+                            *app == painted.app && *index == painted.index && event.gid == painted.gid).unwrap();
+                        preferred = Some(PreferredNewsSource { app_id: painted.app, event: row.clone() });
+                    } else {
+                        assert_eq!(tail.app_id, 10);
+                        assert_ne!(Some(id), old_id);
+                        assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                        assert!(!bp.focus.take_press());
+                        assert!(take_presented_home_news_source(&ctx).is_none());
+                    }
+                }
+            });
+        }
     }
 
     #[test]
