@@ -14381,9 +14381,10 @@ impl BigPicture {
             || self.quick_access.is_some()
             || self.game_gear_menu.is_some();
         let drawer_open = other_drawer_open || self.library_filter_drawer.is_some();
-        let other_cover_blocks_bg = other_drawer_open || osk_active || conflict_open || activate_open || pin_open
-            || settings_dropdown_frame.blocks_background || reader_frame_covered;
-        let mut overlay_blocks_bg = other_cover_blocks_bg || self.library_filter_drawer.is_some();
+        let (other_cover_blocks_bg, mut overlay_blocks_bg) = self.launcher_background_covers(
+            other_drawer_open || osk_active || conflict_open || activate_open || pin_open
+                || settings_dropdown_frame.blocks_background || reader_frame_covered,
+        );
         // A single viewer consumer arbitrates controller, pointer and wheel.
         // Never mutate the page index here or let old-page input open a shot.
         self.shot_step = None;
@@ -14766,6 +14767,12 @@ impl BigPicture {
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         let detail_reveal = steam_ui::detail::detail_reveal(&ctx, &painted_page, painted_focus_epoch)
             .filter(|_| steam_skin && self.page_focus_frame_current(&painted_page, painted_focus_epoch));
+        if !overlay_blocks_bg && self.launch_overlay_blocks_background() {
+            // A cover can also open during the body draw. Do not publish the
+            // old page's chrome or final focus witness in that pass.
+            overlay_blocks_bg = true;
+            self.focus.pause_frame();
+        }
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if let Some((start,live))=top_paint {
             let (boundary, blocked) = steam_ui::content_transition::tab_motion_boundary(&ctx);
@@ -14929,19 +14936,12 @@ impl BigPicture {
         }
         if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
-            if controller_layout_bars {
-                // Real current status ink, no new header targets during the
-                // read-only layout visit, including pointer, B and modal edges.
-                disable_top_level_ui(&mut bar_ui);
-            } else if overlay_blocks_bg {
-                bar_ui.disable();
-            } else if restoring_controller_parent || top_input.pointer || root_return_fenced
-                || steam_ui::game_menus::private_beta_input_fenced(&ctx)
-                || settings::quick_chat_host::fenced(&ctx) {
-                // A held pointer can cross into the stationary chrome; do not
-                // turn its release into a fresh navigation action there.
-                disable_top_level_ui(&mut bar_ui);
-            }
+            configure_launcher_top_bar_input(
+                &mut bar_ui, controller_layout_bars, overlay_blocks_bg,
+                || restoring_controller_parent || top_input.pointer || root_return_fenced
+                    || steam_ui::game_menus::private_beta_input_fenced(&ctx)
+                    || settings::quick_chat_host::fenced(&ctx),
+            );
             self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -16682,6 +16682,16 @@ fn top_level_activation(press: Press) -> bool {
 }
 
 impl BigPicture {
+    fn launch_overlay_blocks_background(&self) -> bool {
+        self.launch_dialog || self.guide_chord_sheet || self.shortcut_picker.is_some()
+    }
+
+    // Preserve the ordinary Library drawer's separate veil treatment.
+    fn launcher_background_covers(&self, other_cover: bool) -> (bool, bool) {
+        let other = other_cover || self.launch_overlay_blocks_background();
+        (other, other || self.library_filter_drawer.is_some())
+    }
+
     // Library's own centered Steam sort/filter overlay paints the official
     // 85% veil over the current page. Freeze its input as before, but don't
     // pre-attenuate the same source in egui before the backdrop samples it.
@@ -16699,6 +16709,21 @@ impl BigPicture {
         } else {
             ui.disable();
         }
+    }
+}
+
+fn configure_launcher_top_bar_input(
+    ui: &mut Ui, controller_layout_bars: bool, overlay_blocks_bg: bool,
+    pointer_fenced: impl FnOnce() -> bool,
+) {
+    if controller_layout_bars {
+        // Read-only controller layout: keep status ink but no targets.
+        disable_top_level_ui(ui);
+    } else if overlay_blocks_bg {
+        ui.disable();
+    } else if pointer_fenced() {
+        // A held pointer crossing into stationary chrome is not a new action.
+        disable_top_level_ui(ui);
     }
 }
 
@@ -16928,6 +16953,84 @@ fn w112_top_level_mt01_disabled_body_prevents_focus_and_pointer_activation() {
             focus.end(&[id], id);
         });
         crate::test_textures::finish_frame(&ctx, &mut result);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_guide_chord_and_launch_dialog_disable_background_content_and_top_bar() {
+    // Drive actual egui child UIs and Focus's real pointer/controller consumer
+    // through the same cover projection and disabling helpers as ROOT.
+    for lang in ["en-US", "zh-CN"] {
+        for zoom in [1.0_f32, 1.5] {
+            for launch in [false, true] {
+                for target_bar in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    ctx.set_zoom_factor(zoom);
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0) / zoom);
+                    let header = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 34.0));
+                    let body = Rect::from_min_size(pos2(20.0, 100.0), vec2(200.0, 48.0));
+                    let header_id = Id::new("w53-background-header");
+                    let body_id = Id::new("w53-background-body");
+                    let target = if target_bar { header } else { body };
+                    let opener = if target_bar { header_id } else { body_id };
+                    let pointer = |pressed| egui::Event::PointerButton {
+                        pos: target.center(), button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.focus.current = Some(opener);
+                    for (n, covered, press, events) in [
+                        (0, false, false, vec![]),
+                        (1, false, false, vec![]),
+                        (2, true, true, vec![egui::Event::PointerMoved(target.center()), pointer(true)]),
+                        (3, true, true, vec![pointer(false)]),
+                        (4, true, true, vec![pointer(true)]),
+                        (5, false, true, vec![pointer(false)]),
+                        (6, false, false, vec![]),
+                        (7, false, false, vec![]),
+                        (8, false, true, vec![]),
+                    ] {
+                        bp.launch_dialog = covered && launch;
+                        bp.guide_chord_sheet = covered && !launch;
+                        let (other, blocked) = bp.launcher_background_covers(false);
+                        assert_eq!((other, blocked), (covered, covered));
+                        let mut hit = None;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), events, time: Some(1.0 + n as f64 / 10.0),
+                            ..Default::default()
+                        }, |ui| {
+                            if blocked { bp.focus.pause_frame(); } else { bp.focus.begin(ui, None, press); }
+                            let mut content = paint::faded(ui, screen, 1.0);
+                            if blocked { bp.disable_covered_launcher_body(&mut content, other, false); }
+                            let body_hit = bp.focus.item(&content, body_id, body, screen, Place::Page);
+                            content.painter().text(body.center(), egui::Align2::CENTER_CENTER,
+                                i18n::tr_for_code(lang, "Installed"), egui::FontId::proportional(18.0), Color32::WHITE);
+                            let mut bar = paint::faded(ui, screen, 1.0);
+                            configure_launcher_top_bar_input(&mut bar, false, blocked, || false);
+                            let bar_hit = bp.focus.item(&bar, header_id, header, screen, Place::Bar);
+                            bar.painter().text(header.center(), egui::Align2::CENTER_CENTER,
+                                i18n::tr_for_code(lang, "Search"), egui::FontId::proportional(18.0), Color32::WHITE);
+                            if !blocked { bp.focus.end(&[opener], opener); }
+                            hit = Some((content.is_enabled(), bar.is_enabled(), body_hit.activated,
+                                bar_hit.activated, body_hit.response.is_some(), bar_hit.response.is_some()));
+                        });
+                        textures.finish(&mut out);
+                        let (body_live, bar_live, body_hit, bar_hit, body_response, bar_response) = hit.unwrap();
+                        assert_eq!((body_live, bar_live), (!covered, !covered));
+                        if covered {
+                            assert!(!body_response && !bar_response);
+                            assert_eq!(bp.focus.current, Some(opener));
+                        }
+                        assert_eq!(body_hit, n == 8 && !target_bar, "body frame {n}");
+                        assert_eq!(bar_hit, n == 8 && target_bar, "chrome frame {n}");
+                    }
+                }
+            }
+        }
     }
 }
 
