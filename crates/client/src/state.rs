@@ -206,6 +206,83 @@ mod store_preferences_refresh_tests {
     }
 }
 
+type StoreOsCatalogRows = BTreeMap<AppId, (String, u8)>;
+
+/// Immutable read-only catalogue evidence. The actor publishes only accepted
+/// complete PICS rows and the actual scoped StoreOS presentation updates.
+/// Do not include account or catalogue details in Debug/event logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoreOsCatalogWitness {
+    owner: SteamId,
+    epoch: u64,
+    generation: u64,
+    turn: u64,
+    initial: bool,
+    rows: Option<std::sync::Arc<StoreOsCatalogRows>>,
+}
+
+impl std::fmt::Debug for StoreOsCatalogWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreOsCatalogWitness")
+            .field("epoch", &self.epoch).field("generation", &self.generation)
+            .field("turn", &self.turn).field("initial", &self.initial)
+            .field("valid", &self.rows.is_some()).finish()
+    }
+}
+
+fn store_os_catalog_rows(apps: &[OwnedApp]) -> Option<StoreOsCatalogRows> {
+    let mut rows = BTreeMap::new();
+    for app in apps {
+        if app.app_id == 0 || rows.insert(app.app_id, (app.kind.clone(), app.steamos_compat)).is_some() {
+            // A duplicate (even visually identical) or absent AppID is not a
+            // complete canonical catalogue receipt. Never collapse it by map key.
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+impl StoreOsCatalogWitness {
+    #[doc(hidden)]
+    pub fn from_rows(owner: SteamId, epoch: u64, generation: u64, turn: u64,
+        initial: bool, apps: &[OwnedApp]) -> Self {
+        Self { owner, epoch, generation, turn, initial,
+            rows: store_os_catalog_rows(apps).map(std::sync::Arc::new) }
+    }
+
+    pub(crate) fn withdrawn(owner: SteamId, epoch: u64, generation: u64, turn: u64) -> Self {
+        Self { owner, epoch, generation, turn, initial: false, rows: None }
+    }
+
+    fn same_scope(&self, other: &Self) -> bool {
+        (self.owner, self.epoch, self.generation, self.turn) ==
+            (other.owner, other.epoch, other.generation, other.turn)
+    }
+
+    fn same_members(old: &StoreOsCatalogRows, new: &StoreOsCatalogRows) -> bool {
+        old.len() == new.len() && old.iter().all(|(id, (kind, _))|
+            new.get(id).is_some_and(|(new_kind, _)| new_kind == kind))
+    }
+
+    fn valid_backfill(&self, new: &Self) -> bool {
+        self.same_scope(new) && match (&self.rows, &new.rows) {
+            (Some(old), Some(new)) if Self::same_members(old, new) =>
+                old.iter().all(|(id, (kind, prior))| {
+                    let now = new[id].1;
+                    now == *prior || (kind == "game" && !matches!(*prior, 1 | 2) && matches!(now, 1 | 2))
+                }),
+            _ => false,
+        }
+    }
+
+    fn matches_catalog(&self, apps: Option<&BTreeMap<AppId, OwnedApp>>) -> bool {
+        self.rows.as_ref().zip(apps).is_some_and(|(rows, apps)|
+            rows.len() == apps.len() && rows.iter().all(|(id, (kind, rating))|
+                apps.get(id).is_some_and(|app| app.app_id == *id &&
+                    app.kind == *kind && app.steamos_compat == *rating)))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     #[doc(hidden)]
@@ -403,6 +480,9 @@ pub struct State {
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     // Ephemeral coverage of the exact admitted catalogue; cached Apps never grant it.
     store_os_coverage: Option<crate::StoreOsCoveragePublication>,
+    store_os_catalog_witness: Option<StoreOsCatalogWitness>,
+    store_os_catalog_projected: bool,
+    store_os_catalog_revision: u64,
     store_os_resume_retired:Option<crate::StoreOsResumeOffer>,
     pub friends: HashMap<SteamId, Relationship>,
     friend_groups: crate::friend_groups::ReadState,
@@ -1683,6 +1763,7 @@ impl State {
         self.apply_store_preferences_hint(e);
         self.apply_current_catalog_license(e);
         self.apply_store_os_coverage(e);
+        self.apply_store_os_catalog_witness(e);
         self.apply_friend_request_roster(e);
         if matches!(e, Event::ConnectionError { .. }) { self.retire_notification_reads(); }
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
@@ -2294,7 +2375,7 @@ impl State {
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
-            Event::CurrentCatalogLicense(_) | Event::StoreOsCoverage(_) => {} // scoped reducers above
+            Event::CurrentCatalogLicense(_) | Event::StoreOsCoverage(_) | Event::StoreOsCatalogWitness(_) => {} // scoped reducers above
             Event::Apps(apps) => {
                 model::art::replace_catalog(
                     apps.iter().map(|a| (a.app_id, a.artwork.as_slice())),
@@ -3885,6 +3966,122 @@ impl State {
             && p.turn!=0 && p.turn!=self.catalog_license_retired_turn
             && self.current_catalog_license.as_ref().is_some_and(|c|c.owner==p.owner && c.epoch==p.epoch && c.turn==p.turn)
     }
+    fn store_os_catalog_scope_current(&self, witness: &StoreOsCatalogWitness) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+            && witness.owner != 0 && witness.owner == self.steam_id
+            && witness.epoch != 0 && witness.epoch == self.launch_epoch
+            && witness.epoch == self.catalog_license_epoch && witness.turn != 0
+            && witness.turn != self.catalog_license_retired_turn
+            && self.current_catalog_license.as_ref().is_some_and(|c|
+                c.owner == witness.owner && c.epoch == witness.epoch && c.turn == witness.turn)
+            && self.store_os_coverage.is_none_or(|p|
+                (p.owner, p.epoch, p.generation, p.turn) ==
+                    (witness.owner, witness.epoch, witness.generation, witness.turn))
+    }
+
+    fn bump_store_os_catalog_revision(&mut self) {
+        self.store_os_catalog_revision = self.store_os_catalog_revision.wrapping_add(1).max(1);
+    }
+
+    fn retire_store_os_catalog_projection(&mut self) {
+        let changed = self.store_os_catalog_witness.take().is_some() || self.store_os_catalog_projected;
+        self.store_os_catalog_projected = false;
+        if changed { self.bump_store_os_catalog_revision(); }
+    }
+
+    fn reject_store_os_catalog_turn(&mut self) {
+        // Hold the retired exact scope, so a late duplicate initial or update
+        // for this turn cannot revive it. A new admitted catalogue starts over.
+        if let Some(witness) = &mut self.store_os_catalog_witness { witness.rows = None; }
+        self.store_os_catalog_projected = false;
+        self.bump_store_os_catalog_revision();
+    }
+
+    fn apply_store_os_catalog_witness(&mut self, event: &Event) {
+        match event {
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. } =>
+                self.retire_store_os_catalog_projection(),
+            Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch =>
+                self.retire_store_os_catalog_projection(),
+            Event::Link(link) if *link != crate::Link::Online => self.retire_store_os_catalog_projection(),
+            Event::CurrentCatalogLicense(_) => {
+                if self.store_os_catalog_witness.as_ref().is_some_and(|w| !self.store_os_catalog_scope_current(w)) {
+                    self.retire_store_os_catalog_projection();
+                }
+            }
+            Event::StoreOsCoverage(_) => {
+                if self.store_os_catalog_witness.as_ref().is_some_and(|w| !self.store_os_catalog_scope_current(w)) {
+                    self.reject_store_os_catalog_turn();
+                }
+            }
+            Event::Apps(apps) => {
+                let Some(old) = self.store_os_catalog_witness.as_ref().and_then(|w| w.rows.as_ref()) else { return; };
+                let next = store_os_catalog_rows(apps);
+                if !next.as_ref().is_some_and(|rows| StoreOsCatalogWitness::same_members(old, rows)) {
+                    // Removal, replacement, unknown or ambiguous rows retire this
+                    // turn. Ordinary Apps can never create/regrant a witness.
+                    self.reject_store_os_catalog_turn();
+                } else if next.as_ref() != Some(old.as_ref()) && self.store_os_catalog_projected {
+                    // A real scoped backfill can confirm the new ratings after
+                    // Apps; an unrelated or late Apps publication cannot.
+                    self.store_os_catalog_projected = false;
+                    self.bump_store_os_catalog_revision();
+                }
+            }
+            Event::StoreOsCatalogWitness(incoming) if self.store_os_catalog_scope_current(incoming) => {
+                if let Some(old) = self.store_os_catalog_witness.as_ref() {
+                    if !old.same_scope(incoming) || old.rows.is_none() { return; }
+                    if incoming.initial {
+                        if old.rows != incoming.rows { self.reject_store_os_catalog_turn(); }
+                        return;
+                    }
+                    if !old.valid_backfill(incoming) || !incoming.matches_catalog(self.apps.as_ref()) {
+                        self.reject_store_os_catalog_turn();
+                        return;
+                    }
+                    // Duplicates cannot restore presentation after lost evidence.
+                    if old.rows == incoming.rows { return; }
+                } else if !incoming.initial {
+                    return; // a backfill alone is never an accepted catalogue
+                }
+                let mut accepted = incoming.clone();
+                self.store_os_catalog_projected = accepted.matches_catalog(self.apps.as_ref());
+                if !self.store_os_catalog_projected { accepted.rows = None; }
+                self.store_os_catalog_witness = Some(accepted);
+                self.bump_store_os_catalog_revision();
+            }
+            _ => {}
+        }
+    }
+
+    /// Cheap stamp for the Library model cache, independent of raw Apps revision.
+    pub fn store_os_display_catalog_revision(&self) -> u64 { self.store_os_catalog_revision }
+
+    /// Only a complete, actually projected catalogue with the exact rating
+    /// coverage owner/epoch/generation/turn can certify even a zero display count.
+    /// Never used by personal-license or StoreBrowse action gates.
+    pub fn store_os_display_catalog_current(&self) -> bool {
+        self.store_os_catalog_projected && self.store_os_coverage.is_some_and(|p|
+            p.status == crate::StoreOsCoverage::Complete && self.store_os_scope_current(p))
+            && self.store_os_catalog_witness.as_ref().is_some_and(|w|
+                self.store_os_catalog_scope_current(w) && w.matches_catalog(self.apps.as_ref()))
+    }
+
+    /// Exact row evidence for the visible SteamOS count only, including kind and
+    /// StoreOS verdict. Deck categories and raw cached rows are not substitutes.
+    pub fn has_current_store_os_catalog_row(&self, id: AppId, app: &OwnedApp) -> bool {
+        id != 0 && app.app_id == id && self.store_os_catalog_projected
+            && self.store_os_coverage.is_some_and(|p|
+                p.status == crate::StoreOsCoverage::Complete && self.store_os_scope_current(p))
+            && self.store_os_catalog_witness.as_ref().is_some_and(|w|
+                self.store_os_catalog_scope_current(w)
+                && w.rows.as_ref().and_then(|rows| rows.get(&id)).is_some_and(|(kind, rating)|
+                    *kind == app.kind && *rating == app.steamos_compat))
+            && self.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|current|
+                current.app_id == id && current.kind == app.kind && current.steamos_compat == app.steamos_compat)
+    }
+
     /// Truthful coverage, independent of the number/length of visible Apps.
     /// Stale cached rows may remain visible; they cannot certify an empty tab.
     pub fn store_os_coverage(&self)->crate::StoreOsCoverage{
@@ -5951,6 +6148,108 @@ mod group_tests {
         s.apply(&Event::Link(crate::Link::Online));
         s.apply(&Event::LaunchEpoch{owner:8,epoch:2});
         s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
+    }
+
+    #[test]
+    fn m36v_store_os_catalog_witness_requires_current_scope_and_exact_projected_rows() {
+        use crate::StoreOsCoverage as C;
+        let login=|steam_id| Event::LoggedIn{steam_id,account:"fixture".into()};
+        let app=|id,kind:&str,rating,deck| model::OwnedApp{app_id:id,kind:kind.into(),
+            steamos_compat:rating,deck,..Default::default()};
+        let begin=|owner,epoch,turn| Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner,epoch,turn,apps:None});
+        let personal=|owner,epoch,turn| Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner,epoch,turn,
+            apps:Some(std::sync::Arc::new([11].into_iter().collect()))});
+        let report=|owner,epoch,generation,turn,status| Event::StoreOsCoverage(crate::StoreOsCoveragePublication{
+            owner,epoch,generation,turn,status,resume:None});
+        let witness=|owner,epoch,generation,turn,initial,rows:&[model::OwnedApp]|
+            Event::StoreOsCatalogWitness(StoreOsCatalogWitness::from_rows(owner,epoch,generation,turn,initial,rows));
+        let ready=vec![app(11,"game",2,0),app(22,"game",2,3)];
+        let stale=vec![app(11,"game",2,0),app(22,"game",0,3)];
+        let mut s=State::default();
+        s.apply(&login(7)); s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        s.apply(&Event::Apps(ready.clone())); // cached, even with good ratings
+        s.apply(&witness(7,1,9,1,true,&ready));
+        assert!(!s.store_os_display_catalog_current());
+        s.apply(&begin(7,1,1));
+        s.apply(&personal(7,1,1));
+        s.apply(&report(7,1,9,1,C::Loading));
+        s.apply(&Event::Apps(stale.clone()));
+        for (owner,epoch,generation,turn) in [(8,1,9,1),(7,2,9,1),(7,1,8,1),(7,1,9,2)] {
+            let before=s.store_os_display_catalog_revision();
+            s.apply(&witness(owner,epoch,generation,turn,true,&stale));
+            assert_eq!(s.store_os_display_catalog_revision(),before);
+        }
+        s.apply(&witness(7,1,9,1,true,&stale));
+        assert!(!s.store_os_display_catalog_current());
+        assert!(s.has_current_catalog_license(11));
+        assert!(!s.has_current_catalog_license(22));
+        assert!(s.private_app_selection(22).is_none());
+        s.apply(&Event::Apps(ready.clone()));
+        assert!(!s.store_os_display_catalog_current()); // unscoped Apps not sufficient
+        s.apply(&witness(7,1,9,1,false,&ready));
+        s.apply(&report(7,1,9,1,C::Complete));
+        assert!(s.store_os_display_catalog_current());
+        assert!(s.has_current_store_os_catalog_row(22,&ready[1]));
+        assert!(!s.has_current_catalog_license(22));
+        assert!(!s.has_current_store_os_catalog_row(11,&ready[1]));
+        assert!(!s.has_current_store_os_catalog_row(22,&stale[1])); // Deck Verified cannot stand in
+        assert!(s.private_app_selection(22).is_none());
+
+        // A same-scope conflicting verdict retires, and neither a cached nor
+        // late accepted duplicate restores that exact turn.
+        let conflicting=vec![ready[0].clone(),app(22,"game",1,3)];
+        s.apply(&Event::Apps(conflicting.clone()));
+        s.apply(&witness(7,1,9,1,false,&conflicting));
+        s.apply(&Event::Apps(ready.clone()));
+        s.apply(&witness(7,1,9,1,false,&ready));
+        assert!(!s.store_os_display_catalog_current());
+
+        // Fresh turn may independently complete; withdrawal and equal-length
+        // replacement are never repaired by an old display publication.
+        s.apply(&begin(7,1,2));s.apply(&personal(7,1,2));
+        s.apply(&Event::Apps(ready.clone()));s.apply(&witness(7,1,9,2,true,&ready));
+        s.apply(&report(7,1,9,2,C::Complete));
+        assert!(s.store_os_display_catalog_current());
+        s.apply(&Event::Apps(vec![ready[0].clone(),app(33,"game",2,3)]));
+        assert!(!s.store_os_display_catalog_current());
+        s.apply(&Event::Apps(ready.clone()));s.apply(&witness(7,1,9,2,true,&ready));
+        assert!(!s.store_os_display_catalog_current());
+
+        // Duplicate rows cannot be reduced to an apparently complete BTreeMap.
+        s.apply(&begin(7,1,3));s.apply(&personal(7,1,3));
+        let duplicate=vec![ready[0].clone(),ready[1].clone(),app(22,"game",1,3)];
+        s.apply(&Event::Apps(duplicate.clone()));s.apply(&witness(7,1,9,3,true,&duplicate));
+        s.apply(&report(7,1,9,3,C::Complete));
+        assert!(!s.store_os_display_catalog_current());
+        s.apply(&Event::Apps(ready.clone()));s.apply(&witness(7,1,9,3,true,&ready));
+        assert!(!s.store_os_display_catalog_current());
+
+        // An unaccepted/backfill-only directory cannot attest even an empty
+        // display. Explicit same-turn revocation and offline/login retire.
+        s.apply(&begin(7,1,4));s.apply(&Event::Apps(vec![]));
+        s.apply(&witness(7,1,9,4,false,&[]));s.apply(&report(7,1,9,4,C::Complete));
+        assert!(!s.store_os_display_catalog_current());
+        s.apply(&witness(7,1,9,4,true,&[]));assert!(s.store_os_display_catalog_current());
+        s.apply(&begin(7,1,4));s.apply(&witness(7,1,9,4,true,&[]));
+        assert!(!s.store_os_display_catalog_current());
+
+        // StoreBrowse can never upgrade a demo. An explicit fresh PICS
+        // verdict on a later turn is the only lawful way to confirm it.
+        let demo_unknown=vec![app(11,"demo",0,3)];
+        let demo_rated=vec![app(11,"demo",2,3)];
+        s.apply(&begin(7,1,5));s.apply(&Event::Apps(demo_unknown.clone()));
+        s.apply(&witness(7,1,9,5,true,&demo_unknown));s.apply(&report(7,1,9,5,C::Loading));
+        s.apply(&Event::Apps(demo_rated.clone()));s.apply(&witness(7,1,9,5,false,&demo_rated));
+        s.apply(&report(7,1,9,5,C::Complete));assert!(!s.store_os_display_catalog_current());
+        s.apply(&begin(7,1,6));s.apply(&Event::Apps(demo_rated.clone()));
+        s.apply(&witness(7,1,9,6,true,&demo_rated));s.apply(&report(7,1,9,6,C::Complete));
+        assert!(s.store_os_display_catalog_current());
+        s.apply(&Event::Link(crate::Link::Offline));s.apply(&witness(7,1,9,6,true,&demo_rated));
+        assert!(!s.store_os_display_catalog_current());
+        s.apply(&login(8));s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:8,epoch:2});
+        s.apply(&witness(7,1,9,4,true,&[]));assert!(!s.store_os_display_catalog_current());
     }
 
     #[test]

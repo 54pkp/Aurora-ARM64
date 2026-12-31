@@ -10252,11 +10252,24 @@ fn personal_unrestricted_packages(list: &CMsgClientLicenseList, owner: SteamId) 
     checked.into_iter().filter_map(|(id, valid)| valid.then_some(id)).collect()
 }
 
+/// Only the display witness is suppressed on an ambiguous license list.
+/// Keep the existing PICS inputs and personal/StoreBrowse authority untouched.
+fn store_os_license_list_unambiguous(list: &CMsgClientLicenseList) -> bool {
+    if list.eresult() != eresult::OK { return false; }
+    let mut seen = std::collections::BTreeMap::new();
+    for license in &list.licenses {
+        let Some(package) = license.package_id.filter(|id| *id != 0) else { return false; };
+        if seen.insert(package, license).is_some_and(|prior| prior != license) { return false; }
+    }
+    true
+}
+
 #[derive(Default)]
 struct CatalogRetryState {
     last_key: Option<CatalogKey>,
     personal_packages: std::collections::BTreeSet<u32>,
     personal_turn: u64,
+    display_witness_valid: bool,
     attempts: usize,
     pending_timer: Option<tokio::task::JoinHandle<()>>,
     last_attempt: Option<std::time::Instant>,
@@ -10269,6 +10282,7 @@ impl CatalogRetryState {
         self.last_key = key;
         self.personal_packages.clear();
         self.personal_turn = 0;
+        self.display_witness_valid = false;
         self.attempts = 0;
     }
 
@@ -10295,6 +10309,7 @@ impl CatalogRetryState {
         self.last_key = None;
         self.personal_packages.clear();
         self.personal_turn = 0;
+        self.display_witness_valid = false;
         self.attempts = 0;
     }
 
@@ -10416,6 +10431,37 @@ mod pics_refresh_tests {
         assert_eq!(super::personal_unrestricted_packages(&list, owner), std::collections::BTreeSet::from([1]));
         list.licenses[0].package_id = None;
         assert!(super::personal_unrestricted_packages(&list, owner).is_empty());
+    }
+
+    #[test]
+    fn m36v_store_os_general_license_witness_does_not_expand_personal_actions() {
+        let owner = (1u64 << 32) | 7;
+        let mut list = super::CMsgClientLicenseList::default();
+        list.eresult = Some(super::eresult::OK);
+        // One ordinary package and one restricted-only package, both accepted
+        // as general PICS inputs. Neither flags nor time limit become personal authority.
+        for (package, flags, minutes) in [(1,0,0), (2,8,30)] {
+            list.licenses.push(Default::default());
+            let row = list.licenses.last_mut().unwrap();
+            row.package_id = Some(package);
+            row.owner_id = Some(7);
+            row.flags = Some(flags);
+            row.minute_limit = Some(minutes);
+        }
+        assert!(super::store_os_license_list_unambiguous(&list));
+        assert_eq!(super::personal_unrestricted_packages(&list,owner), std::collections::BTreeSet::from([1]));
+        let duplicate = list.licenses[1].clone();
+        list.licenses.push(duplicate);
+        assert!(super::store_os_license_list_unambiguous(&list)); // identical license duplicate
+        list.licenses.last_mut().unwrap().minute_limit = Some(60);
+        assert!(!super::store_os_license_list_unambiguous(&list));
+        assert_eq!(super::personal_unrestricted_packages(&list,owner), std::collections::BTreeSet::from([1]));
+        list.licenses.pop();
+        list.licenses[1].package_id = None;
+        assert!(!super::store_os_license_list_unambiguous(&list));
+        list.licenses[1].package_id = Some(2);
+        list.eresult = Some(0);
+        assert!(!super::store_os_license_list_unambiguous(&list));
     }
 
     #[test]
@@ -15603,7 +15649,13 @@ async fn online(
                     if let Some(update) = st.store_os.accept_update(live, receipt, &st.apps) {
                         // Actual accepted rows display immediately; a no-row terminal still
                         // publishes its distinct coverage and never replaces the catalogue.
-                        if let Some(view)=update.view{sink(Event::Apps(view));}
+                        if let Some(view)=update.view {
+                            let witness = st.catalog_retry.display_witness_valid.then(||
+                                crate::state::StoreOsCatalogWitness::from_rows(live.owner, live.epoch,
+                                    live.generation, live.turn, false, &view));
+                            sink(Event::Apps(view));
+                            if let Some(witness) = witness { sink(Event::StoreOsCatalogWitness(witness)); }
+                        }
                         let mut publication=live.publication(update.coverage);
                         publication.resume=update.resume.filter(|_|st.language_licenses.as_ref().is_some_and(|(generation,license)|
                             *generation==live.generation&&license.owner==live.owner&&license.epoch==live.epoch
@@ -15619,7 +15671,13 @@ async fn online(
                 // before a withdrawn app could start on its preview.
                 if receipt.owner==st.me && st.link==Link::Online && st.cache_refresh.accepts(receipt.turn) {
                     match &receipt.update{
-                        CatalogUpdate::RetryWithdrawn(ids)=>st.manual_catalog.withdraw(ids),
+                        CatalogUpdate::RetryWithdrawn(ids)=> {
+                            st.manual_catalog.withdraw(ids);
+                            if !ids.is_empty() {
+                                sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::withdrawn(
+                                    st.me, st.launch_epoch, st.generation, license_turn)));
+                            }
+                        }
                         CatalogUpdate::Resolved(Ok(catalog))=>st.manual_catalog.withdraw(&catalog.withdrawn),
                         _=>{},
                     }
@@ -15671,6 +15729,11 @@ async fn online(
                 };
                 st.catalog_retry.clear_on_complete();
                 let license_scope = ManualCatalogScope { owner: st.me, generation: st.generation, turn: license_turn };
+                // Accepted complete general catalogue, not the narrower private action set.
+                let display_catalog_valid = st.catalog_retry.display_witness_valid
+                    && st.catalog_retry.personal_turn == license_turn && st.cache_refresh.can_publish(st.link == Link::Online)
+                    && st.conn.is_logged_on() && !st.conn.is_closed() && st.conn.steam_id() == st.me
+                    && !apps.iter().any(|app| withdrawn.contains(&app.app_id));
                 // The receipt above is accepted and complete. The exact
                 // scope's PICS checkpoint maps only the current personal package
                 // subset, never the general manual-membership app union.
@@ -15721,7 +15784,10 @@ async fn online(
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let priority = None;
                 let coverage=st.store_os.start(scope,st.conn.clone(),&apps,priority,store_os_tx.clone());
+                let witness = display_catalog_valid.then(|| crate::state::StoreOsCatalogWitness::from_rows(
+                    scope.owner, scope.epoch, scope.generation, scope.turn, true, &apps));
                 sink(Event::Apps(apps));
+                if let Some(witness) = witness { sink(Event::StoreOsCatalogWitness(witness)); }
                 if let Some(coverage)=coverage{sink(Event::StoreOsCoverage(scope.publication(coverage)));}
                 st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
@@ -16996,6 +17062,7 @@ impl Online {
                         // Retire only this presentation readout, even if an old
                         // catalog worker later completes. Keep original dispatch.
                         self.catalog_retry.personal_packages.clear();
+                        self.catalog_retry.display_witness_valid=false;
                         self.language_licenses=None;
                         if self.catalog_retry.personal_turn != 0 {
                             let scope=library::StoreOsScope{owner:self.me,generation:self.generation,epoch:self.launch_epoch,
@@ -17017,13 +17084,24 @@ impl Online {
                 key.sort_unstable();
                 let personal_packages = if accepted { personal_unrestricted_packages(&list, self.me) }
                     else { Default::default() };
+                let display_witness_valid = accepted && store_os_license_list_unambiguous(&list);
                 // Package/token key alone cannot deduplicate a change of the
                 // personal license evidence while a resolver is in flight.
                 if accepted && self.catalog_worker.is_running(&key)
-                    && self.catalog_retry.personal_packages == personal_packages { return Ok(None); }
+                    && self.catalog_retry.personal_packages == personal_packages {
+                    // Do not add a resolver request merely for display evidence.
+                    // An ambiguous same-turn list cannot be repaired by a late duplicate.
+                    if !display_witness_valid && self.catalog_retry.display_witness_valid {
+                        self.catalog_retry.display_witness_valid = false;
+                        sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::withdrawn(
+                            self.me, self.launch_epoch, self.generation, self.catalog_retry.personal_turn)));
+                    }
+                    return Ok(None);
+                }
                 self.catalog_worker.cancel();
                 self.catalog_retry.reset_for_licenses(accepted.then(|| key.clone()));
                 self.catalog_retry.personal_packages = personal_packages;
+                self.catalog_retry.display_witness_valid = display_witness_valid;
                 self.retire_store_os(sink);
                 let turn = self.cache_refresh.begin(accepted);
                 self.catalog_retry.personal_turn = turn;
