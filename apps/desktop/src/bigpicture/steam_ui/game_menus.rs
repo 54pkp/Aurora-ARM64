@@ -1857,6 +1857,9 @@ struct GearTap {
 }
 #[derive(Default)]
 struct GearInputGuard {
+    // Retire contacts on a typography/view transition even if rounding or the
+    // current single-column width leaves the two visible rectangles identical.
+    layout_domain: Option<(u8, u32, u32)>,
     frame: Option<u64>,
     previous: Vec<GearRowWitness>,
     observed: Vec<GearRowWitness>,
@@ -2696,6 +2699,54 @@ fn gear_manage_core_counts(children: &[GearMenuRowSpec]) -> Option<(usize, usize
     Some((rows, gaps))
 }
 
+/// Only the enlarged native-text path changes the flat list tokens. All lengths are
+/// in egui points; `s` already contains the view calibration (and is not DPR).
+/// Measure the actual strings, including the paint-only breadcrumb and scope lane.
+fn measure_gear_type(
+    p: &egui::Painter, bounds: Rect, list: &mut super::modals::FlatContextList,
+    parent: &[GearMenuRowSpec], rows: &[GearMenuRowSpec], title: &str, scope: &str,
+    s: f32, text_s: f32,
+) -> (f32, f32) {
+    let measure = |text: &str, size| p.layout_no_wrap(
+        text.to_owned(), w::font(size), SpPalette::FIELD_LABEL,
+    ).size();
+    let scope_size = measure(scope, 12.0 * text_s);
+    let title_size = measure(title, 18.0 * text_s);
+    let mut wanted = list.width.max(title_size.x + 2.0 * s);
+    let mut label_h = 0.0_f32;
+    let mut private_w = 0.0_f32;
+    for row in parent.iter().chain(rows) {
+        let size = measure(&row.label, SpTypography::FIELD_LABEL * text_s);
+        label_h = label_h.max(size.y);
+        let mut width = size.x + 28.0 * s;
+        if row.has_submenu || (row.key == "local_collection" && row.checked.is_some()) {
+            width += 22.0 * s;
+        }
+        if row.key == "private" {
+            // paint_private_scope reserves its measured width plus a gap, with
+            // a 28% ceiling. Neither the label nor the badge should be squeezed
+            // to retain two columns; the single-column path may stack instead.
+            width = (width + scope_size.x + 10.0 * s).max(scope_size.x / 0.28);
+            private_w = width.ceil();
+        }
+        wanted = wanted.max(width.ceil());
+    }
+    list.width = wanted.min((bounds.width() - 2.0 * list.margin).max(1.0));
+    list.row_h = list.row_h.max(label_h + 28.0 * s);
+    if private_w > list.width {
+        list.row_h = list.row_h.max(label_h + scope_size.y + 12.0 * s);
+    }
+    let title_ink = p.layout(title.to_owned(), w::font(18.0 * text_s),
+        SpPalette::FIELD_LABEL, list.width.max(1.0)).size();
+    // The caption painter fits at most two lines, even when a long title needs
+    // a smaller font at a very narrow width. Leave a full row when possible.
+    let title_h = title_ink.y.min(2.0 * title_size.y);
+    let overhead = (bounds.height() - list.row_h).max(0.0);
+    list.caption = list.caption.max(title_h + 18.0 * s).min(overhead);
+    list.margin = list.margin.min((overhead - list.caption) * 0.5);
+    (private_w, scope_size.y)
+}
+
 /// Overflowing Aurora-only actions scroll in place instead of displacing the
 /// child panel away from its parent. Only child items are interactive.
 fn gear_manage_side_layout(
@@ -3028,11 +3079,38 @@ pub(crate) fn draw_gear_menu(
 
     let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
         .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
+    // A standard QA84 stamp already projects the official geometry into this
+    // frame. Non-standard Detail scrims still use their live, independent T.
+    let text_pct = if !model.is_soundtrack && model.gap6_keyboard_play.is_none()
+        && !backdrop_stamp.is_some_and(|(standard, _)| detail_eligible && standard) {
+        super::settings_paint::native_text_scale_pct(ui.ctx())
+    } else { 100 };
+    let text_s = s * super::settings_paint::text_scale_factor(text_pct.max(100));
+    let enlarged = text_pct > 100;
+    let scope_label = t!("Local only", @lang current.language);
+    let (mut private_w, mut scope_h) = if enlarged {
+        measure_gear_type(ui.painter(), bounds, &mut list,
+            parent_rows.as_ref().map_or(&[], |root| root.rows.as_slice()),
+            rows, header_title, scope_label, s, text_s)
+    } else { (0.0, 0.0) };
+    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits());
+    if state.input_guard.layout_domain.replace(domain) != Some(domain) {
+        state.input_guard.previous.clear();
+        state.input_guard.observed.clear();
+        state.input_guard.tap = None;
+    }
     let side = parent_rows.as_ref().and_then(|root| {
         let active = root.rows.iter().position(|row| row.key == "manage")?;
         gear_manage_side_layout(bounds, list, &root.rows, active, rows)
     });
-    let external_title = !model.is_soundtrack && side.is_none() && bounds.height() >= 152.0 * s;
+    if enlarged && side.is_none() && parent_rows.is_some() {
+        // After a failed two-column fit, do not reserve room for the now
+        // invisible parent. The existing scroll list uses only its own content.
+        list = FlatContextList::new(bounds, s);
+        (private_w, scope_h) = measure_gear_type(ui.painter(), bounds, &mut list,
+            &[], rows, header_title, scope_label, s, text_s);
+    }
+    let external_title = !model.is_soundtrack && side.is_none() && (enlarged || bounds.height() >= 152.0 * s);
     let flat = external_title || side.is_some();
     let row_h = if flat { list.row_h } else { paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s) };
     let pad_y = if flat { 0.0 } else { 8.0 * s };
@@ -3084,22 +3162,36 @@ pub(crate) fn draw_gear_menu(
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
     };
     let p = ui.painter().with_clip_rect(bounds);
+    let caption = |panel: Rect, x| {
+        if enlarged {
+            // The measured title band is outside the body and never a target.
+            let cell = Rect::from_min_max(pos2(x - 0.5 * panel.width(), panel.top() - list.caption),
+                pos2(x + 0.5 * panel.width(), panel.top() - (8.0 * s).min(list.caption)));
+            gear_manage_paint::paint_bounded_label(&p, cell, Align2::CENTER_CENTER, header_title,
+                w::font(18.0 * text_s), SpPalette::FIELD_LABEL);
+        } else {
+            paint_flat_context_caption(&p, panel, x, header_title, s);
+        }
+    };
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
         if qa84_backdrop {
             paint_flat_shadow(ui.painter(), parent);
         }
-        gear_manage_paint::paint_parent(
-            ui.painter(), bounds, parent, list.row_h, list.gap, s,
-            root.rows.iter().enumerate().map(|(i, row)| gear_manage_paint::ParentRow {
-                label: &row.label,
-                manage: row.key == "manage",
-                submenu: row.has_submenu,
-                gap_after: gear_gap_after(&root.rows, i, GearMenuView::Root),
-            }),
-        );
-        paint_flat_context_caption(&p, parent, parent.right(), header_title, s);
+        let breadcrumb = root.rows.iter().enumerate().map(|(i, row)| gear_manage_paint::ParentRow {
+            label: &row.label,
+            manage: row.key == "manage",
+            submenu: row.has_submenu,
+            gap_after: gear_gap_after(&root.rows, i, GearMenuView::Root),
+        });
+        if enlarged {
+            gear_manage_paint::paint_parent_with_type(ui.painter(), bounds, parent, list.row_h,
+                list.gap, s, text_s, breadcrumb);
+        } else {
+            gear_manage_paint::paint_parent(ui.painter(), bounds, parent, list.row_h, list.gap, s, breadcrumb);
+        }
+        caption(parent, parent.right());
     } else if external_title {
-        paint_flat_context_caption(&p, card_rect, card_rect.center().x, header_title, s);
+        caption(card_rect, card_rect.center().x);
     }
 
     let exact_core_aperture = side.is_some();
@@ -3155,7 +3247,10 @@ pub(crate) fn draw_gear_menu(
     let press = std::mem::take(&mut state.pending_press) && !input_retired && !collection_selection_retired;
     let fresh_frame = state.input_guard.begin(frame);
     let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage);
-    let pointer_eligible = ui.is_enabled() && super::super::handoff::focused(ui.ctx()) && !input_retired;
+    let layer = ui.layer_id();
+    let pointer_eligible = ui.is_enabled() && ui.is_visible()
+        && ui.memory(|m| m.allows_interaction(layer))
+        && super::super::handoff::focused(ui.ctx()) && !input_retired;
     let (events, pointer_busy, pointer_moved, repeat, wheel) = ui.input(|i| (
         i.events.clone(),
         i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed()
@@ -3393,21 +3488,30 @@ pub(crate) fn draw_gear_menu(
         }
 
         let local_scope = row.key == "private";
-        let inline_scope = local_scope && flat && rect.width() >= 240.0 * s;
-        let scope_font = w::font(12.0 * s);
+        let inline_scope = local_scope && flat && if enlarged { rect.width() >= private_w }
+            else { rect.width() >= 240.0 * s };
+        let scope_font = w::font(12.0 * text_s);
         if inline_scope {
             trailing_w += gear_manage_paint::paint_private_scope(
-                p, rect, s, t!("Local only"), scope_font.clone(), hit.focused, ink,
+                p, rect, s, scope_label, scope_font.clone(), hit.focused, ink,
             );
         }
         let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
+        let mut bottom = rect.bottom();
         if local_scope && !inline_scope {
-            paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
-                t!("Local only"), scope_font, ink, max_w);
+            if enlarged {
+                bottom -= (scope_h + 6.0 * s).min(0.5 * rect.height());
+                let scope_cell = Rect::from_min_max(pos2(text_x, bottom), pos2(text_x + max_w, rect.bottom()));
+                gear_manage_paint::paint_bounded_label(p, scope_cell, Align2::LEFT_CENTER,
+                    scope_label, scope_font, ink);
+            } else {
+                bottom = cy + 1.0 * s;
+                paint::line(p, pos2(text_x, cy + 10.0 * s), Align2::LEFT_CENTER,
+                    scope_label, scope_font, ink, max_w);
+            }
         }
-        let font = if !flat && hit.focused { w::font_semibold(SpTypography::FIELD_LABEL * s) }
-            else { w::font(SpTypography::FIELD_LABEL * s) };
-        let bottom = if local_scope && !inline_scope { cy + 1.0 * s } else { rect.bottom() };
+        let font = if !flat && hit.focused { w::font_semibold(SpTypography::FIELD_LABEL * text_s) }
+            else { w::font(SpTypography::FIELD_LABEL * text_s) };
         let cell = Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_x + max_w, bottom));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let tool_ink = qa_tool_properties::Cursor::start(&body_ui, model.app_id, tool_nav.is_some() && !activated);
@@ -22977,6 +23081,314 @@ mod tests {
             assert!(!state.handle_press(Press::B, now));
             assert_eq!(state.focus.current, Some(manage));
         }
+    }
+
+    /// Synthetic, real renderer. The single texture owner is shared by every
+    /// pass (including covered frames and Back); no app, backend or user data.
+    #[allow(clippy::too_many_arguments)]
+    fn m36p_gear_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        gear: &mut GameGearMenuState, model: &GameGearMenuModel, screen: Rect, s: f32,
+        pct: u8, clip: Rect, covered: bool, events: Vec<egui::Event>, tick: &mut f64,
+    ) -> (egui::FullOutput, (Option<GameGearAction>, bool)) {
+        *tick += 0.1;
+        super::super::settings_paint::publish_native_text_scale(ctx, pct);
+        let now = *tick;
+        let mut action = (None, false);
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(clip);
+            if covered {
+                egui::Modal::new(Id::unique("m36p-cover")).show(ui.ctx(), |cover| {
+                    cover.label("Synthetic covering modal");
+                });
+                ui.disable();
+            }
+            let view_scale = launcher_detail_panel_scale(screen, s, ui.ctx().pixels_per_point(),
+                model.detail_gear, Some(ViewScalePreference::Manual(s)));
+            action = draw_gear_menu(gear, ui, screen, view_scale, now, 0.0, model);
+        });
+        textures.finish(&mut out);
+        (out, action)
+    }
+
+    #[test]
+    fn m36p_gear_native_text_view_matrix_uses_live_root_and_passive_manage() {
+        // German game titles are valid independent of the five shell locales.
+        for (language, title) in [
+            (i18n::Lang::SimplifiedChinese, "穿越星系的蒸汽列车：世界尽头的旅行日志与典藏合集"),
+            (i18n::Lang::English, "Die außergewöhnliche Reise der Sternenflotte: Über den Horizont hinaus"),
+        ] {
+            crate::builtin::with_language(language, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut model = sample_game_gear_model(false, true);
+                model.title = title.to_owned();
+                let root = build_gear_menu_rows(&model, GearMenuView::Root);
+                let child = build_gear_menu_rows(&model, GearMenuView::Manage);
+                let passive = root.iter().find(|r| r.key == "favorite").unwrap();
+                let manage = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+                let hide = gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0);
+                let back = gear_row_id(model.app_id, GearMenuView::Manage, "back", 0);
+                let scope = t!("Local only", @lang language);
+                let mut tick = 1.0;
+                for s in [0.75, 1.25, 1.5] {
+                    // T varies without changing the viewport, view scale, or DPI.
+                    let wide = Rect::from_min_size(Pos2::ZERO, vec2(2400.0, 1400.0));
+                    for pct in [100, 125, 150] {
+                        let mut gear = w29_gear_fixture(&model, GearMenuView::Root, "manage");
+                        let (root_paint, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                            &model, wide, s, pct, wide, false, vec![], &mut tick);
+                        assert_eq!(action, (None, false));
+                        let title_ink = root_paint.shapes.iter().find_map(|sh| match &sh.shape {
+                            egui::Shape::Text(t) if t.galley.text() == title => Some(t),
+                            _ => None,
+                        }).expect("actual external game title");
+                        if pct > 100 {
+                            assert!(!title_ink.galley.elided);
+                            assert!((title_ink.galley.job.sections[0].format.font_id.size
+                                - 18.0 * s * f32::from(pct) / 100.0).abs() < 0.01);
+                        }
+                        assert!(!gear.handle_press(Press::A, tick));
+                        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                            &model, wide, s, pct, wide, false, vec![], &mut tick);
+                        assert_eq!((action, gear.view), ((None, false), GearMenuView::Manage));
+                        let (out, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                            &model, wide, s, pct, wide, false, vec![], &mut tick);
+                        assert_eq!(action, (None, false));
+                        let w = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
+                        assert_eq!(w.rect, ctx.read_response(hide).unwrap().interact_rect);
+                        assert!(w.clip.contains_rect(w.rect));
+                        assert!(!gear.focus.exists(manage), "the painted breadcrumb cannot receive input");
+                        assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
+                            egui::Shape::Rect(r) if r.rect == w.rect && r.fill == SpPalette::FOCUS_BG
+                                && sh.clip_rect.contains_rect(w.rect))));
+                        for (label, size, parent) in [(&*passive.label, SpTypography::FIELD_LABEL, true),
+                            (&*child[0].label, SpTypography::FIELD_LABEL, false), (scope, 12.0, false)] {
+                            let (ink, clip) = out.shapes.iter().find_map(|sh| match &sh.shape {
+                                egui::Shape::Text(t) if t.galley.text() == label => Some((t, sh.clip_rect)),
+                                _ => None,
+                            }).expect("actual breadcrumb, child and scope");
+                            let bounds = ink.galley.rect.translate(ink.pos.to_vec2());
+                            assert!(clip.expand(0.5).contains_rect(bounds));
+                            if parent { assert!(bounds.right() <= w.rect.left()); }
+                            else { assert!(bounds.left() >= w.rect.left()); }
+                            if pct > 100 {
+                                assert!(!ink.galley.elided);
+                                assert!((ink.galley.job.sections[0].format.font_id.size
+                                    - size * s * f32::from(pct) / 100.0).abs() < 0.01);
+                            }
+                        }
+                        if pct == 100 {
+                            let list = super::super::modals::FlatContextList::new(gear_menu_bounds(wide, s), s);
+                            let anchor = root.iter().position(|r| r.key == "manage").unwrap();
+                            let (_, rect) = gear_manage_side_layout(gear_menu_bounds(wide, s),
+                                list, &root, anchor, &child).unwrap();
+                            assert_eq!(w.clip, rect, "the official 100% geometry must be identical");
+                        }
+                        for (size, short) in [(vec2(500.0 * s, 1100.0 * s), false),
+                            (vec2(2250.0, 265.0 * s), true)] {
+                            let screen = Rect::from_min_size(Pos2::ZERO, size);
+                            let (one, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                                &model, screen, s, pct, screen, false, vec![], &mut tick);
+                            assert_eq!(action, (None, false));
+                            assert!(!one.shapes.iter().any(|sh| matches!(&sh.shape,
+                                egui::Shape::Text(t) if t.galley.text() == passive.label)),
+                                "insufficient width or height must not squeeze a second column");
+                            let w = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
+                            assert!((w.rect.center().x - screen.center().x).abs() < 0.01);
+                            assert_eq!(w.rect, ctx.read_response(hide).unwrap().interact_rect);
+                            if short {
+                                assert!(!gear.input_guard.observed.iter().any(|w| w.id == back));
+                                for _ in 0..child.len() {
+                                    if gear.focus.current == Some(back) { break; }
+                                    assert!(!gear.handle_press(Press::Move(Dir::Down), tick));
+                                    let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                                        &model, screen, s, pct, screen, false, vec![], &mut tick);
+                                    assert_eq!(action, (None, false));
+                                    gear.scroll.pos = gear.scroll.target;
+                                }
+                                assert_eq!(gear.focus.current, Some(back));
+                                assert!(gear.scroll.pos > 0.0);
+                                let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                                    &model, screen, s, pct, screen, false, vec![], &mut tick);
+                                assert_eq!(action, (None, false));
+                                let tail = gear.input_guard.observed.iter().find(|w| w.id == back).unwrap();
+                                assert!(gear_full_rect(tail.rect, tail.clip));
+                                assert_eq!(tail.rect.bottom(), tail.clip.bottom());
+                            }
+                        }
+                        assert!(!gear.handle_press(Press::B, tick));
+                        assert!(!gear.handle_press(Press::A, tick));
+                        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear,
+                            &model, wide, s, pct, wide, false, vec![], &mut tick);
+                        assert_eq!((action, gear.view, gear.focus.current),
+                            ((None, false), GearMenuView::Root, Some(manage)));
+                        assert!(!gear.take_accepted_confirm());
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m36p_gear_at_fixed_view_larger_text_retires_two_columns_and_old_touch() {
+        let model = sample_game_gear_model(false, true);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let s = 1.25;
+        let large = Rect::from_min_size(Pos2::ZERO, vec2(2048.0, 1200.0));
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let list = super::super::modals::FlatContextList::new(gear_menu_bounds(large, s), s);
+        let parent_h = list.body_height(root.len(), gear_group_count(&root, GearMenuView::Root));
+        // The complete official parent fits, but the measured larger type will
+        // not. Crucially, only T changes on the contact-release frame.
+        let h = chrome::header_height(large, s) + parent_h + list.caption + 2.0 * list.margin + 1.0;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(large.width(), h));
+        let hide = gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0);
+        let mut gear = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
+        let mut tick = 1.0;
+        for _ in 0..2 {
+            let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+                screen, s, 100, screen, false, vec![], &mut tick);
+            assert_eq!(action, (None, false));
+        }
+        let before = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap().clone();
+        assert_eq!(before.rect.left(), screen.center().x);
+        let pointer = |pos, down| vec![
+            egui::Event::Touch {device_id: egui::TouchDeviceId(1), id: egui::TouchId(8),
+                phase: if down {egui::TouchPhase::Start} else {egui::TouchPhase::End}, pos, force: None},
+            egui::Event::PointerButton {pos, pressed: down, button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE},
+        ];
+        let old = before.rect.center();
+        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+            screen, s, 100, screen, false, pointer(old, true), &mut tick);
+        assert_eq!(action, (None, false));
+        assert!(gear.input_guard.tap.is_some());
+        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+            screen, s, 150, screen, false, pointer(old, false), &mut tick);
+        assert_eq!(action, (None, false));
+        assert!(!gear.take_accepted_confirm() && gear.input_guard.tap.is_none());
+        let after = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap().clone();
+        assert!((after.rect.center().x - screen.center().x).abs() < 0.01);
+        assert!(after.rect.height() > before.rect.height());
+        assert!(!gear.input_guard.continuous(&before));
+        let partial = Rect::from_min_max(pos2(after.rect.left(), after.rect.top() + 1.0), after.rect.max);
+        for (clip, covered) in [(partial, false), (screen, true)] {
+            // Independently establish two consecutive, complete witnesses
+            // before changing exactly one eligibility condition.
+            gear.scroll = Scroller::default();
+            gear.focus.current = Some(hide);
+            for _ in 0..2 {
+                let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+                    screen, s, 150, screen, false, vec![], &mut tick);
+                assert_eq!(action, (None, false));
+            }
+            let shown = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
+            assert!(gear.input_guard.continuous(shown));
+            assert!(!gear.handle_press(Press::A, tick));
+            let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+                screen, s, 150, clip, covered, vec![], &mut tick);
+            assert_eq!(action, (None, false));
+            assert!(!gear.take_accepted_confirm());
+            assert!(!gear.input_guard.observed.iter().any(|w| w.id == hide));
+        }
+        gear.scroll = Scroller::default();
+        gear.focus.current = Some(hide);
+        // Close the covering modal and establish the two fresh uncovered frames.
+        for _ in 0..3 {
+            let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+                screen, s, 150, screen, false, vec![], &mut tick);
+            assert_eq!(action, (None, false));
+        }
+        let shown = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
+        assert!(gear.input_guard.continuous(shown));
+        assert!(!gear.handle_press(Press::A, tick));
+        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+            screen, s, 150, screen, false, vec![], &mut tick);
+        assert_eq!(action, (Some(GameGearAction::ToggleHidden(model.app_id)), true));
+        assert!(gear.take_accepted_confirm());
+    }
+
+    #[test]
+    fn m36p_gear_measured_width_gate_and_standard_qa84_geometry() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut model = sample_game_gear_model(false, true);
+            model.detail_gear = true;
+            // A real capability may insert a longer row with its own chevron.
+            model.host = Some(GearHostModel {
+                state: GearHostState::Unavailable, primary: None, show_primary: false, can_uninstall: false,
+                receipt: GearHostReceipt { key: Id::unique("m36p-gear-width"),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    volume: None },
+            });
+            let mut gear = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
+            gear.account_privacy_projection = Some((
+                AccountPrivacyStatus::Ready { private: false, dlc: 4, mixed: true }, 1, true));
+            let id = gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0);
+            let wide = Rect::from_min_size(Pos2::ZERO, vec2(2800.0, 1300.0));
+            let s = 1.25;
+            let mut tick = 1.0;
+            let mut live = |screen, pct, qa84| {
+                tick += 0.1;
+                super::super::settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut stamp = None;
+                let mut official = None;
+                let mut action = (None, false);
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(tick), ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let drawer = ui.max_rect();
+                    if qa84 {
+                        let css = 1.42;
+                        stamp = Some(paint_qa84_detail_gear_backdrop_scoped(
+                            ui, drawer, css, 1.0, model.app_id, true));
+                        let bounds = gear_menu_bounds(drawer, css);
+                        let list = super::super::modals::FlatContextList::new(bounds, css);
+                        let root = cached_gear_rows(ui, &model, GearMenuView::Root);
+                        let child = cached_gear_rows_with_privacy(ui, &model, GearMenuView::Manage,
+                            gear.account_privacy_projection);
+                        official = root.rows.iter().position(|r| r.key == "manage").and_then(|i|
+                            gear_manage_side_layout(bounds, list, &root.rows, i, &child.rows));
+                    }
+                    action = draw_gear_menu(&mut gear, ui, drawer, s, tick, 0.0, &model);
+                });
+                textures.finish(&mut out);
+                assert_eq!(action, (None, false));
+                let witness = gear.input_guard.observed.iter().find(|w| w.id == id).unwrap();
+                assert!(gear_full_rect(witness.rect, witness.clip));
+                if qa84 {
+                    assert_eq!(stamp, Some(true));
+                    assert_eq!(official.unwrap().1, witness.clip);
+                }
+                witness.rect
+            };
+            live(wide, 100, true);
+            let plain = live(wide, 100, false);
+            let big = live(wide, 150, false);
+            assert!(big.width() > plain.width());
+            let between = Rect::from_min_size(Pos2::ZERO,
+                vec2(2.5 * 0.5 * (plain.width() + big.width()), wide.height()));
+            let two = live(between, 100, false);
+            let one = live(between, 150, false);
+            assert!((two.left() - between.center().x).abs() < 0.5);
+            assert!((one.center().x - between.center().x).abs() < 0.5);
+        });
     }
 
     #[test]
