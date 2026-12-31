@@ -1585,6 +1585,42 @@ fn cdn_403_auth_expired_uses_transient_network_backoff_and_handles_non_finite_cl
 #[cfg(test)]
 #[test]
 fn m31w_retry_cancelled_handoff_moves_focus_to_downloads_and_drops_press() {
+    // SteamApp and a second BigPicture exceed the default ARM64 test stack.
+    // Keep the large frame out of the parent and isolate app startup from
+    // the user's profile and the other tests' process-wide client state.
+    const CHILD: &str = "AURORA_M31W_RETRY_HANDOFF_CHILD";
+    const DONE: &str = "M31W_RETRY_HANDOFF_DONE";
+    if std::env::var_os(CHILD).is_some() {
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("retry fixture requires an isolated preview");
+        store::disable_for_preview().unwrap();
+        run_retry_handoff_fixture();
+        println!("{DONE}");
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::m31w_retry_cancelled_handoff_moves_focus_to_downloads_and_drops_press");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &test, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+        .env(CHILD, "1")
+        .env("AURORA_ISOLATED_PROBE", "1")
+        .env("AURORA_WAYLAND_PROBE", "1")
+        .env("RUST_MIN_STACK", "16777216");
+    for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+        child.env(key, home.path());
+    }
+    let out = child.output().expect("launch isolated retry handoff fixture");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+        "retry handoff fixture exited {}: {}\n{}", out.status,
+        String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn run_retry_handoff_fixture() {
     let ctx = egui::Context::default();
     let mut textures = crate::test_textures::FrameTextures::default();
     ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
@@ -1592,7 +1628,9 @@ fn m31w_retry_cancelled_handoff_moves_focus_to_downloads_and_drops_press() {
 
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = crate::app::SteamApp::new(&cc, None);
+    assert!(app.demo && app.local.games.is_empty());
     app.demo = false;
+    app.state = client::State::default();
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     app.client = client::Client::from_sender(cmd_tx);
 

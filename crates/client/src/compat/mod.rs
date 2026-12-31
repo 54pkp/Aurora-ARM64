@@ -2061,8 +2061,14 @@ mod tests {
         let private = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
         assert!(!private.allows_ordinary_cache());
         assert_eq!(private.read().unwrap(), None); // stale ordinary same-name pin must not match
-        assert!(matches!(apply(action(APP, ToolChoice::Named("aurora-w124-fixture-not-installed".into()))),
-            Err(CompatWriteError::IoFailed(reason)) if reason.contains("not installed")));
+        const MISSING: &str = "aurora-w124-fixture-not-installed";
+        let rejected = apply(action(APP, ToolChoice::Named(MISSING.into())));
+        // ARM64 requires a current registration before entering the private
+        // writer. Verify that writer's own rejection independently.
+        assert!(matches!(rejected, Err(CompatWriteError::SelectionRegistrationChanged)));
+        assert_eq!(private.read().unwrap(), None);
+        let err = crate::try_set_app_proton(APP, Some(MISSING.into())).unwrap_err();
+        assert!(err.to_string().contains("not installed"), "{err}");
         assert_eq!(private.read().unwrap(), None);
         apply(action(APP, named())).unwrap();
         assert_eq!(private.read().unwrap().as_deref(), Some("fixture-same"));
