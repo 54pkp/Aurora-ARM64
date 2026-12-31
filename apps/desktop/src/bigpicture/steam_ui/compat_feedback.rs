@@ -112,7 +112,10 @@ fn reason_label(reason: Reason) -> &'static str {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, Hidden }
+enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, InitialUnavailable, Hidden }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailDiscovery { First, Interrupted, Retrying, Exhausted, Finished }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Intent {
     Agree, Disagree, Ignore, Later, Toggle(usize), ReviewReasons, ReviewDraft,
@@ -189,6 +192,7 @@ pub(crate) struct DetailVisit {
     readback_opinion: Option<Opinion>,
     dismissed: bool,
     offered: bool,
+    detail_discovery: DetailDiscovery,
     stage: Stage,
     revision: u64,
     presented: Option<Presented>,
@@ -205,7 +209,9 @@ impl DetailVisit {
     fn for_host(scope: Scope, view: View, host: Host) -> Self {
         Self { host, scope, view: Some(view), review: None, draft: None, event: Event::Loading,
             unverified: false, readback_opinion: None, dismissed: false,
-            offered: false, stage: Stage::Hidden, revision: 0, presented: None,
+            offered: false,
+            detail_discovery: if host == Host::Detail { DetailDiscovery::First } else { DetailDiscovery::Finished },
+            stage: Stage::Hidden, revision: 0, presented: None,
             intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(), visible: false }
     }
     fn set_stage(&mut self, stage: Stage) {
@@ -220,6 +226,7 @@ impl DetailVisit {
         self.intent = None;
     }
     pub(crate) fn withdraw(&mut self) {
+        self.detail_discovery = DetailDiscovery::Finished;
         if let Some(mut view) = self.view.take() { self.event = view.withdraw(); }
         self.unverified |= self.event == Event::Failed(Error::Unverified);
         if self.unverified { self.event = Event::Failed(Error::Unverified); }
@@ -231,6 +238,44 @@ impl DetailVisit {
         self.current_rows.clear();
         self.owned_ids.clear();
         self.visible = false;
+    }
+    // A temporary cover or tab hop does not widen the visit. An already
+    // interrupted first READ may wait for the same surface to return, but
+    // leaving Activity while Loading does not itself create a new retry.
+    // No Offer or possible SET enters this budget.
+    fn suspend_detail_discovery(&mut self, same_visit: bool, activity_interrupted: bool) {
+        let next = match self.detail_discovery {
+            DetailDiscovery::First if activity_interrupted => DetailDiscovery::Interrupted,
+            DetailDiscovery::Interrupted if same_visit => DetailDiscovery::Interrupted,
+            DetailDiscovery::Retrying | DetailDiscovery::Exhausted if same_visit => DetailDiscovery::Exhausted,
+            _ => DetailDiscovery::Finished,
+        };
+        if self.view.is_some() || self.stage != Stage::Hidden || self.detail_discovery != next {
+            self.withdraw();
+        }
+        if !self.offered && !self.unverified { self.detail_discovery = next; }
+    }
+    fn recover_detail_discovery(&mut self, state: &client::State, live: Option<Scope>) -> Option<client::Command> {
+        if self.detail_discovery != DetailDiscovery::Interrupted || self.view.is_some()
+            || self.offered || self.unverified || live != Some(self.scope)
+            || !self.scope.owns_client(state)
+        {
+            return None;
+        }
+        let (view, command) = state.open_compatibility_feedback(self.scope.app)?;
+        self.view = Some(view);
+        self.detail_discovery = DetailDiscovery::Retrying;
+        self.event = Event::Loading;
+        self.set_stage(Stage::InitialUnavailable);
+        Some(command)
+    }
+    fn show_detail_discovery_unavailable(&mut self, live: Option<Scope>) {
+        if live == Some(self.scope) && matches!(self.detail_discovery,
+            DetailDiscovery::Interrupted | DetailDiscovery::Exhausted) && self.stage == Stage::Hidden
+        {
+            self.event = Event::Failed(Error::Unavailable);
+            self.set_stage(Stage::InitialUnavailable);
+        }
     }
     fn show_unverified(&mut self, live_scope: Option<Scope>) {
         if self.unverified && !self.dismissed && live_scope == Some(self.scope)
@@ -273,6 +318,24 @@ impl DetailVisit {
             self.withdraw();
             self.set_stage(Stage::Result);
             return;
+        }
+        if matches!(self.detail_discovery, DetailDiscovery::First | DetailDiscovery::Retrying)
+            && event != Event::Loading
+        {
+            if matches!(event, Event::Failed(Error::Unavailable | Error::Busy | Error::Expired)) {
+                let next = if self.detail_discovery == DetailDiscovery::First {
+                    DetailDiscovery::Interrupted
+                } else {
+                    DetailDiscovery::Exhausted
+                };
+                self.withdraw(); // retire the first inbox before a new READ is possible
+                self.detail_discovery = next;
+                self.event = event;
+                self.set_stage(Stage::InitialUnavailable);
+                ctx.request_repaint();
+                return;
+            }
+            self.detail_discovery = DetailDiscovery::Finished;
         }
         self.event = event;
         match self.event {
@@ -370,6 +433,8 @@ impl DetailVisit {
         // The former inbox, opinion, review proof and painted rows are
         // dropped. Properties carries only the local selection, not consent.
         *self = Self::for_host(scope, view, host);
+        // Explicit post-offer rechecks must not inherit initial discovery.
+        self.detail_discovery = DetailDiscovery::Finished;
         self.unverified = unverified;
         if unverified { self.event = Event::Failed(Error::Unverified); }
         else { self.draft = draft; }
@@ -440,7 +505,7 @@ impl DetailVisit {
             Stage::Confirm(_) => vec![(t!("Confirm"), None, Intent::Confirm)],
             Stage::Result if self.unverified => vec![(t!("Refresh"), None, Intent::Retry)],
             Stage::Result if can_recheck(self.stage, self.event) => vec![(t!("Retry"), None, Intent::Retry)],
-            Stage::Result | Stage::Rechecking => Vec::new(),
+            Stage::Result | Stage::Rechecking | Stage::InitialUnavailable => Vec::new(),
             Stage::Hidden => return Vec::new(),
         };
         rows.push((t!("Close"), None, Intent::Close));
@@ -451,7 +516,7 @@ impl DetailVisit {
             Stage::Offer => t!("Do you agree with this game's compatibility rating?"),
             Stage::Reasons(_) => t!("What issues did you experience?"),
             Stage::Confirm(_) => t!("Review compatibility feedback"),
-            Stage::Result | Stage::Rechecking => t!("Compatibility feedback"),
+            Stage::Result | Stage::Rechecking | Stage::InitialUnavailable => t!("Compatibility feedback"),
             Stage::Hidden => "",
         }
     }
@@ -605,7 +670,7 @@ pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture) -> bool {
     let owns = uncovered(bp) && bp.page() == Page::Game(visit.scope.app)
         && bp.steam_detail_tab == DetailTab::Activity
         && bp.page_focus_epoch == visit.scope.visit && visit.visible && visit.stage != Stage::Hidden
-        && (visit.stage != Stage::Offer
+        && (!matches!(visit.stage, Stage::Offer | Stage::InitialUnavailable)
             || bp.focus.current.is_some_and(|id| visit.current_rows.iter().any(|row| row.id == id)));
     if owns && !edit_reasons(bp, &mut visit) { close(bp, &mut visit); }
     bp.detail_compat_feedback = Some(visit);
@@ -619,9 +684,10 @@ pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::St
     reconcile_properties(bp, app, ctx);
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return; };
     let same_scope = Scope::detail(bp, app, ctx, visit.scope.app) == Some(visit.scope);
+    let same_activity = same_scope && bp.steam_detail_tab == DetailTab::Activity;
     if !same_scope || Scope::current(bp, app, ctx, visit.scope.app) != Some(visit.scope) {
         let focused = visit.owns_focus(bp.focus.current);
-        visit.withdraw();
+        visit.suspend_detail_discovery(same_scope, same_activity);
         if focused {
             bp.focus.take_press();
             bp.focus.retire_drawer_pointer_for_repaint();
@@ -644,9 +710,12 @@ pub(super) fn prepare(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppI
     }
     if let Some(mut visit) = bp.detail_compat_feedback.take() {
         if !candidate || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 {
-            visit.withdraw();
+            let same_visit = Scope::detail(bp, f.app, ui.ctx(), app) == Some(visit.scope)
+                && (candidate || bp.steam_detail_tab != DetailTab::Activity);
+            visit.suspend_detail_discovery(same_visit, same_visit && candidate);
         } else if feedback_ui_clear(ui) {
             let live = Scope::current(bp, f.app, ui.ctx(), app);
+            visit.show_detail_discovery_unavailable(live);
             visit.show_unverified(live);
             visit.poll_detail(bp, &f.app.state, ui.ctx());
         }
@@ -660,22 +729,30 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
     // Competing detail navigation dispatches after this function. Revoke
     // now, not a frame later when the newly opened layer already owns input.
     if competing || Scope::current(bp, f.app, ui.ctx(), visit.scope.app) != Some(visit.scope) {
-        visit.withdraw();
+        let same_visit = Scope::detail(bp, f.app, ui.ctx(), visit.scope.app) == Some(visit.scope);
+        let interrupted = !competing && same_visit && bp.steam_detail_tab == DetailTab::Activity;
+        visit.suspend_detail_discovery(same_visit, interrupted);
         bp.detail_compat_feedback = Some(visit);
         return;
     }
-    if allow && Scope::current(bp, f.app, ui.ctx(), visit.scope.app) == Some(visit.scope)
-        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
-        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && let Some(intent) = intent
-    {
-        let revision = visit.revision;
-        visit.poll_detail(bp, &f.app.state, ui.ctx());
-        if visit.revision == revision && !handle_detail_exit(bp, &mut visit, intent) {
-            let live = Scope::current(bp, f.app, ui.ctx(), visit.scope.app);
-            apply_current_intent(bp, f, &mut visit, intent, revision, live);
+    if allow && feedback_ui_clear(ui) {
+        let live = Scope::current(bp, f.app, ui.ctx(), visit.scope.app);
+        if let Some(intent) = intent {
+            let revision = visit.revision;
+            visit.poll_detail(bp, &f.app.state, ui.ctx());
+            if visit.revision == revision && !handle_detail_exit(bp, &mut visit, intent) {
+                apply_current_intent(bp, f, &mut visit, intent, revision, live);
+            }
+            ui.ctx().request_repaint();
+        } else if !bp.recording_fresh_a && !ui.ctx().input(|i|
+            i.pointer.any_down() || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space))
+            && let Some(command) = visit.recover_detail_discovery(&f.app.state, live)
+        {
+            // Wait until every competing navigation action and the neutral
+            // input fence have been checked. This is one fresh READ, no SET.
+            f.app.client.send(command);
+            ui.ctx().request_repaint();
         }
-        ui.ctx().request_repaint();
     }
     bp.detail_compat_feedback = Some(visit);
 }
@@ -1678,6 +1755,193 @@ mod tests {
         let stale = Scope { visit: retiring.flow.scope.visit.wrapping_add(1), ..retiring.flow.scope };
         assert!(retiring.recover_initial_discovery(&app.state, Some(stale)).is_none());
         assert!(retiring.flow.view.is_none());
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_detail_activity_first_read_recovers_once_without_approval_or_replay() {
+        const CHILD: &str = "AURORA_M34J_DETAIL_FEEDBACK_CHILD";
+        const DONE: &str = "M34J_REAL_DETAIL_FEEDBACK_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_detail_activity_first_read_recovers_once_without_approval_or_replay");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("run isolated Detail feedback fixture");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "isolated fixture exited {}: {}\n{}", out.status, String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("must never construct a live client");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.demo = false;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = 1;
+        app.state.launch_epoch = 7;
+        app.state.account = "detail-feedback-fixture".into();
+        app.state.link = client::Link::Online;
+        app.state.apps = Some([42, 43, 44, 45, 46].map(|id| (id, model::OwnedApp {
+            app_id: id, name: format!("Synthetic {id}"), kind: "game".into(), ..Default::default()
+        })).into_iter().collect());
+        let mut bp = boxed_bigpicture();
+        bp.active = true;
+        let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        bp.sync_skin_with_ctx(&ctx);
+
+        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, focused, width, scale| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 864.0));
+            let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(width, 816.0));
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            use super::super::detail::{self, DetailCompatBadge, GameDetailModel, PrimaryCtaKind};
+            let id = match bp.page() { Page::Game(id) => id, _ => panic!("fixture expects Detail") };
+            let model = GameDetailModel {
+                app_id: id, name: "合成游戏 Synthetic game".repeat(4), is_soundtrack: false, full_game: None,
+                favorite: false, active_tab: bp.steam_detail_tab, primary_cta: PrimaryCtaKind::Play,
+                exit_problem: None, cloud_status: String::new(), cloud_syncing: false,
+                cloud_requires_attention: false, last_played: String::new(), last_played_unix: None,
+                play_time: String::new(), compat_badge: DetailCompatBadge::Unknown,
+                compat_summary: String::new(), install_launch_preview: None, game_info_features: [false; 3],
+                achievements_unlocked: 0, achievements_total: 0, achievements: Vec::new(), dlc_count: 0,
+                collections: Vec::new(), category_badges: Vec::new(), friends_playing: Vec::new(),
+                activities: Vec::new(), has_media_page: false, has_workshop_page: false,
+                has_community_news_page: false, controller_summary: String::new(),
+                developer_publisher: String::new(), game_info_summary: None,
+            };
+            let mut actions = Vec::new();
+            let mut chosen = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused,
+                time: Some(now), ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                    view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                (_, chosen) = detail::draw(bp, ui, &mut f, view.top() - 96.0, &model);
+                let activity = DetailTab::Activity.id();
+                bp.focus.end(&[bp.preferred.unwrap_or(activity)], activity);
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty() && chosen.is_none());
+            let saw_status = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == t!("Feedback unavailable.")));
+            let commands = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|command| matches!(command, client::Command::CompatibilityFeedback(_)))
+                .collect::<Vec<_>>();
+            (commands, saw_status)
+        };
+        let open = |bp: &mut BigPicture, id| {
+            bp.open(Page::Game(id), 0.0);
+            bp.steam_detail_tab = DetailTab::Activity;
+        };
+        let failed = |bp: &mut BigPicture, error| {
+            bp.detail_compat_feedback.as_mut().unwrap().project_event(Event::Failed(error), &ctx);
+        };
+
+        // The normal Activity host opens a READ; its first temporary failure
+        // retires the old View before exactly one fresh READ can be dispatched.
+        open(&mut bp, 42);
+        let (first, _) = frame(&mut bp, &mut app, true, 960.0, 1.42);
+        assert_eq!(first.len(), 1);
+        let scope = bp.detail_compat_feedback.as_ref().unwrap().scope;
+        failed(&mut bp, Error::Unavailable);
+        let failed_visit = bp.detail_compat_feedback.as_ref().unwrap();
+        assert_eq!(failed_visit.detail_discovery, DetailDiscovery::Interrupted);
+        assert!(failed_visit.view.is_none() && failed_visit.review.is_none());
+        // A covered/unfocused frame or another tab in the same visit cannot
+        // launch recovery. The initial failure remains pending on return.
+        assert!(frame(&mut bp, &mut app, false, 672.0, 1.5).0.is_empty());
+        bp.steam_detail_tab = DetailTab::YourStuff;
+        assert!(frame(&mut bp, &mut app, true, 672.0, 1.5).0.is_empty());
+        bp.steam_detail_tab = DetailTab::Activity;
+        let (second, _) = frame(&mut bp, &mut app, true, 672.0, 1.5);
+        assert_eq!(second.len(), 1);
+        let retry = bp.detail_compat_feedback.as_ref().unwrap();
+        assert!(retry.scope == scope && retry.review.is_none());
+        assert_eq!(retry.detail_discovery, DetailDiscovery::Retrying);
+        drop((first, second)); // no actor, no RPC and no SET
+        failed(&mut bp, Error::Expired);
+        let (extra, status) = frame(&mut bp, &mut app, true, 672.0, 1.5);
+        assert!(extra.is_empty() && status);
+        let terminal = bp.detail_compat_feedback.as_ref().unwrap();
+        assert_eq!(terminal.detail_discovery, DetailDiscovery::Exhausted);
+        assert!(terminal.controls().iter().all(|(_, _, action)| *action == Intent::Close));
+        bp.focus.current = Some(DetailTab::Activity.id());
+        assert!(!consume_back(&mut bp), "passive notice must not steal the parent Back");
+        let row = bp.detail_compat_feedback.as_ref().unwrap().action_row_id(0, Intent::Close);
+        assert!(bp.detail_compat_feedback.as_ref().unwrap().current_rows.iter().any(|proof| proof.id == row));
+        bp.focus.current = Some(row);
+        assert!(consume_back(&mut bp), "current, witnessed status Close owns B");
+        assert!(frame(&mut bp, &mut app, true, 672.0, 1.5).0.is_empty());
+
+        // A short offline edge while the first READ is Loading has the same
+        // budget, but no command is allowed until the original visible scope returns.
+        open(&mut bp, 43);
+        assert_eq!(frame(&mut bp, &mut app, true, 960.0, 1.0).0.len(), 1);
+        app.state.link = client::Link::Offline;
+        assert!(frame(&mut bp, &mut app, true, 960.0, 1.0).0.is_empty());
+        app.state.link = client::Link::Online;
+        assert_eq!(frame(&mut bp, &mut app, true, 960.0, 1.0).0.len(), 1);
+        assert!(frame(&mut bp, &mut app, true, 960.0, 1.0).0.is_empty());
+
+        // A definitive negative result is never rediscovered; explicitly
+        // closing or leaving a visit also does not recover its original READ.
+        open(&mut bp, 44);
+        assert_eq!(frame(&mut bp, &mut app, true, 960.0, 1.42).0.len(), 1);
+        let denied = bp.detail_compat_feedback.as_mut().unwrap();
+        denied.project_event(Event::Ready(State { prompt: Some(false),
+            eligible: Some(true), existing: None }), &ctx);
+        assert_eq!(denied.detail_discovery, DetailDiscovery::Finished);
+        assert!(frame(&mut bp, &mut app, true, 960.0, 1.42).0.is_empty());
+
+        open(&mut bp, 45);
+        assert_eq!(frame(&mut bp, &mut app, true, 960.0, 1.42).0.len(), 1);
+        failed(&mut bp, Error::Unavailable);
+        let mut old = bp.detail_compat_feedback.take().unwrap();
+        let prior = old.scope;
+        for stale in [
+            Scope { owner: prior.owner + 1, ..prior },
+            Scope { login: prior.login + 1, ..prior },
+            Scope { app: prior.app + 1, ..prior },
+            Scope { visit: prior.visit + 1, ..prior },
+            Scope { viewport: egui::ViewportId::from_hash_of("other"), ..prior },
+        ] {
+            assert!(old.recover_detail_discovery(&app.state, Some(stale)).is_none());
+        }
+        assert!(handle_detail_exit(&mut bp, &mut old, Intent::Close));
+        assert!(old.recover_detail_discovery(&app.state, Some(prior)).is_none());
+        bp.detail_compat_feedback = Some(old);
+        assert!(frame(&mut bp, &mut app, true, 960.0, 1.42).0.is_empty());
+        open(&mut bp, 46);
+        assert_eq!(frame(&mut bp, &mut app, true, 960.0, 1.42).0.len(), 1);
+        let current = bp.detail_compat_feedback.as_mut().unwrap();
+        assert!(current.scope != prior);
+        current.project_event(Event::Ready(State { prompt: Some(true),
+            eligible: Some(true), existing: None }), &ctx);
+        assert!(current.stage == Stage::Offer && current.review.is_none());
+        let mut offer = bp.detail_compat_feedback.take().unwrap();
+        assert!(handle_detail_exit(&mut bp, &mut offer, Intent::Later));
+        let offer_scope = offer.scope;
+        assert!(offer.recover_detail_discovery(&app.state, Some(offer_scope)).is_none());
         println!("{DONE}");
     }
 
