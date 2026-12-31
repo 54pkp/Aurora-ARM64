@@ -594,21 +594,21 @@ impl Library {
     }
 
     fn retire_active_news_scope(&mut self) {
-        let Some(ctx) = self.egui.clone() else { return };
-        let had_scope = ctx.data_mut(|d| {
+        let ctx = self.egui.clone();
+        let had_scope = ctx.as_ref().is_some_and(|ctx| ctx.data_mut(|d| {
             let had = d.remove_temp::<(u64, String)>(news_scope_id()).is_some();
-            if had {
-                d.remove::<(AppId, usize, String)>(reader_anchor_id());
-                d.remove::<NewsFrameReads>(news_reads_id());
-                d.remove_temp::<NewsRequests>(news_requests_id());
-            }
+            d.remove::<(AppId, usize, String)>(reader_anchor_id());
+            d.remove::<NewsFrameReads>(news_reads_id());
+            d.remove_temp::<NewsRequests>(news_requests_id());
             had
-        });
-        if had_scope {
+        }));
+        // Pending detached slots can precede the initial scope binding.
+        // An offline observation retires these too, not only ready rows.
+        if had_scope || !self.events.is_empty() || !self.players.is_empty() || self.reader.is_some() {
             self.reader = None;
             self.events.clear();
             self.players.clear();
-            ctx.request_repaint();
+            if let Some(ctx) = ctx { ctx.request_repaint(); }
         }
     }
 
@@ -654,6 +654,65 @@ impl Library {
             }
         }
         (true, pending, failed, exhausted, articles)
+    }
+
+    /// Detail uses its existing single-app scheduler only while online.
+    /// An observed offline visit retires the provider's old publication and
+    /// queued slots, including detached late workers, before reconnection.
+    pub(crate) fn detail_news_current_posts(&mut self, state: &client::State, app: AppId)
+        -> Vec<(AppId, usize, GameEvent)>
+    {
+        if !state.online() || crate::offline_ui::session_owner(state).is_none() {
+            self.retire_active_news_scope();
+            return Vec::new();
+        }
+        let (posts, _) = self.detail_news_posts(app);
+        if matches!(self.detail_news_receipt(state, app), Ok(Some(count)) if count > 0) {
+            posts
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Passive Detail receipt of the current app's existing read. None in
+    /// Ok means pending; Some(count) is a current verified publication,
+    /// including zero; Err means unavailable (including offline). This read
+    /// never enqueues, retries, or grants article/action authority.
+    pub(crate) fn detail_news_receipt(&self, state: &client::State, app: AppId)
+        -> Result<Option<usize>, ()>
+    {
+        if app == 0 || !state.online() || crate::offline_ui::session_owner(state).is_none() {
+            return Err(());
+        }
+        // On entry/reconnect the normal provider first binds its scope.
+        // Unbound, different, or changed locale cannot confirm empty or rows.
+        if !self.live_news_scope(state) { return Ok(None); }
+        let Some(ctx) = &self.egui else { return Err(()); };
+        let reads = ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id()));
+        let Some(reads) = reads.filter(|reads| reads.frame == ctx.cumulative_frame_nr()
+            && reads.language == self.news_language
+            && reads.scope.as_ref().is_some_and(|(owner, cc)|
+                *owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))) else {
+            return Ok(None);
+        };
+        let Some((_, observed)) = reads.rows.iter().find(|(id, _)| *id == app) else {
+            return Ok(None);
+        };
+        let Some(live) = self.peek_news(app) else {
+            ctx.request_repaint();
+            return Ok(None);
+        };
+        if reads.conflicted.contains(&app) || !same_news_snapshot(observed, &live) {
+            ctx.request_repaint();
+            return Ok(None);
+        }
+        if let Some(events) = live.current() {
+            Ok(Some(events.len()))
+        } else if live.failed() {
+            Err(())
+        } else {
+            Ok(None)
+        }
     }
 
     // This reader already has an exact visit/GID from a verified click. Read
@@ -1375,6 +1434,93 @@ fn news_home_observation_separates_empty_failed_and_scope_changes() {
     assert!(matches!(lib.events[&12].lock().unwrap().phase, EventPhase::Queued(1)));
     assert!(lib.events[&13].lock().unwrap().failed());
     assert!(!lib.retry_home_news(&state)); // a double click cannot queue again
+}
+
+#[test]
+fn w53_detail_publisher_receipt_fences_reconnect_and_late_other_app() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let sink: TestNewsFlushSink = Arc::new(Mutex::new(Vec::new()));
+    ctx.data_mut(|d| d.insert_temp(test_news_flush_sink_id(), sink.clone()));
+    let mut lib = Library { rt: Some(rt.handle().clone()), egui: Some(ctx.clone()), ..Default::default() };
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "fixture".into();
+    state.steam_id = 76561198000000001;
+    state.country = "FR".into();
+    state.link = client::Link::Online;
+    const A: AppId = 71;
+    const B: AppId = 72;
+    let mut next_frame = || {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
+    };
+    let now = news_unix_now();
+    assert!(lib.detail_news_current_posts(&state, A).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(None));
+    lib.flush_news_requests(state.steam_id, &state.country);
+    assert_eq!(sink.lock().unwrap().len(), 1);
+    let old_a = lib.events[&A].clone();
+    let request = match old_a.lock().unwrap().phase {
+        EventPhase::InFlight(r) => r, _ => panic!("expected queued A request to start"),
+    };
+
+    next_frame();
+    assert!(lib.detail_news_current_posts(&state, B).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, B), Ok(None));
+    // Complete A late and B empty in the exact provider slots, with no real I/O.
+    old_a.lock().unwrap().finish(request, Some(EventRead {
+        events: vec![sample_news_event("old-a", "Fixture A", now)],
+        verified: true, ..Default::default()
+    }), Instant::now(), now);
+    assert_eq!(lib.detail_news_receipt(&state, B), Ok(None));
+    lib.flush_news_requests(state.steam_id, &state.country);
+    let b = lib.events[&B].clone();
+    let request_b = match b.lock().unwrap().phase {
+        EventPhase::InFlight(r) => r, _ => panic!("expected B request"),
+    };
+    b.lock().unwrap().finish(request_b, Some(EventRead {
+        verified: true, ..Default::default()
+    }), Instant::now(), now);
+    // The observed pending frame cannot claim the newly published result.
+    assert_eq!(lib.detail_news_receipt(&state, B), Ok(None));
+    next_frame();
+    assert!(lib.detail_news_current_posts(&state, B).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, B), Ok(Some(0)));
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(None)); // only B observed this frame
+    assert_eq!(lib.detail_news_current_posts(&state, A)[0].2.gid, "old-a");
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(Some(1)));
+    *old_a.lock().unwrap() = EventState::exhausted();
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(None)); // replacement during projection
+    next_frame();
+    assert!(lib.detail_news_current_posts(&state, A).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, A), Err(()));
+    *old_a.lock().unwrap() = EventState::ready(vec![sample_news_event("ready-a", "Before offline", now)]);
+    next_frame();
+    assert_eq!(lib.detail_news_current_posts(&state, A)[0].2.gid, "ready-a");
+    state.link = client::Link::Offline;
+    assert!(lib.detail_news_current_posts(&state, A).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, A), Err(()));
+    assert!(lib.events.is_empty());
+    assert!(ctx.data(|d| d.get_temp::<NewsRequests>(news_requests_id())).is_none());
+    assert!(lib.detail_news_current_posts(&state, B).is_empty());
+    assert!(lib.events.is_empty());
+    assert_eq!(sink.lock().unwrap().len(), 2);
+
+    // Detached old publication cannot reappear on same-account reconnect.
+    *old_a.lock().unwrap() = EventState::ready(vec![sample_news_event("late-old-a", "Detached", now)]);
+    state.link = client::Link::Online;
+    next_frame();
+    assert!(lib.detail_news_current_posts(&state, A).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(None));
+    assert!(!Arc::ptr_eq(&old_a, &lib.events[&A]));
+    assert!(lib.frame_reader_gid(&ctx, A, 0).is_none());
+    lib.flush_news_requests(state.steam_id, &state.country);
+    assert_eq!(sink.lock().unwrap().len(), 3);
+    next_frame();
+    assert!(lib.detail_news_current_posts(&state, A).is_empty());
+    assert_eq!(lib.detail_news_receipt(&state, A), Ok(None));
 }
 
 #[test]

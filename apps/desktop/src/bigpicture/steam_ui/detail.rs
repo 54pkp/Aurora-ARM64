@@ -1566,6 +1566,14 @@ pub(crate) fn draw(
             f.app.client.send(command);
         }
     }
+    // Independent publisher-feed receipt, rechecking the same-frame library
+    // snapshot rather than the social AppUserNews read. This does not fetch.
+    let publisher_read = activity_enabled.then(|| {
+        let read = super::super::screens::with_library(f.app, f.actions, |lib, ctx|
+            lib.detail_news_receipt(ctx.state, model.app_id)).unwrap_or(Err(()));
+        PublisherNewsRead::from_receipt(read, model.activities.iter().any(|item|
+            item.open_news_index.is_some() && item.news_focus.is_some()))
+    });
     let mut activity_read = activity_enabled.then(|| {
         if !personal { return DetailRead::NotRequested; }
         activity_read_state(&f.app.state, model.app_id, detail_language())
@@ -1680,6 +1688,7 @@ pub(crate) fn draw(
             library.recent_playtime_label(ui.ctx(), ctx.state, model.app_id)).flatten()
     } else { None };
     let navigation = DetailNavView {
+        publisher_read,
         community_read: DetailCommunityRead { gallery_notice, workshop_notice, workshop_entry,
             reader: Some(game_notes::detail_community_reader_entry(&f.app.state,f.app.demo,model.app_id,model.is_soundtrack)),
             compact_gallery: interface_high_contrast != Some(false) || !super::gap2_wide(f.view, f.s) },
@@ -2074,6 +2083,7 @@ impl DetailNavIntent {
 
 #[derive(Clone, Copy, Default)]
 struct DetailNavView<'a> {
+    publisher_read: Option<PublisherNewsRead>,
     community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
@@ -2830,6 +2840,57 @@ fn draw_detail_achievement_read(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailRead { NotRequested, InFlight, Empty, Ready, Failed }
+
+/// Publisher feed has its own verified-read receipt and no input authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublisherNewsRead { Pending, Unavailable, ConfirmedEmpty, Ready }
+
+impl PublisherNewsRead {
+    fn from_receipt(read: Result<Option<usize>, ()>, has_rows: bool) -> Self {
+        match read {
+            Ok(None) => Self::Pending,
+            Err(()) => Self::Unavailable,
+            Ok(Some(0)) => Self::ConfirmedEmpty,
+            Ok(Some(_)) if has_rows => Self::Ready,
+            // Verified nonempty raw data with no admissible visible GID
+            // is not an authoritative empty publication.
+            Ok(Some(_)) => Self::Unavailable,
+        }
+    }
+
+    fn label(self) -> Option<String> {
+        let text = match self {
+            Self::Pending => t!("Loading…"),
+            Self::Unavailable => t!("Unavailable"),
+            Self::ConfirmedEmpty => t!("No news for this game yet."),
+            Self::Ready => return None,
+        };
+        // Existing translated keys, independent of any friend/social label.
+        Some(format!("{} · {}: {text}", t!("Publisher"), t!("News")))
+    }
+}
+
+fn paint_publisher_news_receipt(ui: &Ui, area: Rect, clip: Rect,
+    read: Option<PublisherNewsRead>, s: f32) -> f32
+{
+    let Some(label) = read.and_then(PublisherNewsRead::label) else { return 0.0; };
+    let p = ui.painter();
+    let pad = 8.0 * s;
+    let ink = SpPalette::FIELD_LABEL;
+    let mut job = egui::text::LayoutJob::simple(label, w::font(14.0 * s), ink,
+        (area.width() - 2.0 * pad).max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let height = galley.size().y + 2.0 * pad;
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), height));
+    let visible = rect.intersect(clip).intersect(ui.clip_rect());
+    if visible.is_positive() {
+        p.with_clip_rect(visible).galley(rect.min + vec2(pad, pad), galley, ink);
+    }
+    // Always contribute full measured height, even while scrolled offscreen.
+    // No interact(), focus registration, read stop, retry or open target.
+    height
+}
 
 fn activity_read_state(state: &client::State, app_id: AppId, language: &str) -> DetailRead {
     match state.app_user_news.get(&(app_id, language.to_owned())) {
@@ -7298,7 +7359,12 @@ fn draw_activity_tab_observed(
     }
     // Register all model-provided posts in page coordinates, including those outside today's clip.
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
-    let mut timeline:Vec<_>=model.activities.iter().map(|item| {
+    let mut timeline:Vec<_>=model.activities.iter().filter(|item| {
+        // A replacement may arrive between builder and painter. Do not
+        // resurrect an old publisher row or its focus/ordinal on that frame.
+        item.open_news_index.is_none()
+            || navigation.publisher_read.is_none_or(|read| read == PublisherNewsRead::Ready)
+    }).map(|item| {
         let time = item.event_time;
         (false, item, time, None::<&str>, None, None, false, None, false)
     }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r| {
@@ -7357,6 +7423,9 @@ fn draw_activity_tab_observed(
         y += height + if stock_friends_heading { 10.0 * s } else { 0.0 };
     }
 
+    y += paint_publisher_news_receipt(ui,
+        Rect::from_min_size(pos2(left, y), vec2(width, 1.0)),
+        clip, navigation.publisher_read, s);
     let mut previous_news = None;
     let mut last_native_date:Option<String>=None;
     let now=activity_now();
@@ -11240,6 +11309,90 @@ mod tests {
             });
             textures.finish(&mut out);
             assert_eq!(actual,Some(action));
+        }
+    }
+
+    #[test]
+    fn w53_publisher_receipt_paints_independently_without_focus_or_stale_gid() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 960.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.full_game = None;
+        model.has_community_news_page = false;
+        let stale = Id::new("m34n-stale-publisher");
+        model.activities = vec![DetailActivityItem {
+            title: "Old publisher post".into(), subtitle: String::new(),
+            open_news_index: Some(7), news_focus: Some(stale), event_time: Some(100), image: None,
+        }];
+        let social = Re5Social {
+            activity: vec![Re5Activity {
+                target: DetailActivityTarget { actor: 41, event: Id::new("fixture-social") },
+                item: DetailActivityItem {
+                    title: "Social row".into(), subtitle: String::new(), open_news_index: None,
+                    news_focus: None, event_time: Some(101), image: None,
+                },
+                time: 101, avatar: None, inline_game_at: None, user_status: false,
+                comments_snapshot: None, comments_source_known: false,
+            }], ..Default::default()
+        };
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for s in [1.0_f32, 1.42, 1.5] {
+                    let mut bp = BigPicture::default();
+                    let area = Rect::from_min_size(pos2(32.0, 60.0), vec2(840.0, 1.0));
+                    let mut frame = |read, clip: Rect, area: Rect, press| {
+                        let mut drawn = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            ..Default::default() }, |ui| {
+                            bp.focus.begin(ui, None, press);
+                            let mut aux = None;
+                            let (height, action) = draw_activity_tab_observed(&mut bp, ui, area, clip,
+                                &model, s, false, true, Some(&social), None, false,
+                                DetailNavView { publisher_read: Some(read), interactive: true,
+                                    tab_scope: Some(Id::new("fixture-news-tab")), ..Default::default() }, &mut aux);
+                            drawn = Some((height, action, aux.is_some(), bp.focus.exists(stale)));
+                        });
+                        textures.finish(&mut out);
+                        let labels: Vec<_> = flatten_clipped_shapes(&out.shapes).iter().filter_map(|shape|
+                            match shape { egui::Shape::Text(t) => Some(t.galley.job.text.clone()), _ => None }).collect();
+                        (drawn.unwrap(), labels)
+                    };
+                    for (receipt, expected) in [
+                        (Ok(None), PublisherNewsRead::Pending),
+                        (Err(()), PublisherNewsRead::Unavailable),
+                        (Ok(Some(0)), PublisherNewsRead::ConfirmedEmpty),
+                    ] {
+                        let read = PublisherNewsRead::from_receipt(receipt, true);
+                        assert_eq!(read, expected);
+                        let label = read.label().unwrap();
+                        let ((height, action, aux, focus), labels) = frame(read, screen, area, false);
+                        assert!(height > 0.0 && action.is_none() && !aux && !focus);
+                        assert!(labels.iter().any(|text| text == &label));
+                        assert!(labels.iter().any(|text| text.contains("Social row")));
+                        assert!(!labels.iter().any(|text| text.contains("Old publisher post")));
+                        let ((hidden_height, action, aux, focus), labels) =
+                            frame(read, Rect::NOTHING, area, true);
+                        assert_eq!(hidden_height, height);
+                        assert!(action.is_none() && !aux && !focus);
+                        assert!(!labels.iter().any(|text| text == &label));
+                        // Read-only receipt measured in narrow geometry even
+                        // when translated text wraps, without action authority.
+                        let narrow = Rect::from_min_size(area.min, vec2(150.0, 1.0));
+                        let ((narrow_h, action, aux, focus), _) = frame(read, screen, narrow, true);
+                        assert!(narrow_h > 0.0 && action.is_none() && !aux && !focus);
+                    }
+                    assert_eq!(PublisherNewsRead::from_receipt(Ok(Some(4)), false), PublisherNewsRead::Unavailable);
+                    assert!(PublisherNewsRead::Ready.label().is_none());
+                    let ((_, _, _, focus), labels) = frame(PublisherNewsRead::Ready, screen, area, false);
+                    assert!(focus);
+                    assert!(labels.iter().any(|text| text.contains("Old publisher post")));
+                    assert!(labels.iter().any(|text| text.contains("Social row")));
+                }
+            });
         }
     }
 
