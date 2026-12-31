@@ -7447,6 +7447,35 @@ fn m34q_updates_receipt_scope_expires_without_reappearing() {
     assert!(observe_properties_update_apply(&ctx, Some(key), Some(read), 12).is_some());
 }
 
+// A post-pass read_response can describe the previous geometry for a reused
+// selector ID. Capture after its actual paint, inside the producing run_ui pass.
+#[cfg(test)]
+fn updates_hit_this_pass(ui: &Ui, row: Id) -> Option<Rect> {
+    ui.ctx().viewport(|v| v.this_pass.widgets.get(row).copied()).map(|w| w.interact_rect)
+}
+
+#[test]
+fn m38f_updates_same_id_tracks_tall_short_and_unregistered_passes() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let row = Id::new("m38f-updates-same-selector");
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+    // No warmup, alternate ID or extra frame. The prior sample cannot satisfy
+    // the next frame's exact geometry, including when the control is absent.
+    for height in [Some(96.0), Some(44.0), None, Some(96.0)] {
+        let expected = height.map(|h| Rect::from_min_size(pos2(16.0, 16.0), vec2(200.0, h)));
+        let mut hit = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if let Some(rect) = expected {
+                ui.interact(rect, row, egui::Sense::click());
+            }
+            hit = updates_hit_this_pass(ui, row);
+        });
+        textures.finish(&mut out);
+        assert_eq!(hit, expected);
+    }
+}
+
 #[test]
 fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verified() {
     use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
@@ -7485,6 +7514,7 @@ fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verifi
                 if accepted { assert!(subtitle.contains(t!("Not verified"))); }
                 let mut focus = Focus::default();
                 let mut activated = false;
+                let mut hit = None;
                 let mut bottom = 0.0;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(viewport), ..Default::default()
@@ -7498,10 +7528,11 @@ fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verifi
                         background_update_selector(ui, &mut focus, row, viewport, 20.0, 20.0, width,
                             "Downloads while playing?", &value, Some(&subtitle), None, fields)
                     };
+                    hit = updates_hit_this_pass(ui, row);
                 });
                 textures.finish(&mut out);
                 assert!(!activated, "a painted receipt is not a write");
-                assert!(ctx.read_response(row).is_some(), "same selector remains available");
+                let well = hit.expect("same selector remains available");
                 let shape = |content: &str| out.shapes.iter().find_map(|item| {
                     if let egui::Shape::Text(text) = &item.shape && text.galley.job.text == content {
                         assert!(!text.galley.elided);
@@ -7516,7 +7547,6 @@ fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verifi
                 assert!(value_rect.bottom() < subtitle_rect.top());
                 assert!(subtitle_rect.top() - value_rect.bottom() >= 4.0 * scale);
                 assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
-                let well = ctx.read_response(row).unwrap().interact_rect;
                 assert!(well.contains_rect(value_rect) && well.contains_rect(subtitle_rect));
                 assert_eq!(bottom, well.bottom() + 12.0 * scale);
             }
@@ -7549,6 +7579,7 @@ fn m37u_update_selector_short_stack_measured_gap_at_both_scales() {
                 let form = WideBody { top: 20.0, unit: scale };
                 let value = "Normal";
                 let mut result = (false, 0.0);
+                let mut hit = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), ..Default::default()
                 }, |ui| {
@@ -7560,10 +7591,11 @@ fn m37u_update_selector_short_stack_measured_gap_at_both_scales() {
                         background_update_selector(ui, &mut focus, row, clip, 20.0, 20.0, 760.0,
                             "Downloads while playing?", value, source, None, form)
                     };
+                    hit = updates_hit_this_pass(ui, row);
                 });
                 textures.finish(&mut out);
                 assert!(!result.0);
-                let well = ctx.read_response(row).expect("current selector").interact_rect;
+                let well = hit.expect("current selector");
                 assert_eq!(result.1, well.bottom() + 12.0 * scale);
                 let text = |expected: &str| out.shapes.iter().find_map(|item| {
                     if let egui::Shape::Text(text) = &item.shape && text.galley.job.text == expected {
@@ -7608,17 +7640,19 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
         let row = Id::unique(("locked-update-row", scale.to_bits()));
         focus.current = Some(row);
         let mut bottom = 0.0;
+        let mut hit = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             let (activated, end) = wide_update_selector(ui, &mut focus, row, viewport,
                 20.0, 20.0, 430.0, "Automatic updates", None, value, Some(source), Some(reason),
                 WideBody { top: 20.0, unit: scale });
+            hit = updates_hit_this_pass(ui, row);
             bottom = end;
             assert!(!activated);
             assert_ne!(focus.current, Some(row));
         });
         textures.finish(&mut out);
-        assert!(ctx.read_response(row).is_none(), "busy row must not register a touch target");
+        assert!(hit.is_none(), "busy row must not register a touch target");
         let rect = |expected| out.shapes.iter().find_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape && text.galley.job.text == expected {
                 assert!(!text.galley.elided);
@@ -7649,10 +7683,12 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         let id=Id::new(("update-long-label",scale.to_bits()));
         focus.current=Some(id);
         let mut bottom=0.0;
+        let mut hit = None;
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             focus.begin(ui,None,false);
             (_,bottom)=wide_update_selector(ui,&mut focus,id,screen,20.0,20.0,500.0,label,
                 Some(help),value,Some(source),None,WideBody{top:20.0,unit:scale});
+            hit = updates_hit_this_pass(ui, id);
         });
         textures.finish(&mut out);
         let rects=[label,help,value,source].map(|expected|out.shapes.iter().find_map(|shape|{
@@ -7664,7 +7700,7 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         for rect in rects {assert!(screen.contains_rect(rect)&&rect.bottom()<=bottom);}
         assert!(rects.windows(2).all(|pair|pair[0].bottom()<=pair[1].top()+0.5));
         assert!(rects[3].top() - rects[2].bottom() >= 4.0 * scale);
-        let well = ctx.read_response(id).unwrap().interact_rect;
+        let well = hit.expect("current localized selector");
         assert!(well.contains_rect(rects[2]) && well.contains_rect(rects[3]));
         assert_eq!(bottom, well.bottom() + 12.0 * scale);
     }
@@ -7704,6 +7740,7 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                     focus.current = Some(row);
                     let frame = |focus: &mut Focus, press, events| {
                         let mut result = (false, 0.0);
+                        let mut hit = None;
                         let mut out = ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), events, ..Default::default()
                         }, |ui| {
@@ -7712,11 +7749,12 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                                 ui, focus, row, screen, 20.0, 20.0, width, question,
                                 value, source, blocked, WideBody { top: 20.0, unit: scale },
                             );
+                            hit = updates_hit_this_pass(ui, row);
                         });
                         crate::test_textures::finish_frame(&ctx, &mut out);
-                        (out, result)
+                        (out, result, hit)
                     };
-                    let (out, (activated, bottom)) = frame(&mut focus, false, vec![]);
+                    let (out, (activated, bottom), hit) = frame(&mut focus, false, vec![]);
                     assert!(!activated);
                     let text_rect = |expected| out.shapes.iter().find_map(|shape| {
                         if let egui::Shape::Text(text) = &shape.shape && text.galley.job.text == expected {
@@ -7735,7 +7773,6 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
                     if let Some(subtitle) = subtitle {
                         assert!(value_rect.bottom() <= text_rect(subtitle).top() + 0.5);
                     }
-                    let hit = ctx.read_response(row).map(|r| r.interact_rect);
 
                     if locked {
                         assert!(hit.is_none(), "locked readout registered a pointer action");
