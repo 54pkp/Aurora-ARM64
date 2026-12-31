@@ -2351,6 +2351,20 @@ fn publish_sleep_preference_with(
 mod a04_idle_preference_tests {
     use super::*;
 
+    // Keep the large constructor return slots in their own frames. A Box
+    // in the caller alone would still materialize the value there in debug
+    // ARM64 builds; the non-inlined constructors return only the pointer.
+    #[inline(never)]
+    fn boxed_power_fixture_app(ctx: &egui::Context) -> Box<crate::app::SteamApp> {
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        Box::new(crate::app::SteamApp::new(&cc, None))
+    }
+
+    #[inline(never)]
+    fn boxed_power_fixture_page() -> Box<BigPicture> {
+        Box::new(BigPicture::default())
+    }
+
     #[test]
     fn w53_power_settings_blocked_preference_io_leaves_frames_live_and_retires_old_receipts() {
         use std::sync::mpsc;
@@ -2418,8 +2432,6 @@ mod a04_idle_preference_tests {
 
     #[test]
     fn w53_power_idle_picker_survives_same_scope_passive_refresh() {
-        use super::super::dropdowns::{capture_settings_dropdown, restore_listed_choice, route_listed_setting_row};
-        use crate::bigpicture::Press;
         const CHILD: &str = "AURORA_POWER_IDLE_REVIEW_FIXTURE";
         const DONE: &str = "w53-power-idle-review-offline-fixture-finished";
         if std::env::var_os(CHILD).is_none() {
@@ -2438,8 +2450,7 @@ mod a04_idle_preference_tests {
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         let mut textures = crate::test_textures::FrameTextures::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = boxed_power_fixture_app(&ctx);
         assert!(app.demo);
         let start = Instant::now();
         let mut lane = 0;
@@ -2451,211 +2462,225 @@ mod a04_idle_preference_tests {
             ] {
                 for case in ["same", "touch", "back", "changed", "read-error", "no-receipt", "expired", "unplugged"] {
                     lane += 1;
-                    let offset = lane as u64 * 20_000;
-                    let at = |ms| start + Duration::from_millis(offset + ms);
-                    let secs = |ms| (offset + ms) as f64 / 1000.0;
-                    let mut bp = BigPicture::default();
-                    bp.open_settings_at(POWER, secs(0));
-                    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
-                    bp.sync_skin_with_ctx(&ctx);
-                    // Keep the generic platform probe out of this fixture. All
-                    // preference results enter the production mailbox below.
-                    let (_hardware_keepalive, rx) = std::sync::mpsc::channel();
-                    bp.settings.hw_rx = Some(rx);
-                    let mut before = PowerSleepPolicy {
-                        ac_dim_mins: 15, battery_dim_mins: 5, ac_sleep_mins: 5,
-                        battery_sleep_mins: 30, ..Default::default()
-                    };
-                    before = before.sanitized();
-                    assert_eq!(timer.mins(source, before), 5);
-                    let initial_frame = ctx.cumulative_frame_nr();
-                    let scope = ChargeGate::capture(&ctx, bp.page_focus_epoch).scope.boundary();
-                    let ac = ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) };
-                    let power_stamp = |stamp| ctx.data_mut(|d| d.insert_temp(
-                        ChargePowerObservation::key(), ChargePowerObservation {
-                            boundary: scope, requested: Instant::now(), stamp, battery: BatterySourceFence::default(),
-                        }));
-                    power_stamp(ac);
-                    ctx.data_mut(|d| {
-                        let mut io = PowerPreferenceIo::default();
-                        io.present(Some(scope), initial_frame);
-                        io.last_read = Some(at(0));
-                        d.insert_temp(power_io_key(), io);
-                        d.insert_temp(preference_key(), PowerPreferenceReadback {
-                            visit: scope.visit, wake: scope.wake, sampled: at(0),
-                            charge_revision: 1, sleep_revision: 1, charge: None, sleep: Some(before),
-                        });
-                    });
-                    let row = Id::unique(("bp-set-row", POWER, key));
-                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 305.0));
-                    let mut drive = |bp: &mut BigPicture, ms, open, mut presses: Vec<(Press, bool)>, events| {
-                        ctx.data_mut(|d| d.insert_temp(Id::unique("w53-charge-follow-test-clock"), at(ms)));
-                        let mut effect = false;
-                        let initial = ms == 20;
-                        let lost_read = ms == 3_020 && matches!(case, "read-error" | "no-receipt");
-                        let mut dim_rows = [None, None];
-                        let mut output = ctx.run_ui(egui::RawInput {
-                            screen_rect: Some(screen), time: Some(secs(ms)), events, focused: true, ..Default::default()
-                        }, |ui| {
-                            let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
-                            let mut actions = Vec::new();
-                            let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                                s: scale, view: screen, pad: 24.0, now: secs(ms), x: false, y: false,
-                                lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
-                            let mut rows = power_rows(bp, &mut f, &ctx);
-                            if initial || lost_read {
-                                dim_rows = ["power-ac-dim", "power-battery-dim"].map(|timer_key| {
-                                    rows.iter().find_map(|row| match row {
-                                        Row::Choice { key, note, value, .. } if key == timer_key =>
-                                            Some((note.clone(), value.clone())),
-                                        _ => None,
-                                    })
-                                });
-                            }
-                            let i = rows.iter().position(|r| matches!(r, Row::Choice { key: actual, .. } if *actual == key))
-                                .expect("real idle row");
-                            let Row::Choice { label, value, step, .. } = rows.remove(i) else { unreachable!() };
-                            route_listed_setting_row(bp, &ctx, row, &label, &value, true, open, step);
-                            if let Some((section, from, choice)) = bp.settings.listed_dropdown.draw(ui, screen, scale, &input, None) {
-                                assert_eq!((section, from), (POWER, row));
-                                restore_listed_choice(bp, section, from);
-                                if let Some((step, index)) = choice {
-                                    effect = true;
-                                    (step.run)(bp, &mut f, &ctx, ChoiceChange::Pick(index));
-                                }
-                            }
-                            assert!(actions.is_empty());
-                        });
-                        textures.finish(&mut output);
-                        if initial {
-                            assert_eq!(dim_rows, [
-                                Some((idle_dim_deadline_note(Some(before), IdlePowerSource::Ac, lang)
-                                    .expect("AC sleep precedes dimming").into(), format_idle_timeout_mins(15))),
-                                Some((t!("Dim display brightness after inactivity while on battery.").into(),
-                                    format_idle_timeout_mins(5))),
-                            ]);
-                        } else if lost_read {
-                            assert_eq!(dim_rows, std::array::from_fn(|_| {
-                                Some((t!("Sleep preference could not be read").into(), t!("Unknown").into()))
-                            }), "both lanes must discard old deadline evidence");
-                        }
-                        effect
-                    };
-                    let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()))
-                        .and_then(|io| io.pending);
-                    let readback = |policy| PowerPreferenceResult::Read { sleep: policy, charge: None, battery_known: false };
-                    let a = || vec![(Press::A, false)];
-
-                    assert!(!drive(&mut bp, 20, true, vec![], vec![]));
-                    assert!(!drive(&mut bp, 200, false, vec![], vec![]));
-                    let saved_focus = bp.settings.listed_dropdown.focus.current;
-                    assert!(!drive(&mut bp, 230, false, vec![(Press::Move(Dir::Down), false)], vec![]));
-                    assert!(!drive(&mut bp, 600, false, vec![], vec![]));
-                    let focus = bp.settings.listed_dropdown.focus.current.expect("candidate after Down");
-                    let origin = bp.settings.listed_dropdown.opened.as_ref().unwrap().clone();
-                    assert_eq!(origin.0.options.entries[2].0.split(':').next(), Some("10"));
-                    assert_ne!(Some(focus), saved_focus);
-                    let position = bp.settings.listed_dropdown.focus.focused().expect("candidate geometry").0.center();
-                    assert!(screen.contains(position));
-                    assert!(pending().is_none());
-
-                    // At 3s the production page starts its own passive Read.
-                    // A is consumed with no pick; the exact origin/focus survives.
-                    assert!(!drive(&mut bp, 3_000, false, a(), vec![]));
-                    let read = pending().expect("scheduled preference read");
-                    assert!(matches!(&read.work, PowerPreferenceWork::Read));
-                    assert_eq!(bp.settings.listed_dropdown.opened.as_ref(), Some(&origin));
-                    assert_eq!(bp.settings.listed_dropdown.focus.current, Some(focus));
-                    if case == "back" {
-                        assert!(!drive(&mut bp, 3_020, false, vec![(Press::A, false), (Press::B, false)], vec![]));
-                        assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
-                        assert!(!bp.settings.listed_dropdown.is_open());
-                        assert_eq!(pending().unwrap().id, read.id);
-                        continue;
-                    }
-                    if case == "same" || case == "touch" {
-                        let pos = if case == "same" {
-                            // Mouse wheel remains attached to this real modal
-                            // during the read; its offset survives the receipt.
-                            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
-                                delta: vec2(0.0, -8.0), phase: egui::TouchPhase::Move,
-                                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
-                            assert!(!drive(&mut bp, 3_010, false, vec![], vec![
-                                egui::Event::PointerMoved(position), wheel,
-                            ]));
-                            let moved = bp.settings.listed_dropdown.focus.focused().unwrap().0.center();
-                            assert!(moved.y < position.y);
-                            // Undo the small scroll so the candidate is fully
-                            // selectable at both compact interface scales.
-                            let undo = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
-                                delta: vec2(0.0, 8.0), phase: egui::TouchPhase::Move,
-                                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
-                            assert!(!drive(&mut bp, 3_020, false, vec![], vec![undo]));
-                            bp.settings.listed_dropdown.focus.focused().unwrap().0.center()
-                        } else { position };
-                        let touch = |pressed| vec![
-                            egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
-                                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
-                            egui::Event::PointerMoved(pos),
-                            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
-                                pressed, modifiers: egui::Modifiers::NONE },
-                        ];
-                        if case == "touch" {
-                            assert!(!drive(&mut bp, 3_020, false, vec![], touch(true)));
-                        }
-                        assert_eq!(pending().unwrap().id, read.id);
-                        complete_power_preference(&ctx, read.id, readback(Some(before)));
-                        assert!(!drive(&mut bp, 3_040, false, a(), vec![])); // same batch as the first ready read
-                        if case == "touch" {
-                            assert!(!drive(&mut bp, 3_060, false, vec![], touch(false))); // old release
-                        }
-                        assert_eq!(bp.settings.listed_dropdown.opened.as_ref(), Some(&origin));
-                        assert_eq!(bp.settings.listed_dropdown.focus.current, Some(focus));
-                        assert_eq!(bp.settings.listed_dropdown.focus.focused().unwrap().0.center(), pos);
-                        assert!(pending().is_none());
-                        assert!(!drive(&mut bp, 3_080, false, vec![], vec![]));
-                        assert!(drive(&mut bp, 3_100, false, a(), vec![])); // distinct new confirmation
-                        assert!(!bp.settings.listed_dropdown.is_open());
-                        assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
-                        let mut expected = before;
-                        *timer.field(source, &mut expected) = 10;
-                        let save = pending().expect("one selected-field mail");
-                        assert!(matches!(&save.work, PowerPreferenceWork::Sleep { before: old, after }
-                            if *old == before && *after == expected));
-                        complete_power_preference(&ctx, save.id, PowerPreferenceResult::Sleep {
-                            observed: Some(before), error: Some(std::io::ErrorKind::PermissionDenied),
-                        });
-                        assert!(!drive(&mut bp, 3_120, false, vec![], vec![]));
-                        assert_eq!(bp.settings.power_sleep_policy, before);
-                        assert!(pending().is_none());
-                        assert!(!bp.settings.listed_dropdown.is_open());
-                        continue;
-                    }
-
-                    let next = match case {
-                        "changed" => {
-                            let mut changed = before;
-                            *timer.field(source, &mut changed) = 30;
-                            complete_power_preference(&ctx, read.id, readback(Some(changed)));
-                            3_020
-                        }
-                        "read-error" => { complete_power_preference(&ctx, read.id, readback(None)); 3_020 }
-                        "no-receipt" => { complete_power_preference(&ctx, read.id, PowerPreferenceResult::Unconfirmed); 3_020 }
-                        "expired" => 6_000,
-                        "unplugged" => {
-                            power_stamp(ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) });
-                            3_020
-                        }
-                        _ => unreachable!(),
-                    };
-                    assert!(!drive(&mut bp, next, false, a(), vec![]));
-                    assert!(!bp.settings.listed_dropdown.is_open(), "{lang:?} {key} {case}");
-                    assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
-                    assert!(pending().is_none_or(|ticket| matches!(ticket.work, PowerPreferenceWork::Read)));
+                    exercise_idle_picker_case(
+                        &ctx, &mut textures, app.as_mut(), start, lane as u64 * 20_000,
+                        lang, scale, key, source, timer, case,
+                    );
                 }
             }
         }
         println!("{DONE}");
+    }
+
+    // A single independent slider/focus/mailbox scenario per frame, while
+    // retaining exactly one Context, app and texture consumer for the loop.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exercise_idle_picker_case(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, start: Instant, offset: u64, lang: i18n::Lang,
+        scale: f32, key: &'static str, source: IdlePowerSource, timer: IdleTimer, case: &'static str) {
+        use super::super::dropdowns::{capture_settings_dropdown, restore_listed_choice, route_listed_setting_row};
+        use crate::bigpicture::Press;
+        let at = |ms| start + Duration::from_millis(offset + ms);
+        let secs = |ms| (offset + ms) as f64 / 1000.0;
+        let mut bp = boxed_power_fixture_page();
+        bp.open_settings_at(POWER, secs(0));
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        // Keep the generic platform probe out of this fixture. All
+        // preference results enter the production mailbox below.
+        let (_hardware_keepalive, rx) = std::sync::mpsc::channel();
+        bp.settings.hw_rx = Some(rx);
+        let mut before = PowerSleepPolicy {
+            ac_dim_mins: 15, battery_dim_mins: 5, ac_sleep_mins: 5,
+            battery_sleep_mins: 30, ..Default::default()
+        };
+        before = before.sanitized();
+        assert_eq!(timer.mins(source, before), 5);
+        let initial_frame = ctx.cumulative_frame_nr();
+        let scope = ChargeGate::capture(&ctx, bp.page_focus_epoch).scope.boundary();
+        let ac = ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) };
+        let power_stamp = |stamp| ctx.data_mut(|d| d.insert_temp(
+            ChargePowerObservation::key(), ChargePowerObservation {
+                boundary: scope, requested: Instant::now(), stamp, battery: BatterySourceFence::default(),
+            }));
+        power_stamp(ac);
+        ctx.data_mut(|d| {
+            let mut io = PowerPreferenceIo::default();
+            io.present(Some(scope), initial_frame);
+            io.last_read = Some(at(0));
+            d.insert_temp(power_io_key(), io);
+            d.insert_temp(preference_key(), PowerPreferenceReadback {
+                visit: scope.visit, wake: scope.wake, sampled: at(0),
+                charge_revision: 1, sleep_revision: 1, charge: None, sleep: Some(before),
+            });
+        });
+        let row = Id::unique(("bp-set-row", POWER, key));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 305.0));
+        let mut drive = |bp: &mut BigPicture, ms, open, mut presses: Vec<(Press, bool)>, events| {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("w53-charge-follow-test-clock"), at(ms)));
+            let mut effect = false;
+            let initial = ms == 20;
+            let lost_read = ms == 3_020 && matches!(case, "read-error" | "no-receipt");
+            let mut dim_rows = [None, None];
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(secs(ms)), events, focused: true, ..Default::default()
+            }, |ui| {
+                let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: scale, view: screen, pad: 24.0, now: secs(ms), x: false, y: false,
+                    lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let mut rows = power_rows(bp, &mut f, &ctx);
+                if initial || lost_read {
+                    dim_rows = ["power-ac-dim", "power-battery-dim"].map(|timer_key| {
+                        rows.iter().find_map(|row| match row {
+                            Row::Choice { key, note, value, .. } if key == timer_key =>
+                                Some((note.clone(), value.clone())),
+                            _ => None,
+                        })
+                    });
+                }
+                let i = rows.iter().position(|r| matches!(r, Row::Choice { key: actual, .. } if *actual == key))
+                    .expect("real idle row");
+                let Row::Choice { label, value, step, .. } = rows.remove(i) else { unreachable!() };
+                route_listed_setting_row(bp, &ctx, row, &label, &value, true, open, step);
+                if let Some((section, from, choice)) = bp.settings.listed_dropdown.draw(ui, screen, scale, &input, None) {
+                    assert_eq!((section, from), (POWER, row));
+                    restore_listed_choice(bp, section, from);
+                    if let Some((step, index)) = choice {
+                        effect = true;
+                        (step.run)(bp, &mut f, &ctx, ChoiceChange::Pick(index));
+                    }
+                }
+                assert!(actions.is_empty());
+            });
+            textures.finish(&mut output);
+            if initial {
+                assert_eq!(dim_rows, [
+                    Some((idle_dim_deadline_note(Some(before), IdlePowerSource::Ac, lang)
+                        .expect("AC sleep precedes dimming").into(), format_idle_timeout_mins(15))),
+                    Some((t!("Dim display brightness after inactivity while on battery.").into(),
+                        format_idle_timeout_mins(5))),
+                ]);
+            } else if lost_read {
+                assert_eq!(dim_rows, std::array::from_fn(|_| {
+                    Some((t!("Sleep preference could not be read").into(), t!("Unknown").into()))
+                }), "both lanes must discard old deadline evidence");
+            }
+            effect
+        };
+        let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()))
+            .and_then(|io| io.pending);
+        let readback = |policy| PowerPreferenceResult::Read { sleep: policy, charge: None, battery_known: false };
+        let a = || vec![(Press::A, false)];
+
+        assert!(!drive(&mut bp, 20, true, vec![], vec![]));
+        assert!(!drive(&mut bp, 200, false, vec![], vec![]));
+        let saved_focus = bp.settings.listed_dropdown.focus.current;
+        assert!(!drive(&mut bp, 230, false, vec![(Press::Move(Dir::Down), false)], vec![]));
+        assert!(!drive(&mut bp, 600, false, vec![], vec![]));
+        let focus = bp.settings.listed_dropdown.focus.current.expect("candidate after Down");
+        let origin = bp.settings.listed_dropdown.opened.as_ref().unwrap().clone();
+        assert_eq!(origin.0.options.entries[2].0.split(':').next(), Some("10"));
+        assert_ne!(Some(focus), saved_focus);
+        let position = bp.settings.listed_dropdown.focus.focused().expect("candidate geometry").0.center();
+        assert!(screen.contains(position));
+        assert!(pending().is_none());
+
+        // At 3s the production page starts its own passive Read.
+        // A is consumed with no pick; the exact origin/focus survives.
+        assert!(!drive(&mut bp, 3_000, false, a(), vec![]));
+        let read = pending().expect("scheduled preference read");
+        assert!(matches!(&read.work, PowerPreferenceWork::Read));
+        assert_eq!(bp.settings.listed_dropdown.opened.as_ref(), Some(&origin));
+        assert_eq!(bp.settings.listed_dropdown.focus.current, Some(focus));
+        if case == "back" {
+            assert!(!drive(&mut bp, 3_020, false, vec![(Press::A, false), (Press::B, false)], vec![]));
+            assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
+            assert!(!bp.settings.listed_dropdown.is_open());
+            assert_eq!(pending().unwrap().id, read.id);
+            return;
+        }
+        if case == "same" || case == "touch" {
+            let pos = if case == "same" {
+                // Mouse wheel remains attached to this real modal
+                // during the read; its offset survives the receipt.
+                let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -8.0), phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
+                assert!(!drive(&mut bp, 3_010, false, vec![], vec![
+                    egui::Event::PointerMoved(position), wheel,
+                ]));
+                let moved = bp.settings.listed_dropdown.focus.focused().unwrap().0.center();
+                assert!(moved.y < position.y);
+                // Undo the small scroll so the candidate is fully
+                // selectable at both compact interface scales.
+                let undo = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 8.0), phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
+                assert!(!drive(&mut bp, 3_020, false, vec![], vec![undo]));
+                bp.settings.listed_dropdown.focus.focused().unwrap().0.center()
+            } else { position };
+            let touch = |pressed| vec![
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            if case == "touch" {
+                assert!(!drive(&mut bp, 3_020, false, vec![], touch(true)));
+            }
+            assert_eq!(pending().unwrap().id, read.id);
+            complete_power_preference(&ctx, read.id, readback(Some(before)));
+            assert!(!drive(&mut bp, 3_040, false, a(), vec![])); // same batch as the first ready read
+            if case == "touch" {
+                assert!(!drive(&mut bp, 3_060, false, vec![], touch(false))); // old release
+            }
+            assert_eq!(bp.settings.listed_dropdown.opened.as_ref(), Some(&origin));
+            assert_eq!(bp.settings.listed_dropdown.focus.current, Some(focus));
+            assert_eq!(bp.settings.listed_dropdown.focus.focused().unwrap().0.center(), pos);
+            assert!(pending().is_none());
+            assert!(!drive(&mut bp, 3_080, false, vec![], vec![]));
+            assert!(drive(&mut bp, 3_100, false, a(), vec![])); // distinct new confirmation
+            assert!(!bp.settings.listed_dropdown.is_open());
+            assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
+            let mut expected = before;
+            *timer.field(source, &mut expected) = 10;
+            let save = pending().expect("one selected-field mail");
+            assert!(matches!(&save.work, PowerPreferenceWork::Sleep { before: old, after }
+                if *old == before && *after == expected));
+            complete_power_preference(&ctx, save.id, PowerPreferenceResult::Sleep {
+                observed: Some(before), error: Some(std::io::ErrorKind::PermissionDenied),
+            });
+            assert!(!drive(&mut bp, 3_120, false, vec![], vec![]));
+            assert_eq!(bp.settings.power_sleep_policy, before);
+            assert!(pending().is_none());
+            assert!(!bp.settings.listed_dropdown.is_open());
+            return;
+        }
+
+        let next = match case {
+            "changed" => {
+                let mut changed = before;
+                *timer.field(source, &mut changed) = 30;
+                complete_power_preference(&ctx, read.id, readback(Some(changed)));
+                3_020
+            }
+            "read-error" => { complete_power_preference(&ctx, read.id, readback(None)); 3_020 }
+            "no-receipt" => { complete_power_preference(&ctx, read.id, PowerPreferenceResult::Unconfirmed); 3_020 }
+            "expired" => 6_000,
+            "unplugged" => {
+                power_stamp(ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) });
+                3_020
+            }
+            _ => unreachable!(),
+        };
+        assert!(!drive(&mut bp, next, false, a(), vec![]));
+        assert!(!bp.settings.listed_dropdown.is_open(), "{lang:?} {key} {case}");
+        assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
+        assert!(pending().is_none_or(|ticket| matches!(ticket.work, PowerPreferenceWork::Read)));
     }
 
     // Offline only. The production row effects enter launch_power_preference's
@@ -2686,6 +2711,7 @@ mod a04_idle_preference_tests {
         paint_power_control_in(ctx, app, bp, key, scale, clip_inset, events, confirm, (960., Some(scale)))
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn paint_power_control_in(ctx: &egui::Context, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
         key: &'static str, scale: f32, clip_inset: f32, events: Vec<egui::Event>, confirm: bool,
@@ -2839,6 +2865,7 @@ mod a04_idle_preference_tests {
         result
     }
 
+    #[inline(never)]
     fn exercise_unconfirmed_power_rows(ctx: &egui::Context, app: &mut crate::app::SteamApp,
         bp: &mut BigPicture, private: &std::path::Path, scale: f32, held: &'static str) {
         let at = Instant::now();
@@ -2854,6 +2881,8 @@ mod a04_idle_preference_tests {
         let mut draw = |bp: &mut BigPicture, key, events, confirm| paint_power_control_in(
             ctx, app, bp, key, scale, 0., events, confirm, (590., (scale != 1.).then_some(scale)));
         seed_power_contacts(ctx, bp, at, false);
+        assert!(ChargeGate::capture(ctx, bp.page_focus_epoch).current(),
+            "the new fixture must own a live input boundary before any receipt");
         ctx.data_mut(|d| d.remove::<PowerPreferenceReadback>(preference_key()));
         let cold = draw(bp, ACTIVITY_ROW, vec![], true);
         assert!(cold.unknown && cold.on.is_none() && !cold.picked && pending().is_none());
@@ -3023,19 +3052,26 @@ mod a04_idle_preference_tests {
         let file = profile.path().join(native_power::BATTERY_TEXT_PREFERENCE);
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = boxed_power_fixture_app(&ctx);
         assert!(app.demo);
         let at = Instant::now();
         let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).and_then(|io| io.pending);
         let fresh_bp = || {
-            let mut bp = BigPicture::default();
+            // Each case is a new independent Settings host with its own
+            // live synthetic Odin input producer. The prior case's handle
+            // is no longer evidence; bind the new producer before opening
+            // the page and retain its owner across that whole case.
+            let (input, transition) = crate::odin_resume::Input::test_pair();
+            ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+            let mut bp = boxed_power_fixture_page();
             bp.open_settings_at(POWER, 0.0);
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(&ctx);
             let (keep, rx) = std::sync::mpsc::channel();
             bp.settings.hw_rx = Some(rx);
-            (bp, keep)
+            assert!(ChargeGate::capture(&ctx, bp.page_focus_epoch).current(),
+                "new fixture must be bound to the live producer");
+            (bp, keep, transition)
         };
         let publish = |raw: &[u8]| {
             std::fs::write(&file, raw).unwrap();
@@ -3047,10 +3083,10 @@ mod a04_idle_preference_tests {
             i18n::set_language(lang);
             for s in [1.0_f32, 1.5] {
                 for held in [ACTIVITY_ROW, CHARGE_ENABLE_ROW] {
-                    let (mut bp, _keep) = fresh_bp();
+                    let (mut bp, _keep, _input_owner) = fresh_bp();
                     exercise_unconfirmed_power_rows(&ctx, &mut app, &mut bp, profile.path(), s, held);
                 }
-                let (mut bp, _keep) = fresh_bp();
+                let (mut bp, _keep, _input_owner) = fresh_bp();
                 seed_power_contacts(&ctx, &bp, at, false);
                 if !file.exists() {
                     // Newly launched child: absence of any read is not the
@@ -3140,9 +3176,7 @@ mod a04_idle_preference_tests {
                     (ACTIVITY_ROW, "reentry"), (ACTIVITY_ROW, "scale"), (CHARGE_ENABLE_ROW, "wake"),
                     (CHARGE_ENABLE_ROW, "source"), (CHARGE_RECOVERY_ROW, "mode"),
                     (CHARGE_RECOVERY_ROW, "new-retry")] {
-                    let (mut bp, _keep) = fresh_bp();
-                    let (input, transition) = crate::odin_resume::Input::test_pair();
-                    ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+                    let (mut bp, _keep, transition) = fresh_bp();
                     seed_power_contacts(&ctx, &bp, at, matches!(change, "mode" | "new-retry"));
                     let mut draw = |bp: &mut BigPicture, scale, inset, events| paint_power_control(
                         &ctx, &mut app, bp, key, scale, inset, events, false);
@@ -3243,6 +3277,7 @@ mod a04_idle_preference_tests {
         FailedSave, ApplyConfigured, Retry,
     }
 
+    #[inline(never)]
     fn follow_frame(
         ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
         app: &mut crate::app::SteamApp, bp: &mut BigPicture,
@@ -3305,10 +3340,23 @@ mod a04_idle_preference_tests {
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = boxed_power_fixture_app(&ctx);
         assert!(app.demo);
         let start = Instant::now();
+
+        for (i, case) in [FollowCase::Same, FollowCase::Provider, FollowCase::Threshold, FollowCase::Leave,
+            FollowCase::Cover, FollowCase::Defocus, FollowCase::Wake, FollowCase::PowerSource, FollowCase::Revision,
+            FollowCase::Expired, FollowCase::FailedSave, FollowCase::ApplyConfigured, FollowCase::Retry]
+            .into_iter().enumerate()
+        {
+            exercise_charge_follow_case(&ctx, &mut textures, app.as_mut(), start, i as u64 * 30_000, case);
+        }
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn exercise_charge_follow_case(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, start: Instant, offset: u64, case: FollowCase) {
         let eighty = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 };
         let desired = armada_power::ChargeLimitPolicy { threshold_pct: 81, ..eighty };
         let cap = armada_power::ChargeCapability::for_test(1, 80);
@@ -3318,151 +3366,144 @@ mod a04_idle_preference_tests {
             matches!(r, Row::Button { key, .. } if key == "power-charge-limit-retry"));
         let has_status = |rows: &[Row], wanted: &str| rows.iter().any(|r|
             matches!(r, Row::Info { label, value } if label == t!("Charge limit request") && value == wanted));
+        let t = |millis| start + Duration::from_millis(offset + millis);
+        let secs = |millis| (offset + millis) as f64 / 1000.0;
+        let mut bp = boxed_power_fixture_page();
+        bp.open_settings_at(POWER, secs(0));
+        let (input, transition) = crate::odin_resume::Input::test_pair();
+        let baseline_policy = if matches!(case, FollowCase::ApplyConfigured | FollowCase::Retry) { desired } else { eighty };
+        let epoch = sequence();
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+        let boundary = ChargeGate::capture(&ctx, bp.page_focus_epoch).scope.boundary();
+        ctx.data_mut(|d| {
+            d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
+                boundary, requested: Instant::now(),
+                stamp: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+                battery: BatterySourceFence::default(),
+            });
+            d.remove::<ChargeJournal>(journal_key());
+            d.remove::<PowerPreferenceIo>(power_io_key());
+            d.remove::<PowerPreferenceReadback>(preference_key());
+        });
+        let gate = ChargeGate::capture(&ctx, bp.page_focus_epoch);
+        let baseline = PowerPreferenceReadback {
+            visit: gate.scope.visit, wake: gate.scope.wake, sampled: t(14_800),
+            charge_revision: 1, sleep_revision: 1, charge: Some(baseline_policy),
+            sleep: Some(PowerSleepPolicy::default()),
+        };
+        ctx.data_mut(|d| {
+            let mut io = PowerPreferenceIo::default();
+            io.present(Some(gate.scope.boundary()), frame);
+            io.last_read = Some(t(14_800));
+            d.insert_temp(power_io_key(), io);
+            d.insert_temp(preference_key(), baseline);
+            d.insert_temp(cap_key(), ChargeProbeMemo {
+                scope: gate.scope, ticket: epoch, request: t(0), running: false,
+                observed: Some((t(0), probe(cap.clone()))),
+            });
+            if case == FollowCase::Retry {
+                d.insert_temp(journal_key(), ChargeJournal {
+                    scope: gate.scope, saved: baseline,
+                    request: armada_power::ChargeRequest { ticket: epoch, before: cap.clone(), policy: desired },
+                    result: Some(armada_power::ChargeResult::Unconfirmed(Some(80))),
+                    evidence: ChargeReceiptEvidence::default(),
+                });
+            }
+        });
 
-        for (i, case) in [FollowCase::Same, FollowCase::Provider, FollowCase::Threshold, FollowCase::Leave,
-            FollowCase::Cover, FollowCase::Defocus, FollowCase::Wake, FollowCase::PowerSource, FollowCase::Revision,
-            FollowCase::Expired, FollowCase::FailedSave, FollowCase::ApplyConfigured, FollowCase::Retry]
-            .into_iter().enumerate()
-        {
-            let offset = (i as u64) * 30_000;
-            let t = |millis| start + Duration::from_millis(offset + millis);
-            let secs = |millis| (offset + millis) as f64 / 1000.0;
-            let mut bp = BigPicture::default();
-            bp.open_settings_at(POWER, secs(0));
-            let (input, transition) = crate::odin_resume::Input::test_pair();
-            let baseline_policy = if matches!(case, FollowCase::ApplyConfigured | FollowCase::Retry) { desired } else { eighty };
-            let epoch = sequence();
-            let frame = ctx.cumulative_frame_nr();
-            ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
-            let boundary = ChargeGate::capture(&ctx, bp.page_focus_epoch).scope.boundary();
-            ctx.data_mut(|d| {
+        follow_frame(ctx, textures, app, &mut bp, t(14_900), secs(14_900), true, Some(case));
+        let edit = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap().pending.unwrap();
+        let PowerPreferenceWork::Charge { before, after, .. } = &edit.work else { panic!("expected real charge row action"); };
+        assert_eq!((*before, *after), (baseline_policy, desired));
+        if before == after {
+            persist_charge_policy_with(*before, *after, || Ok(Some(desired)),
+                || panic!("Apply configured / Retry is read-only in the preference store")).unwrap();
+        }
+        assert_eq!(sequence(), epoch, "{case:?}: before preference confirmation");
+
+        follow_frame(ctx, textures, app, &mut bp, t(15_000), secs(15_000), true, None);
+        let pending_probe = ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key())).unwrap();
+        assert!(pending_probe.can_publish(gate.scope, epoch, t(15_000)));
+        let actual = if case == FollowCase::FailedSave { eighty } else { desired };
+        complete_power_preference(&ctx, edit.id,
+            PowerPreferenceResult::Charge { observed: Some(actual), saved: case != FollowCase::FailedSave });
+        let waiting = follow_frame(ctx, textures, app, &mut bp, t(15_100), secs(15_100), true, None);
+        assert_eq!(sequence(), epoch, "{case:?}: saved before capability completion");
+        let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
+        assert_eq!(io.charge_follow.is_some(), case != FollowCase::FailedSave);
+        if case != FollowCase::FailedSave {
+            let follow = io.charge_follow.unwrap();
+            assert_eq!((follow.ticket.id, follow.ticket.requested), (edit.id, t(14_900)));
+            assert!(has_status(&waiting, ChargeView::Waiting.message()));
+            assert!(!has_recovery(&waiting));
+            assert!(waiting.iter().any(|r| matches!(r, Row::Choice { key, value, at_end: true, .. }
+                if key == CHARGE_THRESHOLD_ROW_KEY && value == "81%")));
+        } else {
+            assert!(waiting.iter().any(|r| matches!(r, Row::Info { value, .. }
+                if value == t!("Charge limit preference write not confirmed"))));
+        }
+        drop(waiting);
+        match case {
+            FollowCase::Leave => bp.back(secs(15_200)),
+            FollowCase::Cover => bp.open_menu(secs(15_200)),
+            FollowCase::Wake => {
+                transition(crate::odin_resume::Action::PrepareForSleep);
+                transition(crate::odin_resume::Action::Resume);
+            }
+            FollowCase::PowerSource => ctx.data_mut(|d| {
                 d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
                     boundary, requested: Instant::now(),
-                    stamp: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+                    stamp: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
                     battery: BatterySourceFence::default(),
                 });
-                d.remove::<ChargeJournal>(journal_key());
-                d.remove::<PowerPreferenceIo>(power_io_key());
-                d.remove::<PowerPreferenceReadback>(preference_key());
-            });
-            let gate = ChargeGate::capture(&ctx, bp.page_focus_epoch);
-            let baseline = PowerPreferenceReadback {
-                visit: gate.scope.visit, wake: gate.scope.wake, sampled: t(14_800),
-                charge_revision: 1, sleep_revision: 1, charge: Some(baseline_policy),
-                sleep: Some(PowerSleepPolicy::default()),
-            };
-            ctx.data_mut(|d| {
-                let mut io = PowerPreferenceIo::default();
-                io.present(Some(gate.scope.boundary()), frame);
-                io.last_read = Some(t(14_800));
-                d.insert_temp(power_io_key(), io);
-                d.insert_temp(preference_key(), baseline);
-                d.insert_temp(cap_key(), ChargeProbeMemo {
-                    scope: gate.scope, ticket: epoch, request: t(0), running: false,
-                    observed: Some((t(0), probe(cap.clone()))),
-                });
-                if case == FollowCase::Retry {
-                    d.insert_temp(journal_key(), ChargeJournal {
-                        scope: gate.scope, saved: baseline,
-                        request: armada_power::ChargeRequest { ticket: epoch, before: cap.clone(), policy: desired },
-                        result: Some(armada_power::ChargeResult::Unconfirmed(Some(80))),
-                        evidence: ChargeReceiptEvidence::default(),
-                    });
-                }
-            });
-
-            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(14_900), secs(14_900), true, Some(case));
-            let edit = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap().pending.unwrap();
-            let PowerPreferenceWork::Charge { before, after, .. } = &edit.work else { panic!("expected real charge row action"); };
-            assert_eq!((*before, *after), (baseline_policy, desired));
-            if before == after {
-                persist_charge_policy_with(*before, *after, || Ok(Some(desired)),
-                    || panic!("Apply configured / Retry is read-only in the preference store")).unwrap();
-            }
-            assert_eq!(sequence(), epoch, "{case:?}: before preference confirmation");
-
-            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_000), secs(15_000), true, None);
-            let pending_probe = ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key())).unwrap();
-            assert!(pending_probe.can_publish(gate.scope, epoch, t(15_000)));
-            let actual = if case == FollowCase::FailedSave { eighty } else { desired };
-            complete_power_preference(&ctx, edit.id,
-                PowerPreferenceResult::Charge { observed: Some(actual), saved: case != FollowCase::FailedSave });
-            let waiting = follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_100), secs(15_100), true, None);
-            assert_eq!(sequence(), epoch, "{case:?}: saved before capability completion");
-            let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
-            assert_eq!(io.charge_follow.is_some(), case != FollowCase::FailedSave);
-            if case != FollowCase::FailedSave {
-                let follow = io.charge_follow.unwrap();
-                assert_eq!((follow.ticket.id, follow.ticket.requested), (edit.id, t(14_900)));
-                assert!(has_status(&waiting, ChargeView::Waiting.message()));
-                assert!(!has_recovery(&waiting));
-                assert!(waiting.iter().any(|r| matches!(r, Row::Choice { key, value, at_end: true, .. }
-                    if key == CHARGE_THRESHOLD_ROW_KEY && value == "81%")));
-            } else {
-                assert!(waiting.iter().any(|r| matches!(r, Row::Info { value, .. }
-                    if value == t!("Charge limit preference write not confirmed"))));
-            }
-            match case {
-                FollowCase::Leave => bp.back(secs(15_200)),
-                FollowCase::Cover => bp.open_menu(secs(15_200)),
-                FollowCase::Wake => {
-                    transition(crate::odin_resume::Action::PrepareForSleep);
-                    transition(crate::odin_resume::Action::Resume);
-                }
-                FollowCase::PowerSource => ctx.data_mut(|d| {
-                    d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
-                        boundary, requested: Instant::now(),
-                        stamp: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
-                        battery: BatterySourceFence::default(),
-                    });
-                }),
-                FollowCase::Revision => ctx.data_mut(|d| {
-                    let mut changed = d.get_temp::<PowerPreferenceReadback>(preference_key()).unwrap();
-                    changed.charge_revision += 2; // Same value after a different origin.
-                    d.insert_temp(preference_key(), changed);
-                }),
-                _ => {}
-            }
-            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_200), secs(15_200),
-                case != FollowCase::Defocus, None);
-            if case == FollowCase::Leave { bp.open_settings_at(POWER, secs(15_300)); }
-            if case == FollowCase::Cover { bp.menu.take(); }
-
-            let result = match case {
-                FollowCase::Provider => armada_power::ChargeCapability::for_test(2, 80),
-                FollowCase::Threshold => armada_power::ChargeCapability::for_test(1, 79),
-                _ => cap.clone(),
-            };
-            let delivered = if case == FollowCase::Expired { 20_900 } else { 15_300 };
-            if case == FollowCase::Expired {
-                // Keep independent preference evidence current: expiry must
-                // come from the original gesture's 6s lease, not stale prefs.
-                follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(18_200), secs(18_200), true, None);
-                let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
-                let read = io.pending.expect("ordinary preference read");
-                assert!(matches!(read.work, PowerPreferenceWork::Read));
-                complete_power_preference(&ctx, read.id, PowerPreferenceResult::Read {
-                    charge: Some(desired), sleep: Some(PowerSleepPolicy::default()), battery_known: false,
-                });
-            }
-            publish_charge_probe(&ctx, &gate, epoch, pending_probe.request, t(delivered), probe(result));
-            let after = follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(delivered), secs(delivered), true, None);
-            let dispatched = matches!(case, FollowCase::Same | FollowCase::ApplyConfigured | FollowCase::Retry);
-            assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: number of hardware dispatches");
-            if dispatched {
-                let request = charge_journal(&ctx).expect("real hardware dispatch recorded before synthetic sink").request;
-                assert_eq!((request.before, request.policy.expected_readback_pct()), (cap.clone(), 81));
-            }
-            if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired | FollowCase::Revision) {
-                assert!(has_recovery(&after), "{case:?}: new explicit action remains available");
-            }
-            if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired) {
-                assert!(has_status(&after, t!("Charge limit review expired; effect not confirmed")));
-            }
-            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(delivered + 100), secs(delivered + 100), true, None);
-            assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: never replay");
+            }),
+            FollowCase::Revision => ctx.data_mut(|d| {
+                let mut changed = d.get_temp::<PowerPreferenceReadback>(preference_key()).unwrap();
+                changed.charge_revision += 2; // Same value after a different origin.
+                d.insert_temp(preference_key(), changed);
+            }),
+            _ => {}
         }
-        println!("{DONE}");
+        follow_frame(ctx, textures, app, &mut bp, t(15_200), secs(15_200),
+            case != FollowCase::Defocus, None);
+        if case == FollowCase::Leave { bp.open_settings_at(POWER, secs(15_300)); }
+        if case == FollowCase::Cover { bp.menu.take(); }
+
+        let result = match case {
+            FollowCase::Provider => armada_power::ChargeCapability::for_test(2, 80),
+            FollowCase::Threshold => armada_power::ChargeCapability::for_test(1, 79),
+            _ => cap.clone(),
+        };
+        let delivered = if case == FollowCase::Expired { 20_900 } else { 15_300 };
+        if case == FollowCase::Expired {
+            // Keep independent preference evidence current: expiry must
+            // come from the original gesture's 6s lease, not stale prefs.
+            follow_frame(ctx, textures, app, &mut bp, t(18_200), secs(18_200), true, None);
+            let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
+            let read = io.pending.expect("ordinary preference read");
+            assert!(matches!(read.work, PowerPreferenceWork::Read));
+            complete_power_preference(&ctx, read.id, PowerPreferenceResult::Read {
+                charge: Some(desired), sleep: Some(PowerSleepPolicy::default()), battery_known: false,
+            });
+        }
+        publish_charge_probe(&ctx, &gate, epoch, pending_probe.request, t(delivered), probe(result));
+        let after = follow_frame(ctx, textures, app, &mut bp, t(delivered), secs(delivered), true, None);
+        let dispatched = matches!(case, FollowCase::Same | FollowCase::ApplyConfigured | FollowCase::Retry);
+        assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: number of hardware dispatches");
+        if dispatched {
+            let request = charge_journal(&ctx).expect("real hardware dispatch recorded before synthetic sink").request;
+            assert_eq!((request.before, request.policy.expected_readback_pct()), (cap.clone(), 81));
+        }
+        if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired | FollowCase::Revision) {
+            assert!(has_recovery(&after), "{case:?}: new explicit action remains available");
+        }
+        if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired) {
+            assert!(has_status(&after, t!("Charge limit review expired; effect not confirmed")));
+        }
+        drop(after);
+        follow_frame(ctx, textures, app, &mut bp, t(delivered + 100), secs(delivered + 100), true, None);
+        assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: never replay");
     }
 
     #[test]
