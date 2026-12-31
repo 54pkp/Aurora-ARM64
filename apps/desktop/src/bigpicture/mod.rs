@@ -17116,7 +17116,7 @@ fn m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner() {
         let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
         bp.surface = PictureSurface::Launcher;
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
-        bp.steam_library_tab = LibraryTab::AllGames;
+        bp.steam_library_tab = steam_ui::library::LibraryTab::AllGames;
         bp.settings.publish_view_scale_config(AccessibilityConfig { ui_view_scale: Some(mode),
             reduced_motion: reduce, ..Default::default() });
         let mut draw = |bp: &mut BigPicture, at, screen: Rect, presses: Vec<Press>, events| {

@@ -9835,7 +9835,7 @@ mod tests {
         }
     }
 
-    fn flatten_clipped_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Shape> {
+    pub(super) fn flatten_clipped_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Shape> {
         let mut flat = Vec::new();
         for clipped in shapes {
             collect_shapes(&clipped.shape, &mut flat);
@@ -12635,7 +12635,7 @@ mod tests {
         assert!(!visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
     }
 
-    fn sample_model(active_tab: LibraryTab) -> LibraryModel {
+    pub(super) fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
             filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
             ready_only:false, shortcut_view:ShortcutView::default(), shortcut_revision:1,
@@ -13048,7 +13048,7 @@ mod tests {
         assert_eq!(frame(&mut bp, &model, true), Some(LibraryAction::OpenGame(surviving.app_id)));
     }
 
-    fn base_draw_input(view: Rect, theme: &Theme) -> LibraryDrawInput<'_> {
+    pub(super) fn base_draw_input(view: Rect, theme: &Theme) -> LibraryDrawInput<'_> {
         LibraryDrawInput {
             view,
             top: view.top(),
@@ -20045,6 +20045,7 @@ mod m29l_library_facets_tests {
 
     #[test]
     fn w53_nonsteam_merged_long_label_frames_preserve_exact_input_and_owner() {
+        use super::tests::{base_draw_input, flatten_clipped_shapes, sample_model};
         use crate::bigpicture::shortcuts::{discover_library_imports,ImportOrigin,LibraryImportScope,LibraryImportTicket};
         let ctx=egui::Context::default();
         let mut textures=crate::test_textures::FrameTextures::default();

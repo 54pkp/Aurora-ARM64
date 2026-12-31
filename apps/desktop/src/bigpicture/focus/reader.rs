@@ -594,7 +594,7 @@ mod tests {
         let s = scope(Layer::Page);
         let id = Id::new("actual-language-sheet-fr");
         let parent = Id::new("language-parent");
-        let settle = |a: &mut Arbiter, frame, visible: bool, retained| {
+        let settle = |a: &mut Arbiter, frame, visible: bool, retained: bool| {
             let t = stamp(frame, frame);
             a.begin(t, true);
             a.layer(t, Some(s));
