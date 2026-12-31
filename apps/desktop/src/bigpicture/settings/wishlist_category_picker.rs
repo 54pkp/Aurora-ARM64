@@ -467,6 +467,38 @@ fn reserve_category_info(label:&mut Rect, info:Rect, pad:f32) {
     label.max.x=(info.left()-pad*0.2).max(label.left());
 }
 
+// Match the common leading text with the same layout as the rows, separately
+// from comparing glyph UVs. Native font fallback and clipping can rasterize
+// the same unreadable leading text differently in two row geometries.
+fn shared_label_prefix<'a>(first: &'a str, second: &str) -> &'a str {
+    let end = first.char_indices().zip(second.chars())
+        .take_while(|((_, a), b)| a == b)
+        .last()
+        .map_or(0, |((index, ch), _)| index + ch.len_utf8());
+    &first[..end]
+}
+
+fn detail_page(galley: &egui::Galley, scroll: f32, height: f32, dir: Option<Dir>) -> f32 {
+    // Align the first partly hidden line, not a nominal font-size step.
+    // A single tall line still moves by a fraction of the viewport.
+    match dir {
+        Some(Dir::Down) => {
+            let end = scroll + height;
+            galley.rows.iter().find(|row| row.rect().bottom() > end)
+                .map(|row| row.pos.y)
+                .filter(|top| *top > scroll + 0.5)
+                .unwrap_or(scroll + height * 0.75)
+                .min(end)
+        }
+        Some(Dir::Up) => galley.rows.iter().rev().find(|row| row.pos.y < scroll)
+            .map(|row| row.rect().bottom() - height)
+            .filter(|top| *top < scroll - 0.5)
+            .unwrap_or(scroll - height * 0.75)
+            .max(scroll - height),
+        _ => scroll,
+    }
+}
+
 fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, font:FontId,
     label:&str, input:&SettingsDropdownFrame, frame:u64, accept_input:bool)
 {
@@ -499,13 +531,14 @@ fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, fo
             job.wrap.break_anywhere=true;
             let g=p.layout_job(job);
             if let Some(detail)=surface.detail.as_mut() {
-                let maximum=(g.size().y-inner.height()).max(0.0);
-                // Overlap successive pages by a line; no hidden gap in the full name.
-                let step=(inner.height()-font.size*1.5).max(1.0);
-                let navigation=match input.dir {Some(Dir::Up)=>-step,Some(Dir::Down)=>step,_=>0.0};
-                detail.scroll=(detail.scroll+if accept_input{navigation-wheel-drag}else{0.0}).clamp(0.0,maximum);
+                let content_height = g.size().y.max(g.mesh_bounds.bottom());
+                let maximum=(content_height-inner.height()).max(0.0);
+                if accept_input {
+                    detail.scroll = detail_page(&g, detail.scroll, inner.height(), input.dir) - wheel - drag;
+                }
+                detail.scroll=detail.scroll.clamp(0.0,maximum);
                 if maximum>0.0 {
-                    let thumb=(inner.height()*inner.height()/g.size().y).clamp(2.0_f32.min(inner.height()),inner.height());
+                    let thumb=(inner.height()*inner.height()/content_height).clamp(2.0_f32.min(inner.height()),inner.height());
                     let top=inner.top()+(inner.height()-thumb)*detail.scroll/maximum;
                     p.with_clip_rect(inner).rect_filled(
                         Rect::from_min_size(pos2(inner.right()-2.0,top),vec2(2.0,thumb)),1,Color32::GRAY);
@@ -704,6 +737,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     };
     let half_pixel=0.5/ctx.pixels_per_point();
     let mut truncated=std::collections::HashSet::new();
+    let mut cropped_labels = Vec::new();
     let mut by_paint=std::collections::HashMap::<_,Vec<(u64,&str)>>::new();
     for (i,row) in items.iter().enumerate() {
         let rect=row_rect(i);
@@ -722,6 +756,9 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             truncated.insert(id);
             let mut actual=label_rect;
             reserve_category_info(&mut actual,category_info_rect(label_rect,s),pad);
+            if actual.is_positive() && decorated.is_none() {
+                cropped_labels.push((id, label, actual, visible));
+            }
             let g=row_label(p,text,&font,Color32::WHITE,actual);
             painted_label_key(&g,actual.size())
         } else {original_key.clone()};
@@ -734,6 +771,30 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     for group in by_paint.into_values() {
         if let Some((_,first))=group.first() && group.iter().any(|(_,label)|label!=first) {
             colliding.extend(group.into_iter().map(|(id,_)|id));
+        }
+    }
+    // Comparing UVs alone misses ambiguity when two different counts produce
+    // different clip widths: one row can show a little more of the same
+    // prefix without either showing any distinguishing part of its name.
+    for (index, &(id, label, rect, visible)) in cropped_labels.iter().enumerate() {
+        for &(other_id, other, other_rect, other_visible) in &cropped_labels[..index] {
+            if (colliding.contains(&id) && colliding.contains(&other_id))
+                || label.trim() == other.trim()
+            {
+                continue;
+            }
+            let prefix = shared_label_prefix(label, other);
+            if prefix.is_empty() {
+                continue;
+            }
+            let clips_prefix = |rect, visible| {
+                let g = row_label(p, prefix, &font, Color32::WHITE, rect);
+                label_needs_details(&g, rect, visible, half_pixel)
+            };
+            if clips_prefix(rect, visible) && clips_prefix(other_rect, other_visible) {
+                colliding.insert(id);
+                colliding.insert(other_id);
+            }
         }
     }
     let mut stable_ids=if colliding.is_empty(){Vec::new()}else{
@@ -1497,6 +1558,50 @@ mod tests {
 
 
     #[test]
+    fn m34x_wishlist_unequal_count_columns_keep_cropped_identifiers_independent() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(450.0, 380.0));
+        let opened = ctx.cumulative_frame_nr();
+        let prefix = "Common synthetic category name ".repeat(14);
+        let first = format!("{prefix}Unique A");
+        let second = format!("{prefix}Unique B");
+        let mut surface = Surface::default();
+        let (_, input) = input_batch(&[], false);
+        let rows = [(81, 101, false), (19, u32::MAX, false), (77, 42, false)];
+        for (index, ordered) in [rows, [rows[2], rows[1], rows[0]]].into_iter().enumerate() {
+            let mut choice = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                choice = draw_list(&mut surface, ui, screen, 1.0, opened, (index + 1) as u64,
+                    project_values(ordered).unwrap(),
+                    |id| match id { 81 => Some(first.as_str()), 19 => Some(second.as_str()),
+                        77 => Some("Unique short name"), _ => None }, &input);
+            });
+            textures.finish(&mut out);
+            assert_eq!(choice, None);
+            let row = |id| surface.visible_rows.iter()
+                .find(|(choice, _)| *choice == Choice::Category(id)).unwrap().1;
+            let text = |id, name: &str| out.shapes.iter().find(|shape|
+                row(id).contains_rect(shape.clip_rect)
+                    && matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == name));
+            let first_label = text(81, &first).unwrap();
+            let second_label = text(19, &second).unwrap();
+            assert!(first_label.clip_rect.width() > second_label.clip_rect.width());
+            assert!(matches!(&first_label.shape, egui::Shape::Text(t) if t.galley.elided));
+            assert!(matches!(&second_label.shape, egui::Shape::Text(t) if t.galley.elided));
+            assert!(text(81, "3").is_some() && text(19, "1").is_some());
+            assert!(text(81, "101").is_some() && text(19, "4294967295").is_some());
+            assert!(text(81, "i").is_some() && text(19, "i").is_some());
+            assert!(text(77, "Unique short name").is_some());
+            assert!(text(77, "2").is_none() && text(77, "i").is_none());
+            let metadata = format!("{:?}", out.platform_output.events);
+            assert!(!metadata.contains(first.as_str()) && !metadata.contains(second.as_str()));
+        }
+    }
+
+    #[test]
     fn m34p_wishlist_label_proof_detects_elision_and_real_ink_clip() {
         for (scale, font_size, prefix) in [
             (1.0, 27.0, "Synthetic long wishlist category "),
@@ -1611,7 +1716,22 @@ mod tests {
             let (_, picked, detail) = pass(&mut surface, 1, &single, &a_press, vec![], false);
             assert_eq!(picked, None);
             assert!(paints_full(&detail, &a) && !paints_full(&detail, &b));
-            for _ in 0..60 {
+            let next_line = detail.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None; };
+                (text.galley.job.text == a).then(|| text.galley.rows.iter().position(|line|
+                    line.rect().translate(text.pos.to_vec2()).bottom() > shape.clip_rect.bottom()))
+                    .flatten()
+            }).expect("the measured short viewport must hide a subsequent line");
+            let (_, picked, page) = pass(&mut surface, 1, &single, &down, vec![], false);
+            assert_eq!(picked, None);
+            assert!(page.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return false; };
+                text.galley.job.text == a && text.galley.rows.get(next_line).is_some_and(|line| {
+                    let moved = line.rect().translate(text.pos.to_vec2());
+                    shape.clip_rect.expand(1.0).contains(moved.center())
+                })
+            }), "one real Down paints the next measured line, even at large text scale");
+            for _ in 1..60 {
                 assert_eq!(pass(&mut surface, 1, &single, &down, vec![], false).1, None);
             }
             let (_, _, bottom) = pass(&mut surface, 1, &single, &[], vec![], false);
