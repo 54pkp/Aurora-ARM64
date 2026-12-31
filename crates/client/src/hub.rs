@@ -232,6 +232,7 @@ pub enum Response {
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
     FileMembership { ticket: MembershipTicket, result: Result<bool, String> },
     Activity { start: u64, result: Result<crate::feed::Feed, String> },
+    ScopedActivity { start: u64, language: String, result: Result<crate::feed::Feed, String> },
     HomeActivity { owner: SteamId, language: String, result: Result<crate::feed::Feed, String> },
     ScopedHomeActivity { ticket: HomeActivityTicket, result: Result<crate::feed::Feed, String> },
     Explore { key: String, result: Result<crate::feed::Feed, String> },
@@ -989,6 +990,10 @@ pub struct Cache {
     membership_receipts: crate::read_cache::ReadCache<MembershipTicket, Result<bool, String>, 32>,
     /// Pages of your friends' activity by their start time.
     pub activity: crate::read_cache::ReadCache<u64, Result<crate::feed::Feed, String>, 64>,
+    /// Steam language of the pages currently stored in [`Self::activity`]; `None` for legacy/unscoped demo data.
+    activity_language: Option<String>,
+    /// Active Steam language bound by the live UI consumer (readable/writable through `&State`).
+    activity_target_language: Arc<std::sync::Mutex<Option<String>>>,
     // Home reads only its exact account and language. The unscoped Community cache is not a fallback.
     home_activity: HomeActivityBook,
     // Retained only for direct synthetic/demo Response constructors.
@@ -1011,6 +1016,54 @@ impl Cache {
         self.membership_receipts.get(ticket)
     }
 
+    pub fn activity_language(&self) -> Option<String> {
+        self.activity_target_language
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .or_else(|| self.activity_language.clone())
+    }
+
+    /// Bind the active Steam language for [`Self::activity`] through `&self`
+    /// (used by UI readers that hold `&State`). Any cached pages from a
+    /// different language are immediately hidden from [`Self::activity_page`]
+    /// and evicted on the next apply, while late responses for other languages
+    /// are rejected.
+    pub fn bind_activity_language(&self, language: &str) {
+        if language.is_empty() { return; }
+        let mut target = self.activity_target_language.lock().unwrap_or_else(|p| p.into_inner());
+        if target.as_deref() != Some(language) {
+            *target = Some(language.to_owned());
+        }
+    }
+
+    /// Bind the active Steam language for [`Self::activity`] and immediately
+    /// clear any cached pages belonging to a different (or unscoped) language.
+    pub fn set_activity_language(&mut self, language: &str) {
+        if language.is_empty() { return; }
+        self.bind_activity_language(language);
+        if self.activity_language.as_deref() != Some(language) {
+            self.activity.clear();
+            self.activity_language = Some(language.to_owned());
+        }
+    }
+
+    /// Read a cached activity page only if it belongs to `language` (or if the
+    /// cache is still in unscoped legacy/demo mode with no language bound).
+    pub fn activity_page(&self, start: u64, language: &str) -> Option<&Result<crate::feed::Feed, String>> {
+        if language.is_empty() { return None; }
+        let target = self.activity_target_language.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if target.as_deref().is_some_and(|t| t != language) {
+            return None;
+        }
+        match self.activity_language.as_deref() {
+            Some(cached) if cached == language => self.activity.get(&start),
+            Some(_) => None,
+            None if target.is_none() => self.activity.get(&start),
+            None => None,
+        }
+    }
+
     // Historical community pages are a backwards chain, not an arbitrary
     // set of timestamp buckets. Only the current head's reachable cursors
     // may populate/prolong history. No timestamp is used as a post identity.
@@ -1027,6 +1080,53 @@ impl Cache {
             start = next;
         }
         chain
+    }
+
+    fn apply_activity_page_scoped(
+        &mut self,
+        start: u64,
+        language: Option<&str>,
+        result: &Result<crate::feed::Feed, String>,
+    ) {
+        let target = self.activity_target_language.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match (language, target.as_deref()) {
+            (Some(lang), Some(active)) => {
+                if lang.is_empty() || lang != active {
+                    if self.activity_language.as_deref() != Some(active) {
+                        self.activity.clear();
+                        self.activity_language = Some(active.to_owned());
+                    }
+                    return;
+                }
+                if self.activity_language.as_deref() != Some(lang) {
+                    self.activity.clear();
+                    self.activity_language = Some(lang.to_owned());
+                }
+            }
+            (Some(lang), None) => {
+                if lang.is_empty() { return; }
+                if self.activity_language.as_deref() != Some(lang) {
+                    if start != 0 {
+                        return;
+                    }
+                    self.activity.clear();
+                    self.activity_language = Some(lang.to_owned());
+                }
+            }
+            (None, Some(active)) => {
+                if self.activity_language.as_deref() != Some(active) {
+                    self.activity.clear();
+                    self.activity_language = Some(active.to_owned());
+                }
+                return;
+            }
+            (None, None) => {
+                if self.activity_language.is_some() {
+                    return;
+                }
+            }
+        }
+        self.apply_activity_page(start, result);
     }
 
     fn apply_activity_page(&mut self, start: u64, result: &Result<crate::feed::Feed, String>) {
@@ -1183,7 +1283,10 @@ impl Cache {
                 }
             }
             Response::Activity { start, result } => {
-                self.apply_activity_page(*start, result);
+                self.apply_activity_page_scoped(*start, None, result);
+            }
+            Response::ScopedActivity { start, language, result } => {
+                self.apply_activity_page_scoped(*start, Some(language.as_str()), result);
             }
             Response::HomeActivity { owner, language, result } => {
                 // Compatibility for direct synthetic/demo cache population;
@@ -1456,7 +1559,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
             if let Ok(f) = &result {
                 want_personas(&conn, f.posts.iter().map(|p| p.author).collect());
             }
-            out(Response::Activity { start, result });
+            out(Response::ScopedActivity { start, language, result });
         }
         Request::HomeActivity { .. } => {
             // Legacy constructors remain source-compatible, but an unscoped
@@ -3214,6 +3317,56 @@ fn w52_historical_activity_current_cursor_chain_retires_detached_pages() {
     cache.apply_activity_page(0, &Ok(Default::default()));
     assert_eq!(cache.activity.len(), 1);
     assert!(cache.activity.get(&0).unwrap().as_ref().unwrap().posts.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn w53_activity_cache_language_switch_clears_old_pages_and_rejects_late_old_language_responses() {
+    let page = |next, text: &str| Ok(crate::feed::Feed {
+        posts: vec![crate::feed::Post { text: text.into(), ..Default::default() }],
+        next,
+    });
+    let mut cache = Cache::default();
+    cache.apply(&Response::ScopedActivity { start: 0, language: "english".into(), result: page(100, "en-head") });
+    cache.apply(&Response::ScopedActivity { start: 100, language: "english".into(), result: page(0, "en-tail") });
+    assert_eq!(cache.activity.len(), 2);
+    assert_eq!(cache.activity_page(0, "english").unwrap().as_ref().unwrap().posts[0].text, "en-head");
+    assert_eq!(cache.activity_page(100, "english").unwrap().as_ref().unwrap().posts[0].text, "en-tail");
+    assert!(cache.activity_page(0, "schinese").is_none());
+
+    // Switching language clears old pages immediately and rejects late old-language or unscoped responses.
+    cache.set_activity_language("schinese");
+    assert!(cache.activity.is_empty());
+    assert!(cache.activity_page(0, "english").is_none());
+    cache.apply(&Response::ScopedActivity { start: 0, language: "english".into(), result: page(90, "late-en-head") });
+    cache.apply(&Response::ScopedActivity { start: 100, language: "english".into(), result: page(0, "late-en-tail") });
+    cache.apply(&Response::Activity { start: 0, result: page(50, "late-unscoped") });
+    assert!(cache.activity.is_empty());
+
+    // New-language chain populates and still enforces strictly decreasing activity_chain cursors.
+    cache.apply(&Response::ScopedActivity { start: 0, language: "schinese".into(), result: page(80, "zh-head") });
+    assert_eq!(cache.activity_page(0, "schinese").unwrap().as_ref().unwrap().posts[0].text, "zh-head");
+    // Late old-language head must not overwrite the active language.
+    cache.apply(&Response::ScopedActivity { start: 0, language: "english".into(), result: page(70, "late-en-overwrite") });
+    assert_eq!(cache.activity_page(0, "schinese").unwrap().as_ref().unwrap().posts[0].text, "zh-head");
+    // Non-decreasing cursor is rejected by activity_chain.
+    cache.apply(&Response::ScopedActivity { start: 80, language: "schinese".into(), result: page(100, "zh-bad-next") });
+    cache.apply(&Response::ScopedActivity { start: 100, language: "schinese".into(), result: page(0, "zh-stale") });
+    assert!(cache.activity_page(100, "schinese").is_none());
+    // Valid decreasing continuation is accepted.
+    cache.apply(&Response::ScopedActivity { start: 80, language: "schinese".into(), result: page(60, "zh-mid") });
+    cache.apply(&Response::ScopedActivity { start: 60, language: "schinese".into(), result: page(0, "zh-tail") });
+    assert_eq!(cache.activity.len(), 3);
+    assert_eq!(cache.activity_page(60, "schinese").unwrap().as_ref().unwrap().posts[0].text, "zh-tail");
+
+    // Binding through &self (as desktop UI does via &State) immediately hides old pages and rejects late replies.
+    cache.bind_activity_language("english");
+    assert!(cache.activity_page(0, "schinese").is_none());
+    assert!(cache.activity_page(0, "english").is_none());
+    cache.apply(&Response::ScopedActivity { start: 0, language: "schinese".into(), result: page(40, "late-zh") });
+    assert!(cache.activity.is_empty());
+    cache.apply(&Response::ScopedActivity { start: 0, language: "english".into(), result: page(0, "fresh-en") });
+    assert_eq!(cache.activity_page(0, "english").unwrap().as_ref().unwrap().posts[0].text, "fresh-en");
 }
 
 #[cfg(test)]
