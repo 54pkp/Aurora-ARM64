@@ -95,6 +95,14 @@ fn crop_error_message(err: crop::CropError) -> &'static str {
     }
 }
 
+// A review's independent-frame proof must originate in an actual visible
+// preview, not the modal's invisible sizing or a discarded paint pass.
+fn observe_crop_review_presentation(shown: &mut Option<u64>, frame: u64, painted: bool, discard: bool) {
+    if discard { return; }
+    if !painted { *shown = None; }
+    else if shown.is_none() { *shown = Some(frame); }
+}
+
 fn full_crop_rect((width, height): (u32, u32)) -> crop::CropRect {
     crop::CropRect { x: 0, y: 0, width, height }
 }
@@ -1788,9 +1796,6 @@ impl Extension for Screenshots {
                         let review_rect = review.rect();
                         let reviewed_frame = review.reviewed_frame();
                         let first_shown = shown_frame.is_none();
-                        let confirm_ready = input_pass
-                            && frame_nr > reviewed_frame
-                            && shown_frame.is_some_and(|seen| frame_nr > seen);
                         ui.horizontal_wrapped(|ui| {
                             w::pill(ui, &format!("{}×{} px", review_dims.0, review_dims.1), t.accent, t.raised);
                             ui.label(w::text(format!("({}, {})", review_rect.x, review_rect.y), 12.0, t.text_dim));
@@ -1799,14 +1804,19 @@ impl Extension for Screenshots {
                         let review_h = (height - 88.0).clamp(110.0, 360.0);
                         let (stage, _) = ui.allocate_exact_size(vec2(width, review_h), Sense::hover());
                         ui.painter().rect_filled(stage, CornerRadius::same(4), t.raised);
-                        if let Some(dst) = fit_crop_canvas(stage, review_dims) {
+                        let review_painted = if let Some(dst) = fit_crop_canvas(stage, review_dims) {
                             ui.painter().image(
                                 preview_tex.id(),
                                 dst,
                                 Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
-                        }
+                            ui.is_visible() && ui.is_enabled() && dst.intersect(ui.clip_rect()).is_positive()
+                        } else { false };
+                        let confirm_ready = input_pass
+                            && review_painted
+                            && frame_nr > reviewed_frame
+                            && shown_frame.is_some_and(|seen| frame_nr > seen);
                         ui.add_space(8.0);
                         ui.push_id(("shot-crop-review-actions", crop_ticket, reviewed_frame), |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -1833,8 +1843,8 @@ impl Extension for Screenshots {
                                 }
                             });
                         });
-                        if first_shown && !ui.ctx().will_discard() {
-                            *shown_frame = Some(frame_nr);
+                        observe_crop_review_presentation(shown_frame, frame_nr, review_painted, ui.ctx().will_discard());
+                        if first_shown && shown_frame.is_some() {
                             ui.ctx().request_repaint();
                         }
                     }
@@ -2479,6 +2489,27 @@ mod screenshot_scope_tests {
     }
 
     #[test]
+    fn m34y_crop_review_presentation_never_uses_hidden_or_discarded_frames() {
+        let mut shown = None;
+        observe_crop_review_presentation(&mut shown, 10, true, true);
+        assert_eq!(shown, None);
+        observe_crop_review_presentation(&mut shown, 10, false, false);
+        assert_eq!(shown, None);
+        observe_crop_review_presentation(&mut shown, 11, true, false);
+        assert_eq!(shown, Some(11));
+        assert!(!shown.is_some_and(|seen| 11 > seen), "first visible frame cannot authorize itself");
+        observe_crop_review_presentation(&mut shown, 12, true, false);
+        assert_eq!(shown, Some(11), "independent visible frame preserves the real first presentation");
+        observe_crop_review_presentation(&mut shown, 13, false, true);
+        assert_eq!(shown, Some(11), "discarded layout is not an observation");
+        observe_crop_review_presentation(&mut shown, 13, false, false);
+        assert_eq!(shown, None, "actual invisible review retires the presentation");
+        observe_crop_review_presentation(&mut shown, 14, true, false);
+        assert_eq!(shown, Some(14));
+        assert!(!shown.is_some_and(|seen| 14 > seen), "return needs a new independent frame");
+    }
+
+    #[test]
     fn w53_m29yu_desktop_crop_entry_hidden_and_rejected_for_shared_or_undecoded_viewer() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
@@ -2498,6 +2529,15 @@ mod screenshot_scope_tests {
             let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             assert!(gallery.can_begin_crop_copy(&ext_ctx));
         }
+        // egui Area's first sizing paint is invisible; run the actual neutral
+        // lightbox layout before asserting that the decoded button is painted.
+        let mut sizing_out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut sizing_out);
+        assert!(gallery.viewer.is_some() && gallery.crop_ui.is_none());
         let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
             let mut actions = Vec::new();
             let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -2750,10 +2790,34 @@ mod screenshot_scope_tests {
         );
         assert!(blocked_actions.is_empty());
 
-        // Independent subsequent frame: clicking Save cropped copy executes confirm_crop_copy.
+        // egui hit-tests the preceding widget registry; the first shown
+        // frame had a DISABLED Save. Repaint the now-enabled real control
+        // neutrally before sending the new independent contact.
         let ticket_before_save = gallery.crop_ticket;
+        let mut ready_actions = Vec::new();
+        let mut ready_out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut ready_actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut ready_out);
+        assert!(ready_actions.is_empty());
+        let ready_pos = find_painted_text_center(&ready_out.shapes, &save_button_label)
+            .expect("independently enabled Save must be painted");
+        let mut stale_actions = Vec::new();
+        let mut stale_out = ctx.run_ui(test_focused_input(screen, 1.0, release(ready_pos)), |ui| {
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut stale_actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut stale_out);
+        assert!(stale_actions.is_empty());
+        assert!(matches!(gallery.crop_ui, Some(CropUi::Reviewing { .. })));
+        assert_eq!(gallery.crop_ticket, ticket_before_save);
+        let ready_pos = find_painted_text_center(&stale_out.shapes, &save_button_label)
+            .expect("stale release must leave the actual review button intact");
+
+        // Independent subsequent press and release on the current registration.
         let mut save_actions = Vec::new();
-        for events in [press(save_pos), release(save_pos)] {
+        for events in [press(ready_pos), release(ready_pos)] {
             let mut out = ctx.run_ui(test_focused_input(screen, 1.0, events), |ui| {
                 let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut save_actions);
                 gallery.page("screenshots", ui, &mut ext_ctx);
@@ -2796,6 +2860,18 @@ mod screenshot_scope_tests {
         fn texture_rect(shape: &egui::Shape, id: egui::TextureId) -> Option<Rect> {
             match shape {
                 egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id) => Some(r.rect),
+                // Painter::image in the pinned epaint produces a real mesh
+                // quad, not necessarily a Rect brush. Verify the actual
+                // texture match, valid full source UV coverage and bounds.
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => {
+                    assert!(mesh.is_valid() && !mesh.indices.is_empty() && !mesh.vertices.is_empty());
+                    let mut uv = Rect::NOTHING;
+                    for v in &mesh.vertices { uv.extend_with(v.uv); }
+                    assert_eq!(uv, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)));
+                    let bounds = mesh.calc_bounds();
+                    assert!(bounds.is_finite() && bounds.is_positive());
+                    Some(bounds)
+                }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| texture_rect(shape, id)),
                 _ => None,
             }
@@ -2842,6 +2918,13 @@ mod screenshot_scope_tests {
                             let painted = output.shapes.iter().find_map(|shape| {
                                 texture_rect(&shape.shape, source_tex.id()).map(|r| (r, r.intersect(shape.clip_rect)))
                             });
+                            let source = cache.image(source_tex.id()).expect("rendered source pixels resident");
+                            assert_eq!(source.size, [raw.width() as usize, raw.height() as usize]);
+                            for (x, y) in [(0,0),(raw.width()-1,0),(0,raw.height()-1),(raw.width()-1,raw.height()-1)] {
+                                let src = raw.get_pixel(x,y).0;
+                                assert_eq!(source.pixels[(y * raw.width() + x) as usize],
+                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
+                            }
                             let image = cache.image(preview_tex.id()).expect("production preview pixels resident");
                             assert_eq!(image.size, [rect.width as usize, rect.height as usize]);
                             for (x,y) in [(0,0),(rect.width-1,0),(0,rect.height-1),(rect.width-1,rect.height-1)] {
