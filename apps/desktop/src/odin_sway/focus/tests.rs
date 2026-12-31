@@ -3067,3 +3067,605 @@ fn m29d_qam_close_reopen_titleless_stacking_rejects_half_screen_and_titlebar_and
     assert!(watch.launcher_focused);
     assert_eq!(watch.last_focused, Some(View { id: 7, pid: APP }));
 }
+
+#[test]
+fn m31r_managed_focus_output_whitelist_matches_physical_and_headless_policy() {
+    for physical in [
+        "DSI-1", "eDP-1", "DP-1", "DP-2", "DP-1.1", "HDMI-A-1", "HDMI-A-2", "DVI-D-1", "VGA-1",
+    ] {
+        assert!(is_managed_physical_output(physical), "{physical}");
+        assert!(is_managed_focus_output(physical), "{physical}");
+    }
+    assert!(!is_managed_physical_output("HEADLESS-1"));
+    assert!(is_managed_focus_output("HEADLESS-1"));
+
+    let overlong = format!("DP-{}", "1".repeat(126));
+    assert_eq!(overlong.len(), 129);
+    for rejected in [
+        "",
+        "WL-1",
+        "WL-2",
+        "X11-1",
+        "HEADLESS-2",
+        "VIRTUAL-1",
+        "UNKNOWN-1",
+        "__i3",
+        "DSI-",
+        "DP-",
+        "HDMI-",
+        "DP-.",
+        "DP--1",
+        "dp-1",
+        "DP-1;exit",
+        "DP-1 ",
+        "DP-1\n",
+        overlong.as_str(),
+    ] {
+        assert!(!is_managed_physical_output(rejected), "{rejected:?}");
+        assert!(!is_managed_focus_output(rejected), "{rejected:?}");
+    }
+}
+
+#[test]
+fn m31r_external_output_presentation_promotes_and_rejects_wl_foreign_and_cross_output() {
+    const HOME: View = View { id: 7, pid: APP };
+    const LAUNCHER_WIN: View = View { id: 217, pid: 201 };
+    const FOREIGN: View = View { id: 900, pid: 901 };
+    let now = Instant::now();
+    let generation = std::cell::Cell::new(44_u64);
+    let identify = |pid: u32| match pid {
+        201 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", generation.get())),
+        901 => Some(Process::test_game("app.slice/app-aurora-game99-57.scope", 901)),
+        _ => None,
+    };
+    let ev = |change: &str, node: &Value| json!({"change": change, "container": node});
+
+    let make_home = |w: u32, h: u32, fs: u8, focused: bool| {
+        json!({
+            "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": "SteamInRust", "focused": focused, "visible": true,
+            "fullscreen_mode": fs, "rect": {"x": 0, "y": 0, "width": w, "height": h}
+        })
+    };
+    let make_game = |shell: &str, kind: &str, w: u32, h: u32| {
+        let mut node = json!({
+            "id": MAIN.id, "pid": MAIN.pid, "type": kind, "shell": shell,
+            "focused": false, "visible": false, "fullscreen_mode": 0,
+            "rect": {"x": 0, "y": 0, "width": w, "height": h},
+            "geometry": {"width": w, "height": h}
+        });
+        if shell == "xwayland" {
+            node["window"] = json!(0x460001_u32);
+            node["window_properties"] = json!({
+                "class": "steam_app_42", "window_type": "normal", "transient_for": null
+            });
+        } else {
+            node["app_id"] = json!("steam_app_42");
+        }
+        node
+    };
+    let wrap_root = |output: &str, w: u32, h: u32, nodes: Vec<Value>, floats: Vec<Value>| {
+        json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output", "name": output, "active": true, "current_workspace": "1",
+                "rect": {"x": 0, "y": 0, "width": w, "height": h},
+                "nodes": [{
+                    "type": "workspace", "id": 4, "name": "1", "output": output,
+                    "layout": "stacked", "visible": true,
+                    "rect": {"x": 0, "y": 0, "width": w, "height": h},
+                    "nodes": nodes, "floating_nodes": floats
+                }]
+            }]
+        })
+    };
+
+    for (output, (w, h)) in [
+        ("DP-1", (1920, 1080)),
+        ("DP-1", (2560, 1440)),
+        ("DP-1", (3840, 2160)),
+        ("HDMI-A-1", (1920, 1080)),
+        ("HDMI-A-1", (2560, 1440)),
+        ("HDMI-A-1", (3840, 2160)),
+    ] {
+        for (shell, kind) in [("xdg_shell", "con"), ("xwayland", "floating_con")] {
+            let mut watch = Watch::new(APP, &identify);
+            let home = make_home(w, h, 1, true);
+            assert_eq!(watch.event(&ev("focus", &home), now), None);
+
+            let game = make_game(shell, kind, w, h);
+            let why = watch
+                .event(&ev("new", &game), now)
+                .expect("owned game on external output must emit promote reason");
+            assert_eq!(why, Reason::PromoteGameFullscreen { game: MAIN });
+
+            let scene = if kind == "con" {
+                wrap_root(output, w, h, vec![home.clone(), game.clone()], vec![])
+            } else {
+                wrap_root(output, w, h, vec![home.clone()], vec![game.clone()])
+            };
+            let plan = watch
+                .presentation(&scene, why)
+                .unwrap_or_else(|| panic!("presentation should succeed on {output} {w}x{h} ({shell}/{kind})"));
+            assert_eq!(plan.home, Some(HOME));
+            assert!(plan.lower_home);
+            assert!(plan.lower_siblings.is_empty());
+            assert_eq!(plan.target, MAIN);
+            assert_eq!(watch.select(&scene, why, now), Some(MAIN));
+        }
+
+        // Small floating setup launcher still reveals (not fullscreens) on external outputs.
+        let mut reveal_watch = Watch::new(APP, &identify);
+        let home = make_home(w, h, 1, true);
+        assert_eq!(reveal_watch.event(&ev("focus", &home), now), None);
+        let small = json!({
+            "id": LAUNCHER_WIN.id, "pid": LAUNCHER_WIN.pid, "type": "floating_con",
+            "floating": "user_on", "shell": "xdg_shell", "app_id": "FEX",
+            "focused": false, "visible": false, "fullscreen_mode": 0,
+            "rect": {"x": 120, "y": 120, "width": 344, "height": 372},
+            "geometry": {"width": 344, "height": 372}
+        });
+        let reveal = reveal_watch
+            .event(&ev("new", &small), now)
+            .expect("small floating launcher should emit reveal reason");
+        assert_eq!(reveal, Reason::RevealGameWindow { game: LAUNCHER_WIN });
+        let reveal_scene = wrap_root(output, w, h, vec![home], vec![small]);
+        let plan = reveal_watch
+            .presentation(&reveal_scene, reveal)
+            .expect("reveal on external output");
+        assert_eq!(plan.target, LAUNCHER_WIN);
+        assert!(plan.lower_home);
+    }
+
+    // Reject WL-1 / X11-1 / unknown / empty outputs, foreign co-residents,
+    // recycled PID generation, and cross-output focus ownership.
+    let mut watch = Watch::new(APP, &identify);
+    let home = make_home(2560, 1440, 1, true);
+    let game = make_game("xdg_shell", "con", 2560, 1440);
+    assert_eq!(watch.event(&ev("focus", &home), now), None);
+    let why = watch.event(&ev("new", &game), now).unwrap();
+
+    for bad_out in ["WL-1", "X11-1", "HEADLESS-2", "UNKNOWN-1", ""] {
+        let bad_scene = wrap_root(bad_out, 2560, 1440, vec![home.clone(), game.clone()], vec![]);
+        assert_eq!(watch.presentation(&bad_scene, why), None, "{bad_out:?}");
+    }
+
+    let foreign_scoped = json!({
+        "id": FOREIGN.id, "pid": FOREIGN.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": "steam_app_99", "focused": false, "visible": false, "fullscreen_mode": 0,
+        "rect": {"x": 0, "y": 0, "width": 2560, "height": 1440}
+    });
+    let foreign_unowned = json!({
+        "id": 902, "pid": 999, "type": "con", "shell": "xdg_shell",
+        "app_id": "foreign-app", "focused": false, "visible": false, "fullscreen_mode": 0,
+        "rect": {"x": 0, "y": 0, "width": 2560, "height": 1440}
+    });
+    for foreign in [foreign_scoped, foreign_unowned] {
+        let scene = wrap_root("DP-1", 2560, 1440, vec![home.clone(), game.clone(), foreign], vec![]);
+        assert_eq!(watch.presentation(&scene, why), None);
+    }
+
+    // Cross-output focus on DSI-1 must veto promoting an unfocused game on DP-1.
+    let dual_output = json!({
+        "type": "root",
+        "nodes": [
+            {
+                "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                "nodes": [{
+                    "type": "workspace", "id": 3, "name": "1", "output": "DSI-1",
+                    "layout": "stacked", "visible": true,
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [make_home(1920, 1080, 1, true)], "floating_nodes": []
+                }]
+            },
+            {
+                "type": "output", "name": "DP-1", "active": true, "current_workspace": "2",
+                "rect": {"x": 1920, "y": 0, "width": 2560, "height": 1440},
+                "nodes": [{
+                    "type": "workspace", "id": 4, "name": "2", "output": "DP-1",
+                    "layout": "stacked", "visible": true,
+                    "rect": {"x": 1920, "y": 0, "width": 2560, "height": 1440},
+                    "nodes": [game.clone()], "floating_nodes": []
+                }]
+            }
+        ]
+    });
+    assert_eq!(watch.presentation(&dual_output, why), None);
+
+    // Recycled PID generation must fail closed even on DP-1.
+    let valid_dp = wrap_root("DP-1", 2560, 1440, vec![home, game], vec![]);
+    assert!(watch.presentation(&valid_dp, why).is_some());
+    let mut unplugged = valid_dp.clone();
+    unplugged["nodes"][0]["active"] = json!(false);
+    assert_eq!(watch.presentation(&unplugged, why), None);
+    generation.set(45);
+    assert_eq!(watch.presentation(&valid_dp, why), None);
+}
+
+#[test]
+fn m31r_external_output_late_presentation_promotes_native_wayland_and_rejects_wl_or_foreign() {
+    const HOME: View = View { id: 7, pid: APP };
+    let now = Instant::now();
+    let ev = |change: &str, node: &Value| json!({"change": change, "container": node});
+
+    let make_scene = |output: &str, w: u32, h: u32, home: &Value, game: &Value, extra: Option<Value>| {
+        let mut nodes = vec![home.clone(), game.clone()];
+        if let Some(node) = extra {
+            nodes.push(node);
+        }
+        json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output", "name": output, "active": true, "current_workspace": "1",
+                "rect": {"x": 0, "y": 0, "width": w, "height": h},
+                "nodes": [{
+                    "id": 4, "type": "workspace", "name": "1", "output": output,
+                    "layout": "stacked", "visible": true,
+                    "rect": {"x": 0, "y": 0, "width": w, "height": h},
+                    "nodes": nodes, "floating_nodes": []
+                }]
+            }]
+        })
+    };
+
+    for (output, (w, h)) in [
+        ("DP-1", (1920, 1080)),
+        ("DP-1", (2560, 1440)),
+        ("DP-1", (3840, 2160)),
+        ("HDMI-A-1", (1920, 1080)),
+        ("HDMI-A-1", (2560, 1440)),
+        ("HDMI-A-1", (3840, 2160)),
+    ] {
+        let owned = std::cell::Cell::new(false);
+        let mut watch = Watch::new(APP, |pid| {
+            (owned.get() && pid == MAIN.pid)
+                .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", u64::from(pid)))
+        });
+        watch.enable_late_native(|pid, launcher| {
+            (launcher == APP && pid == MAIN.pid).then_some(u64::from(pid))
+        });
+
+        let home = json!({
+            "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": "SteamInRust", "fullscreen_mode": 1, "focused": true, "visible": true,
+            "rect": {"x": 0, "y": 0, "width": w, "height": h}
+        });
+        let early = json!({
+            "id": MAIN.id, "pid": MAIN.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": null, "fullscreen_mode": 0, "focused": false, "visible": false,
+            "rect": {"width": 1, "height": 1}
+        });
+
+        assert_eq!(watch.event(&ev("focus", &home), now), None);
+        let new_ev = ev("new", &early);
+        watch.reserve_late_native(&new_ev, now);
+        assert_eq!(watch.late_native_target(), Some(MAIN));
+        assert_eq!(watch.event(&new_ev, now), None);
+
+        // Before cgroup/label/geometry arrive, poll waits cleanly on the external output.
+        let early_scene = make_scene(output, w, h, &home, &early, None);
+        assert!(
+            matches!(watch.poll_late_native(&early_scene, now), late::Poll::Wait),
+            "expected Wait before ownership settles on {output} {w}x{h}"
+        );
+
+        // Once cgroup, Steam app_id, and full geometry settle, late_presentation promotes.
+        owned.set(true);
+        let mut mature = early.clone();
+        mature["app_id"] = json!("steam_app_42");
+        mature["rect"] = json!({"x": 0, "y": 0, "width": w, "height": h});
+        let mature_scene = make_scene(output, w, h, &home, &mature, None);
+        let late::Poll::Ready(reason) = watch.poll_late_native(&mature_scene, now) else {
+            panic!("expected late native birth to mature on {output} {w}x{h}");
+        };
+        assert_eq!(reason, Reason::PromoteGameFullscreen { game: MAIN });
+        let plan = watch
+            .late_presentation(&mature_scene, reason, now)
+            .unwrap_or_else(|| panic!("late_presentation should succeed on {output} {w}x{h}"));
+        assert_eq!(plan.home, Some(HOME));
+        assert!(plan.lower_home);
+        assert!(plan.lower_siblings.is_empty());
+        assert_eq!(plan.target, MAIN);
+        watch.consume(reason);
+    }
+
+    // Reject WL-1 / X11-1 / unknown / empty outputs, foreign scopes, and foreign co-residents.
+    let home = json!({
+        "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": "SteamInRust", "fullscreen_mode": 1, "focused": true, "visible": true,
+        "rect": {"x": 0, "y": 0, "width": 2560, "height": 1440}
+    });
+    let early = json!({
+        "id": MAIN.id, "pid": MAIN.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": null, "fullscreen_mode": 0, "focused": false, "visible": false,
+        "rect": {"width": 1, "height": 1}
+    });
+    let mut mature = early.clone();
+    mature["app_id"] = json!("steam_app_42");
+    mature["rect"] = json!({"x": 0, "y": 0, "width": 2560, "height": 1440});
+
+    for bad_out in ["WL-1", "X11-1", "HEADLESS-2", "UNKNOWN-1", ""] {
+        let mut watch = Watch::new(APP, |pid| {
+            (pid == MAIN.pid)
+                .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", u64::from(pid)))
+        });
+        watch.enable_late_native(|pid, launcher| {
+            (launcher == APP && pid == MAIN.pid).then_some(u64::from(pid))
+        });
+        assert_eq!(watch.event(&ev("focus", &home), now), None);
+        watch.reserve_late_native(&ev("new", &early), now);
+        assert_eq!(watch.late_native_target(), Some(MAIN));
+        let bad_scene = make_scene(bad_out, 2560, 1440, &home, &mature, None);
+        assert!(
+            matches!(watch.poll_late_native(&bad_scene, now), late::Poll::Stop),
+            "late poll must reject output {bad_out:?}"
+        );
+        assert_eq!(
+            watch.late_presentation(&bad_scene, Reason::PromoteGameFullscreen { game: MAIN }, now),
+            None,
+            "late_presentation must reject output {bad_out:?}"
+        );
+    }
+
+    // Foreign process scope (game99 vs steam_app_42) on DP-1 is rejected.
+    let mut foreign_scope_watch = Watch::new(APP, |pid| {
+        (pid == MAIN.pid)
+            .then(|| Process::test_game("app.slice/app-aurora-game99-57.scope", u64::from(pid)))
+    });
+    foreign_scope_watch.enable_late_native(|pid, launcher| {
+        (launcher == APP && pid == MAIN.pid).then_some(u64::from(pid))
+    });
+    assert_eq!(foreign_scope_watch.event(&ev("focus", &home), now), None);
+    foreign_scope_watch.reserve_late_native(&ev("new", &early), now);
+    let dp_scene = make_scene("DP-1", 2560, 1440, &home, &mature, None);
+    assert!(matches!(foreign_scope_watch.poll_late_native(&dp_scene, now), late::Poll::Stop));
+    assert_eq!(
+        foreign_scope_watch.late_presentation(&dp_scene, Reason::PromoteGameFullscreen { game: MAIN }, now),
+        None
+    );
+
+    // Foreign co-resident window on DP-1 is rejected.
+    let mut coresident_watch = Watch::new(APP, |pid| {
+        (pid == MAIN.pid)
+            .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", u64::from(pid)))
+    });
+    coresident_watch.enable_late_native(|pid, launcher| {
+        (launcher == APP && pid == MAIN.pid).then_some(u64::from(pid))
+    });
+    assert_eq!(coresident_watch.event(&ev("focus", &home), now), None);
+    coresident_watch.reserve_late_native(&ev("new", &early), now);
+    let foreign_win = json!({
+        "id": 900, "pid": 901, "type": "con", "shell": "xdg_shell",
+        "app_id": "foreign-app", "fullscreen_mode": 0, "focused": false, "visible": false,
+        "rect": {"x": 0, "y": 0, "width": 2560, "height": 1440}
+    });
+    let with_foreign = make_scene("DP-1", 2560, 1440, &home, &mature, Some(foreign_win));
+    assert!(matches!(coresident_watch.poll_late_native(&with_foreign, now), late::Poll::Stop));
+    assert_eq!(
+        coresident_watch.late_presentation(&with_foreign, Reason::PromoteGameFullscreen { game: MAIN }, now),
+        None
+    );
+
+    // Late presentation also rejects an already-matured reservation if the scene switches to WL-1.
+    let mut moved_watch = Watch::new(APP, |pid| {
+        (pid == MAIN.pid)
+            .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", u64::from(pid)))
+    });
+    moved_watch.enable_late_native(|pid, launcher| {
+        (launcher == APP && pid == MAIN.pid).then_some(u64::from(pid))
+    });
+    assert_eq!(moved_watch.event(&ev("focus", &home), now), None);
+    moved_watch.reserve_late_native(&ev("new", &early), now);
+    let late::Poll::Ready(reason) = moved_watch.poll_late_native(&dp_scene, now) else {
+        panic!("expected DP-1 late birth to mature");
+    };
+    let wl_scene = make_scene("WL-1", 2560, 1440, &home, &mature, None);
+    assert_eq!(moved_watch.late_presentation(&wl_scene, reason, now), None);
+    assert_eq!(moved_watch.late_presentation(&dp_scene, reason, now).unwrap().target, MAIN);
+}
+
+#[test]
+fn m31r_select_refocus_game_recovers_on_external_outputs_720p_internal_and_portrait() {
+    const HOME: View = View { id: 7, pid: APP };
+    let now = Instant::now();
+    let generation = std::cell::Cell::new(MAIN.pid as u64);
+    let identify = |pid: u32| {
+        (pid == MAIN.pid)
+            .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", generation.get()))
+    };
+
+    let make_refocus_tree =
+        |output: &str, active: bool, ws_rect: &Value, shell: &str, kind: &str, game_wh: (u32, u32), fs: u8, extra: Option<Value>| {
+            let home = json!({
+                "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": false, "visible": true, "fullscreen_mode": 0
+            });
+            let mut game = json!({
+                "id": MAIN.id, "pid": MAIN.pid, "type": kind, "shell": shell,
+                "focused": true, "visible": true, "fullscreen_mode": fs,
+                "rect": {"x": 0, "y": 0, "width": game_wh.0, "height": game_wh.1},
+                "geometry": {"width": game_wh.0, "height": game_wh.1}
+            });
+            if shell == "xwayland" {
+                game["window"] = json!(0x460001_u32);
+                game["window_properties"] = json!({
+                    "class": "steam_app_42", "instance": "steam_app_42",
+                    "transient_for": null, "window_role": "", "window_type": "normal"
+                });
+            } else {
+                game["app_id"] = json!("steam_app_42");
+            }
+            let (mut nodes, floats) = if kind == "floating_con" {
+                (vec![home], vec![game])
+            } else {
+                (vec![home, game], vec![])
+            };
+            if let Some(node) = extra {
+                nodes.push(node);
+            }
+            json!({
+                "type": "root",
+                "nodes": [{
+                    "type": "output", "name": output, "active": active, "current_workspace": "1",
+                    "rect": ws_rect,
+                    "nodes": [{
+                        "id": 4, "type": "workspace", "name": "1", "output": output,
+                        "layout": "splith", "visible": true,
+                        "rect": ws_rect,
+                        "nodes": nodes, "floating_nodes": floats
+                    }]
+                }]
+            })
+        };
+
+    let mut watch = Watch::new(APP, &identify);
+    assert_eq!(watch.event(&event("new", MAIN, 0), now), None);
+    assert_eq!(watch.event(&event("fullscreen_mode", MAIN, 1), now), None);
+    assert_eq!(watch.event(&event("focus", HOME, 0), now), None);
+    assert_eq!(watch.event(&event("fullscreen_mode", MAIN, 0), now), None);
+    let why = watch.event(&event("focus", MAIN, 0), now).expect("expected RefocusGame");
+    assert_eq!(why, Reason::RefocusGame { game: MAIN });
+
+    // External outputs (1080p/1440p/4K/720p & 150% scaled), internal 1280x720,
+    // and portrait 1080x1920 all recover fullscreen cleanly.
+    for (output, (ws_w, ws_h), game_wh, shell, kind) in [
+        ("DP-1", (1920, 1080), (960, 1080), "xdg_shell", "con"),
+        ("DP-1", (1280, 720), (640, 720), "xwayland", "con"),
+        ("DP-1", (2560, 1440), (1280, 1440), "xdg_shell", "con"),
+        ("DP-1", (3840, 2160), (1920, 2160), "xwayland", "con"),
+        ("HDMI-A-1", (1920, 1080), (960, 1080), "xwayland", "con"),
+        ("HDMI-A-1", (2560, 1440), (1280, 1440), "xdg_shell", "con"),
+        ("HDMI-A-1", (3840, 2160), (1920, 2160), "xdg_shell", "con"),
+        ("eDP-1", (1920, 1080), (960, 1080), "xdg_shell", "con"),
+        ("HEADLESS-1", (1920, 1080), (960, 1080), "xdg_shell", "con"),
+        ("DSI-1", (1280, 720), (640, 720), "xdg_shell", "con"),
+        ("DSI-1", (1280, 720), (1280, 720), "xwayland", "floating_con"),
+        ("DSI-1", (1080, 1920), (540, 1920), "xdg_shell", "con"),
+        ("DSI-1", (1080, 1920), (1080, 960), "xwayland", "con"),
+        ("DP-1", (1080, 1920), (540, 1920), "xdg_shell", "con"),
+    ] {
+        let ws_rect = json!({"x": 0, "y": 0, "width": ws_w, "height": ws_h});
+        let tiled = make_refocus_tree(output, true, &ws_rect, shell, kind, game_wh, 0, None);
+        assert_eq!(
+            watch.select(&tiled, why, now),
+            Some(MAIN),
+            "refocus must succeed on {output} {ws_w}x{ws_h} ({shell}/{kind})"
+        );
+        let confirmed = make_refocus_tree(output, true, &ws_rect, shell, kind, (ws_w, ws_h), 1, None);
+        assert!(
+            watch.refocus_confirmed(&confirmed, MAIN),
+            "refocus_confirmed must succeed on {output} {ws_w}x{ws_h}"
+        );
+    }
+
+    // The compositor reports logical rectangles (3840x2160 at 1.5x gives
+    // 2560x1440). Reuse the same Watch while the dock output replaces DSI.
+    for workspace in ["Games", "\u{6e38}\u{620f}"] {
+        let rect = json!({"x": 1280, "y": 0, "width": 2560, "height": 1440});
+        let mut dock = make_refocus_tree("HDMI-A-1", true, &rect, "xdg_shell", "con", (1280, 1440), 0, None);
+        let output = &mut dock["nodes"][0];
+        output["current_mode"] = json!({"width": 3840, "height": 2160});
+        output["scale"] = json!(1.5);
+        output["current_workspace"] = json!(workspace);
+        output["nodes"][0]["name"] = json!(workspace);
+        output["nodes"][0]["nodes"][1]["rect"]["x"] = json!(1280);
+        assert_eq!(watch.select(&dock, why, now), Some(MAIN), "{workspace}");
+
+        // A stale copy at the old connector is not authority to select either
+        // window. Once it disappears, the same transition may proceed.
+        let old = make_refocus_tree("DSI-1", false, &rect, "xdg_shell", "con", (1280, 1440), 0, None);
+        dock["nodes"].as_array_mut().unwrap().push(old["nodes"][0].clone());
+        assert_eq!(watch.select(&dock, why, now), None, "{workspace}");
+        dock["nodes"][1]["nodes"] = json!([]);
+        assert_eq!(watch.select(&dock, why, now), Some(MAIN), "{workspace}");
+    }
+
+    // Disallowed outputs still reject refocus.
+    let qhd = json!({"x": 0, "y": 0, "width": 2560, "height": 1440});
+    for bad_out in ["WL-1", "X11-1", "HEADLESS-2", "UNKNOWN-1", ""] {
+        let bad = make_refocus_tree(bad_out, true, &qhd, "xdg_shell", "con", (1280, 1440), 0, None);
+        assert_eq!(watch.select(&bad, why, now), None, "{bad_out:?}");
+    }
+
+    // Missing or non-positive workspace rect rejects refocus.
+    for bad_rect in [
+        Value::Null,
+        json!({"width": 0, "height": 1080}),
+        json!({"width": 1920, "height": 0}),
+    ] {
+        let bad = make_refocus_tree("DP-1", true, &bad_rect, "xdg_shell", "con", (960, 1080), 0, None);
+        assert_eq!(watch.select(&bad, why, now), None);
+    }
+
+    // Inactive output rejects refocus.
+    let inactive = make_refocus_tree("DP-1", false, &qhd, "xdg_shell", "con", (1280, 1440), 0, None);
+    assert_eq!(watch.select(&inactive, why, now), None);
+
+    // Foreign co-resident process on DP-1 rejects refocus.
+    let foreign = json!({
+        "id": 900, "pid": 901, "type": "con", "shell": "xdg_shell",
+        "app_id": "foreign-app", "focused": false, "visible": true, "fullscreen_mode": 0,
+        "rect": {"x": 0, "y": 0, "width": 800, "height": 600}
+    });
+    let with_foreign = make_refocus_tree("DP-1", true, &qhd, "xdg_shell", "con", (1280, 1440), 0, Some(foreign));
+    assert_eq!(watch.select(&with_foreign, why, now), None);
+
+    // Multi-output tree where DSI-1 holds focus rejects refocusing DP-1.
+    let cross_output = json!({
+        "type": "root",
+        "nodes": [
+            {
+                "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                "nodes": [{
+                    "id": 3, "type": "workspace", "name": "1", "output": "DSI-1",
+                    "layout": "splith", "visible": true,
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": [{
+                        "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "focused": true, "visible": true, "fullscreen_mode": 0
+                    }],
+                    "floating_nodes": []
+                }]
+            },
+            {
+                "type": "output", "name": "DP-1", "active": true, "current_workspace": "2",
+                "rect": {"x": 1920, "y": 0, "width": 2560, "height": 1440},
+                "nodes": [{
+                    "id": 4, "type": "workspace", "name": "2", "output": "DP-1",
+                    "layout": "splith", "visible": true,
+                    "rect": {"x": 1920, "y": 0, "width": 2560, "height": 1440},
+                    "nodes": [{
+                        "id": MAIN.id, "pid": MAIN.pid, "type": "con", "shell": "xdg_shell",
+                        "app_id": "steam_app_42", "focused": false, "visible": true, "fullscreen_mode": 0,
+                        "rect": {"x": 1920, "y": 0, "width": 1280, "height": 1440},
+                        "geometry": {"width": 1280, "height": 1440}
+                    }],
+                    "floating_nodes": []
+                }]
+            }
+        ]
+    });
+    assert_eq!(watch.select(&cross_output, why, now), None);
+
+    // Recycled PID generation rejects refocus even on DP-1.
+    let ok_dp = make_refocus_tree("DP-1", true, &qhd, "xdg_shell", "con", (1280, 1440), 0, None);
+    assert_eq!(watch.select(&ok_dp, why, now), Some(MAIN));
+    generation.set(MAIN.pid as u64 + 1);
+    assert_eq!(watch.select(&ok_dp, why, now), None);
+
+    // Reason::Console keeps its strict DSI-1/HEADLESS-1 + 1920x1080 guard unchanged.
+    let (console_watch, console_why) = pair(process, now);
+    assert_eq!(console_watch.select(&tree(), console_why, now), Some(MAIN));
+    for (pointer, value) in [
+        ("/output", json!("DP-1")),
+        ("/output", json!("HDMI-A-1")),
+        ("/rect/width", json!(1280)),
+        ("/rect/height", json!(720)),
+    ] {
+        let mut t = tree();
+        *t.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(console_watch.select(&t, console_why, now), None, "{pointer}");
+    }
+}

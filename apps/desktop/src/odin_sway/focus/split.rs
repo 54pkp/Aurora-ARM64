@@ -53,7 +53,13 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
             }
         });
         let ws = target_ws?;
-        if duplicate || !matches!(ws["output"].as_str(), Some("DSI-1" | "HEADLESS-1")) {
+        // During hot-unplug a stale focused leaf can briefly remain under an
+        // explicitly inactive output. It cannot authorize a new promotion.
+        if duplicate || !ws["output"].as_str().is_some_and(super::is_managed_focus_output)
+            || all_workspaces(root).into_iter().any(|(output, owner)| {
+                std::ptr::eq(owner, ws) && output["active"] == false
+            })
+        {
             return None;
         }
         let mut home = None;
