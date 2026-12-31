@@ -4941,6 +4941,8 @@ fn m34f_steam_input_legacy_mirrors_keep_unrelated_settings_and_distinct_defaults
 
 #[derive(Default)]
 pub struct Library {
+    #[cfg(test)]
+    offline_updates_fresh: bool,
     // A missing entry in a valid snapshot inherits On. A failed decode is
     // not an empty snapshot and cannot authorize a Properties write.
     overlay_source_invalid: bool,
@@ -5576,12 +5578,7 @@ impl Extension for Library {
                 self.collections_saving = false;
                 self.collections_retry = None;
                 self.bump_collections_rev();
-                self.send_cloud_settings(ctx);
-                if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
-                    ctx.send(Command::LoadSteamCollections);
-                }
-                // Account-wide play history, for "Recent games".
-                ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
+                self.send_login_setup(ctx, steam_id);
             }
             client::Event::LoggedOut { .. } => {
                 self.collections_loaded = false;
@@ -6140,6 +6137,70 @@ impl Library {
             }
             _ => {}
         }
+    }
+
+    // Exactly the original LoggedIn tail. Both callers use the actual send
+    // sites; neither a synthetic login event nor a hand-built setup queue
+    // is necessary for the detached Updates fixture.
+    fn send_login_setup(&mut self, ctx: &Ctx, steam_id: &SteamId) {
+        self.send_cloud_settings(ctx);
+        if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
+            ctx.send(Command::LoadSteamCollections);
+        }
+        // Account-wide play history, for "Recent games".
+        ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
+    }
+
+    /// Only this constructor mints a once-only seed. Ordinary or previously
+    /// used libraries are never converted into detached fixture libraries.
+    #[cfg(test)]
+    pub(crate) fn for_offline_updates(flags: super::settings::SharedFlags) -> Self {
+        let gate = flags.lock().is_ok_and(|f| f.auto_updates);
+        Self {
+            offline_updates_fresh: true,
+            default_auto_updates: super::settings::inherited_update_default(gate, None),
+            tile: 160.0, flags: Some(flags), ..Self::default()
+        }
+    }
+
+    /// Opaque in-memory value only: no directory is opened or required.
+    #[cfg(test)]
+    pub(crate) const OFFLINE_UPDATES_ROOT: &'static str = "m39o-offline-updates";
+
+    /// Called at the old fixture's Library login setup position, after it
+    /// has populated its synthetic one-game catalogue. Install the returned
+    /// client on the host; then registry.load stays at its original call site.
+    /// No caller-supplied Client/transport can receive these commands.
+    #[cfg(test)]
+    pub(crate) fn bind_offline_updates(
+        &mut self, state: &client::State, local: &local::LocalState, login: u64,
+    ) -> Option<(client::Client, tokio::sync::mpsc::UnboundedReceiver<Command>)> {
+        const APP: AppId = 900_038_381;
+        if !self.offline_updates_fresh || self.account.is_some() || !self.games.is_empty()
+            || self.default_update_revision != 0 || self.auto_update_revision != 0
+            || self.collections_rev != 0 || self.branch_store_dir.is_some()
+            || state.phase != client::state::Phase::LoggedIn || !state.online()
+            || state.steam_id != 42 || state.account != "properties-fixture"
+            || login != 1 || state.launch_epoch != 1
+            || !state.apps.as_ref().is_some_and(|apps| apps.len() == 1 && apps.get(&APP)
+                .is_some_and(|app| app.app_id == APP && app.kind == "game"
+                    && app.name == "Synthetic update target"))
+            || local.steam_root != std::path::Path::new(Self::OFFLINE_UPDATES_ROOT)
+            || !local.accounts.is_empty() || !local.libraries.is_empty()
+            || !local.games.is_empty() || !local.installations.is_empty()
+        {
+            return None;
+        }
+        self.offline_updates_fresh = false;
+        self.account = Some(state.steam_id);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let ctx = Ctx::new(state, local, &theme, 1.0, &client, &mut registry, &mut actions);
+        self.send_login_setup(&ctx, &state.steam_id);
+        Some((client, rx))
     }
 
     /// Tell the client where Steam's `userdata` is and which games have
@@ -13980,6 +14041,147 @@ impl<'a> DesktopFamilyCopies<'a> {
             return format!("{status} · {}", t!("{member} is currently playing this game.", member = person));
         }
         status.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod m39o_offline_updates_seed_tests {
+    use super::*;
+
+    const APP: AppId = 900_038_381;
+    fn identity() -> client::State {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 42;
+        state.account = "properties-fixture".into();
+        state.launch_epoch = 1;
+        state.apps = Some([(APP, model::OwnedApp {
+            app_id: APP, kind: "game".into(), name: "Synthetic update target".into(),
+            ..Default::default()
+        })].into_iter().collect());
+        state
+    }
+
+    fn blank_local() -> local::LocalState {
+        local::LocalState { steam_root: Library::OFFLINE_UPDATES_ROOT.into(), ..Default::default() }
+    }
+
+    fn blank_library(cloud: bool) -> Library {
+        let flags = Arc::new(Mutex::new(super::super::settings::AppFlags {
+            cloud, auto_updates: true, ..Default::default()
+        }));
+        Library::for_offline_updates(flags)
+    }
+
+    fn assert_setup(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+        local: &local::LocalState, owner: SteamId, cloud: bool, collections: bool) {
+        assert!(matches!(rx.try_recv(), Ok(Command::CloudPreferences {
+            account, steam_root, enabled, disabled,
+        }) if account == owner && steam_root.as_deref() == Some(local.steam_root.as_path())
+            && enabled == cloud && disabled.is_empty()));
+        if collections {
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadSteamCollections)));
+        }
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadPlayerGames { steam_id, language })
+            if steam_id == owner && language == i18n::language().steam_name()));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn m39o_offline_updates_real_setup_order_once_and_owner_policy_read() {
+        let state = identity();
+        let local = blank_local();
+        let mut lib = blank_library(true);
+        let (_live_sender, mut rx) = lib.bind_offline_updates(&state, &local, 1).unwrap();
+        assert_setup(&mut rx, &local, 42, true, true);
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP), Some(0));
+        assert_eq!(lib.game_auto_update_review(&state, 41, APP), None);
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP + 1), None);
+        // Same per-game values as the original registry.load, but this
+        // narrow test exercises only its memory projection and real readers.
+        let saved = Saved { games: [(APP, GameSettings { auto_update: 1,
+            background: 2, ..Default::default() })].into_iter().collect(), ..Default::default() };
+        lib.restore_update_preferences(&saved, true);
+        lib.games = saved.games;
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP), Some(1));
+        let snapshot = lib.game_manage_snapshot(APP);
+        assert_eq!((snapshot.auto_update, snapshot.background), (1, 2));
+        assert!(lib.global_update_default_review().automatic);
+        assert_eq!(lib.global_update_default_review().revision, 1);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn m39o_offline_updates_refuses_empty_stale_switched_or_reused_seed() {
+        let mut state = identity();
+        let mut local = blank_local();
+        let mut lib = blank_library(false);
+        assert!(lib.bind_offline_updates(&state, &local, 0).is_none());
+        assert!(lib.bind_offline_updates(&state, &local, 2).is_none());
+        state.launch_epoch = 2;
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.launch_epoch = 1;
+        state.steam_id = 0;
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.steam_id = 43;
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.steam_id = 42;
+        state.account.clear();
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.account = "demo".into();
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.account = "properties-fixture".into();
+        state.link = client::Link::Offline;
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.link = client::Link::Online;
+        let apps = state.apps.take();
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        state.apps = apps;
+        local.steam_root = "wrong-synthetic-root".into();
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        local.steam_root = Library::OFFLINE_UPDATES_ROOT.into();
+        local.libraries.push("unrelated-synthetic-library".into());
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        local.libraries.clear();
+        local.accounts.push(model::LocalAccount { steam_id: 43, account_name: "other-fixture".into(),
+            persona_name: String::new(), most_recent: false, last_login: None });
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        local.accounts.clear();
+        assert_eq!(lib.account, None);
+        assert!(lib.offline_updates_fresh);
+        assert!(Library::default().bind_offline_updates(&state, &local, 1).is_none());
+        lib.set_game_auto_update(APP, 1);
+        assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
+        assert_eq!(lib.account, None);
+    }
+
+    #[test]
+    fn m39o_offline_updates_shared_reads_keep_original_platform_gate() {
+        // Pure Custom queue, never a worker. Probe the original branch
+        // independently of the stricter admission on bind_offline_updates.
+        let mut state = identity();
+        let local = blank_local();
+        let theme = Theme::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut reg = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut lib = blank_library(false);
+        for (owner, online, account) in [(42, true, "properties-fixture"),
+            (0, true, "properties-fixture"), (42, false, "properties-fixture"), (42, true, "demo")] {
+            state.steam_id = owner;
+            state.link = if online { client::Link::Online } else { client::Link::Offline };
+            state.account = account.into();
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut reg, &mut actions);
+            lib.send_login_setup(&ctx, &owner);
+            let real_online_owner = owner != 0 && online && account != "demo";
+            assert_setup(&mut rx, &local, owner, false,
+                if real_online_owner { true } else { !client::STANDALONE_ARM });
+        }
+        assert!(actions.is_empty());
     }
 }
 
