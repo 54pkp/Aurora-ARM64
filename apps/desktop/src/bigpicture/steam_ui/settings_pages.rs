@@ -5261,6 +5261,204 @@ mod row_renderer {
         }
     }
 
+    fn ordinary_controller_mixed_label(
+        p: &egui::Painter, label: &str, font: egui::FontId, ink: Color32, width: f32, scale: f32,
+    ) -> (f32, f32, std::sync::Arc<egui::Galley>) {
+        let inset = steam_skin_settings::settings_field_inset(width, scale);
+        let icon = (32.0 * scale).min((width - 2.0 * inset).max(0.0) * 0.33);
+        let room = (width - 2.0 * inset - icon).max(1.0);
+        (inset, icon, layout_wrapped(p, label, font, ink, room, usize::MAX))
+    }
+
+    #[derive(Clone, Copy)]
+    struct ControllerMixedPresentation {
+        domain: Id,
+        face: notifications::ControllerMixedFace,
+        rect: Rect,
+        clip: Rect,
+        frame: u64,
+        focused: bool,
+    }
+
+    // The ordinary mixed card is a button-shaped, explicitly named action,
+    // not the generic unscoped Button path and not an unchecked toggle. Keep a
+    // witnessed locked focus as a navigation source only (no hit registration).
+    #[allow(clippy::too_many_arguments)]
+    fn controller_mixed_notice_hit(
+        ui: &Ui, focus: &mut Focus, body: &dropdowns::W21BodyInput,
+        id: Id, rect: Rect, clip: Rect, scales: (f32, f32),
+        read: Option<(Id, notifications::ControllerMixedFace)>,
+    ) -> (bool, Option<Hit>, dropdowns::W21BodyActivation) {
+        use dropdowns::W21BodyActivation as Activation;
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let clip = clip.intersect(body.clip).intersect(ui.clip_rect());
+        let receipt_id = id.with(("w53-mixed-controller-presentation", ctx.viewport_id()));
+        let prior = ctx.data(|d| d.get_temp::<ControllerMixedPresentation>(receipt_id));
+        let read = read.map(|(domain, face)| (domain.with((scales.0.to_bits(), scales.1.to_bits(),
+            ctx.pixels_per_point().to_bits(), i18n::language().steam_name())), face));
+        let presented = body.active && ui.is_enabled() && ui.is_visible()
+            && crate::bigpicture::handoff::focused(ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let live = presented && !body.scrolling;
+        let editable = presented && read.is_some_and(|(_, face)| face.enabled);
+        let continuous = |p: ControllerMixedPresentation, domain| {
+            p.domain == domain && p.frame.checked_add(1) == Some(frame)
+                && p.rect == rect && p.clip == clip
+        };
+        let retain = live && !editable && focus.current == Some(id)
+            && read.is_some_and(|(domain, _)| prior.is_some_and(|p| p.focused && continuous(p, domain)));
+        if retain { focus.take_press(); }
+        let hit = if editable {
+            Some(body.focus_item(focus, ui, id, rect, clip))
+        } else if retain {
+            Some(body.focus_item(focus, ui, id, rect, Rect::NOTHING))
+        } else { None };
+        let current = read.filter(|_| live && clip.contains_rect(rect));
+        let stamp = current.map(|(domain, face)| ControllerMixedPresentation {
+            domain, face, rect, clip, frame, focused: hit.as_ref().is_some_and(|h| h.focused),
+        });
+        if let Some(stamp) = stamp {
+            ctx.data_mut(|d| d.insert_temp(receipt_id, stamp));
+        } else {
+            ctx.data_mut(|d| d.remove::<ControllerMixedPresentation>(receipt_id));
+        }
+        let scope = current.filter(|(_, face)| face.enabled).map(|(domain, face)|
+            Id::unique(("w53-mixed-controller-contact", domain, face)));
+        let previously_presented = current.is_some_and(|(domain, face)|
+            prior.is_some_and(|p| continuous(p, domain) && p.face == face));
+        let empty = Hit { focused: false, activated: false, response: None, glow: 0.0 };
+        // Even with no hot zone, visit the production lease with active=false
+        // during an interruption so a press cannot revive after an ABA.
+        let activation = if !editable || !previously_presented || body.direction.is_some() {
+            let inactive = dropdowns::W21BodyInput {
+                native: true, active: false, scrolling: body.scrolling,
+                direction: body.direction, clip, reveal: std::cell::Cell::new(None),
+            };
+            inactive.activate_scoped(ui, id, &empty, rect, None, clip, None);
+            Activation::None
+        } else {
+            let activation = body.activate_scoped(ui, id, hit.as_ref().unwrap_or(&empty),
+                rect, None, clip, scope);
+            match activation {
+                Activation::Pointer if scope.is_some() => Activation::Pointer,
+                Activation::Confirm if prior.is_some_and(|p| p.focused) => Activation::Confirm,
+                _ => Activation::None,
+            }
+        };
+        (editable, hit, activation)
+    }
+
+    #[test]
+    fn w53_mixed_controller_ordinary_contact_keeps_both_bits_and_retires_old_press() {
+        use crate::bigpicture::system::notif_rules::{
+            NotificationCategory::{ControllerConnected, ControllerDisconnected},
+            NotificationPolicy, PresentationChannel::{Popup, Sound, WhilePlaying},
+        };
+        use dropdowns::W21BodyActivation as Activation;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5, 2.0] {
+                    // All three columns in the genuine narrow fallback, plus
+                    // the real wide matrix's independent While playing card.
+                    for (width, paired, index) in [(90., false, 0), (90., false, 1),
+                        (90., false, 2), (900., true, 2)]
+                    {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let clip = Rect::from_min_size(pos2(0., 0.), vec2(1200., 1400.));
+                        let rect = Rect::from_min_size(pos2(25., 35.), vec2(width, 900.));
+                        let id = Id::unique(("bp-set-row", NOTIFICATIONS,
+                            notifications::NOTIFICATION_PAIR_KEYS[1][index]));
+                        let channel = [Popup, Sound, WhilePlaying][index];
+                        let point = rect.center();
+                        assert_eq!(settings_paint::notification_matrix_geometry(rect, scale).is_some(), paired);
+                        let edge = |pressed| egui::Event::PointerButton { pos: point, pressed,
+                            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                        let mut focus = Focus::default();
+                        focus.current = Some(id);
+                        let mut receipts = Vec::new();
+                        let mut step = |events: Vec<egui::Event>, press, reverse, master, readable,
+                            active, visit: u64, text_scale: f32| {
+                            let mut policy = NotificationPolicy::default();
+                            policy.play_popup_sounds = master;
+                            let pair = if reverse { [false, true] } else { [true, false] };
+                            for (category, on) in [ControllerConnected, ControllerDisconnected].into_iter().zip(pair) {
+                                if policy.cell_value(category, channel) != Some(on) {
+                                    assert!(policy.toggle_cell(category, channel));
+                                }
+                            }
+                            assert_eq!(policy.controller_connection_cell(channel), pair);
+                            let before = policy.clone();
+                            let (label, face) = notifications::ordinary_controller_mixed_fixture(
+                                &policy, readable, paired, notifications::ControllerMixedColumn::ALL[index]);
+                            assert_eq!(face.bits, pair);
+                            assert_eq!(face.enabled, readable && (master || channel != Sound));
+                            assert!(label.contains(t!("Controller connected")) && label.contains(t!("Controller disconnected")));
+                            assert!(label.contains(t!("On")) && label.contains(t!("Off")));
+                            if !readable { assert!(label.contains(t!("Notifications unavailable"))); }
+                            else if channel == Sound && !master {
+                                assert!(label.contains(t!("Enable the notification sound setting above first.")));
+                            }
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                focused: true, screen_rect: Some(clip), events, ..Default::default()
+                            }, |ui| {
+                                focus.begin(ui, None, press);
+                                let body = dropdowns::W21BodyInput { native: true, active, scrolling: false,
+                                    direction: None, clip, reveal: std::cell::Cell::new(None) };
+                                let (_, _, galley) = ordinary_controller_mixed_label(
+                                    ui.painter(), &label, w::font(16. * text_scale), Color32::WHITE, width, scale);
+                                assert!(galley.size().x.is_finite() && galley.size().y < rect.height());
+                                let (enabled, hit, activation) = controller_mixed_notice_hit(
+                                    ui, &mut focus, &body, id, rect, clip, (scale, text_scale),
+                                    Some((Id::unique(("synthetic-live-owner", visit)), face)));
+                                assert_eq!(enabled, active && face.enabled);
+                                if !enabled {
+                                    assert!(hit.as_ref().is_none_or(|h| h.response.is_none() && !h.activated));
+                                }
+                                if activation != Activation::None { receipts.push(activation); }
+                                focus.end(&[id], id);
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(policy, before, "rendering never writes the real policy");
+                        };
+                        step(vec![], false, false, true, true, true, 7, scale);
+                        step(vec![egui::Event::PointerMoved(point), edge(true)], false, false,
+                            true, true, true, 7, scale);
+                        // A different live pair with the exact same hit box,
+                        // then the old bits return before release (ABA).
+                        step(vec![], false, true, true, true, true, 7, scale);
+                        step(vec![], false, false, true, true, true, 7, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 7, scale);
+                        step(vec![edge(true)], false, false, true, true, true, 7, scale);
+                        step(vec![], false, false, true, false, true, 7, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 7, scale);
+                        if channel == Sound {
+                            step(vec![edge(true)], false, false, true, true, true, 7, scale);
+                            step(vec![edge(false)], false, false, false, true, true, 7, scale);
+                            step(vec![], true, false, false, true, true, 7, scale);
+                        }
+                        step(vec![], false, false, true, true, true, 7, scale);
+                        step(vec![edge(true)], false, false, true, true, true, 7, scale);
+                        step(vec![], false, false, true, true, false, 7, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 7, scale);
+                        step(vec![edge(true)], false, false, true, true, true, 7, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 8, scale);
+                        step(vec![edge(true)], false, false, true, true, true, 8, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 8, scale + 0.25);
+                        step(vec![], false, false, true, true, true, 8, scale);
+                        step(vec![edge(true)], false, false, true, true, true, 8, scale);
+                        step(vec![edge(false)], false, false, true, true, true, 8, scale);
+                        step(vec![], true, false, true, true, true, 8, scale);
+                        step(vec![], false, false, true, true, true, 8, scale);
+                        assert!(receipts == [Activation::Pointer, Activation::Confirm],
+                            "only the independent new touch and A receive original scoped actions");
+                    }
+                }
+            });
+        }
+    }
+
     impl SettingsRowPass {
         pub(in crate::bigpicture::settings) fn render(
             self, bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, list_rows: Vec<Row>,
@@ -7365,6 +7563,58 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section == NOTIFICATIONS
+                            && let Some(mixed) = notifications::ControllerMixedColumn::from_key(&key)
+                        {
+                            let read = notifications::ordinary_controller_mixed_face(bp, f, child.ctx(), mixed);
+                            let ink = if read.is_some_and(|(_, face)| face.enabled) {
+                                steam_skin_settings::COLOR_SETTING_LABEL
+                            } else {
+                                steam_skin_settings::COLOR_SETTING_SECONDARY
+                            };
+                            let (inset, icon_slot, galley) = ordinary_controller_mixed_label(
+                                &q, &label, field_label_font.clone(), ink, width, row_scale);
+                            let r = column.next(&mut y, field_height(galley.size().y, 0.0, false), row_gap);
+                            let id = Id::unique(("bp-set-row", section, key.as_str()));
+                            let (editable, hit, activation) = controller_mixed_notice_hit(
+                                &child, &mut bp.focus, body_input, id, r, row_clip, (row_scale, text), read);
+                            let focused = hit.as_ref().is_some_and(|h| h.focused);
+                            if hit.is_some() {
+                                let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                                if focused {
+                                    bp.settings.last_row_index = Some(rendered_rows.len());
+                                    reveal = Some(bounds);
+                                }
+                                if editable { first_row.get_or_insert(bounds); }
+                                rendered_rows.push(bounds);
+                            }
+                            if editable { paint::qa_record_control(&q, r.intersect(row_clip), &label); }
+                            if child.is_visible() {
+                                let visible = r.intersect(row_clip).intersect(q.clip_rect());
+                                crate::shell::protect_visible_form_field(child.ctx(), Some(visible), None);
+                                if focused && editable && !skin_overlay {
+                                    crate::shell::protect_visible_settings_target(child.ctx(), visible);
+                                }
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q, r, focused, row_scale);
+                            let p = q.with_clip_rect(r.intersect(row_clip));
+                            let ink = if focused && editable { SpPalette::HIGH_EMPHASIS } else { ink };
+                            if icon_slot > 0.0 {
+                                p.text(pos2(r.left() + inset + icon_slot * 0.35, r.center().y),
+                                    Align2::CENTER_CENTER, icon, w::font((20.0 * row_scale).min(icon_slot)), ink);
+                            }
+                            let text = pos2(r.left() + inset + icon_slot, r.center().y - galley.size().y * 0.5);
+                            p.add(egui::Shape::galley_with_override_text_color(text, galley, ink));
+                            if let Some(response) = hit.as_ref().and_then(|h| h.response.as_ref()) {
+                                response.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button, editable, &label));
+                            }
+                            if activation != Activation::None && picked.is_none() {
+                                route_settings_action(&mut picked, f.actions, true, None, act);
+                                body_input.confirm(child.ctx(), activation);
+                            }
+                            continue;
+                        }
                         if section == CLOUD_READOUT && cloud_readout::is_presented_check_key(&key) {
                             // Independent cloud check/retry: one full semantic
                             // row, unlimited wrapped feedback, one actual action.

@@ -668,6 +668,73 @@ fn controller_connection_title() -> String {
     format!("{} / {}", t!("Controller connected"), t!("Controller disconnected"))
 }
 
+// Only the three connect-side keys can carry an ordinary mixed action. The
+// typed face comes from the exact production observation that built its Act;
+// no icon, formatted label or cached account-matrix data grants authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ControllerMixedColumn { Popup, Sound, WhilePlaying }
+
+impl ControllerMixedColumn {
+    pub(super) const ALL: [Self; 3] = [Self::Popup, Self::Sound, Self::WhilePlaying];
+
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|column| column.key() == key)
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        NOTIFICATION_PAIR_KEYS[1][self as usize]
+    }
+
+    fn channel(self) -> Channel {
+        match self {
+            Self::Popup => Channel::Popup,
+            Self::Sound => Channel::Sound,
+            Self::WhilePlaying => Channel::WhilePlaying,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ControllerMixedFace {
+    pub(super) bits: [bool; 2],
+    pub(super) readable: bool,
+    pub(super) enabled: bool,
+}
+
+impl ControllerMixedFace {
+    pub(super) fn observed(policy: &notif_rules::NotificationPolicy, readable: bool,
+        channel: Channel) -> Option<Self>
+    {
+        let bits = policy.controller_connection_cell(channel);
+        (bits[0] != bits[1]).then(|| Self {
+            bits, readable,
+            enabled: readable && channel_disabled_note(policy, EventCategory::ControllerConnected, channel).is_none(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ControllerMixedPaintRead {
+    gesture: NotifGesture,
+    faces: [Option<ControllerMixedFace>; 3],
+}
+
+fn controller_mixed_read_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w53-mixed-controller-exact-read", ctx.viewport_id()))
+}
+
+pub(super) fn ordinary_controller_mixed_face(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    column: ControllerMixedColumn) -> Option<(Id, ControllerMixedFace)>
+{
+    let key = controller_mixed_read_key(ctx);
+    let read = ctx.data(|d| d.get_temp::<ControllerMixedPaintRead>(key))?;
+    if !read.gesture.permits(bp, f, ctx) { return None; }
+    let s = read.gesture.scope;
+    let domain = Id::unique(("w53-mixed-controller-scope", s.owner, s.login_epoch, s.logged_in,
+        s.online, s.visit, s.entered_at, s.in_game, read.gesture.viewport, column));
+    Some((domain, read.faces[column as usize]?))
+}
+
 fn controller_connection_cell(
     policy: &notif_rules::NotificationPolicy,
     observation: Option<&notif_rules::PolicyObservation>,
@@ -686,7 +753,7 @@ fn controller_connection_cell(
     let observed = observation.cloned();
     let apply = act(move |bp, f, ctx| {
         if let Some(reason) = disabled {
-            f.actions.push(Action::Toast(reason.into()));
+            if connected == disconnected { f.actions.push(Action::Toast(reason.into())); }
             return;
         }
         f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
@@ -1182,6 +1249,23 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     output.extend(rows[start + block_len..].iter_mut().map(|r| Ordinary(r.take().unwrap())));
     debug_assert!(rows.into_iter().all(|r| r.is_none()));
     (output, true)
+}
+
+#[cfg(test)]
+pub(super) fn ordinary_controller_mixed_fixture(policy: &notif_rules::NotificationPolicy,
+    readable: bool, paired: bool, column: ControllerMixedColumn) -> (String, ControllerMixedFace)
+{
+    let channel = column.channel();
+    let (rows, paired_result) = notification_matrix_layout(local_notification_event_rows_observed(
+        policy, None, readable, DownloadPlayingPopupReason::PolicyApplies, true), paired);
+    assert_eq!(paired_result, paired);
+    let face = ControllerMixedFace::observed(policy, readable, channel).expect("actual mixed readback");
+    let label = rows.into_iter().find_map(|row| match row {
+        NotificationLayoutRow::Ordinary(Row::Button { key, label, .. })
+            if ControllerMixedColumn::from_key(&key) == Some(column) => Some(label),
+        _ => None,
+    }).expect("the actual ordinary consumer, not a paired cell");
+    (label, face)
 }
 
 /// Move each original typed email Act at most once, with its own confirmation
@@ -2085,6 +2169,8 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     if !launcher { rows.append(&mut supplemental); }
     let download_playing_reason = download_playing_popup_reason(policy, flags.do_not_disturb,
         flags.toast_notifications, download_scanout_unreachable);
+    let mixed_faces = ControllerMixedColumn::ALL
+        .map(|column| ControllerMixedFace::observed(policy, observation.is_some(), column.channel()));
     rows.extend(local_notification_event_rows_observed(policy, observation.as_ref(),
         observation.is_some(), download_playing_reason, launcher));
     if launcher {
@@ -2130,6 +2216,12 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
         });
     }
     bind_notif_gestures(&mut rows, (!retired_picker).then_some(gesture));
+    let key = controller_mixed_read_key(ctx);
+    if launcher && !retired_picker {
+        ctx.data_mut(|data| data.insert_temp(key, ControllerMixedPaintRead { gesture, faces: mixed_faces }));
+    } else {
+        ctx.data_mut(|data| data.remove::<ControllerMixedPaintRead>(key));
+    }
     // No configuration edit or notification business is involved.
     register_notification_reader_description(ctx,&rows,bp.focus.current,launcher);
     rows
