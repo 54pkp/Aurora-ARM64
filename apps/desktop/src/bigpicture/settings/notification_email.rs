@@ -119,7 +119,12 @@ impl From<&State> for ReadFace {
 }
 
 #[derive(Clone)]
-struct Plan { stamp: Stamp, rows: Vec<(&'static str, Face)>, read: Option<ReadFace> }
+struct Plan {
+    stamp: Stamp,
+    rows: Vec<(&'static str, Face)>,
+    read: Option<ReadFace>,
+    passive_failure: Option<Error>,
+}
 #[derive(Clone, Copy, PartialEq)]
 struct HitProof { key: &'static str, face: Face, rect: egui::Rect }
 #[derive(Clone)]
@@ -157,6 +162,121 @@ fn bookmark_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-bookmar
 fn arm_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-arm", ctx.viewport_id())) }
 fn landing_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-landing", ctx.viewport_id())) }
 fn row_id(key: &str) -> Id { Id::unique(("bp-set-row", NOTIFICATIONS, key)) }
+
+/// A passive failure can reveal the existing read-only Retry control, not
+/// create another command or grant. It is anchored to the old fully painted,
+/// enabled row and the same uninterrupted account visit.
+#[derive(Clone, Copy)]
+struct PassiveRetry {
+    scope: Scope,
+    row: OptionRow,
+    frame: u64,
+    origin_verified: bool,
+}
+
+fn passive_retry_key(ctx: &egui::Context) -> Id {
+    Id::new(("w53-email-passive-retry", ctx.viewport_id()))
+}
+
+fn passive_failure_plan(ctx: &egui::Context, stamp: Stamp) -> Option<Plan> {
+    let id = plan_key(ctx);
+    ctx.data(|d| d.get_temp::<Plan>(id)).filter(|p|
+        p.stamp == stamp && p.read == Some(ReadFace::Unavailable)
+            && p.passive_failure.is_some() && p.rows.contains(&(RETRY, Face::Retry)))
+}
+
+fn passive_row_failed(plan: &Plan, row: OptionRow) -> bool {
+    plan.rows.contains(&(row.key, Face::Toggle { value: None, enabled: false }))
+}
+
+/// Exact passive failure display, never includes the prior confirmed value.
+pub(in crate::bigpicture::settings) fn passive_matrix_reason(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, key: &str,
+) -> Option<&'static str> {
+    let stamp = scope_for(bp, f, ctx)?;
+    let plan = passive_failure_plan(ctx, stamp)?;
+    passive_reason_for_plan(&plan, key)
+}
+
+fn passive_reason_for_plan(plan: &Plan, key: &str) -> Option<&'static str> {
+    let row = OPTIONS.into_iter().find(|row| row.key == key)?;
+    if plan.read != Some(ReadFace::Unavailable) || !passive_row_failed(plan, row) { return None; }
+    plan.passive_failure.map(error_text)
+}
+
+fn prepare_passive_retry(ctx: &egui::Context, stamp: Stamp, current: Option<Id>, deliberate: bool, allow_new: bool) {
+    let key = passive_retry_key(ctx);
+    let row = passive_failure_plan(ctx, stamp).filter(|_| !deliberate).and_then(|plan|
+        OPTIONS.into_iter().find(|row| current == Some(row_id(row.key)) && passive_row_failed(&plan, *row)));
+    let book = book_key(ctx);
+    ctx.data_mut(|d| {
+        let prior = d.get_temp::<PassiveRetry>(key);
+        d.remove::<PassiveRetry>(key);
+        let Some(row) = row else { return; };
+        if let Some(attempt) = prior.filter(|p| p.scope == stamp.scope && p.row.key == row.key
+            && (p.frame == stamp.frame || p.frame.checked_add(1) == Some(stamp.frame))) {
+            d.insert_temp(key, PassiveRetry { frame: stamp.frame, ..attempt });
+            return;
+        }
+        // Only the previous complete physical row gives an origin. Do not
+        // infer an origin from a bookmark, planned label or partial cell.
+        // Automatic reveal may continue its already admitted witness, but
+        // cannot start a new one while body geometry is moving.
+        if !allow_new { return; }
+        let valid = d.get_temp::<PaintBook>(book).and_then(|b| b.prior).is_some_and(|p|
+            p.stamp.scope == stamp.scope && p.stamp.frame.checked_add(1) == Some(stamp.frame)
+            && p.hits.iter().any(|hit| hit.key == row.key && row_is_enabled(Some(*hit))));
+        if valid {
+            d.insert_temp(key, PassiveRetry { scope: stamp.scope, row, frame: stamp.frame, origin_verified: false });
+        }
+    });
+}
+
+fn passive_retry_landing(
+    ctx: &egui::Context, stamp: Stamp, current: Option<Id>, deliberate: bool,
+) -> Option<ReentryAnchor> {
+    let key = passive_retry_key(ctx);
+    let pending = ctx.data_mut(|d| {
+        let pending = d.get_temp::<PassiveRetry>(key);
+        d.remove::<PassiveRetry>(key);
+        pending
+    })?;
+    let plan = passive_failure_plan(ctx, stamp)?;
+    if deliberate || pending.scope != stamp.scope || pending.frame != stamp.frame
+        || current != Some(row_id(pending.row.key)) || !passive_row_failed(&plan, pending.row)
+    { return None; }
+    // On the transition frame also require a complete actual disabled row.
+    if !pending.origin_verified && !current_hit(ctx, stamp, pending.row.key).is_some_and(|hit|
+        hit.face == (Face::Toggle { value: None, enabled: false }))
+    { return None; }
+    if current_hit(ctx, stamp, RETRY).is_some_and(|hit| hit.face == Face::Retry) {
+        Some(ReentryAnchor::Focus(row_id(RETRY)))
+    } else {
+        ctx.data_mut(|d| d.insert_temp(key, PassiveRetry { origin_verified: true, ..pending }));
+        Some(ReentryAnchor::Reveal(row_id(RETRY)))
+    }
+}
+
+/// Finish only after the real body paint. Reveal can scroll to the real
+/// Retry bounds, but cannot activate; the eventual focus still needs the
+/// exact fully painted button and fresh deliberate A/touch under W21.
+pub(in crate::bigpicture::settings) fn finish_passive_retry(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, deliberate: bool,
+) -> Option<ReentryAnchor> {
+    let key = passive_retry_key(ctx);
+    if ctx.will_discard() {
+        ctx.data_mut(|d| d.remove::<PassiveRetry>(key));
+        return None;
+    }
+    if ctx.current_pass_index() != 0 { return None; }
+    let Some(stamp) = scope_for(bp, f, ctx) else {
+        ctx.data_mut(|d| d.remove::<PassiveRetry>(key));
+        return None;
+    };
+    let anchor = passive_retry_landing(ctx, stamp, bp.focus.current, deliberate)?;
+    if matches!(anchor, ReentryAnchor::Focus(_)) { focus_row(bp, RETRY); }
+    Some(anchor)
+}
 
 impl ReentryBookmark {
     fn returns_to(self, scope: Scope) -> bool {
@@ -320,9 +440,9 @@ fn current_handle(ctx: &egui::Context) -> Option<Handle> {
     ctx.data(|d| d.get_temp::<Handle>(key))
 }
 fn retire(ctx: &egui::Context) {
-    let (key,return_id) = (handle_key(ctx),return_key(ctx));
+    let (key,return_id,passive) = (handle_key(ctx),return_key(ctx),passive_retry_key(ctx));
     let handle = current_handle(ctx);
-    ctx.data_mut(|d| {d.remove::<Handle>(key);d.remove::<FocusReturn>(return_id);});
+    ctx.data_mut(|d| {d.remove::<Handle>(key);d.remove::<FocusReturn>(return_id);d.remove::<PassiveRetry>(passive);});
     // Explicitly drop the unique watch even if Back still has a weak handle.
     if let Some(handle) = handle { if let Ok(mut slot) = handle.try_lock() { drop(slot.take()); } }
 }
@@ -523,9 +643,21 @@ fn focus_row(bp: &mut BigPicture, key: &str) {
 }
 /// Pending cells are not focus targets. Return to the original enabled
 /// cell or to the explicit read-only retry, but never steal a later focus.
-pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context) {
+pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context, scrolling:bool) {
     let id=return_key(ctx);
-    let Some(intent)=ctx.data(|d|d.get_temp::<FocusReturn>(id)) else{return;};
+    let intent=ctx.data(|d|d.get_temp::<FocusReturn>(id));
+    if intent.is_none() && !ctx.will_discard() && ctx.current_pass_index()==0 {
+        let current = bp.focus.current;
+        let deliberate = bp.focus.last_dir.is_some() || bp.focus.moved
+            || current.is_some_and(|id| bp.focus.controller_press_on(id))
+            || f.stick_scroll != 0.0 || f.lt || f.rt || f.lb || f.rb || f.start || f.x || f.y
+            || ctx.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
+                || i.pointer.primary_released() || i.smooth_scroll_delta != egui::Vec2::ZERO);
+        if let Some(stamp) = scope_for(bp, f, ctx) {
+            prepare_passive_retry(ctx, stamp, current, deliberate, !scrolling);
+        }
+    }
+    let Some(intent)=intent else{return;};
     if intent.after == ReturnAfter::Reopen { return; }
     let Some(stamp)=scope_for(bp,f,ctx).filter(|stamp|return_owned(intent,*stamp,bp.focus.current)) else{
         ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
@@ -690,6 +822,17 @@ impl View {
         self.review.is_none() && self.pending.is_none() && matches!(self.read(state), State::Unavailable(_))
     }
 
+    // Only the already-admitted explicit Retry Act calls this. The passive
+    // focus/reveal path cannot open a watch and never creates a SET.
+    fn restart_read(&mut self, open: impl FnOnce() -> Option<EmailOptionsWatch>) -> Option<OptionRow> {
+        drop(self.watch.take());
+        self.confirmed = None;
+        self.failed = None;
+        self.notice = None;
+        self.watch = open();
+        self.recovery_row
+    }
+
     fn observe_display(&mut self, stamp: Stamp, read: &State, state: &client::State) {
         match read {
             State::Ready(snapshot) => {
@@ -749,12 +892,7 @@ fn retry_action(stamp: Stamp) -> Act {
         let Some(view) = slot.as_mut().filter(|v| v.seen == stamp && v.retryable(state)) else { return };
         // Retire before re-opening: this is a fresh explicit GET, never a
         // replay of the old one-use confirmation or its ambiguous SET.
-        drop(view.watch.take());
-        view.confirmed = None;
-        view.failed = None;
-        view.notice = None;
-        view.watch = f.app.client.try_watch_account_email_options(state);
-        let recovery_row = view.recovery_row;
+        let recovery_row = view.restart_read(|| f.app.client.try_watch_account_email_options(state));
         drop(slot);
         if let Some(row) = recovery_row {
             let return_id = return_key(ctx);
@@ -840,7 +978,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
     };
     register_retirement(ctx);
     let starting_rows=rows.len();
-    let mut plan=Plan{stamp,rows:Vec::new(),read:None};
+    let mut plan=Plan{stamp,rows:Vec::new(),read:None,passive_failure:None};
     let mut handle=current_handle(ctx);
     if handle.as_ref().is_some_and(|h|h.try_lock().ok().and_then(|slot|slot.as_ref().map(|v|v.seen.continues(stamp)))!=Some(true)) {
         retire(ctx);clear_proof(ctx);handle=None;
@@ -853,6 +991,10 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                 let state=&f.app.state;
                 let read=view.read(state);
                 plan.read=Some((&read).into());
+                if let State::Unavailable(error) = &read
+                    && view.failed.is_none() && view.pending.is_none() && view.review.is_none() {
+                    plan.passive_failure = Some(*error);
+                }
                 view.observe_display(stamp, &read, state);
                 if let State::Ready(snapshot) = &read
                     && let Some(row) = OPTIONS.into_iter().find(|row| {
@@ -870,7 +1012,11 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                     rows.push(view.failure_readout(stamp, std::time::Instant::now(), *error));
                 }
                 if view.review.is_none() && view.pending.is_none() && matches!(&read, State::Unavailable(_)) {
-                    push_button(rows, &mut plan, RETRY, t!("Try again").into(), Face::Retry, retry_action(stamp));
+                    // Ensure the explicitly revealed Retry itself conveys why
+                    // even when its neighbouring status card is still clipped.
+                    let label = plan.passive_failure.map_or_else(|| t!("Try again").to_owned(),
+                        |error| format!("{} · {}", t!("Try again"), error_text(error)));
+                    push_button(rows, &mut plan, RETRY, label, Face::Retry, retry_action(stamp));
                 } else if bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, RETRY))) {
                     focus_row(bp, OPEN);
                 }
@@ -1002,7 +1148,7 @@ mod tests {
                 s.scope.viewport=ctx.viewport_id();
                 s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
                 let key=plan_key(ctx);
-                ctx.data_mut(|d|d.insert_temp(key,Plan{stamp:s,read:Some(ReadFace::Ready),rows:vec![
+                ctx.data_mut(|d|d.insert_temp(key,Plan{stamp:s,read:Some(ReadFace::Ready),passive_failure:None,rows:vec![
                     (global,Face::Toggle{value:global_on,enabled:global_on.is_some()}),
                     (optional,Face::Toggle{value:Some(true),enabled:global_on==Some(true)}),
                 ]}));
@@ -1179,6 +1325,142 @@ mod tests {
         assert_eq!(reentry_destination(reopen, unavailable, Some(hit), false), Stay);
         assert_eq!(reentry_destination(reopen, ready, Some(HitProof { face: unknown.unwrap(), ..hit }), false), Stay);
         assert_eq!(reentry_destination(retry, ready, Some(hit), false), Stay);
+    }
+
+    #[test]
+    fn w53_email_passive_expiry_reveals_only_explicit_retry_on_current_painted_scope() {
+        use crate::bigpicture::steam_ui::settings_paint;
+        use egui::{Color32, FontId, Pos2, Rect, Vec2};
+        let row = OPTIONS.into_iter().find(|r| r.option == EmailOption::WishlistSales).unwrap();
+        let original = row_id(row.key);
+        let retry = row_id(RETRY);
+        let enabled = Face::Toggle { value: Some(true), enabled: true };
+        let disabled = Face::Toggle { value: None, enabled: false };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5] {
+                    for wide in [true, false] {
+                        for scenario in ["reveal", "partial", "other-account", "other-login", "other-visit",
+                            "hidden", "loading", "deliberate", "moving", "late-move"] {
+                            let ctx = egui::Context::default();
+                            let mut textures = FrameTextures::default();
+                            let root = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 600.0));
+                            let base = stamp().scope;
+                            let mut run = |paint: &mut dyn FnMut(&mut egui::Ui)| {
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root),
+                                    ..egui::RawInput::default() }, |ui| paint(ui));
+                                textures.finish(&mut out);
+                            };
+                            let stamp_at = |ui: &egui::Ui, scope| Stamp {
+                                scope, frame: ui.ctx().cumulative_frame_nr(), pass: ui.ctx().cumulative_pass_nr(),
+                            };
+                            let card = Rect::from_min_size(Pos2::new(24.0, 290.0),
+                                Vec2::new(if wide { 1080.0 } else { 169.0 }, 90.0 * scale));
+                            let control = settings_paint::account_email_matrix_geometry(card, scale)
+                                .map_or(card, |g| g.cells[0]);
+                            let target = Rect::from_min_size(Pos2::new(24.0, 80.0), Vec2::new(card.width(), 90.0 * scale));
+                            let mut first_receipt = false;
+                            run(&mut |ui| {
+                                register_retirement(ui.ctx());
+                                let s = stamp_at(ui, base);
+                                let id = handle_key(ui.ctx());
+                                let handle = Arc::new(Mutex::new(Some(View { seen:s, watch:None, review:None,
+                                    pending:None, notice:None, recovery_row:Some(row), failed:None,
+                                    confirmed:None,last_confirmed:None })));
+                                ui.ctx().data_mut(|d|d.insert_temp(id,handle));
+                                let plan = plan_key(ui.ctx());
+                                ui.ctx().data_mut(|d| d.insert_temp(plan, Plan {
+                                    stamp:s, rows:vec![(row.key, enabled)], read:Some(ReadFace::Ready), passive_failure:None,
+                                }));
+                                settings_paint::paint_account_notification_checkbox(ui.painter(), control, true,true,scale);
+                                record_painted(s, ui.ctx(), HitProof {key:row.key,face:enabled,rect:control},root,true);
+                                first_receipt = row_is_enabled(current_hit(ui.ctx(),s,row.key));
+                            });
+                            assert!(first_receipt);
+                            let scope = Scope {
+                                owner: if scenario=="other-account" {base.owner+1}else{base.owner},
+                                login: if scenario=="other-login" {base.login+1}else{base.login},
+                                visit: if scenario=="other-visit" {base.visit+1}else{base.visit}, ..base
+                            };
+                            let expired_plan = |s| Plan { stamp:s, rows:vec![(row.key,disabled),(RETRY,Face::Retry)],
+                                read:if scenario=="loading"{Some(ReadFace::Waiting)}else{Some(ReadFace::Unavailable)},
+                                passive_failure:if scenario=="loading"{None}else{Some(Error::StaleSnapshot)} };
+                            let mut outcome = None;
+                            let mut reason_seen = false;
+                            run(&mut |ui| {
+                                let s = stamp_at(ui,scope);
+                                let plan = plan_key(ui.ctx());
+                                let projected = expired_plan(s);
+                                let reason = passive_reason_for_plan(&projected,row.key);
+                                assert_eq!(passive_reason_for_plan(&projected,OPTIONS[0].key),None);
+                                ui.ctx().data_mut(|d| d.insert_temp(plan,projected));
+                                prepare_passive_retry(ui.ctx(),s,Some(original),scenario=="deliberate",scenario!="moving");
+                                if let Some(reason) = reason.filter(|_|scenario!="hidden") {
+                                    let (inset,g) = button_layout(ui.painter(),reason,FontId::proportional(16.0*scale),
+                                        Color32::WHITE,card.width(),scale);
+                                    ui.painter().galley(card.min+Vec2::new(inset,0.0),g.clone(),Color32::WHITE);
+                                    reason_seen = g.job.text == error_text(Error::StaleSnapshot) && !g.elided;
+                                }
+                                if scenario!="hidden" {
+                                    settings_paint::paint_account_notification_checkbox(ui.painter(),control,false,false,scale);
+                                    let clip = if scenario=="partial" {
+                                        root.intersect(Rect::from_min_max(Pos2::new(0.0,control.top()+1.0),root.max))
+                                    } else {root};
+                                    record_painted(s,ui.ctx(),HitProof{key:row.key,face:disabled,rect:control},clip,true);
+                                }
+                                outcome = passive_retry_landing(ui.ctx(),s,Some(original),false);
+                            });
+                            assert_eq!(reason_seen,scenario!="loading" && scenario!="hidden");
+                            let revealed = matches!(scenario,"reveal"|"late-move");
+                            assert_eq!(matches!(outcome,Some(ReentryAnchor::Reveal(id)) if id==retry),revealed);
+                            let mut landed = None;
+                            let mut stable = false;
+                            run(&mut |ui| {
+                                let s = stamp_at(ui,scope);
+                                let plan=plan_key(ui.ctx());
+                                ui.ctx().data_mut(|d|d.insert_temp(plan,expired_plan(s)));
+                                prepare_passive_retry(ui.ctx(),s,Some(original),scenario=="late-move",false);
+                                let label=format!("{} · {}",t!("Try again"),error_text(Error::StaleSnapshot));
+                                let (inset,g)=button_layout(ui.painter(),&label,FontId::proportional(16.0*scale),
+                                    Color32::WHITE,target.width(),scale);
+                                ui.painter().galley(target.min+Vec2::new(inset,0.0),g,Color32::WHITE);
+                                stable=record_painted(s,ui.ctx(),HitProof{key:RETRY,face:Face::Retry,rect:target},root,true);
+                                landed=passive_retry_landing(ui.ctx(),s,Some(original),false);
+                            });
+                            assert!(!stable, "first full retry paint cannot activate");
+                            assert_eq!(matches!(landed,Some(ReentryAnchor::Focus(id)) if id==retry),scenario=="reveal");
+                            // Neither transition nor first paint issues a GET.
+                            let mut reads = 0;
+                            if scenario=="reveal" {
+                                let mut eligible=false;
+                                run(&mut |ui| {
+                                    let s=stamp_at(ui,scope);
+                                    let plan=plan_key(ui.ctx());
+                                    ui.ctx().data_mut(|d|d.insert_temp(plan,expired_plan(s)));
+                                    eligible=record_painted(s,ui.ctx(),HitProof{key:RETRY,face:Face::Retry,rect:target},root,true);
+                                });
+                                assert!(eligible);
+                                // Explicit synthetic activation at the existing retry
+                                // Act boundary; inject the read opener, no service.
+                                let handle=current_handle(&ctx).unwrap();
+                                let mut slot=handle.lock().unwrap();
+                                let view=slot.as_mut().unwrap();
+                                assert!(view.retryable(&client::State::default()));
+                                let recovered=view.restart_read(||{reads+=1;None});
+                                assert_eq!(recovered.map(|r|r.key),Some(row.key));
+                                let s=stamp();
+                                let pending=FocusReturn {scope:s.scope,row,after:ReturnAfter::Reload};
+                                assert_eq!(return_destination(pending,Some(ReadFace::Ready),false,true,Some(enabled),None),
+                                    ReturnDestination::Focus(row.key));
+                                assert_eq!(return_destination(pending,Some(ReadFace::Ready),false,true,Some(disabled),None),
+                                    ReturnDestination::Stay);
+                            }
+                            assert_eq!(reads,if scenario=="reveal"{1}else{0});
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
