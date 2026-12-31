@@ -7986,6 +7986,169 @@ fn bounded_media_output_with_input(cmd:&mut std::process::Command,timeout:Durati
     let mut text=String::new();file.take(max_output+1).read_to_string(&mut text).ok()?;
     (current()&&text.len() as u64<=max_output).then_some(text)
 }
+/// Only this sole-output replay encoder may publish an exhausted destination
+/// category; probing/trim/remux and their existing bounded output stay unchanged.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayEncodeFailure { DestinationFull, DestinationQuota, Revoked, Timeout, Unknown }
+
+#[cfg(target_os = "linux")]
+impl ReplayEncodeFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::DestinationFull => RECORDING_VOLUME_FULL,
+            Self::DestinationQuota => RECORDING_FILESYSTEM_QUOTA,
+            Self::Revoked => "Recording publication authorization revoked",
+            Self::Timeout | Self::Unknown => "Failed to export actual replay interval",
+        }
+    }
+}
+
+/// FFmpeg's own indexed output-muxer log context for the sole MP4 output,
+/// not a substring on arbitrary stderr, an input, an encoder, or stdout.
+/// Unknown versions/localized/partial/conflicting diagnostics stay unknown.
+/// These fixed messages describe actual output packet/trailer/close writes.
+#[cfg(target_os = "linux")]
+fn replay_output_write_fault(diagnostic: &[u8]) -> Option<ReplayEncodeFailure> {
+    use ReplayEncodeFailure as Fail;
+    if !diagnostic.ends_with(b"\n") { return None; }
+    let diagnostic = std::str::from_utf8(diagnostic).ok()?;
+    let mut found = None;
+    let mut mux_write = None;
+    for line in diagnostic.lines() {
+        let Some((address,message)) = line.strip_prefix("[out#0/mp4 @ 0x")
+            .and_then(|tail| tail.split_once("] ")) else { continue; };
+        if address.is_empty() || !address.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        if message == "Error muxing a packet" {
+            // Some FFmpeg builds put the AVERROR on a separate task line.
+            // Only accept it after that exact write event, on the same output context.
+            mux_write = Some(address);
+            continue;
+        }
+        let failure = if let Some(error) = ["Error muxing a packet: ", "Error writing trailer: ", "Error closing file: "]
+            .into_iter().find_map(|prefix| message.strip_prefix(prefix)) {
+            match error {
+                "No space left on device" => Fail::DestinationFull,
+                "Disk quota exceeded" => Fail::DestinationQuota,
+                _ => continue,
+            }
+        } else if mux_write == Some(address) {
+            let Some((code, description)) = message.strip_prefix("Task finished with error code: ")
+                .and_then(|tail| tail.split_once(" (")) else { continue; };
+            let code = code.parse::<i32>().ok();
+            mux_write = None;
+            match (code,description) {
+                (Some(code),"No space left on device)") if code == -libc::ENOSPC => Fail::DestinationFull,
+                (Some(code),"Disk quota exceeded)") if code == -libc::EDQUOT => Fail::DestinationQuota,
+                _ => continue,
+            }
+        } else { continue; };
+        if found.is_some_and(|old| old != failure) { return None; }
+        found = Some(failure);
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn drain_replay_diagnostic(reader: &mut std::process::ChildStderr, received: &mut Vec<u8>) -> io::Result<bool> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    let mut chunk = [0; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) if received.len() + n <= LIMIT => received.extend_from_slice(&chunk[..n]),
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Own the final/private output argument here so out#0/mp4 is tied to the
+/// one staging destination constructed by export_live_tail. Keep the old
+/// stdout temporary output bound; its creation, I/O, and bytes are never
+/// destination evidence. Collect diagnostic bytes only in bounded memory.
+#[cfg(target_os = "linux")]
+fn bounded_replay_encode(
+    cmd: &mut std::process::Command, work: &Path, timeout: Duration, current: &impl Fn() -> bool,
+    stdout_file: impl FnOnce() -> io::Result<fs::File>,
+) -> Result<(), ReplayEncodeFailure> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use ReplayEncodeFailure as Fail;
+    if !current() { return Err(Fail::Revoked); }
+    let until = Instant::now().checked_add(timeout).ok_or(Fail::Unknown)?;
+    let stage = work.join("tail.mp4");
+    if !work.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(".replay-"))
+        || !fs::symlink_metadata(work).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        || !matches!(fs::symlink_metadata(&stage), Err(e) if e.kind()==io::ErrorKind::NotFound)
+    { return Err(Fail::Unknown); }
+    let mut file = stdout_file().map_err(|_| Fail::Unknown)?;
+    let stdout = file.try_clone().map_err(|_| Fail::Unknown)?;
+    if !current() { return Err(Fail::Revoked); }
+    if Instant::now() >= until { return Err(Fail::Timeout); }
+    let mut child = cmd.arg(&stage).env("LC_ALL","C").env_remove("AV_LOG_FORCE_COLOR")
+        .env("AV_LOG_FORCE_NOCOLOR","1").stdin(Stdio::null()).stdout(stdout)
+        .stderr(Stdio::piped()).spawn().map_err(|_| Fail::Unknown)?;
+    let Some(mut stderr) = child.stderr.take() else {
+        terminate_and_reap(&mut child);
+        return Err(Fail::Unknown);
+    };
+    let fd = stderr.as_raw_fd();
+    // SAFETY: the owned ChildStderr keeps fd open; change only its own
+    // nonblocking status to honor the common worker deadline and revocation.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        terminate_and_reap(&mut child);
+        return Err(Fail::Unknown);
+    }
+    const MAX_STDOUT: u64 = 1024 * 1024;
+    let mut diagnostic = Vec::new();
+    let status = loop {
+        let stop = if !current() { Some(Fail::Revoked) }
+            else if Instant::now() >= until { Some(Fail::Timeout) }
+            else if !file.metadata().is_ok_and(|m| m.len() <= MAX_STDOUT)
+                || drain_replay_diagnostic(&mut stderr, &mut diagnostic).is_err() { Some(Fail::Unknown) }
+            else { None };
+        if let Some(failure) = stop {
+            terminate_and_reap(&mut child);
+            return Err(failure);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status, // already reaped
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.kind()==io::ErrorKind::Interrupted => continue,
+            Err(_) => { terminate_and_reap(&mut child); return Err(Fail::Unknown); }
+        }
+    };
+    if !current() { return Err(Fail::Revoked); }
+    if Instant::now() >= until { return Err(Fail::Timeout); }
+    // EOF is essential: never classify truncated/unreadable output or wait
+    // for a stray descendant holding the pipe. No path or diagnostic escapes.
+    if drain_replay_diagnostic(&mut stderr, &mut diagnostic).ok()!=Some(true) {
+        return Err(Fail::Unknown);
+    }
+    let bytes = file.metadata().map_err(|_| Fail::Unknown)?.len();
+    if bytes > MAX_STDOUT { return Err(Fail::Unknown); }
+    if !status.success() {
+        // A real private regular file must have been opened by this output;
+        // a source failure or failed stdout/temp operation is not proof.
+        let fault = if status.code().is_some() && bytes==0 && fs::symlink_metadata(&stage)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            replay_output_write_fault(&diagnostic).unwrap_or(Fail::Unknown)
+        } else { Fail::Unknown };
+        return Err(if !current() { Fail::Revoked } else if Instant::now()>=until { Fail::Timeout } else { fault });
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| Fail::Unknown)?;
+    let mut text = String::new();
+    file.take(MAX_STDOUT+1).read_to_string(&mut text).map_err(|_| Fail::Unknown)?;
+    if !current() { return Err(Fail::Revoked); }
+    if Instant::now()>=until { return Err(Fail::Timeout); }
+    if text.len() as u64 > MAX_STDOUT { return Err(Fail::Unknown); }
+    Ok(())
+}
 #[cfg(target_os="linux")]
 fn measured_container_duration_while(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<u64>{
     let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
@@ -9611,10 +9774,9 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
             .args(scoped_clip_audio_map(expected_audio));
         if expected_audio { cmd.args(["-c:a","aac"]); }
         cmd.args(["-c:v",export_encoder.name()])
-            .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
-        if bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).is_none() {
-            return Err("Failed to export actual replay interval");
-        }
+            .args(REPLAY_MP4_VIDEO_ARGS).args(["-f","mp4"]);
+        bounded_replay_encode(&mut cmd,work,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),
+            &current,tempfile::tempfile).map_err(ReplayEncodeFailure::reason)?;
         if !current(){return Err("Recording publication authorization revoked");}
         if encoder_key.as_ref().is_some_and(|key| !key.still_current(ffmpeg)) {
             return Err("FFmpeg changed during replay export");
@@ -17128,6 +17290,119 @@ mod m28o_replay_stop_disk_tests {
         assert!(!manual_grant.manual_pcm.tail_current());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_replay_encode_target_exhaustion_reports_typed_failure_and_releases_stage() {
+        use ReplayEncodeFailure as Fail;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("recordings");
+        ensure_safe_directory(&root).unwrap();
+        let source = tempfile::tempdir_in(dir.path()).unwrap();
+        let ledger = Arc::new(ReplayLedger::new(source.path().to_owned(), "ring_778_".into()));
+        let begin = Instant::now();
+        for i in 0..=20 {
+            ledger.note_source_frame(begin + Duration::from_millis(i*100),1_000_000+i*100_000_000).unwrap();
+        }
+        let name = "ring_778_000000.ts";
+        fs::write(source.path().join(name),b"synthetic fragment").unwrap();
+        ledger.append_closed(&format!("{name},0.000,2.000")).unwrap();
+        let owner = scope(9);
+        let jobs = Mutex::new(AsyncSaveStatus::default());
+        // The shell child writes a few synthetic bytes into the exact
+        // wrapper-appended output and emits controlled FFmpeg-shaped logs.
+        // It never starts FFmpeg/capture or exhausts a real disk.
+        let full = "[out#0/mp4 @ 0x1234] Error writing trailer: No space left on device";
+        let quota = "[out#0/mp4 @ 0x4321] Error closing file: Disk quota exceeded";
+        let cases = [
+            (full, "stderr", false, false, Fail::DestinationFull),
+            (quota, "stderr", false, false, Fail::DestinationQuota),
+            ("[out#0/mp4 @ 0x1234] Error muxing a packet\n[out#0/mp4 @ 0x1234] Task finished with error code: -28 (No space left on device)", "stderr", false, false, Fail::DestinationFull),
+            ("[out#0/mp4 @ 0x1234] Task finished with error code: -28 (No space left on device)", "stderr", false, false, Fail::Unknown),
+            ("[out#0/mp4 @ 0x1111] Error muxing a packet\n[out#0/mp4 @ 0x1234] Task finished with error code: -28 (No space left on device)", "stderr", false, false, Fail::Unknown),
+            (full, "stdout", false, false, Fail::Unknown),
+            ("[in#0/concat @ 0x1234] Error writing trailer: No space left on device", "stderr", false, false, Fail::Unknown),
+            ("No space left on device", "stderr", false, false, Fail::Unknown),
+            ("[out#1/mp4 @ 0x1234] Error writing trailer: No space left on device", "stderr", false, false, Fail::Unknown),
+            (full, "no-target", false, false, Fail::Unknown),
+            (full, "partial", false, false, Fail::Unknown),
+            ("[out#0/mp4 @ 0x1234] Error writing trailer: No space left on device\n[out#0/mp4 @ 0x1234] Error closing file: Disk quota exceeded", "stderr", false, false, Fail::Unknown),
+            (full, "temp-failure", false, false, Fail::Unknown),
+            (full, "stderr", true, false, Fail::Timeout),
+            (quota, "stderr", false, true, Fail::Revoked),
+            (quota, "cancel", false, true, Fail::Revoked),
+        ];
+        for (step,(diagnostic,mode,timeout,revoke,expected)) in cases.into_iter().enumerate() {
+            let job=step as u64+1;
+            let target=root.join(format!("aurora_replay_42_100_{job}.mp4"));
+            let permit=PublicationPermit::new().for_managed_save();
+            permit.advance_save_job(SaveJobPhase::WritingClip);
+            if mode=="cancel" {permit.4.as_ref().unwrap().attach_worker(std::thread::spawn(||{}));}
+            {
+                let mut state=jobs.lock().unwrap();
+                state.in_flight+=1;
+                state.scoped_pending.insert(job,owner.clone());
+                state.save_permits.insert(job,permit.clone());
+            }
+            let work=tempfile::Builder::new().prefix(".replay-").tempdir_in(&root).unwrap();
+            let stage=work.path().join("tail.mp4");
+            let mut save=ReplaySegmentSave::claim(&ledger,0).unwrap();
+            let result=complete_replay_staging(work,&mut save,|private| {
+                let mut cmd=media_command(Path::new("/bin/sh"));
+                cmd.args(["-c",r#"
+                    if [ "$1" = no-target ]; then
+                        printf '%s\n' "$2" >&2
+                        exit 1
+                    fi
+                    printf 'fixture' > "$4" || exit 1
+                    if [ "$1" = stdout ]; then
+                        printf '%s\n' "$2"
+                    elif [ "$1" = partial ]; then
+                        printf '%s' "$2" >&2
+                    else
+                        printf '%s\n' "$2" >&2
+                    fi
+                    if [ "$3" = wait ]; then exec /bin/sleep 5; fi
+                    exit 1
+                "#,"replay-fixture",mode,diagnostic,if timeout||revoke {"wait"} else {"exit"}]);
+                let current=|| {
+                    if revoke && stage.exists() && permit.valid() {
+                        if mode=="cancel" {assert!(permit.try_cancel_save_job());}
+                        else {permit.revoke();}
+                    }
+                    permit.valid()
+                };
+                // Injection is expressly the unrelated stdout sink, not the destination.
+                let stdout=|| if mode=="temp-failure" {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else { tempfile::tempfile() };
+                let outcome=bounded_replay_encode(&mut cmd,private,
+                    if timeout {Duration::from_millis(250)} else {Duration::from_secs(3)},&current,stdout);
+                assert_eq!(outcome,Err(expected));
+                outcome.map_err(Fail::reason)?;
+                panic!("a failed encoder must not reach publication");
+            });
+            drop(save);
+            let reason=expected.reason();
+            assert_eq!(result.unwrap_err(),reason);
+            assert!(!stage.exists() && !target.exists());
+            record_scoped_save_receipt(&jobs,job,Some(owner.app_id),Some(target.clone()),
+                Some(owner.clone()),Err(reason),None,None);
+            record_scoped_save_receipt(&jobs,job,Some(owner.app_id),Some(target.clone()),
+                Some(owner.clone()),Err("duplicate callback"),None,None);
+            let state=jobs.lock().unwrap();
+            assert_eq!(state.completed[&job].result,Err(if mode=="cancel" {USER_CANCELLED} else {reason}));
+            assert_eq!(state.completed[&job].recovery_path,None);
+            assert!(state.last_completed_clip.is_none());
+            assert_eq!(state.pending_delivery.len(),step+1);
+            assert!(ledger.state.lock().unwrap().saved_replay_segments.is_empty());
+            assert!(!permit.valid());
+            assert_eq!(fs::read(source.path().join(name)).unwrap(),b"synthetic fragment");
+        }
+        assert_eq!(recovery::preview(&root,owner.account,|| true).unwrap(),
+            recovery::RecordingRecoveryPreview::default());
+        assert!(!fs::read_dir(&root).unwrap().any(|entry|
+            entry.unwrap().file_name().to_str().is_some_and(|name|name.starts_with(".replay-"))));
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn w53_verified_replay_recovery_does_not_keep_unverified_work() {
