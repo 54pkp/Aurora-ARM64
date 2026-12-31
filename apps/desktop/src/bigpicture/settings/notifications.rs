@@ -5520,21 +5520,32 @@ mod w53_m29k_notify_policy_tests {
         }
     }
 
-    fn visible_galley_text(galley: &egui::Galley) -> String {
-        galley
-            .rows
-            .iter()
-            .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr))
-            .collect()
+    struct PaintedPickerText {
+        pos: egui::Pos2,
+        galley: std::sync::Arc<egui::Galley>,
+        clip: Rect,
     }
 
-    fn collect_text_shapes(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>) {
+    impl PaintedPickerText {
+        // A galley's input text includes elided content; even laid-out glyphs
+        // can be outside the list scissor. Count only whole, presented glyphs.
+        fn visible_text(&self) -> String {
+            self.galley.rows.iter().flat_map(|row| {
+                let offset = self.pos.to_vec2() + row.pos.to_vec2();
+                row.glyphs.iter().filter_map(move |g| {
+                    self.clip.contains_rect(g.logical_rect().translate(offset)).then_some(g.chr)
+                })
+            }).collect()
+        }
+    }
+
+    fn collect_text_shapes(shape: &egui::Shape, clip: Rect, out: &mut Vec<PaintedPickerText>) {
         match shape {
-            egui::Shape::Text(text) => out.push((text.pos, text.galley.clone())),
+            egui::Shape::Text(text) => out.push(PaintedPickerText {
+                pos: text.pos, galley: text.galley.clone(), clip,
+            }),
             egui::Shape::Vec(shapes) => {
-                for item in shapes {
-                    collect_text_shapes(item, out);
-                }
+                for item in shapes { collect_text_shapes(item, clip, out); }
             }
             _ => {}
         }
@@ -5771,7 +5782,7 @@ mod w53_m29k_notify_policy_tests {
                                 open: bool,
                                 mut presses: Vec<(Press, bool)>,
                                 events: Vec<egui::Event>|
-             -> (Option<usize>, Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>) {
+             -> (Option<usize>, Vec<PaintedPickerText>) {
                 *clock += 0.25;
                 let frame_time = *clock;
                 let mut picked = None;
@@ -5811,7 +5822,7 @@ mod w53_m29k_notify_policy_tests {
                 textures.finish(&mut out);
                 let mut texts = Vec::new();
                 for clipped in &out.shapes {
-                    collect_text_shapes(&clipped.shape, &mut texts);
+                    collect_text_shapes(&clipped.shape, clipped.clip_rect, &mut texts);
                 }
                 (picked, texts)
             };
@@ -5838,11 +5849,10 @@ mod w53_m29k_notify_policy_tests {
             assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
             let (picked_open, texts) = drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], vec![]);
             assert_eq!(picked_open, None);
-            let (pos_2002, galley_2002) = texts
-                .iter()
-                .find(|(_, g)| g.text() == label_2002)
+            let option_2002 = texts.iter().find(|t| t.galley.text() == label_2002)
                 .expect("painted #2002 option in dropdown");
-            let tap_2002 = pos2(pos_2002.x + 8.0, pos_2002.y + galley_2002.size().y * 0.5);
+            let tap_2002 = pos2(option_2002.pos.x + 8.0, option_2002.pos.y + option_2002.galley.size().y * 0.5);
+            assert!(option_2002.clip.contains(tap_2002), "tap must hit the actually painted row");
             let touch_events = |phase: TouchPhase, pos: egui::Pos2| {
                 vec![
                     egui::Event::Touch {
@@ -5928,23 +5938,41 @@ mod w53_m29k_notify_policy_tests {
             assert_eq!(re_menu.selected, Some(2));
             assert_eq!(re_menu.entries[2].1, re_val);
 
-            // Narrow text keeps the #1001 vs #2002 distinction in both selector box and dropdown menu.
-            let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 360.0));
-            assert_eq!(drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, true, vec![], vec![]).0, None);
-            let (_, narrow_menu_texts) = drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, false, vec![], vec![]);
-            let narrow_1001 = narrow_menu_texts
-                .iter()
-                .find(|(_, g)| g.text() == label_1001)
-                .map(|(_, g)| (g.elided, visible_galley_text(g)))
-                .expect("narrow dropdown #1001");
-            let narrow_2002 = narrow_menu_texts
-                .iter()
-                .find(|(_, g)| g.text() == label_2002)
-                .map(|(_, g)| (g.elided, visible_galley_text(g)))
-                .expect("narrow dropdown #2002");
-            assert!(narrow_1001.0 && narrow_2002.0, "narrow dropdown must genuinely exercise elision");
-            assert_ne!(narrow_1001.1, narrow_2002.1);
-            assert!(narrow_1001.1.contains("#1001") && narrow_2002.1.contains("#2002"));
+            // A tall, narrow list has room to wrap the titles. Keep this real
+            // case as well as the height-constrained one that must elide them.
+            let wrap_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 360.0));
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, wrap_screen, &mut now, true, vec![], vec![]).0, None);
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, wrap_screen, &mut now, false, vec![], vec![]).0, None);
+            for (dir, label, prefix) in [(Dir::Up, &label_1001, "#1001"), (Dir::Down, &label_2002, "#2002")] {
+                let (picked, texts) = drive_picker(&mut textures, &mut bp, app, wrap_screen,
+                    &mut now, false, vec![(Press::Move(dir), false)], vec![]);
+                assert_eq!(picked, None);
+                let text = texts.iter().find(|t| t.galley.text() == label).expect("wrapped app option");
+                assert!(text.galley.rows.len() > 1 && text.visible_text().starts_with(prefix));
+            }
+
+            let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(192.0, 150.0));
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, false,
+                vec![(Press::A, false)], vec![]).0, None, "old confirm cannot survive the refit");
+            let mut witnesses = Vec::new();
+            for (dir, label, prefix) in [(Dir::Up, &label_1001, "#1001"), (Dir::Down, &label_2002, "#2002")] {
+                let (picked, texts) = drive_picker(&mut textures, &mut bp, app, narrow_screen,
+                    &mut now, false, vec![(Press::Move(dir), false)], vec![]);
+                assert_eq!(picked, None, "revealing another app does not select it");
+                let text = texts.iter().find(|t| t.galley.text() == label).expect("requested app row actually painted");
+                let shown = text.visible_text();
+                assert!(text.galley.elided && shown.contains('…'), "narrow dropdown must genuinely exercise elision");
+                assert!(shown.starts_with(prefix), "AppID must survive the actual row clip: {shown}");
+                assert!(narrow_screen.contains_rect(text.clip));
+                // Same complete source label and Galley, but a scissor that
+                // hides the first glyph must no longer certify the AppID.
+                let mut hidden = PaintedPickerText { pos: text.pos, galley: text.galley.clone(), clip: text.clip };
+                let first = &text.galley.rows[0];
+                hidden.clip.min.x = text.pos.x + first.pos.x + first.glyphs[0].logical_rect().right();
+                assert!(!hidden.visible_text().starts_with(prefix));
+                witnesses.push(shown);
+            }
+            assert_ne!(witnesses[0], witnesses[1]);
             let _ = bp.settings.listed_dropdown.close(ctx);
 
             for (box_width, text_pct) in [(160.0_f32, 100u8), (250.0_f32, 150u8)] {
@@ -5981,17 +6009,17 @@ mod w53_m29k_notify_policy_tests {
                 textures.finish(&mut out);
                 let mut texts = Vec::new();
                 for clipped in &out.shapes {
-                    collect_text_shapes(&clipped.shape, &mut texts);
+                    collect_text_shapes(&clipped.shape, clipped.clip_rect, &mut texts);
                 }
                 let shown_1001 = texts
                     .iter()
-                    .find(|(_, g)| g.text() == label_1001)
-                    .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                    .find(|text| text.galley.text() == label_1001)
+                    .map(|text| (text.galley.elided, text.visible_text()))
                     .expect("narrow selector #1001");
                 let shown_2002 = texts
                     .iter()
-                    .find(|(_, g)| g.text() == label_2002)
-                    .map(|(_, g)| (g.elided, visible_galley_text(g)))
+                    .find(|text| text.galley.text() == label_2002)
+                    .map(|text| (text.galley.elided, text.visible_text()))
                     .expect("narrow selector #2002");
                 assert!(shown_1001.0 && shown_2002.0, "narrow selector box must elide long title");
                 assert_ne!(shown_1001.1, shown_2002.1);
