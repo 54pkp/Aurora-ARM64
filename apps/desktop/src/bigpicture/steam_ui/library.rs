@@ -18374,7 +18374,7 @@ mod tests {
                         ]));
 
                         let mut bp = BigPicture::default();
-                        bp.tab = Tab::Library;
+                        bp.tab = crate::bigpicture::Tab::Library;
                         bp.stack.clear();
 
                         let mut frame = |bp: &mut BigPicture, model: &LibraryModel, state: &client::state::State,

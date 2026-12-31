@@ -8384,11 +8384,11 @@ fn qam_battery_back_keeps_one_veil_on_real_host() {
                         let mut f = Frame { app, actions: &mut actions, t: Theme::daylight(),
                             s: 1.42, view: screen, pad: 0.0, now: time, x: false, y: false,
                             lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
-                        receipt = show_with_native_paint(bp, ui, &mut f, screen, true)
+                        receipt = show_with_native_paint(bp, ui, &mut f, screen)
                             .and_then(|paint| paint.footer_for(ui.ctx()).map(|(footer, scale)|
                                 (footer, scale, paint.battery_child, paint.readback)));
                         if repeat && !(discard_first && discard == "discard-before") {
-                            let second = show_with_native_paint(bp, ui, &mut f, screen, true)
+                            let second = show_with_native_paint(bp, ui, &mut f, screen)
                                 .and_then(|paint| paint.footer_for(ui.ctx()).map(|(footer, scale)|
                                     (footer, scale, paint.battery_child, paint.readback)));
                             assert_eq!(second, receipt, "same-pass footer is unchanged");

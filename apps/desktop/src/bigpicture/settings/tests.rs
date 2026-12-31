@@ -6306,7 +6306,7 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                     draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                     bp.focus.end(&[category], super::super::top_search_id());
                     receipt = Some((paint.committed, paint.picture, glass,
-                        settings_paint::settings_scale_readback(ctx), view));
+                        settings_paint::settings_scale_readback(ui.ctx()), view));
                 });
                 textures.finish(&mut out);
                 assert!(actions.is_empty(), "preview must not dispatch Store, OSK, or save actions");
