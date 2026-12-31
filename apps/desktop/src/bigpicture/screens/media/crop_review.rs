@@ -1852,6 +1852,13 @@ mod review_tests {
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1240.0, 850.0));
+            // The 4096-pixel source must fit before load_texture runs. The
+            // offscreen context starts with egui's conservative 2048 limit.
+            let mut warmup = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), max_texture_side: Some(4096), ..Default::default()
+            }, |_| {});
+            textures.finish(&mut warmup);
+            assert_eq!(ctx.input(|input| input.max_texture_side), 4096);
             let card = Rect::from_center_size(screen.center(), vec2(765.0, 530.0));
             let clip = card.shrink(5.0);
             let sample = |x: usize, y: usize| {
@@ -1920,8 +1927,21 @@ mod review_tests {
                         }
                         assert_eq!(raster_count, 1);
                         assert_eq!(guide_found, guide.is_some());
-                        let design_scale = canvas.height()/h as f32;
-                        assert!((canvas.width() - design_scale*w as f32).abs() < 0.002);
+                        // Derive both extents from the available image area. Reversing
+                        // the scale from a rounded subpixel height magnifies its
+                        // coordinate error by 1080 for a 1080 x 1 source.
+                        let design_scale = (f64::from(g.image.width()) / f64::from(w))
+                            .min(f64::from(g.image.height()) / f64::from(h));
+                        let width = design_scale * f64::from(w);
+                        let height = design_scale * f64::from(h);
+                        assert!((f64::from(canvas.width()) - width).abs() < 0.002);
+                        assert!((f64::from(canvas.height()) - height).abs() < 0.002);
+                        if thin {
+                            let center = g.image.center();
+                            let edge = |c: f32, offset: f64| (f64::from(c) + offset) as f32;
+                            assert_eq!(canvas.min, pos2(edge(center.x, -width / 2.0), edge(center.y, -height / 2.0)));
+                            assert_eq!(canvas.max, pos2(edge(center.x, width / 2.0), edge(center.y, height / 2.0)));
+                        }
                         // Every resulting vertex (including a rectangle's AA
                         // fringe) lies on the same inverse position→UV map.
                         let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
