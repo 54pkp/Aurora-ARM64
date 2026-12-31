@@ -8438,7 +8438,7 @@ mod tests {
                     visit: bp.page_focus_epoch, layer: reader::Layer::Page });
                 let rect = Rect::from_min_size(pos2(0., 0.), size);
                 let mut clock = 2.0;
-                let mut frame = |app: &mut SteamApp| {
+                let mut frame = |app: &mut SteamApp, session_entry: bool| {
                     let mut spoken = None;
                     let mut focused = None;
                     let mut actions = Vec::new();
@@ -8448,7 +8448,7 @@ mod tests {
                         focused: true, ..Default::default() }, |ui| {
                         reader::begin(ui.ctx(), true);
                         reader::begin_layer(ui.ctx(), owner);
-                        bp.focus.begin(ui, None, false);
+                        bp.focus.begin(ui, None, session_entry);
                         bp.focus.current = Some(sound);
                         bp.focus.by_pointer = false;
                         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
@@ -8463,7 +8463,12 @@ mod tests {
                     });
                     textures.finish(&mut out);
                     assert!(actions.is_empty(), "rendering readback is not a settings write");
-                    assert!(safety && focused == Some(sound), "safety and sound focus survive receipt layout");
+                    if session_entry {
+                        assert!(!safety && focused.is_none() && spoken.is_none(),
+                            "the login fence must not reuse a stale sound press or speech");
+                    } else {
+                        assert!(safety && focused == Some(sound), "safety and sound focus survive receipt layout");
+                    }
                     let mut lines = Vec::new();
                     for shape in &out.shapes { capture(&shape.shape, &mut lines); }
                     (lines, spoken)
@@ -8474,13 +8479,18 @@ mod tests {
                     revision: app.state.voice_settings.readback.revision, request: 7 };
                 app.state.voice_settings.readback.output_device.pending =
                     Some((ticket, Some("private-replacement".into())));
-                let (pending, _) = frame(&mut app);
+                // The first retained paint binds the session to VoiceRequests.
+                // It deliberately retires input for that frame, even if the
+                // previous sound focus still carries an A edge. Start the
+                // same-session receipt assertions on the next real paint.
+                frame(&mut app, true);
+                let (pending, _) = frame(&mut app, false);
                 assert!(contains(&pending, t!("Pending")) && !contains(&pending, fail));
                 app.state.voice_settings.readback.output_device.pending = None;
                 let receipt = VoiceSettingsReceipt { ticket, change: VoiceSettingsChange::Output(Some("private-replacement".into())),
                     outcome: VoiceSettingsOutcome::Unavailable };
                 app.state.voice_settings.readback.output_device.receipt = Some(receipt.clone());
-                let (visible, spoken) = frame(&mut app);
+                let (visible, spoken) = frame(&mut app, false);
                 assert!(contains(&visible, fail) && !contains(&visible, t!("Speakers unavailable")));
                 let spoken = spoken.unwrap();
                 assert!(spoken.contains(fail) && spoken.contains(&CallPlaybackReadout::Ready.label()));
@@ -8488,37 +8498,37 @@ mod tests {
                 assert_eq!(member_edit_route(&app.state, scope, 9, 4), Ok("a"));
 
                 app.state.voice_settings.output_volume = 0.;
-                let (zero, spoken) = frame(&mut app);
+                let (zero, spoken) = frame(&mut app, false);
                 assert!(contains(&zero, fail) && spoken.unwrap().contains("0%"));
                 app.state.voice_settings.output_volume = 1.;
                 app.state.voice.call.as_mut().unwrap().deaf = true;
-                let (off, spoken) = frame(&mut app);
+                let (off, spoken) = frame(&mut app, false);
                 assert!(contains(&off, fail) && spoken.unwrap().contains(t!("Sound off")));
                 app.state.voice.call.as_mut().unwrap().deaf = false;
                 app.state.voice.call.as_mut().unwrap().speaker_problem = Some("synthetic fault".into());
-                let (actual_fault, spoken) = frame(&mut app);
+                let (actual_fault, spoken) = frame(&mut app, false);
                 assert!(contains(&actual_fault, t!("Speakers unavailable")) && contains(&actual_fault, fail));
                 assert!(spoken.unwrap().contains(t!("Speakers unavailable")));
                 app.state.voice.call.as_mut().unwrap().speaker_problem = None;
 
                 let next = VoiceSettingsTicket { request: 8, ..ticket };
                 app.state.voice_settings.readback.output_device.pending = Some((next, None));
-                assert!(!contains(&frame(&mut app).0, fail));
+                assert!(!contains(&frame(&mut app, false).0, fail));
                 app.state.voice_settings.readback.output_device.pending = None;
                 app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
                     ticket: next, outcome: VoiceSettingsOutcome::Applied, ..receipt.clone()
                 });
-                assert!(!contains(&frame(&mut app).0, fail));
+                assert!(!contains(&frame(&mut app, false).0, fail));
                 app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
                     ticket: VoiceSettingsTicket { call: Some(VoiceCallScope { generation: scope.generation - 1, ..scope }), ..ticket },
                     ..receipt.clone()
                 });
-                assert!(!contains(&frame(&mut app).0, fail));
+                assert!(!contains(&frame(&mut app, false).0, fail));
                 let retired = VoiceSessionScope { epoch: session.epoch - 1, ..session };
                 app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
                     ticket: VoiceSettingsTicket { session: retired, ..ticket }, ..receipt
                 });
-                assert!(!contains(&frame(&mut app).0, fail));
+                assert!(!contains(&frame(&mut app, false).0, fail));
             }
         }
         println!("{DONE}");
