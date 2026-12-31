@@ -7467,6 +7467,170 @@ mod tests {
         assert_eq!(session.click_control(Continue,15),None);
     }
 
+    fn raw_review_key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE }
+    }
+
+    struct RawReviewFixture {
+        ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        root: BigPicture,
+        scale: f32,
+    }
+
+    impl RawReviewFixture {
+        fn new(scale: f32) -> Self {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            Self { ctx, textures: crate::test_textures::FrameTextures::default(),
+                root: BigPicture::default(), scale }
+        }
+
+        fn frame(&mut self, modal: &mut ReviewModal, frame: u64, visit: u64,
+            events: Vec<egui::Event>, pad: &[Press], fits: bool, click: Option<ReviewControl>,
+        ) -> Option<ConflictAction> {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 720.0));
+            let mut chosen = None;
+            let mut out = self.ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(frame as f64 / 10.0), focused: true,
+                events, ..Default::default()
+            }, |ui| {
+                use super::super::input;
+                let (keys, evidence) = input::keyboard_cloud_review(ui.ctx(), false, false);
+                self.root.queued.extend_from_slice(pad);
+                let mut batch = self.root.drain_presses(keys, frame as f64);
+                if let Some(back) = evidence.preferred_root_back(&batch) {
+                    batch.clear();
+                    batch.push(back);
+                }
+                let batch = evidence.into_review_presses(batch);
+                let Some(session) = modal.session.as_mut() else { return; };
+                session.observe_presentation(frame, true);
+                session.observe_input_scope(frame, visit, session.owner, session.login_epoch);
+                let owned = session.armed(frame);
+
+                // Use the real measured labels and painted-target admission;
+                // the only synthetic pointer value is the candidate control.
+                let labels: Vec<_> = session.footer_controls().into_iter()
+                    .map(|control| (control, control.label())).collect();
+                let (buttons, _, _) = fit_review_footer(ui, &labels, 780.0, 1.0, self.scale, true,
+                    220.0, 220.0);
+                let clip = if fits { screen } else { Rect::ZERO };
+                let targets = painted_review_targets(session,
+                    [(ConflictAction::UseCloudWithBackup, Rect::ZERO),
+                     (ConflictAction::KeepLocalUpload, Rect::ZERO)],
+                    Rect::ZERO, &buttons, vec2(32.0, 380.0), clip, fits);
+                let activate = batch.iter().any(|&(press, _)| matches!(
+                    press, Press::A | Press::B | Press::Move(_) | Press::Scroll(_)));
+                let hardware = session.route_review_press_in_presentation(&batch, frame, owned,
+                    owned && fits, ReviewPresentation::Painted(&targets), || {});
+                let click = click.filter(|control| targets.iter().any(|(target, _)| target == control));
+                chosen = apply_review_pointer(session, hardware, activate, click, frame);
+            });
+            self.textures.finish(&mut out);
+            chosen
+        }
+    }
+
+    fn stage_root_review_source(modal: &mut ReviewModal) {
+        use ConflictAction::KeepLocalUpload;
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(ReviewControl::Action(KeepLocalUpload), 11), None);
+        session.set_focus(ReviewControl::Continue);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+    }
+
+    #[test]
+    fn cloud_root_raw_escape_cancels_exact_owned_review_once() {
+        use egui::Key::Escape;
+        for scale in [1.0, 1.5] {
+            let mut modal = inert_launch_review();
+            let mut fixture = RawReviewFixture::new(scale);
+            assert_eq!(fixture.frame(&mut modal, 10, 1, vec![raw_review_key(Escape, true)], &[],
+                true, None), None, "the opening frame cannot take Back");
+            assert_eq!(fixture.frame(&mut modal, 11, 1, vec![raw_review_key(Escape, true)], &[],
+                true, None), None, "held no-release repeat");
+            assert_eq!(fixture.frame(&mut modal, 12, 1, vec![raw_review_key(Escape, false)], &[],
+                true, None), None);
+            let result = fixture.frame(&mut modal, 13, 1, vec![raw_review_key(Escape, true)],
+                &[], false, None);
+            assert_eq!(inert_request_sink(&modal, result), [ConflictAction::Cancel]);
+            assert_eq!(fixture.frame(&mut modal, 14, 1, vec![raw_review_key(Escape, true)], &[],
+                true, None), None, "repeat never sends a second cancel");
+            assert_eq!(fixture.frame(&mut modal, 15, 1, vec![raw_review_key(Escape, true)], &[Press::B],
+                true, None), Some(ConflictAction::Cancel), "real pad Back still outranks a stale Escape");
+        }
+    }
+
+    #[test]
+    fn cloud_root_raw_enter_obeys_painted_focus_and_back_veto() {
+        use egui::Key::{Enter, Escape, Space};
+        use ReviewControl::Continue;
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5] {
+                    let mut modal = inert_launch_review();
+                    let mut fixture = RawReviewFixture::new(scale);
+                    assert_eq!(fixture.frame(&mut modal, 10, 1, vec![], &[], true, None), None);
+                    stage_root_review_source(&mut modal);
+                    assert_eq!(fixture.frame(&mut modal, 11, 1, vec![raw_review_key(Enter, true)],
+                        &[], false, None), None, "not painted");
+                    assert_eq!(fixture.frame(&mut modal, 12, 1,
+                        vec![raw_review_key(Enter, false), raw_review_key(Space, true)],
+                        &[], true, None), None, "a generic keyboard A is not Enter");
+                    assert_eq!(fixture.frame(&mut modal, 13, 1, vec![raw_review_key(Enter, true)],
+                        &[], true, None), Some(KeepLocalUpload), "fresh Enter on painted Continue");
+
+                    let mut modal = inert_launch_review();
+                    let mut fixture = RawReviewFixture::new(scale);
+                    assert_eq!(fixture.frame(&mut modal, 10, 1, vec![], &[], true, None), None);
+                    stage_root_review_source(&mut modal);
+                    let both = vec![raw_review_key(Enter, true), raw_review_key(Escape, true)];
+                    let result = fixture.frame(&mut modal, 11, 1, both, &[], true, Some(Continue));
+                    assert_eq!(inert_request_sink(&modal, result), [Cancel]);
+                    assert!(modal.session.as_ref().unwrap().selected_source().is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn cloud_root_repeat_and_stale_turn_do_not_cross_launch_stages() {
+        use egui::Key::{Enter, Escape};
+        use ConflictAction::Cancel;
+        let mut modal = inert_launch_review();
+        let mut fixture = RawReviewFixture::new(1.0);
+        assert_eq!(fixture.frame(&mut modal, 10, 1, vec![], &[], true, None), None);
+        stage_root_review_source(&mut modal);
+        assert_eq!(fixture.frame(&mut modal, 11, 2, vec![raw_review_key(Enter, true)], &[],
+            true, None), None, "new visit retires even a fresh old-scope batch");
+        let mut replacement = sample_report(true);
+        replacement.app_id = 441;
+        modal.open_manual(1, 441, "synthetic/other-copy".into(), replacement, DriveLocation::Internal, 12);
+        assert_eq!(fixture.frame(&mut modal, 12, 3,
+            vec![raw_review_key(Enter, true), raw_review_key(Escape, true)],
+            &[], true, None), None, "neither repeat nor a fresh Back can select a replacement on first paint");
+        assert_eq!(fixture.frame(&mut modal, 13, 3,
+            vec![raw_review_key(Enter, true), raw_review_key(Escape, true)],
+            &[], true, None), None, "held keys cannot acquire the new scope");
+        assert_eq!(fixture.frame(&mut modal, 14, 3,
+            vec![raw_review_key(Enter, false), raw_review_key(Escape, false)],
+            &[Press::B], true, None), Some(Cancel));
+
+        for (playing, launching) in [(Some(440), None), (None, Some(440))] {
+            let mut modal = inert_launch_review();
+            let mut fixture = RawReviewFixture::new(1.5);
+            assert_eq!(fixture.frame(&mut modal, 10, 1, vec![raw_review_key(Enter, true)], &[],
+                true, None), None);
+            modal.revalidate(11, 1, true, |_| false, playing, launching, |_| None);
+            assert!(modal.session.is_none());
+            assert_eq!(fixture.frame(&mut modal, 11, 1, vec![raw_review_key(Enter, true)], &[],
+                true, None), None);
+        }
+    }
+
     #[test]
     fn w52_m24m_clipped_owned_review_back_vetoes_a_but_reentry_does_not_take_old_back() {
         use ConflictAction::{Cancel, KeepLocalUpload};

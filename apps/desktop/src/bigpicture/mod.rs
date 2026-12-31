@@ -1712,6 +1712,7 @@ pub struct BigPicture {
     pub(crate) game_gear_menu: Option<steam_ui::game_menus::GameGearMenuState>,
     /// Exclusive Steam Library overlay: `X` Filter Drawer or `☰` Sort By dialog.
     pub(crate) library_filter_drawer: Option<steam_ui::library::LibraryFilterDrawerState>,
+    library_filter_repeat_holds: input::LibraryFilterRepeatHolds,
     /// Cached ambient blurred hero backdrop URI for SteamOS Home (released on leaving Home).
     pub(crate) home_backdrop: Option<String>,
     /// Outstanding achievement requests, released on reply so evicted lists can reload.
@@ -1986,9 +1987,27 @@ impl BigPicture {
     }
 
     pub(crate) fn close_library_filter_drawer(&mut self) {
+        self.library_filter_repeat_holds.clear();
         if self.library_filter_drawer.take().is_some() {
             self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
         }
+    }
+
+    fn handle_library_filter_press_batch(
+        &mut self, presses: &[(Press, bool)], now: f64, nav_sounds: nav_sound::PlaybackPolicy,
+    ) -> bool {
+        let Some(drawer) = self.library_filter_drawer.as_mut() else { return false; };
+        for &(press, _) in presses {
+            if !drawer.handle_press_with_feedback(press, now, nav_sounds) { continue; }
+            if press == Press::X {
+                // Do not make X a global repeat boundary. The drawer that
+                // actually discarded its draft retires only its own holds.
+                self.library_filter_repeat_holds.retire();
+            }
+            self.close_library_filter_drawer();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn toggle_library_filter_drawer(&mut self, now: f64) {
@@ -5733,8 +5752,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         // a routing decision. Only the ordinary launcher branch may use its hold.
         let (event, physical_osk_x, fps_receipt, _movement) = match event {
             PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true, None, None),
-            PadEvent::NavigationMove { dir, source, repeated, fps } =>
-                (PadEvent::Press(Press::Move(dir)), false, fps, Some((dir, source, repeated))),
+            PadEvent::NavigationMove { dir, source, repeated, fps, hold } => {
+                // The reader and ROOT share the exact hold. Reject a repeat
+                // that was already in flight when the filter drawer closed.
+                if repeated && hold.as_ref().is_some_and(input::LibraryDirectionHold::retired) { continue; }
+                (PadEvent::Press(Press::Move(dir)), false, fps, Some((dir, source, repeated, hold)))
+            }
             event => (event, false, None, None),
         };
         if pad_event_counts_as_user_activity(&event) {
@@ -5915,11 +5938,23 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 {
                     input::receive_qam_fps_pad(ctx, fps_receipt);
                 }
-                #[cfg(target_os = "linux")]
                 if focused && bp.active && signed_in && !playing && !app.exiting && !app.demo
-                    && let Some((dir, source, repeated)) = _movement
+                    && let Some((dir, source, repeated, hold)) = _movement
                 {
+                    if let Some(hold) = hold
+                        && bp.library_filter_drawer.is_some() && bp.menu.is_none()
+                        && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+                        && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+                        && !bp.activate_product.is_open() && !bp.launch_dialog
+                        && !bp.osk_open() && !bp.guide_chord_sheet && !bp.is_lock_screen_active()
+                        && bp.shortcut_picker.is_none()
+                    {
+                        bp.library_filter_repeat_holds.observe(source, dir, hold);
+                    }
+                    #[cfg(target_os = "linux")]
                     bp.media.note_crop_pad_direction(dir, source, repeated);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = repeated;
                 }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13336,6 +13371,7 @@ impl BigPicture {
             && !detail_editor_owned && !home_thread_editor_owned && !app.exiting {
             self.observe_steam_hint_input(&ctx);
         }
+        let mut cloud_review_keys = input::CloudReviewKeyEdges::default();
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.
@@ -13366,6 +13402,17 @@ impl BigPicture {
         } else if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
+            let typing = typing || local_keyboard || private_beta_owned || quick_chat_owned
+                || detail_editor_owned || home_thread_editor_owned;
+            let mut root_keys = || {
+                if conflict_open {
+                    let (keys, edges) = input::keyboard_cloud_review(&ctx, typing, quick_chat_home);
+                    cloud_review_keys = edges;
+                    keys
+                } else {
+                    input::keyboard_root(&ctx, typing, quick_chat_home)
+                }
+            };
             #[cfg(target_os = "linux")]
             let presses = match web_route {
                 quick_access::web_input_guard::KeyboardRouteMode::WebDraftExclusive => {
@@ -13379,13 +13426,11 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_presses(input::keyboard_root(
-                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now)
+                    self.drain_presses(root_keys(), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_presses(input::keyboard_root(
-                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now);
+            let presses = self.drain_presses(root_keys(), now);
             presses
         };
         if let Some(shortcut) = menu_shortcut {
@@ -13593,9 +13638,11 @@ impl BigPicture {
         if fresh_chat_back {
             let frame = ctx.cumulative_frame_nr();
             ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-frame"), frame));
-        } else if !replay_chat_back && let Some(back) =
+        } else if !replay_chat_back && let Some(back) = if conflict_open && !pin_open {
+            cloud_review_keys.preferred_root_back(&presses)
+        } else {
             presses.iter().find(|(press, _)| *press == Press::B).copied()
-        {
+        } {
             presses.clear();
             presses.push(back);
         }
@@ -13678,7 +13725,9 @@ impl BigPicture {
             return;
         }
         let conflict_presses = if conflict_open && !pin_open {
-            std::mem::take(&mut presses)
+            // The source bit of ROOT's chosen input is not its freshness.
+            // The Cloud presenter still owns the final input/paint gates.
+            cloud_review_keys.into_review_presses(std::mem::take(&mut presses))
         } else {
             Vec::new()
         };
@@ -13851,20 +13900,8 @@ impl BigPicture {
             } else if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-            } else {
-                let mut should_close = false;
-                if let Some(drawer) = &mut self.library_filter_drawer {
-                    for (p, _) in &presses {
-                        if drawer.handle_press_with_feedback(*p, now, nav_sounds) {
-                            should_close = true;
-                            break;
-                        }
-                    }
-                }
-                if should_close {
-                    self.close_library_filter_drawer();
-                    ctx.request_repaint();
-                }
+            } else if self.handle_library_filter_press_batch(&presses, now, nav_sounds) {
+                ctx.request_repaint();
             }
         } else if osk_active {
             for (p, from_keys) in presses {
@@ -15204,7 +15241,7 @@ impl BigPicture {
                 pin_modal::PinModalOutcome::Unlocked => {
                     modal.wipe_draft();
                     self.persist_pin_controller();
-                    f.actions.push(Action::Toast(t!("Unlock Family View").to_owned()));
+                    f.actions.push(Action::Toast(modal.unlock_notice()));
                 }
                 pin_modal::PinModalOutcome::Configured => {
                     modal.wipe_draft();

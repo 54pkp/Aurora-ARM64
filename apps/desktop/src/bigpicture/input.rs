@@ -843,6 +843,35 @@ pub enum ForceQuitEvent {
     Revoked(ForceQuitTicket),
 }
 
+/// One continuous physical direction on one reader source. Only an X
+/// actually accepted by the owning Library filter visit can retire it.
+#[derive(Clone, Default)]
+pub struct LibraryDirectionHold(std::sync::Arc<AtomicBool>);
+
+impl LibraryDirectionHold {
+    pub(super) fn retired(&self) -> bool { self.0.load(Ordering::Acquire) }
+}
+
+/// Keep at most one observed hold per source/direction for this drawer visit.
+#[derive(Default)]
+pub(super) struct LibraryFilterRepeatHolds(HashMap<(u32, usize), LibraryDirectionHold>);
+
+impl LibraryFilterRepeatHolds {
+    pub(super) fn observe(&mut self, source: u32, dir: Dir, hold: LibraryDirectionHold) {
+        self.0.retain(|_, hold| std::sync::Arc::strong_count(&hold.0) > 1);
+        let direction = match dir { Dir::Up => 0, Dir::Down => 1, Dir::Left => 2, Dir::Right => 3 };
+        self.0.insert((source, direction), hold);
+    }
+
+    pub(super) fn clear(&mut self) { self.0.clear(); }
+
+    pub(super) fn retire(&mut self) {
+        for (_, hold) in self.0.drain() {
+            hold.0.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub enum PadEvent {
     // Actual producer batch generation, not a new action. A tester exit
     // retires events already in transit even if the old sender races ROOT.
@@ -856,6 +885,7 @@ pub enum PadEvent {
     /// uses it only for a focused edit; horizontal FPS proof keeps its scope.
     NavigationMove {
         dir: Dir, source: u32, repeated: bool, fps: Option<QamFpsMoveReceipt>,
+        hold: Option<LibraryDirectionHold>,
     },
     /// Native replay chord stamped at the actual physical reader's enqueue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1918,7 +1948,7 @@ fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
     raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
     let old = inbox.packet(raw.tick);
     let (tx, rx) = mpsc::channel();
-    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(old) }).unwrap();
+    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(old), hold: None }).unwrap();
 
     // The old Move is still queued. New scope receives a real fresh edge
     // *after* the UI's collection of the old event. Sending it cannot make
@@ -1930,7 +1960,7 @@ fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
     raw.observe(&sample(0), &mut generation, true, inbox.scope);
     raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
     let fresh = inbox.packet(raw.tick);
-    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(fresh) }).unwrap();
+    tx.send(PadEvent::NavigationMove { dir: Dir::Right, source: 1, repeated: false, fps: Some(fresh), hold: None }).unwrap();
     assert!(inbox.take((rail, 11), Dir::Right).is_none());
     let PadEvent::NavigationMove { dir: Dir::Right, fps: Some(old), .. } = drained else { panic!() };
     inbox.receive(Some(old));
@@ -2037,6 +2067,7 @@ struct HeldDirections {
     dpad: [bool; 4],
     stick: [bool; 4],
     next: [Option<Instant>; 4],
+    library_repeat_holds: [Option<LibraryDirectionHold>; 4],
     /// Number of repeats already emitted during the current continuous hold,
     /// used to drive smooth fast-scroll acceleration per direction.
     repeat_count: [u16; 4],
@@ -2791,6 +2822,36 @@ impl HeldDirections {
         })
     }
 
+    fn due_navigation(
+        &mut self, now: Instant, first: Duration, repeat: Duration,
+    ) -> impl Iterator<Item = (Dir, bool, LibraryDirectionHold)> + '_ {
+        for i in 0..4 {
+            if self.next[i].is_none() || !self.dpad[i] && !self.stick[i] {
+                self.library_repeat_holds[i] = None;
+            } else if self.library_repeat_holds[i].as_ref().is_some_and(LibraryDirectionHold::retired) {
+                // The original directional control, not the controller or
+                // other axis, must go neutral before a new repeat can arm.
+                self.suppressed_dirs[i] = true;
+                self.dpad[i] = false;
+                self.stick[i] = false;
+                self.next[i] = None;
+                self.repeat_count[i] = 0;
+                self.library_repeat_holds[i] = None;
+            }
+        }
+        let scheduled = self.next;
+        let mut due = [None; 4];
+        for (slot, dir) in due.iter_mut().zip(self.due(now, first, repeat)) {
+            *slot = Some(dir);
+        }
+        due.into_iter().flatten().map(move |dir| {
+            let i = match dir { Dir::Up => 0, Dir::Down => 1, Dir::Left => 2, Dir::Right => 3 };
+            let repeated = scheduled[i].is_some();
+            let hold = self.library_repeat_holds[i].get_or_insert_with(LibraryDirectionHold::default).clone();
+            (dir, repeated, hold)
+        })
+    }
+
     fn due_scroll(&mut self, now: Instant) -> Option<i8> {
         if self.scroll_dir == 0 {
             self.next_scroll = None;
@@ -3278,7 +3339,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
             }
         }
-        let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>, movement: Option<(u32, bool)>| {
+        let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>,
+                          movement: Option<(u32, bool, LibraryDirectionHold)>| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let e = match e {
                 PadEvent::Press(Press::SaveClip) => {
@@ -3291,13 +3353,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ReaderViewChord(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
-                let e = if let (PadEvent::Press(Press::Move(dir)), Some((source, repeated))) = (&e, movement) {
+                let e = if let (PadEvent::Press(Press::Move(dir)), Some((source, repeated, hold))) = (&e, movement) {
                     // A later edge may arrive before ROOT consumes this one.
                     // Carry the exact event's evidence through the channel.
                     let fps = fps_pad_input.as_ref()
                         .filter(|_| matches!(dir, Dir::Left | Dir::Right))
                         .map(|input| input.lock().packet(fps_tick));
-                    PadEvent::NavigationMove { dir: *dir, source, repeated, fps }
+                    PadEvent::NavigationMove { dir: *dir, source, repeated, fps, hold: Some(hold) }
                 } else { e };
                 let e = stamp_capture_pad(&ctx, e);
                 let e = if let Some((epoch, _, _)) = &quicktest_batch
@@ -3621,12 +3683,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         for (&source, state) in held.iter_mut() {
             let physical_tick = state.fps_raw.tick;
             if let Some(tick) = &mut state.fps_raw.tick { tick.fresh = false; }
-            let scheduled = state.next;
-            for dir in state.due(now, first, repeat) {
+            for (dir, repeated, hold) in state.due_navigation(now, first, repeat) {
                 let fps_tick = physical_tick.filter(|tick| exclusive_fps_source && tick.hold.dir == dir);
-                let index = match dir { Dir::Up => 0, Dir::Down => 1, Dir::Left => 2, Dir::Right => 3 };
-                if !send_event(PadEvent::Press(Press::Move(dir)), fps_tick,
-                    Some((source, scheduled[index].is_some()))) {
+                if !send_event(PadEvent::Press(Press::Move(dir)), fps_tick, Some((source, repeated, hold))) {
                     return;
                 }
             }
@@ -4133,6 +4192,78 @@ pub(super) fn keyboard_root(ctx: &egui::Context, typing: bool, editor_home: bool
     keyboard_with_draft(ctx, typing, false, editor_home)
 }
 
+/// Negative by default: a mapped ROOT action's source flag is not a key
+/// edge. Only this foreground Cloud route may attach raw key evidence.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CloudReviewKeyEdges {
+    confirm: bool,
+    back: bool,
+    repeated_back: bool,
+}
+
+impl CloudReviewKeyEdges {
+    fn from_root(ctx: &egui::Context) -> Self {
+        let mut keys = Self::default();
+        if ctx.viewport_id() != egui::ViewportId::ROOT
+            || ctx.current_pass_index() != 0 || ctx.will_discard()
+        {
+            return keys;
+        }
+        ctx.input(|i| {
+            for event in &i.events {
+                let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event
+                    else { continue };
+                if *modifiers != Modifiers::NONE { continue; }
+                match key {
+                    Key::Enter => keys.confirm |= !*repeat,
+                    Key::Escape => {
+                        keys.back |= !*repeat;
+                        keys.repeated_back |= *repeat;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        keys
+    }
+
+    pub(super) fn preferred_root_back(self, presses: &[(Press, bool)]) -> Option<(Press, bool)> {
+        let mut back = presses.iter().copied().filter(|(p, _)| *p == Press::B);
+        let first = back.next()?;
+        if !first.1 || self.back { Some(first) } else {
+            Some(back.find(|(_, keyboard)| !keyboard).unwrap_or(first))
+        }
+    }
+
+    /// Translate ROOT's (press, keyboard source) into the review presenter's
+    /// (press, repeat/unproven) immediately before leaving ROOT's gates.
+    pub(super) fn into_review_presses(
+        self, presses: Vec<(Press, bool)>,
+    ) -> Vec<(Press, bool)> {
+        presses.into_iter().map(|(press, from_keyboard)| {
+            let repeated = from_keyboard && match press {
+                Press::A => !self.confirm,
+                Press::B => !self.back,
+                _ => true,
+            };
+            (press, repeated)
+        }).collect()
+    }
+}
+
+pub(super) fn keyboard_cloud_review(
+    ctx: &egui::Context, typing: bool, editor_home: bool,
+) -> (Vec<Press>, CloudReviewKeyEdges) {
+    let keys = CloudReviewKeyEdges::from_root(ctx);
+    let mut mapped = keyboard_root(ctx, typing, editor_home);
+    if keys.repeated_back && !mapped.contains(&Press::B) {
+        // ARM64 strips non-navigation compositor repeats. Preserve an exact
+        // repeated Escape solely as a veto, not a second Back commitment.
+        mapped.push(Press::B);
+    }
+    (mapped, keys)
+}
+
 /// A focused Web OSK gets the actual Enter edge, never a simulated pad A
 /// that would activate whichever cap happens to be highlighted, and never
 /// lets `F1`/`Home` hijack QAM via Left Menu.
@@ -4599,6 +4730,85 @@ mod tests {
     }
 
     #[test]
+    fn w53_library_filter_x_retires_its_held_direction_and_not_other_sources() {
+        use super::super::{BigPicture, nav_sound::PlaybackPolicy};
+        let (first, repeat) = repeat_times(1);
+        for queued_same_sample in [false, true] {
+            let mut states = HashMap::<u32, HeldDirections>::new();
+            let mut raw_sample = |id, buttons, at, sequence: &[Press]| {
+                let sample = client::LauncherPadSample { id, buttons, ..Default::default() };
+                let state = states.entry(id).or_default();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let mut sample = sample;
+                    state.suppress_held(&mut sample);
+                    let mut nav = Navigation::default();
+                    nav.update(state, &sample, &mut Vec::new());
+                    nav.resolve(&mut states, sequence);
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    state.update_sample_with_swap_at(&sample, &mut Vec::new(), false, at);
+                    if sequence.iter().copied().any(is_repeat_boundary) {
+                        for state in states.values_mut() { state.cancel_repeats(); }
+                    }
+                }
+                states.get_mut(&id).unwrap().due_navigation(at, first, repeat).collect::<Vec<_>>()
+            };
+            let mut bp = BigPicture::default();
+            bp.toggle_library_filter_drawer(1.0);
+            let initial = Instant::now();
+            let base_focus = egui::Id::new("library-filter-base-anchor");
+            bp.focus.current = Some(base_focus);
+            let old = raw_sample(7, BTN_DPAD_DOWN, initial, &[]);
+            assert_eq!((old[0].0, old[0].1), (Dir::Down, false));
+            bp.library_filter_repeat_holds.observe(7, Dir::Down, old[0].2.clone());
+            let mut at = initial + first;
+            for _ in 0..8 {
+                let repeats = raw_sample(7, BTN_DPAD_DOWN, at, &[]);
+                assert_eq!((repeats[0].0, repeats[0].1), (Dir::Down, true));
+                at += repeat;
+            }
+            let in_flight = if queued_same_sample {
+                let mut moves = raw_sample(7, BTN_DPAD_DOWN | BTN_X, at, &[Press::X]);
+                assert_eq!(moves.len(), 1);
+                moves.pop()
+            } else { None };
+            assert!(bp.handle_library_filter_press_batch(
+                &[(Press::X, false)], 2.0, PlaybackPolicy::SILENT));
+            assert!(bp.library_filter_drawer.is_none());
+            assert_eq!(bp.focus.current, Some(base_focus));
+            if let Some((dir, repeated, hold)) = in_flight {
+                assert_eq!(dir, Dir::Down);
+                assert!(repeated && hold.retired(), "an in-flight packet keeps its retired hold");
+            }
+            at += repeat;
+            assert!(raw_sample(7, BTN_DPAD_DOWN, at, &[]).is_empty());
+            assert!(raw_sample(7, BTN_DPAD_DOWN, at + first, &[]).is_empty());
+
+            // Unrelated fresh direction and a controller that never belonged
+            // to this visit still work, even before the old pad releases.
+            at += first + repeat;
+            let other = raw_sample(9, BTN_DPAD_RIGHT, at, &[]);
+            assert_eq!((other[0].0, other[0].1), (Dir::Right, false));
+            assert!(!other[0].2.retired());
+            assert!(!bp.handle_library_filter_press_batch(&[(Press::X, false)], 3.0, PlaybackPolicy::SILENT));
+            let ordinary = raw_sample(9, BTN_DPAD_RIGHT, at + first, &[Press::X]);
+            assert!(ordinary[0].1 && !ordinary[0].2.retired());
+
+            at += first + repeat;
+            assert!(raw_sample(7, 0, at, &[]).is_empty());
+            let fresh = raw_sample(7, BTN_DPAD_DOWN, at + repeat, &[]);
+            assert_eq!((fresh[0].0, fresh[0].1), (Dir::Down, false));
+            assert!(!fresh[0].2.retired());
+            let at = at + repeat + first;
+            assert!(raw_sample(7, BTN_DPAD_DOWN, at, &[])[0].1);
+            assert!(raw_sample(7, BTN_DPAD_DOWN, at + repeat, &[Press::B]).is_empty());
+            assert!(raw_sample(7, BTN_DPAD_DOWN, at + repeat + first, &[]).is_empty());
+        }
+    }
+
+    #[test]
     fn controller_levels_keep_their_order() {
         let (slow, normal, fast) = (repeat_times(0), repeat_times(1), repeat_times(2));
         assert!(slow.1 > normal.1 && normal.1 > fast.1);
@@ -4683,10 +4893,10 @@ mod tests {
         rx.try_iter()
             .map(|event| match event {
                 PadEvent::Connected(n) => ReaderEdge::Connected(n),
-                PadEvent::NavigationMove { source, dir, repeated: false, fps: None } => {
+                PadEvent::NavigationMove { source, dir, repeated: false, fps: None, .. } => {
                     ReaderEdge::FreshMove(source, dir)
                 }
-                PadEvent::NavigationMove { source, dir, repeated, fps } => panic!(
+                PadEvent::NavigationMove { source, dir, repeated, fps, .. } => panic!(
                     "unexpected navigation: source={source} dir={dir:?} repeated={repeated} fps={}",
                     fps.is_some()
                 ),

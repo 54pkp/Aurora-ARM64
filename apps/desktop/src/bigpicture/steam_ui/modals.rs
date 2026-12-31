@@ -2619,11 +2619,7 @@ pub(crate) fn draw_pin_modal_in(
             Id::new(("pin-covered", host.opened_frame)), false, 1.0);
         return (events, false);
     }
-    let title = match spec.purpose {
-        PinModalPurpose::Unlock => t!("Unlock Family View"),
-        PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
-        PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
-    };
+    let title = crate::bigpicture::pin_modal::pin_modal_title(spec.purpose, spec.mandatory);
     let prompt = pin_modal_prompt(spec.purpose, spec.confirm_second_stage, spec.input_mode);
     let mode_label = spec.input_mode.label();
     let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
