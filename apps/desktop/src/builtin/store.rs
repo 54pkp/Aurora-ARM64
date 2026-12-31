@@ -2625,7 +2625,13 @@ impl Extension for Store {
         if matches!(event,client::Event::Wallet{..}|client::Event::AccountInfo{..}) {
             // Observe market boundaries while a wishlist batch exists, not
             // only on its next paint. A -> B -> A cannot inherit that quote.
-            if self.wish_items.is_some() || self.full_search.is_some() { let _ = self.sync_locale(ctx); }
+            // A live native Points visit must also observe the applied market
+            // here, even when none of the other Store surfaces are active.
+            if !self.reconcile_native_points_market(ctx)
+                && (self.wish_items.is_some() || self.full_search.is_some())
+            {
+                let _ = self.sync_locale(ctx);
+            }
             if self.full_search.as_ref().is_some_and(|read| read.key.wallet != ctx.state.wallet.map(|wallet| wallet.1)) { self.full_search = None; }
             self.reconcile_native_shelf_market(ctx);
         }
