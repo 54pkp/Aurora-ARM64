@@ -6,7 +6,7 @@ use std::path::Path;
 
 use model::AppId;
 
-use super::{StorageEntry, storage_details::CachedCopy};
+use super::{StorageEntry, storage_details::{CachedCopy, DetailGameKind}};
 
 const LIMIT: usize = 24;
 
@@ -134,12 +134,12 @@ pub(super) fn first_volume_games(entry: &StorageEntry) -> Vec<super::storage_det
     // Provisional inventory is only a recorded base list; do not read
     // missing/unconfirmed auxiliary categories or guess a completed total.
     distinct_copies(entry).into_iter().map(|copy| super::storage_details::GameLine {
-        app_id: copy.app_id, name: copy.name.clone(), bytes: u128::from(copy.base_bytes),
+        app_id: copy.app_id, name: copy.name.clone(), bytes: u128::from(copy.base_bytes), kind: None,
     }).collect()
 }
 
 pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
-    measured_detail_games(entry, distinct_copies(entry))
+    measured_detail_games(entry, distinct_copies(entry), None)
 }
 
 /// Read-only projection for an exact accounted root whose shared volume
@@ -160,7 +160,8 @@ pub(super) fn accounted_detail_games(
     if entry.breakdown.games_bytes == 0 {
         return Some((Vec::new(), 0));
     }
-    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies)))
+    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies),
+        Some(DetailGameKind::InstalledGame)))
 }
 
 /// Minimal read-only storage projection for strictly verified tools/runtimes
@@ -222,6 +223,7 @@ pub(super) fn accounted_detail_runtimes(
                 app_id: rt.app_id,
                 name: rt.name.clone(),
                 bytes,
+                kind: Some(DetailGameKind::SteamToolOrRuntime),
             }
         })
         .collect();
@@ -229,7 +231,7 @@ pub(super) fn accounted_detail_runtimes(
 }
 
 fn measured_detail_games(
-    entry: &StorageEntry, copies: Vec<&CachedCopy>,
+    entry: &StorageEntry, copies: Vec<&CachedCopy>, kind: Option<DetailGameKind>,
 ) -> (Vec<super::storage_details::GameLine>, usize) {
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());
     let games = copies.into_iter().map(|copy| {
@@ -238,7 +240,7 @@ fn measured_detail_games(
             + u128::from(a.shader_cache_bytes)
             + u128::from(a.compatdata_bytes)
             + u128::from(a.workshop_bytes));
-        super::storage_details::GameLine { app_id: copy.app_id, name: copy.name.clone(), bytes }
+        super::storage_details::GameLine { app_id: copy.app_id, name: copy.name.clone(), bytes, kind }
     }).collect();
     (games, omitted)
 }
@@ -328,11 +330,11 @@ pub(super) fn sort_volume_games(games: &mut [super::storage_details::GameLine], 
 fn w52_storage_last_played_known_descending_unknown_last_and_appid_ties() {
     use super::storage_details::GameLine;
     let mut games = vec![
-        GameLine { app_id: 9, name: "Z".into(), bytes: 500 },
-        GameLine { app_id: 6, name: "B".into(), bytes: 100 },
-        GameLine { app_id: 2, name: "Y".into(), bytes: 20 },
-        GameLine { app_id: 4, name: "A".into(), bytes: 30 },
-        GameLine { app_id: 1, name: "R".into(), bytes: 10 },
+        GameLine { app_id: 9, name: "Z".into(), bytes: 500, kind: None },
+        GameLine { app_id: 6, name: "B".into(), bytes: 100, kind: None },
+        GameLine { app_id: 2, name: "Y".into(), bytes: 20, kind: None },
+        GameLine { app_id: 4, name: "A".into(), bytes: 30, kind: None },
+        GameLine { app_id: 1, name: "R".into(), bytes: 10, kind: None },
     ];
     let dates = PlayedDates::from([(9, 90), (2, 90), (6, 60), (4, 0)]);
     for _ in 0..2 {

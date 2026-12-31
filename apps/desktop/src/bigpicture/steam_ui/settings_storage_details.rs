@@ -680,12 +680,68 @@ pub(super) struct CachedCopy {
     pub install_dir: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) enum DetailGameKind {
+    InstalledGame,
+    SteamToolOrRuntime,
+}
+
+impl DetailGameKind {
+    fn label(self) -> &'static str {
+        let (key, localized, zh) = match self {
+            Self::InstalledGame => ("Installed game", t!("Installed game"), "已安装游戏"),
+            Self::SteamToolOrRuntime => ("Steam tool/runtime", t!("Steam tool/runtime"), "Steam 工具/运行时"),
+        };
+        // Keep this scope local until the shared translations are integrated.
+        if localized == key && i18n::language() == i18n::Lang::SimplifiedChinese {
+            zh
+        } else {
+            localized
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct GameLine {
     pub app_id: model::AppId,
     pub name: String,
     // Presentation only: preserve recorded totals above the legacy u64 formatter.
     pub bytes: u128,
+    pub kind: Option<DetailGameKind>,
+}
+
+impl GameLine {
+    fn detail_value(&self) -> String {
+        let size = storage_top_apps::recorded_bytes_label(self.bytes);
+        match self.kind {
+            Some(kind) => format!("{} · {size}", kind.label()),
+            None => size,
+        }
+    }
+}
+
+/// The label compares the final localized title and exact bytes, never rounded
+/// capacity or the input order. Only separately identified rows collide.
+fn retain_colliding_game_kinds(games: &mut [GameLine]) {
+    if !games.iter().any(|game| game.kind.is_some()) {
+        return;
+    }
+    let mut seen = std::collections::HashMap::new();
+    for game in games.iter() {
+        seen.entry((game.name.as_str(), game.bytes))
+            .and_modify(|(id, collision): &mut (model::AppId, bool)| {
+                *collision |= *id != game.app_id;
+            })
+            .or_insert((game.app_id, false));
+    }
+    let collisions: Vec<_> = games.iter().map(|game|
+        seen[&(game.name.as_str(), game.bytes)].1
+    ).collect();
+    for (game, collision) in games.iter_mut().zip(collisions) {
+        if !collision {
+            game.kind = None;
+        }
+    }
 }
 
 pub(super) struct DetailView {
@@ -2561,6 +2617,7 @@ fn presented_volume_detail(
         usage.residue = None;
     }
     for game in &mut view.games { titles.apply(game.app_id, &mut game.name); }
+    retain_colliding_game_kinds(&mut view.games);
     (view, usage)
 }
 
@@ -3054,7 +3111,7 @@ impl MeasuredStorageGames {
             let game = &games[source];
             #[cfg(test)]
             record_detail_work(1);
-            let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+            let field = layout(&game.name, &game.detail_value(), None);
             let after = super::settings_detail_row(span, y, field.height(58.0, s), s).bottom();
             let focus = (game.app_id != 0 && counts.get(&game.app_id) == Some(&1))
                 .then(|| scope(game_focus_id(root, game, source)));
@@ -3428,7 +3485,7 @@ fn draw_detail(
                         record_detail_work(1);
                         record_detail_work(3);
                     }
-                    let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+                    let field = layout(&game.name, &game.detail_value(), None);
                     info(&field, rect);
                 }
             }
@@ -3438,7 +3495,7 @@ fn draw_detail(
             for game in &view.games { *game_counts.entry(game.app_id).or_insert(0usize) += 1; }
             for source_index in ordered_games(&view.games, order) {
                 let game = &view.games[source_index];
-                let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+                let field = layout(&game.name, &game.detail_value(), None);
                 let rect = row(y, field.height(58.0, s));
                 y = rect.bottom();
                 let rect = project(rect);
@@ -4073,11 +4130,175 @@ mod tests {
     }
 
     #[test]
+    fn w53_storage_equal_rows_keep_verified_kind_through_real_detail_render() {
+        use crate::bigpicture::{picture_scale, system::display_ergonomics::ViewScalePreference as V};
+        use i18n::Lang;
+
+        // Language is process-global; keep the real localized canvas isolated.
+        const CHILD: &str = "AURORA_W53_STORAGE_KINDS_CHILD";
+        const DONE: &str = "W53_STORAGE_KINDS_DONE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_storage_equal_rows_keep_verified_kind_through_real_detail_render");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        let at = Instant::now();
+        let key = root_focus_volume("/fixture/kinds/Steam", 70, at);
+        let selected = ReadOnlyLibrarySelection::from_volume(&key);
+        let title = "A long shared fixture title 同名合成条目 ".repeat(3);
+        let mut entry = w37_observed_entry(key.root.to_str().unwrap(), 100_000, 21);
+        entry.breakdown.games_bytes = 31;
+        entry.cached_copies[0].name = title.clone();
+        entry.cached_copies.push(CachedCopy {
+            app_id: 30, name: "Distinct smaller fixture".into(), base_bytes: 5,
+            install_dir: key.root.join("smaller"),
+        });
+        let runtime = local::StorageRuntimeEntry {
+            app_id: 5, name: title, library: key.root.clone(),
+            install_dir: key.root.join("runtime"), size_on_disk: 13,
+        };
+        let other = local::StorageRuntimeEntry {
+            library: PathBuf::from("/fixture/other"), ..runtime.clone()
+        };
+        let reversed_entries = {
+            let mut reversed = entry.clone();
+            reversed.cached_copies.reverse();
+            [reversed]
+        };
+        let entries = [entry];
+        let runtimes = [runtime.clone(), other.clone()];
+        let reversed_runtimes = [other.clone(), runtime];
+        let wrong_runtimes = [other];
+        let usage = m33k_storage_usage(31, 100_000);
+        fn snapshot<'a>(
+            receipt: Instant, usage: VolumeStorageUsage, entries: &'a [StorageEntry],
+            runtimes: &'a [local::StorageRuntimeEntry], complete: bool,
+        ) -> VolumeSnapshot<'a> {
+            VolumeSnapshot::Accounted { receipt, entries, usage, app_usage_complete: complete, runtimes }
+        }
+        let normal = snapshot(at, usage, &entries, &runtimes, true);
+        let reversed = snapshot(at, usage, &reversed_entries, &reversed_runtimes, true);
+        let incomplete = snapshot(at, usage, &entries, &runtimes, false);
+        let wrong_root = snapshot(at, usage, &entries, &wrong_runtimes, true);
+
+        let paint_projection = |snap| {
+            let exact = observed_volume(&selected, snap).unwrap();
+            presented_volume_detail(&selected, exact, snap, None, Default::default(), |_| String::new()).0
+        };
+        let view = paint_projection(normal);
+        assert_eq!(view.games, paint_projection(reversed).games);
+        for (order, expected) in [
+            (DetailOrder::Largest, [5, 21, 30]),
+            (DetailOrder::Smallest, [30, 5, 21]),
+        ] {
+            let ids: Vec<_> = ordered_games(&view.games, order).into_iter()
+                .map(|i| (view.games[i].app_id, view.games[i].kind))
+                .collect();
+            assert_eq!(ids, expected.map(|id| (id, match id {
+                5 => Some(DetailGameKind::SteamToolOrRuntime),
+                21 => Some(DetailGameKind::InstalledGame),
+                _ => None,
+            })));
+        }
+        assert!(paint_projection(incomplete).games.is_empty());
+        assert!(paint_projection(wrong_root).games.iter().all(|row| row.kind.is_none()));
+        let first = view.games.iter().find(|row| row.app_id == 21).unwrap();
+        let mut uncertain_pair = [first.clone(), GameLine { app_id: 40, kind: None, ..first.clone() }];
+        retain_colliding_game_kinds(&mut uncertain_pair);
+        assert!(uncertain_pair[0].kind.is_some() && uncertain_pair[1].kind.is_none());
+        let mut different_exact_bytes = [first.clone(), GameLine {
+            app_id: 40, bytes: first.bytes + 1, ..first.clone()
+        }];
+        retain_colliding_game_kinds(&mut different_exact_bytes);
+        assert!(different_exact_bytes.iter().all(|row| row.kind.is_none()));
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 2000.0));
+        let pane = Rect::from_min_size(pos2(80.0, 20.0), egui::vec2(320.0, 1850.0));
+        let visit = Id::unique("m36b-storage-kind-readout");
+        for (lang, installed, tool) in [
+            (Lang::English, "Installed game", "Steam tool/runtime"),
+            (Lang::SimplifiedChinese, "已安装游戏", "Steam 工具/运行时"),
+        ] {
+            i18n::set_language(lang);
+            for scale in [V::Auto { restore: 1.5 }, V::Manual(1.5)] {
+                let s = picture_scale(screen, 1.0, 1.0, None, scale.effective_multiplier(), false);
+                for via_cache in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let mut paint = |snapshot, order| {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            focus.begin(ui, None, false);
+                            let sort = sort_id(selected.root()).with(selected.row_id());
+                            let state = (if via_cache { sort.with(visit) } else { sort }).with("order");
+                            let frame = ui.ctx().cumulative_frame_nr();
+                            ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
+                            result = Some(draw_observed(ui, &mut focus, pane, pane.top(), s, 1.5, true,
+                                &selected, snapshot, None, false, &[], |_| String::new(),
+                                via_cache.then_some(visit), DetailPresentation::default()));
+                        });
+                        textures.finish(&mut out);
+                        let result = result.unwrap();
+                        assert!(!result.back && !result.manage && result.media.is_none());
+                        out.shapes
+                    };
+                    for (snapshot, order) in [(normal, DetailOrder::Largest), (reversed, DetailOrder::Smallest)] {
+                        let shapes = paint(snapshot, order);
+                        let value = |label| format!("{label} · {}", storage_top_apps::recorded_bytes_label(13));
+                        let bounds = |label| {
+                            let expected = value(label);
+                            let (text, clip) = shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.job.text == expected =>
+                                    Some((text, shape.clip_rect)),
+                                _ => None,
+                            }).expect("both exact source labels are painted");
+                            assert!(!text.galley.elided);
+                            let ink = text.galley.rect.translate(text.pos.to_vec2());
+                            assert!(clip.expand(0.5).contains_rect(ink));
+                            assert!(pane.expand(0.5).contains_rect(ink));
+                            ink
+                        };
+                        let installed_bounds = bounds(installed);
+                        let tool_bounds = bounds(tool);
+                        assert!(tool_bounds.bottom() < installed_bounds.top(), "exact AppID breaks the tie");
+                        let smaller = shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == "Distinct smaller fixture" =>
+                                Some(text.pos.y),
+                            _ => None,
+                        }).expect("the non-tied item is still painted");
+                        match order {
+                            DetailOrder::Largest => assert!(smaller > installed_bounds.bottom()),
+                            DetailOrder::Smallest => assert!(smaller < tool_bounds.top()),
+                        }
+                    }
+                    for snapshot in [incomplete, VolumeSnapshot::Expired, wrong_root] {
+                        let shapes = paint(snapshot, DetailOrder::Smallest);
+                        assert!(!shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => [installed, tool].iter()
+                                .any(|label| text.galley.job.text.starts_with(&format!("{label} · "))),
+                            _ => false,
+                        }), "old or unverified source labels cannot survive an evidence change");
+                    }
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
     fn ui_w06_c06_order_keeps_cache_and_focus_identity_with_equal_sizes() {
         let games = vec![
-            GameLine { app_id: 7, name: "long".into(), bytes: 20 },
-            GameLine { app_id: 4, name: "same size".into(), bytes: 20 },
-            GameLine { app_id: 9, name: "small".into(), bytes: 5 },
+            GameLine { app_id: 7, name: "long".into(), bytes: 20, kind: None },
+            GameLine { app_id: 4, name: "same size".into(), bytes: 20, kind: None },
+            GameLine { app_id: 9, name: "small".into(), bytes: 5, kind: None },
         ];
         let baseline = games.clone();
         assert_eq!(ordered_games(&games, DetailOrder::Largest), vec![1, 0, 2]);
@@ -4097,8 +4318,8 @@ mod tests {
             library: root.display().to_string(),
             summary: "fixture bytes".to_owned(),
             games: vec![
-                GameLine { app_id: 2, name: "big".into(), bytes: 20 },
-                GameLine { app_id: 3, name: "smaller".into(), bytes: 5 },
+                GameLine { app_id: 2, name: "big".into(), bytes: 20, kind: None },
+                GameLine { app_id: 3, name: "smaller".into(), bytes: 5, kind: None },
             ],
         };
         let baseline = view.games.clone();
@@ -4146,7 +4367,7 @@ mod tests {
         let view = DetailView {
             library: format!("{} · Second", "External storage with an extra long readable label ".repeat(5)),
             summary: format!("{} · 900 GiB", "Measured capacity is available ".repeat(4)),
-            games: vec![GameLine { app_id: 17, name: "Long synthetic installed title".repeat(4), bytes: 300 }],
+            games: vec![GameLine { app_id: 17, name: "Long synthetic installed title".repeat(4), bytes: 300, kind: None }],
         };
         let media = [
             StorageMediaRow { action: StorageMediaAction::Screenshots,
@@ -4236,7 +4457,7 @@ mod tests {
         let view = DetailView {
             library: "Synthetic storage library with a long label ".repeat(8),
             summary: "Synthetic capacity and available space summary ".repeat(8),
-            games: vec![GameLine { app_id: 2, name: "fixture game".into(), bytes: 20 }],
+            games: vec![GameLine { app_id: 2, name: "fixture game".into(), bytes: 20, kind: None }],
         };
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0));
         let game_id = game_focus_id(root, &view.games[0], 0);
@@ -6017,7 +6238,7 @@ mod tests {
         let entries = [entry_a, entry_b];
         let snapshot = VolumeSnapshot::Ready { receipt, entries: &entries };
         let last_game_id = game_focus_id(&root_a, &GameLine {
-            app_id: 202, name: long_zero_name.clone(), bytes: 0,
+            app_id: 202, name: long_zero_name.clone(), bytes: 0, kind: None,
         }, 1);
         for v in [V::Auto { restore: 1.0 }, V::Manual(1.0), V::Manual(1.25), V::Manual(1.5)] {
             let s = picture_scale(screen, 1.0, 1.0, None, v.effective_multiplier(), false);
@@ -6352,7 +6573,7 @@ mod tests {
             &[], false, false);
         let first = first.unwrap();
         assert_eq!(cold[0], 1);
-        assert_eq!(first.content.0.games, [GameLine { app_id: 42, name: "First exact copy".into(), bytes: 300 }]);
+        assert_eq!(first.content.0.games, [GameLine { app_id: 42, name: "First exact copy".into(), bytes: 300, kind: None }]);
         assert_eq!(first.content.1.categories(&[], false)[5], Some(100_000));
         assert_eq!(test_detail_geometry(&ctx).map(|(count, _, _)| count), Some(1));
         assert!(focus.focused().is_some());
@@ -6399,7 +6620,7 @@ mod tests {
             &[], false, false);
         let second = second.unwrap();
         assert_eq!(cold[0], 1);
-        assert_eq!(second.content.0.games, [GameLine { app_id: 42, name: "Second exact copy".into(), bytes: 900 }]);
+        assert_eq!(second.content.0.games, [GameLine { app_id: 42, name: "Second exact copy".into(), bytes: 900, kind: None }]);
         assert_eq!(second.content.1.categories(&[], false)[5], Some(200_000));
         let mut renewed = key_b.clone();
         renewed.receipt = receipt + Duration::from_millis(1);
