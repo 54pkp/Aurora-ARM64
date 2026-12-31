@@ -4,7 +4,7 @@ use super::*;
 use crate::odin_resume::{Input, InputStamp};
 use client::family::{self, CopyOccupancy, CopyUse};
 use client::{Event, State};
-use model::{Family, SteamId};
+use model::{Family, PreferredCopyState, SteamId};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Key = (SteamId, AppId);
@@ -228,6 +228,39 @@ enum OccupancyRemedy {
     ReviewUnusedCopy,
 }
 
+fn verified_unverified_preference_family(
+    state: &State,
+    key: Key,
+) -> Option<(family::FamilyGuardScope, &Family)> {
+    let (me, group) = family::verified_family(state)?;
+    if me != key.0 || group.preferred_copy_state(key.1) != PreferredCopyState::Unverified {
+        return None;
+    }
+    let scope =
+        family::family_guard_scope(state).filter(family::FamilyGuardScope::has_connection_identity)?;
+    let mut rows = group.shared.iter().filter(|app| app.app_id == key.1);
+    let app = rows.next()?;
+    if rows.next().is_some() || app.excluded || app.owners.len() < 2 {
+        return None;
+    }
+    let valid_owners = app.owners.iter().enumerate().all(|(i, owner)| {
+        *owner != 0
+            && !app.owners[..i].contains(owner)
+            && group.members.iter().any(|m| m.steam_id == *owner)
+    });
+    valid_owners.then_some((scope, group))
+}
+
+fn panel_family(state: &State, key: Key) -> Option<(family::FamilyGuardScope, &Family)> {
+    if let (Some(scope), Some(group)) = (
+        identity::copy_access_scope(state, key.1),
+        identity::selectable_family(state, key.1),
+    ) {
+        return Some((scope, group));
+    }
+    verified_unverified_preference_family(state, key)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Catalog {
     scope: Option<client::family::FamilyGuardScope>,
@@ -240,7 +273,7 @@ struct Catalog {
     // Membership/role/rejoin changes invalidate a reviewed preference even
     // when all copies of this particular game still have the same owners.
     roster: Vec<(SteamId, i32, u64)>,
-    preferred: Option<SteamId>,
+    preferred: PreferredCopyState,
     copies: Vec<CopyInfo>,
     // Equal counts do not prove that the same DLC was reviewed.
     common: std::collections::BTreeSet<AppId>,
@@ -253,8 +286,7 @@ impl Catalog {
         if identity::viewer(state)? != key.0 {
             return None;
         }
-        let scope = identity::copy_access_scope(state, key.1)?;
-        let family = identity::selectable_family(state, key.1)?;
+        let (scope, family) = panel_family(state, key)?;
         let mut catalog = Self::build(family, key)?;
         catalog.scope = Some(scope);
         catalog.authority = Some(family::ScopedValue::new(state, ())?);
@@ -312,8 +344,9 @@ impl Catalog {
         // only if the same row projection can identify an actionable owner.
         // Aggregate capacity alone never selects a lender or grants launch.
         let needs_selection = match self.preferred {
-            Some(owner) => pool.copy_use(owner) == CopyUse::InUse,
-            None => pool.in_use_by_others() != 0,
+            PreferredCopyState::Owner(owner) => pool.copy_use(owner) == CopyUse::InUse,
+            PreferredCopyState::Absent => pool.in_use_by_others() != 0,
+            PreferredCopyState::Unverified => return None,
         };
         (needs_selection && self.copies.iter().any(|copy| self.review_target(copy.owner).is_some()))
             .then_some(OccupancyRemedy::ReviewUnusedCopy)
@@ -373,7 +406,7 @@ impl Catalog {
             key,
             family: family.id,
             roster: Self::roster(family),
-            preferred: family.preferred_copy(key.1),
+            preferred: family.preferred_copy_state(key.1),
             copies,
             common,
             complete,
@@ -388,7 +421,9 @@ impl Catalog {
             return None;
         }
         let selected = self.copies.iter().find(|copy| copy.owner == lender)?.extra_index();
-        let preferred = self.preferred?;
+        let PreferredCopyState::Owner(preferred) = self.preferred else {
+            return None;
+        };
         let current = self.copies.iter().find(|copy| copy.owner == preferred)?.extra_index();
         let gained = selected.iter().filter_map(|(&app, &name)| {
             (!current.contains_key(&app)).then_some((app, name))
@@ -413,12 +448,17 @@ impl Catalog {
             && self.copies == current.copies
             && self.common == current.common
             && self.complete == current.complete
-            && current.preferred == Some(lender)
+            && current.preferred == PreferredCopyState::Owner(lender)
             && self.target(lender).is_some()
     }
 
     fn target(&self, lender: SteamId) -> Option<Target> {
-        (lender != 0 && Some(lender) != self.preferred && self.copies.iter().any(|c| c.owner == lender))
+        let selectable = match self.preferred {
+            PreferredCopyState::Absent => true,
+            PreferredCopyState::Owner(current) => current != lender,
+            PreferredCopyState::Unverified => false,
+        };
+        (lender != 0 && selectable && self.copies.iter().any(|c| c.owner == lender))
             .then_some(Target { key: self.key, family: self.family, lender })
     }
 
@@ -481,12 +521,16 @@ enum OwnerRow {
 
 impl OwnerRow {
     fn project(book: &Catalog, owner: SteamId) -> Self {
-        if book.preferred == Some(owner) {
-            Self::Preferred
-        } else if let Some(target) = book.review_target(owner) {
-            Self::Select(target)
-        } else {
-            Self::Unavailable
+        match book.preferred {
+            PreferredCopyState::Owner(preferred) if preferred == owner => Self::Preferred,
+            PreferredCopyState::Unverified => Self::Unavailable,
+            PreferredCopyState::Absent | PreferredCopyState::Owner(_) => {
+                if let Some(target) = book.review_target(owner) {
+                    Self::Select(target)
+                } else {
+                    Self::Unavailable
+                }
+            }
         }
     }
 
@@ -681,7 +725,17 @@ impl Panel {
         }
         self.notice_for(key).or_else(|| {
             (!demo && !exiting && identity::viewer(state) == Some(key.0))
-                .then(|| missing_data_notice(state, key.0))
+                .then(|| {
+                    missing_data_notice(state, key.0).or_else(|| {
+                        panel_family(state, key)
+                            .is_some_and(|(_, group)| {
+                                group.preferred_copy_state(key.1) == PreferredCopyState::Unverified
+                            })
+                            .then(|| {
+                                t!("Could not verify the change. Refresh family copies to check your preference.")
+                            })
+                    })
+                })
                 .flatten()
         })
     }
@@ -810,8 +864,10 @@ impl Panel {
         let key = book.key;
         if book.launch_epoch == Some(state.launch_epoch)
             && book.authority.as_ref().is_some_and(|authority| authority.get(state).is_some())
-            && identity::selectable_family(state, key.1)
-                .is_some_and(|family| Catalog::roster(family) == book.roster)
+            && panel_family(state, key).is_some_and(|(_, family)| {
+                Catalog::roster(family) == book.roster
+                    && family.preferred_copy_state(key.1) == book.preferred
+            })
         {
             return false;
         }
@@ -1006,6 +1062,7 @@ impl ManageState {
                         && group.shared_available
                         && family::status_matches_viewer(me,status)
                         && group.id == book.family && Catalog::roster(group) == book.roster
+                        && group.preferred_copy_state(book.key.1) != PreferredCopyState::Unverified
                         && group.copies(book.key.1,book.key.0).contains(&focus.owner))
                         .then_some(focus)
                 });
@@ -1017,7 +1074,33 @@ impl ManageState {
                 panel.retire_pending();
                 panel.accepted = None;
                 panel.waiting_since = None;
-                panel.unverified.clear();
+                if let Ok(status) = result {
+                    if let Some(group) = status.family.as_ref() {
+                        if group.shared_available {
+                            // Only clear apps whose preference was actually verified by this
+                            // response; never collapse a failed preference RPC or contradictory
+                            // app record into verified absence.
+                            panel.unverified.retain(|&(owner, app_id)| {
+                                owner != me
+                                    || !group.preferred_lenders_verified()
+                                    || (group.shared.iter().any(|s| s.app_id == app_id && !s.excluded)
+                                        && group.preferred_copy_state(app_id)
+                                            == PreferredCopyState::Unverified)
+                            });
+                            for shared in &group.shared {
+                                if shared.app_id != 0
+                                    && group.copies(shared.app_id, me).len() >= 2
+                                    && group.preferred_copy_state(shared.app_id)
+                                        == PreferredCopyState::Unverified
+                                {
+                                    panel.unverified.insert((me, shared.app_id));
+                                }
+                            }
+                        }
+                    } else {
+                        panel.unverified.retain(|&(owner, _)| owner != me);
+                    }
+                }
                 panel.fresh_for = (result.is_ok() && !shared_missing).then_some(me);
                 panel.fresh_family = (!shared_missing)
                     .then(|| result.as_ref().ok().and_then(|status| status.family.as_ref())
@@ -1027,7 +1110,7 @@ impl ManageState {
                     panel.notice = Some(t!("Unable to load family copies. Try again."));
                 } else if shared_missing {
                     panel.notice = Some(t!("Could not load the family library."));
-                } else if reviewing {
+                } else if reviewing && !details.is_some_and(|key| panel.unverified.contains(&key)) {
                     panel.notice = Some(t!("Family details changed. Review the copies again."));
                 }
             }
@@ -1894,7 +1977,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && bp.manage.launch.is_none()
         && handoff::focused(ui.ctx());
 
-    let scope = identity::copy_access_scope(&f.app.state, key.1);
+    let access_scope = identity::copy_access_scope(&f.app.state, key.1);
+    let scope = panel_family(&f.app.state, key).map(|(scope, _)| scope);
     let VisibleCopies { report: visible_report, sole } = visible_copies(&f.app.state, key);
     let display_clip = ui.clip_rect().intersect(f.view);
     let arm_display_expiry = |top, bottom| {
@@ -1917,7 +2001,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     let prior = panel.chooser_paint.take();
     let review_was_open = panel.review.is_some();
     let retired_by_event=std::mem::take(&mut panel.retired_input);
-    let mut review_retired=panel.revisit(enabled && scope.is_some(),frame,wake)||retired_by_event;
+    let mut review_retired=panel.revisit(enabled && access_scope.is_some(),frame,wake)||retired_by_event;
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
         review_retired = true;
         panel.clear_view();
@@ -1987,7 +2071,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     let return_to_refresh = review_disappeared || prior.as_ref()
         .is_some_and(|paint| paint.focused_owner(key, bp.focus.current));
-    if !bp.manage.family_copy.fresh(key) {
+    let unverified_preference_readonly = bp.manage.family_copy.fresh_for == Some(key.0)
+        && bp.manage.family_copy.fresh_family.is_some()
+        && panel_family(&f.app.state, key).is_some_and(|(_, group)| {
+            bp.manage.family_copy.fresh_family == Some(group.id)
+                && group.preferred_copy_state(key.1) == PreferredCopyState::Unverified
+        });
+    if !bp.manage.family_copy.fresh(key) && !unverified_preference_readonly {
         if return_to_refresh || bp.focus.current == Some(recheck_row_id(key)) {
             redirect_chooser_focus(bp, refresh_row_id(key));
         }
@@ -2071,6 +2161,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     arm_display_expiry(occupancy_top, *y);
     let cancel_id = Id::unique(("family-cancel", key));
+    if !panel.fresh(key) || book.preferred == PreferredCopyState::Unverified {
+        panel.review = None;
+    }
     if let Some(review) = panel.review {
         let review_top = *y;
         let has_live_use = book.occupancy.is_some();
@@ -3139,7 +3232,7 @@ mod tests {
         let unbound = model::FamilyPlayingMember { member: 9, owner: 0 };
         w47_copy_running(&mut state, key.1, vec![bound]);
         let partial = Catalog::read(&state, key).unwrap();
-        assert_eq!(partial.preferred, None);
+        assert_eq!(partial.preferred, PreferredCopyState::Absent);
         assert_eq!(partial.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
         assert_eq!(chooser_actions(&partial), vec![9]);
         let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(partial), ..Default::default() };
@@ -3280,7 +3373,7 @@ mod tests {
         assert_eq!(chooser_actions(&released), [9, 10]);
         assert!(matches!(OwnerRow::project(&released, 9), OwnerRow::Select(Target { lender: 9, .. })));
         assert!(panel.review.is_none() && panel.pending.is_none(), "the report does not select or write");
-        assert_eq!(panel.catalog.as_ref().unwrap().preferred, Some(8));
+        assert_eq!(panel.catalog.as_ref().unwrap().preferred, PreferredCopyState::Owner(8));
         assert!(panel.confirm(Some(&released), 11, None).is_none());
         panel.select(9, 12, None);
         assert!(panel.review.is_some(), "a new deliberate selection can review");
@@ -3486,7 +3579,7 @@ mod tests {
         assert!(chooser.confirm(Some(&live), 21, None).is_none() && chooser.pending.is_none());
         chooser.select(9, 22, None);
         assert_eq!(chooser.confirm(Some(&live), 23, None).unwrap().1.lender, 9);
-        assert_eq!(Catalog::read(&state, key).unwrap().preferred, Some(8)); // no command was sent.
+        assert_eq!(Catalog::read(&state, key).unwrap().preferred, PreferredCopyState::Owner(8)); // no command was sent.
         let (mut personal, _) = w47_copy_fixture(&[7]);
         w47_copy_running(&mut personal, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 7 }]);
         assert!(BlockWitness::read(&personal, key).is_none(), "a personal copy isn't called borrowed");
@@ -3972,7 +4065,7 @@ mod tests {
         // preference or make the still-borrowed A playable.
         w47_copy_running(&mut state, key.1, vec![a]);
         let released = Catalog::read(&state, key).unwrap();
-        assert_eq!(released.preferred, Some(8));
+        assert_eq!(released.preferred, PreferredCopyState::Owner(8));
         assert_eq!(released.copy_use(8), CopyUse::InUse);
         assert_eq!(released.copy_use(9), CopyUse::NotInUseByOther);
         assert_eq!(released.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
@@ -4007,7 +4100,7 @@ mod tests {
         panel.select(9, 14, None);
         let (_, target) = panel.confirm(Some(&current), 15, None).unwrap();
         assert_eq!((target.key, target.lender), (key, 9));
-        assert_eq!(Catalog::read(&state, key).unwrap().preferred, Some(8),
+        assert_eq!(Catalog::read(&state, key).unwrap().preferred, PreferredCopyState::Owner(8),
             "review only produces an exact target; no service mutation or readback was performed");
     }
 
@@ -4154,7 +4247,7 @@ mod tests {
         assert!(previous.scope != reconnected.scope && previous.launch_epoch != reconnected.launch_epoch);
         assert!(previous.authority.as_ref().unwrap().get(&state).is_none());
         assert!(reconnected.occupancy.is_none(), "catalogue is not the first exact running report");
-        assert_eq!(reconnected.preferred, Some(8));
+        assert_eq!(reconnected.preferred, PreferredCopyState::Owner(8));
         assert_eq!(reconnected.copy_use(8), CopyUse::Unknown);
         assert_eq!(reconnected.copy_use(9), CopyUse::Unknown);
         assert!(reconnected.waiting_for_exact_copy_use());
@@ -4687,7 +4780,7 @@ mod tests {
         bp.manage.family_event(&switched, key.0);
         assert!(family::copy_occupancy(&state, key.1).is_none());
         let after_switch = Catalog::read(&state, key).unwrap();
-        assert_eq!(after_switch.preferred, Some(9));
+        assert_eq!(after_switch.preferred, PreferredCopyState::Owner(9));
         assert!(after_switch.waiting_for_exact_copy_use());
         bp.manage.family_copy.verify_accepted(key, Some(&after_switch));
         assert!(bp.manage.family_copy.fresh(key));
@@ -4940,5 +5033,573 @@ mod tests {
         assert_ne!(notice_changed[0], notice_offline);
         assert_ne!(notice_changed[0], notice_err);
         assert_ne!(notice_changed[0], notice_no_shared);
+    }
+
+    #[test]
+    fn w53_m30q_preference_refresh_distinguishes_absent_from_unverified() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use model::PreferredLendersStatus;
+
+        const CHILD: &str = "AURORA_W53_M30Q_PREF_REFRESH_CHILD";
+        const DONE: &str = "W53_M30Q_PREF_REFRESH_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_m30q_preference_refresh_distinguishes_absent_from_unverified");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    &test,
+                    "--nocapture",
+                    "--skip",
+                    "--demo",
+                    "--skip",
+                    "--no-local",
+                    "--skip",
+                    "--no-auto-login",
+                ])
+                .env(CHILD, "1")
+                .env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "STEAM_ROOT",
+            ] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("run isolated M30Q family preference fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "isolated M30Q family preference fixture exited {}: {stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap()
+            .expect("must never construct a live client");
+        store::disable_for_preview().unwrap();
+
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            visit(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                visit(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let drain_commands = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| -> Vec<Command> {
+            let mut drained = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                drained.push(cmd);
+            }
+            drained
+        };
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.demo = false;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(cmd_tx);
+
+        let me: SteamId = 7;
+        let owner_a: SteamId = 8;
+        let owner_b: SteamId = 9;
+        let foreign: SteamId = 77;
+        let app_id: AppId = 91;
+        let other_app: AppId = 92;
+        let family_id: u64 = 12;
+        let key: Key = (me, app_id);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1400.0));
+        let view = screen.shrink2(vec2(24.0, 24.0));
+        let mut resident_ids = std::collections::BTreeSet::new();
+
+        let make_group = |preferred: Vec<(AppId, SteamId)>, preferred_status: PreferredLendersStatus| Family {
+            id: family_id,
+            name: "Fixture Family".into(),
+            members: [me, owner_a, owner_b]
+                .map(|steam_id| model::FamilyMember {
+                    steam_id,
+                    role: model::FamilyRole::Adult,
+                    ..Default::default()
+                })
+                .to_vec(),
+            shared: vec![
+                model::SharedApp {
+                    app_id,
+                    name: "Shared Target".into(),
+                    owners: vec![owner_a, owner_b],
+                    excluded: false,
+                },
+                model::SharedApp {
+                    app_id: other_app,
+                    name: "Shared Sibling".into(),
+                    owners: vec![owner_a, owner_b],
+                    excluded: false,
+                },
+            ],
+            shared_available: true,
+            shared_dlc_complete: true,
+            shared_dlc: vec![
+                model::SharedDlc {
+                    app_id: 901,
+                    parent: app_id,
+                    name: "CommonPack".into(),
+                    owners: vec![owner_a, owner_b],
+                },
+                model::SharedDlc {
+                    app_id: 902,
+                    parent: app_id,
+                    name: "OnlyA".into(),
+                    owners: vec![owner_a],
+                },
+                model::SharedDlc {
+                    app_id: 903,
+                    parent: app_id,
+                    name: "OnlyB".into(),
+                    owners: vec![owner_b],
+                },
+            ],
+            preferred,
+            preferred_status,
+            ..Default::default()
+        };
+
+        let mut epoch: u64 = 30;
+        let _skin_guard = super::super::super::SteamSkinFrameGuard::enter(true);
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.5_f32] {
+                    epoch += 1;
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.sync_skin_with_ctx(&ctx);
+                    bp.open(Page::GameManage(app_id), 1.0);
+
+                    app.state = State::default();
+                    let inv_key = std::sync::Arc::new(());
+                    let init_events = [
+                        Event::LoggedIn { steam_id: me, account: "fixture".into() },
+                        Event::Link(client::Link::Online),
+                        Event::LaunchEpoch { owner: me, epoch },
+                        Event::InventoryAccess { owner: me, key: inv_key },
+                    ];
+                    for ev in &init_events {
+                        app.state.apply(ev);
+                        bp.manage.family_event(ev, me);
+                    }
+                    bp.manage.family_details = Some(key);
+                    // Two distinct owners sharing the exact same display name.
+                    for owner in [owner_a, owner_b] {
+                        app.state.personas.insert(
+                            owner,
+                            model::Persona {
+                                steam_id: owner,
+                                name: "SameCopyHolder".into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    let label_a = identity::label(&app.state, owner_a);
+                    let label_b = identity::label(&app.state, owner_b);
+                    assert_ne!(label_a, label_b);
+                    assert!(label_a.starts_with("#8 ") && label_b.starts_with("#9 "));
+
+                    let deliver_family = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, group: Family| {
+                        let ev = Event::Family {
+                            steam_id: me,
+                            result: Ok(model::FamilyStatus {
+                                family: Some(group),
+                                role: model::FamilyRole::Adult,
+                                ..Default::default()
+                            }),
+                        };
+                        app.state.apply(&ev);
+                        bp.manage.family_event(&ev, me);
+                    };
+                    let deliver_idle_occupancy = |app: &mut crate::app::SteamApp| {
+                        app.state.apply(&Event::FamilyRunningApps {
+                            steam_id: me,
+                            family_id,
+                            apps: vec![model::FamilyRunningApp { app_id, playing_members: vec![] }],
+                        });
+                    };
+
+                    let mut paint_frame = |app: &mut crate::app::SteamApp,
+                                           bp: &mut BigPicture,
+                                           dir: Option<super::super::super::focus::Dir>,
+                                           press: bool|
+                     -> Vec<String> {
+                        let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                time: Some(now),
+                                focused: true,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                bp.focus.begin(ui, dir, press);
+                                let mut actions = Vec::new();
+                                let mut f = Frame {
+                                    app: &mut *app,
+                                    actions: &mut actions,
+                                    t: ui::Theme::default(),
+                                    s: scale,
+                                    view,
+                                    pad: 24.0,
+                                    now,
+                                    x: false,
+                                    y: false,
+                                    lb: false,
+                                    rb: false,
+                                    lt: false,
+                                    rt: false,
+                                    start: false,
+                                    stick_scroll: 0.0,
+                                };
+                                let mut y = view.top();
+                                super::super::family_copy_show(bp, ui, &mut f, key, &mut y, view.left(), view.width());
+                                let pref = bp.preferred.unwrap_or(refresh_row_id(key));
+                                bp.focus.end(&[pref], pref);
+                                assert!(actions.is_empty(), "isolated family copy fixture emits no side actions");
+                            },
+                        );
+                        textures.with_frame(&mut out, |frame, output| {
+                            resident_ids.extend(output.textures_delta.set.keys().copied());
+                            for &id in &resident_ids {
+                                let image = frame.image(id).expect("resident family copy texture");
+                                assert!(
+                                    image.size[0] > 0
+                                        && image.size[1] > 0
+                                        && image.pixels.len() == image.size[0] * image.size[1]
+                                );
+                            }
+                            for id in &output.textures_delta.free {
+                                resident_ids.remove(id);
+                            }
+                        });
+                        collect_texts(&out.shapes)
+                    };
+
+                    let preferred_suffix = format!("· {}", t!("PREFERRED COPY"));
+                    let has_select_action = |texts: &[String]| {
+                        let select = t!("Select");
+                        let suffix = format!("· {select}");
+                        texts.iter().any(|s| s == select || s.contains(&suffix))
+                    };
+                    let assert_no_write = |cmds: &[Command]| {
+                        assert!(
+                            cmds.iter().all(|c| !matches!(c, Command::SetPreferredLender { .. })),
+                            "unexpected SetPreferredLender command: {cmds:?}"
+                        );
+                    };
+
+                    // Initial verified state: A is saved preference, A and B have fresh exact idle reports.
+                    deliver_family(
+                        &mut app,
+                        &mut bp,
+                        make_group(vec![(app_id, owner_a), (other_app, owner_a)], PreferredLendersStatus::Verified),
+                    );
+                    deliver_idle_occupancy(&mut app);
+
+                    let initial_texts = paint_frame(&mut app, &mut bp, None, false);
+                    assert_eq!(
+                        bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
+                        PreferredCopyState::Owner(owner_a)
+                    );
+                    assert!(initial_texts.iter().any(|s| s == &format!("{label_a} · {}", t!("PREFERRED COPY"))));
+                    assert!(initial_texts.iter().any(|s| s.contains(&label_b)));
+                    assert!(has_select_action(&initial_texts));
+                    assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
+                    assert!(drain_commands(&mut cmd_rx).is_empty());
+
+                    // Trigger real Refresh via the Properties Family Copy painter.
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    let refresh_cmds = drain_commands(&mut cmd_rx);
+                    assert_eq!(refresh_cmds.len(), 1);
+                    assert!(matches!(refresh_cmds[0], Command::LoadFamily { .. }));
+                    assert!(bp.manage.family_copy.loading);
+
+                    // 1. Preference RPC failed ONLY (shared/roster/DLC succeeded), then occupancy recovers.
+                    deliver_family(&mut app, &mut bp, make_group(vec![], PreferredLendersStatus::Unverified));
+                    deliver_idle_occupancy(&mut app);
+                    bp.focus.current = Some(owner_row_id(key, owner_a));
+                    let failed_texts = paint_frame(&mut app, &mut bp, None, true);
+                    assert!(!bp.manage.family_copy.fresh(key));
+                    assert_eq!(
+                        bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
+                        PreferredCopyState::Unverified
+                    );
+                    assert!(chooser_actions(bp.manage.family_copy.catalog.as_ref().unwrap()).is_empty());
+                    assert!(failed_texts.iter().any(|s| s == &format!("{label_a} · {}", t!("Unavailable"))));
+                    assert!(failed_texts.iter().any(|s| s == &format!("{label_b} · {}", t!("Unavailable"))));
+                    assert!(failed_texts.iter().any(|s| s.contains("OnlyA") || s.contains("OnlyB")));
+                    assert!(failed_texts.iter().any(|s| s.contains(t!("Not in use by another family member"))));
+                    assert!(failed_texts.iter().any(|s| s == t!("Refresh family copies")));
+                    assert!(failed_texts.iter().any(|s| {
+                        s == t!("Could not verify the change. Refresh family copies to check your preference.")
+                    }));
+                    assert!(failed_texts.iter().all(|s| !s.contains(&preferred_suffix)));
+                    assert!(!has_select_action(&failed_texts), "old A must not become clickable Select: {failed_texts:?}");
+                    assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
+                    assert!(bp.manage.family_copy.review.is_none());
+                    assert_no_write(&drain_commands(&mut cmd_rx));
+
+                    // Even a second attempt focused on old A or B stays inert and rehomes to Refresh.
+                    bp.focus.current = Some(owner_row_id(key, owner_a));
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
+                    assert!(bp.manage.family_copy.review.is_none());
+                    assert!(drain_commands(&mut cmd_rx).is_empty());
+
+                    // 2. Duplicate / conflicting / illegal non-owner / mixed records for app_id,
+                    //    while sibling other_app remains verified in the same response.
+                    for bad in [
+                        vec![(app_id, owner_a), (app_id, owner_a)],
+                        vec![(app_id, owner_a), (app_id, owner_b)],
+                        vec![(app_id, 999)],
+                        vec![(app_id, 999), (app_id, owner_a)],
+                    ] {
+                        assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
+                        let _ = paint_frame(&mut app, &mut bp, None, false);
+                        let _ = paint_frame(&mut app, &mut bp, None, true);
+                        let cmds = drain_commands(&mut cmd_rx);
+                        assert!(matches!(cmds.as_slice(), [Command::LoadFamily { .. }]));
+
+                        let mut preferred = bad;
+                        preferred.push((other_app, owner_a));
+                        deliver_family(&mut app, &mut bp, make_group(preferred, PreferredLendersStatus::Verified));
+                        deliver_idle_occupancy(&mut app);
+                        bp.focus.current = Some(owner_row_id(key, owner_a));
+                        let bad_texts = paint_frame(&mut app, &mut bp, None, true);
+                        assert!(!bp.manage.family_copy.fresh(key));
+                        assert!(bp.manage.family_copy.fresh((me, other_app)));
+                        assert_eq!(
+                            bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
+                            PreferredCopyState::Unverified
+                        );
+                        assert!(chooser_actions(bp.manage.family_copy.catalog.as_ref().unwrap()).is_empty());
+                        assert!(bad_texts.iter().any(|s| s == &format!("{label_a} · {}", t!("Unavailable"))));
+                        assert!(bad_texts.iter().any(|s| s == &format!("{label_b} · {}", t!("Unavailable"))));
+                        assert!(bad_texts.iter().any(|s| s.contains("OnlyA") || s.contains("OnlyB")));
+                        assert!(bad_texts.iter().any(|s| s == t!("Refresh family copies")));
+                        assert!(bad_texts.iter().any(|s| {
+                            s == t!("Could not verify the change. Refresh family copies to check your preference.")
+                        }));
+                        assert!(bad_texts.iter().all(|s| !s.contains(&preferred_suffix)));
+                        assert!(!has_select_action(&bad_texts));
+                        assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
+                        assert!(bp.manage.family_copy.review.is_none());
+                        assert_no_write(&drain_commands(&mut cmd_rx));
+                    }
+
+                    // 3. Truly verified empty preference: first post-refresh frame fences stale input;
+                    //    only a new independent input enables review and confirms once.
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    assert!(matches!(drain_commands(&mut cmd_rx).as_slice(), [Command::LoadFamily { .. }]));
+                    deliver_family(&mut app, &mut bp, make_group(vec![], PreferredLendersStatus::Verified));
+                    deliver_idle_occupancy(&mut app);
+                    assert!(bp.manage.family_copy.fresh(key));
+
+                    bp.focus.current = Some(owner_row_id(key, owner_a));
+                    let empty_first = paint_frame(&mut app, &mut bp, None, true);
+                    assert_eq!(
+                        bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
+                        PreferredCopyState::Absent
+                    );
+                    assert_eq!(
+                        chooser_actions(bp.manage.family_copy.catalog.as_ref().unwrap()),
+                        vec![owner_a, owner_b]
+                    );
+                    assert!(empty_first.iter().all(|s| !s.contains(&preferred_suffix)));
+                    assert!(has_select_action(&empty_first));
+                    assert!(bp.manage.family_copy.review.is_none(), "stale first-frame press must not arm review");
+                    assert_eq!(bp.focus.current, Some(owner_row_id(key, owner_a)));
+                    assert!(drain_commands(&mut cmd_rx).is_empty());
+
+                    // Independent press on owner A opens review; independent confirm emits 1 SetPreferredLender.
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    let review_a = bp.manage.family_copy.review.expect("new independent press opens review for A");
+                    assert_eq!(review_a.lender, owner_a);
+                    assert!(drain_commands(&mut cmd_rx).is_empty());
+
+                    let review_a_texts = paint_frame(&mut app, &mut bp, None, false);
+                    assert!(review_a_texts.iter().any(|s| s.contains(&label_a)));
+                    assert_eq!(bp.focus.current, Some(Id::unique(("family-cancel", key))));
+                    let confirm_a = Id::unique(("family-confirm", key, owner_a, review_a.frame));
+                    let _ = paint_frame(&mut app, &mut bp, Some(super::super::super::focus::Dir::Down), false);
+                    assert_eq!(bp.focus.current, Some(confirm_a));
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    let cmds_a = drain_commands(&mut cmd_rx);
+                    assert_eq!(cmds_a.len(), 1);
+                    let Command::SetPreferredLender {
+                        request_id: req_a,
+                        family_id: sent_family,
+                        app_id: sent_app,
+                        lender: sent_lender,
+                    } = cmds_a[0]
+                    else {
+                        panic!("expected single SetPreferredLender for owner A, got {cmds_a:?}");
+                    };
+                    assert_eq!((sent_family, sent_app, sent_lender), (family_id, app_id, owner_a));
+
+                    let ack_a = Event::PreferredCopyChanged {
+                        request_id: req_a,
+                        steam_id: me,
+                        family_id,
+                        app_id,
+                        lender: owner_a,
+                        result: Ok(()),
+                    };
+                    app.state.apply(&ack_a);
+                    bp.manage.family_event(&ack_a, me);
+                    let readback_texts = paint_frame(&mut app, &mut bp, None, false);
+                    assert!(readback_texts.iter().any(|s| s == t!("Preferred copy updated.")));
+
+                    // 4. Verified unique A refresh: A is Preferred, only B is Select by full owner ID.
+                    deliver_family(
+                        &mut app,
+                        &mut bp,
+                        make_group(vec![(app_id, owner_a)], PreferredLendersStatus::Verified),
+                    );
+                    deliver_idle_occupancy(&mut app);
+                    bp.focus.current = Some(owner_row_id(key, owner_b));
+                    let unique_texts = paint_frame(&mut app, &mut bp, None, false);
+                    assert_eq!(
+                        bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
+                        PreferredCopyState::Owner(owner_a)
+                    );
+                    assert_eq!(chooser_actions(bp.manage.family_copy.catalog.as_ref().unwrap()), vec![owner_b]);
+                    assert!(unique_texts.iter().any(|s| s == &format!("{label_a} · {}", t!("PREFERRED COPY"))));
+                    assert!(unique_texts.iter().any(|s| s.contains(&label_b)));
+                    assert_eq!(bp.focus.current, Some(owner_row_id(key, owner_b)));
+
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    let review_b = bp.manage.family_copy.review.expect("independent press opens review for B");
+                    assert_eq!(review_b.lender, owner_b);
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    let confirm_b = Id::unique(("family-confirm", key, owner_b, review_b.frame));
+                    let _ = paint_frame(&mut app, &mut bp, Some(super::super::super::focus::Dir::Down), false);
+                    assert_eq!(bp.focus.current, Some(confirm_b));
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    let cmds_b = drain_commands(&mut cmd_rx);
+                    assert_eq!(cmds_b.len(), 1);
+                    let Command::SetPreferredLender {
+                        request_id: req_b,
+                        family_id: sent_family_b,
+                        app_id: sent_app_b,
+                        lender: sent_lender_b,
+                    } = cmds_b[0]
+                    else {
+                        panic!("expected single SetPreferredLender for owner B, got {cmds_b:?}");
+                    };
+                    assert_eq!((sent_family_b, sent_app_b, sent_lender_b), (family_id, app_id, owner_b));
+
+                    // Failed write puts app_id into unverified; foreign account & old scope receipts must not bleed.
+                    let fail_b = Event::PreferredCopyChanged {
+                        request_id: req_b,
+                        steam_id: me,
+                        family_id,
+                        app_id,
+                        lender: owner_b,
+                        result: Err("synthetic preference error".into()),
+                    };
+                    app.state.apply(&fail_b);
+                    bp.manage.family_event(&fail_b, me);
+                    assert!(!bp.manage.family_copy.fresh(key));
+
+                    let foreign_family = Event::Family {
+                        steam_id: foreign,
+                        result: Ok(model::FamilyStatus {
+                            family: Some(make_group(vec![(app_id, owner_a)], PreferredLendersStatus::Verified)),
+                            role: model::FamilyRole::Adult,
+                            ..Default::default()
+                        }),
+                    };
+                    app.state.apply(&foreign_family);
+                    bp.manage.family_event(&foreign_family, me);
+                    assert!(!bp.manage.family_copy.fresh(key), "foreign account Family must not clear unverified");
+
+                    for stale_reply in [
+                        Event::PreferredCopyChanged {
+                            request_id: req_b,
+                            steam_id: foreign,
+                            family_id,
+                            app_id,
+                            lender: owner_b,
+                            result: Ok(()),
+                        },
+                        Event::PreferredCopyChanged {
+                            request_id: req_b,
+                            steam_id: me,
+                            family_id: family_id + 1,
+                            app_id,
+                            lender: owner_b,
+                            result: Ok(()),
+                        },
+                        Event::PreferredCopyChanged {
+                            request_id: req_a,
+                            steam_id: me,
+                            family_id,
+                            app_id,
+                            lender: owner_a,
+                            result: Ok(()),
+                        },
+                    ] {
+                        app.state.apply(&stale_reply);
+                        bp.manage.family_event(&stale_reply, me);
+                        assert!(!bp.manage.family_copy.fresh(key));
+                        assert!(bp.manage.family_copy.accepted.is_none());
+                    }
+
+                    // Rotating connection/epoch retires old scope cleanly without emitting writes.
+                    assert_eq!(bp.manage.family_details, Some(key));
+                    let rotated_access = Event::InventoryAccess { owner: me, key: std::sync::Arc::new(()) };
+                    app.state.apply(&rotated_access);
+                    bp.manage.family_event(&rotated_access, me);
+                    assert!(bp.manage.family_details.is_none());
+                    assert!(bp.manage.family_copy.catalog.is_none() && bp.manage.family_copy.review.is_none());
+
+                    let rotated_epoch = Event::LaunchEpoch { owner: me, epoch: epoch + 100 };
+                    app.state.apply(&rotated_epoch);
+                    bp.manage.family_event(&rotated_epoch, me);
+                    assert!(bp.manage.family_copy.fresh_for.is_none());
+                    assert!(drain_commands(&mut cmd_rx).is_empty());
+                }
+            });
+        }
+
+        println!("{DONE}");
     }
 }
