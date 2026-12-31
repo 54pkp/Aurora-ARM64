@@ -5456,9 +5456,9 @@ impl ToastOverlay {
             let delay = self.managed_sample.delay_from(after_paint);
             if let Some(at) = next_layer_wake(&mut self.next_wake, after_paint, delay) {
                 if !self.host.wake_at(at) {
-                    // This host is closing without consuming the generated
-                    // texture operations; do not carry them into another scope.
-                    out.textures_delta.clear();
+                    // The final pass never reaches the worker. Unlike Drawer,
+                    // Toast always closes and retains no warm painter/context pair.
+                    self.damage.discard_unsubmitted_close(&mut out.textures_delta);
                     self.retire_managed_hud(main, &mut app.overlay, managed_key.is_some());
                     self.close();
                     return true;
