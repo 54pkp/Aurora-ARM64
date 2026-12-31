@@ -393,13 +393,9 @@ impl Gate {
     }
 
     pub(super) fn submit(&mut self, intent: Intent, live: Option<Scope>, conn: &Connection) {
-        use EmailOptionsError::{NotCurrent, Busy, StaleSnapshot};
+        use EmailOptionsError::{NotCurrent, StaleSnapshot};
         let Some(scope) = live.filter(|s| s.uses(conn) && !crate::offline::is_ephemeral(s.owner))
         else { self.retire(); reject(intent, NotCurrent); return };
-        if self.scope.is_some_and(|prior| prior != scope)
-            || self.flight.as_ref().is_some_and(|flight| flight.scope != scope) {
-            self.retire();
-        }
         match intent {
             Intent::Watch(view) => {
                 let conn = conn.clone();
@@ -410,7 +406,8 @@ impl Gate {
                 }) });
             }
             Intent::Set { confirmed, reply } => {
-                if self.flight.is_some() { reply.finish(Err(Busy)); return; }
+                self.retire_other_scope(scope);
+                if self.flight.is_some() { reply.finish(Err(EmailOptionsError::Busy)); return; }
                 let Some(view) = self.view.as_ref().filter(|v| v.observing()).cloned()
                 else { reply.finish(Err(NotCurrent)); return; };
                 if !reply.observing() || self.scope != Some(scope) {
@@ -442,8 +439,21 @@ impl Gate {
         }
     }
 
+    // An old view may close before its last transport operation has drained.
+    // Keep that operation and at most one queued read on the same connection.
+    // Neither is valid on a different authenticated connection.
+    fn retire_other_scope(&mut self, scope: Scope) {
+        if self.scope.is_some_and(|current| current != scope)
+            || self.flight.as_ref().is_some_and(|flight| flight.scope != scope)
+            || self.pending_watch.as_ref().is_some_and(|pending| pending.scope != scope)
+        {
+            self.retire();
+        }
+    }
+
     fn submit_watch(&mut self, pending: PendingWatch) {
         use EmailOptionsError::{Busy, NotCurrent};
+        self.retire_other_scope(pending.scope);
         if !pending.scope.belongs(pending.view.ui.owner, pending.view.ui.epoch)
             || !pending.view.observing() {
             pending.view.publish(EmailOptionsState::Unavailable(NotCurrent));
@@ -508,7 +518,7 @@ impl Gate {
             self.invalidate(reason); return;
         };
         let Some(flight) = self.flight.take() else { return };
-        let Some(scope) = live.filter(|scope| self.scope == Some(*scope)) else {
+        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && flight.scope == *scope) else {
             if let Some(reply) = &flight.reply { reply.finish(Err(flight.retirement_error(NotCurrent))); }
             self.invalidate(flight.retirement_error(NotCurrent)); return;
         };
@@ -726,6 +736,68 @@ pub(super) mod tests {
                 }
                 assert!(gate.flight.is_none() && gate.pending_watch.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn w53_email_new_session_retires_view_closed_draining_flight() {
+        for issued in [false, true] {
+            let (mut gate, old_watch, mut state, scope) = fixture();
+            let EmailOptionsState::Ready(old) = old_watch.state(&state) else { panic!("old snapshot") };
+            let (reply, rx) = Reply::new();
+            let live = Arc::new(AtomicBool::new(true));
+            gate.current = None;
+            gate.flight = Some(Flight { scope, job: Box::pin(std::future::pending()),
+                live: live.clone(), issued: Arc::new(AtomicBool::new(issued)), reply: Some(reply) });
+            gate.complete(Next::ViewClosed, Some(scope));
+            let reason = if issued { EmailOptionsError::WriteUnconfirmed } else { EmailOptionsError::NotCurrent };
+            assert!(matches!(rx.blocking_recv(), Ok(Err(actual)) if actual == reason));
+            assert!(matches!(old_watch.state(&state), EmailOptionsState::Unavailable(actual) if actual == reason));
+            assert!(gate.scope.is_none() && gate.flight.as_ref().is_some_and(|f| f.scope == scope));
+            assert!(!live.load(Ordering::Acquire) && !old.is_current(&state));
+
+            // The same authenticated transport must still drain; no second
+            // read, write, or retry is started while this flight is pending.
+            let (Intent::Watch(same_view), same_watch) = watch(&state).unwrap() else { panic!("watch") };
+            gate.submit_watch(PendingWatch {
+                scope, view: same_view, read: Box::new(|_, _| panic!("same-scope flight must drain")),
+            });
+            assert!(matches!(same_watch.state(&state), EmailOptionsState::Loading));
+            assert!(gate.pending_watch.is_some());
+            let (Intent::Watch(duplicate), busy) = watch(&state).unwrap() else { panic!("watch") };
+            gate.submit_watch(PendingWatch {
+                scope, view: duplicate, read: Box::new(|_, _| panic!("duplicate read started")),
+            });
+            assert!(matches!(busy.state(&state), EmailOptionsState::Unavailable(EmailOptionsError::Busy)));
+
+            // A new login and transport may start its own Watch immediately.
+            state.apply(&crate::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&crate::Event::LaunchEpoch { owner: 7, epoch: 10 });
+            state.apply(&crate::Event::Link(crate::Link::Online));
+            let next_scope = Scope::new(7, 10, 3, true).unwrap();
+            let (Intent::Watch(new_view), new_watch) = watch(&state).unwrap() else { panic!("new watch") };
+            let started = Arc::new(AtomicBool::new(false));
+            let observed = started.clone();
+            gate.submit_watch(PendingWatch {
+                scope: next_scope,
+                view: new_view,
+                read: Box::new(move |permit, _| {
+                    observed.store(true, Ordering::Release);
+                    assert!(permit.load(Ordering::Acquire));
+                    Box::pin(std::future::pending())
+                }),
+            });
+            assert!(started.load(Ordering::Acquire) && gate.scope == Some(next_scope));
+            assert!(gate.pending_watch.is_none());
+            assert!(matches!(same_watch.state(&state), EmailOptionsState::Unavailable(EmailOptionsError::NotCurrent)));
+            assert!(gate.flight.as_ref().is_some_and(|f| f.scope == next_scope && f.reply.is_none()));
+            assert!(matches!(new_watch.state(&state), EmailOptionsState::Loading));
+            // Real completion consumes only the new flight's synthetic readback.
+            gate.complete(Next::Finished(Ok(Observed { since: Instant::now(), data: wire::fixture() })), Some(next_scope));
+            let EmailOptionsState::Ready(new) = new_watch.state(&state) else { panic!("new readback") };
+            assert!(new.is_current(&state) && !old.is_current(&state));
+            assert_eq!(new.scope, next_scope);
+            assert!(gate.flight.is_none());
         }
     }
 
