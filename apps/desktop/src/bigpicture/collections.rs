@@ -6237,6 +6237,15 @@ mod tests {
         provider.on_event(&login, &mut extensions::Ctx::new(&app.state, &app.local, &ui::Theme::default(),
             1.0, &app.client, &mut app.registry, &mut Vec::new()));
         assert!(provider.managed_hidden(OWNER, OWNER).unwrap().contains(&10));
+        // A parked list survives login, but is not evidence for this visit's read-only root.
+        assert!(provider.managed_hidden_readonly(OWNER, OWNER).is_none());
+        let loaded = client::Event::SteamCollections(Ok(vec![model::SteamCollection {
+            id: "hidden".into(), name: String::new(), games: vec![10], dynamic: false,
+        }]));
+        provider.on_event(&loaded, &mut extensions::Ctx::new(&app.state, &app.local, &ui::Theme::default(),
+            1.0, &app.client, &mut app.registry, &mut Vec::new()));
+        assert_eq!(provider.managed_hidden_readonly(OWNER, OWNER), Some(&BTreeSet::from([10])));
+        assert!(provider.managed_hidden_readonly(OWNER, OWNER + 1).is_none());
         app.registry.register(provider);
         while commands.try_recv().is_ok() {}
         let ctx = egui::Context::default();
