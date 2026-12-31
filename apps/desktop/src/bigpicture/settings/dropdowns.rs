@@ -4883,7 +4883,7 @@ pub(super) fn resolve_osk_position_dropdown(
         osk_position_dropdown::Outcome::Selected(choice) => {
             restore_osk_position_row_focus(bp);
             let current = bp.settings.osk_prefs.position;
-            if osk_position_dropdown_root(bp) && !ui.ctx().will_discard()
+            if osk_position_dropdown_root(bp) && bp.settings.osk_prefs_loaded && !ui.ctx().will_discard()
                 && ui.ctx().current_pass_index() == 0 && ui.ctx().viewport_id() == egui::ViewportId::ROOT
                 && position_visit == Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ui.ctx()))
                 && let Some(target) = choice.target_for(current)
@@ -4968,9 +4968,12 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         return true;
     }
     let writable = !f.app.demo && !f.app.exiting;
+    let before = bp.settings.osk_position_dropdown.is_open().then(|| bp.settings.osk_prefs.clone());
     let result = draw_settings_dropdown_host(
         bp, ui, settings_picker_body(screen, f.view), f.s, input, draw_cancel_footer,
-        |prefs| persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a)),
+        |next| desktop_position_receipt(writable,
+            || OskPreferences::save_position_confirmed(before.as_ref().ok_or(std::io::ErrorKind::InvalidInput)?, next, osk_prefs::OskPositionSurface::Desktop),
+            |a| f.actions.push(a)),
         |before, next| {
             if !writable { return Err(std::io::ErrorKind::PermissionDenied.into()); }
             OskPreferences::save_theme_confirmed(before, next)

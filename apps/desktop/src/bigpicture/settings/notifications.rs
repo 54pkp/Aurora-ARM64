@@ -312,6 +312,7 @@ pub(super) fn set_osk_position(
     settings: &mut SettingsState, ctx: &egui::Context, target: OskPositionMode,
     save: impl FnOnce(&OskPreferences),
 ) {
+    if !settings.osk_prefs_loaded { return; }
     let mut next = settings.osk_prefs.clone();
     if !next.set_position_for(OskPositionSurface::Desktop, target) {
         publish_osk_prefs(ctx, &settings.osk_prefs);
@@ -329,11 +330,14 @@ pub(super) fn set_osk_position(
     {
         settings.osk_prefs = next;
         publish_osk_prefs(ctx, &settings.osk_prefs);
+    } else if receipt == DesktopSaveState::Failed {
+        // Keep the last confirmed snapshot until this page independently reloads.
+        settings.osk_prefs_loaded = false;
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DesktopSaveState { Inactive, Pending, Confirmed, Failed }
+enum DesktopSaveState { Inactive, Pending, Confirmed, Failed, ReadOnly }
 
 struct DesktopPrefSave(DesktopSaveState);
 impl Drop for DesktopPrefSave {
@@ -357,17 +361,21 @@ fn report_osk_save(result: std::io::Result<()>, emit: impl FnOnce(Action)) {
 }
 
 pub(super) fn persist_osk_prefs_or_toast(prefs: &OskPreferences, emit: impl FnOnce(Action)) {
-    if DESKTOP_PREF_SAVE.get() == DesktopSaveState::Pending {
-        match prefs.save_confirmed() {
-            Ok(()) => DESKTOP_PREF_SAVE.set(DesktopSaveState::Confirmed),
-            Err(error) => {
-                DESKTOP_PREF_SAVE.set(DesktopSaveState::Failed);
-                tracing::warn!(kind = ?error.kind(), "could not confirm desktop keyboard position save");
-                emit(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
-            }
-        }
+    report_osk_save(prefs.save_to_disk(), emit);
+}
+
+// Adapt the signed host's one-argument sink without treating an attempted
+// write as a receipt. The caller supplies the actual reviewed before-image.
+pub(super) fn desktop_position_receipt(writable: bool, write: impl FnOnce() -> std::io::Result<()>, emit: impl FnOnce(Action)) {
+    if DESKTOP_PREF_SAVE.get() != DesktopSaveState::Pending { return; }
+    if !writable {
+        DESKTOP_PREF_SAVE.set(DesktopSaveState::ReadOnly);
+    } else if let Err(error) = write() {
+        DESKTOP_PREF_SAVE.set(DesktopSaveState::Failed);
+        tracing::warn!(kind = ?error.kind(), "could not confirm desktop keyboard position save");
+        emit(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
     } else {
-        report_osk_save(prefs.save_to_disk(), emit);
+        DESKTOP_PREF_SAVE.set(DesktopSaveState::Confirmed);
     }
 }
 
@@ -441,7 +449,16 @@ pub(super) fn osk_theme_row(prefs: &OskPreferences, lang: i18n::Lang, visit: osk
     )
 }
 
+// Existing geometry fixtures only inspect the row; never arm an unowned callback.
+#[cfg(test)]
 pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row {
+    osk_position_row_for_visit(prefs, lang, None)
+}
+
+fn osk_position_row_for_visit(
+    prefs: &OskPreferences, lang: i18n::Lang, visit: Option<osk_position_dropdown::PositionPrefsVisit>,
+) -> Row {
+    let before = prefs.clone();
     let pos_idx = OskPositionMode::ALL.iter().position(|&mode| mode == prefs.position).unwrap_or(0);
     choice(
         osk_position_dropdown::ROW_KEY,
@@ -450,10 +467,16 @@ pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row 
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
         pos_idx + 1 >= OskPositionMode::ALL.len(),
-        step_act(|bp, f, ctx, delta| {
-            let target = step_osk_position(bp.settings.osk_prefs.position, delta);
-            set_osk_position(&mut bp.settings, ctx, target, |prefs| {
-                persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a));
+        step_act(move |bp, f, ctx, delta| {
+            if delta == 0 || !keyboard_settings_root(bp) || !bp.settings.osk_prefs_loaded
+                || settings_dropdown_open(bp) || !crate::bigpicture::handoff::focused(ctx)
+                || ctx.will_discard() || ctx.current_pass_index() != 0 || ctx.viewport_id() != egui::ViewportId::ROOT
+                || visit != Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx))
+                || bp.settings.osk_prefs != before || f.app.demo || f.app.exiting
+            { return; }
+            let target = step_osk_position(before.position, delta);
+            set_osk_position(&mut bp.settings, ctx, target, |next| {
+                desktop_position_receipt(true, || OskPreferences::save_position_confirmed(&before, next, OskPositionSurface::Desktop), |a| f.actions.push(a));
             });
         }),
     )
@@ -3087,7 +3110,9 @@ fn publish_native_keyboard_choice(
         Err(error) => {
             // Retain the displayed/context snapshots on rejection, but do not
             // leave Settings permanently stuck comparing against a stale row.
-            if matches!(choice, NativeKeyboardChoice::Current(_)) { settings.osk_prefs_loaded = false; }
+            if matches!(choice, NativeKeyboardChoice::Current(_) | NativeKeyboardChoice::OverlayPosition(_)) {
+                settings.osk_prefs_loaded = false;
+            }
             return Err(error);
         }
     };
@@ -3113,7 +3138,8 @@ fn apply_native_keyboard_choice(
     { return; }
     let result = publish_native_keyboard_choice(&mut bp.settings, ctx, before, choice, |next| match choice {
         NativeKeyboardChoice::Current(_) => OskPreferences::save_current_layout_confirmed(before, next),
-        _ => next.save_confirmed(),
+        NativeKeyboardChoice::OverlayPosition(_) => OskPreferences::save_position_confirmed(before, next, OskPositionSurface::GameOverlay),
+        NativeKeyboardChoice::HapticStrength(_) => next.save_confirmed(),
     });
     if result.is_err() {
         f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
@@ -3758,7 +3784,7 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     }
     out.extend([
         osk_haptic_strength_row(&prefs, visit),
-        osk_position_row(&prefs, lang),
+        osk_position_row_for_visit(&prefs, lang, Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx))),
         osk_overlay_location_row(&prefs, lang, visit),
     ]);
     // Scale/opacity are Aurora extensions. Keep their original callbacks and
@@ -5261,6 +5287,7 @@ mod w52_osk_position_settings_tests {
     fn w52_osk_desktop_readback_rejection_keeps_current_context_and_overlay() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
+        bp.settings.osk_prefs_loaded = true;
         let before = bp.settings.osk_prefs.clone();
         publish_osk_prefs(&ctx, &before);
         set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |requested| {
@@ -5270,6 +5297,10 @@ mod w52_osk_position_settings_tests {
         });
         assert_eq!(bp.settings.osk_prefs, before);
         assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(before.clone()));
+        assert!(!bp.settings.osk_prefs_loaded);
+        set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |_| panic!("unloaded input reached writer"));
+        let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx);
+        assert!(ensure_keyboard_prefs(&mut bp.settings, &ctx, visit, 0.0, || Ok(before.clone())));
         set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |_| {
             DESKTOP_PREF_SAVE.set(DesktopSaveState::Confirmed);
         });
@@ -5353,6 +5384,80 @@ mod w53_m29i_keyboard_visit_tests {
             start: false,
             stick_scroll: 0.0,
         }
+    }
+
+    #[test]
+    fn w53_position_settings_rows_conflict_reload_and_admit_only_fresh_input() {
+        use OskPositionMode::{AutoAvoidFocus as A, DockBottom as B, DockTop as C};
+        use OskPositionSurface::{Desktop, GameOverlay};
+        with_isolated_keyboard_host(|ctx, app, root| {
+            let path = root.join("aurora").join(osk_prefs::OSK_PREFS_FILENAME);
+            assert_eq!(OskPreferences::default_store_path().as_deref(), Some(path.as_path()));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            app.demo = false;
+            app.exiting = false;
+            OskPreferences::with_position_fixture(&path, || {
+                for surface in [Desktop, GameOverlay] {
+                    let key = match surface { Desktop => osk_position_dropdown::ROW_KEY, GameOverlay => osk_position_dropdown::OVERLAY_ROW_KEY };
+                    let fresh = |bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context| {
+                        SettingsPageLayout::rows(bp, f, ctx, true, false).into_iter().find_map(|row| match row {
+                            Row::Choice { key: row_key, step, .. } if row_key == key => Some(step),
+                            _ => None,
+                        }).expect("real position row")
+                    };
+                    let changed = match surface { Desktop => ChoiceChange::Step(1), GameOverlay => ChoiceChange::Pick(2) };
+                    // A is Bottom for Desktop so a single increment genuinely requests Top.
+                    let old = OskPreferences { position: B, overlay_position: Some(A), ..Default::default() };
+                    let mut disk = old.clone();
+                    let external = match surface { Desktop => A, GameOverlay => B };
+                    assert!(disk.set_position_for(surface, external));
+                    let mut row = serde_json::to_value(&disk).unwrap();
+                    row["future"] = serde_json::json!([7,9]);
+                    let raw = serde_json::to_vec(&row).unwrap();
+                    bp.settings.osk_prefs_loaded = false;
+                    std::fs::write(&path, old.to_json().unwrap()).unwrap();
+                    let raw_input = || egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() };
+                    let mut step = None;
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(raw_input(), |ui| {
+                        step = Some(fresh(&mut bp, &mut make_frame(app, &mut actions, view, 1.0, 2.0), ui.ctx()));
+                    });
+                    crate::test_textures::finish_frame(ctx, &mut out);
+                    assert_eq!(bp.settings.osk_prefs, old);
+                    std::fs::write(&path, &raw).unwrap();
+                    let mut out = ctx.run_ui(raw_input(), |ui| {
+                        (step.take().unwrap().run)(&mut bp, &mut make_frame(app, &mut actions, view, 1.0, 2.1), ui.ctx(), changed);
+                    });
+                    crate::test_textures::finish_frame(ctx, &mut out);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    assert!(!bp.settings.osk_prefs_loaded);
+                    assert_eq!(bp.settings.osk_prefs, old);
+                    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(old));
+                    assert!(actions.iter().any(|a| matches!(a, Action::Toast(s) if s == t!("Keyboard setting save could not be confirmed."))));
+                    let mut out = ctx.run_ui(raw_input(), |ui| {
+                        step = Some(fresh(&mut bp, &mut make_frame(app, &mut actions, view, 1.0, 2.2), ui.ctx()));
+                    });
+                    crate::test_textures::finish_frame(ctx, &mut out);
+                    assert_eq!(bp.settings.osk_prefs, disk);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw, "readback alone must not replay input");
+                    // A new action from this new review may now commit.
+                    let mut out = ctx.run_ui(raw_input(), |ui| {
+                        (step.take().unwrap().run)(&mut bp, &mut make_frame(app, &mut actions, view, 1.0, 2.3), ui.ctx(), changed);
+                    });
+                    crate::test_textures::finish_frame(ctx, &mut out);
+                    let expected = match surface { Desktop => B, GameOverlay => C };
+                    assert_eq!(bp.settings.osk_prefs.position_for(surface), expected);
+                    assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), bp.settings.osk_prefs);
+                    let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(actual["future"], row["future"]);
+                }
+            });
+        });
     }
 
     #[test]

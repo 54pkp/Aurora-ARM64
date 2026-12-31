@@ -820,6 +820,73 @@ impl OskPreferences {
         Self::save_reviewed_delta_at(path, before, next, Self::keyboard_rail_delta)
     }
 
+    // A position write owns one surface. On the first desktop move only, split
+    // the legacy shared position to leave the effective overlay unchanged.
+    fn position_delta(
+        raw: Option<&str>, before: &Self, next: &Self, surface: OskPositionSurface,
+    ) -> io::Result<serde_json::Value> {
+        let mut allowed = before.clone();
+        if !allowed.set_position_for(surface, next.position_for(surface)) || &allowed != next {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut record = match raw {
+            Some(raw) => {
+                let (record, disk) = Self::current_layout_record(raw)?;
+                if &disk != before { return Err(io::ErrorKind::WouldBlock.into()); }
+                // optional_supported maps a future overlay mode to None. Never
+                // overwrite that real value as though it were an absent legacy key.
+                if disk.overlay_position.is_none()
+                    && record.get("overlay_position").is_some_and(|v| !v.is_null())
+                { return Err(io::ErrorKind::InvalidData.into()); }
+                record
+            }
+            None if before == &Self::default() => serde_json::json!({}),
+            None => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        if matches!(surface, OskPositionSurface::Desktop) {
+            record["position"] = serde_json::to_value(next.position).map_err(|_| io::ErrorKind::InvalidData)?;
+        }
+        if before.overlay_position != next.overlay_position {
+            record["overlay_position"] = serde_json::to_value(next.overlay_position).map_err(|_| io::ErrorKind::InvalidData)?;
+        }
+        Ok(record)
+    }
+
+    pub(super) fn save_position_confirmed_at(
+        path: &Path, before: &Self, next: &Self, surface: OskPositionSurface,
+    ) -> io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, |raw, old, new| Self::position_delta(raw, old, new, surface))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_position_fixture(path: &Path, run: impl FnOnce()) {
+        // Only an explicit private test path may stand in for the product store.
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) { POSITION_FIXTURE.with(|slot| slot.replace(self.0.take())); }
+        }
+        let _restore = Restore(POSITION_FIXTURE.with(|slot| slot.replace(Some(path.to_owned()))));
+        run();
+    }
+
+    pub(super) fn save_position_confirmed(
+        before: &Self, next: &Self, surface: OskPositionSurface,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            POSITION_FIXTURE.with(|slot| {
+                let path = slot.borrow();
+                let path = path.as_deref().ok_or(io::ErrorKind::PermissionDenied)?;
+                Self::save_position_confirmed_at(path, before, next, surface)
+            })
+        }
+        #[cfg(not(test))]
+        {
+            let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_position_confirmed_at(&path, before, next, surface)
+        }
+    }
+
     // A theme commit owns only the "theme" member. Older files may omit
     // fields and newer files may contain members this build cannot decode.
     fn theme_delta(raw: Option<&str>, before: &Self, next: &Self) -> io::Result<serde_json::Value> {
@@ -916,10 +983,87 @@ impl OskPreferences {
 // Existing normal save and conditional Globe share one in-process write lock.
 // No new service, persistence path, or behavior change to other preferences.
 static OSK_PREF_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+thread_local! {
+    static POSITION_FIXTURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_position_file_cas_preserves_unknown_fields_and_legacy_partner() {
+        use OskPositionMode::{AutoAvoidFocus, DockBottom, DockTop};
+        use OskPositionSurface::{Desktop, GameOverlay};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-position.json");
+        // Compact older file; no overlay key. Editing Desktop must materialize
+        // that old effective overlay. Editing Overlay owns no desktop key.
+        for surface in [Desktop, GameOverlay] {
+            let raw = r#"{"future":{"v":[3,2,1]},"opacity_pct":81}"#;
+            std::fs::write(&path, raw).unwrap();
+            let old = OskPreferences::load_for_settings_at(&path).unwrap();
+            let mut next = old.clone();
+            assert!(next.set_position_for(surface, DockTop));
+            OskPreferences::save_position_confirmed_at(&path, &old, &next, surface).unwrap();
+            let mut wanted: serde_json::Value = serde_json::from_str(raw).unwrap();
+            match surface {
+                Desktop => {
+                    wanted["position"] = serde_json::json!(DockTop);
+                    wanted["overlay_position"] = serde_json::json!(AutoAvoidFocus);
+                }
+                GameOverlay => wanted["overlay_position"] = serde_json::json!(DockTop),
+            }
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(OskPreferences::confirms_reviewed_readback(&saved, &wanted, &next));
+            assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), next);
+            // An injected unreviewed second edit can never be smuggled into this receipt.
+            let mut mixed = next.clone();
+            assert!(mixed.set_position_for(surface, DockBottom));
+            mixed.opacity_pct = 67;
+            assert!(OskPreferences::save_position_confirmed_at(&path, &next, &mixed, surface).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn w53_position_file_cas_rejects_stale_damaged_and_unreadable_before_images() {
+        use OskPositionMode::{DockBottom, DockTop};
+        use OskPositionSurface::{Desktop, GameOverlay};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-position.json");
+        let a = OskPreferences::default();
+        for surface in [Desktop, GameOverlay] {
+            let mut c = a.clone();
+            assert!(c.set_position_for(surface, DockTop));
+            let mut b = a.clone();
+            assert!(b.set_position_for(surface, DockBottom));
+            let mut row = serde_json::to_value(&b).unwrap();
+            row["future"] = serde_json::json!({"revision": 91});
+            let bytes = serde_json::to_vec(&row).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(OskPreferences::save_position_confirmed_at(&path, &a, &c, surface)
+                .unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+                assert!(OskPreferences::save_position_confirmed_at(&path, &a, &c, surface).is_err());
+                drop(locked);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+            // Directory, malformed JSON and an undecodable explicit partner
+            // are not proof of a legacy default. Do not replace their content.
+            assert!(OskPreferences::save_position_confirmed_at(dir.path(), &a, &c, surface).is_err());
+            for bad in ["{broken", r#"{"overlay_position":"FutureFloating","extra":2}"#] {
+                std::fs::write(&path, bad).unwrap();
+                assert!(OskPreferences::save_position_confirmed_at(&path, &a, &c, surface).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+            }
+        }
+    }
 
     #[test]
     fn defaults_match_language_and_scale_requirements() {
