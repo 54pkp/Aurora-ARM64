@@ -1091,7 +1091,9 @@ pub(crate) fn draw_with_shortcut(
     // single dim, but cannot sample the game's current buffer for a blur.
     let has_running_game = model.running_game.as_ref().is_some_and(|game| game.in_game)
         || shortcut.is_some_and(|game| game.in_game);
-    let paint_scrim = if is_ingame_drawer && !has_running_game {
+    let paint_scrim: fn(&egui::Painter, Rect, f32) = if !is_ingame_drawer && !accessibility_high_contrast {
+        super::modal_backdrop_paint::paint_launcher_body_glass_dim
+    } else if is_ingame_drawer && !has_running_game {
         primitives::paint_standard_drawer_scrim
     } else {
         paint_launcher_dark_tint
@@ -1100,7 +1102,7 @@ pub(crate) fn draw_with_shortcut(
     // layer. Panel position, hit geometry, and in-game scrims remain unchanged.
     let paint_scrim = if let Some(glass) = glass {
         let painter = ui.painter().with_clip_rect(layout.bounds);
-        paint_launcher_dark_tint(&painter, layout.bounds, glass.extent);
+        paint_scrim(&painter, layout.bounds, glass.extent);
         if ui.is_visible() && painter.opacity() >= 0.999 && painter.clip_rect().is_positive()
             && (255.0 * super::modal_backdrop_paint::BACKGROUND_GLASS_DIM * glass.extent).round() > 0.0
             && left_width + right_width > 0.0 {
@@ -3610,6 +3612,104 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m33a_actual_left_and_qam_same_pass_keep_one_glass_veil_per_pixel() {
+        use eframe::egui_glow::CallbackFn;
+        use egui::{Color32, RawInput, Shape};
+
+        for (width, height) in [(1920.0, 1080.0), (1080.0, 1920.0)] {
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let drawer = full.with_max_y(height - 59.0);
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let body = compute_main_menu_bounds(drawer, scale, false);
+                let footer =
+                    super::super::modal_backdrop_paint::background_glass_footer_band(body, full);
+                let left_exposed = body.with_min_x(compute_main_menu_width(drawer, scale));
+                let panel_left = body.right() - 350.0 * scale;
+                let right_exposed = body.with_max_x(panel_left);
+                let remaining = body.with_min_x(panel_left);
+                assert!(left_exposed.intersect(right_exposed).is_positive());
+                assert!(remaining.is_positive() && footer.is_positive());
+
+                for has_glow in [true, false] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let _owner =
+                        super::super::modal_backdrop_gl::PowerBackdrop::new(&ctx, has_glow);
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let mut selection = MainMenuSelection::default();
+                    let model = sample_idle_model(MainMenuRoute::Home);
+
+                    // Same context over both switch directions and a later pass;
+                    // only the current pass may supply previous veil evidence.
+                    for left_first in [true, false, true] {
+                        let mut out = ctx.run_ui(
+                            RawInput { screen_rect: Some(full), ..Default::default() },
+                            |ui| {
+                                let p = ui.painter().with_clip_rect(full);
+                                p.rect_filled(full, 0.0, Color32::BLUE);
+                                let qam = || {
+                                    super::super::modal_backdrop_gl::paint_launcher_qam_backdrop(
+                                        &p, body, panel_left, scale, 1.0, true,
+                                    );
+                                };
+                                if !left_first {
+                                    qam();
+                                }
+                                focus.begin_drawer(ui, None, false, |_| false, true);
+                                let _ = draw(
+                                    &mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                                    ui, drawer, scale, 1.0, 0.0, false, true, false, false, &model, None,
+                                );
+                                if left_first {
+                                    qam();
+                                }
+                            },
+                        );
+                        textures.finish(&mut out);
+
+                        let mut callbacks = Vec::new();
+                        let mut veils = Vec::new();
+                        let mut first_veil = None;
+                        for (i, entry) in out.shapes.iter().enumerate() {
+                            match &entry.shape {
+                                Shape::Callback(mark) => {
+                                    assert!(mark.callback.is::<CallbackFn>());
+                                    assert_eq!(mark.rect, entry.clip_rect);
+                                    callbacks.push((i, mark.rect));
+                                }
+                                Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => {
+                                    assert_eq!(r.rect, entry.clip_rect);
+                                    first_veil.get_or_insert(i);
+                                    veils.push(r.rect);
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        let expected_veils = if left_first {
+                            vec![footer, body]
+                        } else {
+                            vec![right_exposed, footer, remaining]
+                        };
+                        assert_eq!(veils, expected_veils, "{width}x{height} scale={scale} left_first={left_first}");
+                        let expected_callbacks = if !has_glow {
+                            vec![]
+                        } else if left_first {
+                            vec![left_exposed, footer]
+                        } else {
+                            vec![right_exposed, footer]
+                        };
+                        assert_eq!(callbacks.iter().map(|(_, rect)| *rect).collect::<Vec<_>>(), expected_callbacks);
+                        let first_veil = first_veil.expect("the shared backdrop actually paints a veil");
+                        assert!(callbacks.iter().all(|(i, _)| *i < first_veil));
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn sh2_left_main_menu_uses_unified_darkblur_across_all_routes_matching_qam_glass() {
         assert_eq!(

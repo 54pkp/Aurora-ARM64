@@ -583,6 +583,12 @@ pub(crate) fn paint_launcher_side_drawer_blur(
     scale: f32,
     extent: f32,
 ) -> bool {
+    if shared::has_live_glass_veil(p.ctx(), exposed.intersect(p.clip_rect())) {
+        // The current root already contains a tinted drawer. Do not capture it
+        // or let a later footer claim a pending body marker from this layer.
+        forget_side_marker(p);
+        return false;
+    }
     paint_launcher_side_glass_marker(p, exposed, blur_css_px, scale, extent, Some(false))
 }
 
@@ -602,8 +608,7 @@ pub(crate) fn paint_launcher_side_drawer_footer_blur(
     let clipped = footer.intersect(p.clip_rect());
     if shared::has_live_glass_veil(p.ctx(), clipped) {
         if body_marker {
-            let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), p.ctx().viewport_id()));
-            p.ctx().data_mut(|d| { d.remove::<SideMarker>(key); });
+            forget_side_marker(p);
         }
         return;
     }
@@ -615,6 +620,11 @@ pub(crate) fn paint_launcher_side_drawer_footer_blur(
         extent,
         body_marker.then_some(true),
     );
+}
+
+fn forget_side_marker(p: &Painter) {
+    let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), p.ctx().viewport_id()));
+    p.ctx().data_mut(|d| d.remove::<SideMarker>(key));
 }
 
 fn paint_launcher_side_glass_marker(
@@ -1830,6 +1840,45 @@ mod tests {
         assert!(cb_idx < dim_idx);
     }
 
+
+    #[test]
+    fn m33a_side_drawer_body_overlap_retires_pending_pair_marker() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let _owner = PowerBackdrop::new(&ctx, true);
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 270.0));
+        let body = full.with_max_y(240.0);
+        let exposed = body.with_min_x(140.0);
+        let mut admitted = false;
+        let mut overlapping = true;
+        let mut pending_before = false;
+        let mut pending_after = true;
+
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(full);
+            let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+            admitted = paint_launcher_side_drawer_blur(&p, exposed, 8.0, 1.42, 1.0);
+            pending_before = ctx.data(|d| d.get_temp::<SideMarker>(key).is_some());
+            shared::paint_launcher_body_glass_dim(&p, body, 1.0);
+            overlapping = paint_launcher_side_drawer_blur(&p, exposed, 8.0, 1.42, 1.0);
+            pending_after = ctx.data(|d| d.get_temp::<SideMarker>(key).is_some());
+        });
+        textures.finish(&mut out);
+        assert!(admitted && pending_before);
+        assert!(!overlapping && !pending_after);
+        let shapes = out.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Callback(marker) => {
+                assert!(marker.callback.is::<CallbackFn>());
+                Some((marker.rect, true))
+            }
+            Shape::Rect(veil) if veil.fill == Color32::from_black_alpha(179) => {
+                Some((veil.rect, false))
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(shapes, vec![(exposed, true), (body, false)]);
+    }
     #[test]
     fn launcher_qam_footer_shares_current_glass_and_fades_without_accumulating() {
         use egui::{Color32, RawInput, Shape, pos2};
@@ -2025,7 +2074,9 @@ mod tests {
                     let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
                     paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
                     paint_dialog_backdrop(&p, full, scale, extent);
-                    let left = paint_launcher_side_drawer_blur(&p, body, 8.0, scale, extent);
+                    // This test checks kernel admission, independently of same-pass veil
+                    // suppression. Only the QAM-exposed area left of 300 is veiled.
+                    let left = paint_launcher_side_drawer_blur(&p, body.with_min_x(300.0), 8.0, scale, extent);
                     assert_eq!(left, submitted);
                     let planned = ctx.data(|d| d.get_temp::<SideMarker>(key));
                     assert_eq!(planned.is_some_and(|m| m.pass == ctx.cumulative_pass_nr()), submitted);

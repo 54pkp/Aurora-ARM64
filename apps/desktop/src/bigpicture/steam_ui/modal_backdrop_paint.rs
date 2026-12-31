@@ -646,6 +646,13 @@ pub(crate) fn background_glass_footer_band(drawer_bounds: Rect, full_viewport: R
     )
 }
 
+/// The launcher side drawer and QAM can paint in either order in one pass.
+/// Register the left body's actual aperture, not just its blur rectangle:
+/// the panel itself paints after this full-width dim.
+pub(crate) fn paint_launcher_body_glass_dim(painter: &Painter, bounds: Rect, extent: f32) {
+    paint_background_glass_dim_internal(painter, bounds, BACKGROUND_GLASS_DIM, extent, None);
+}
+
 /// Paint the single unified `<BackgroundGlass>` dim (`rgba(0,0,0,dim * extent)`) across
 /// the disjoint bottom `footer_band` behind a semi-transparent global footer, avoiding
 /// opaque black cutoffs and never double-darkening `drawer_bounds`.
