@@ -89,7 +89,7 @@ fn queue_receipt(ctx: &egui::Context, r: ReviewUi, generation: u64, record: pref
     Ok(())
 }
 fn handle_receipt_job(ctx: &egui::Context, f: &mut Frame, scope: Option<Scope>, frame: u64) {
-    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+    if ctx.will_discard() {
         return;
     }
     let Some(job) = receipt_job(ctx) else { return; };
@@ -179,7 +179,7 @@ fn saved_panel_with(ctx: &egui::Context, scope: Option<SavedScope>,
     let frame = ctx.cumulative_frame_nr();
     let state: Option<SavedUi> = ctx.data(|d| d.get_temp(saved_key()));
     let state = state.filter(|s| s.covers(scope, frame));
-    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+    if ctx.will_discard() {
         return state.and_then(|s| s.shown(scope, frame));
     }
     let now = Instant::now();
@@ -301,7 +301,7 @@ fn state_key(s: &Readback, choice: ModeChoice) -> String {
 }
 fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     scope: Scope, source: &Readback, choice: ModeChoice) {
-    if ctx.current_pass_index()!=0 || ctx.will_discard() || review(ctx).is_some()
+    if ctx.will_discard() || review(ctx).is_some()
         || Scope::current(bp,f,ctx,launcher_output_scope(ctx)) != Some(scope)
         || !source.admits(choice) || source.choice == Some(choice) { return; }
     let Some(identity)=source.identity else {return;};
@@ -520,7 +520,7 @@ fn preview_rows(s: &Readback, r: ReviewUi) -> Vec<Row> {
     rows
 }
 fn decide(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,painted: ReviewUi,keep:bool) {
-    if ctx.current_pass_index()!=0 || ctx.will_discard() { return; }
+    if ctx.will_discard() { return; }
     let Some(mut current)=review(ctx) else{return;};
     let source=backend::snapshot();
     let scope=Scope::current(bp,f,ctx,launcher_output_scope(ctx));
@@ -535,72 +535,97 @@ fn decide(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,painted: ReviewU
     ctx.request_repaint();
 }
 
+fn step_review_pass(
+    bp: &mut BigPicture,
+    f: &mut Frame,
+    ctx: &egui::Context,
+    scope: Option<Scope>,
+    frame: u64,
+    s: &Readback,
+    mut cancel: impl FnMut(u64, u64),
+    mut keep: impl FnMut(u64, u64),
+    mut queue: impl FnMut(&egui::Context, ReviewUi, u64, preference::Receipt) -> std::io::Result<()>,
+) -> Option<Vec<Row>> {
+    let mut r = review(ctx)?;
+    if s.ticket == Some(r.ticket) && !s.armed() {
+        if scope == Some(r.scope) && ctx.will_discard() {
+            // A discarded pass cannot spend the terminal save receipt.
+            ctx.request_repaint();
+            saved_panel(ctx, None);
+            return Some(preview_rows(s, r));
+        }
+        remove_review(ctx);
+        if scope == Some(r.scope) && !ctx.will_discard() {
+            focus_row(bp, MODE);
+            let notice = match terminal_review(s, &r, scope) {
+                // A verified live mode has its own receipt. The private
+                // preference write must not hold up painting the next frame.
+                Some(TerminalReview::Save(record)) => {
+                    let kept = format!("{}: {}", t!("Display mode kept"), current_label(s));
+                    let notice = if queue(ctx, r, s.generation, record).is_err() {
+                        format!("{kept} · {}", t!("Preference was not saved"))
+                    } else {
+                        kept
+                    };
+                    Some(notice)
+                }
+                Some(TerminalReview::Reverted(reason)) =>
+                    Some(format!("{} · {}", reason.notice(), current_label(s))),
+                Some(TerminalReview::Failed) =>
+                    Some(t!("Display mode preview failed. Current output is not confirmed.").into()),
+                Some(TerminalReview::Unverified) =>
+                    Some(t!("Output guardian receipt unavailable; restoration is not confirmed.").into()),
+                None => None,
+            };
+            if let Some(text) = notice {
+                f.actions.push(Action::Toast(text));
+            }
+        }
+        return None;
+    }
+    if !r.matches(scope, s, frame)
+        || (r.preview_frame.is_some() && r.decision.is_none() && !review_focus(bp))
+    {
+        // Lost focus/visit/wake/owner/output generation, or a missing
+        // paint since the prior frame. Revoke exactly the original ticket;
+        // guardian also independently expires a missing view heartbeat.
+        cancel(r.generation, r.ticket);
+        remove_review(ctx);
+        return None;
+    }
+    if !ctx.will_discard() {
+        r.last_frame = frame;
+        if s.phase == Phase::Preview && s.remaining_ms != 0 && r.decision.is_none() {
+            if r.preview_frame.is_none() {
+                r.preview_frame = Some(frame);
+                focus_row(bp, CANCEL);
+            }
+            if std::time::Instant::now() >= r.keep_at {
+                keep(r.generation, r.ticket);
+                r.keep_at = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            }
+        }
+        store_review(ctx, r);
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(180));
+    saved_panel(ctx, None);
+    Some(preview_rows(s, r))
+}
+
 pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:LauncherOutputScope,
     passive: Option<PanelMode>) -> Vec<Row> {
     let scope=Scope::current(bp,f,ctx,output);
     let frame=ctx.cumulative_frame_nr();
     handle_receipt_job(ctx, f, scope, frame);
-    if let Some(mut r)=review(ctx) {
+    if review(ctx).is_some() {
         let s=backend::snapshot();
-        if s.ticket==Some(r.ticket) && !s.armed() {
-            if scope==Some(r.scope) && (ctx.current_pass_index()!=0 || ctx.will_discard()) {
-                // A discarded pass cannot spend the terminal save receipt.
-                ctx.request_repaint();
-                saved_panel(ctx, None);
-                return preview_rows(&s,r);
-            }
-            remove_review(ctx);
-            if scope==Some(r.scope) && ctx.current_pass_index()==0 && !ctx.will_discard() {
-                focus_row(bp,MODE);
-                let notice = match terminal_review(&s, &r, scope) {
-                    // A verified live mode has its own receipt. The private
-                    // preference write must not hold up painting the next frame.
-                    Some(TerminalReview::Save(record)) => {
-                        let kept = format!("{}: {}", t!("Display mode kept"), current_label(&s));
-                        let notice = if queue_receipt(ctx, r, s.generation, record).is_err() {
-                            format!("{kept} · {}", t!("Preference was not saved"))
-                        } else {
-                            kept
-                        };
-                        Some(notice)
-                    }
-                    Some(TerminalReview::Reverted(reason)) =>
-                        Some(format!("{} · {}", reason.notice(), current_label(&s))),
-                    Some(TerminalReview::Failed) =>
-                        Some(t!("Display mode preview failed. Current output is not confirmed.").into()),
-                    Some(TerminalReview::Unverified) =>
-                        Some(t!("Output guardian receipt unavailable; restoration is not confirmed.").into()),
-                    None => None,
-                };
-                if let Some(text) = notice {
-                    f.actions.push(Action::Toast(text));
-                }
-            }
-        } else if !r.matches(scope,&s,frame)
-            || (r.preview_frame.is_some() && r.decision.is_none() && !review_focus(bp)) {
-            // Lost focus/visit/wake/owner/output generation, or a missing
-            // paint since the prior frame. Revoke exactly the original ticket;
-            // guardian also independently expires a missing view heartbeat.
-            let _=backend::cancel(r.generation,r.ticket);
-            remove_review(ctx);
-        } else {
-            if ctx.current_pass_index()==0 && !ctx.will_discard() {
-                r.last_frame=frame;
-                if s.phase==Phase::Preview && s.remaining_ms!=0 && r.decision.is_none() {
-                    if r.preview_frame.is_none() {
-                        r.preview_frame=Some(frame);
-                        focus_row(bp,CANCEL);
-                    }
-                    if std::time::Instant::now()>=r.keep_at {
-                        let _=backend::keep(r.generation,r.ticket);
-                        r.keep_at=std::time::Instant::now()+std::time::Duration::from_millis(250);
-                    }
-                }
-                store_review(ctx,r);
-            }
-            ctx.request_repaint_after(std::time::Duration::from_millis(180));
-            saved_panel(ctx, None);
-            return preview_rows(&s,r);
+        if let Some(rows)=step_review_pass(
+            bp, f, ctx, scope, frame, &s,
+            |g, t| { let _ = backend::cancel(g, t); },
+            |g, t| { let _ = backend::keep(g, t); },
+            queue_receipt,
+        ) {
+            return rows;
         }
     }
     if output!=LauncherOutputScope::InternalOnly {
@@ -1017,13 +1042,20 @@ mod tests {
             let scope = scope();
             let key = SavedScope::verified(scope, &guard, PanelMode::guardian(&guard.readback)).unwrap();
             let time = Instant::now();
-            let mut paint = |lang, size, scale, key| {
+            let pass1_committed = std::cell::Cell::new(false);
+            let mut paint = |lang, size, scale, key, discard_first_pass| {
                 i18n::set_language(lang);
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
                 let area = screen.shrink2(vec2(24.0, 18.0));
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
+                    if discard_first_pass && ui.ctx().current_pass_index() == 0 {
+                        ui.ctx().request_discard("synthetic resolution scale reflow");
+                    }
+                    if discard_first_pass && ui.ctx().current_pass_index() == 1 && !ui.ctx().will_discard() {
+                        pass1_committed.set(true);
+                    }
                     bp.focus.begin(ui, None, false);
                     let mut actions = Vec::new();
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
@@ -1069,13 +1101,14 @@ mod tests {
                 visible(&format!("{}: 1280 × 720 @ 120.000 Hz", t!("Last saved")))
             };
             let deadline = Instant::now() + Duration::from_millis(1_500);
-            while !paint(i18n::Lang::English, vec2(930.0, 430.0), 1.0, Some(key)) {
+            while !paint(i18n::Lang::English, vec2(930.0, 430.0), 1.0, Some(key), false) {
                 assert!(Instant::now() < deadline, "bounded offline history was never drawn");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(paint(i18n::Lang::SimplifiedChinese, vec2(650.0, 265.0), 1.3, Some(key)));
-            assert!(paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, Some(key)));
-            assert!(!paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, None));
+            assert!(paint(i18n::Lang::SimplifiedChinese, vec2(650.0, 265.0), 1.3, Some(key), true));
+            assert!(pass1_committed.get());
+            assert!(paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, Some(key), false));
+            assert!(!paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, None, false));
         });
     }
 
@@ -1196,14 +1229,25 @@ mod tests {
         r.decision = Some(true);
         let original_scope = r.scope;
         let mut texture_atlas = std::collections::HashMap::<egui::TextureId, egui::ColorImage>::new();
+        let mut pass1_renewed = false;
 
         // Paint three actual native value cards with the same context while
-        // the worker is blocked. Consume real font-atlas deltas and verify
-        // the resulting textured meshes before processing their frees.
+        // the worker is blocked, including a discarded pass 0 on frame 2 that
+        // commits on pass 1. Consume real font-atlas deltas and verify the
+        // resulting textured meshes before processing their frees.
         for (i, width) in [640.0, 520.0, 780.0].into_iter().enumerate() {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 240.0));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert!(pending.painted(ui.ctx().cumulative_frame_nr()));
+                if i == 1 && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("synthetic layout reflow");
+                }
+                if !ui.ctx().will_discard() {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    assert!(pending.painted(frame));
+                    if i == 1 && ui.ctx().current_pass_index() == 1 {
+                        pass1_renewed = true;
+                    }
+                }
                 assert_eq!(pending.take_result(), None);
                 let rows = idle_rows(&s, original_scope);
                 let Row::Choice { label, value, note, .. } = &rows[1] else { panic!("native resolution row") };
@@ -1234,6 +1278,7 @@ mod tests {
                 texture_atlas.remove(&id);
             }
         }
+        assert!(pass1_renewed);
         assert_eq!(ctx.cumulative_frame_nr(), 3);
         assert_eq!(pending.take_result(), None);
         release.send(()).unwrap();
@@ -1287,5 +1332,253 @@ mod tests {
         s.rotation="90".into();s.identity=Some([4;32]);assert!(!r.deliberate(Some(scope()),&s,11));
         s.identity=Some([3;32]);s.current.as_mut().unwrap().width=720;
         assert!(!r.deliberate(Some(scope()),&s,11));
+    }
+
+    #[test]
+    fn w53_internal_mode_multipass_discard_preserves_review_lease_saved_and_terminal_fence() {
+        use std::sync::mpsc;
+
+        super::super::super::tests::with_slim_settings_host(|ctx, app| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(ctx);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(ctx);
+            bp.open_settings_at(DISPLAY, 1.0);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(930.0, 430.0));
+            let test_scope = Scope {
+                visit: bp.page_focus_epoch,
+                wake: current_wake_epoch(),
+                owner: app.state.steam_id,
+                login: app.state.launch_epoch,
+                viewport: ctx.viewport_id(),
+            };
+
+            let (mut preview_s, mut r) = resolution_review_fixture();
+            r.scope = test_scope;
+            r.last_frame = ctx.cumulative_frame_nr();
+            preview_s.phase = Phase::Preview;
+            preview_s.current = Some(r.target);
+            preview_s.remaining_ms = 5_000;
+            store_review(ctx, r);
+
+            let mut cancels = 0usize;
+            let mut keeps = 0usize;
+            let mut queued = 0usize;
+
+            // Frame N: normal preview paint establishes preview_frame and CANCEL focus.
+            let mut frame_n = 0u64;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                frame_n = ui.ctx().cumulative_frame_nr();
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.0,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let rows = step_review_pass(&mut bp, &mut f, ui.ctx(), Some(test_scope), frame_n, &preview_s,
+                    |_, _| cancels += 1, |_, _| keeps += 1, |_, _, _, _| { queued += 1; Ok(()) });
+                assert!(rows.is_some());
+            });
+            textures.finish(&mut out);
+            assert_eq!(cancels, 0);
+            assert_eq!(bp.focus.current, Some(row_id(CANCEL)));
+            assert_eq!(review(ctx).unwrap().last_frame, frame_n);
+            assert_eq!(review(ctx).unwrap().preview_frame, Some(frame_n));
+
+            // Frame N+1: pass 0 requests discard; pass 1 commits and advances ReviewUi.last_frame.
+            let mut pass0_last_frame = None;
+            let mut pass1_last_frame = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("synthetic multipass layout reflow");
+                }
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.016,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let rows = step_review_pass(&mut bp, &mut f, ui.ctx(), Some(test_scope), frame, &preview_s,
+                    |_, _| cancels += 1, |_, _| keeps += 1, |_, _, _, _| { queued += 1; Ok(()) });
+                assert!(rows.is_some());
+                if ui.ctx().current_pass_index() == 0 {
+                    pass0_last_frame = Some(review(ctx).unwrap().last_frame);
+                } else {
+                    pass1_last_frame = Some(review(ctx).unwrap().last_frame);
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(pass0_last_frame, Some(frame_n));
+            assert_eq!(pass1_last_frame, Some(frame_n + 1));
+            assert_eq!(cancels, 0);
+
+            // Frame N+2: ReviewUi still matches and does not cancel.
+            let mut n2_matches = false;
+            let mut n2_deliberate = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let current = review(ctx).unwrap();
+                n2_matches = current.matches(Some(test_scope), &preview_s, frame);
+                n2_deliberate = current.deliberate(Some(test_scope), &preview_s, frame);
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.032,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let rows = step_review_pass(&mut bp, &mut f, ui.ctx(), Some(test_scope), frame, &preview_s,
+                    |_, _| cancels += 1, |_, _| keeps += 1, |_, _, _, _| { queued += 1; Ok(()) });
+                assert!(rows.is_some());
+            });
+            textures.finish(&mut out);
+            assert!(n2_matches && n2_deliberate);
+            assert_eq!(cancels, 0);
+
+            // Frame N+3: discarded pass 0 must NOT consume terminal save receipt; pass 1 consumes it.
+            let mut decided = review(ctx).unwrap();
+            decided.decision = Some(true);
+            store_review(ctx, decided);
+            let mut confirmed_s = preview_s.clone();
+            confirmed_s.phase = Phase::Confirmed;
+            confirmed_s.generation = decided.generation + 1;
+            confirmed_s.choice = Some(decided.choice);
+            confirmed_s.remaining_ms = 0;
+
+            let mut pass0_kept_review = false;
+            let mut pass0_queued = usize::MAX;
+            let mut pass0_actions = usize::MAX;
+            let mut pass1_cleared_review = false;
+            let mut pass1_queued = 0usize;
+            let mut pass1_actions = 0usize;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("synthetic terminal multipass reflow");
+                }
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.048,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                let _ = step_review_pass(&mut bp, &mut f, ui.ctx(), Some(test_scope), frame, &confirmed_s,
+                    |_, _| cancels += 1, |_, _| keeps += 1, |_, _, _, _| { queued += 1; Ok(()) });
+                if ui.ctx().current_pass_index() == 0 {
+                    pass0_kept_review = review(ctx).is_some();
+                    pass0_queued = queued;
+                    pass0_actions = f.actions.len();
+                } else {
+                    pass1_cleared_review = review(ctx).is_none();
+                    pass1_queued = queued;
+                    pass1_actions = f.actions.len();
+                }
+            });
+            textures.finish(&mut out);
+            assert!(pass0_kept_review && pass0_queued == 0 && pass0_actions == 0);
+            assert!(pass1_cleared_review && pass1_queued == 1 && pass1_actions == 1);
+            assert_eq!(bp.focus.current, Some(row_id(MODE)));
+            assert_eq!(cancels, 0);
+            assert!(keeps > 0);
+
+            // PendingWrite lease renewal & SavedUi continuity across a discarded pass 0 -> pass 1.
+            let (_, record) = keep_720_fixture();
+            let temp = tempfile::tempdir().unwrap();
+            let history_path = temp.path().join("multipass-history.json");
+            preference::persist_at(&record, &history_path, || true).unwrap();
+            let mut idle_s = fixture();
+            idle_s.generation = confirmed_s.generation + 1;
+            let guard = GuardView { access: GuardAccess::Observed, readback: idle_s };
+            let saved_scope = SavedScope::verified(test_scope, &guard, PanelMode::guardian(&guard.readback)).unwrap();
+
+            let timeout = Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            loop {
+                let mut loaded = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                    loaded = saved_panel_with(ui.ctx(), Some(saved_scope), |d, c| {
+                        preference::PendingRead::at_path(d, c, history_path.clone())
+                    }).is_some();
+                });
+                textures.finish(&mut out);
+                if loaded { break; }
+                assert!(Instant::now() < deadline, "SavedUi did not finish loading");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let base_frame = ctx.cumulative_frame_nr();
+            let target_lease_frame = base_frame + 1;
+            let (started_tx, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let (done_tx, done) = mpsc::channel();
+            let work = preference::PendingWrite::spawn(base_frame.saturating_sub(1), move |lease| {
+                started_tx.send(()).unwrap();
+                wait.recv_timeout(timeout).map_err(std::io::Error::other)?;
+                if lease.covers(target_lease_frame) { Ok(()) } else { Err(std::io::ErrorKind::WouldBlock.into()) }
+            }, move || { let _ = done_tx.send(()); }).unwrap();
+            started.recv_timeout(timeout).unwrap();
+            let job = ReceiptWriteUi {
+                review: decided,
+                confirmed_generation: confirmed_s.generation,
+                record,
+                work,
+            };
+            ctx.data_mut(|d| d.insert_temp(receipt_key(), job));
+
+            // Frame M+1: pass 0 requests discard; pass 1 renews both PendingWrite lease and SavedUi.
+            let mut m1_saved_pass1 = None;
+            let mut m1_pass1_ran = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("synthetic lease and saved reflow");
+                }
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.1,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                handle_receipt_job(ui.ctx(), &mut f, Some(test_scope), frame);
+                let shown = saved_panel_with(ui.ctx(), Some(saved_scope), |_, _| {
+                    panic!("SavedUi must not be re-started after multipass discard");
+                });
+                if ui.ctx().current_pass_index() == 1 && !ui.ctx().will_discard() {
+                    m1_pass1_ran = true;
+                    m1_saved_pass1 = shown;
+                }
+            });
+            textures.finish(&mut out);
+            assert!(m1_pass1_ran);
+            assert_eq!(m1_saved_pass1.unwrap().label(), "1280 × 720 @ 120.000 Hz");
+            assert!(receipt_job(ctx).is_some());
+
+            // Frame M+2: lease is still alive and SavedUi is still intact without re-reading.
+            let mut m2_saved = None;
+            let mut m2_job_alive = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                assert_eq!(frame, target_lease_frame);
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.116,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                handle_receipt_job(ui.ctx(), &mut f, Some(test_scope), frame);
+                m2_job_alive = receipt_job(ui.ctx()).is_some();
+                m2_saved = saved_panel_with(ui.ctx(), Some(saved_scope), |_, _| {
+                    panic!("SavedUi must remain cached on frame M+2");
+                });
+            });
+            textures.finish(&mut out);
+            assert!(m2_job_alive);
+            assert_eq!(m2_saved.unwrap().label(), "1280 × 720 @ 120.000 Hz");
+
+            // Release worker and confirm lease succeeded without failure toast.
+            release.send(()).unwrap();
+            done.recv_timeout(timeout).unwrap();
+            let mut m3_actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let mut f = Frame { app: &mut *app, actions: &mut m3_actions, t: ui::Theme::default(),
+                    s: 1.0, view: screen, pad: 24.0, now: 1.132,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                handle_receipt_job(ui.ctx(), &mut f, Some(test_scope), frame);
+            });
+            textures.finish(&mut out);
+            assert!(receipt_job(ctx).is_none());
+            assert!(m3_actions.is_empty());
+        });
     }
 }

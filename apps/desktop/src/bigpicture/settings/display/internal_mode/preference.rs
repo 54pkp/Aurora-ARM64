@@ -170,13 +170,79 @@ fn read(path:&std::path::Path)->io::Result<Option<Receipt>> {
     serde_json::from_slice::<Receipt>(&bytes).map(Some).map_err(|_|io::ErrorKind::InvalidData.into())
 }
 
-fn persist_with(record:&Receipt, mut read:impl FnMut()->io::Result<Option<Receipt>>,
-    write:impl FnOnce(&Receipt)->io::Result<()>)->io::Result<()> {
-    let before=read()?;
-    if before.as_ref()==Some(record){return Ok(());}
-    if read()?!=before{return Err(io::ErrorKind::WouldBlock.into());}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskState {
+    Missing,
+    Valid(Receipt),
+    CorruptRegular {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        prefix: Vec<u8>,
+    },
+}
+
+fn inspect(path: &std::path::Path) -> io::Result<DiskState> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DiskState::Missing),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if fd_meta.len() <= LIMIT && bytes.len() as u64 <= LIMIT {
+        if let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes) {
+            return Ok(DiskState::Valid(receipt));
+        }
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(DiskState::CorruptRegular {
+        len: fd_meta.len(),
+        modified: fd_meta.modified().ok(),
+        #[cfg(unix)]
+        dev: fd_meta.dev(),
+        #[cfg(unix)]
+        ino: fd_meta.ino(),
+        prefix: bytes,
+    })
+}
+
+fn persist_with(
+    record: &Receipt,
+    mut inspect: impl FnMut() -> io::Result<DiskState>,
+    write: impl FnOnce(&Receipt) -> io::Result<()>,
+    verify: impl FnOnce() -> io::Result<Option<Receipt>>,
+) -> io::Result<()> {
+    let before = inspect()?;
+    if matches!(&before, DiskState::Valid(existing) if existing == record) {
+        return Ok(());
+    }
+    if inspect()? != before {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     write(record)?;
-    if read()?.as_ref()!=Some(record){return Err(io::ErrorKind::InvalidData.into());}
+    if verify()?.as_ref() != Some(record) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(())
 }
 
@@ -189,12 +255,12 @@ pub(super) fn persist(record:&Receipt,current:impl Fn()->bool)->io::Result<()> {
 }
 
 pub(super) fn persist_at(record: &Receipt, path: &std::path::Path, current: impl Fn() -> bool) -> io::Result<()> {
-    persist_with(record,||read(path),|new|{
-        if !current(){return Err(io::ErrorKind::WouldBlock.into());}
-        let json=serde_json::to_string_pretty(new).map_err(|_|io::ErrorKind::InvalidData)?;
-        display_ergonomics::save_json_atomic_private(path,&json)
-    })?;
-    if !current(){return Err(io::ErrorKind::WouldBlock.into());}
+    persist_with(record, || inspect(path), |new| {
+        if !current() { return Err(io::ErrorKind::WouldBlock.into()); }
+        let json = serde_json::to_string_pretty(new).map_err(|_| io::ErrorKind::InvalidData)?;
+        display_ergonomics::save_json_atomic_private(path, &json)
+    }, || read(path))?;
+    if !current() { return Err(io::ErrorKind::WouldBlock.into()); }
     Ok(())
 }
 
@@ -257,36 +323,123 @@ mod tests {
         invalid = actual;
         invalid.confirmed.mhz = 0;
         assert!(invalid.saved_panel(r.identity, "90").is_none());
-        for invalid in [b"{".to_vec(), vec![b' '; LIMIT as usize + 1]] {
+        let mut unknown_value = serde_json::to_value(&record).unwrap();
+        unknown_value.as_object_mut().unwrap().insert("unexpected".into(), serde_json::json!(true));
+        let unknown_bytes = serde_json::to_vec(&unknown_value).unwrap();
+        for invalid in [b"{".to_vec(), unknown_bytes, vec![b' '; LIMIT as usize + 1]] {
             std::fs::write(&path, invalid).unwrap();
             assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            persist_at(&record, &path, || true).unwrap();
+            assert_eq!(read(&path).unwrap(), Some(record.clone()));
         }
     }
     #[test]
     fn w52_internal_resolution_preference_conflict_or_wrong_readback_not_success() {
         let r=review();let record=confirmed(&r,&final_state(&r)).unwrap();
         let disk=RefCell::new(None);
-        assert!(persist_with(&record,||Ok(disk.borrow().clone()),|_|Ok(())).is_err());
-        assert!(persist_with(&record,||Ok(disk.borrow().clone()),|new|{
+        let state_of = |d: &RefCell<Option<Receipt>>| {
+            d.borrow().clone().map_or(DiskState::Missing, DiskState::Valid)
+        };
+        assert!(persist_with(&record,||Ok(state_of(&disk)),|_|Ok(()),||Ok(disk.borrow().clone())).is_err());
+        assert!(persist_with(&record,||Ok(state_of(&disk)),|new|{
             *disk.borrow_mut()=Some(new.clone());Ok(())
-        }).is_ok());
+        },||Ok(disk.borrow().clone())).is_ok());
         let writes = std::cell::Cell::new(0);
         // An identical verified receipt is reused without repeating the write.
-        assert!(persist_with(&record, || Ok(disk.borrow().clone()), |_| {
+        assert!(persist_with(&record, || Ok(state_of(&disk)), |_| {
             writes.set(writes.get() + 1);
             Ok(())
-        }).is_ok());
+        }, || Ok(disk.borrow().clone())).is_ok());
         assert_eq!(writes.get(), 0);
         let reads = std::cell::Cell::new(0);
         // The old disk value changes between verification reads.
         assert_eq!(persist_with(&record, || {
             reads.set(reads.get() + 1);
-            Ok((reads.get() != 1).then(|| record.clone()))
+            Ok(if reads.get() == 1 { DiskState::Missing } else { DiskState::Valid(record.clone()) })
         }, |_| {
             writes.set(writes.get() + 1);
             Ok(())
-        }).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }, || Ok(disk.borrow().clone())).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(writes.get(), 0);
-        assert_eq!(disk.into_inner(),Some(record));
+        assert_eq!(disk.into_inner(),Some(record.clone()));
+
+        // A corrupt regular file that changes between pre-write checks must
+        // return WouldBlock without overwriting the concurrent writer.
+        let directory = tempfile::tempdir().unwrap();
+        let corrupt_path = directory.path().join(BASENAME);
+        for (first, second) in [
+            (b"{corrupt-v1".to_vec(), b"{corrupt-v2".to_vec()),
+            (vec![b'a'; LIMIT as usize + 1], vec![b'b'; LIMIT as usize + 1]),
+        ] {
+            std::fs::write(&corrupt_path, &first).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let mut wrote = false;
+            let err = persist_with(
+                &record,
+                || {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    if n == 1 {
+                        std::fs::write(&corrupt_path, &second).unwrap();
+                    }
+                    inspect(&corrupt_path)
+                },
+                |_| {
+                    wrote = true;
+                    Ok(())
+                },
+                || read(&corrupt_path),
+            ).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert!(!wrote);
+            assert_eq!(std::fs::read(&corrupt_path).unwrap(), second);
+        }
+    }
+
+    #[test]
+    fn w53_internal_resolution_preference_recovers_corrupt_regular_file_only() {
+        let r = review();
+        let record = confirmed(&r, &final_state(&r)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(BASENAME);
+
+        // (1) Corrupt JSON, unknown fields, and >4096B regular files are
+        // strictly rejected by read() but atomically self-healed by persist_at().
+        let mut unknown_value = serde_json::to_value(&record).unwrap();
+        unknown_value.as_object_mut().unwrap().insert("unknown_extra".into(), serde_json::json!(1));
+        let unknown_bytes = serde_json::to_vec(&unknown_value).unwrap();
+        for corrupt in [
+            b"{\"version\":1".to_vec(),
+            unknown_bytes,
+            vec![b'x'; LIMIT as usize + 16],
+        ] {
+            std::fs::write(&path, corrupt).unwrap();
+            assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            persist_at(&record, &path, || true).unwrap();
+            assert_eq!(read(&path).unwrap(), Some(record.clone()));
+        }
+
+        // (2) Directory target is rejected without damaging its contents.
+        let dir_path = directory.path().join("dir-internal-resolution.json");
+        std::fs::create_dir(&dir_path).unwrap();
+        let marker = dir_path.join("keep.txt");
+        std::fs::write(&marker, b"untouched-dir").unwrap();
+        assert_eq!(read(&dir_path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(persist_at(&record, &dir_path, || true).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(std::fs::symlink_metadata(&dir_path).unwrap().is_dir());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"untouched-dir");
+
+        // (2b) Unix symlink target is rejected without modifying link or target.
+        #[cfg(unix)]
+        {
+            let target = directory.path().join("symlink-target.json");
+            std::fs::write(&target, b"untouched-target").unwrap();
+            let link = directory.path().join("link-internal-resolution.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(read(&link).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(persist_at(&record, &link, || true).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched-target");
+        }
     }
 }
