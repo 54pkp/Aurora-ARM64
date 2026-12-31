@@ -834,6 +834,23 @@ impl CapsuleEvidence {
         }
     }
 
+    /// Project only the announced worker's accepted live sample. The rate
+    /// keeps its separate freshness check even when the wire size is unknown.
+    fn project_live_capsule(
+        &self, scope: (model::SteamId, u64), worker: CapsuleWorker,
+        d: &model::DownloadStatus, online: bool,
+        pause: Option<client::download::TransferPause>, now: std::time::Instant,
+        show_bits: bool,
+    ) -> Option<CapsuleTransfer> {
+        if self.scope != Some(scope) || !self.ready(worker) { return None; }
+        let mut capsule = capsule_sample(worker, d, online, pause.is_some())?;
+        if capsule.phase == CapsulePhase::Network {
+            let metrics = client::download::transfer_readback(d, online, pause);
+            capsule.network_rate = self.network_rate(scope, &capsule, metrics, now, show_bits);
+        }
+        Some(capsule)
+    }
+
     fn network_rate(&self, scope: (model::SteamId, u64), capsule: &CapsuleTransfer,
         metrics: client::download::TransferReadback, now: std::time::Instant,
         show_bits: bool) -> Option<CapsuleNetworkRate> {
@@ -896,6 +913,13 @@ fn capsule_sample(
                 let disk = remaining(d.disk_done, d.disk_total);
                 if net.is_some() {
                     (CapsulePhase::Network, net)
+                } else if d.download_total == 0 && d.downloaded > 0
+                    && client::download::transfer_readback(d, online, None).phase
+                        == client::download::TransferActivity::Downloading
+                {
+                    // An accepted tick proves wire activity, not a denominator.
+                    // Do not substitute disk progress, a synthetic percentage or ETA.
+                    (CapsulePhase::Network, None)
                 } else if (d.download_total != 0 && d.downloaded == d.download_total
                     || d.download_total == 0 && d.downloaded == 0)
                     && (disk.is_some() || (d.disk_total == 0 && d.disk_speed > 0))
@@ -1251,6 +1275,97 @@ mod capsule_tests {
         evidence.graph.record(at(2100), (9, 10), false);
         evidence.set_scope((WORKER.owner + 1, 4));
         assert_eq!(evidence.graph.view(at(2100), false).peak, None);
+    }
+
+    #[test]
+    fn m33v_unknown_wire_total_projects_real_header_network_without_a_fraction() {
+        use client::download::{TransferActivity, TransferPause, transfer_readback};
+        use std::time::{Duration, Instant};
+        // The actual W44 Downloads readback fixture, on this capsule's job.
+        let mut tick = DownloadStatus {
+            app_id: WORKER.app, phase: Phase::Downloading, downloaded: 9, download_total: 0,
+            disk_done: 20, disk_total: 100, speed: 60, disk_speed: 5, reused: 56,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let scope = (WORKER.owner, 3);
+        let mut evidence = CapsuleEvidence::default();
+        evidence.set_scope(scope);
+        evidence.announce(Some(WORKER));
+        let project = |e: &CapsuleEvidence, d: &DownloadStatus, online, pause, ms| {
+            e.project_live_capsule(scope, WORKER, d, online, pause, at(ms), true)
+        };
+
+        let metrics = transfer_readback(&tick, true, None);
+        assert_eq!((metrics.phase, metrics.network.total, metrics.disk.total, metrics.eta_seconds),
+            (TransferActivity::Downloading, None, Some(100), None));
+        assert!(project(&evidence, &tick, true, None, 0).is_none());
+        evidence.sample(&tick);
+        evidence.graph.record_status(at(0), &tick, (metrics.network_bps, metrics.disk_bps), false);
+        let live = project(&evidence, &tick, true, None, 100).unwrap();
+        assert_eq!((live.phase, live.amount), (CapsulePhase::Network, None));
+        assert_eq!(live.current_network_rate(scope.0, scope.1, at(100)).unwrap().0, "480 bps");
+        assert!(live.current_network_rate(scope.0, scope.1 + 1, at(100)).is_none());
+        assert!(live.current_network_rate(scope.0 + 1, scope.1, at(100)).is_none());
+
+        // Disk progress never becomes the wire percentage. Known inconsistent
+        // totals stay neutral, and a disk-only worker keeps its disk axis.
+        let mut other = tick.clone();
+        other.download_total = 4;
+        let contradiction = project(&evidence, &other, true, None, 100).unwrap();
+        assert_eq!((contradiction.phase, contradiction.amount), (CapsulePhase::Unknown, None));
+        assert!(contradiction.network_rate.is_none());
+        other.download_total = 0;
+        other.downloaded = 0;
+        let disk = project(&evidence, &other, true, None, 100).unwrap();
+        assert_eq!((disk.phase, disk.amount), (CapsulePhase::Disk, Some((20, 100))));
+        assert!(disk.network_rate.is_none());
+        other.disk_done = 0;
+        other.disk_total = 0;
+        other.disk_speed = 0;
+        other.speed = 0;
+        let no_wire = project(&evidence, &other, true, None, 100).unwrap();
+        assert_eq!((no_wire.phase, no_wire.amount), (CapsulePhase::Unknown, None));
+
+        for (online, pause, phase) in [
+            (false, None, CapsulePhase::Offline),
+            (true, Some(TransferPause::Gameplay), CapsulePhase::Paused),
+        ] {
+            let passive = project(&evidence, &tick, online, pause, 100).unwrap();
+            assert_eq!((passive.phase, passive.amount, passive.network_rate), (phase, None, None));
+        }
+        let mut terminal = tick.clone();
+        terminal.phase = Phase::Finishing;
+        let finishing = project(&evidence, &terminal, true, None, 100).unwrap();
+        assert_eq!((finishing.phase, finishing.amount, finishing.network_rate),
+            (CapsulePhase::Finishing, None, None));
+        terminal.phase = Phase::Done;
+        assert!(project(&evidence, &terminal, true, None, 100).is_none());
+
+        let aged = project(&evidence, &tick, true, None, 2_001).unwrap();
+        assert_eq!((aged.phase, aged.amount, aged.network_rate), (CapsulePhase::Network, None, None));
+        evidence.on_link(at(2_100), client::Link::Online);
+        assert!(project(&evidence, &tick, true, None, 2_100).is_none());
+        tick.downloaded += 1;
+        evidence.sample(&tick);
+        evidence.graph.record_status(at(2_200), &tick, (metrics.network_bps, metrics.disk_bps), false);
+        let rejoined = project(&evidence, &tick, true, None, 2_200).unwrap();
+        assert_eq!((rejoined.phase, rejoined.amount, rejoined.network_rate),
+            (CapsulePhase::Network, None, None));
+        tick.speed = 70;
+        for step in 1..=9 {
+            let ms = 2_200 + 500 * step;
+            tick.downloaded += 1;
+            evidence.sample(&tick);
+            evidence.graph.record_status(at(ms), &tick, (tick.speed, tick.disk_speed), false);
+        }
+        let new_rate = project(&evidence, &tick, true, None, 6_700).unwrap();
+        assert_eq!(new_rate.current_network_rate(scope.0, scope.1, at(6_700)).unwrap().0, "560 bps");
+        evidence.announce(Some(CapsuleWorker { job: WORKER.job + 1, ..WORKER }));
+        assert!(project(&evidence, &tick, true, None, 6_800).is_none());
+        evidence.set_scope((scope.0, scope.1 + 1));
+        assert!(project(&evidence, &tick, true, None, 6_800).is_none());
     }
 
     #[test]
@@ -3108,20 +3223,13 @@ impl Downloads {
             {
                 return Some(error);
             }
-            if !self.capsule.ready(worker) || state.download_queue.contains(&worker.app)
-                || state.download_held(worker.app)
-            {
+            if state.download_queue.contains(&worker.app) || state.download_held(worker.app) {
                 return None;
             }
             let pause = native_transfer_pause(state, worker.app);
             let live = state.downloads.get(&worker.app)?;
-            let mut capsule = capsule_sample(worker, live, state.online(), pause.is_some())?;
-            if capsule.phase == CapsulePhase::Network {
-                let metrics = client::download::transfer_readback(live, state.online(), pause);
-                capsule.network_rate = self.capsule.network_rate(scope, &capsule, metrics, now,
-                    self.settings.show_bits);
-            }
-            Some(capsule)
+            self.capsule.project_live_capsule(scope, worker, live, state.online(), pause, now,
+                self.settings.show_bits)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
