@@ -814,7 +814,7 @@ fn poll(
         }
         for url in &urls {
             let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
-            match ui.ctx().try_load_image(&uri, Default::default()) {
+            match crate::sized_images::warm_load_image(ui.ctx(), &uri) {
                 Ok(ImagePoll::Ready { image }) if image.size[0] > image.size[1] && image.size[1] > 0 =>
                     return (None, Some(uri), false, None),
                 Ok(ImagePoll::Pending { .. }) => return (None, Some(uri), true, None),
@@ -3214,5 +3214,708 @@ mod tests {
         assert_eq!(band_drawn.len(), 1);
         assert!(band_drawn[0].1 > 0);
         assert_eq!(band_delay, PAN_FRAME);
+    }
+
+    struct W53LangGuard(i18n::Lang);
+    impl Drop for W53LangGuard {
+        fn drop(&mut self) {
+            i18n::set_language(self.0);
+        }
+    }
+
+    fn w53_solid_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn w53_card(app_id: AppId, title: &str) -> HomeCarouselCard {
+        HomeCarouselCard {
+            app_id,
+            focus_id: Id::new(("w53-stock-preload", app_id)),
+            title: title.to_owned(),
+            status_label: String::new(),
+            action: None,
+            recent_minutes: None,
+            installed: false,
+            running: false,
+            soundtrack: false,
+            options_available: false,
+            friends_playing: 0,
+        }
+    }
+
+    fn w53_pixel_matches(actual: Color32, expected: [u8; 3]) -> bool {
+        actual.r().abs_diff(expected[0]) <= 2
+            && actual.g().abs_diff(expected[1]) <= 2
+            && actual.b().abs_diff(expected[2]) <= 2
+            && actual.a() == 255
+    }
+
+    fn w53_drive_cache(
+        rt: &tokio::runtime::Runtime,
+        cache: &crate::image_cache::ImageCache,
+        url: &str,
+    ) {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache.test_is_pending(url) {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::task::yield_now().await;
+            })
+            .await
+            .expect("offline ImageCache task must settle");
+        });
+    }
+
+    struct W53HomeFrame {
+        drawn: Vec<(egui::TextureId, u8, Vec<egui::Pos2>, Color32)>,
+        uploaded_uris: Vec<String>,
+        delay: Duration,
+    }
+
+    fn run_w53_stock_preload_case(lang: i18n::Lang, scale: f32) {
+        const A_RGB: [u8; 3] = [32, 210, 224];
+        const B_RGB: [u8; 3] = [236, 148, 36];
+
+        let _lang_guard = W53LangGuard(i18n::language());
+        i18n::set_language(lang);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cache = crate::image_cache::ImageCache::test_offline(
+            tmp.path().to_path_buf(),
+            rt.handle().clone(),
+        );
+        let (sized, mut queue) = crate::sized_images::SizedLoader::test_suspended();
+
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.reduce_texture_memory = true);
+        ctx.set_pixels_per_point(scale);
+        ctx.add_bytes_loader(cache.clone());
+        ctx.add_image_loader(sized.clone());
+        crate::image_cache::install_bounded_texture_loader(&ctx);
+
+        let wakes: std::sync::Arc<std::sync::Mutex<Vec<(egui::ViewportId, Duration)>>> =
+            Default::default();
+        ctx.set_request_repaint_callback({
+            let wakes = std::sync::Arc::clone(&wakes);
+            move |info| {
+                wakes.lock().unwrap().push((info.viewport_id, info.delay));
+            }
+        });
+        let take_wakes = || std::mem::take(&mut *wakes.lock().unwrap());
+
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let logical_size = vec2(1920.0, 1080.0) / scale;
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, logical_size);
+        let make_raw = |vp: egui::ViewportId, at: f64| {
+            let mut raw = egui::RawInput {
+                viewport_id: vp,
+                screen_rect: Some(rect),
+                time: Some(at),
+                focused: true,
+                ..Default::default()
+            };
+            let info = raw.viewports.entry(vp).or_default();
+            info.native_pixels_per_point = Some(scale);
+            info.focused = Some(true);
+            info.occluded = Some(false);
+            info.minimized = Some(false);
+            if vp != egui::ViewportId::ROOT {
+                info.parent = Some(egui::ViewportId::ROOT);
+            }
+            raw
+        };
+
+        // Drain initial egui warmup passes using the same FrameTextures.
+        for step in 0..3 {
+            let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 0.01 * f64::from(step)), |_| {});
+            textures.finish(&mut out);
+        }
+
+        let card_a = w53_card(53001, "VVVVVV");
+        let card_b_ready = w53_card(53002, "TUNIC");
+        let card_b_miss = w53_card(53003, "MISS");
+        let card_b_join_cold = w53_card(53004, "JOIN-COLD");
+        let card_b_corrupt = w53_card(53005, "CORRUPT");
+        let card_b_retire = w53_card(53006, "RETIRE");
+        let card_b_join_sized = w53_card(53007, "JOIN-SIZED");
+        let card_b_shared_cold = w53_card(53008, "SHARED-COLD");
+        let card_b_shared_sized = w53_card(53009, "SHARED-SIZED");
+
+        let mut stock_url = |app_id: AppId| -> (String, String) {
+            let mut url = String::new();
+            let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 0.05), |ui| {
+                url = gap15::hero_urls(ui, None, app_id).remove(0);
+            });
+            textures.finish(&mut out);
+            let uri = home_hero_uri(&url, logical_size, scale);
+            (url, uri)
+        };
+        let (a_url, a_uri) = stock_url(card_a.app_id);
+        let (b_ready_url, b_ready_uri) = stock_url(card_b_ready.app_id);
+        let (b_miss_url, b_miss_uri) = stock_url(card_b_miss.app_id);
+        let (b_join_cold_url, b_join_cold_uri) = stock_url(card_b_join_cold.app_id);
+        let (b_corrupt_url, b_corrupt_uri) = stock_url(card_b_corrupt.app_id);
+        let (b_retire_url, b_retire_uri) = stock_url(card_b_retire.app_id);
+        let (b_join_sized_url, b_join_sized_uri) = stock_url(card_b_join_sized.app_id);
+        let (b_shared_cold_url, b_shared_cold_uri) = stock_url(card_b_shared_cold.app_id);
+        let (b_shared_sized_url, b_shared_sized_uri) = stock_url(card_b_shared_sized.app_id);
+
+        let a_png = w53_solid_png(160, 80, A_RGB);
+        let b_png = w53_solid_png(160, 80, B_RGB);
+        cache.test_seed_disk(&a_url, &a_png);
+        cache.test_seed_disk(&b_ready_url, &b_png);
+        cache.test_seed_disk(&b_join_cold_url, &b_png);
+        cache.test_seed_disk(&b_corrupt_url, b"corrupt-offline-hero-bytes");
+        cache.test_seed_disk(&b_retire_url, &b_png);
+        cache.test_seed_disk(&b_join_sized_url, &b_png);
+        cache.test_seed_disk(&b_shared_cold_url, &b_png);
+        cache.test_seed_disk(&b_shared_sized_url, &b_png);
+
+        let mut backdrop = None;
+        let run_home = |textures: &mut crate::test_textures::FrameTextures,
+                        backdrop: &mut Option<String>,
+                        cards: &[HomeCarouselCard],
+                        focus: Option<usize>,
+                        at: f64,
+                        foreground: bool,
+                        visit: u64|
+         -> W53HomeFrame {
+            let mut meshes = Vec::new();
+            let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, at), |ui| {
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                let uri = paint(
+                    ui, rect, cards, focus, None, at, scale, true, foreground, true, visit,
+                    &mut shapes,
+                );
+                super::super::sync_home_backdrop(ui.ctx(), backdrop, uri);
+                for shape in shapes {
+                    let egui::Shape::Mesh(mesh) = shape else {
+                        panic!("Hero must emit textured meshes");
+                    };
+                    let alpha = mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0);
+                    let positions = mesh.vertices.iter().map(|v| v.pos).collect();
+                    meshes.push((mesh.texture_id, alpha, positions));
+                }
+            });
+            let mut drawn = Vec::new();
+            let mut uploaded_uris = Vec::new();
+            textures.with_frame(&mut out, |frame, output| {
+                let manager = ctx.tex_manager();
+                let manager = manager.read();
+                for id in output.textures_delta.set.keys() {
+                    if let Some(meta) = manager.meta(*id) {
+                        uploaded_uris.push(meta.name.clone());
+                    }
+                }
+                for (id, alpha, positions) in &meshes {
+                    let image = frame
+                        .image(*id)
+                        .expect("drawn Hero texture must be uploaded before frame free");
+                    let mid = (image.size[1] / 2) * image.size[0] + (image.size[0] / 2);
+                    drawn.push((*id, *alpha, positions.clone(), image.pixels[mid]));
+                }
+            });
+            W53HomeFrame {
+                drawn,
+                uploaded_uris,
+                delay: out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            }
+        };
+
+        let mount_static_a = |textures: &mut crate::test_textures::FrameTextures,
+                              backdrop: &mut Option<String>,
+                              base_t: f64,
+                              visit: u64,
+                              queue: &mut crate::sized_images::SizedTestQueue|
+         -> (egui::TextureId, Vec<egui::Pos2>) {
+            let cards = [card_a.clone()];
+            let mut frame = run_home(textures, backdrop, &cards, Some(0), base_t, true, visit);
+            if frame.drawn.is_empty() {
+                if cache.test_is_pending(&a_url) {
+                    w53_drive_cache(&rt, &cache, &a_url);
+                    frame = run_home(textures, backdrop, &cards, Some(0), base_t + 0.01, true, visit);
+                }
+                if frame.drawn.is_empty() {
+                    assert!(sized.test_run_next_job(queue), "decode job expected for baseline A");
+                    frame = run_home(textures, backdrop, &cards, Some(0), base_t + 0.02, true, visit);
+                }
+            }
+            assert_eq!(frame.drawn.len(), 1);
+            assert_eq!(frame.drawn[0].1, 255);
+            assert!(w53_pixel_matches(frame.drawn[0].3, A_RGB));
+            // Advance past the 50s 2-cycle slow pan so A is static (no pan timer).
+            let _ = run_home(textures, backdrop, &cards, Some(0), base_t + 51.0, true, visit);
+            let settled = run_home(textures, backdrop, &cards, Some(0), base_t + 51.05, true, visit);
+            assert_eq!(settled.drawn.len(), 1);
+            assert_eq!(settled.delay, Duration::MAX);
+            assert!(w53_pixel_matches(settled.drawn[0].3, A_RGB));
+            (settled.drawn[0].0, settled.drawn[0].2.clone())
+        };
+
+        // ---------- Stage A: Cold bytes (warm-only Ready, Failed, and Visible Join) ----------
+        let (a_id, a_mesh) = mount_static_a(&mut textures, &mut backdrop, 1.0, 1, &mut queue);
+        assert_eq!(backdrop.as_deref(), Some(a_uri.as_str()));
+
+        // A1: Cold bytes -> warm-only probe -> Topbar & QAM -> disk Ready -> 0 wakes, 0 GPU upload.
+        let _ = take_wakes();
+        let warm_a1 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_ready.clone()],
+            Some(0), 52.20, true, 1,
+        );
+        assert_eq!(warm_a1.delay, Duration::MAX, "warm cold bytes must not schedule short retry");
+        assert!(!warm_a1.uploaded_uris.contains(&b_ready_uri));
+        assert_eq!(warm_a1.drawn.len(), 1);
+        assert_eq!((warm_a1.drawn[0].0, &warm_a1.drawn[0].2), (a_id, &a_mesh));
+        assert!(w53_pixel_matches(warm_a1.drawn[0].3, A_RGB));
+        assert!(cache.test_is_pending(&b_ready_url));
+        assert_eq!(cache.test_waiter_count(&b_ready_url), 0);
+        assert_eq!(cache.test_admitted_in_flight(), 1);
+
+        let topbar = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_ready.clone()],
+            None, 52.21, true, 1,
+        );
+        assert_eq!(topbar.delay, Duration::MAX);
+        assert_eq!((topbar.drawn[0].0, &topbar.drawn[0].2), (a_id, &a_mesh));
+        assert!(w53_pixel_matches(topbar.drawn[0].3, A_RGB));
+        let qam = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_ready.clone()],
+            None, 52.22, false, 1,
+        );
+        assert_eq!(qam.delay, Duration::MAX);
+        assert_eq!((qam.drawn[0].0, &qam.drawn[0].2), (a_id, &a_mesh));
+        assert!(w53_pixel_matches(qam.drawn[0].3, A_RGB));
+
+        let _ = take_wakes();
+        w53_drive_cache(&rt, &cache, &b_ready_url);
+        assert!(cache.test_is_ready(&b_ready_url));
+        assert!(take_wakes().is_empty(), "warm-only cold bytes completion must not wake");
+        assert!(!sized.test_has_entry(&b_ready_uri));
+        assert!(ctx.tex_manager().read().allocated().all(|(_, m)| m.name != b_ready_uri));
+
+        // A2: Cold bytes -> warm-only failure + transient Failed re-probe -> 0 wakes, 0 timers.
+        let warm_a2 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_miss.clone()],
+            Some(0), 52.40, true, 1,
+        );
+        assert_eq!(warm_a2.delay, Duration::MAX);
+        assert!(cache.test_is_pending(&b_miss_url));
+        assert_eq!(cache.test_waiter_count(&b_miss_url), 0);
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_miss.clone()],
+            None, 52.41, false, 1,
+        );
+        let _ = take_wakes();
+        w53_drive_cache(&rt, &cache, &b_miss_url);
+        assert!(cache.test_is_failed(&b_miss_url));
+        assert!(take_wakes().is_empty(), "warm-only cold bytes failure must not wake");
+        let warm_failed_reprobe = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_miss.clone()],
+            Some(0), 52.60, true, 1,
+        );
+        assert_eq!(warm_failed_reprobe.delay, Duration::MAX, "warm hit on transient Failed must not arm timer");
+        assert!(!warm_failed_reprobe.uploaded_uris.contains(&b_miss_uri));
+
+        // A3: Cold bytes warm-only -> B becomes visible foreground -> same task, single wake, renders B.
+        let warm_a3 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(0), 52.80, true, 1,
+        );
+        assert_eq!(warm_a3.delay, Duration::MAX);
+        assert!(cache.test_is_pending(&b_join_cold_url));
+        assert_eq!(cache.test_waiter_count(&b_join_cold_url), 0);
+        assert_eq!(cache.test_admitted_in_flight(), 1);
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            None, 52.81, true, 1,
+        );
+        let join_cold = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 52.82, true, 1,
+        );
+        assert_eq!(cache.test_admitted_in_flight(), 1, "visible join must reuse the same bytes task");
+        assert_eq!(cache.test_waiter_count(&b_join_cold_url), 1);
+        assert_eq!(join_cold.delay, Duration::MAX, "visible join on live bytes fetch needs no 96ms retry");
+        assert_eq!((join_cold.drawn[0].0, &join_cold.drawn[0].2), (a_id, &a_mesh));
+
+        let _ = take_wakes();
+        w53_drive_cache(&rt, &cache, &b_join_cold_url);
+        assert_eq!(
+            take_wakes(),
+            vec![(egui::ViewportId::ROOT, Duration::ZERO)],
+            "visible join on cold bytes must wake ROOT exactly once"
+        );
+        let queued_b = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 52.83, true, 1,
+        );
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_join_cold_uri), Some(1));
+        assert!(
+            queued_b.delay > Duration::ZERO && queued_b.delay <= Duration::from_millis(325),
+            "visible queued decode keeps bounded PENDING_REPAINT: {:?}",
+            queued_b.delay
+        );
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(!sized.test_run_next_job(&mut queue), "only one decode job for URI");
+        assert_eq!(
+            take_wakes(),
+            vec![(egui::ViewportId::ROOT, Duration::ZERO)],
+            "visible decode completion must wake ROOT exactly once"
+        );
+        let enter_b = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 52.84, true, 1,
+        );
+        assert_eq!(
+            enter_b.uploaded_uris.iter().filter(|u| *u == &b_join_cold_uri).count(),
+            1,
+            "B uploads to GPU exactly once upon becoming visible"
+        );
+        let mid_b = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 52.99, true, 1,
+        );
+        assert_eq!(mid_b.drawn.len(), 2);
+        assert_eq!(mid_b.drawn[0].0, a_id);
+        assert!(w53_pixel_matches(mid_b.drawn[1].3, B_RGB));
+        let settled_b = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 53.20, true, 1,
+        );
+        assert_eq!(settled_b.drawn.len(), 1);
+        assert_ne!(settled_b.drawn[0].0, a_id);
+        assert_eq!(settled_b.drawn[0].1, 255);
+        assert!(w53_pixel_matches(settled_b.drawn[0].3, B_RGB));
+
+        // ---------- Stage B: In-flight resized (Ready, Failed, Retired/Expired/Retry, Visible Join) ----------
+        let (a_id2, a_mesh2) = mount_static_a(&mut textures, &mut backdrop, 60.0, 2, &mut queue);
+
+        // B1: In-flight resized warm-only -> Ready (b_ready bytes already Ready from A1).
+        assert!(cache.test_is_ready(&b_ready_url));
+        let warm_b1 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_ready.clone()],
+            Some(0), 112.0, true, 2,
+        );
+        assert_eq!(warm_b1.delay, Duration::MAX, "warm queued resized must not arm 325ms timer");
+        assert!(!warm_b1.uploaded_uris.contains(&b_ready_uri));
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_ready_uri), Some(0));
+        let topbar_b1 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_ready.clone()],
+            None, 112.01, true, 2,
+        );
+        assert_eq!(topbar_b1.delay, Duration::MAX);
+        assert_eq!((topbar_b1.drawn[0].0, &topbar_b1.drawn[0].2), (a_id2, &a_mesh2));
+        assert!(w53_pixel_matches(topbar_b1.drawn[0].3, A_RGB));
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(sized.test_is_ready(&b_ready_uri));
+        assert!(take_wakes().is_empty(), "warm-only resized completion must not wake");
+        assert!(ctx.tex_manager().read().allocated().all(|(_, m)| m.name != b_ready_uri));
+
+        // B2: In-flight resized warm-only -> Failed (corrupt bytes).
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_corrupt.clone()],
+            Some(0), 112.20, true, 2,
+        );
+        w53_drive_cache(&rt, &cache, &b_corrupt_url);
+        let warm_b2 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_corrupt.clone()],
+            Some(0), 112.40, true, 2,
+        );
+        assert_eq!(warm_b2.delay, Duration::MAX);
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_corrupt_uri), Some(0));
+        let qam_b2 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_corrupt.clone()],
+            None, 112.41, false, 2,
+        );
+        assert_eq!(qam_b2.delay, Duration::MAX);
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(sized.test_is_failed(&b_corrupt_uri));
+        assert!(take_wakes().is_empty(), "warm-only resized failure must not wake");
+
+        // B3: In-flight resized warm-only -> Expired retirement & capacity Retry backoff.
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_retire.clone()],
+            Some(0), 112.60, true, 2,
+        );
+        w53_drive_cache(&rt, &cache, &b_retire_url);
+        let warm_b3 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_retire.clone()],
+            Some(0), 112.80, true, 2,
+        );
+        assert_eq!(warm_b3.delay, Duration::MAX, "no short timer before expiry");
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_retire_uri), Some(0));
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_retire.clone()],
+            None, 112.81, true, 2,
+        );
+        assert!(sized.test_expire_pending(&b_retire_uri));
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        sized.test_sweep_now();
+        assert!(!sized.test_has_entry(&b_retire_uri));
+        assert_eq!(sized.test_queued_jobs(), 0);
+        assert!(take_wakes().is_empty(), "no wake after expiry retirement");
+        let after_expiry = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_retire.clone()],
+            None, 112.82, true, 2,
+        );
+        assert_eq!(after_expiry.delay, Duration::MAX, "no short timer after expiry");
+
+        // Warm-only DecodeOutcome::Retry must neither wake nor poison source_retry.
+        let hold = sized.test_hold_remaining_budget(b_png.len());
+        let warm_retry = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_retire.clone()],
+            Some(0), 113.00, true, 2,
+        );
+        assert_eq!(warm_retry.delay, Duration::MAX);
+        assert_eq!(sized.test_pending_waiters(&b_retire_uri), Some(0));
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(!sized.test_has_entry(&b_retire_uri));
+        assert!(take_wakes().is_empty(), "warm-only worker Retry must not schedule repaint_after");
+        drop(hold);
+        assert_eq!(sized.test_queued_jobs(), 0);
+        // Immediate visible admission succeeds without waiting 96ms SOURCE_RETRY.
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 113.01), |ui| {
+            assert!(matches!(
+                ui.ctx().try_load_image(&b_retire_uri, Default::default()),
+                Ok(ImagePoll::Pending { .. })
+            ));
+        });
+        textures.finish(&mut out);
+        backdrop = None;
+        assert_eq!(sized.test_queued_jobs(), 1, "warm-only Retry must not poison source_retry");
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(!sized.test_run_next_job(&mut queue));
+        let _ = take_wakes();
+
+        // Re-mount static A for B4 since the direct probe frame above did not draw Home.
+        let _ = mount_static_a(&mut textures, &mut backdrop, 114.0, 5, &mut queue);
+
+        // B4: In-flight resized warm-only -> B becomes visible foreground -> same job, single wake.
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            Some(0), 165.20, true, 5,
+        );
+        w53_drive_cache(&rt, &cache, &b_join_sized_url);
+        let warm_b4 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            Some(0), 165.40, true, 5,
+        );
+        assert_eq!(warm_b4.delay, Duration::MAX);
+        assert!(!warm_b4.uploaded_uris.contains(&b_join_sized_uri));
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_join_sized_uri), Some(0));
+        let _ = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            None, 165.41, true, 5,
+        );
+        let join_sized = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            Some(1), 165.42, true, 5,
+        );
+        assert_eq!(sized.test_queued_jobs(), 1, "visible join must not duplicate decode job");
+        assert_eq!(sized.test_pending_waiters(&b_join_sized_uri), Some(1));
+        assert!(join_sized.delay > Duration::ZERO && join_sized.delay <= Duration::from_millis(325));
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(!sized.test_run_next_job(&mut queue));
+        assert_eq!(take_wakes(), vec![(egui::ViewportId::ROOT, Duration::ZERO)]);
+        let enter_b4 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            Some(1), 165.43, true, 5,
+        );
+        assert_eq!(
+            enter_b4.uploaded_uris.iter().filter(|u| *u == &b_join_sized_uri).count(),
+            1
+        );
+        let settled_b4 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_sized.clone()],
+            Some(1), 165.80, true, 5,
+        );
+        assert_eq!(settled_b4.drawn.len(), 1);
+        assert!(w53_pixel_matches(settled_b4.drawn[0].3, B_RGB));
+
+        // ---------- Stage C: Secondary viewport already has a visible watch + Home unmount ----------
+        let other_vp = egui::ViewportId::from_hash_of(("w53-secondary-watch", lang.code(), scale.to_bits()));
+        for step in 0..3 {
+            let mut out = ctx.run_ui(make_raw(other_vp, 166.0 + 0.01 * f64::from(step)), |_| {});
+            textures.finish(&mut out);
+        }
+        let poll_other_vp = |textures: &mut crate::test_textures::FrameTextures,
+                             uri: &str,
+                             at: f64|
+         -> (Option<(egui::TextureId, Color32)>, Vec<String>, Duration) {
+            let mut ready_tex = None;
+            let mut out = ctx.run_ui(make_raw(other_vp, at), |ui| {
+                ui.set_clip_rect(rect);
+                if let Ok(TexturePoll::Ready { texture }) =
+                    ui.ctx().try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default())
+                {
+                    let shape = egui::epaint::RectShape::filled(
+                        rect, egui::CornerRadius::ZERO, Color32::WHITE,
+                    ).with_texture(
+                        texture.id,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    );
+                    ui.painter().add(egui::Shape::Rect(shape));
+                    ready_tex = Some(texture.id);
+                }
+            });
+            let mut sampled = None;
+            let mut uploaded = Vec::new();
+            textures.with_frame(&mut out, |frame, output| {
+                let manager = ctx.tex_manager();
+                let manager = manager.read();
+                for id in output.textures_delta.set.keys() {
+                    if let Some(meta) = manager.meta(*id) {
+                        uploaded.push(meta.name.clone());
+                    }
+                }
+                if let Some(id) = ready_tex {
+                    let img = frame.image(id).expect("secondary viewport texture resident");
+                    let mid = (img.size[1] / 2) * img.size[0] + (img.size[0] / 2);
+                    sampled = Some((id, img.pixels[mid]));
+                }
+            });
+            (sampled, uploaded, out.viewport_output[&other_vp].repaint_delay)
+        };
+
+        // C1: Secondary viewport watches cold bytes -> Home warms -> Home unmounts -> only other_vp wakes.
+        let _ = mount_static_a(&mut textures, &mut backdrop, 170.0, 3, &mut queue);
+        assert!(poll_other_vp(&mut textures, &b_shared_cold_uri, 222.0).0.is_none());
+        assert!(cache.test_is_pending(&b_shared_cold_url));
+        assert_eq!(cache.test_waiter_count(&b_shared_cold_url), 1);
+        assert_eq!(cache.test_admitted_in_flight(), 1);
+        let root_warm_c1 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_shared_cold.clone()],
+            Some(0), 222.05, true, 3,
+        );
+        assert_eq!(root_warm_c1.delay, Duration::MAX);
+        assert_eq!(cache.test_admitted_in_flight(), 1, "shared warm must not duplicate bytes task");
+        assert_eq!(cache.test_waiter_count(&b_shared_cold_url), 1, "warm must not add ROOT waiter");
+        // Unmount Home on ROOT without forgetting other_vp's canonical key.
+        let mut unmount_c1 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 222.06), |_| {});
+        textures.finish(&mut unmount_c1);
+        backdrop = None;
+        assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
+        assert!(cache.test_is_pending(&b_shared_cold_url), "Home leave must not forget shared bytes key");
+        let _ = take_wakes();
+        w53_drive_cache(&rt, &cache, &b_shared_cold_url);
+        assert_eq!(
+            take_wakes(),
+            vec![(other_vp, Duration::ZERO)],
+            "only secondary viewport wakes when shared cold bytes finish"
+        );
+        let (c1_pending, _, c1_delay) = poll_other_vp(&mut textures, &b_shared_cold_uri, 222.07);
+        assert!(c1_pending.is_none());
+        assert!(c1_delay > Duration::ZERO && c1_delay <= Duration::from_millis(325));
+        assert_eq!(sized.test_queued_jobs(), 1);
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert_eq!(take_wakes(), vec![(other_vp, Duration::ZERO)]);
+        let (c1_ready, c1_uploaded, _) = poll_other_vp(&mut textures, &b_shared_cold_uri, 222.08);
+        assert_eq!(c1_uploaded.iter().filter(|u| *u == &b_shared_cold_uri).count(), 1);
+        assert!(w53_pixel_matches(c1_ready.expect("secondary viewport drew B").1, B_RGB));
+
+        // C2: Secondary viewport watches in-flight resized -> Home warms -> Home unmounts -> only other_vp wakes.
+        let _ = mount_static_a(&mut textures, &mut backdrop, 230.0, 4, &mut queue);
+        assert!(poll_other_vp(&mut textures, &b_shared_sized_uri, 282.0).0.is_none());
+        w53_drive_cache(&rt, &cache, &b_shared_sized_url);
+        assert!(poll_other_vp(&mut textures, &b_shared_sized_uri, 282.01).0.is_none());
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1));
+        let root_warm_c2 = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_shared_sized.clone()],
+            Some(0), 282.05, true, 4,
+        );
+        assert_eq!(root_warm_c2.delay, Duration::MAX);
+        assert_eq!(sized.test_queued_jobs(), 1, "shared warm must not duplicate decode job");
+        assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1), "warm must not add ROOT waiter");
+        let mut unmount_c2 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 282.06), |_| {});
+        textures.finish(&mut unmount_c2);
+        backdrop = None;
+        assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
+        assert!(sized.test_has_entry(&b_shared_sized_uri), "Home leave must not forget shared sized key");
+        assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1));
+        let _ = take_wakes();
+        assert!(sized.test_run_next_job(&mut queue));
+        assert!(!sized.test_run_next_job(&mut queue));
+        assert_eq!(
+            take_wakes(),
+            vec![(other_vp, Duration::ZERO)],
+            "only secondary viewport wakes when shared sized decode completes"
+        );
+        let (c2_ready, c2_uploaded, _) = poll_other_vp(&mut textures, &b_shared_sized_uri, 282.07);
+        assert_eq!(c2_uploaded.iter().filter(|u| *u == &b_shared_sized_uri).count(), 1);
+        assert!(w53_pixel_matches(c2_ready.expect("secondary viewport drew shared B").1, B_RGB));
+
+        // ---------- Stage D: Localized ?aurora_art= alias warm-only vs visible join ----------
+        let loc_warm_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/53010/zh/library_hero.jpg?aurora_art=schinese,en/library_hero.jpg";
+        let loc_warm_uri = home_hero_uri(loc_warm_url, logical_size, scale);
+        cache.test_seed_disk(loc_warm_url, &b_png);
+        let _ = take_wakes();
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.0), |ui| {
+            assert!(matches!(
+                crate::sized_images::warm_load_image(ui.ctx(), &loc_warm_uri),
+                Ok(ImagePoll::Pending { .. })
+            ));
+        });
+        textures.finish(&mut out);
+        assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+        assert!(cache.test_is_pending(loc_warm_url));
+        assert_eq!(cache.test_waiter_count(loc_warm_url), 0);
+        w53_drive_cache(&rt, &cache, loc_warm_url);
+        assert!(cache.test_is_ready(loc_warm_url));
+        assert!(take_wakes().is_empty(), "localized warm-only completion must not wake");
+
+        let loc_join_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/53011/zh/library_hero.jpg?aurora_art=schinese,en/library_hero.jpg";
+        let loc_join_uri = home_hero_uri(loc_join_url, logical_size, scale);
+        cache.test_seed_disk(loc_join_url, &b_png);
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.05), |ui| {
+            assert!(matches!(
+                crate::sized_images::warm_load_image(ui.ctx(), &loc_join_uri),
+                Ok(ImagePoll::Pending { .. })
+            ));
+        });
+        textures.finish(&mut out);
+        assert_eq!(cache.test_waiter_count(loc_join_url), 0);
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.06), |ui| {
+            assert!(matches!(
+                ui.ctx().try_load_image(&loc_join_uri, Default::default()),
+                Ok(ImagePoll::Pending { .. })
+            ));
+        });
+        textures.finish(&mut out);
+        assert_eq!(cache.test_waiter_count(loc_join_url), 1);
+        let _ = take_wakes();
+        w53_drive_cache(&rt, &cache, loc_join_url);
+        assert_eq!(take_wakes(), vec![(egui::ViewportId::ROOT, Duration::ZERO)]);
+    }
+
+    #[test]
+    fn w53_home_stock_warm_only_does_not_wake_but_visible_join_does() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            for scale in [1.0_f32, 1.5, 1.42] {
+                run_w53_stock_preload_case(lang, scale);
+            }
+        }
     }
 }

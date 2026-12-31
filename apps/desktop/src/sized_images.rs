@@ -388,7 +388,62 @@ impl SizedWake {
     fn repaint(&self) { self.ctx.request_repaint_of(self.view); }
     fn repaint_after(&self, delay: Duration) { self.ctx.request_repaint_after_for(delay, self.view); }
 }
-struct Job { uri: String, request: std::sync::Weak<DecodeRequest>, origin: SizedWake }
+struct Job {
+    uri: String,
+    request: std::sync::Weak<DecodeRequest>,
+    // Context whose bytes loaders supplied `request.bytes` (used only to
+    // release compressed bytes after decode; never a repaint witness).
+    bytes_ctx: egui::Context,
+}
+struct WarmDemand {
+    ctx: egui::Context,
+    view: egui::ViewportId,
+    image_uri: String,
+    bytes_uri: String,
+}
+thread_local! {
+    static WARM_DEMAND: std::cell::RefCell<Vec<WarmDemand>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+struct WarmDemandGuard;
+impl Drop for WarmDemandGuard {
+    fn drop(&mut self) {
+        WARM_DEMAND.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+fn plain_source_uri(uri: &str) -> &str {
+    let plain = uri.strip_suffix(ui::widgets::BLUR_BOTTOM_SUFFIX)
+        .or_else(|| uri.strip_suffix(ui::widgets::BLUR_SUFFIX))
+        .unwrap_or(uri);
+    ui::widgets::parse_sized(plain).map_or(uri, |(source, _, _, _)| source)
+}
+/// Speculative decode-only probe on the canonical URI. Shares the exact
+/// `SizedLoader`/`ImageCache` cache and in-flight generations with visible
+/// consumers without registering a viewport wake witness or retry timer.
+pub(crate) fn warm_load_image(ctx: &egui::Context, uri: &str) -> ImageLoadResult {
+    let demand = WarmDemand {
+        ctx: ctx.clone(),
+        view: ctx.viewport_id(),
+        image_uri: uri.to_owned(),
+        bytes_uri: plain_source_uri(uri).to_owned(),
+    };
+    WARM_DEMAND.with(|stack| stack.borrow_mut().push(demand));
+    let _guard = WarmDemandGuard;
+    ctx.try_load_image(uri, SizeHint::default())
+}
+fn is_warm_image_demand(ctx: &egui::Context, uri: &str) -> bool {
+    let view = ctx.viewport_id();
+    WARM_DEMAND.with(|stack| {
+        stack.borrow().last().is_some_and(|w| w.ctx == *ctx && w.view == view && w.image_uri == uri)
+    })
+}
+pub(crate) fn is_warm_bytes_demand(ctx: &egui::Context, uri: &str) -> bool {
+    let view = ctx.viewport_id();
+    WARM_DEMAND.with(|stack| {
+        stack.borrow().last().is_some_and(|w| w.ctx == *ctx && w.view == view && w.bytes_uri == uri)
+    })
+}
 pub struct SizedLoader {
     entries: Arc<Mutex<CoverEntries<Entry>>>,
     jobs: Mutex<SyncSender<Job>>,
@@ -565,71 +620,80 @@ fn decode_request(
     }))
 }
 
+fn run_job(
+    job: Job,
+    resizer: &mut fast_image_resize::Resizer,
+    entries: &Mutex<CoverEntries<Entry>>,
+    source_retry: &Mutex<SourceRetry>,
+) {
+    let Some(request) = job.request.upgrade() else { return };
+    let live = || live_decode_demand(
+        &mut entries.lock().unwrap(), &job.uri, &request, Instant::now(),
+    ).is_some();
+    if !live() {
+        return;
+    }
+    let result = decode_request(&request, resizer, live);
+    let mut map = entries.lock().unwrap();
+    let now = Instant::now();
+    // Check the same demand again before publishing. A running decoder
+    // still owns its reservation until its allocations are dropped.
+    let Some(last_demand) = live_decode_demand(&mut map, &job.uri, &request, now) else {
+        return;
+    };
+    let Some(Entry::Pending { waiters, .. }) = map.get_mut(&job.uri) else { return };
+    let waiters = std::mem::take(waiters);
+    if !crate::local_art::is_registered_uri(&request.source) || matches!(&result, DecodeOutcome::Retired) {
+        map.remove(&job.uri);
+        drop(map);
+        for wake in waiters {
+            wake.repaint();
+        }
+        return;
+    }
+    let result = match result {
+        DecodeOutcome::Image(result) => result,
+        DecodeOutcome::Retry => {
+            // Share one retry time among all fit sizes for the same source,
+            // only when a visible consumer is actually waiting.
+            let delay = (!waiters.is_empty())
+                .then(|| source_retry.lock().unwrap().defer(&request.source, now));
+            map.remove(&job.uri);
+            drop(map);
+            if let Some(delay) = delay {
+                for wake in waiters {
+                    wake.repaint_after(delay);
+                }
+            }
+            return;
+        }
+        DecodeOutcome::Retired => unreachable!("retired sizes were removed above"),
+    };
+    let entry = decoded_entry(result, last_demand, now);
+    // Ready priority comes from demand, not from whichever decoder
+    // happened to finish last. Do not exempt the just-finished bitmap:
+    // it may be from the previous scale or the card the user left.
+    let keep = matches!(&entry, Entry::Failed(..)).then(|| job.uri.clone());
+    map.insert(job.uri, entry);
+    evict_sized_entries(&mut map, keep.as_deref(), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+    drop(map);
+    // Leave intentional animated-image fallback intact. Never turn a disk
+    // miss, expired registration, or capacity retry into a full-size decode.
+    if !is_animated_image(&request.bytes) {
+        for loader in job.bytes_ctx.loaders().bytes.lock().iter() {
+            loader.forget(&request.source);
+        }
+    }
+    for wake in waiters {
+        wake.repaint();
+    }
+}
+
 fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<CoverEntries<Entry>>, source_retry: &Mutex<SourceRetry>) {
     let mut resizer = fast_image_resize::Resizer::new();
     loop {
         let Ok(job) = rx.lock().unwrap().recv() else { return };
-        let Some(request) = job.request.upgrade() else { continue };
-        let live = || live_decode_demand(
-            &mut entries.lock().unwrap(), &job.uri, &request, Instant::now(),
-        ).is_some();
-        if !live() {
-            continue;
-        }
-        let result = decode_request(&request, &mut resizer, live);
-        let mut map = entries.lock().unwrap();
-        let now = Instant::now();
-        // Check the same demand again before publishing. A running decoder
-        // still owns its reservation until its allocations are dropped.
-        let Some(last_demand) = live_decode_demand(&mut map, &job.uri, &request, now) else {
-            continue;
-        };
-        let Some(Entry::Pending { waiters, .. }) = map.get_mut(&job.uri) else { continue };
-        let mut waiters = std::mem::take(waiters);
-        waiters.retain(|wake| !wake.same(&job.origin));
-        if !crate::local_art::is_registered_uri(&request.source) || matches!(&result, DecodeOutcome::Retired) {
-            map.remove(&job.uri);
-            drop(map);
-            job.origin.repaint();
-            for wake in waiters {
-                wake.repaint();
-            }
-            continue;
-        }
-        let result = match result {
-            DecodeOutcome::Image(result) => result,
-            DecodeOutcome::Retry => {
-                // Share one retry time among all fit sizes for the same source.
-                let delay = source_retry.lock().unwrap().defer(&request.source, now);
-                map.remove(&job.uri);
-                drop(map);
-                job.origin.repaint_after(delay);
-                for wake in waiters {
-                    wake.repaint_after(delay);
-                }
-                continue;
-            }
-            DecodeOutcome::Retired => unreachable!("retired sizes were removed above"),
-        };
-        let entry = decoded_entry(result, last_demand, now);
-        // Ready priority comes from demand, not from whichever decoder
-        // happened to finish last. Do not exempt the just-finished bitmap:
-        // it may be from the previous scale or the card the user left.
-        let keep = matches!(&entry, Entry::Failed(..)).then(|| job.uri.clone());
-        map.insert(job.uri, entry);
-        evict_sized_entries(&mut map, keep.as_deref(), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
-        drop(map);
-        // Leave intentional animated-image fallback intact. Never turn a disk
-        // miss, expired registration, or capacity retry into a full-size decode.
-        if !is_animated_image(&request.bytes) {
-            for loader in job.origin.ctx.loaders().bytes.lock().iter() {
-                loader.forget(&request.source);
-            }
-        }
-        job.origin.repaint();
-        for wake in waiters {
-            wake.repaint();
-        }
+        run_job(job, &mut resizer, entries, source_retry);
     }
 }
 
@@ -881,12 +945,29 @@ fn push_unique_waiter(waiters: &mut Vec<SizedWake>, ctx: &egui::Context) {
     }
 }
 
+fn preempt_warm_pending(map: &mut CoverEntries<Entry>) -> bool {
+    let victim = map
+        .iter()
+        .filter_map(|(uri, entry)| match entry {
+            Entry::Pending { job, waiters, last_demand }
+                if waiters.is_empty() && Arc::strong_count(job) == 1 =>
+            {
+                Some((*last_demand, uri.clone()))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, uri)| uri);
+    victim.is_some_and(|uri| map.remove(&uri).is_some())
+}
+
 impl ImageLoader for SizedLoader {
     fn id(&self) -> &str {
         egui::generate_loader_id!(SizedLoader)
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, _: SizeHint) -> ImageLoadResult {
+        let visible = !is_warm_image_demand(ctx, uri);
         let (plain, blur) = match (uri.strip_suffix(ui::widgets::BLUR_BOTTOM_SUFFIX), uri.strip_suffix(ui::widgets::BLUR_SUFFIX)) {
             (Some(p), _) => (p, Blur::Bottom),
             (None, Some(p)) => (p, Blur::All),
@@ -904,16 +985,22 @@ impl ImageLoader for SizedLoader {
             let mut retire = false;
             match map.get_mut(uri) {
                 Some(Entry::Probing(_)) => {
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    if visible {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                    }
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 Some(Entry::Pending { waiters, last_demand, .. })
                     if now.saturating_duration_since(*last_demand) < IDLE_PENDING =>
                 {
-                    *last_demand = now;
-                    push_unique_waiter(waiters, ctx);
-                    drop(map);
-                    ctx.request_repaint_after(PENDING_REPAINT);
+                    if visible {
+                        *last_demand = now;
+                        push_unique_waiter(waiters, ctx);
+                        drop(map);
+                        ctx.request_repaint_after(PENDING_REPAINT);
+                    } else if waiters.is_empty() {
+                        *last_demand = now;
+                    }
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 // A return to this card after the idle cutoff is a new
@@ -951,15 +1038,26 @@ impl ImageLoader for SizedLoader {
             );
             if competing {
                 drop(map);
-                ctx.request_repaint_after(SOURCE_RETRY);
+                if visible {
+                    ctx.request_repaint_after(SOURCE_RETRY);
+                }
                 return Ok(ImagePoll::Pending { size: None });
             }
             if let Some(remaining) = self.source_retry.lock().unwrap().remaining(url, now) {
-                ctx.request_repaint_after(remaining);
+                if visible {
+                    ctx.request_repaint_after(remaining);
+                }
                 return Ok(ImagePoll::Pending { size: None });
             }
-            let Some(reservation) = Reservation::acquire(&self.meter, 0) else {
-                ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, now));
+            let reservation = Reservation::acquire(&self.meter, 0).or_else(|| {
+                (visible && preempt_warm_pending(&mut map))
+                    .then(|| Reservation::acquire(&self.meter, 0))
+                    .flatten()
+            });
+            let Some(reservation) = reservation else {
+                if visible {
+                    ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, now));
+                }
                 return Ok(ImagePoll::Pending { size: None });
             };
             // Install a generation *before* calling another loader: it may yield while
@@ -983,29 +1081,40 @@ impl ImageLoader for SizedLoader {
                     evict_sized_entries(&mut map, Some(uri), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
                     return Err(LoadError::Loading(error));
                 }
-                if !reservation.grow_to(bytes.len()) {
+                let mut grew = reservation.grow_to(bytes.len());
+                while !grew && visible && preempt_warm_pending(&mut map) {
+                    grew = reservation.grow_to(bytes.len());
+                }
+                if !grew {
                     drop(map);
-                    ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
+                    if visible {
+                        ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
+                    }
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 let request = Arc::new(DecodeRequest {
                     reservation: Mutex::new(reservation), source: url.to_owned(), bytes, cover, blur, w, h,
                 });
-                let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), origin: SizedWake::new(ctx) };
+                let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), bytes_ctx: ctx.clone() };
+                let waiters = if visible { vec![SizedWake::new(ctx)] } else { Vec::new() };
                 map.insert(uri.to_owned(), Entry::Pending {
-                    job: request, waiters: Vec::new(), last_demand: Instant::now(),
+                    job: request, waiters, last_demand: Instant::now(),
                 });
                 let queued = self.jobs.lock().unwrap().try_send(job);
                 match queued {
                     Ok(()) => {
                         drop(map);
-                        ctx.request_repaint_after(PENDING_REPAINT);
+                        if visible {
+                            ctx.request_repaint_after(PENDING_REPAINT);
+                        }
                     }
                     Err(TrySendError::Full(_)) => {
                         // One source has one earliest retry, even across different fit sizes.
                         map.remove(uri);
                         drop(map);
-                        ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
+                        if visible {
+                            ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
+                        }
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         let now = Instant::now();
@@ -1017,10 +1126,7 @@ impl ImageLoader for SizedLoader {
                 }
                 Ok(ImagePoll::Pending { size: None })
             }
-            Ok(BytesPoll::Pending { size }) => {
-                ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
-                Ok(ImagePoll::Pending { size })
-            },
+            Ok(BytesPoll::Pending { size }) => Ok(ImagePoll::Pending { size }),
             Err(e) => Err(e),
         }
     }
@@ -1047,6 +1153,93 @@ impl ImageLoader for SizedLoader {
 
     fn has_pending(&self) -> bool {
         self.entries.lock().unwrap().values().any(|e| matches!(e, Entry::Probing(_) | Entry::Pending { .. }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SizedTestQueue {
+    rx: Receiver<Job>,
+    resizer: fast_image_resize::Resizer,
+}
+
+#[cfg(test)]
+pub(crate) struct SizedBudgetHold {
+    _reservation: Reservation,
+}
+
+#[cfg(test)]
+impl SizedLoader {
+    pub(crate) fn test_suspended() -> (Arc<Self>, SizedTestQueue) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_JOBS);
+        (
+            Arc::new(Self {
+                entries: Default::default(),
+                jobs: Mutex::new(tx),
+                meter: Default::default(),
+                swept: Mutex::new(Instant::now()),
+                source_retry: Default::default(),
+            }),
+            SizedTestQueue { rx, resizer: fast_image_resize::Resizer::new() },
+        )
+    }
+
+    pub(crate) fn test_run_next_job(&self, queue: &mut SizedTestQueue) -> bool {
+        let Ok(job) = queue.rx.try_recv() else { return false };
+        run_job(job, &mut queue.resizer, &self.entries, &self.source_retry);
+        true
+    }
+
+    pub(crate) fn test_expire_pending(&self, uri: &str) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(Entry::Pending { last_demand, .. }) = entries.get_mut(uri) {
+            *last_demand = Instant::now() - IDLE_PENDING;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn test_sweep_now(&self) {
+        let now = Instant::now();
+        *self.swept.lock().unwrap() = now;
+        let mut map = self.entries.lock().unwrap();
+        evict_sized_entries(&mut map, None, now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+    }
+
+    pub(crate) fn test_pending_waiters(&self, uri: &str) -> Option<usize> {
+        match self.entries.lock().unwrap().get(uri) {
+            Some(Entry::Pending { waiters, .. }) => Some(waiters.len()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn test_queued_jobs(&self) -> usize {
+        self.meter.lock().unwrap().jobs
+    }
+
+    pub(crate) fn test_is_ready(&self, uri: &str) -> bool {
+        matches!(self.entries.lock().unwrap().get(uri), Some(Entry::Ready(..)))
+    }
+
+    pub(crate) fn test_is_failed(&self, uri: &str) -> bool {
+        matches!(self.entries.lock().unwrap().get(uri), Some(Entry::Failed(..)))
+    }
+
+    pub(crate) fn test_has_entry(&self, uri: &str) -> bool {
+        self.entries.lock().unwrap().contains_key(uri)
+    }
+
+    pub(crate) fn test_hold_remaining_budget(&self, leave_bytes: usize) -> SizedBudgetHold {
+        let bytes = {
+            let used = self.meter.lock().unwrap();
+            MAX_RESERVED_BYTES
+                .saturating_sub(leave_bytes)
+                .saturating_sub(used.bytes)
+        };
+        SizedBudgetHold {
+            _reservation: Reservation::acquire(&self.meter, bytes)
+                .expect("reserve remaining test budget"),
+        }
     }
 }
 
