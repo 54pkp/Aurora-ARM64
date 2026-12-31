@@ -2829,7 +2829,7 @@ fn repair_text(ui:&Ui,f:&Frame,y:&mut f32,width:f32,text:&str){
 }
 // Properties and Downloads share one existing request/rejection/cancel
 // owner. Never synthesize a legacy VerifyFinished or a new AppID cache.
-use crate::builtin::downloads::{Downloads, IntegrityCopy, IntegrityView};
+use crate::builtin::downloads::{Downloads, IntegrityActivity, IntegrityCopy, IntegrityView};
 
 fn with_properties_verify<R>(f: &mut Frame, run: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
     let env = extensions::Env { state: &f.app.state, local: &f.app.local,
@@ -2865,24 +2865,112 @@ pub(in crate::bigpicture) fn properties_integrity_view(bp: &BigPicture, f: &mut 
     exact.next().is_none().then_some(row)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(in crate::bigpicture) fn properties_integrity_other_copy_active(bp: &BigPicture, f: &mut Frame,
-    expected: &model::InstalledGame) -> bool
+// Other-copy contention is a status-only projection. It is never a
+// PropertiesIntegrityIntent, ticket, progress counter, or cancellation route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PropertiesOtherCopyActivity {
+    Waiting,
+    WorkerActive,
+}
+impl PropertiesOtherCopyActivity {
+    pub(in crate::bigpicture) fn label(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::Waiting => t!("Another installation copy is waiting for verification acceptance.", @lang lang),
+            Self::WorkerActive => crate::builtin::downloads::installed_verify_other_copy_label(true, false, lang)
+                .unwrap_or_else(|| t!("Verification unavailable", @lang lang)),
+        }
+    }
+}
+
+fn observed_other_copy_activity(activity: IntegrityActivity, matched_worker: bool, pending_request: bool)
+    -> Option<PropertiesOtherCopyActivity>
 {
+    if activity.worker_active() && matched_worker {
+        Some(PropertiesOtherCopyActivity::WorkerActive)
+    } else if activity == IntegrityActivity::Waiting && pending_request {
+        Some(PropertiesOtherCopyActivity::Waiting)
+    } else {
+        None
+    }
+}
+
+fn other_copy_activity(selected: &IntegrityView, rows: &[IntegrityView]) -> Option<PropertiesOtherCopyActivity> {
+    // Require the selected copy itself to remain uniquely represented by
+    // the current, coherent Downloads inventory. No fallback to AppID or path.
+    if selected.copy.owner == 0 || selected.copy.epoch == 0 || selected.has_job
+        || selected.can_start || selected.can_cancel || selected.ticket.is_some()
+        || selected.fraction.is_some() || selected.activity != IntegrityActivity::Idle {
+        return None;
+    }
+    let mut exact = rows.iter().filter(|row| row.copy == selected.copy);
+    let current = exact.next()?;
+    if exact.next().is_some() || current.has_job || current.can_start || current.can_cancel
+        || current.ticket.is_some() || current.fraction.is_some() || current.activity != IntegrityActivity::Idle {
+        return None;
+    }
+    let mut waiting = false;
+    for row in rows {
+        if !row.has_job || row.copy.owner != selected.copy.owner || row.copy.epoch != selected.copy.epoch
+            || row.copy.app != selected.copy.app
+            || (row.copy.library == selected.copy.library && row.copy.install_dir == selected.copy.install_dir)
+        {
+            continue;
+        }
+        // The shared owner produced each view from its exact request or
+        // accepted snapshot and its currently paired scanned volume. A
+        // duplicate path, including a same-name remount, is not another copy.
+        if rows.iter().filter(|candidate| candidate.copy.library == row.copy.library
+            && candidate.copy.install_dir == row.copy.install_dir).count() != 1 {
+            continue;
+        }
+        let matched_worker = row.ticket.as_ref().is_some_and(|ticket|
+            ticket.matches_context(row.copy.owner, row.copy.epoch)
+                && ticket.app_id() == row.copy.app && ticket.request().matches_volume(&row.copy.volume));
+        let pending_request = !row.can_start && !row.can_cancel && row.ticket.is_none() && row.fraction.is_none();
+        match observed_other_copy_activity(row.activity, matched_worker, pending_request) {
+            Some(PropertiesOtherCopyActivity::WorkerActive) => return Some(PropertiesOtherCopyActivity::WorkerActive),
+            Some(PropertiesOtherCopyActivity::Waiting) => waiting = true,
+            None => {},
+        }
+    }
+    waiting.then_some(PropertiesOtherCopyActivity::Waiting)
+}
+
+pub(in crate::bigpicture) fn properties_integrity_other_copy_activity(
+    bp: &BigPicture, f: &mut Frame, expected: &model::InstalledGame, selected: &IntegrityView,
+) -> Option<PropertiesOtherCopyActivity> {
     if !bp.installation(f.app, expected.app_id).is_some_and(|g| integrity_selected_copy_matches(g, expected)) {
-        return false;
+        return None;
     }
     let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
-    if !f.app.state.integrity_verifies.get(&expected.app_id).is_some_and(|snap|
-        snap.ticket.matches_context(owner, epoch) && snap.phase.active()) {
-        return false;
+    let volume = f.app.local.scanned_library(&expected.library).ok()?;
+    if !integrity_copy_matches(&selected.copy, expected, owner, epoch, &volume) {
+        return None;
     }
-    // Require a different current path with its own exact, visible scan and
-    // active worker proof. A vanished or replaced selected mount is not
-    // evidence of a second copy. Never return the other row or its controls.
-    with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))
-        .is_some_and(|rows| rows.into_iter().any(|row| row.activity.worker_active()
-            && (row.copy.library != expected.library || row.copy.install_dir != expected.install_dir)))
+    // integrity_views checks account/login, exact installed path, manual
+    // target eligibility and the paired live scan for *both* installations.
+    let rows = with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))?;
+    other_copy_activity(selected, &rows)
+}
+
+pub(in crate::bigpicture) fn properties_integrity_block_reason(
+    own: Option<&IntegrityView>, other: Option<PropertiesOtherCopyActivity>, lang: i18n::Lang,
+) -> &'static str {
+    use crate::builtin::downloads::installed_verify_pending_label;
+    if let Some(own) = own {
+        if let Some(status) = installed_verify_pending_label(own.activity, lang) {
+            return status;
+        }
+        if own.activity.worker_active() {
+            return t!("Verifying files…", @lang lang);
+        }
+    }
+    if let Some(other) = other.filter(|_| own.is_some_and(|row| !row.has_job)) {
+        return other.label(lang);
+    }
+    // A global conflict can remain after an exact copy/volume disappears.
+    // Keep the disablement without claiming an active worker or request.
+    t!("Verification unavailable", @lang lang)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3172,6 +3260,130 @@ mod tests {
         let copy = IntegrityCopy { owner: 7, epoch: 11, app: game.app_id, library: game.library.clone(),
             install_dir: game.install_dir.clone(), updated: game.last_updated, state: game.state, volume };
         (copy, game)
+    }
+
+    fn m34e_local_copy_views() -> (IntegrityView, IntegrityView) {
+        let (a, _) = w30_verify_fixture(3);
+        let mut b = a.clone();
+        b.library = "/other-synthetic-library".into();
+        b.install_dir = b.library.join("steamapps/common/synthetic");
+        b.volume = install_media_fixture("/other-synthetic-library", "/other-synthetic-library", 4);
+        let other = IntegrityView { copy: a, title: "A".into(), status: "waiting".into(),
+            fraction: None, ticket: None, can_start: false, can_cancel: false, has_job: true,
+            activity: IntegrityActivity::Waiting };
+        let selected = IntegrityView { copy: b, title: "B".into(), status: "unavailable".into(),
+            fraction: None, ticket: None, can_start: false, can_cancel: false, has_job: false,
+            activity: IntegrityActivity::Idle };
+        (other, selected)
+    }
+
+    #[test]
+    fn m34e_properties_other_copy_waiting_is_status_only_and_current() {
+        use IntegrityActivity as A;
+        use PropertiesOtherCopyActivity as O;
+        let (a, b) = m34e_local_copy_views();
+        let project = |candidate: &IntegrityView| other_copy_activity(&b, &[candidate.clone(), b.clone()]);
+        assert_eq!(project(&a), Some(O::Waiting));
+        assert!(properties_integrity_intent(&b, true, true).is_none());
+        assert!(!b.has_job && b.ticket.is_none() && b.fraction.is_none() && !b.can_cancel);
+
+        // The actual status discriminator consumes worker proof separately
+        // from a waiting request; no test constructs a fake actor ticket.
+        assert_eq!(observed_other_copy_activity(A::Waiting, false, true), Some(O::Waiting));
+        assert_eq!(observed_other_copy_activity(A::Running, true, false), Some(O::WorkerActive));
+        assert_eq!(observed_other_copy_activity(A::CancelSent, true, false), Some(O::WorkerActive));
+        assert_eq!(observed_other_copy_activity(A::Cancelling, true, false), Some(O::WorkerActive));
+        assert_eq!(observed_other_copy_activity(A::Idle, true, false), None);
+        assert_eq!(observed_other_copy_activity(A::Waiting, false, false), None);
+        let mut stale = a.clone();
+        stale.activity = A::Running; // no accepted ticket: cannot qualify
+        assert_eq!(project(&stale), None);
+        stale.activity = A::Idle; // rejected or terminal, no active job
+        assert_eq!(project(&stale), None);
+        stale = a.clone(); stale.copy.owner += 1; assert_eq!(project(&stale), None);
+        stale = a.clone(); stale.copy.epoch += 1; assert_eq!(project(&stale), None);
+        stale = a.clone(); stale.copy.app += 1; assert_eq!(project(&stale), None);
+        stale = a.clone(); stale.copy = b.copy.clone();
+        stale.copy.volume = install_media_fixture("/other-synthetic-library", "/other-synthetic-library", 99);
+        assert_eq!(project(&stale), None, "same path remount is not another installation");
+        assert_eq!(other_copy_activity(&b, &[b.clone()]), None, "A vanished");
+        assert_eq!(other_copy_activity(&b, &[a.clone()]), None, "B vanished");
+        assert_eq!(other_copy_activity(&b, &[a.clone(), a.clone(), b.clone()]), None, "ambiguous A");
+        assert_eq!(other_copy_activity(&b, &[a.clone(), b.clone(), b.clone()]), None, "ambiguous B");
+        let mut ready = b.clone(); ready.can_start = true;
+        assert_eq!(other_copy_activity(&ready, &[ready.clone()]), None);
+        assert_eq!(properties_integrity_intent(&ready, true, true),
+            Some(PropertiesIntegrityIntent::Start(ready.copy.clone(), None)));
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            assert_eq!(properties_integrity_block_reason(Some(&b), project(&a), lang), O::Waiting.label(lang));
+            assert_ne!(O::Waiting.label(lang), O::WorkerActive.label(lang));
+            assert_eq!(properties_integrity_block_reason(Some(&b), None, lang),
+                t!("Verification unavailable", @lang lang));
+            assert_eq!(properties_integrity_block_reason(None, Some(O::Waiting), lang),
+                t!("Verification unavailable", @lang lang));
+            let mut own = b.clone(); own.has_job = true; own.activity = A::Waiting;
+            assert_eq!(other_copy_activity(&own, &[a.clone(), own.clone()]), None);
+            assert_eq!(properties_integrity_block_reason(Some(&own), Some(O::Waiting), lang),
+                t!("Waiting for verification acceptance", @lang lang));
+            own.activity = A::Cancelling;
+            assert_eq!(properties_integrity_block_reason(Some(&own), Some(O::WorkerActive), lang),
+                t!("Cancelling verification", @lang lang));
+        }
+        assert_eq!(O::Waiting.label(i18n::Lang::English),
+            "Another installation copy is waiting for verification acceptance.");
+        // The DSH-approved locale is supplied by the cumulative locale lane.
+        // Pin the exact key through the actual i18n route; don't hardcode a UI translation.
+        assert_eq!(O::Waiting.label(i18n::Lang::SimplifiedChinese),
+            t!("Another installation copy is waiting for verification acceptance.", @lang i18n::Lang::SimplifiedChinese));
+    }
+
+    #[test]
+    fn m34e_properties_other_copy_waiting_retires_input_before_reentry() {
+        use crate::bigpicture::focus::Place;
+        let (_a, blocked) = m34e_local_copy_views();
+        let mut ready = blocked.clone();
+        ready.can_start = true;
+        let start = properties_integrity_intent(&ready, true, true).unwrap();
+        let denied = properties_integrity_intent(&blocked, true, true);
+        for scale in [1.42_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut bp = BigPicture::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
+            let rect = Rect::from_min_size(pos2(80.0, 100.0), vec2(340.0, 55.0) * scale);
+            let clipped = Rect::from_min_max(pos2(0.0, rect.top()+15.0), screen.max);
+            let row = Id::unique("m34e-local-copy-verify");
+            let shown = Id::new(("local-copy-B", scale.to_bits()));
+            let mut frame = 0u64;
+            let mut draw = |intent: Option<&PropertiesIntegrityIntent>, clip: Rect, press: bool, presentation: Option<Id>| {
+                frame += 1;
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    time: Some(frame as f64/60.0), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(row);
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let controller_before = bp.focus.controller_press_on(row);
+                    let hit = bp.focus.item(ui, row, rect, clip, Place::Page);
+                    result = Some(properties_integrity_permitted(&bp, ui, intent, presentation,
+                        row, rect, clip, hit.activated, controller_before, true));
+                });
+                textures.finish(&mut out);
+                result.unwrap()
+            };
+            assert!(!draw(Some(&start), screen, false, Some(shown))); // arm old ready B
+            for _ in 0..3 {
+                assert!(!draw(denied.as_ref(), screen, true, Some(shown))); // A awaiting acceptance
+            }
+            assert!(!draw(denied.as_ref(), screen, true, None)); // Back/retired presentation
+            assert!(!draw(Some(&start), clipped, true, Some(shown))); // clipped re-entry
+            assert!(!draw(Some(&start), screen, true, Some(shown)), "blocked B cannot inherit old receipt");
+            assert!(!draw(Some(&start), screen, false, Some(shown)));
+            assert!(draw(Some(&start), screen, true, Some(shown)), "new visible neutral then fresh A");
+        }
     }
 
     #[test]
