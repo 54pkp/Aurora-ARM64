@@ -1958,7 +1958,7 @@ pub(crate) struct GameGearMenuState {
     pending_press: bool,
     submenu_back_pending: bool,
     submenu_back_frame: Option<u64>,
-    uninstall_retired_frame: Option<u64>,
+    retired_manage_opener_frame: Option<u64>,
     root_return_focus: Option<Id>,
     root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
@@ -2051,7 +2051,7 @@ impl GameGearMenuState {
             pending_press: false,
             submenu_back_pending: false,
             submenu_back_frame: None,
-            uninstall_retired_frame: None,
+            retired_manage_opener_frame: None,
             root_return_focus: None,
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
@@ -3106,34 +3106,31 @@ pub(crate) fn draw_gear_menu(
     let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
     let viewport = modal_chrome.content_rect;
     let body_clip = viewport.intersect(bounds).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-    let uninstall_retired = gear_uninstall_selection_retired(
-        model.app_id, view, state.focus.current, rows,
-    );
-    if uninstall_retired {
-        state.uninstall_retired_frame = Some(frame);
-    }
-    if uninstall_retired || gear_storage_selection_retired(model.app_id, view, state.focus.current, rows) {
+    if gear_uninstall_selection_retired(model.app_id, view, state.focus.current, rows)
+        || gear_storage_selection_retired(model.app_id, view, state.focus.current, rows)
+    {
         state.retire_input();
+        state.retired_manage_opener_frame = Some(frame);
         state.focus.clear_page_geometry();
         state.focus.current = Some(gear_row_id(model.app_id, view, "back", 0));
         state.focus.by_pointer = false;
     }
     // The current input belonged to the retired selection, not to Back or
     // any row that moved beneath the pointer. Keep the fence across passes.
-    let uninstall_focus_only = state.uninstall_retired_frame == Some(frame);
-    let input_retired = state.submenu_back_frame == Some(frame) || uninstall_focus_only;
-    if uninstall_focus_only && body_clip.is_positive() {
+    let manage_focus_only = view == GearMenuView::Manage
+        && state.retired_manage_opener_frame == Some(frame);
+    let input_retired = state.submenu_back_frame == Some(frame) || manage_focus_only;
+    if manage_focus_only && body_clip.is_positive() {
         // Back is the last Manage row. Reveal it before registering/painting
         // focus even when a narrow layout has no two-panel aperture.
-        let back_bottom = viewport.top() + content_h - pad_y;
-        let offset = (back_bottom - body_clip.bottom()).max(0.0);
+        let offset = (content_h - pad_y - (body_clip.bottom() - viewport.top())).max(0.0);
         state.scroll.pos = offset;
         state.scroll.target = offset;
     }
     // A preselected row on first layout (e.g. restoring Manage) may be past
     // the native three-row aperture. Set its initial scroll before hit-testing
     // and painting. On subsequent frames a clipped A still only reveals the row.
-    if !uninstall_focus_only && exact_core_aperture
+    if !manage_focus_only && exact_core_aperture
         && body_clip.height() >= row_h && state.pending_dir.is_none()
         && let Some(focused) = state.focus.current.filter(|id| !state.focus.exists(*id))
         && let Some(idx) = rows.iter().enumerate().position(|(i, row)| row_id(row, i) == focused)
@@ -3626,7 +3623,7 @@ pub(crate) fn draw_gear_menu(
     {
         super::super::nav_sound::play_input_cue(ui.ctx(), super::super::nav_sound::Cue::FocusMove, true);
     }
-    if !uninstall_focus_only {
+    if !manage_focus_only {
         let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
         menu::scroll_body(
             &body_ui,
@@ -19776,6 +19773,125 @@ mod tests {
         assert!(menu.input_guard.previous.is_empty());
         assert!(!menu.handle_press(Press::B, 3.0));
         assert_eq!(menu.focus.current, Some(gear_row_id(app, GearMenuView::Root, "manage", 0)));
+    }
+
+    #[test]
+    fn w53_gear_move_back_draws_visible_back_in_every_pass_when_retired() {
+        let mut live = sample_game_gear_model(false, true);
+        live.detail_gear = true;
+        let app = live.app_id;
+        let owner = live.steam_account;
+        let view = GearMenuView::Manage;
+        let move_id = gear_row_id(app, view, "move", 0);
+        let back = gear_row_id(app, view, "back", 0);
+        let manage = gear_row_id(app, GearMenuView::Root, "manage", 0);
+        let proof = synthetic_gear_storage::<GearStorageVolume>(app);
+        live.storage = Some(std::sync::Arc::new(proof.clone()));
+        let blocked = GameGearMenuModel {
+            storage: Some(std::sync::Arc::new(GearStorageView {
+                revision: (proof.revision.0 + 1, proof.revision.1, proof.revision.2),
+                move_hold: Some(GearStorageHold::Downloading),
+                ..proof
+            })),
+            ..live.clone()
+        };
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(520.0, 360.0));
+                let scale = 1.5;
+                let restore = || {
+                    let mut bp = BigPicture::new(&ctx);
+                    bp.stack = vec![Page::Game(app), Page::GameManage(app)];
+                    bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                    let key = GearMoveBack::key(&ctx);
+                    let ticket = GearMoveBack {
+                        source: Page::Game(app), app, account: (owner, 2, 1),
+                        visit: (bp.page_focus_epoch, bp.page_since.to_bits()),
+                        viewport: ctx.viewport_id(), seen: Some(ctx.cumulative_frame_nr()),
+                    };
+                    ctx.data_mut(|d| d.insert_temp(key, ticket));
+                    assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
+                    assert_eq!(bp.page(), Page::Game(app));
+                    let mut gear = bp.game_gear_menu.take().unwrap();
+                    gear.observe_login(owner, 2);
+                    assert_eq!(gear.focus.current, Some(move_id));
+                    gear
+                };
+
+                let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel,
+                                 now: f64, replay: bool| {
+                    let pos = screen.center_bottom() - vec2(0.0, 42.0);
+                    let events = if replay { vec![
+                        egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                            phase: egui::TouchPhase::End, pos, force: None,
+                        },
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary,
+                            pressed: false, modifiers: egui::Modifiers::NONE,
+                        },
+                    ] } else { vec![] };
+                    let mut passes = Vec::new();
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+                    }, |ui| {
+                        if replay {
+                            // A and an old touch release accompany B's return, including repaint.
+                            gear.handle_press(Press::A, now);
+                            gear.handle_press(Press::Move(Dir::Up), now);
+                        }
+                        let result = draw_gear_menu(gear, ui, screen, scale, now,
+                            if replay { -0.75 } else { 0.0 }, model);
+                        let visible = ui.ctx().read_response(back).map(|r| r.rect);
+                        passes.push((result, gear.focus.current, visible, gear.take_accepted_confirm()));
+                        if replay && ui.ctx().current_pass_index() == 0 {
+                            ui.ctx().request_discard("repaint the retired storage opener");
+                        }
+                    });
+                    textures.finish(&mut output);
+                    passes
+                };
+
+                let mut gear = restore();
+                let passes = frame(&mut gear, &blocked, 1.0, true);
+                assert_eq!(passes.len(), 2);
+                for (action, focused, rect, confirmed) in &passes {
+                    assert_eq!(*action, (None, false));
+                    assert_eq!(*focused, Some(back));
+                    let rect = rect.expect("Back must have actual response geometry on the return pass");
+                    assert!(screen.contains_rect(rect));
+                    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(!*confirmed);
+                }
+                assert_eq!(passes[0].2, passes[1].2, "old stick and repaint cannot move Back");
+                assert!(gear.scroll.pos > 0.0);
+                assert!(gear.input_guard.observed.is_empty(), "the return cannot mint a click witness");
+
+                assert_eq!(frame(&mut gear, &live, 1.1, false)[0].1, Some(back),
+                    "capability returning cannot revive the old opener");
+                assert!(!gear.handle_press(Press::B, 1.2));
+                let root = frame(&mut gear, &live, 1.2, false);
+                assert_eq!(gear.view, GearMenuView::Root);
+                assert_eq!(root[0].0, (None, false));
+                assert_eq!(root[0].1, Some(manage));
+
+                let mut valid = restore();
+                let ok = frame(&mut valid, &live, 1.3, false);
+                assert_eq!(ok[0].0, (None, false));
+                assert_eq!(ok[0].1, Some(move_id), "a valid opener keeps its original focus");
+                assert!(valid.retired_manage_opener_frame.is_none());
+                valid.observe_login(owner + 1, 3);
+                let switched = GameGearMenuModel { steam_account: owner + 1, ..blocked.clone() };
+                let closed = frame(&mut valid, &switched, 1.4, false);
+                assert_eq!(closed[0].0, (None, true), "a changed owner retires the whole menu");
+                assert!(!closed[0].3);
+            });
+        }
     }
 
     #[test]
