@@ -44,13 +44,50 @@ fn play_args(lib: &Library, id: AppId, action: MainAction) -> Option<client::Lau
     (action == MainAction::Play && !lib.launch_dialog_pending()).then(|| lib.launch_args_for(id))
 }
 
+// An external link cannot acquire the foreground while another flow owns it.
+#[derive(Default)]
+struct RunForeground {
+    game_running: bool,
+    lock_screen: bool,
+    pin_modal: bool,
+    launch_dialog: bool,
+    critical_battery: bool,
+}
+
+impl RunForeground {
+    fn available(&self) -> bool {
+        !self.game_running
+            && !self.lock_screen
+            && !self.pin_modal
+            && !self.launch_dialog
+            && !self.critical_battery
+    }
+
+    fn allows_launch(&self, idle: bool) -> bool {
+        idle && self.available()
+    }
+
+    fn allows_copy_picker_entry(&self, eligible: impl FnOnce() -> bool) -> bool {
+        self.available() && eligible()
+    }
+}
+
 impl SteamApp {
     pub(super) fn route_odin_run(&mut self, ctx: &egui::Context, id: AppId, actions: &mut Vec<Action>) {
         if id == 0 || self.exiting || self.confirm_exit { return; }
         let picker = crate::bigpicture::needs_copy_picker(ctx, self, id);
-        let idle = !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
-            && self.overlay.game.is_none()
-            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty();
+        let foreground = RunForeground {
+            game_running: self.bigpicture.is_game_running(),
+            lock_screen: self.bigpicture.is_lock_screen_active(),
+            pin_modal: self.bigpicture.pin_modal_open(),
+            launch_dialog: self.bigpicture.launch_dialog,
+            critical_battery: self.critical_battery_banner_secs.is_some(),
+        };
+        let idle = foreground.allows_launch(
+            !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
+                && self.overlay.game.is_none()
+                && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty(),
+        );
         if idle && let Some((game, volume)) = known_copy(&self.state, &self.local, id, picker, |game| {
                 let volume = local::odin_storage::scanned_library(&game.library).ok()?;
                 volume.check_launch(&game.install_dir).ok()?;
@@ -107,9 +144,11 @@ impl SteamApp {
         }
         // Only Big Picture has the per-visit copy picker. Do not interrupt a game
         // or redirect a request coming from its overlay to a new fullscreen UI.
-        if picker && !self.bigpicture.active && self.state.playing.is_none() && self.state.launching.is_none()
-            && !self.overlay.is_visible() && !self.overlay.game_has_focus(&self.local)
-        {
+        if foreground.allows_copy_picker_entry(|| {
+            picker && !self.bigpicture.active && self.state.playing.is_none()
+                && self.state.launching.is_none() && !self.overlay.is_visible()
+                && !self.overlay.game_has_focus(&self.local)
+        }) {
             actions.push(Action::EnterBigPicture);
         }
         actions.push(Action::Navigate { page: "library".into(), arg: Some(id.to_string()) });
@@ -139,6 +178,29 @@ mod tests {
         state.account = "fixture".into();
         state.apps = Some([(id, app)].into());
         (state, local)
+    }
+
+    #[test]
+    fn protocol_foreground_owners_block_launch_and_copy_picker_entry() {
+        for (owner, foreground) in [
+            ("running shortcut", RunForeground { game_running: true, ..RunForeground::default() }),
+            ("lock screen", RunForeground { lock_screen: true, ..RunForeground::default() }),
+            ("PIN modal", RunForeground { pin_modal: true, ..RunForeground::default() }),
+            ("launch dialog", RunForeground { launch_dialog: true, ..RunForeground::default() }),
+            ("critical battery", RunForeground { critical_battery: true, ..RunForeground::default() }),
+        ] {
+            assert!(!foreground.allows_launch(true), "{owner}");
+            assert!(!foreground.allows_copy_picker_entry(|| panic!("checked picker eligibility under {owner}")), "{owner}");
+        }
+    }
+
+    #[test]
+    fn protocol_clear_foreground_preserves_each_existing_route_gate() {
+        let foreground = RunForeground::default();
+        assert!(foreground.allows_launch(true));
+        assert!(!foreground.allows_launch(false));
+        assert!(foreground.allows_copy_picker_entry(|| true));
+        assert!(!foreground.allows_copy_picker_entry(|| false));
     }
 
     #[test]
