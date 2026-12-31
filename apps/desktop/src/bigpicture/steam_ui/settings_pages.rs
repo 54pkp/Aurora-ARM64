@@ -12649,6 +12649,120 @@ mod columns {
     }
 
     #[test]
+    fn w53_m36h_customization_paints_live_auto_root_and_reacquires_on_return() {
+        use crate::bigpicture::{steam_skin::SpPalette, steam_ui::chrome, system::accessibility::AccessibilityConfig, Tab};
+        m29zi_isolated_settings_fixture("m36h-customization", || {
+            let mut physical: Option<(f32, f32)> = None;
+            for ppp in [1.0_f32, 1.25] {
+                let mut fx = ScaleFixture::new(APPEARANCE, i18n::Lang::English);
+                let auto = FixtureViewMode::Auto { restore: 1.5 };
+                let mut stale_geometry: Option<(f32, f32)> = None;
+                // A real navigation boundary on the same Context. The first returning
+                // Settings pass must not borrow Home's witness; the next must reacquire.
+                for step in 0..11 {
+                    let size = if step == 9 { vec2(960.0, 600.0) } else { vec2(1920.0, 1080.0) };
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, size / ppp);
+                    fx.now += 1.0;
+                    if step == 1 {
+                        fx.bp.back(fx.now);
+                        assert_eq!(fx.bp.page(), Page::Tab(Tab::Home));
+                    } else if step == 2 {
+                        fx.bp.open_settings_at(APPEARANCE, fx.now);
+                    }
+                    let mode = match step {
+                        4 => Some(FixtureViewMode::Manual(1.0)),
+                        5 => Some(FixtureViewMode::Manual(1.25)),
+                        6 => None,
+                        _ => Some(auto),
+                    };
+                    fx.bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                        ui_view_scale: mode, ui_text_scale_pct: if step == 7 { 150 } else { 100 },
+                        high_contrast: step == 8, ..Default::default()
+                    });
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(fx.now), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut evidence = None;
+                    let mut out = fx.ctx.run_ui(raw, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let bp = &mut fx.bp;
+                        let mut paint = bp.root_view_scale_paint(screen, ppp, ctx.zoom_factor(), Some(110.0), 1.0);
+                        let (s, text) = bp.finalize_root_view_scale_paint(&mut paint);
+                        if step != 2 {
+                            let mode = if step == 8 { None } else { paint.committed };
+                            chrome::publish_root_launcher_geometry_with_text(&ctx, screen, mode, paint.picture, f32::from(text) / 100.0);
+                        }
+                        if step == 10 { ui.set_clip_rect(screen.shrink(3.0)); }
+                        if step == 1 { return; }
+                        super::settings_paint::publish_native_text_scale(&ctx, text);
+                        let top = chrome::reserved_header_height(bp, ui, screen, s, false);
+                        let bottom = chrome::reserved_footer_height(bp, ui, screen, s);
+                        let view = Rect::from_min_max(pos2(0.0, top), pos2(screen.right(), screen.bottom() - bottom));
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut fx.app, actions: &mut actions, t: ui::Theme::default(),
+                            s, view, pad: 24.0, now: fx.now, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        bp.focus.current = Some(nav_id(APPEARANCE));
+                        bp.focus.begin(ui, None, false);
+                        SettingsPageLayout::draw_columns(bp, ui, &mut f, true, s);
+                        let hit = ctx.read_response(nav_id(APPEARANCE)).map(|response| response.rect);
+                        // This is the real producer of QA's settings_physical_page_scale.
+                        let read = super::settings_paint::settings_scale_readback(&ctx);
+                        let fallback = if step == 5 { bp.compute_scale(&ctx, screen, 1.25) } else { s };
+                        evidence = Some((chrome::root_launcher_geometry_scale(&ctx), hit, read, view,
+                            paint.picture, fallback, bp.focus.current, actions.is_empty()));
+                        bp.focus.end(&[], nav_id(APPEARANCE));
+                    });
+                    crate::test_textures::finish_frame(&fx.ctx, &mut out);
+                    if step == 1 { assert!(evidence.is_none()); continue; }
+                    let (root, rail, read, view, picture, fallback, focus, no_actions) = evidence.unwrap();
+                    let (text, _, settings_physical_page_scale, preview) = read.expect("real painted Settings readback");
+                    assert_eq!((text, preview, focus, no_actions),
+                        (if step == 7 { 150 } else { 100 }, false, Some(nav_id(APPEARANCE)), true));
+                    if step >= 7 {
+                        // Large text, high contrast, compact physical viewport and partial
+                        // clip keep the existing picture/touch path, even after an Auto frame.
+                        assert!((settings_physical_page_scale - steam_settings_control_scale(fallback, true) * ppp).abs() < 0.001);
+                        continue;
+                    }
+                    let rail = rail.expect("registered visible Customization rail row");
+                    let label = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == t!("Startup") && t.pos.x >= rail.right()
+                            && shape.clip_rect.contains(t.pos) => Some(t.pos),
+                        _ => None,
+                    }).expect("painted offline Startup readout label");
+                    let card = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.contains(label)
+                            && shape.clip_rect.contains_rect(r.rect) => Some(r.rect),
+                        _ => None,
+                    }).expect("whole painted Startup readout card, not the bounding pane");
+                    assert!(view.contains_rect(rail) && view.contains_rect(card));
+                    let geom = (rail.height() * ppp, card.height() * ppp);
+                    if matches!(step, 0 | 3) {
+                        let ruler = root.expect("current Auto ROOT");
+                        assert!((picture * ppp - 1.0).abs() < 0.001);
+                        assert!((ruler * ppp - 1.42).abs() < 0.001);
+                        assert!((settings_physical_page_scale - ruler * ppp).abs() < 0.001);
+                        let rail_h = steam_theme_nav::fit_launcher_rail_row_height(
+                            view.height(), ruler, ppp, steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                        assert!((rail.height() - rail_h).abs() < 0.1);
+                        assert!((card.height() - (46.5 * ruler).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)).abs() < 0.1);
+                        if let Some((row, field)) = physical {
+                            assert!((geom.0 - row).abs() < 1.1 && (geom.1 - field).abs() < 1.1);
+                        } else { physical = Some(geom); }
+                        if let Some((row, field)) = stale_geometry {
+                            assert!(geom.0 > row && geom.1 > field);
+                        }
+                    } else {
+                        if step == 2 { assert!(root.is_none()); stale_geometry = Some(geom); }
+                        assert!((settings_physical_page_scale - steam_settings_control_scale(fallback, true) * ppp).abs() < 0.001);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn m29zi_scale_preview_and_readback_share_effective_shell_policy() {
         m29zi_isolated_settings_fixture("shell", || {
             for (lang, mode) in [i18n::Lang::SimplifiedChinese, i18n::Lang::French].into_iter()
@@ -12849,9 +12963,25 @@ mod columns {
                 screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
             // The native Steam launcher shell owns its scale even when an
             // optional page-body reference is not available on this frame.
+            let rail_bias = steam_settings_reference_scale(1.0);
+            // Picture scale is not the CSS ruler. Only the committed Auto mode can
+            // borrow this pass's ROOT ruler, never a requested view or its restore value.
+            // An Auto ruler at its one-physical-pixel floor is not evidence to
+            // enlarge a compact view. Covered/partial views and Manual retain their fallback.
+            let auto_root = current_root.filter(|&rail| {
+                rail > ppp.recip() && explicit_saved.is_some_and(|mode| mode.is_auto())
+                    && section <= STORE_SETTINGS
+                    && reference.is_some() && listed_dropdown_root(bp)
+                    && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+                    && bp.settings.gap18_advanced_parent.is_none() && !settings_dropdown_open(bp)
+                    && !settings_dropdown_closed_this_frame(bp, ctx)
+                    && ui.is_enabled() && ui.is_visible() && ui.clip_rect().contains_rect(f.view)
+                    && screen.contains_rect(f.view) && f.view.x_range() == screen.x_range()
+                    && draft.is_none_or(|_| text_preview.is_some())
+            });
             let shell = (standard && !manual_root).then(|| super::settings_paint::launcher_shell_metrics(
-                screen, f.view, s, ppp, user_view,
-                steam_settings_reference_scale(1.0))).flatten();
+                screen, f.view, auto_root.map_or(s, |rail| rail / rail_bias), ppp, user_view,
+                rail_bias)).flatten();
             let frame_scale = s;
             let s = shell.map_or(s, |m| m.page_scale);
             let mut mixed_section = false;
