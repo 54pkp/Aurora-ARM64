@@ -14,6 +14,7 @@ pub(super) struct Reads {
 struct GameRead {
     language: String,
     has_explicit_language: bool,
+    unlock_language: Option<String>,
     list_floor: u64,
     unlock_floor: u64,
 }
@@ -21,10 +22,12 @@ struct GameRead {
 impl GameRead {
     fn begin(&mut self, ticket: u64, language: &str, watch: bool) {
         let named = !language.trim().is_empty();
+        let mut locale_changed = false;
         // An unnamed schema is a fallback, not proof of any named locale.
         // Before a named page establishes ownership, a named watch can own it.
         if (named || self.language.trim().is_empty()) && (!watch || !self.has_explicit_language) {
             let changed = self.language != language;
+            locale_changed = changed;
             if changed {
                 self.language = language.to_owned();
             }
@@ -37,10 +40,18 @@ impl GameRead {
                 self.has_explicit_language = true;
             }
         }
-        // Keep explicit (including exit) notification fencing independent of
-        // the list locale. A watch may deliver only an unlock notification.
-        if !watch {
+        // Page and unlock locales are independent: an already-issued poll in
+        // the same locale survives a list refresh, but changing or losing
+        // locale authority must not grant an older-language notification.
+        if watch {
+            if locale_changed || self.unlock_language.as_deref() != Some(language) {
+                self.unlock_floor = ticket;
+                self.unlock_language = Some(language.to_owned());
+            }
+        } else if locale_changed || self.language != language
+            || self.unlock_language.as_deref().is_some_and(|old| old != language) {
             self.unlock_floor = ticket;
+            self.unlock_language = None;
         }
     }
 }
@@ -50,6 +61,17 @@ impl Reads {
         self.games.get(&app).map(|game| {
             game.lock().unwrap_or_else(|e| e.into_inner()).language.clone()
         })
+    }
+
+    // Retire exactly the game whose real session has ended, even if its
+    // final list cannot be refreshed online. No other game's ticket is affected.
+    pub(super) fn retire(&mut self, app: AppId) {
+        let Some(game) = self.games.get(&app) else { return; };
+        self.next += 1;
+        let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
+        state.list_floor = self.next;
+        state.unlock_floor = self.next;
+        state.unlock_language = None;
     }
 
     pub(super) fn begin(&mut self, app: AppId, language: &str, watch: bool, output: &Sink) -> Sink {
@@ -94,7 +116,11 @@ mod tests {
         let old = reads.begin(7, "schinese", false, &sink);
         let other = reads.begin(8, "french", false, &sink);
         let _poll = reads.begin(8, "french", true, &sink);
+        let exit_watch = reads.begin(7, "schinese", true, &sink);
+        reads.retire(7);
         let refresh = reads.begin(7, "schinese", false, &sink);
+        exit_watch(Event::AchievementUnlocks { app_id: 7, since: 1, achievements: vec![] });
+        assert!(rx.try_recv().is_err());
         let reply = |app_id, language: &str| Event::Achievements {
             app_id, language: language.into(), result: Ok(Vec::new()),
         };
@@ -143,6 +169,68 @@ mod tests {
         page(list("german"));
         assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "german"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_same_locale_page_refresh_keeps_unlock_watch() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut reads = Reads::default();
+        // App 7 started at t=1, unlocked at 9, watch issued at 10;
+        // explicit same-locale list issued at 12, watch returns at 13.
+        let prior = reads.begin(7, "english", false, &sink);
+        let watch = reads.begin(7, "english", true, &sink);
+        let other_watch = reads.begin(8, "english", true, &sink);
+        let page = reads.begin(7, "english", false, &sink);
+        let unlock = |app_id| Event::AchievementUnlocks {
+            app_id, since: 1, achievements: vec![(17, model::Achievement {
+                name: "fixture unlock".into(), unlocked: true, unlock_time: 9,
+                ..Default::default()
+            })],
+        };
+
+        // Neither a list producer nor the wrong app can publish this unlock.
+        page(unlock(7));
+        watch(unlock(8));
+        watch(localized_fixture("english"));
+        prior(localized_fixture("english"));
+        assert!(rx.try_recv().is_err());
+        watch(unlock(7));
+        page(localized_fixture("english"));
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 7, since: 1, achievements })
+            if achievements.len() == 1 && achievements[0].0 == 17 && achievements[0].1.unlock_time == 9));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { app_id: 7, language, .. }) if language == "english"));
+        assert!(rx.try_recv().is_err());
+
+        // A locale switch still retires the earlier watch, even on a return
+        // to its old language; real exit also retires notification authority.
+        let old = reads.begin(7, "english", true, &sink);
+        reads.begin(7, "schinese", false, &sink)(localized_fixture("schinese"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "schinese"));
+        reads.begin(7, "english", false, &sink)(localized_fixture("english"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "english"));
+        old(unlock(7));
+        let mismatched_watch = reads.begin(7, "french", true, &sink);
+        reads.begin(7, "english", false, &sink)(localized_fixture("english"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Achievements { language, .. }) if language == "english"));
+        mismatched_watch(unlock(7));
+        let exiting = reads.begin(7, "english", true, &sink);
+        reads.retire(7);
+        exiting(unlock(7));
+        other_watch(unlock(8));
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 8, .. })));
+        assert!(rx.try_recv().is_err());
+
+        let fresh = reads.begin(7, "english", true, &sink);
+        let mut next = unlock(7);
+        if let Event::AchievementUnlocks { since, achievements, .. } = &mut next {
+            *since = 20;
+            achievements[0].1.unlock_time = 21;
+        }
+        fresh(next);
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 7, since: 20, .. })));
+        assert!(rx.try_recv().is_err());
+        // Notification age/dedupe remain the overlay's original responsibility.
     }
 
     fn localized_fixture(language: &str) -> Event {

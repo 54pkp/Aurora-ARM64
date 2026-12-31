@@ -9987,7 +9987,19 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if automatic {
             let next = owned.and_then(|app| client::download::auto_guard::Release::lookup(&branch, &app.branches));
-            if ctx.state.held.skip_auto(id, next.as_ref()) || self.auto_queued.seen(id, &next) { return false; }
+            if ctx.state.held.skip_auto(id, next.as_ref()) { return false; }
+            if self.auto_queued.seen(id, &next) {
+                // A confirmed policy reread may have changed priority while
+                // this release is already waiting; do not send a duplicate.
+                let owner = ctx.state.steam_id;
+                if self.account == Some(owner) && ctx.state.online() && ctx.state.held.catalog_ready
+                    && !ctx.state.held.unreadable
+                    && Self::automatic_update_intent(s.auto_update, self.default_auto_updates) {
+                    self.auto_queued.refresh_priority(owner, ctx.state.launch_epoch, id,
+                        s.auto_update == 2, |release| next.as_ref() == Some(release));
+                }
+                return false;
+            }
             let Some(game) = installed else { return false };
             if !s.branch.is_empty() || ctx.state.held.has_skip(id) {
                 let (build, installed_branch) = local::manage::installed_build(game);
@@ -10075,7 +10087,9 @@ impl Library {
                     Some(client::download::ScheduleWindow::from_hours(range.0, range.1))
                 } else { None }
             } else { None };
-            let Some(intent) = self.auto_queued.publish(rules.owner, rules.epoch, id, release) else { return false; };
+            let Some(intent) = self.auto_queued.publish_prioritized(
+                rules.owner, rules.epoch, id, release, s.auto_update == 2
+            ) else { return false; };
             let intent = if let Some(window) = prepare { intent.for_window(window) } else { intent };
             ctx.send(Command::AutoInstall(request, intent));
             return true;
@@ -16716,6 +16730,47 @@ mod themed_library_tests {
         assert!(held.skip_auto(17, Some(&new)), "preference changes never bypass the held ledger");
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_confirmed_update_mode_keeps_the_pending_release_publication() {
+        use client::download::auto_guard::Release;
+        let owner = model::account_to_steam_id(91);
+        let app_id = 42;
+        let mut lib = Library::default();
+        lib.account = Some(owner);
+        lib.set_game_auto_update(app_id, 3);
+        let release = Release { branch: "public".into(), build_id: 77 };
+        let mut state = client::State::default();
+        state.steam_id = owner;
+        state.account = "w53-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 4;
+        state.held.catalog_ready = true;
+        state.apps = Some(BTreeMap::from([(app_id, model::OwnedApp {
+            app_id, kind: "game".into(),
+            branches: vec![model::Branch { name: "public".into(), build_id: 77, ..Default::default() }],
+            ..Default::default()
+        })]));
+        let offer = lib.auto_queued.publish_prioritized(owner, 4, app_id, Some(release.clone()), false).unwrap();
+
+        assert!(!lib.compare_game_auto_update(&state, owner + 1, app_id, 3, 2));
+        assert!(!lib.compare_game_auto_update(&state, owner, app_id, 1, 2));
+        assert!(lib.compare_game_auto_update(&state, owner, app_id, 3, 2));
+        assert_eq!(lib.game_auto_update_review(&state, owner, app_id), Some(2));
+        assert!(lib.auto_queued.seen(app_id, &Some(release.clone())));
+        assert!(lib.auto_queued.publish_prioritized(owner, 4, app_id, Some(release.clone()), true).is_none());
+        assert!(lib.compare_game_auto_update(&state, owner, app_id, 2, 3));
+        assert_eq!(lib.download_update_mode(owner, app_id), Some(3));
+        // Dropping the original handle retires the row: there was no new
+        // publication or admitted worker secretly replacing that selection.
+        drop(offer);
+        assert!(!lib.auto_queued.seen(app_id, &Some(release.clone())));
+        let _other = lib.auto_queued.publish_prioritized(owner, 4, app_id, Some(release.clone()), false).unwrap();
+        assert!(lib.compare_game_auto_update(&state, owner, app_id, 3, 1));
+        assert!(!lib.auto_queued.seen(app_id, &Some(release)));
+    }
+
     #[test]
     fn automatic_update_priority_keeps_libraries_and_tie_order() {
         let mut lib = Library::default();
@@ -18435,7 +18490,19 @@ impl Library {
         if desired > 3 || self.game_auto_update_review(state,owner,id)!=Some(expected) {
             return false;
         }
-        if expected != desired { self.set_game_auto_update(id, desired); }
+        if expected != desired {
+            self.set_game_auto_update(id, desired);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if Self::automatic_update_intent(desired, self.default_auto_updates)
+                && state.online() && state.held.catalog_ready && !state.held.unreadable
+                && let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&id)) {
+                // Change only a live, same-release waiting ticket. The actor
+                // still owns its original copy, timer and admission checks.
+                self.auto_queued.refresh_priority(owner, state.launch_epoch, id, desired == 2,
+                    |release| client::download::auto_guard::Release::lookup(&release.branch, &app.branches)
+                        .as_ref() == Some(release));
+            }
+        }
         self.download_update_mode(owner, id) == Some(desired)
     }
 
