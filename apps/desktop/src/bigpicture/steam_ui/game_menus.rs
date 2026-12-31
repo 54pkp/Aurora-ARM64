@@ -9246,7 +9246,6 @@ pub(crate) enum PrivacyRootReturn {
 
 // Call from ROOT after applying page content occlusion and before drawing the
 // parent. ROOT alone knows the resulting body height and must clamp afterward.
-#[allow(dead_code)] // ROOT host hookup is delivered in the cumulative integration.
 pub(crate) fn take_account_privacy_root_return(
     bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, body_live: bool,
 ) -> PrivacyRootReturn {

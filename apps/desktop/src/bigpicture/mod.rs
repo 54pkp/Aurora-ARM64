@@ -5262,6 +5262,11 @@ impl BigPicture {
     }
 }
 
+fn clamp_privacy_parent_scroll(sc: &mut Scroller, height: f32, visible: f32, painted: f32) -> bool {
+    sc.clamp(height, visible);
+    sc.pos != painted || sc.pos != sc.target
+}
+
 fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
     let (group, room) = arg.strip_prefix("group:")?.split_once('/')?;
     Some((group.parse().ok()?, room.parse().ok()?))
@@ -14900,6 +14905,31 @@ impl BigPicture {
             && content.is_enabled()&&content.is_visible()&&handoff::focused(&ctx));
         self.publish_launcher_achievement_frame(&ctx,f.app,!overlay_blocks_bg&&!top_block_body
             &&content.is_enabled()&&content.is_visible()&&handoff::focused(&ctx));
+        // Consume even on another page or a covered visit. A cancelled review
+        // can restore only its own live parent on this frame.
+        use steam_ui::game_menus::PrivacyRootReturn;
+        let privacy_body_live = steam_skin && !overlay_blocks_bg && !top_block_body
+            && !drawer_open && !osk_active && !root_return_fenced && !top_input.pointer
+            && !reader_frame_covered && !restoring_controller_parent && !view_layout_frame
+            && !private_beta_fenced && !chat_pointer_fenced && !collection_pointer_fenced;
+        let privacy_return = steam_ui::game_menus::take_account_privacy_root_return(
+            self, &content, &f, privacy_body_live,
+        );
+        let returning_privacy = privacy_return != PrivacyRootReturn::None;
+        let privacy_restored = privacy_return == PrivacyRootReturn::Restored;
+        if returning_privacy {
+            (f.x, f.y, f.lt, f.rt, f.lb, f.rb, f.start) =
+                (false, false, false, false, false, false, false);
+            f.stick_scroll = 0.0;
+            navigation_target = None;
+            self.queued.clear();
+            self.handoff_tap = None;
+        }
+        let pos = if privacy_restored {
+            self.scroll.get(&key).map_or(0.0, |sc| sc.pos)
+        } else {
+            pos
+        };
         let height = screens::draw(self, &mut content, &mut f, pos);
         // C12 certifies the actual one-pass review admission. It can navigate
         // to the existing review UI, so the original page's post-draw receipt,
@@ -15016,13 +15046,23 @@ impl BigPicture {
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
-        if !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
+        let scroll_frame_live = !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
             && !steam_ui::detail::detail_tab_transition_frame(self,&ctx)
             && !root_return_fenced && !top_input.pointer
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && !settings::quick_chat_host::fenced(&ctx)
-            && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
-        {
+            && self.page_focus_frame_current(&painted_page, painted_focus_epoch);
+        if privacy_restored {
+            // Clamp against the parent we just painted. Do not advance or
+            // reveal over the saved animation until the following frame.
+            if scroll_frame_live && !ctx.will_discard() && !self.launch_dialog
+                && self.menu.is_none() && self.quick_access.is_none() && !self.osk_open()
+                && let Some(sc) = self.scroll.get_mut(&key)
+                && clamp_privacy_parent_scroll(sc, height, visible_h, pos)
+            {
+                ctx.request_repaint();
+            }
+        } else if scroll_frame_live {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
             // Native community detail readers paint an actual inner
             // ScrollArea and own their stick input/reveal. Never also move
@@ -15030,7 +15070,7 @@ impl BigPicture {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let page_has_own_scroll = page_has_own_scroll
                 || matches!(self.page(), Page::Embedded(route, _) if route == screens::hub_reader::ROUTE);
-            let mut wheel = if restoring_controller_parent { 0.0 } else { ui.input(|i| i.smooth_scroll_delta.y) };
+            let mut wheel = if restoring_controller_parent || returning_privacy { 0.0 } else { ui.input(|i| i.smooth_scroll_delta.y) };
             if native_reader && wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 if reader_frame_marked(&ctx, "wheel") {
                     wheel = 0.0;
@@ -15119,7 +15159,7 @@ impl BigPicture {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             configure_launcher_top_bar_input(
                 &mut bar_ui, controller_layout_bars, overlay_blocks_bg,
-                || restoring_controller_parent || top_input.pointer || root_return_fenced
+                || restoring_controller_parent || returning_privacy || top_input.pointer || root_return_fenced
                     || steam_ui::game_menus::private_beta_input_fenced(&ctx)
                     || settings::quick_chat_host::fenced(&ctx),
             );
@@ -15148,7 +15188,7 @@ impl BigPicture {
             {
                 nav_sound::play_input_cue(&ctx, nav_sound::Cue::FocusMove, nav_sounds.allows_playback());
             }
-            if assigned && !self.news_body_unavailable
+            if assigned && !self.news_body_unavailable && !privacy_restored
                 && let Some((r, Place::Page)) = self.focus.focused()
             {
                 let key = format!("{}/page", self.page_state_key());
@@ -15665,7 +15705,7 @@ impl BigPicture {
             self.osk.retire_launcher_paste_unless(None);
             self.osk.sync_owned_asset_view(None);
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            if top_input.pointer || root_return_fenced || private_beta_fenced || chat_pointer_fenced {
+            if top_input.pointer || root_return_fenced || private_beta_fenced || chat_pointer_fenced || returning_privacy {
                 disable_top_level_ui(&mut hint_ui);
                 if private_beta_fenced { self.pointer_hint = None; }
             }
@@ -19069,6 +19109,19 @@ mod w25_editor_footer_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn m34i_cancelled_privacy_clamps_to_the_live_parent_without_advancing() {
+        let mut sc = Scroller::default();
+        (sc.pos, sc.target) = (38.0, 51.0);
+        assert!(clamp_privacy_parent_scroll(&mut sc, 160.0, 100.0, 38.0));
+        assert_eq!((sc.pos, sc.target), (38.0, 51.0));
+        assert!(clamp_privacy_parent_scroll(&mut sc, 140.0, 100.0, 38.0));
+        assert_eq!((sc.pos, sc.target), (38.0, 40.0));
+        assert!(clamp_privacy_parent_scroll(&mut sc, 85.0, 100.0, 38.0));
+        assert_eq!((sc.pos, sc.target), (0.0, 0.0));
+        assert!(!clamp_privacy_parent_scroll(&mut sc, 85.0, 100.0, 0.0));
+    }
 
     #[test]
     fn w19_reader_opening_retires_both_press_orders_and_preserves_global_capture() {
