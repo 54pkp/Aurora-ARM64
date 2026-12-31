@@ -498,6 +498,25 @@ impl Saver {
 fn state_id() -> Id { Id::new("w49-root-cached-screen-saver") }
 fn preview_id() -> Id { Id::new("w49-root-cached-screen-saver-preview") }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn preview_return_id() -> Id { Id::new("w53-root-screen-saver-preview-return") }
+
+// The final receipt and the one-shot focus return have different lifetimes.
+// A discarded pass can retire the preview, but cannot consume its opener.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn take_preview_return(ctx: &Context, current: Option<PreviewVisit>, visible: bool) -> Option<Id> {
+    let id = preview_return_id();
+    let safe = visible && !ctx.will_discard();
+    ctx.data_mut(|data| {
+        let ticket = data.get_temp::<PreviewRequest>(id)?;
+        let focus = ticket.return_focus(current, safe);
+        if focus.is_some() || current != Some(ticket.origin) {
+            data.remove::<PreviewRequest>(id);
+        }
+        focus
+    })
+}
+
 /// Exact Settings opener; no game or screenshot data in the witness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreviewVisit {
@@ -639,7 +658,13 @@ pub(crate) fn request_preview(ctx: &Context, origin: PreviewVisit, opener: Id, s
     PREVIEW_RECEIPT.with(|slot| slot.set(Some(PreviewReceipt {
         request: ticket, status: if allowed { PreviewStatus::Queued } else { PreviewStatus::NotAllowed },
     })));
-    if allowed { ctx.data_mut(|d| d.insert_temp(preview_id(), ticket)); }
+    if allowed {
+        ctx.data_mut(|d| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            d.remove::<PreviewRequest>(preview_return_id());
+            d.insert_temp(preview_id(), ticket);
+        });
+    }
     ctx.request_repaint();
 }
 
@@ -785,6 +810,7 @@ pub(super) fn retire_replaced_root(app: &mut crate::app::SteamApp, ui: &mut Ui) 
         if ctx.viewport_id() != ViewportId::ROOT {
             return;
         }
+        ctx.data_mut(|d| d.remove::<PreviewRequest>(preview_return_id()));
         let Some(mut saver) = ctx.data(|d| d.get_temp::<Saver>(state_id())) else {
             return;
         };
@@ -1033,9 +1059,14 @@ fn shot_authorization(app:&mut crate::app::SteamApp,ctx:&Context,current:Scope,
     if !actions.is_empty()||scope(app,ctx,current.kind)!=Some(current){None}else{result}
 }
 
-#[cfg(all(target_os="linux",target_arch="aarch64"))]
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum ShotPaint{Off,Pending,Empty,Unavailable,Ready,Drawn}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShotPaint { Off, Pending, Empty, Unavailable, Ready, Drawn }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn can_wait_for_preview_art(shot: ShotPaint, art_still_probing: bool) -> bool {
+    art_still_probing && matches!(shot, ShotPaint::Empty | ShotPaint::Unavailable)
+}
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 fn poll_owned_shots(app:&mut crate::app::SteamApp,ui:&Ui,current:Scope,rect:egui::Rect,now:Instant,
     paint:bool,visible:Option<&std::collections::BTreeSet<model::AppId>>)->ShotPaint{
@@ -1044,19 +1075,20 @@ fn poll_owned_shots(app:&mut crate::app::SteamApp,ui:&Ui,current:Scope,rect:egui
     SHOT_RUNTIME.with(|runtime|{
         let mut runtime=runtime.borrow_mut();
         if runtime.authorization!=authorization{
-            runtime.source.revoke();runtime.slides=slideshow::ShotSlides::default();
+            runtime.source.revoke();runtime.slides.reset();
             runtime.authorization=authorization.clone();
         }
         let ShotRuntime{source,slides,..}=&mut *runtime;
-        if authorization.is_none(){source.revoke();slides.clear_pixels();return ShotPaint::Unavailable;}
-        match source.poll(authorization,ui.ctx()){
-            owned_shots::ShotReadout::Ready(images)=>{
-                if slides.update_and_paint(ui,rect,now,images,paint){ShotPaint::Drawn}
-                else if paint{ShotPaint::Unavailable}else{ShotPaint::Ready}
-            }
-            owned_shots::ShotReadout::Pending=>{slides.clear_pixels();ShotPaint::Pending}
-            owned_shots::ShotReadout::Empty=>{slides.clear_pixels();ShotPaint::Empty}
-            owned_shots::ShotReadout::Unavailable=>{slides.clear_pixels();ShotPaint::Unavailable}
+        if authorization.is_none() { source.revoke(); slides.reset(); return ShotPaint::Unavailable; }
+        match source.poll(authorization, ui.ctx()) {
+            owned_shots::ShotReadout::Ready(images) => match slides.update_and_paint(ui, rect, now, images, paint) {
+                slideshow::ShotDraw::Drawn => ShotPaint::Drawn,
+                slideshow::ShotDraw::Ready => ShotPaint::Ready,
+                slideshow::ShotDraw::Unavailable => ShotPaint::Unavailable,
+            },
+            owned_shots::ShotReadout::Pending => { slides.clear_pixels(); ShotPaint::Pending }
+            owned_shots::ShotReadout::Empty => { slides.reset(); ShotPaint::Empty }
+            owned_shots::ShotReadout::Unavailable => { slides.reset(); ShotPaint::Unavailable }
         }
     })
 }
@@ -1113,16 +1145,27 @@ pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 fn finish_preview_return(saver:&mut Saver,status:PreviewStatus,app:&mut crate::app::SteamApp,ctx:&Context,visible_root:bool) {
     let Some(ticket) = saver.preview_ticket else { return; };
     terminal_preview(saver, status);
-    // Exact root visit only. Never move the focus of another account,
-    // page, overlay or protected surface when a late worker retires.
-    let safe = visible_root && ctx.current_pass_index() == 0 && !ctx.will_discard()
-        && scope(app,ctx,Kind::Preview).is_some();
-    if let Some(row) = ticket.return_focus(preview_visit(app,ctx),safe) {
+    ctx.data_mut(|d| d.insert_temp(preview_return_id(), ticket));
+    restore_preview_return(app, ctx, visible_root);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn restore_preview_return(app: &mut crate::app::SteamApp, ctx: &Context, visible_root: bool) {
+    // Do not run the preview authority checks on ordinary frames. Recheck
+    // the exact visit and foreground before a queued opener can move focus.
+    if ctx.data(|d| d.get_temp::<PreviewRequest>(preview_return_id())).is_none() {
+        return;
+    }
+    let current = preview_visit(app, ctx).filter(|_| scope(app, ctx, Kind::Preview).is_some());
+    if let Some(row) = take_preview_return(ctx, current, visible_root) {
         let bp = &mut app.bigpicture;
         bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
         bp.focus.redirect_direction(row);
         bp.preferred = Some(row);
+        bp.settings.last_focus = Some(row);
+        ctx.request_repaint();
+    } else if current.is_some() && visible_root && ctx.will_discard() {
         ctx.request_repaint();
     }
 }
@@ -1131,6 +1174,7 @@ fn finish_preview_return(saver:&mut Saver,status:PreviewStatus,app:&mut crate::a
 fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&mut bool) -> bool {
     let ctx = ui.ctx().clone();
     if ctx.viewport_id() != ViewportId::ROOT { return false; }
+    restore_preview_return(app, &ctx, ui.is_enabled() && ui.is_visible());
     let now = Instant::now();
     let frame = ctx.cumulative_frame_nr();
     let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap_or_default();
@@ -1434,6 +1478,13 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
                 if let Some(ticket)=saver.preview_ticket{report_preview(ticket,PreviewStatus::Loading);}
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        } else if current.kind == Kind::Preview && can_wait_for_preview_art(shot,
+            allow_art && saver.slides.as_ref().is_some_and(|s| !s.has_art() && !s.exhausted_without_art()))
+        {
+            // The screenshot pixels are already retired. Keep only the
+            // still-authorized art probe and its existing bounded budget.
+            saver.shot_wait_since = None;
+            ctx.request_repaint_after(SAFETY_RECHECK);
         } else if can_cover && current.kind == Kind::Preview && (was_active
             || saver.slides.as_ref().is_some_and(|slides| slides.has_art())) {
             saver.slides = None;
@@ -1780,6 +1831,42 @@ mod tests {
         assert!(saver.fence.swallow(50,false));
         assert!(saver.fence.swallow(51,false));
         assert!(!saver.fence.swallow(52,false));
+    }
+
+    #[test]
+    fn w53_saver_preview_opener_survives_discard_and_is_taken_once_on_retained_pass() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let origin = PreviewVisit { owner: 42, login: 1, visit: 5, since: 9, wake_epoch: 6 };
+        let opener = Id::new("fixture-preview-opener");
+        let ticket = PreviewRequest { frame: 40, origin, opener, sources: None };
+        let mut returned = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() == 0 {
+                ctx.data_mut(|d| d.insert_temp(preview_return_id(), ticket));
+                ctx.request_discard("fixture relayout after preview retirement");
+            }
+            returned.push(take_preview_return(ctx, Some(origin), true));
+        });
+        textures.finish(&mut out);
+        assert_eq!(returned, [None, Some(opener)]);
+        assert_eq!(take_preview_return(&ctx, Some(origin), true), None);
+        ctx.data_mut(|d| d.insert_temp(preview_return_id(), ticket));
+        assert_eq!(take_preview_return(&ctx, Some(PreviewVisit { wake_epoch: 7, ..origin }), true), None);
+        assert_eq!(take_preview_return(&ctx, Some(origin), true), None);
+    }
+
+    #[test]
+    fn w53_saver_preview_shot_loss_defers_to_active_art_probe_only() {
+        for loss in [ShotPaint::Empty, ShotPaint::Unavailable] {
+            assert!(can_wait_for_preview_art(loss, true));
+            assert!(!can_wait_for_preview_art(loss, false));
+        }
+        for other in [ShotPaint::Off, ShotPaint::Pending, ShotPaint::Ready, ShotPaint::Drawn] {
+            assert!(!can_wait_for_preview_art(other, true));
+        }
     }
 
     #[test]

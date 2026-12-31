@@ -255,6 +255,7 @@ impl Slideshow {
 // Pure cursor is keyed by the opaque screenshot identity, not AppID.
 // A same-app pair therefore really rotates. While source is being
 // revalidated the cursor may survive, but no texture/pixels may survive.
+#[derive(Clone, Copy)]
 struct ShotCursor<I> {
     selected:Option<I>, due:Option<Instant>,
 }
@@ -278,73 +279,183 @@ impl<I:Copy+Eq> ShotCursor<I>{
     }
 }
 
-#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ShotDraw { Unavailable, Ready, Drawn }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Default)]
 pub(super) struct ShotSlides {
-    cursor:ShotCursor<super::super::screens::media::saver_shots::ShotId>,
+    cursor: ShotCursor<super::super::screens::media::saver_shots::ShotId>,
     // Native visit-owned texture only; no global URI/thumbnail cache.
-    current:Option<(super::super::screens::media::saver_shots::ShotId,egui::TextureHandle)>,
+    current: Option<(super::super::screens::media::saver_shots::ShotId, egui::TextureHandle)>,
 }
-#[cfg(all(target_os="linux",target_arch="aarch64"))]
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl ShotSlides {
-    pub(super) fn clear_pixels(&mut self){self.current=None;}
-    pub(super) fn update_and_paint(&mut self,ui:&egui::Ui,rect:Rect,now:Instant,
-        images:&[super::super::screens::media::saver_shots::SaverShot],paint:bool)->bool{
-        // Source already caps to 20; never accept an over-cap or ambiguous list.
-        if images.len()>20 {self.clear_pixels();return false;}
-        if !paint{self.clear_pixels();return false;}
-        let ids:Vec<_>=images.iter().map(|image|image.id).collect();
-        if ids.iter().enumerate().any(|(n,id)|ids[..n].contains(id)){
-            self.clear_pixels();return false;
+    pub(super) fn clear_pixels(&mut self) { self.current = None; }
+
+    pub(super) fn reset(&mut self) {
+        self.clear_pixels();
+        self.cursor = ShotCursor::default();
+    }
+
+    pub(super) fn update_and_paint(
+        &mut self, ui: &egui::Ui, rect: Rect, now: Instant,
+        images: &[super::super::screens::media::saver_shots::SaverShot], paint: bool,
+    ) -> ShotDraw {
+        // Validate the full list before accepting a non-painting pass. A
+        // discarded pass never publishes pixels or advances the cursor.
+        if images.is_empty() || images.len() > 20
+            || images.iter().enumerate().any(|(i, image)| {
+                let [w, h] = image.pixels.size;
+                w == 0 || h == 0 || w > 960 || h > 540
+                    || w.checked_mul(h) != Some(image.pixels.pixels.len())
+                    || images[..i].iter().any(|older| older.id == image.id)
+            })
+        {
+            self.reset();
+            return ShotDraw::Unavailable;
         }
-        let Some(id)=self.cursor.select(&ids,now)else{self.clear_pixels();return false;};
-        let Some(image)=images.iter().find(|item|item.id==id)else{self.clear_pixels();return false;};
-        let Some(visible)=paint_clip(rect,ui.clip_rect())else{self.clear_pixels();return false;};
-        let [w,h]=image.pixels.size;
-        if w==0||h==0||w>960||h>540||w.checked_mul(h)!=Some(image.pixels.pixels.len()){
-            self.clear_pixels();return false;
+        if !paint {
+            self.clear_pixels();
+            return ShotDraw::Ready;
         }
-        if self.current.as_ref().is_none_or(|(key,_)|*key!=id){
-            self.current=None;
-            let texture=ui.ctx().load_texture("saver-owned-shot-visit",image.pixels.clone(),TextureOptions::LINEAR);
-            self.current=Some((id,texture));
+        let Some(visible) = paint_clip(rect, ui.clip_rect()) else {
+            self.clear_pixels();
+            return ShotDraw::Unavailable;
+        };
+        let ids: Vec<_> = images.iter().map(|image| image.id).collect();
+        let mut next = self.cursor;
+        let Some(image) = next.select(&ids, now)
+            .and_then(|id| images.iter().find(|item| item.id == id))
+        else {
+            self.reset();
+            return ShotDraw::Unavailable;
+        };
+        let [w, h] = image.pixels.size;
+        let Some(uv) = cover_uv(rect.size(), egui::vec2(w as f32, h as f32)) else {
+            self.clear_pixels();
+            return ShotDraw::Unavailable;
+        };
+
+        if self.current.as_ref().is_none_or(|(key, _)| *key != image.id) {
+            self.current = Some((image.id, ui.ctx().load_texture(
+                "saver-owned-shot-visit", image.pixels.clone(), TextureOptions::LINEAR,
+            )));
         }
-        let Some((_,texture))=&self.current else{return false;};
-        let Some(uv)=cover_uv(rect.size(),egui::vec2(w as f32,h as f32))else{self.clear_pixels();return false;};
-        ui.painter().with_clip_rect(visible).image(texture.id(),rect,uv,Color32::WHITE);
-        if let Some(due)=self.cursor.due{ui.ctx().request_repaint_after(due.saturating_duration_since(now));}
-        true
+        let Some((_, texture)) = &self.current else { return ShotDraw::Unavailable; };
+        ui.painter().with_clip_rect(visible).image(texture.id(), rect, uv, Color32::WHITE);
+        self.cursor = next;
+        if let Some(due) = self.cursor.due {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
+        ShotDraw::Drawn
     }
 }
 
-#[cfg(all(test,target_os="linux",target_arch="aarch64"))]
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[test]
-fn w52_saver_owned_same_app_frames_use_visit_textures_only_until_revoked(){
-    use super::super::screens::media::saver_shots::{SaverShot,ShotId};
-    let ctx=Context::default();
+fn w52_saver_owned_same_app_frames_use_visit_textures_only_until_revoked() {
+    use super::super::screens::media::saver_shots::{SaverShot, ShotId};
+    let ctx = Context::default();
     let mut textures = crate::test_textures::FrameTextures::default();
-    let rect=Rect::from_min_size(pos2(0.0,0.0),egui::vec2(200.0,100.0));
-    let images=[SaverShot{id:ShotId::synthetic(1),app:42,
-        pixels:egui::ColorImage::filled([2,2],Color32::RED)},
-        SaverShot{id:ShotId::synthetic(2),app:42,
-        pixels:egui::ColorImage::filled([2,2],Color32::BLUE)}];
-    let now=Instant::now();let mut slides=ShotSlides::default();
-    let mut first=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
-        assert!(slides.update_and_paint(ui,rect,now,&images,true));
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+    let images = [SaverShot { id: ShotId::synthetic(1), app: 42,
+        pixels: egui::ColorImage::filled([2, 2], Color32::RED) },
+        SaverShot { id: ShotId::synthetic(2), app: 42,
+        pixels: egui::ColorImage::filled([2, 2], Color32::BLUE) }];
+    let now = Instant::now();
+    let mut slides = ShotSlides::default();
+    let mut outcome = ShotDraw::Unavailable;
+    let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        outcome = slides.update_and_paint(ui, rect, now, &images, true);
     });
     textures.finish(&mut first);
-    assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[0].id));
-    let mut next=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
-        assert!(slides.update_and_paint(ui,rect,now+HOLD,&images,true));
+    assert_eq!(outcome, ShotDraw::Drawn);
+    assert!(slides.current.as_ref().is_some_and(|(id, _)| *id == images[0].id));
+    let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        outcome = slides.update_and_paint(ui, rect, now + HOLD, &images, true);
     });
     textures.finish(&mut next);
-    assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[1].id));
-    slides.clear_pixels();assert!(slides.current.is_none());
-    let mut pending=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
-        assert!(!slides.update_and_paint(ui,rect,now+HOLD,&images,false));
+    assert_eq!(outcome, ShotDraw::Drawn);
+    assert!(slides.current.as_ref().is_some_and(|(id, _)| *id == images[1].id));
+    slides.clear_pixels();
+    assert!(slides.current.is_none());
+    let mut pending = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        outcome = slides.update_and_paint(ui, rect, now + HOLD, &images, false);
     });
     textures.finish(&mut pending);
+    assert_eq!(outcome, ShotDraw::Ready);
     assert!(slides.current.is_none());
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_saver_shot_loss_restarts_and_nondraw_passes_do_not_skip() {
+    use super::super::screens::media::saver_shots::{SaverShot, ShotId};
+    let ctx = Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut slides = ShotSlides::default();
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+    let images = [
+        SaverShot { id: ShotId::synthetic(1), app: 42, pixels: egui::ColorImage::filled([2, 2], Color32::RED) },
+        SaverShot { id: ShotId::synthetic(2), app: 42, pixels: egui::ColorImage::filled([2, 2], Color32::BLUE) },
+    ];
+    let duplicate = [
+        SaverShot { id: images[0].id, app: 42, pixels: egui::ColorImage::filled([2, 2], Color32::RED) },
+        SaverShot { id: images[0].id, app: 42, pixels: egui::ColorImage::filled([2, 2], Color32::BLUE) },
+    ];
+    let oversized = [SaverShot { id: ShotId::synthetic(3), app: 42,
+        pixels: egui::ColorImage::filled([961, 1], Color32::GREEN) }];
+    let now = Instant::now();
+    let frame = |textures: &mut crate::test_textures::FrameTextures, slides: &mut ShotSlides,
+                 at, shots: &[SaverShot], paint, clipped, expected_tint: Option<Color32>| {
+        let mut outcome = ShotDraw::Unavailable;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            if clipped { ui.set_clip_rect(rect.translate(egui::vec2(400.0, 0.0))); }
+            outcome = slides.update_and_paint(ui, rect, at, shots, paint);
+        });
+        let id = slides.current.as_ref().map(|(_, handle)| handle.id());
+        textures.with_frame(&mut out, |frame, output| {
+            if let Some(tint) = expected_tint {
+                let id = id.expect("drawn shot has a resident texture");
+                assert_eq!(frame.image(id).expect("uploaded shot").pixels, vec![tint; 4]);
+                assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter()
+                    .any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.texture_id == id && !mesh.indices.is_empty())));
+            } else {
+                assert!(id.is_none());
+            }
+        });
+        (outcome, id)
+    };
+    let (drawn, first) = frame(&mut textures, &mut slides, now, &images, true, false, Some(Color32::RED));
+    assert_eq!(drawn, ShotDraw::Drawn);
+    let first = first.unwrap();
+    let at = now + HOLD;
+    assert_eq!(frame(&mut textures, &mut slides, at, &images, true, true, None).0, ShotDraw::Unavailable);
+    assert!(textures.image(first).is_none());
+    assert_eq!(slides.cursor.selected, Some(images[0].id));
+    assert_eq!(slides.cursor.due, Some(at));
+    assert_eq!(frame(&mut textures, &mut slides, at, &images, false, false, None).0, ShotDraw::Ready);
+    assert_eq!(slides.cursor.selected, Some(images[0].id));
+    assert_eq!(frame(&mut textures, &mut slides, at, &images, true, false, Some(Color32::BLUE)).0, ShotDraw::Drawn);
+    for invalid in [&[][..], &duplicate[..], &oversized[..]] {
+        assert_eq!(frame(&mut textures, &mut slides, at, invalid, false, false, None).0, ShotDraw::Unavailable);
+        assert!(slides.cursor.selected.is_none() && slides.cursor.due.is_none());
+        assert_eq!(frame(&mut textures, &mut slides, at + HOLD, &images, true, false, Some(Color32::RED)).0, ShotDraw::Drawn);
+    }
+    let (drawn, blue) = frame(&mut textures, &mut slides, at + HOLD + HOLD, &images, true, false, Some(Color32::BLUE));
+    assert_eq!(drawn, ShotDraw::Drawn);
+    let blue = blue.unwrap();
+    slides.reset(); // the Empty/Unavailable/unauthorized poll transition
+    let (drawn, red) = frame(&mut textures, &mut slides, at + HOLD + HOLD, &images, true, false, Some(Color32::RED));
+    assert_eq!(drawn, ShotDraw::Drawn);
+    assert!(textures.image(blue).is_none());
+    slides.reset();
+    assert_eq!(frame(&mut textures, &mut slides, at, &images, false, false, None).0, ShotDraw::Ready);
+    assert!(textures.image(red.unwrap()).is_none());
 }
 
 #[test]
