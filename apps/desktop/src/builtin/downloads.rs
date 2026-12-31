@@ -2160,6 +2160,150 @@ fn region_id(row: &model::DownloadRegion) -> Option<String> {
     }
 }
 
+// Display-only projection of the client catalogue's known city semantics.
+// No row is admitted here by its caption: region_id remains the sole policy
+// identity, and only an already-present positive cell can use this table.
+// Keep the allowlist aligned with client::regions city/region_label.
+fn native_download_city(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "ams" => "Amsterdam",
+        "atl" => "Atlanta",
+        "bom" => "Mumbai",
+        "can" => "Guangzhou",
+        "cdg" | "par" => "Paris",
+        "chi" | "ord" => "Chicago",
+        "dfw" => "Dallas",
+        "dxb" => "Dubai",
+        "eze" => "Buenos Aires",
+        "fra" => "Frankfurt",
+        "gru" => "São Paulo",
+        "hel" => "Helsinki",
+        "hkg" => "Hong Kong",
+        "iad" => "Washington, D.C.",
+        "icn" | "sel" => "Seoul",
+        "jnb" => "Johannesburg",
+        "lax" => "Los Angeles",
+        "lhr" | "lon" => "London",
+        "lim" => "Lima",
+        "mad" => "Madrid",
+        "man" => "Manchester",
+        "mel" => "Melbourne",
+        "mia" => "Miami",
+        "mil" | "mxp" => "Milan",
+        "mow" | "svo" | "dme" => "Moscow",
+        "nrt" | "tyo" | "hnd" => "Tokyo",
+        "nyc" | "jfk" | "ewr" => "New York",
+        "osa" | "kix" => "Osaka",
+        "per" => "Perth",
+        "prg" => "Prague",
+        "scl" => "Santiago",
+        "sea" => "Seattle",
+        "sgp" | "sin" => "Singapore",
+        "sto" | "arn" => "Stockholm",
+        "syd" => "Sydney",
+        "tpe" | "tsa" => "Taipei",
+        "vie" => "Vienna",
+        "waw" => "Warsaw",
+        "led" => "Saint Petersburg",
+        "ala" => "Almaty",
+        "ist" => "Istanbul",
+        "bkk" => "Bangkok",
+        "kul" => "Kuala Lumpur",
+        "mnl" => "Manila",
+        "sjc" => "San Jose",
+        "den" => "Denver",
+        "yyz" => "Toronto",
+        "yvr" => "Vancouver",
+        "bog" => "Bogotá",
+        "mex" => "Mexico City",
+        "tlv" => "Tel Aviv",
+        "cph" => "Copenhagen",
+        "bru" => "Brussels",
+        "zrh" => "Zurich",
+        "dub" => "Dublin",
+        "osl" => "Oslo",
+        "lis" => "Lisbon",
+        "bud" => "Budapest",
+        "buh" | "otp" => "Bucharest",
+        "kiv" => "Chișinău",
+        "kbp" | "iev" => "Kyiv",
+        "tas" => "Tashkent",
+        "nqz" | "tse" => "Astana",
+        "akl" => "Auckland",
+        "bne" => "Brisbane",
+        "hyd" => "Hyderabad",
+        "maa" => "Chennai",
+        "del" => "Delhi",
+        "cgk" | "jkt" => "Jakarta",
+        "sha" | "pvg" => "Shanghai",
+        "pek" | "bjs" | "pkx" => "Beijing",
+        "ctu" | "tfu" => "Chengdu",
+        "szx" => "Shenzhen",
+        "wuh" => "Wuhan",
+        "khh" => "Kaohsiung",
+        "mfm" => "Macau",
+        "fuk" => "Fukuoka",
+        "pus" => "Busan",
+        "sgn" => "Ho Chi Minh City",
+        "han" => "Hanoi",
+        "blr" => "Bengaluru",
+        "sfo" => "San Francisco",
+        "ckg" => "Chongqing",
+        "hgh" => "Hangzhou",
+        "nkg" => "Nanjing",
+        "tsn" => "Tianjin",
+        "xiy" | "sia" => "Xi'an",
+        "csx" => "Changsha",
+        "cgo" => "Zhengzhou",
+        "tao" => "Qingdao",
+        "tna" => "Jinan",
+        "dlc" => "Dalian",
+        "she" => "Shenyang",
+        "hrb" => "Harbin",
+        "cgq" => "Changchun",
+        "foc" => "Fuzhou",
+        "xmn" => "Xiamen",
+        "kmg" => "Kunming",
+        "nng" => "Nanning",
+        "hfe" => "Hefei",
+        "khn" => "Nanchang",
+        "sjw" => "Shijiazhuang",
+        "tyn" => "Taiyuan",
+        "ngb" => "Ningbo",
+        "wux" => "Wuxi",
+        "urc" => "Urumqi",
+        "lhw" => "Lanzhou",
+        "kwe" => "Guiyang",
+        "hak" => "Haikou",
+        _ => return None,
+    })
+}
+
+pub(crate) fn native_download_region_entry(
+    row: &model::DownloadRegion, lang: i18n::Lang,
+) -> Option<(String, String)> {
+    let id = region_id(row)?;
+    if lang != i18n::Lang::SimplifiedChinese || row.cell_id == 0 {
+        return Some((id, row.name.clone()));
+    }
+    let Some(city) = native_download_city(&row.code) else {
+        return Some((id, row.name.clone()));
+    };
+    // Accept only the canonical provider-generated city label, optionally
+    // with its own code suffix. Unknown/mismatched names and CDN captions
+    // remain exactly as before; never derive a city from a raw ID or host.
+    if row.name != city && row.name != format!("{city} ({})", row.code.to_ascii_uppercase()) {
+        return Some((id, row.name.clone()));
+    }
+    let key = format!("Download region: {city}");
+    let caption = i18n::tr_dyn_for_language(lang, &key);
+    let caption = if caption == key || caption.trim().is_empty() {
+        row.name.clone()
+    } else { caption };
+    Some((id, caption))
+}
+
+
 fn region_selection_allowed(previous: &str, picked: &str, verified: Option<&[model::DownloadRegion]>) -> bool {
     picked != previous && (picked == "auto" || verified.is_some_and(|rows| {
         rows.iter().any(|row| region_id(row).as_deref() == Some(picked))
@@ -3702,8 +3846,9 @@ impl Downloads {
             self.request_region_probe(ctx, false);
         }
         let status = self.region_probe_status(ctx.state, std::time::Instant::now());
+        let lang = i18n::language();
         let rows = self.regions.iter().flatten().filter_map(|region| {
-            region_id(region).map(|id| (id, region.name.clone()))
+            native_download_region_entry(region, lang)
         }).collect();
         (rows, status, self.region_probe.catalog_request)
     }
@@ -5908,6 +6053,38 @@ mod download_policy_tests {
         assert!(page.regions.is_none());
         assert!(!page.accept_region_receipt(&state, &receipt(third, Catalog, vec![row(41, None)]), expired));
     }
+
+    #[test]
+    fn w53_native_region_locale_only_translates_matching_known_cells() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        let cell = |id, code: &str, name: &str| model::DownloadRegion {
+            cell_id: id, code: code.to_owned(), name: name.to_owned(), ..Default::default()
+        };
+        let hgh = cell(41, "hgh", "Hangzhou (HGH)");
+        assert_eq!(native_download_region_entry(&hgh, SimplifiedChinese),
+            Some(("41".into(), "中国 - 杭州".into())));
+        assert_eq!(native_download_region_entry(&hgh, English),
+            Some(("41".into(), hgh.name.clone())));
+        let beijing = cell(42, "pkx", "Beijing (PKX)");
+        assert_eq!(native_download_region_entry(&beijing, SimplifiedChinese),
+            Some(("42".into(), "中国 - 北京".into())));
+        assert_eq!(native_download_region_entry(&cell(43, "nrt", "Tokyo"), SimplifiedChinese),
+            Some(("43".into(), "东京".into())));
+        for row in [cell(44, "xyz", "Hangzhou (HGH)"), cell(45, "hgh", "Other"),
+            cell(46, "hgh", "Hangzhou (PKX)"), cell(47, "xyz", "XYZ")] {
+            assert_eq!(native_download_region_entry(&row, SimplifiedChinese),
+                Some((row.cell_id.to_string(), row.name.clone())));
+        }
+        let partner = model::DownloadRegion {
+            host: "cdn.example.com".into(), code: "hgh".into(), name: "Hangzhou (HGH)".into(),
+            ..Default::default()
+        };
+        assert_eq!(native_download_region_entry(&partner, SimplifiedChinese),
+            Some(("host:cdn.example.com".into(), partner.name.clone())));
+        assert!(native_download_region_entry(&cell(0, "hgh", "Hangzhou (HGH)"), SimplifiedChinese).is_none());
+        assert!(!region_selection_allowed("auto", "中国 - 杭州", Some(&[hgh])));
+    }
+
 
     #[test]
     fn ui_w25_automatic_is_the_only_catalog_free_region_change() {

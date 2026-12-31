@@ -1807,6 +1807,112 @@ mod extension_availability_tests {
     }
 
     #[test]
+    fn w53_native_region_locale_retires_old_picker_input_and_keeps_exact_cells() {
+        use crate::bigpicture::Press;
+        use crate::builtin::downloads::native_download_region_entry;
+        use i18n::Lang::{English, SimplifiedChinese};
+        let rows = [41, 42].map(|id| model::DownloadRegion {
+            cell_id: id, code: "hgh".into(), name: "Hangzhou (HGH)".into(), ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+        let source = Id::unique(("bp-set-row", DOWNLOADS, "dl-region"));
+        let scope = DownloadScope::next(None, 17, true, 1);
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(DOWNLOADS, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let mut time = 1.0;
+        let mut drive = |bp: &mut BigPicture, lang, open, scale,
+            mut presses: Vec<(Press, bool)>, events: Vec<egui::Event>| {
+            crate::builtin::with_language(lang, || {
+                time += 0.2;
+                let mut picked = None;
+                let mut presentation = None;
+                let mut returned = None;
+                let mut out = ctx.run_ui(egui::RawInput { focused: true,
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    let frame = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                    let entries = rows.iter().filter_map(|r| native_download_region_entry(r, lang)).collect();
+                    if let Row::Choice { label, value, step, .. } = native_region_row(
+                        "41".into(), entries, scope, RegionProbeStatus::Measured, Some(91))
+                    {
+                        presentation = step.menu.as_ref().map(|m| (value.clone(), m.entries.clone(), m.selected));
+                        route_listed_setting_row(bp, &ctx, source, &label, &value, true, open, step);
+                    }
+                    if let Some((section, row, result)) =
+                        bp.settings.listed_dropdown.draw(ui, screen, scale, &frame, None)
+                    {
+                        returned = Some((section, row));
+                        restore_listed_choice(bp, section, row);
+                        // Observe the real selected key only. Never run the writer.
+                        picked = result.and_then(|(step, index)| step.menu
+                            .and_then(|menu| menu.entries.get(index).cloned()));
+                    }
+                });
+                textures.finish(&mut out);
+                if let Some(pair) = returned { assert_eq!(pair, (DOWNLOADS, source)); }
+                (picked, presentation.expect("real region selector"))
+            })
+        };
+        let (pick, en) = drive(&mut bp, English, true, 1.0, vec![], vec![]);
+        assert_eq!(pick, None);
+        assert_eq!(en.0, "[41] Hangzhou (HGH)");
+        assert_eq!(en.2, Some(1));
+        assert_eq!(en.0, en.1[1].1);
+        assert_eq!(drive(&mut bp, English, false, 1.0, vec![], vec![]).0, None);
+        assert!(bp.settings.listed_dropdown.is_open());
+        let (pick, zh) = drive(&mut bp, SimplifiedChinese, false, 1.5,
+            vec![(Press::A, false)], vec![]);
+        assert_eq!(pick, None, "old controller input cannot use translated rows");
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(zh.0, "[41] 中国 - 杭州");
+        assert_eq!(zh.0, zh.1[1].1);
+        assert_eq!(zh.2, Some(1));
+        assert_eq!(zh.1[2].1, "[42] 中国 - 杭州");
+        assert_eq!(en.1.iter().map(|e| &e.0).collect::<Vec<_>>(),
+            zh.1.iter().map(|e| &e.0).collect::<Vec<_>>());
+
+        // A fresh review can select the second exact cell, not the translated label.
+        assert_eq!(drive(&mut bp, SimplifiedChinese, true, 1.5, vec![], vec![]).0, None);
+        assert_eq!(drive(&mut bp, SimplifiedChinese, false, 1.5, vec![], vec![]).0, None);
+        assert_eq!(drive(&mut bp, SimplifiedChinese, false, 1.5, vec![(Press::Move(Dir::Down), false)], vec![]).0, None);
+        let (pick, _) = drive(&mut bp, SimplifiedChinese, false, 1.5, vec![(Press::A, false)], vec![]);
+        assert_eq!(pick, Some((scope.key("region-request:91:42"), "[42] 中国 - 杭州".into())));
+
+        // A contact that began on the earlier English list cannot commit on
+        // its release after a different locale changes the presented snapshot.
+        assert_eq!(drive(&mut bp, English, true, 1.0, vec![], vec![]).0, None);
+        assert_eq!(drive(&mut bp, English, false, 1.0, vec![], vec![]).0, None);
+        let pos = screen.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+        };
+        assert_eq!(drive(&mut bp, English, false, 1.0, vec![],
+            vec![egui::Event::PointerMoved(pos), button(true)]).0, None);
+        assert!(bp.settings.listed_dropdown.is_open());
+        let (pick, zh) = drive(&mut bp, SimplifiedChinese, false, 1.5, vec![], vec![button(false)]);
+        assert_eq!(pick, None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(zh.0, "[41] 中国 - 杭州", "no backend write occurred");
+        assert_eq!(drive(&mut bp, SimplifiedChinese, true, 1.5, vec![], vec![]).0, None);
+        assert_eq!(drive(&mut bp, SimplifiedChinese, false, 1.5, vec![], vec![]).0, None);
+        let (pick, zh) = drive(&mut bp, SimplifiedChinese, false, 1.5,
+            vec![(Press::B, false), (Press::A, false)], vec![]);
+        assert_eq!(pick, None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
+        assert_eq!(zh.2, Some(1));
+    }
+
+
+    #[test]
     fn m27y_region_same_caption_stays_distinguishable_through_reload_and_last_pick() {
         use crate::bigpicture::Press;
 
