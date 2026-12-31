@@ -2025,6 +2025,17 @@ fn matches_steam_library_filter(
     installed_local: bool,
     installed_remote: bool,
 ) -> bool {
+    matches_steam_library_filter_observed(filter,great_on_deck,app,
+        library_search::LibraryInstallObservation::from_legacy(installed_local),installed_remote)
+}
+
+fn matches_steam_library_filter_observed(
+    filter:&library_search::LibraryFilterState,
+    great_on_deck:bool,
+    app:Option<&model::OwnedApp>,
+    local:library_search::LibraryInstallObservation,
+    installed_remote:bool,
+)->bool {
     if !filter.extra.catalog_matches_declared(app.map_or(&[][..], |o| o.categories.as_slice()),
         app.map_or(&[][..], |o| o.supported_languages.as_slice()),
         app.map_or(&[][..], |o| o.denied_languages.as_slice())) { return false; }
@@ -2043,11 +2054,11 @@ fn matches_steam_library_filter(
         deck_compat: app.and_then(|o| library_deck_rating(o.deck)),
         steamos_compat: app.and_then(|o| library_steamos_rating(o.steamos_compat)),
         controller_full: app.is_some_and(|o| o.categories.contains(&client::collections::facets::FULL_CONTROLLER_CATEGORY)),
-        installed_local,
+        installed_local:local.verified(),
         installed_remote,
         genres_and_tags: &tags,
     };
-    filter.matches(&entry)
+    filter.matches_with_local_observation(&entry,local)
 }
 
 #[derive(Clone)]
@@ -7780,6 +7791,7 @@ fn runs_here(app: &model::OwnedApp) -> bool {
 // Only a completed manifest and a reachable install directory count. A slow
 // or removed card must never stall the UI. No timer, watcher or per-frame I/O.
 type InstalledRows = std::collections::BTreeMap<AppId, usize>;
+type FolderObservations = std::collections::BTreeMap<AppId, library_search::LibraryInstallObservation>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FolderProbeStamp {
@@ -7798,6 +7810,9 @@ struct FolderCheck {
     probe_stamp: FolderProbeStamp,
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+    // Terminal outcomes from the exact same admitted worker, published
+    // before ready so a previous or incomplete read never proves absence.
+    folder_observations:std::sync::Arc<std::sync::OnceLock<FolderObservations>>,
     all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     ready_volumes: std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<usize,local::odin_storage::LibraryId>>>,
@@ -7853,6 +7868,148 @@ fn reachable_rows_keep_first_live_copy_and_skip_missing_primary() {
     assert!(reachable_rows(paths, |_| false).is_empty());
 }
 
+/// Replace the prior bool Path::is_dir() with its same single metadata
+/// observation, preserving the admitted path list and ready/volume gates.
+/// No traversal, audio access, extra path probing or retry is introduced.
+fn classify_folder_metadata(read:Result<bool,std::io::ErrorKind>)->library_search::LibraryInstallObservation {
+    use library_search::LibraryInstallObservation as O;
+    match read {
+        Ok(true)=>O::Verified,
+        Ok(false)|Err(std::io::ErrorKind::NotFound)=>O::Absent,
+        Err(_)=>O::Unavailable,
+    }
+}
+
+fn read_existing_folder_path(path:&std::path::Path)->library_search::LibraryInstallObservation{
+    classify_folder_metadata(std::fs::metadata(path).map(|info|info.is_dir()).map_err(|err|err.kind()))
+}
+
+fn folder_path_observations(
+    paths:Vec<(AppId,usize,std::path::PathBuf)>,mut observations:FolderObservations,
+    read:impl Fn(&std::path::Path)->library_search::LibraryInstallObservation,
+)->(Vec<(AppId,usize,std::path::PathBuf)>,FolderObservations){
+    use library_search::LibraryInstallObservation as O;
+    let mut valid=Vec::new();
+    for (id,index,path) in paths {
+        let mark=if path.is_absolute(){read(&path)}else{O::Unavailable};
+        let previous=observations.entry(id).or_insert(O::Absent);
+        // A reachable copy suffices. Otherwise every candidate must prove
+        // absence; an unreadable or incomplete sibling remains unknown.
+        *previous=match (*previous,mark) {
+            (O::Verified,_)|(_,O::Verified)=>O::Verified,
+            (O::Unavailable,_)|(_,O::Unavailable)=>O::Unavailable,
+            (O::Pending,_)|(_,O::Pending)=>O::Pending,
+            _=>O::Absent,
+        };
+        if mark==O::Verified {valid.push((id,index,path));}
+    }
+    (valid,observations)
+}
+
+/// Resolve only the existing current folder receipt; no additional read.
+/// A known owned album without any local candidate is explicitly absent.
+/// A candidate without an admitted verdict is not evidence of absence.
+fn soundtrack_install_observation<'a>(app:AppId,owned:bool,has_candidate:bool,
+    scope_current:bool,check:&FolderCheck,rows:&'a[model::InstalledGame])
+    ->(library_search::LibraryInstallObservation,Option<&'a model::InstalledGame>)
+{
+    use library_search::LibraryInstallObservation as O;
+    if owned&&!has_candidate{return (O::Absent,None);}
+    if !scope_current{return (O::Unavailable,None);}
+    let Some(ready)=check.ready.get() else{return (O::Pending,None);};
+    if let Some(&index)=ready.get(&app) {
+        if let Some(row)=rows.get(index).filter(|row|row.app_id==app&&complete_manifest(row.state)) {
+            return (O::Verified,Some(row));
+        }
+        return (O::Unavailable,None);
+    }
+    // A Verified mark alone never substitutes for the exact ready index.
+    if check.folder_observations.get().and_then(|rows|rows.get(&app))==Some(&O::Absent) {
+        (O::Absent,None)
+    }else{(O::Unavailable,None)}
+}
+
+#[cfg(test)]
+#[test]
+fn w53_soundtrack_folder_observation_distinguishes_exact_proof_error_and_absence(){
+    use library_search::LibraryInstallObservation as O;
+    use std::io::ErrorKind;
+    assert_eq!(classify_folder_metadata(Err(ErrorKind::PermissionDenied)),O::Unavailable);
+    assert_eq!(classify_folder_metadata(Err(ErrorKind::NotFound)),O::Absent);
+    assert_eq!(classify_folder_metadata(Ok(false)),O::Absent);
+    assert_eq!(classify_folder_metadata(Ok(true)),O::Verified);
+    let root=std::path::Path::new(if cfg!(windows){r"C:\synthetic"}else{"/synthetic"});
+    let row=|id,name:&str,size,state|model::InstalledGame{app_id:id,name:name.into(),
+        install_dir:root.join("steamapps").join("music").join(name),library:root.into(),
+        size_on_disk:size,last_updated:None,last_update_bytes:None,last_played:None,
+        playtime_minutes:None,state};
+    let rows=vec![
+        row(1,"missing-primary",900,model::InstallState::Installed),
+        row(1,"live-copy",420,model::InstallState::UpdateRequired),
+        row(2,"unreadable",901,model::InstallState::Installed),
+        row(3,"missing",902,model::InstallState::Installed),
+        row(4,"partial",903,model::InstallState::Downloading),
+        model::InstalledGame{install_dir:"relative".into(),..row(5,"relative",904,model::InstallState::Installed)},
+    ];
+    let state=client::State::default();
+    let stamp=folder_probe_stamp(&state,false,10,1,&rows);
+    let check=|probe_stamp|FolderCheck{
+        probe_stamp,fingerprint:1,ready:Default::default(),folder_observations:Default::default(),
+        all_ready:Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        ready_volumes:Default::default(),
+        home_builds:Default::default(),hash_passes:1,
+    };
+    let first=check(stamp);
+    let observation=|id,has_candidate,scope,check:&FolderCheck|
+        soundtrack_install_observation(id,true,has_candidate,scope,check,&rows).0;
+    assert_eq!(observation(1,true,true,&first),O::Pending);
+    assert_eq!(observation(6,false,true,&first),O::Absent);
+    let paths=rows.iter().enumerate().filter(|(_,g)|complete_manifest(g.state))
+        .map(|(i,g)|(g.app_id,i,g.install_dir.clone())).collect();
+    let incomplete=FolderObservations::from([(4,O::Unavailable)]);
+    let called=std::cell::Cell::new(0);
+    let (valid,observations)=folder_path_observations(paths,incomplete,|p|{
+        called.set(called.get()+1);
+        match p.file_name().and_then(|n|n.to_str()).unwrap(){
+            "live-copy"=>O::Verified,
+            "unreadable"=>O::Unavailable,
+            _=>O::Absent,
+        }
+    });
+    assert_eq!(called.get(),4); // only complete absolute candidates, no filesystem I/O
+    assert_eq!(observations[&5],O::Unavailable);
+    let _=first.folder_observations.set(observations);
+    assert_eq!(observation(1,true,true,&first),O::Pending); // publish before ready is not authority
+    let _=first.ready.set(reachable_rows(valid,|_|true));
+    let (installed,copy)=soundtrack_install_observation(1,true,true,true,&first,&rows);
+    assert_eq!(installed,O::Verified);
+    assert_eq!(copy.unwrap().size_on_disk,420); // not removed primary's stale size
+    assert_eq!(observation(2,true,true,&first),O::Unavailable);
+    assert_eq!(observation(3,true,true,&first),O::Absent);
+    assert_eq!(observation(4,true,true,&first),O::Unavailable);
+    assert_eq!(observation(5,true,true,&first),O::Unavailable);
+    assert_eq!(observation(1,true,false,&first),O::Unavailable);
+
+    // Revision/owner changes use a detached cell; a previous or same-length
+    // catalogue cannot authorize the new row, even if its AppID is identical.
+    let next_stamp=folder_probe_stamp(&state,false,11,1,&rows);
+    assert_ne!(first.probe_stamp,next_stamp);
+    let failing=check(next_stamp);
+    assert_eq!(observation(1,true,true,&failing),O::Pending);
+    let _=failing.folder_observations.set(FolderObservations::from([(1,O::Unavailable)]));
+    let _=failing.ready.set(InstalledRows::new()); // spawn/read error, never empty certainty
+    assert_eq!(observation(1,true,true,&failing),O::Unavailable);
+    let retry=check(folder_probe_stamp(&state,false,12,1,&rows));
+    assert_eq!(observation(1,true,true,&retry),O::Pending);
+    let _=retry.folder_observations.set(FolderObservations::from([(1,O::Absent)]));
+    let _=retry.ready.set(InstalledRows::new()); // fresh explicit absent read
+    assert_eq!(observation(1,true,true,&retry),O::Absent);
+    let mut other=client::State::default();other.steam_id=77;
+    assert_ne!(retry.probe_stamp,folder_probe_stamp(&other,false,12,1,&rows));
+    assert_eq!(observation(1,true,false,&retry),O::Unavailable);
+}
+
 /// Directory to probe when verifying whether an installed row's content exists
 /// on disk. For a PICS-owned music app whose manifest fell back to `common`,
 /// probe the sibling `steamapps/music/<folder>` path instead so a same-named
@@ -7875,6 +8032,21 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     check_folders_from(ui, &app.state, app.demo, app.local_rev, app.apps_rev, folder_rows(app))
 }
 
+fn folder_probe_stamp(state:&client::State,demo:bool,local_rev:u64,apps_rev:u64,
+    rows:&[model::InstalledGame])->FolderProbeStamp
+{
+    FolderProbeStamp {
+        steam_id: state.steam_id,
+        local_rev,
+        launch_epoch: state.launch_epoch,
+        demo,
+        apps_rev,
+        apps_len: state.apps.as_ref().map(|a| a.len()),
+        rows_ptr: rows.as_ptr() as usize,
+        rows_len: rows.len(),
+    }
+}
+
 fn check_folders_from(
     ui: &Ui,
     state: &client::State,
@@ -7884,16 +8056,7 @@ fn check_folders_from(
     rows: &[model::InstalledGame],
 ) -> FolderCheck {
     use std::hash::{Hash, Hasher};
-    let probe_stamp = FolderProbeStamp {
-        steam_id: state.steam_id,
-        local_rev,
-        launch_epoch: state.launch_epoch,
-        demo,
-        apps_rev,
-        apps_len: state.apps.as_ref().map(|a| a.len()),
-        rows_ptr: rows.as_ptr() as usize,
-        rows_len: rows.len(),
-    };
+    let probe_stamp=folder_probe_stamp(state,demo,local_rev,apps_rev,rows);
     let key = Id::unique("bp-lib-folders");
     let cached = ui.ctx().data(|data| data.get_temp::<FolderCheck>(key));
     if let Some(check) = cached.as_ref()
@@ -7923,7 +8086,8 @@ fn check_folders_from(
         ui.ctx().data_mut(|data| data.insert_temp(key, check.clone()));
         return check;
     }
-    let check = FolderCheck { probe_stamp, fingerprint, ready: Default::default(), all_ready: Default::default(),
+    let check = FolderCheck { probe_stamp, fingerprint, ready: Default::default(),
+        folder_observations:Default::default(),all_ready: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         ready_volumes:Default::default(),
         home_builds: Default::default(),
@@ -7938,12 +8102,20 @@ fn check_folders_from(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let scanned_volumes:std::collections::HashMap<_,_>=rows.iter().enumerate()
         .filter_map(|(i,g)|local::odin_storage::scanned_library(&g.library).ok().map(|v|(i,(v,g.install_dir.clone())))).collect();
+    let incomplete:FolderObservations=rows.iter().filter(|g|!complete_manifest(g.state))
+        .map(|g|(g.app_id,library_search::LibraryInstallObservation::Unavailable)).collect();
     if paths.is_empty() || demo {
+        let mut observations=incomplete;
+        for &(id,_,_) in &paths {
+            observations.insert(id,library_search::LibraryInstallObservation::Verified);
+        }
+        let _=check.folder_observations.set(observations);
         let _ = check.home_builds.set(Default::default());
         let _ = check.all_ready.set(paths.iter().map(|(_,i,_)|*i).collect());
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
     } else {
         let ready = check.ready.clone();
+        let outcomes=check.folder_observations.clone();
         let all_ready=check.all_ready.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let ready_volumes=check.ready_volumes.clone();
@@ -7953,7 +8125,7 @@ fn check_folders_from(
         let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
             // One probe per exact row; retain every reachable copy for Ready
             // while preserving first-live per-AppID Installed behavior.
-            let valid:Vec<_>=paths.into_iter().filter(|(_,_,path)|path.is_absolute()&&path.is_dir()).collect();
+            let (valid,observations)=folder_path_observations(paths,incomplete,read_existing_folder_path);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 // Ready-only exact row/volume receipt from the same original
@@ -7969,6 +8141,7 @@ fn check_folders_from(
             let rows = reachable_rows(valid, |_| true);
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
+            let _=outcomes.set(observations);
             let _ = ready.set(rows.clone());
             ctx.request_repaint();
             // Exact reachable row metadata, on the existing worker. A late
@@ -7979,6 +8152,8 @@ fn check_folders_from(
             ctx.request_repaint();
         });
         if job.is_err() {
+            let _=check.folder_observations.set(rows.iter().map(|g|
+                (g.app_id,library_search::LibraryInstallObservation::Unavailable)).collect());
             let _ = check.ready.set(InstalledRows::new());
             let _ = check.home_builds.set(Default::default());
         }
@@ -8895,6 +9070,7 @@ struct LibraryFolderDigestKey {
     folders_fingerprint: u64,
     ready_ptr: usize,
     ready_set: bool,
+    observation_set:bool,
     rows_ptr: usize,
     rows_len: usize,
 }
@@ -8932,13 +9108,16 @@ impl LibrarySourceDigestCache {
         folders: &FolderCheck,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
+        let ready=folders.ready.get();
+        let observations=ready.and_then(|_|folders.folder_observations.get());
         let key = LibraryFolderDigestKey {
             steam_id,
             demo,
             local_rev,
             folders_fingerprint: folders.fingerprint,
             ready_ptr: std::sync::Arc::as_ptr(&folders.ready) as usize,
-            ready_set: folders.ready.get().is_some(),
+            ready_set:ready.is_some(),
+            observation_set:observations.is_some(),
             rows_ptr: rows.as_ptr() as usize,
             rows_len: rows.len(),
         };
@@ -8952,7 +9131,8 @@ impl LibrarySourceDigestCache {
             self.folder_traversals += 1;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        folders.ready.get().hash(&mut h);
+        ready.hash(&mut h);
+        observations.hash(&mut h);
         for g in rows {
             (g.app_id, &g.name, g.last_updated, g.last_update_bytes, g.last_played, g.playtime_minutes,
                 g.size_on_disk, std::mem::discriminant(&g.state)).hash(&mut h);
@@ -10427,6 +10607,17 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     local_music.extend(f.app.local.installations.iter().filter(|g| local::is_soundtrack(g)).map(|g| g.app_id));
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
+    let folder_candidates:std::collections::HashSet<_>=folder_rows(f.app).iter().map(|g|g.app_id).collect();
+    let soundtrack_scope_current=folders.probe_stamp==folder_probe_stamp(
+        &f.app.state,f.app.demo,f.app.local_rev,f.app.apps_rev,folder_rows(f.app));
+    // For an unresolved Soundtrack excluded by an install facet, evaluate
+    // only the other existing predicates for a truthful passive read notice.
+    // These candidates will never enter the installed/absent results.
+    let soundtrack_other_facets=(active_tab==LibraryTab::Soundtracks
+        && matches!(steam_filter.install_scope,library_search::LibraryInstallScope::InstalledLocal
+            | library_search::LibraryInstallScope::NotInstalled)).then(||{
+            let mut f=steam_filter.clone();f.install_scope=library_search::LibraryInstallScope::All;f
+        });
     let history: HashMap<_, _> = match f.app.state.player_games.get(&owner) {
         Some(Ok(list)) => list.iter().map(|g| (g.app_id, g)).collect(),
         _ => HashMap::new(),
@@ -10473,10 +10664,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         let valid = installed_map
             .and_then(|rows| rows.get(&e.app_id))
             .and_then(|&i| folder_rows(f.app).get(i));
+        let (install_observation,valid)=if soundtrack {
+            soundtrack_install_observation(e.app_id,e.owned.is_some(),
+                folder_candidates.contains(&e.app_id)||e.installed.is_some(),
+                soundtrack_scope_current,&folders,folder_rows(f.app))
+        }else{
+            (library_search::LibraryInstallObservation::from_legacy(valid.is_some()),valid)
+        };
         let local_copy = valid.or(e.installed);
         let game_installed = installed_game(valid.is_some(), soundtrack);
-        let soundtrack_installed = soundtrack && valid.is_some();
-        let installed_local = game_installed || soundtrack_installed;
+        let installed_local = install_observation.verified();
 
         if soundtrack {
             counts.soundtracks += 1;
@@ -10545,11 +10742,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         if !in_tab && !count_collection_match { continue; }
         if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
-        if !matches_steam_library_filter(
-            &steam_filter,
+        let excluded_soundtrack_wait=soundtrack&&install_observation.unresolved()
+            && soundtrack_other_facets.is_some();
+        let observed_filter=if excluded_soundtrack_wait {
+            soundtrack_other_facets.as_ref().unwrap_or(&steam_filter)
+        }else{&steam_filter};
+        if !matches_steam_library_filter_observed(
+            observed_filter,
             active_tab == LibraryTab::GreatOnDeck,
             e.owned,
-            installed_local,
+            install_observation,
             false,
         ) {
             continue;
@@ -10572,12 +10774,17 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             account.copied(),
         );
         if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
+        if excluded_soundtrack_wait {
+            counts.note_soundtrack_install_wait(install_observation);
+            continue; // passive wait reason never creates a card or action
+        }
         if count_collection_match { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-        let size_fact = library_search::LibrarySizeFact::from_observation(installed_local, valid.map(|g| g.size_on_disk));
+        let size_fact = library_search::LibrarySizeFact::from_install_observation(
+            install_observation,valid.map(|g|g.size_on_disk));
         let deck = e.owned.map_or(0, |o| o.deck);
-        let update_pending = matches!(
+        let update_pending = (!soundtrack||installed_local) && matches!(
             local_copy.map(|g| g.state),
             Some(model::InstallState::UpdateRequired)
         );
@@ -12389,6 +12596,33 @@ mod library_tests {
         filter.clear_filters();
         assert_eq!(filter.active_filter_count(), 0);
         assert_eq!(project(&filter), [true; 4]);
+    }
+
+    #[test]
+    fn w53_soundtrack_install_facets_require_verified_present_or_absent(){
+        use library_search::{LibraryFilterState,LibraryInstallScope,LibraryInstallObservation as O,LibrarySizeFact as F};
+        let album=model::OwnedApp{app_id:7,kind:"music".into(),categories:vec![2],..Default::default()};
+        let game=model::OwnedApp{app_id:8,kind:"game".into(),..Default::default()};
+        let observations=[O::Verified,O::Absent,O::Pending,O::Unavailable];
+        let mut filter=LibraryFilterState::default();
+        let project=|filter:&LibraryFilterState|observations.map(|local|
+            matches_steam_library_filter_observed(filter,false,Some(&album),local,false));
+        assert_eq!(project(&filter),[true;4]);
+        filter.install_scope=LibraryInstallScope::InstalledLocal;
+        assert_eq!(project(&filter),[true,false,false,false]);
+        filter.install_scope=LibraryInstallScope::NotInstalled;
+        assert_eq!(project(&filter),[false,true,false,false]);
+        assert!(matches_steam_library_filter(&filter,false,Some(&game),false,false));
+        assert!(!matches_steam_library_filter(&filter,false,Some(&game),true,false));
+        filter.extra.toggle_category(2);
+        assert_eq!(project(&filter),[false,true,false,false]);
+        filter.install_scope=LibraryInstallScope::All;
+        assert_eq!(project(&filter),[true;4]);
+        assert_eq!(F::from_install_observation(O::Verified,Some(420)),F::Known(420));
+        assert_eq!(F::from_install_observation(O::Absent,Some(999)),F::NotInstalled);
+        assert_eq!(F::from_install_observation(O::Pending,Some(999)),F::InstallPending);
+        assert_eq!(F::from_install_observation(O::Unavailable,Some(999)),F::InstallUnavailable);
+        assert!(F::Known(1)>F::InstallPending&&F::Known(1)>F::InstallUnavailable);
     }
 
     #[test]
@@ -17990,6 +18224,7 @@ mod m30zp_screens_anchor_tests {
                             // A ready, isolated folder observation for the
                             // synthetic manifest; do not scan a real game disk.
                             let folders = FolderCheck {
+                                folder_observations:Default::default(),
                                 probe_stamp:FolderProbeStamp { steam_id:OWNER, local_rev:app.local_rev,
                                     launch_epoch:9, demo:false, apps_rev:app.apps_rev, apps_len:Some(2),
                                     rows_ptr:0, rows_len:1 },
@@ -39643,6 +39878,7 @@ mod m29l_library_facets_tests {
                 let (_,view)=load_library_view(bp,ui,99);
                 let rows=folder_rows(f.app);
                 let folders=FolderCheck {
+                    folder_observations:Default::default(),
                     probe_stamp:FolderProbeStamp{steam_id:99,local_rev:f.app.local_rev,launch_epoch:4,demo:true,
                         apps_rev:f.app.apps_rev,apps_len:Some(3),rows_ptr:rows.as_ptr() as usize,rows_len:rows.len()},
                     fingerprint:1,ready:Default::default(),all_ready:Default::default(),
@@ -39987,6 +40223,7 @@ mod m29l_library_facets_tests {
                 .collect();
 
             let folders = FolderCheck {
+                folder_observations:Default::default(),
                 probe_stamp: FolderProbeStamp {
                     steam_id: 99,
                     local_rev: 1,

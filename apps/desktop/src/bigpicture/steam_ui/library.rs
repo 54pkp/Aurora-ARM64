@@ -540,9 +540,19 @@ pub(crate) struct LibraryTabCounts {
     pub collections: usize,
     pub non_steam: usize,
     pub soundtracks: usize,
+    /// Passive receipt for otherwise-matching soundtrack candidates excluded
+    /// by a verified-install/absence filter; never contributes a count or hit.
+    pub soundtrack_install_wait:Option<super::super::screens::library_search::LibraryInstallObservation>,
 }
 
 impl LibraryTabCounts {
+    pub(crate) fn note_soundtrack_install_wait(&mut self,read:super::super::screens::library_search::LibraryInstallObservation){
+        use super::super::screens::library_search::LibraryInstallObservation as O;
+        if read.unresolved()&&(self.soundtrack_install_wait!=Some(O::Pending)||read==O::Pending){
+            self.soundtrack_install_wait=Some(read);
+        }
+    }
+
     pub(crate) fn count_for(self, tab: LibraryTab) -> usize {
         match tab {
             LibraryTab::GreatOnDeck => self.great_on_deck,
@@ -3162,6 +3172,15 @@ fn draw_inner(
                     return format!("{label} · {status}");
                 }
             }
+            if tab==LibraryTab::Soundtracks&&model.active_tab==tab {
+                use super::super::screens::library_search::LibraryInstallObservation as O;
+                let status=match model.counts.soundtrack_install_wait {
+                    Some(O::Pending)=>Some(t!("Checking")),
+                    Some(O::Unavailable)=>Some(t!("Unknown")),
+                    _=>None
+                };
+                if let Some(status)=status{return format!("{label} · {status}");}
+            }
             label
         })
         .collect();
@@ -5019,8 +5038,9 @@ fn draw_capsule_grid(
     let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
     let metric_mode = (model.explicit_search_sort.is_some() || model.search_query.trim().is_empty()).then(|| model.current_sort())
         .filter(|mode| matches!(mode, LibrarySortMode::Size | LibrarySortMode::AddedDate));
-    let metric_caption = |idx: usize| metric_mode.and_then(|mode|
-        library_metric_caption(&model.games[idx], mode, input.wall_unix));
+    let metric_caption=|idx:usize|metric_mode.and_then(|mode|
+        library_metric_caption(&model.games[idx],mode,input.wall_unix))
+        .or_else(||soundtrack_install_caption(&model.games[idx]).map(Into::into));
 
     // Focus::end assigns the default after this grid paints. On that first frame do not
     // decorate the combined cover-and-caption hit box; the next frame draws the cover rim.
@@ -5247,7 +5267,10 @@ fn draw_capsule_grid(
     // Preserve the virtual hit graph (including the previous manual focus)
     // while retiring only genuinely invisible paint and resident accesses.
     visible_cells.retain(|(index,rect,hit)| {
-        let has_date=metric_mode.is_some() || timestamp(*index).is_some();
+        // Passive unresolved install text participates in paint visibility,
+        // but tile() above retains the existing actionable hit geometry.
+        let has_date=metric_mode.is_some() || timestamp(*index).is_some()
+            || soundtrack_install_caption(&model.games[*index]).is_some();
         let paints=library_cover_paint_intersects(*rect,paint_clip,hit.glow,hit.focused,reduced_motion,
             s,if has_date {paint_date_h}else{0.0});
         if !paints && hit.focused {
@@ -5732,6 +5755,16 @@ fn format_recent_card_date(unix: u64, today: Option<RecentCalendarDay>) -> std::
     format_recent_calendar_date(i64::from(year), u32::from(month), u32::from(day), year != today.year).into()
 }
 
+fn soundtrack_install_caption(item:&LibraryCapsuleItem)->Option<&'static str>{
+    use super::super::screens::library_search::LibrarySizeFact as F;
+    if !item.soundtrack {return None;}
+    match item.size_fact {
+        F::InstallPending=>Some(t!("Checking install folders…")),
+        F::InstallUnavailable=>Some(t!("Unknown")),
+        _=>None,
+    }
+}
+
 fn library_metric_caption(item: &LibraryCapsuleItem, mode: LibrarySortMode,
     now: Option<u64>) -> Option<std::borrow::Cow<'static, str>>
 {
@@ -5741,6 +5774,8 @@ fn library_metric_caption(item: &LibraryCapsuleItem, mode: LibrarySortMode,
             LibrarySizeFact::Known(bytes) => ui::bytes(bytes).into(),
             LibrarySizeFact::InstalledUnknown => t!("Unknown").into(),
             LibrarySizeFact::NotInstalled => t!("Not installed").into(),
+            LibrarySizeFact::InstallPending => t!("Checking install folders…").into(),
+            LibrarySizeFact::InstallUnavailable => t!("Unknown").into(),
         },
         LibrarySortMode::AddedDate => match recent_card_timestamp(item.acquired_unix, now) {
             Some(unix) => format_recent_card_date(unix, None),
@@ -7502,7 +7537,15 @@ fn draw_empty_state(
     let compat_empty=(model.active_tab==LibraryTab::GreatOnDeck
         || (ordinary_game_gallery(model.active_tab) && model.steamos_filter==SteamOsFilter::Compatible))
         .then(||compatibility_empty(model.counts.steamos_coverage)).flatten();
+    use super::super::screens::library_search::LibraryInstallObservation as O;
+    let soundtrack_wait=(model.active_tab==LibraryTab::Soundtracks)
+        .then(||match model.counts.soundtrack_install_wait {
+            Some(O::Pending)=>Some((t!("Checking install folders…"),"")),
+            Some(O::Unavailable)=>Some((t!("Unknown"),t!("Unavailable"))),
+            _=>None
+        }).flatten();
     let (title, subtitle) = if let Some(status)=compat_empty { status }
+    else if let Some(status)=soundtrack_wait {status}
     else if model.loading_library {
         (t!("Loading your library…"), "")
     } else if model.offline_library_empty {
@@ -12554,6 +12597,7 @@ mod tests {
                 collections: 2,
                 non_steam: 1,
                 soundtracks: 1,
+                soundtrack_install_wait:None,
             },
             sort_mode: LibrarySortMode::Title,
             explicit_search_sort: None,
@@ -14512,6 +14556,7 @@ mod tests {
             collections: 3,
             non_steam: 2,
             soundtracks: 1,
+            soundtrack_install_wait:None,
         };
         assert_eq!(full.visible_tabs(LibraryTab::AllGames), LibraryTab::ALL.to_vec());
 
@@ -14832,6 +14877,92 @@ mod tests {
         assert!(compatibility_empty(C::Complete).is_none());
         m.counts.great_on_deck=2;
         assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),Some(2));
+    }
+
+    #[test]
+    fn w53_soundtrack_folder_pending_and_unknown_paint_without_stale_size(){
+        use super::super::super::screens::library_search::{LibrarySizeFact as F,LibraryInstallObservation as O};
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1300.0));
+        let theme=Theme::default();
+        let mut model=sample_model(LibraryTab::Soundtracks);
+        let prototype=model.games[0].clone();
+        let item=|id,fact:F,installed|LibraryCapsuleItem{
+            app_id:id,focus_id:Id::new(("m34q-album",id)),title:format!("Synthetic album {id}"),
+            soundtrack:true,installed,size_fact:fact,update_pending:false,running:false,
+            last_played_unix:None,never_played:true,..prototype.clone()
+        };
+        let complete=vec![item(8_701_001,F::Known(420),true),item(8_701_002,F::NotInstalled,false),
+            item(8_701_003,F::InstallPending,false),item(8_701_004,F::InstallUnavailable,false)];
+        model.counts.soundtracks=4;
+        for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::English]{
+            crate::builtin::with_language(lang,||{
+                for (s,auto) in [(1.0_f32,false),(1.42,true),(1.42,false),(1.5,false)]{
+                    let mut bp=BigPicture::default();
+                    let mut frame=|model:&LibraryModel|{
+                        let mut action=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+                            bp.focus.begin(ui,None,false);
+                            let mut input=base_draw_input(view,&theme);
+                            input.scale=s;
+                            input.gallery_contrast=Some(false);
+                            input.standard_auto_grid=standard_auto_library_grid(view,s,auto,model);
+                            // No album shelf reference/Steam directory or art
+                            // loader: only synthetic card and caption paint.
+                            action=draw_inner(&mut bp,ui,input,model).1;
+                        });
+                        textures.finish(&mut out);
+                        assert!(action.is_none());
+                        flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape|
+                            if let Shape::Text(t)=shape{Some(t.galley.job.text.clone())}else{None})
+                            .collect::<Vec<_>>()
+                    };
+                    model.games=complete.clone();
+                    model.sort_mode=LibrarySortMode::Title;
+                    model.install_scope=InstallScope::All;
+                    model.counts.soundtrack_install_wait=None;
+                    let all=frame(&model);
+                    assert!(all.iter().any(|s|s==t!("Checking install folders…")));
+                    assert!(all.iter().any(|s|s==t!("Unknown")));
+                    assert!(!all.iter().any(|s|s==t!("Not installed")));
+                    model.sort_mode=LibrarySortMode::Size;
+                    let sizes=frame(&model);
+                    for expected in [ui::bytes(420),t!("Not installed").to_string(),
+                        t!("Checking install folders…").to_string(),t!("Unknown").to_string()]{
+                        assert!(sizes.iter().any(|s|s==&expected),"{expected:?}");
+                    }
+                    assert_eq!(soundtrack_install_caption(&complete[2]),Some(t!("Checking install folders…")));
+                    assert_eq!(soundtrack_install_caption(&complete[3]),Some(t!("Unknown")));
+                    // Unknown candidates are excluded by the actual filter;
+                    // the UI's partial-result notice must not manufacture a
+                    // Not installed row or an actionable install target.
+                    model.games.clear();
+                    model.install_scope=InstallScope::NotInstalled;
+                    model.counts.note_soundtrack_install_wait(O::Unavailable);
+                    model.counts.note_soundtrack_install_wait(O::Pending);
+                    let pending=frame(&model);
+                    assert!(pending.iter().any(|s|s==t!("Checking install folders…")));
+                    assert!(!pending.iter().any(|s|s==t!("No games here")));
+                    model.counts.soundtrack_install_wait=None;
+                    model.counts.note_soundtrack_install_wait(O::Unavailable);
+                    let unavailable=frame(&model);
+                    assert!(unavailable.iter().any(|s|s==t!("Unavailable")));
+                    assert!(!unavailable.iter().any(|s|s==t!("No games here")));
+                    model.counts.soundtrack_install_wait=None;
+                    model.games=vec![complete[1].clone()];
+                    let absent=frame(&model);
+                    assert!(absent.iter().any(|s|s==t!("Not installed")));
+                    model.install_scope=InstallScope::InstalledLocal;
+                    model.games=vec![complete[0].clone()];
+                    let verified=frame(&model);
+                    assert!(verified.iter().any(|s|s==&ui::bytes(420)));
+                    assert!(!verified.iter().any(|s|s==t!("Not installed")));
+                }
+            });
+        }
     }
 
     #[test]
