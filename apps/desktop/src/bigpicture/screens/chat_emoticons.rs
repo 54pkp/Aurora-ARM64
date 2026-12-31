@@ -3983,7 +3983,14 @@ mod tests {
                 let (out, ready_paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
                 let ready = cursor(&bp);
                 let same = cell_id(ready.scope, ready.tab, &steam);
+                assert_eq!(ready.tab, TrayTab::All);
+                assert_eq!(ready.item.as_ref(), Some(&steam));
+                assert_eq!(ready.focus, Some(same));
                 assert!(ready_paint.enabled(same) && !text_has(&out, limit));
+                // A fresh reader paints and registers cells, but cannot lend
+                // this frame's geometry to a later confirm or touch.
+                assert!(!bp.drafts.accepts_picker_edge(target, ready.frame));
+                assert!(ready.painted.is_empty() && ready.tap.armed.is_none());
                 let ready_post = post_enabled(same);
                 bp.drafts.text.push('a');
                 let full = bp.drafts.text.clone();
@@ -3995,7 +4002,17 @@ mod tests {
                 assert!(!full_paint.enabled(same) && text_has(&out, limit));
                 assert_eq!((current.scope, current.tab), (ready.scope, ready.tab));
                 assert_eq!(cell_id(current.scope, current.tab, &steam), same);
-                assert_eq!(rect(&current, same), rect(&ready, same));
+                // Compare the real layouts and hit regions, not the cursor's
+                // intentionally empty input witness on the opening paint.
+                let (ready_rect, ready_hit, ..) = ready_paint.widget(same);
+                let (full_rect, full_hit, ..) = full_paint.widget(same);
+                assert_eq!((full_rect, full_hit), (ready_rect, ready_hit));
+                let registered_rect = |paint: &FriendPaint| paint.receipt.as_ref().unwrap().controls
+                    .iter().find(|(id, ..)| *id == same).unwrap().1;
+                let current_rect = rect(&current, same);
+                assert_eq!((registered_rect(&ready_paint), registered_rect(&full_paint)), (current_rect, current_rect));
+                assert!(popup_fully_visible(current_rect, current.layout.0.bounds));
+                assert_eq!(ready_paint.frame, ready.frame);
                 assert_eq!((full_paint.viewport, full_paint.frame), (ready_paint.viewport, ready_paint.frame + 1));
                 assert_eq!(full_paint.frame, current.frame);
                 assert_eq!(bp.drafts.text, full);
