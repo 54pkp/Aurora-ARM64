@@ -2569,6 +2569,10 @@ pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
     suspended: bool,
+    // The offline test host never owned native focus. Keep this capability per
+    // instance; a normal constructor in the same test process still owns it.
+    #[cfg(test)]
+    release_focus_on_drop: Option<fn()>,
     manager: Option<GlobalHotKeyManager>,
     hotkey: HotKey,
     registered: bool,
@@ -2698,8 +2702,12 @@ pub struct Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::text_target::revoke_overlay_focus_return();
+        #[cfg(test)]
+        if let Some(release) = self.release_focus_on_drop.take() {
+            release();
+        }
         if let Some(m) = &self.manager {
             if self.registered {
                 let _ = m.unregister(self.hotkey);
@@ -2710,6 +2718,49 @@ impl Drop for Overlay {
                 self.shot_registered = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod offline_host_tests {
+    use super::*;
+
+    #[test]
+    fn m39k_detached_properties_projection_starts_closed_and_unbound() {
+        let mut overlay = Overlay::for_offline_test();
+        // Take before asserting so a regression cannot fire a native callback on unwind.
+        assert!(overlay.release_focus_on_drop.take().is_none());
+        // This is the real projection used by the Properties input gate.
+        assert!(!overlay.is_visible());
+        assert!(!overlay.enabled && !overlay.accepts_game_request(570));
+        assert!(overlay.game.is_none() && overlay.ingame.is_none() && overlay.next_renderer.is_none());
+        assert!(overlay.manager.is_none() && !overlay.registered && !overlay.shot_registered);
+        assert!(overlay.preview.is_none() && overlay.guide_bookmarks.bookmarks.is_empty());
+        assert!(overlay.foreground_check.is_none() && overlay.screenshot_saves.is_empty());
+        assert!(!overlay.pressed.load(Ordering::Relaxed) && !overlay.shot_pressed.load(Ordering::Relaxed));
+        #[cfg(target_os = "linux")]
+        assert!(!overlay.sway_ipc_started);
+    }
+
+    #[test]
+    fn m39k_detached_drop_does_not_retire_another_hosts_focus() {
+        use std::cell::Cell;
+        thread_local! { static RELEASES: Cell<u32> = const { Cell::new(0) }; }
+        fn record_release() { RELEASES.with(|n| n.set(n.get() + 1)); }
+
+        let before = RELEASES.with(Cell::get);
+        let mut owner = Overlay::for_offline_test();
+        owner.release_focus_on_drop = Some(record_release); // synthetic owner, no native resources
+        for _ in 0..2 {
+            let mut detached = Overlay::for_offline_test();
+            // Replace any erroneously acquired authority *before* Drop: a
+            // regression counts a mistaken release, never invokes the OS.
+            detached.release_focus_on_drop = detached.release_focus_on_drop.map(|_| record_release as fn());
+            drop(detached);
+            assert_eq!(RELEASES.with(Cell::get), before);
+        }
+        drop(owner);
+        assert_eq!(RELEASES.with(Cell::get), before + 1);
     }
 }
 
@@ -2771,6 +2822,10 @@ impl Overlay {
         Self {
             open: false,
             suspended: false,
+            #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+            release_focus_on_drop: Some(crate::odin_sway::text_target::revoke_overlay_focus_return),
+            #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            release_focus_on_drop: None,
             manager,
             hotkey,
             registered: false,
@@ -2854,6 +2909,23 @@ impl Overlay {
             achievement_cues: Default::default(),
             hud_quiet: Default::default(),
         }
+    }
+
+    /// An unbound overlay for read-only page projections. Do not go through
+    /// new(): even with no hotkey manager it installs process-wide callbacks.
+    #[cfg(test)]
+    pub(crate) fn for_offline_test() -> Self {
+        let mut overlay = Self::from_components(
+            None,
+            HotKey::new(Some(Modifiers::SHIFT), Code::Tab),
+            HotKey::new(None, Code::F12),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            GuideBookmarkStore::default(),
+        );
+        overlay.release_focus_on_drop = None;
+        overlay
     }
 
     #[cfg(test)]
