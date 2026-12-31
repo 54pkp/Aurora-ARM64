@@ -27,6 +27,279 @@ pub enum PropTab {
     Customization,
 }
 
+// The legacy global prefs snapshot and the account-scoped receipt are different
+// stores. Keep the originals separately so switching users or autosaving cannot
+// turn one person's explicit override (including zero) into another's default.
+type InputRecords = std::collections::BTreeMap<AppId, crate::app::SteamInputRecord>;
+struct InputWrite {
+    token: u64, app: AppId, old: u8, mode: u8, revision: u64, last_frame: u64,
+    rx: std::sync::mpsc::Receiver<std::io::Result<crate::app::SteamInputStage>>,
+}
+#[derive(Default)]
+pub(super) struct SteamInputProperties {
+    pub(super) scope: Option<(model::SteamId,u64)>,
+    records: Option<InputRecords>,
+    loading: Option<std::sync::mpsc::Receiver<std::io::Result<InputRecords>>>,
+    pending: Option<InputWrite>,
+    serial: u64,
+    retry_visit: Option<u64>,
+    #[cfg(test)] root: Option<std::path::PathBuf>,
+}
+impl SteamInputProperties {
+    fn root(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)] { self.root.clone() }
+        #[cfg(not(test))] {
+            client::store::preview_root().is_none().then(client::store::config_dir_for_read)
+        }
+    }
+}
+
+impl Library {
+    pub(super) fn bind_game_input(&mut self, scope: Option<(model::SteamId,u64)>) {
+        self.steam_input_properties.loading = None;
+        self.steam_input_properties.pending = None;
+        let records = self.steam_input_properties.records.take().unwrap_or_default();
+        for (id,(library,client)) in std::mem::take(&mut self.steam_input_legacy.before) {
+            if let Some(r) = records.get(&id) {
+                if let Some(settings) = self.games.get_mut(&id) && settings.controller == r.mode {
+                    settings.controller = library;
+                }
+                if client::app_controller(id) == r.mode && client != r.mode {
+                    client::set_app_controller(id,client);
+                }
+            }
+        }
+        for id in std::mem::take(&mut self.steam_input_legacy.transient) {
+            super::SteamInputLegacy::strip_blank(id,&mut self.games);
+        }
+        self.steam_input_legacy.projected.clear();
+        self.steam_input_properties.scope = scope;
+        self.steam_input_properties.retry_visit = None;
+        let Some((owner,_)) = scope else { return };
+        let Some(root) = self.steam_input_properties.root() else {
+            // No durable backend in an unconfigured fixture or private preview.
+            // Legacy readback is still useful; edits fail closed.
+            self.steam_input_properties.records = Some(Default::default());
+            return;
+        };
+        let (tx,rx) = std::sync::mpsc::channel();
+        let repaint = self.egui.clone();
+        if std::thread::Builder::new().name("per-game-input-load".into()).spawn(move || {
+            let _ = tx.send(crate::app::load_steam_input_records(&root,owner));
+            if let Some(ctx) = repaint { ctx.request_repaint(); }
+        }).is_ok() { self.steam_input_properties.loading = Some(rx); }
+    }
+
+    fn project_game_input(&mut self, app: AppId, value: u8) {
+        let library = self.games.get(&app).map_or(0, |s| s.controller);
+        let client = client::app_controller(app);
+        self.steam_input_legacy.remember(app,library,client,value,self.games.contains_key(&app));
+        self.settings_mut(app).controller = value;
+        if client != value { client::set_app_controller(app,value); }
+    }
+
+    pub(super) fn poll_game_input_load(&mut self, state: &client::State) {
+        if let Some(slot) = self.steam_input_properties.pending.as_ref()
+            && self.egui.as_ref().is_some_and(|ctx| ctx.cumulative_frame_nr() > slot.last_frame.saturating_add(2))
+        {
+            // A staged file has no effect until its own sheet finishes it.
+            self.steam_input_properties.pending = None;
+        }
+        let Some(rx) = &self.steam_input_properties.loading else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(std::io::Error::other("controller policy load interrupted")),
+            Ok(result) => result,
+        };
+        self.steam_input_properties.loading = None;
+        if self.account != Some(state.steam_id) || client::family::viewer(state) != self.account
+            || self.steam_input_properties.scope != Some((state.steam_id,state.launch_epoch)) { return; }
+        if let Ok(records) = result {
+            for (&id, record) in &records { self.project_game_input(id,record.mode); }
+            self.steam_input_properties.records = Some(records);
+        } // Unreadable is not missing: retain legacy values and block writes.
+        if let Some(ctx) = &self.egui { ctx.request_repaint(); }
+    }
+
+    pub(crate) fn observe_game_input(&mut self, state: &client::State, owner: model::SteamId, app: AppId, visit: u64) -> bool {
+        let scope = Some((owner,state.launch_epoch));
+        if self.account == Some(owner) && client::family::viewer(state) == Some(owner)
+            && state.launch_epoch != 0 && self.steam_input_properties.scope == scope
+            && self.steam_input_properties.loading.is_none() && self.steam_input_properties.records.is_none()
+            && self.steam_input_properties.retry_visit != Some(visit)
+        {
+            self.bind_game_input(scope);
+            self.steam_input_properties.retry_visit = Some(visit);
+        }
+        self.game_input_ready(state,owner,app)
+    }
+
+    pub(crate) fn game_input_ready(&self, state: &client::State, owner: model::SteamId, app: AppId) -> bool {
+        app != 0 && client::family::viewer(state) == Some(owner) && self.account == Some(owner)
+            && state.launch_epoch != 0
+            && self.steam_input_properties.scope == Some((owner,state.launch_epoch))
+            && self.steam_input_properties.records.as_ref().is_some_and(|map|
+                map.get(&app).is_none_or(|r| r.mode == client::app_controller(app)))
+    }
+
+    pub(crate) fn mask_game_input_mirror(&self, cfg: &mut client::ControllerSettings) {
+        self.steam_input_legacy.mask_client(cfg);
+    }
+
+    pub(crate) fn stage_game_input(&mut self, state: &client::State, owner: model::SteamId, app: AppId,
+        old: u8, mode: u8, revision: u64, frame: u64) -> Option<u64> {
+        if mode > 2 || old == mode || !self.game_input_ready(state,owner,app)
+            || client::app_controller(app) != old || client::preferences_revision() != revision {
+            return None;
+        }
+        let data = &mut self.steam_input_properties;
+        if data.pending.as_ref().is_some_and(|p| frame <= p.last_frame.saturating_add(1)) {
+            return None;
+        }
+        let before = data.records.as_ref()?.get(&app).copied();
+        let root = data.root()?;
+        let serial = data.serial.checked_add(1)?;
+        let (tx,rx) = std::sync::mpsc::channel();
+        let repaint = self.egui.clone();
+        std::thread::Builder::new().name("per-game-input-stage".into()).spawn(move || {
+            let _ = tx.send(crate::app::SteamInputStage::prepare(&root,owner,app,before,mode));
+            if let Some(ctx) = repaint { ctx.request_repaint(); }
+        }).ok()?;
+        data.serial = serial;
+        data.pending = Some(InputWrite { token:serial,app,old,mode,revision,last_frame:frame,rx });
+        Some(serial)
+    }
+
+    /// None: still staging. Only one tiny per-app file is committed here; no
+    /// settings collection, registry or Library is serialized on the paint path.
+    pub(crate) fn finish_game_input(&mut self, state: &client::State, owner: model::SteamId, app: AppId,
+        token: u64, frame: u64) -> Option<bool> {
+        let Some(ticket) = self.steam_input_properties.pending.as_ref() else { return Some(false); };
+        if ticket.token != token { return Some(false); }
+        if ticket.app != app || !self.game_input_ready(state,owner,app) {
+            self.steam_input_properties.pending = None;
+            return Some(false);
+        }
+        let Some(p) = &mut self.steam_input_properties.pending else { return Some(false); };
+        if client::preferences_revision() != p.revision || client::app_controller(app) != p.old
+            || frame > p.last_frame.saturating_add(1) { self.steam_input_properties.pending = None; return Some(false); }
+        p.last_frame = frame;
+        let mode = p.mode;
+        let revision = p.revision;
+        let stage = match p.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(_) => None,
+            Ok(result) => result.ok(),
+        };
+        self.steam_input_properties.pending = None;
+        let Some(record) = stage.and_then(|stage| stage.finish().ok()) else { return Some(false); };
+        if record.mode != mode || client::preferences_revision() != revision { return Some(false); }
+        self.project_game_input(app,mode);
+        self.steam_input_properties.records.as_mut()?.insert(app,record);
+        Some(true)
+    }
+}
+
+#[test]
+fn m34f_steam_input_staged_token_rejects_reentry_wrong_game_login_and_stale_frame() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(),std::fs::Permissions::from_mode(0o700)).unwrap(); }
+    let owner = 391_u64;
+    let app = 4_194_963_201_u32;
+    let mut state = client::State::default();
+    state.steam_id = owner;
+    state.account = "synthetic".into();
+    state.phase = client::state::Phase::LoggedIn;
+    state.launch_epoch = 4;
+    let mut lib = Library::default();
+    lib.account = Some(owner);
+    lib.steam_input_properties.scope = Some((owner,4));
+    lib.steam_input_properties.root = Some(root.path().to_path_buf());
+    lib.steam_input_properties.records = Some(Default::default());
+    let old = client::app_controller(app);
+    let desired = if old == 1 { 0 } else { 1 };
+    let rev = client::preferences_revision();
+    // Finish background staging without applying it. The same production
+    // stage is returned through the receiver after changing the live scope.
+    let await_stage = |lib: &mut Library| {
+        let pending = lib.steam_input_properties.pending.as_mut().unwrap();
+        let stage = pending.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        let (tx,rx) = std::sync::mpsc::channel();
+        assert!(tx.send(Ok(stage)).is_ok());
+        pending.rx = rx;
+    };
+    let token = lib.stage_game_input(&state,owner,app,old,desired,rev,10).unwrap();
+    assert!(lib.stage_game_input(&state,owner,app,old,desired,rev,10).is_none());
+    assert_eq!(client::app_controller(app),old);
+    await_stage(&mut lib);
+    assert_eq!(lib.finish_game_input(&state,owner,app+1,token,11),Some(false));
+    assert_eq!(lib.finish_game_input(&state,owner,app,token,11),Some(false));
+    let token = lib.stage_game_input(&state,owner,app,old,desired,rev,12).unwrap();
+    await_stage(&mut lib);
+    state.launch_epoch = 5;
+    assert_eq!(lib.finish_game_input(&state,owner,app,token,12),Some(false));
+    state.launch_epoch = 4;
+    let token = lib.stage_game_input(&state,owner,app,old,desired,rev,16).unwrap();
+    await_stage(&mut lib);
+    assert_eq!(lib.finish_game_input(&state,owner,app,token,18),Some(false));
+    assert!(crate::app::load_steam_input_records(root.path(),owner).unwrap().is_empty());
+    assert_eq!(client::app_controller(app),old);
+
+    // A newly corrupted target rejects the actual pending edit even while
+    // the two runtime tables still agree. No inverse write or overwrite.
+    let token = lib.stage_game_input(&state,owner,app,old,desired,rev,20).unwrap();
+    await_stage(&mut lib);
+    let target = root.path().join(format!("steam-input-v1-{owner}")).join(format!("{app}.json"));
+    std::fs::write(&target,b"broken fixture").unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&target,std::fs::Permissions::from_mode(0o600)).unwrap(); }
+    assert_eq!(lib.finish_game_input(&state,owner,app,token,21),Some(false));
+    assert_eq!(client::app_controller(app),old);
+    assert_eq!(client::controller_settings().app_overrides.get(&app).copied().unwrap_or(0),old);
+    assert_eq!(std::fs::read(target).unwrap(),b"broken fixture");
+}
+
+#[test]
+fn m34f_steam_input_library_cold_projection_and_account_retirement() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(),std::fs::Permissions::from_mode(0o700)).unwrap(); }
+    let owner = 394_u64;
+    let app = 4_194_963_211_u32;
+    let old = client::app_controller(app);
+    struct Restore(AppId,u8);
+    impl Drop for Restore { fn drop(&mut self) { client::set_app_controller(self.0,self.1); } }
+    let _restore = Restore(app,old);
+    let desired = if old == 1 { 0 } else { 1 };
+    let verified = crate::app::SteamInputStage::prepare(root.path(),owner,app,None,desired).unwrap().finish().unwrap();
+    let mut state = client::State::default();
+    state.steam_id = owner;
+    state.launch_epoch = 7;
+    state.phase = client::state::Phase::LoggedIn;
+    state.account = "synthetic".into();
+    let mut lib = Library::default();
+    lib.account = Some(owner);
+    lib.steam_input_properties.root = Some(root.path().to_path_buf());
+    lib.bind_game_input(Some((owner,7)));
+    let rx = lib.steam_input_properties.loading.take().unwrap();
+    let disk = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(disk.get(&app),Some(&verified));
+    let (tx,rx) = std::sync::mpsc::channel();
+    tx.send(Ok(disk)).unwrap();
+    lib.steam_input_properties.loading = Some(rx);
+    lib.poll_game_input_load(&state);
+    assert_eq!(lib.games[&app].controller,desired);
+    assert_eq!(client::app_controller(app),desired);
+    let mut mirror = client::controller_settings();
+    lib.mask_game_input_mirror(&mut mirror);
+    assert_eq!(mirror.app_overrides.get(&app).copied().unwrap_or(0),old);
+    lib.bind_game_input(None);
+    assert_eq!(client::app_controller(app),old);
+    assert!(!lib.games.contains_key(&app),"retiring a readback must not leak a synthetic AppID into another account");
+    assert!(crate::app::load_steam_input_records(root.path(),owner+1).unwrap().is_empty());
+}
+
 const TABS: [(PropTab, &str); 10] = [
     (PropTab::General, "General"),
     (PropTab::Updates, "Updates"),
@@ -2409,17 +2682,33 @@ impl Library {
         }
     }
 
-    pub(crate) fn set_game_controller(&mut self, app: AppId, choice: u8) {
-        self.settings_mut(app).controller = choice;
-        client::set_app_controller(app, choice);
+    pub(crate) fn set_game_controller(&mut self, app: AppId, choice: u8) -> bool {
+        if app == 0 || choice > 2 { return false; }
+        let old = client::app_controller(app);
+        if old == choice { return true; }
+        if let Some((owner,_)) = self.steam_input_properties.scope {
+            let Some(records) = &self.steam_input_properties.records else { return false; };
+            if self.account != Some(owner) || records.get(&app).is_some_and(|r| r.mode != old) { return false; }
+            let Some(root) = self.steam_input_properties.root() else { return false; };
+            let Some(receipt) = crate::app::SteamInputStage::prepare(&root,owner,app,records.get(&app).copied(),choice)
+                .and_then(|stage| stage.finish()).ok() else { return false; };
+            self.project_game_input(app,receipt.mode);
+            self.steam_input_properties.records.as_mut().unwrap().insert(app,receipt);
+        } else {
+            // Keep the pre-existing classic, non-account projection outside the native flow.
+            self.settings_mut(app).controller = choice;
+            client::set_app_controller(app, choice);
+        }
+        true
     }
 
     fn tab_controller(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId) {
         let mut choice = self.settings_mut(app).controller;
         section(ui, t, t!("Steam Input"), t!("Override controller handling for this game."), |ui| {
             for (v, l) in [(0u8, t!("Use the default settings")), (1, t!("Enable Steam Input")), (2, t!("Disable Steam Input"))] {
-                if w::radio_value(ui, t, &mut choice, v, l).changed() {
-                    self.set_game_controller(app, choice);
+                if w::radio_value(ui, t, &mut choice, v, l).changed()
+                    && !self.set_game_controller(app, choice) {
+                    ctx.toast(t!("Could not save controller settings."));
                 }
             }
             ui.add_space(6.0);

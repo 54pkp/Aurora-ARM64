@@ -9,7 +9,12 @@
         && property_preference_epoch(properties_owner, f.app.state.steam_id, f.app.state.launch_epoch).is_some();
     let preferences_revision = client::preferences_revision();
     let settings = policy_access.then(client::controller_settings);
-    let input_review = settings.as_ref()
+    let saved_policy_ready = policy_access && properties_owner.is_some_and(|owner| {
+        with_library(f.app,f.actions,|lib,cx| {
+            lib.observe_game_input(cx.state,owner,id,bp.page_focus_epoch)
+        }) == Some(true)
+    });
+    let input_review = settings.as_ref().filter(|_| saved_policy_ready)
         .and_then(|config| verified_steam_input_review(id, config, preferences_revision));
     let override_mode = input_review.map(|review| review.mode);
     let policy = PropertyInputPolicy::from_raw(override_mode);
