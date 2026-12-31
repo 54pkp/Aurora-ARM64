@@ -611,7 +611,7 @@ fn w52_m27y_status_thread_controls_respect_min_hit_target_and_inactive_guard() {
 // Kept beside the shared production row painter; Detail's test supplies its
 // actual private gesture admission, not a synthetic "always accepts" closure.
 #[cfg(test)]
-pub(super) fn replay_bounded_comment_stream(
+pub(in crate::bigpicture::steam_ui) fn replay_bounded_comment_stream(
     mut admit: impl FnMut(&Ui, Id, u64, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) {
     use crate::bigpicture::focus::Dir;
