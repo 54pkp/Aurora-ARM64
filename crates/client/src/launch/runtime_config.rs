@@ -2932,28 +2932,25 @@ fn tool_rank(t: &DiscoveredTool, prefer_arm64: bool) -> (bool, u8, u32) {
     (arch_match, u8::from(version > 0), version)
 }
 
-fn pick_auto_tool<'a>(
+/// The source of a default choice; a caller may have additional local evidence
+/// to validate before presenting the registration as usable.
+pub enum AutomaticCompatTool<'a> {
+    SteamMapping(&'a DiscoveredTool),
+    RankedFallback(&'a DiscoveredTool),
+}
+
+/// Resolve Steam's advisory mapping, then rank eligible registrations from the
+/// same complete observation. This is only a decision over evidence already
+/// collected; it does not inspect or authorize a launch on its own.
+pub fn resolve_automatic_compat_tool<'a>(
     tools: &'a [DiscoveredTool],
-    global_proton: Option<&str>,
     steam_default: Option<&str>,
     prefer_arm64: bool,
-) -> Result<&'a DiscoveredTool, String> {
-    if let Some(global) = global_proton.map(str::trim).filter(|s| !s.is_empty()) {
-        return named_compat_tool_eligibility(tools, global, prefer_arm64).map_err(|_| {
-            if let Some(clean) = sanitize_tool_name(Some(global)).filter(|n| !is_reserved_tool_name(n)) {
-                format!(
-                    "The Proton version '{clean}' selected in Settings is unavailable. Check Settings or choose a version for this game."
-                )
-            } else {
-                "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
-                    .to_owned()
-            }
-        });
-    }
+) -> Option<AutomaticCompatTool<'a>> {
     if let Some(mapped) = steam_default.map(str::trim).filter(|s| !s.is_empty())
         && let Ok(found) = named_compat_tool_eligibility(tools, mapped, prefer_arm64)
     {
-        return Ok(found);
+        return Some(AutomaticCompatTool::SteamMapping(found));
     }
     let tie_key = |t: &DiscoveredTool| (t.name.to_ascii_lowercase(), t.display.to_ascii_lowercase());
     let mut best: Option<&DiscoveredTool> = None;
@@ -2976,10 +2973,34 @@ fn pick_auto_tool<'a>(
             best = Some(tool);
         }
     }
-    best.ok_or_else(|| {
-        "No compatible Proton installation was found. Check the library drive and installed tools."
-            .to_owned()
-    })
+    best.map(AutomaticCompatTool::RankedFallback)
+}
+
+fn pick_auto_tool<'a>(
+    tools: &'a [DiscoveredTool],
+    global_proton: Option<&str>,
+    steam_default: Option<&str>,
+    prefer_arm64: bool,
+) -> Result<&'a DiscoveredTool, String> {
+    if let Some(global) = global_proton.map(str::trim).filter(|s| !s.is_empty()) {
+        return named_compat_tool_eligibility(tools, global, prefer_arm64).map_err(|_| {
+            if let Some(clean) = sanitize_tool_name(Some(global)).filter(|n| !is_reserved_tool_name(n)) {
+                format!(
+                    "The Proton version '{clean}' selected in Settings is unavailable. Check Settings or choose a version for this game."
+                )
+            } else {
+                "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
+                    .to_owned()
+            }
+        });
+    }
+    match resolve_automatic_compat_tool(tools, steam_default, prefer_arm64) {
+        Some(AutomaticCompatTool::SteamMapping(tool) | AutomaticCompatTool::RankedFallback(tool)) => Ok(tool),
+        None => Err(
+            "No compatible Proton installation was found. Check the library drive and installed tools."
+                .to_owned(),
+        ),
+    }
 }
 
 #[test]
