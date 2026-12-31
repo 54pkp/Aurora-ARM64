@@ -5709,12 +5709,12 @@ fn w53_m30w_steam_dispatch_reviewed_move_clears_focus_return_key_and_pauses_pres
         );
         assert!(!trailing.activated, "residual press must not activate a trailing row");
     });
+    textures.finish(&mut out);
     assert_eq!(
         out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
         std::time::Duration::ZERO,
         "SteamGameMode dispatch must request immediate repaint"
     );
-    textures.finish(&mut out);
 
     // Aurora skin: retains bp-manage-fav focus while still clearing move_return_key and press.
     let key = move_return_key(&ctx);

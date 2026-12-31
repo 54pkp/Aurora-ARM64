@@ -2835,12 +2835,12 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
             let trailing = bp.focus.item(ui, trailing_id, trailing_rect, screen, Place::Page);
             assert!(!trailing.activated, "trailing row must not fire after Stop row vanishes");
         });
+        textures.finish(&mut out);
         assert_eq!(
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
             std::time::Duration::ZERO,
             "vanished Stop row focus release must request repaint"
         );
-        textures.finish(&mut out);
 
         // Focus on an unrelated row must remain untouched.
         bp.focus.current = Some(trailing_id);
