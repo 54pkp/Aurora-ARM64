@@ -1918,9 +1918,15 @@ struct ButtonExitSource {
     address: Arc<ProbeAddress>,
     back: u16,
     release: BackRelease,
+    last_observed_at: Instant,
 }
 
 impl ButtonExitSource {
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        let age = now.checked_duration_since(self.last_observed_at)?;
+        Some(details::MAX_SAMPLE_AGE.saturating_sub(age))
+    }
+
     fn observe(&mut self, pads: &[DetectedController], now: Instant,
                generation: &impl Fn(&str) -> Option<u32>) -> bool {
         if self.release == BackRelease::Disconnected { return false; }
@@ -1936,10 +1942,13 @@ impl ButtonExitSource {
                     || current.zip(previous).is_some_and(|(a, b)| a != b)
                 {
                     BackRelease::Disconnected
-                } else if current == previous && addressable(pads, pad)
-                    && pad.live.raw_buttons & self.back == 0
-                {
-                    BackRelease::Observed(now)
+                } else if current == previous && addressable(pads, pad) {
+                    self.last_observed_at = now;
+                    if pad.live.raw_buttons & self.back == 0 {
+                        BackRelease::Observed(now)
+                    } else {
+                        BackRelease::Pending
+                    }
                 } else {
                     // A missing identity witness or a chord is not a release.
                     BackRelease::Pending
@@ -1986,6 +1995,11 @@ struct View {
     wizard_visit: Option<super::controller_wizard::WizardVisit>,
     wizard_input_observed_at: Option<Instant>,
     wizard_input_revision: u64,
+    // The explicit intent is tied to one expired accepted-source observation,
+    // never to a synthetic release or a future lapse of a resumed source.
+    gyro_exit_explicit_at: Option<Instant>,
+    gyro_exit_escape_down: bool,
+    gyro_exit_retired_generation: Option<u32>,
     // The ordinary button test owns a separate observation lifetime. It may
     // not borrow the gyro wizard's capture clock or a retired device's presses.
     button_input_observed_at: Option<Instant>,
@@ -2128,6 +2142,39 @@ impl View {
         let age = now.checked_duration_since(self.wizard_input_observed_at?)?;
         let remaining = details::MAX_SAMPLE_AGE.checked_sub(age)?;
         (!self.disconnected && self.live.is_some() && !remaining.is_zero()).then_some(remaining)
+    }
+
+    fn gyro_exit_wait_source(&self) -> Option<&ButtonExitSource> {
+        if self.host != Some(TestOrigin::WizardGyro) || !self.exit || self.retired
+            || self.disconnected || self.wizard_visit.is_none() || self.bound.is_none()
+            || self.live.is_none() {
+            return None;
+        }
+        self.button_exit_source.as_ref().filter(|source| source.release != BackRelease::Disconnected)
+    }
+
+    fn gyro_exit_recovery_at(&self, now: Instant) -> Option<Instant> {
+        let source = self.gyro_exit_wait_source()?;
+        let fresh_selected_back = self.wizard_input_remaining(now).is_some()
+            && self.live.as_ref().is_some_and(|live| live.raw_buttons & source.back != 0);
+        (source.remaining(now)?.is_zero() && !source.release.is_current(now)
+            && !fresh_selected_back).then_some(source.last_observed_at)
+    }
+
+    fn request_gyro_exit_recovery(&mut self, presented: &Self, at: Instant, now: Instant) -> bool {
+        // Paint may have been overtaken by a publication. Revalidate the
+        // exact visit, selected controller, source, and picture under lock.
+        if self.gyro_exit_recovery_at(now) != Some(at)
+            || self.wizard_visit != presented.wizard_visit
+            || self.wizard_input_revision != presented.wizard_input_revision
+            || !self.bound.as_ref().zip(presented.bound.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            || !self.button_exit_source.as_ref().zip(presented.button_exit_source.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a.address, &b.address)) {
+            return false;
+        }
+        self.gyro_exit_explicit_at = Some(at);
+        true
     }
 
     fn clear_wizard_input_feedback(&mut self) {
@@ -2476,7 +2523,7 @@ impl View {
                     // paint and resume baseline discard its stale hold.
                     if (button_test || self.host == Some(TestOrigin::WizardGyro)) && !self.exit {
                         self.button_exit_source = Some(ButtonExitSource {
-                            address, back, release: BackRelease::Pending,
+                            address, back, release: BackRelease::Pending, last_observed_at: now,
                         });
                     }
                     self.exit = true;
@@ -2484,8 +2531,15 @@ impl View {
             }
             _ => self.held = None,
         }
+        let gyro_wizard = self.host == Some(TestOrigin::WizardGyro);
         let release_changed = inventory && self.button_exit_source.as_mut()
-            .is_some_and(|source| source.observe(pads, now, &generation));
+            .is_some_and(|source| {
+                let expired = source.remaining(now).is_some_and(|remaining| remaining.is_zero());
+                let at = source.last_observed_at;
+                let changed = source.observe(pads, now, &generation);
+                changed || (expired && source.last_observed_at != at
+                    && gyro_wizard)
+            });
         // Only the selected Back or the accepted exit can fence selected
         // controls. A press/release on that source between paints must
         // still restart the quiet interval.
@@ -2662,19 +2716,28 @@ impl Test {
         // Only explicit Back may ignore an expired ordinary-input picture.
         // This is a quiet-window decision, not a synthesized pad release.
         let explicit_gyro_return = gyro_wizard && !latest.exit;
-        let back_held = !(explicit_gyro_return && !fresh_wizard_input)
-            && (latest.live.as_ref().is_some_and(|live| live.raw_buttons & back != 0)
-                || (!lost && gyro_wizard && latest.held.is_some()));
+        let explicit_recovery = latest.gyro_exit_explicit_at.is_some()
+            && latest.gyro_exit_explicit_at == latest.gyro_exit_recovery_at(now);
+        if !explicit_recovery { latest.gyro_exit_explicit_at = None; }
+        let selected_back = latest.live.as_ref().is_some_and(|live| live.raw_buttons & back != 0);
+        let back_held = !(explicit_recovery || explicit_gyro_return && !fresh_wizard_input)
+            && (selected_back || (!lost && gyro_wizard && latest.held.is_some()));
         // A pad-triggered exit keeps its exact source even when the selected
         // controller is silent or another controller reports neutral.
-        let release_observed = lost || !latest.exit || if gyro_wizard {
+        let release_observed = lost || !latest.exit || explicit_recovery || if gyro_wizard {
             latest.button_exit_source.as_ref().is_some_and(|source| source.release.is_current(now))
         } else {
             latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some())
                 || (latest.host.is_some_and(TestOrigin::pins_instance) && fresh_wizard_input)
         };
         let ready = self.quiet(now, input_clear && !back_held && release_observed);
-        if ready { latest.retire_calibration(); }
+        if ready {
+            if explicit_recovery {
+                latest.gyro_exit_retired_generation = latest.button_exit_source.as_ref()
+                    .and_then(|source| source.address.generation).filter(|generation| *generation != 0);
+            }
+            latest.retire_calibration();
+        }
         (ready, lost, now)
     }
 
@@ -3475,10 +3538,14 @@ impl BigPicture {
     pub(in crate::bigpicture) fn finish_input_test_boundary(&mut self, ctx: &Context) -> bool {
         let Some(test) = self.settings.input_test.as_ref() else { return false; };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let source = if test.read_only && test.pad.backend == "SDL3" {
-            test.shared.lock().unwrap_or_else(|e| e.into_inner()).generation
-                .filter(|g| *g != 0)
-        } else { None };
+        let source = {
+            let view = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if test.read_only && test.pad.backend == "SDL3" {
+                view.generation.filter(|g| *g != 0)
+            } else {
+                view.gyro_exit_retired_generation
+            }
+        };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let source = { let _ = test; None };
         // The shared observer lock is no longer held before retiring the
@@ -3576,6 +3643,12 @@ fn input_test_at_with_clock(
         finish_input_test(bp, ui);
         return true;
     }
+    let gyro_recovery_at = view.gyro_exit_recovery_at(observation_now)
+        .filter(|at| view.gyro_exit_explicit_at != Some(*at));
+    if let Some(remaining) = view.gyro_exit_wait_source()
+        .and_then(|source| source.remaining(observation_now)).filter(|remaining| !remaining.is_zero()) {
+        ui.ctx().request_repaint_after(remaining);
+    }
     if matches!(view.host, Some(TestOrigin::WizardObserve | TestOrigin::WizardGyro)) && !view.disconnected {
         if let Some(remaining) = view.wizard_input_remaining(observation_now) {
             ui.ctx().request_repaint_after(remaining);
@@ -3628,6 +3701,25 @@ fn input_test_at_with_clock(
         test.gyro_calibrator=GyroCalibrator::with_prior_bias(test.gyro_scope.is_some(),actual_bias);
     }
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
+    let fresh_escape = if view.host == Some(TestOrigin::WizardGyro) {
+        // Launcher keyboard routing may already have consumed the processed
+        // event. Use the original key edges, including any earlier held Esc.
+        let (down, edge) = ui.input(|input| {
+            let mut down = view.gyro_exit_escape_down;
+            let mut edge = false;
+            for event in &input.raw.events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed, repeat, modifiers, .. } = event {
+                    edge |= *pressed && !down && !*repeat && modifiers.is_none();
+                    down = *pressed;
+                }
+            }
+            (input.keys_down.contains(&egui::Key::Escape), edge)
+        });
+        if down != view.gyro_exit_escape_down {
+            test.shared.lock().unwrap_or_else(|e| e.into_inner()).gyro_exit_escape_down = down;
+        }
+        gyro_recovery_at.is_some() && ui.is_enabled() && back_key && edge
+    } else { false };
     if back_key && view.button_test_root() {
         test.shared.lock().unwrap_or_else(|e| e.into_inner()).button_exit_explicit = true;
     }
@@ -3674,6 +3766,7 @@ fn input_test_at_with_clock(
 
     let actions = display::TestControls {
         gyro: gyro_ui,
+        gyro_recovery_at,
         can_probe,
         probe_count: view.probe_count,
         probe_interval_ms: view.probe_interval_ms,
@@ -3718,9 +3811,14 @@ fn input_test_at_with_clock(
             ui.ctx().request_repaint();
         }
     }
-    if clicked {
+    if clicked || fresh_escape {
         let mut latest = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         if view.button_test_root() { latest.button_exit_explicit = true; }
+        if let Some(at) = gyro_recovery_at
+            && latest.request_gyro_exit_recovery(&view, at, observation_clock()) {
+            test.quiet_since = None;
+            ui.ctx().request_repaint();
+        }
         latest.retire_probe();
         test.leaving = true;
     }
@@ -4987,6 +5085,154 @@ mod selection_tests {
     }
 
     #[test]
+    fn w53_gyro_accepted_back_can_be_overridden_only_by_fresh_explicit_action() {
+        use super::super::{ActiveSkin, apply_live_skin_with_path, ControllerPanel,
+            navigate_controller_panel, open_controller_panel};
+        let tick = Duration::from_millis(1);
+        // Include a secondary physical source, a same-source hold, and a
+        // returning physical source that invalidates the first explicit action.
+        for (touch, selected_source, resume, occluded, scale) in [
+            (false, true, false, false, 1.0_f32),
+            (true, false, false, false, 1.5),
+            (false, false, true, false, 1.0),
+            (false, false, false, true, 1.0),
+        ] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            assert!(open_controller_panel(&mut bp, ControllerPanel::WIZARD));
+            assert!(navigate_controller_panel(&mut bp, true));
+            assert!(navigate_controller_panel(&mut bp, true));
+
+            let mut selected = detected("w53-recovery-selected", "Synthetic gyro", "SDL3", 0);
+            selected.has_gyro = true;
+            let mut other = detected("w53-recovery-secondary", "Synthetic other", "SDL3", 0);
+            let mut test = example();
+            test.pad = Device::from(&selected);
+            let pad = test.pad.clone();
+            let mut request = TestRequest::for_pad(&selected, TestOrigin::WizardGyro, None);
+            request.bind_wizard_visit(&bp, &ctx);
+            let visit = request.wizard_visit.unwrap();
+            let reader = Arc::new(Mutex::new(View {
+                host: Some(TestOrigin::WizardGyro), wizard_visit: Some(visit),
+                transport: Some(selected.connection), ..View::default()
+            }));
+            let publish = |selected: &DetectedController, other: &DetectedController, at| {
+                reader.lock().unwrap().ingest_pads_with_generation(&pad,
+                    &[selected.clone(), other.clone()], false, at,
+                    |id| (id == other.id.as_str()).then_some(22));
+            };
+            let start = Instant::now();
+            let down = start + tick;
+            let held = down + HOLD;
+            publish(&selected, &other, start);
+            if selected_source { selected.live.raw_buttons = 0x2000; }
+            else { other.live.raw_buttons = 0x2000; }
+            for at in [down, down + HOLD / 2, held] { publish(&selected, &other, at); }
+            {
+                let current = reader.lock().unwrap();
+                assert!(current.exit);
+                assert!(current.button_exit_source.as_ref().unwrap().release == BackRelease::Pending);
+            }
+            test.shared = reader.clone();
+            bp.settings.input_test = Some(test);
+
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO,
+                egui::vec2(1920.0 / scale, 1080.0 / scale));
+            let mut render = |bp: &mut BigPicture, at, events: Vec<egui::Event>, physical_a| {
+                let mut drew = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let mut presses: Vec<_> = crate::bigpicture::input::keyboard(ui.ctx(), false)
+                        .into_iter().map(|press| (press, true)).collect();
+                    if physical_a { presses.push((Press::A, false)); }
+                    drew = input_test_at_with_clock(bp, ui, &Theme::default(), scale,
+                        &presses, false, at, || at);
+                });
+                textures.finish(&mut out);
+                assert!(drew);
+            };
+            let key = |pressed, repeat| egui::Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed, repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(&mut bp, held, vec![], false);
+            let point = ctx.read_response(Id::unique("close-controller-test")).unwrap().rect.center();
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let old_down = if touch { pointer(true) } else { key(true, false) };
+            render(&mut bp, held + tick, vec![old_down], false);
+            assert!(reader.lock().unwrap().gyro_exit_explicit_at.is_none());
+
+            let stale = held + details::MAX_SAMPLE_AGE;
+            let old_up = if touch { pointer(false) } else { key(false, false) };
+            render(&mut bp, stale, if touch { vec![] } else { vec![key(true, true)] }, false);
+            render(&mut bp, stale + tick, vec![old_up], true);
+            render(&mut bp, stale + QUIET + tick, vec![], false);
+            assert!(bp.settings.input_test.is_some());
+            assert!(reader.lock().unwrap().gyro_exit_explicit_at.is_none());
+
+            let action = stale + QUIET + tick * 2;
+            if occluded {
+                bp.launch_dialog = true;
+                render(&mut bp, action, vec![key(true, false)], false);
+                let current = reader.lock().unwrap();
+                assert!(bp.settings.input_test.is_none());
+                assert!(current.gyro_exit_explicit_at.is_none());
+                assert!(current.gyro_exit_retired_generation.is_none());
+                continue;
+            }
+            {
+                let mut current = reader.lock().unwrap();
+                let mut own_draw = current.clone();
+                own_draw.wizard_visit = None;
+                assert!(!current.request_gyro_exit_recovery(&own_draw, held, action));
+            }
+            if touch {
+                render(&mut bp, action, vec![egui::Event::PointerMoved(point), pointer(true)], false);
+                render(&mut bp, action + tick, vec![pointer(false)], false);
+            } else {
+                render(&mut bp, action, vec![key(true, false)], false);
+                render(&mut bp, action + tick, vec![key(false, false)], false);
+            }
+            assert_eq!(reader.lock().unwrap().gyro_exit_explicit_at, Some(held));
+
+            let mut clear = action + tick * 2;
+            if resume {
+                publish(&selected, &other, clear);
+                render(&mut bp, clear, vec![], false);
+                assert!(reader.lock().unwrap().gyro_exit_explicit_at.is_none());
+                let second_stale = clear + details::MAX_SAMPLE_AGE;
+                render(&mut bp, second_stale + QUIET, vec![], false);
+                assert!(bp.settings.input_test.is_some());
+                render(&mut bp, second_stale + QUIET + tick, vec![key(true, false)], false);
+                render(&mut bp, second_stale + QUIET + tick * 2, vec![key(false, false)], false);
+                clear = second_stale + QUIET + tick * 3;
+            }
+            // A late old controller action drains inside the overlay and must
+            // restart quiet, never click the parent wizard.
+            render(&mut bp, clear, vec![], true);
+            render(&mut bp, clear + tick, vec![], false);
+            render(&mut bp, clear + QUIET, vec![], false);
+            assert!(bp.settings.input_test.is_some());
+            render(&mut bp, clear + QUIET + tick, vec![], false);
+            assert!(bp.settings.input_test.is_none() && !bp.focus.take_press());
+            assert_eq!(TestRequest::current_wizard_visit(&bp, &ctx), Some(visit));
+            let retired = reader.lock().unwrap();
+            assert!(retired.retired && !retired.disconnected);
+            assert!(retired.button_exit_source.as_ref().unwrap().release == BackRelease::Pending);
+            assert_eq!(retired.gyro_exit_retired_generation, (!selected_source).then_some(22));
+            assert!(!retired.motion_capture.started() && retired.gyro_scope.is_none());
+        }
+    }
+
+    #[test]
     fn w52_imu_cancel_waits_for_live_back_release_or_confirmed_loss() {
         let now = Instant::now();
         let pad = detected("synthetic-imu-quiet", "Pad", "SDL3", 0);
@@ -5124,7 +5370,7 @@ mod selection_tests {
             button_exit_source: Some(ButtonExitSource {
                 address: Arc::new(ProbeAddress { pad: chosen.clone(), transport: pad.connection,
                     generation: Some(7) }),
-                back: 0x2000, release: BackRelease::Observed(now),
+                back: 0x2000, release: BackRelease::Observed(now), last_observed_at: now,
             }),
             ..View::default()
         };
