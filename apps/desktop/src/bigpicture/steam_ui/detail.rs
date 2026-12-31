@@ -3781,11 +3781,13 @@ fn detail_secondary_painted(ctx: &egui::Context, id: Id) -> bool {
         receipt.frame == Some(frame) && receipt.visible.is_some()))
 }
 
-/// The canonical action row and Game Info Features advertise Select only
+/// The canonical action row and scoped Game Info controls advertise Select only
 /// while the matching action has a complete current paint receipt.
 pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app: AppId) -> Option<bool> {
     let Some(id) = bp.focus.current else { return Some(false); };
-    if GameInfoFeature::ALL.into_iter().any(|route| route.focus_id(app) == id) {
+    if id == Id::unique(("bp-steam-detail-info-compat", app))
+        || GameInfoFeature::ALL.into_iter().any(|route| route.focus_id(app) == id)
+    {
         return Some(bp.page() == Page::Game(app) && bp.steam_detail_tab == DetailTab::GameInfo
             && ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() == 0
             && !ctx.will_discard() && bp.focus.reader_visible_focus(ctx) == Some(id)
@@ -9289,6 +9291,17 @@ fn draw_game_info_tab(
     let (summary_h,summary_badges)=paint_game_info_summary(ui,area,clip,model,s);
     y+=summary_h;
 
+    // A paint of the departed or covered body cannot publish a logical row
+    // to the live Focus. Even a disabled UI can otherwise request restoration
+    // of an old opener. Keep the stock layout and still observe None below
+    // so the last visible and pressed gesture witnesses are retired.
+    let body_scope = game_info_feature_paint_scope(ui, tab_scope);
+    let mut passive_focus = body_scope.is_none().then(|| {
+        let mut focus = super::super::focus::Focus::default();
+        focus.pause_frame();
+        focus
+    });
+
     // Compatibility section (STRICTLY hidden on Soundtracks).
     if !model.is_soundtrack {
         paint_detail_friends_heading(
@@ -9307,20 +9320,22 @@ fn draw_game_info_tab(
         let id = Id::unique(("bp-steam-detail-info-compat", model.app_id));
         let controller = detail_secondary_controller(bp, id);
         let navigated = bp.focus.last_dir.is_some();
-        let hit = bp.focus.item(
+        let hit = passive_focus.as_mut().unwrap_or(&mut bp.focus).item(
             ui,
             id,
             compat_rect,
             clip,
             super::super::focus::Place::Page,
         );
-        let activated = body_detail_hit(bp, ui, id, tab_scope, DetailSecondaryAction::Compatibility,
+        let activated = body_detail_hit(bp, ui, id, body_scope, DetailSecondaryAction::Compatibility,
             compat_rect, clip, &hit, true, controller, navigated);
-        if hit.focused {
-            bp.focus.hide_ring();
-        }
-        if let Some(resp) = hit.response {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if body_scope.is_some() {
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
+            if let Some(resp) = hit.response {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
         }
         if compat_rect.intersects(clip) {
             let p = ui.painter().with_clip_rect(clip.intersect(compat_rect));
@@ -9444,16 +9459,6 @@ fn draw_game_info_tab(
     );
     y += header_h + header_gap;
 
-    // A paint of the departed or covered body cannot publish a logical row
-    // to the live Focus. Even a disabled UI can otherwise request restoration
-    // of an old opener. Keep the stock layout and still observe None below
-    // so the last visible and pressed gesture witnesses are retired.
-    let feature_scope = game_info_feature_paint_scope(ui, tab_scope);
-    let mut passive_focus = feature_scope.is_none().then(|| {
-        let mut focus = super::super::focus::Focus::default();
-        focus.pause_frame();
-        focus
-    });
     let mut focused_feature = None;
     for (route,label) in [(GameInfoFeature::Store,t!("Store Page")),
         (GameInfoFeature::Support,t!("Support")),(GameInfoFeature::Properties,t!("Properties"))] {
@@ -9472,7 +9477,7 @@ fn draw_game_info_tab(
         let navigated=bp.focus.last_dir.is_some();
         let (rect, hit) = detail_wrapped_action_row(passive_focus.as_mut().unwrap_or(&mut bp.focus),
             ui, id, r, clip, label, t!("Open"), s);
-        let scope=feature_scope.map(|tab|tab.with((route,ui.ctx().pixels_per_point().to_bits())));
+        let scope=body_scope.map(|tab|tab.with((route,ui.ctx().pixels_per_point().to_bits())));
         if body_detail_hit(bp,ui,id,scope,DetailSecondaryAction::GameInfoFeature(route),
             rect,clip,&hit,true,controller,navigated) && action.is_none()
             && let Some(scope)=scope
@@ -17328,6 +17333,159 @@ mod tests {
             assert_eq!(fresh.4, Some(GameDetailAction::OpenInfoFeature(route)));
             assert!(fresh.5, "the first qualified fresh edge mints its new exact receipt");
         }
+    }
+
+    #[test]
+    fn w53_m37b_compatibility_retired_body_never_registers_or_spends_restore() {
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 1600.0));
+        let area = Rect::from_min_size(pos2(40.0, 50.0), vec2(500.0, 1.0));
+        for disabled in [false, true] {
+            for grown in [false, true] {
+                for held in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut bp = Box::new(BigPicture::default());
+                    let mut short = sample_game_model(DetailTab::GameInfo);
+                    short.app_id = 4_000_037;
+                    short.game_info_summary = None;
+                    let mut long = short.clone();
+                    long.game_info_summary = Some(DetailGameInfoSummary {
+                        description: "Synthetic description with changing line lengths. ".repeat(130),
+                        cover: String::new(),
+                    });
+                    let id = Id::unique(("bp-steam-detail-info-compat", short.app_id));
+                    bp.open(Page::Game(short.app_id), 1.0);
+                    bp.steam_detail_tab = DetailTab::GameInfo;
+                    bp.focus.current = Some(id);
+                    let mut step = |bp: &mut BigPicture, model: &GameDetailModel, paint_area, clip, scope,
+                                    disable_ui, press, events: Vec<Event>| {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, events, ..Default::default()
+                        }, |ui| {
+                            if disable_ui { ui.disable(); }
+                            bp.recording_fresh_a = press;
+                            bp.focus.begin(ui, None, press);
+                            let before = bp.focus.moved;
+                            let (_, action) = draw_game_info_tab(bp, ui, paint_area, clip, model,
+                                1.0, false, scope, None);
+                            result = Some((before, bp.focus.moved, bp.focus.exists(id),
+                                bp.focus.focused().map(|(r, _)| r),
+                                bp.focus.reader_visible_focus(ui.ctx()),
+                                action_row_footer_select(bp, ui.ctx(), model.app_id),
+                                action, detail_secondary_painted(ui.ctx(), id)));
+                        });
+                        textures.finish(&mut out);
+                        let focused_fill = out.shapes.iter().any(|s|
+                            matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
+                        (result.expect("actual compatibility body painted"), focused_fill)
+                    };
+                    let scope = Some(Id::new("m37b-compat-current-visit"));
+                    let (live, focus_fill) = step(&mut bp, &short, area, screen, scope, false, false, vec![]);
+                    assert!(live.2 && live.4 == Some(id) && live.5 == Some(true) && live.7);
+                    assert!(focus_fill && live.6.is_none());
+                    let row = live.3.unwrap();
+                    let short_clip = Rect::from_min_max(screen.min,
+                        pos2(screen.right(), row.bottom() + 1.0));
+                    let point = row.center();
+                    let contact = |pressed| vec![
+                        Event::PointerMoved(point),
+                        Event::PointerButton { pos: point, button: PointerButton::Primary,
+                            pressed, modifiers: Modifiers::NONE },
+                        Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                            pos: point, phase: if pressed { egui::TouchPhase::Start } else {
+                                egui::TouchPhase::End }, force: None },
+                    ];
+                    if held {
+                        assert!(step(&mut bp, &short, area, screen, scope, false, false, contact(true)).0.6.is_none());
+                    }
+                    // Saved geometry belongs to a real previous compatibility opener.
+                    bp.focus.pause_frame();
+                    let retired_model = if grown { &long } else { &short };
+                    let (retired, painted_focus) = step(&mut bp, retired_model, area,
+                        if grown { short_clip } else { screen }, None,
+                        disabled, !held, if held { contact(false) } else { vec![] });
+                    assert_eq!(retired, (false, false, false, None, None, Some(false), None, false),
+                        "retired body disabled={disabled} grown={grown} held={held}");
+                    assert!(!painted_focus, "no highlighted old compatibility card");
+                    assert_eq!(bp.focus.current, Some(id), "passive old paint preserves logical opener");
+                    assert_eq!(bp.page(), Page::Game(short.app_id));
+
+                    let (first, _) = step(&mut bp, &short, area, screen, scope, false, true,
+                        vec![Event::PointerGone]);
+                    assert!(first.2 && first.6.is_none(), "no stale first edge after retirement");
+                    let (neutral, _) = step(&mut bp, &short, area, screen, scope, false, false, vec![]);
+                    assert!(neutral.2 && neutral.5 == Some(true) && neutral.6.is_none());
+                    let (clipped, _) = step(&mut bp, &long, area, short_clip, scope, false, true, vec![]);
+                    assert!(clipped.2 && clipped.3.is_some_and(|r| !short_clip.contains_rect(r)));
+                    assert!(clipped.1 && clipped.5 == Some(false) && clipped.6.is_none() && !clipped.7);
+                    // Translate the same long body to expose the actual registered
+                    // rect, as the page scroller does after a moved-focus reveal.
+                    // Neither the visit nor Compatibility metadata is replaced.
+                    let shifted = area.translate(vec2(0.0,
+                        short_clip.center().y - clipped.3.unwrap().center().y));
+                    let (reveal, _) = step(&mut bp, &long, shifted, short_clip, scope, false, true, vec![]);
+                    assert!(reveal.2 && reveal.3.is_some_and(|r| short_clip.contains_rect(r))
+                        && reveal.5 == Some(true) && reveal.6.is_none(),
+                        "edge of clipped row never transfers to newly revealed geometry");
+                    step(&mut bp, &long, shifted, short_clip, scope, false, false, vec![]);
+                    assert_eq!(step(&mut bp, &long, shifted, short_clip, scope, false, true, vec![]).0.6,
+                        Some(GameDetailAction::OpenCompatibilityDetails));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m37b_real_tab_transition_retires_compatibility_before_old_body_paint() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = Box::new(BigPicture::default());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1600.0));
+        let view = screen.shrink(40.0);
+        let mut model = sample_game_model(DetailTab::GameInfo);
+        model.app_id = 4_000_038;
+        model.game_info_summary = None;
+        let id = Id::unique(("bp-steam-detail-info-compat", model.app_id));
+        bp.open(Page::Game(model.app_id), 1.0);
+        bp.steam_detail_tab = DetailTab::GameInfo;
+        bp.focus.current = Some(id);
+        let scope = Id::new("m37b-compat-real-tab-transition");
+        let mut frame = |bp: &mut BigPicture, rb, press| {
+            let mut sample = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                let (_, action, _, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: false,
+                    standard_text_scale: false, steam_art: None, store_shots: vec![],
+                    social: None, share: None, family: None,
+                    primary_scope: Some(synthetic_detail_operation_scope(scope, true)),
+                    secondary_scope: Some(scope),
+                }, &model, None, None, None, None, DetailNavView {
+                    tab_scope: Some(scope), interactive: true, ..Default::default()
+                }, None);
+                sample = Some((action, bp.focus.exists(id), detail_secondary_painted(ui.ctx(), id),
+                    action_row_footer_select(bp, ui.ctx(), model.app_id)));
+            });
+            textures.finish(&mut out);
+            sample.expect("actual tab/body paint")
+        };
+        assert_eq!(frame(&mut bp, false, false), (None, true, true, Some(true)));
+        let retired = frame(&mut bp, true, true);
+        // Real shoulder selection retires old body, not the fixture bypass.
+        assert_eq!(retired.0, Some(GameDetailAction::SelectTab(DetailTab::Activity)));
+        assert!(!retired.1 && !retired.2);
+        assert_ne!(retired.3, Some(true), "no old Compatibility Select");
     }
 
     #[test]
