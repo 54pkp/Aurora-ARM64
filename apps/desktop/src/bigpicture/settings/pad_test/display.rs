@@ -101,6 +101,7 @@ fn w39_calibration_notice_does_not_mistake_rejected_candidate_for_success() {
 #[derive(Clone, Copy)]
 pub(super) struct TestControls {
     pub(super) gyro: Option<GyroCalUi>,
+    pub(super) gyro_recovery_at: Option<std::time::Instant>,
     pub(super) can_probe: bool,
     pub(super) probe_count: u32,
     pub(super) probe_interval_ms: Option<u128>,
@@ -1085,12 +1086,23 @@ fn draw(
         d.center(640., 703., 1180., &format!("{sequence}: {}", receipt.label()), dim_col, 17.);
     }
     let button = if swap { "A" } else { "B" };
-    let label = if leaving {
-        t!("Returning…").to_string()
+    let recovery = controls.and_then(|actions| actions.gyro_recovery_at);
+    let close_clicked = if let Some(at) = recovery {
+        // Returning was disabled. Its old contact cannot activate the newly
+        // offered Back target, nor can one from a different recovery window.
+        let recovery_button = Canvas {
+            touch_scope: d.touch_scope.with(("gyro-exit-recovery", at, view.wizard_input_revision)),
+            ..d
+        };
+        recovery_button.action(ui, "close-controller-test", 2, t!("Back"), true)
     } else {
-        t!("Hold {button} to return", button = button)
+        let label = if leaving {
+            t!("Returning…").to_string()
+        } else {
+            t!("Hold {button} to return", button = button)
+        };
+        d.action(ui, "close-controller-test", 2, &label, !leaving)
     };
-    let close_clicked = d.action(ui, "close-controller-test", 2, &label, !leaving);
     ((close_clicked, calibrate_clicked, rumble_clicked), picked)
 }
 
@@ -1116,6 +1128,7 @@ mod tests {
         let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }),
             ..Default::default() };
         let controls = TestControls {
+            gyro_recovery_at: None,
             gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0, failure: None,
                 bias: GyroBias::default(), can_calibrate: true }),
             can_probe: true, probe_count: 2, probe_interval_ms: Some(600), receipt: super::super::ProbeReceipt::Unverified,
@@ -1151,6 +1164,7 @@ mod tests {
             vendor:1,product:2,has_gyro:true};
         let view=View {live:Some(LiveInput {has_motion:true,..Default::default()}),..Default::default()};
         let mut controls=TestControls {
+            gyro_recovery_at: None,
             gyro:Some(GyroCalUi {state:CalibrationState::Idle,progress:0.,failure:None,
                 bias:GyroBias {calibrated:true,offset_deg_s:[0.1,0.2,0.3]},can_calibrate:true}),
             can_probe:false,probe_count:0,probe_interval_ms:None,receipt:super::super::ProbeReceipt::NoEndpoint,
@@ -1197,6 +1211,7 @@ mod tests {
             ..Default::default()
         };
         let controls = TestControls {
+            gyro_recovery_at: None,
             gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
                 failure: None, bias: GyroBias::default(), can_calibrate: true }),
             can_probe: false, probe_count: 0, probe_interval_ms: None,
@@ -1311,6 +1326,7 @@ mod tests {
         let next = Device { id: "fixture-B".into(), ..initial.clone() };
         let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }), ..Default::default() };
         let controls = TestControls {
+            gyro_recovery_at: None,
             gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0, failure: None,
                 bias: GyroBias::default(), can_calibrate: true }),
             can_probe: false, probe_count: 0, probe_interval_ms: None,
@@ -1874,6 +1890,7 @@ mod tests {
         // A prior tester may have observed a pulse. A read-only visit must
         // not present that receipt or register its disabled-looking action.
         let controls = TestControls {
+            gyro_recovery_at: None,
             gyro: None,
             can_probe: false,
             probe_count: 2,
