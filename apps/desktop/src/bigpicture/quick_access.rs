@@ -9903,6 +9903,9 @@ fn show_with_geometry(
                         rows.focus.suppress_drawer_pointer();
                         rows.active = false;
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let game_audio_gesture_allowed = child_pan_owner.is_some()
+                        && !(pan_blocked || wheel_in_body || input.stick != 0.0);
                     let navigate = steam_quick_settings_rows(
                         &mut rows,
                         bp,
@@ -9919,7 +9922,7 @@ fn show_with_geometry(
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         audio_ready,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        child_pan_owner.is_some() && !(pan_blocked || wheel_in_body || input.stick != 0.0),
+                        game_audio_gesture_allowed,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.qam_output,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
