@@ -659,6 +659,43 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+impl Store {
+    /// Install one synthetic provider reply without starting real transport.
+    /// Preserve the real cursor history and stamp transitions between replies.
+    pub(crate) fn fixture_seed_native_shelf_cursor(
+        &mut self, ctx: &Ctx, kind: NativeShelf, visit: u64, next_start: Option<u32>,
+    ) -> Option<NativeShelfStamp> {
+        let scope = self.native_shelf_scope(ctx)?;
+        if self.native_shelf.as_ref().is_none_or(|read|
+            read.scope != scope || read.kind != kind || read.visit != visit
+        ) {
+            self.native_shelf = Some(NativeShelfRead::new(scope, kind, visit));
+        }
+        let read = self.native_shelf.as_mut()?;
+        if next_start.is_some_and(|next| next <= read.start()) {
+            return None;
+        }
+        use std::sync::{Arc, Mutex};
+        let result = Arc::new(Mutex::new(Load::Ready(Arc::new((
+            Vec::new(), PageRest { total: None, next_start },
+        )))));
+        let abort = self.rt.spawn(std::future::pending::<()>()).abort_handle();
+        self.native_shelf_request_sequence = self.native_shelf_request_sequence.wrapping_add(1).max(1);
+        read.retire_worker();
+        read.request = self.native_shelf_request_sequence;
+        read.slot = Some((result, abort));
+        Some(read.stamp())
+    }
+
+    pub(crate) fn fixture_native_shelf_cursor_state(&self) -> Option<(usize, u32, u64, u64)> {
+        // Current page, provider offset, live request (zero after a transition),
+        // and total requests in this fixture including injected ready replies.
+        let read = self.native_shelf.as_ref()?;
+        Some((read.page, read.start(), read.request, self.native_shelf_request_sequence))
+    }
+}
+
 pub(super) fn section_query(id: &str) -> Option<(&'static str, Filters)> {
     let (title, sort) = match id {
         "top_sellers" => ("Top Sellers", Sort::TopSellers),
