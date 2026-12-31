@@ -161,6 +161,15 @@ fn profile_list_read_allowed<T>(current: Option<&Result<T, String>>, retry: bool
     }
 }
 
+type ReviewRetryScope = (SteamId, u64, SteamId, u32);
+
+#[derive(Clone, Copy)]
+struct ProfileReviewRetry {
+    // Viewer, login epoch, subject and page; never store response data here.
+    scope: ReviewRetryScope,
+    interrupted: bool,
+}
+
 #[derive(Default)]
 pub struct Profile {
     surface: Option<ProfileSurface>,
@@ -186,6 +195,8 @@ pub struct Profile {
     /// Reviews page shown (1-based), and the review pages and group lists asked for.
     review_page: u32,
     lists_requested: HashSet<(SteamId, Section, u32)>,
+    review_retry: Option<ProfileReviewRetry>,
+    review_retry_input_epoch: u64,
     /// The card collection shown: game and foil set.
     cards: (model::AppId, bool),
     cards_requested: HashSet<ProfileCardRead>,
@@ -229,9 +240,35 @@ impl Profile {
         }
     }
 
+    fn review_retry_for(&mut self, scope: ReviewRetryScope) -> Option<ProfileReviewRetry> {
+        if self.review_retry.is_some_and(|retry| retry.scope != scope) {
+            self.retire_review_retry();
+        }
+        self.review_retry
+    }
+
+    fn retire_review_retry(&mut self) {
+        self.review_retry = None;
+        self.review_retry_input_epoch = self.review_retry_input_epoch.wrapping_add(1);
+    }
+
+    fn interrupt_review_retry(&mut self) {
+        if let Some(retry) = &mut self.review_retry {
+            retry.interrupted = true;
+        }
+        // A press from the previous connection cannot activate a new Retry.
+        self.review_retry_input_epoch = self.review_retry_input_epoch.wrapping_add(1);
+    }
+
     fn bind_surface(&mut self, surface: ProfileSurface) -> bool {
         if self.surface == Some(surface) { return false; }
         self.retire_badge_return();
+        if self.review_retry.is_some_and(|retry| {
+            let (viewer, epoch, subject, _) = retry.scope;
+            surface.viewer != Some(viewer) || surface.epoch != epoch || surface.subject != subject
+        }) {
+            self.retire_review_retry();
+        }
         self.surface = Some(surface);
         self.surface_generation = self.surface_generation.wrapping_add(1);
         self.list_return = None;
@@ -380,6 +417,7 @@ impl Extension for Profile {
                 owner: self.owner,
                 edit_epoch: self.edit_epoch.wrapping_add(1),
                 alias_menu_epoch: self.alias_menu_epoch.wrapping_add(1),
+                review_retry_input_epoch: self.review_retry_input_epoch.wrapping_add(1),
                 surface_generation: self.surface_generation.wrapping_add(1),
                 flags: self.flags.clone(),
                 ..Default::default()
@@ -400,6 +438,11 @@ impl Extension for Profile {
             self.badges_requested.clear();
             self.comments_requested.clear();
             self.lists_requested.retain(|(_, section, _)| !matches!(section, Section::Groups | Section::Reviews));
+            if matches!(event, client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
+                self.interrupt_review_retry();
+            } else {
+                self.retire_review_retry();
+            }
         }
         if self.page_reads.bind(ctx.state) {
             if let client::Event::ProfilePage { steam_id, .. } = event {
@@ -456,6 +499,7 @@ impl Extension for Profile {
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         // Modal consent belongs to the profile route that opened it.
         self.retire_alias_menu();
+        self.retire_review_retry();
         let previous_subject = self.viewing;
         let previous_section = self.section;
         let previous_cards = self.cards;
