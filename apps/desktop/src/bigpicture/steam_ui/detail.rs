@@ -8205,7 +8205,8 @@ fn draw_your_stuff_tab(
             && ui.input(|i| i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down()
                 && !i.pointer.any_pressed() && !i.pointer.any_released()));
         let read_scope = navigation.achievement_scope
-            .filter(|(_, online)| *online)
+            .filter(|(scope, online)| *online && scope.app == model.app_id
+                && scope.visit == bp.page_focus_epoch && scope.tab == DetailTab::YourStuff)
             .and_then(|(scope, _)| navigation.tab_scope.map(|visit| (scope, visit)));
         let complete_public_list = read_scope.is_some()
             && achievement.is_some_and(|view| view.read == AchievementRead::Ready
@@ -17435,14 +17436,44 @@ mod tests {
                 assert!((sc.pos - before - 12.0).abs() < 0.1);
                 assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_none());
 
-                // Scope retirement and covered paints never carry an anchor.
-                frame(&mut bp, &mut sc, &model, scope, false, false, 0.0);
-                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_none());
-                let other_scope = DetailNavScope { epoch: 8, ..scope };
-                let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &model, other_scope, true, false, 0.0);
-                assert_ne!(id, Some(achievement_read_row_id(app, epoch, Some((other_scope, visit)),
-                    moved_index, &model.achievements[moved_index], true, achievement_read_list_generation(&model.achievements)).with(1usize)));
-                assert!(!moved);
+                // Re-establish a fully presented read before every retirement
+                // negative so they cannot pass merely because no anchor existed.
+                for retirement in 0..4 {
+                    let index = 2usize;
+                    let old_id = id_at(&model.achievements, index);
+                    bp.focus.current = Some(old_id);
+                    let (g, r, _, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                    g.unwrap().reveal(&mut sc, old_id, r.unwrap());
+                    sc.pos = sc.target;
+                    frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                    assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_some());
+                    let mut new_model = model.clone();
+                    new_model.achievements.swap(index, index + 1);
+                    let mut changed_scope = scope;
+                    let interactive = retirement != 0;
+                    if retirement == 1 {
+                        changed_scope.language = if chinese { "english" } else { "schinese" };
+                    } else if retirement == 2 {
+                        new_model.app_id += 1;
+                        changed_scope.app = new_model.app_id;
+                    } else if retirement == 3 {
+                        new_model.active_tab = DetailTab::Community;
+                        changed_scope.tab = DetailTab::Community;
+                    }
+                    let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &new_model, changed_scope,
+                        interactive, false, 0.0);
+                    let new_id = achievement_read_row_id(new_model.app_id, epoch,
+                        Some((changed_scope, visit)), index + 1, &new_model.achievements[index + 1],
+                        true, achievement_read_list_generation(&new_model.achievements)).with(1usize);
+                    assert_ne!(id, Some(new_id));
+                    assert!(!moved);
+                    // The re-entry frame may not resurrect the unconsumed prior
+                    // anchor after covered / other-tab / other identity paint.
+                    let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &new_model,
+                        changed_scope, interactive, false, 0.0);
+                    assert_ne!(id, Some(new_id));
+                    assert!(!moved);
+                }
 
                 // A prior unique public item becoming ambiguous at the same
                 // numeric index must not keep the old usable focus ID.
