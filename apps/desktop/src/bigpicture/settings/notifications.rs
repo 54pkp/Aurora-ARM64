@@ -1547,30 +1547,26 @@ fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
     note: &str,
     options: [T; N],
     label_for: fn(T) -> &'static str,
-    value: T,
+    value: Option<T>,
     edit: fn(T) -> notif_rules::PolicyEdit,
     observation: Option<&notif_rules::PolicyObservation>,
 ) -> Row {
-    let selected = options.iter().position(|item| *item == value).unwrap_or(0);
-    let enabled = observation.is_some();
-    let step = match observation.cloned() {
-        Some(receipt) => menu_step(options.map(label_for), Some(selected), move |bp, f, ctx, change| {
-            let target = change.item(&options, value);
-            if target != value {
-                f.actions.extend(apply_live_notif_change(
-                    &mut bp.settings.notif_policy, Some(&receipt), edit(target), ctx,
-                ));
-            }
-        }),
-        // Both directions are disabled and no menu is offered. Legacy/manual
-        // dispatch can still reach StepAct; it must have no write path either.
-        None => step_act(|_, _, _, _| {}),
+    let (Some(receipt), Some(value)) = (observation.cloned(), value) else {
+        // Only display a retained value if this field actually has one.
+        // Even legacy/manual step dispatch must have no write path.
+        return choice(key, label, t!("Notifications unavailable"),
+            value.map_or(t!("Unavailable"), label_for).into(), true, true, step_act(|_, _, _, _| {}));
     };
-    choice(
-        key, label, if enabled { note } else { t!("Notifications unavailable") },
-        label_for(value).to_owned(), !enabled || selected == 0,
-        !enabled || selected + 1 == N, step,
-    )
+    let selected = options.iter().position(|item| *item == value).unwrap_or(0);
+    let step = menu_step(options.map(label_for), Some(selected), move |bp, f, ctx, change| {
+        let target = change.item(&options, value);
+        if target != value {
+            f.actions.extend(apply_live_notif_change(
+                &mut bp.settings.notif_policy, Some(&receipt), edit(target), ctx,
+            ));
+        }
+    });
+    choice(key, label, note, label_for(value).into(), selected == 0, selected + 1 == N, step)
 }
 
 fn master_sound_note(available: bool) -> &'static str {
@@ -1603,14 +1599,15 @@ fn persisted_notif_rows(
         persisted_notif_choice(
             "notif-popup-schedule", t!("Show routine pop-ups..."),
             t!("Choose when to permit routine notifications. Save confirmations and independent safety alerts are separate."),
-            PopupSchedule::ALL, popup_schedule_label, policy.popup_schedule(),
+            // Fail-closed presentation forces quiet; only the read receipt knows the saved schedule.
+            PopupSchedule::ALL, popup_schedule_label, observation.map(|receipt| receipt.policy.popup_schedule()),
             notif_rules::PolicyEdit::Schedule, observation,
         ),
         toggle_enabled("notif-master-sound", t!("Play notification toast sounds"), note, sound, enabled, sound_action),
         persisted_notif_choice(
             "notif-toast-corner", t!("Notification corner"),
             t!("Choose which screen corner displays Game Mode notification toasts."),
-            TOAST_CORNERS, toast_corner_label, policy.corner, notif_rules::PolicyEdit::Corner, observation,
+            TOAST_CORNERS, toast_corner_label, Some(policy.corner), notif_rules::PolicyEdit::Corner, observation,
         ),
     ]
 }
@@ -4712,23 +4709,24 @@ mod notif_persist_tests {
             play_popup_sounds: true,
             ..Default::default()
         };
-        policy.set_popup_schedule(PopupSchedule::OutsideGames);
-        for visible in [policy.clone(), policy.protected_presentation()] {
-            let unavailable = t!("Notifications unavailable");
-            let [schedule, sound, corner] = persisted_notif_rows(&visible, None);
-            assert!(matches!(schedule, Row::Choice { key, value, note,
-                at_start: true, at_end: true, step, .. }
-                if key == "notif-popup-schedule" && value == popup_schedule_label(visible.popup_schedule())
-                && note == unavailable && step.menu.is_none()));
-            assert!(matches!(sound, Row::Toggle { key, note, on: true, enabled: false, .. }
-                if key == "notif-master-sound" && note == unavailable));
-            assert!(matches!(corner, Row::Choice { key, value, note,
-                at_start: true, at_end: true, step, .. }
-                if key == "notif-toast-corner" && value == toast_corner_label(visible.corner)
-                && note == unavailable && step.menu.is_none()));
+        for saved in PopupSchedule::ALL {
+            policy.set_popup_schedule(saved);
+            for visible in [policy.clone(), policy.clone().protected_presentation()] {
+                let unavailable = t!("Notifications unavailable");
+                let [schedule, sound, corner] = persisted_notif_rows(&visible, None);
+                assert!(matches!(schedule, Row::Choice { key, value, note,
+                    at_start: true, at_end: true, step, .. }
+                    if key == "notif-popup-schedule" && value == t!("Unavailable")
+                    && note == unavailable && step.menu.is_none()));
+                assert!(matches!(sound, Row::Toggle { key, note, on: true, enabled: false, .. }
+                    if key == "notif-master-sound" && note == unavailable));
+                assert!(matches!(corner, Row::Choice { key, value, note,
+                    at_start: true, at_end: true, step, .. }
+                    if key == "notif-toast-corner" && value == toast_corner_label(visible.corner)
+                    && note == unavailable && step.menu.is_none()));
+            }
         }
     }
-
 
     #[test]
     fn w36_failed_policy_observation_never_arms_category_changes_or_local_preview() {
@@ -5540,6 +5538,113 @@ mod w53_m29k_notify_policy_tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn w53_schedule_row_reads_the_saved_value_after_qam_fault_and_recovery() {
+        with_isolated_notif_host(|ctx, app| {
+            let root = client::store::preview_root().expect("disposable preview profile");
+            assert_eq!(client::store::config_dir_for_read().as_path(), root);
+            assert_eq!(client::store::config_dir().as_path(), root);
+            let path = root.join(NOTIF_RULES_FILENAME);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(ctx);
+            bp.open_settings_at(NOTIFICATIONS, 1.0);
+            let bottom = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-open-inbox"));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut now = 1.0;
+            for (lang, width, scale, saved) in [
+                (i18n::Lang::English, 960.0, 1.0, PopupSchedule::Always),
+                (i18n::Lang::SimplifiedChinese, 854.0, 1.3, PopupSchedule::OutsideGames),
+                (i18n::Lang::English, 640.0, 1.5, PopupSchedule::Never),
+            ] {
+                crate::builtin::with_language(lang, || {
+                    let mut pref = notif_rules::NotificationPolicy::default();
+                    pref.corner = notif_rules::ToastCorner::TopRight;
+                    pref.set_popup_schedule(saved);
+                    let bytes = serde_json::to_vec(&pref).unwrap();
+                    let mut flags = AppFlags { toast_messages: true, toast_notifications: true, ..Default::default() };
+                    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0));
+                    let mut old_step: Option<StepAct> = None;
+                    for phase in 0..4 {
+                        if phase == 0 || phase == 3 {
+                            std::fs::write(&path, &bytes).unwrap();
+                            // A reopened section forces a new read without waiting for the cache TTL.
+                            bp.settings.notif_policy_loaded = false;
+                        } else if phase == 2 {
+                            match saved {
+                                PopupSchedule::Always => std::fs::rename(&path, root.join("missing-policy-backup")).unwrap(),
+                                PopupSchedule::OutsideGames => std::fs::write(&path, b"{").unwrap(),
+                                PopupSchedule::Never => {
+                                    std::fs::rename(&path, root.join("unreadable-policy-backup")).unwrap();
+                                    std::fs::create_dir(&path).unwrap();
+                                }
+                            }
+                        }
+                        if phase == 1 {
+                            assert!(SharedNoticeFlag::Quiet.apply(&mut flags, false, false));
+                        }
+                        now += 0.25;
+                        let raw = egui::RawInput { focused: true, time: Some(now), screen_rect: Some(view), ..Default::default() };
+                        let mut output = ctx.run_ui(raw, |ui| {
+                            if phase == 1 {
+                                // One frame away from Notifications; the next entry must not reuse the read.
+                                ui.label("Quick Access");
+                                return;
+                            }
+                            let mut actions = Vec::new();
+                            let mut frame = make_frame(app, &mut actions, view, scale, now);
+                            let rows = notification_rows(&mut bp, &mut frame, ui.ctx(), flags, false);
+                            assert!(rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "notif-open-inbox")));
+                            let (value, lo, hi, step) = rows.into_iter().find_map(|row| match row {
+                                Row::Choice { key, value, at_start, at_end, step, .. } if key == "notif-popup-schedule" =>
+                                    Some((value, at_start, at_end, step)),
+                                _ => None,
+                            }).expect("the same schedule row stays in place");
+                            if phase == 2 {
+                                assert_eq!(value, t!("Unavailable"));
+                                assert!(lo && hi && step.menu.is_none());
+                                assert_eq!(bp.settings.notif_policy.popup_schedule(), PopupSchedule::Never);
+                                assert_eq!(bp.settings.notif_policy.corner, pref.corner);
+                                assert_eq!(bp.focus.current, Some(bottom), "failed read must not move the bottom bookmark");
+                                (step.run)(&mut bp, &mut frame, ui.ctx(), ChoiceChange::Pick(1));
+                                (old_step.take().unwrap().run)(&mut bp, &mut frame, ui.ctx(), ChoiceChange::Pick(0));
+                                assert!(!bp.settings.listed_dropdown.is_open());
+                            } else {
+                                let index = PopupSchedule::ALL.iter().position(|s| *s == saved).unwrap();
+                                assert_eq!(value, popup_schedule_label(saved));
+                                assert_eq!(step.menu.as_ref().unwrap().selected, Some(index));
+                                assert_eq!(bp.settings.notif_policy, pref);
+                                if phase == 0 {
+                                    bp.focus.current = Some(bottom);
+                                    old_step = Some(step);
+                                } else {
+                                    // A menu built for one visit is not a write permit for a replacement visit.
+                                    bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+                                    (step.run)(&mut bp, &mut frame, ui.ctx(), ChoiceChange::Pick((index + 1) % 3));
+                                }
+                            }
+                            ui.label(value);
+                        });
+                        textures.finish(&mut output);
+                        if phase == 2 {
+                            match saved {
+                                PopupSchedule::Always => assert!(!path.exists(), "inherited activation recreated missing file"),
+                                PopupSchedule::OutsideGames => assert_eq!(std::fs::read(&path).unwrap(), b"{"),
+                                PopupSchedule::Never => {
+                                    assert!(path.is_dir());
+                                    std::fs::rename(&path, root.join("retired-directory-fixture")).unwrap();
+                                }
+                            }
+                        } else {
+                            assert_eq!(std::fs::read(&path).unwrap(), bytes, "view or stale input rewrote confirmed bytes");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
