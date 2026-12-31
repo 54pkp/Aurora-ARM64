@@ -169,6 +169,17 @@ fn result_label(event: Event) -> Option<&'static str> {
     }
 }
 
+// Only the Properties body explains a current typed terminal receipt.
+// NotEligible also represents unknown eligibility, and a service code is not UI text.
+fn properties_result_label(event: Event) -> Option<&'static str> {
+    match event {
+        Event::Failed(Error::NotEligible) => Some(t!("Steam did not confirm eligibility for this feedback.")),
+        Event::Failed(Error::Changed) => Some(t!("The recorded opinion changed. Check its current status.")),
+        Event::Failed(Error::Rejected(_)) => Some(t!("Steam declined this feedback. Retry only checks the current status.")),
+        _ => result_label(event),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct RowProof { id: Id, rect: Rect }
 struct Presented { frame: u64, rows: Vec<RowProof> }
@@ -523,7 +534,10 @@ impl DetailVisit {
     fn confirmation(&self) -> Option<String> {
         match self.stage {
             Stage::Confirm(choice) => Some(selected_choice_text(choice)),
-            _ => result_label(self.event).map(str::to_owned),
+            _ => match self.host {
+                Host::Detail => result_label(self.event),
+                Host::Properties => properties_result_label(self.event),
+            }.map(str::to_owned),
         }
     }
     fn draft_label(&self) -> Option<String> {
@@ -1035,7 +1049,7 @@ fn properties_status(online: bool, unverified: bool, event: Event) -> Vec<&'stat
         vec![match event {
             Event::Loading => t!("Loading…"),
             Event::Ready(State { eligible: None, .. }) => t!("Unknown"),
-            _ => result_label(event).unwrap_or(t!("Feedback unavailable.")),
+            _ => properties_result_label(event).unwrap_or(t!("Feedback unavailable.")),
         }]
     }
 }
@@ -1566,6 +1580,85 @@ mod tests {
         visit.block(&mut bp);
         assert!(visit.flow.draft_label().is_none() && visit.flow.review.is_none());
         assert!(visit.flow.controls().is_empty());
+    }
+
+    #[test]
+    fn w53_properties_feedback_terminal_causes_remain_distinct() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let (mut bp, state, mut visit) = property_fixture();
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+
+                let cases = [
+                    (Error::NotEligible, t!("Steam did not confirm eligibility for this feedback."), false),
+                    (Error::Changed, t!("The recorded opinion changed. Check its current status."), true),
+                    (Error::Rejected(98765), t!("Steam declined this feedback. Retry only checks the current status."), true),
+                    (Error::Unavailable, t!("Feedback unavailable."), true),
+                ];
+                for scale in [1.0, 1.42, 1.5] {
+                    for (error, expected, recheck) in cases {
+                        // Inject only the typed receipt: no review proof, actor or SET.
+                        visit.flow.offered = true;
+                        visit.flow.project_event(Event::Failed(error), &ctx);
+                        let painted = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                            bp.focus.begin(ui, None, false);
+                            visit.flow.paint(&mut bp, ui, 42, area, clip, scale, true);
+                        });
+                        assert!(painted.contains(expected));
+                        for (other, other_label, _) in cases {
+                            if other != error { assert!(!painted.contains(other_label)); }
+                        }
+                        assert!(!painted.contains("98765"));
+                        assert_eq!(properties_status(true, false, visit.flow.event), [expected]);
+                        assert_eq!(result_label(visit.flow.event), Some(t!("Feedback unavailable.")),
+                            "Detail keeps its existing copy");
+                        assert_eq!(visit.flow.controls().iter().map(|row| row.2).collect::<Vec<_>>(),
+                            if recheck { vec![Intent::Retry, Intent::Close] } else { vec![Intent::Close] });
+                        assert!(visit.flow.intent.is_none() && visit.flow.apply(&state, Intent::Confirm).is_none());
+                        assert!(visit.flow.recheck(&state, Some(Scope { app: 99, ..visit.flow.scope })).is_none());
+
+                        if recheck {
+                            // Only an explicit check starts a new READ, never reuses consent.
+                            let scope = visit.flow.scope;
+                            drop(visit.flow.recheck(&state, Some(scope)).expect("fresh read-only request"));
+                            assert!(visit.flow.stage == Stage::Rechecking && visit.flow.review.is_none());
+                            assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+                        }
+                    }
+                }
+
+                visit.flow.offered = true;
+                visit.flow.project_event(Event::Failed(Error::NotEligible), &ctx);
+                bp.focus.current = Some(visit.flow.action_row_id(0, Intent::Close));
+                let old_visit = bp.page_focus_epoch;
+                bp.page_focus_epoch += 1;
+                let stale = feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    visit.flow.paint(&mut bp, ui, 42, area, clip, 1.5, true);
+                    paint_properties_readout(&visit, ui, area, clip, 1.5, true, false);
+                });
+                assert!(!stale.contains(t!("Steam did not confirm eligibility for this feedback.")));
+                bp.page_focus_epoch = old_visit;
+
+                visit.flow.project_event(Event::Failed(Error::Unverified), &ctx);
+                let unverified = t!("Steam did not confirm the feedback. Do not submit again without checking.");
+                assert_eq!(visit.flow.confirmation().as_deref(), Some(unverified));
+                assert_eq!(properties_status(false, true, Event::Failed(Error::Rejected(98765))),
+                    [t!("Offline"), unverified]);
+                assert_eq!(visit.flow.controls().first().map(|row| (row.0, row.2)),
+                    Some((t!("Refresh"), Intent::Retry)));
+                feedback_frame(&ctx, &mut textures, vec![], |ui, area, clip| {
+                    bp.focus.begin(ui, None, false);
+                    visit.flow.paint(&mut bp, ui, 42, area, clip, 1.5, true);
+                });
+                bp.properties_compat_feedback = Some(visit);
+                assert!(consume_properties_back(&mut bp));
+                assert_eq!(bp.focus.current, Some(GamePropertiesTab::Feedback.id()));
+                assert!(!consume_properties_back(&mut bp), "next Back belongs to the parent");
+            });
+        }
     }
 
     #[test]
