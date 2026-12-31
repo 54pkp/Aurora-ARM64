@@ -52,8 +52,10 @@ pub struct RewardItem {
     pub available_start: Option<u32>,
     pub available_end: Option<u32>,
     pub window_invalid: bool,
-    /// Its picture (empty if Steam has none).
+    /// First validated image on this definition (large preferred).
     pub image: String,
+    /// A distinct, independently validated small image from this same definition.
+    pub image_fallback: Option<String>,
     /// Verified relative media metadata, mapped only to the fixed Steam CDN.
     pub movie_webm: String,
     pub movie_mp4: String,
@@ -280,8 +282,16 @@ fn page(r: RawResponse) -> RewardPage {
             let window_invalid = start_invalid || end_invalid
                 || available_start.zip(available_end).is_some_and(|(start,end)| start >= end);
             let data = d.community_item_data.unwrap_or_default();
-            let image=reward_media(d.appid,&[data.item_image_large.as_deref(),data.item_image_small.as_deref()],
-                &["jpg","jpeg","png","webp","gif","apng"]);
+            let image_url = |file: Option<&str>| reward_media(d.appid, &[file],
+                &["jpg", "jpeg", "png", "webp", "gif", "apng"]);
+            let large = image_url(data.item_image_large.as_deref());
+            let small = image_url(data.item_image_small.as_deref());
+            let (image, image_fallback) = if large.is_empty() {
+                (small, None)
+            } else {
+                let fallback = (!small.is_empty() && small != large).then_some(small);
+                (large, fallback)
+            };
             let movie_webm=reward_media(d.appid,&[data.item_movie_webm.as_deref(),data.item_movie_webm_small.as_deref()],&["webm"]);
             let movie_mp4=reward_media(d.appid,&[data.item_movie_mp4.as_deref(),data.item_movie_mp4_small.as_deref()],&["mp4"]);
             Some(RewardItem {
@@ -292,7 +302,7 @@ fn page(r: RawResponse) -> RewardPage {
                 name: first_non_empty(&[data.item_title.as_deref(), data.item_name.as_deref(), d.name.as_deref()]),
                 description: data.item_description.as_deref().unwrap_or_default().trim().to_owned(),
                 cost, quote_invalid, available_start, available_end, window_invalid,
-                image,
+                image, image_fallback,
                 movie_webm,
                 movie_mp4,
                 animated: data.animated.unwrap_or(false),
@@ -364,9 +374,31 @@ mod tests {
         assert_eq!((p.total, p.next.as_deref(), p.items.len()), (5, Some("c2"), 4));
         assert_eq!((p.items[0].defid, p.items[0].cost, p.items[0].name.as_str(), p.items[0].description.as_str()), (1, Some(0), "Free Frame", "Nice"));
         assert!(p.items[0].image.ends_with("/440/s.png") && !p.items[0].animated);
+        assert_eq!(p.items[0].image_fallback, None, "valid small is the primary when large is absent");
         assert_eq!((p.items[1].defid, p.items[1].cost, p.items[1].name.as_str(), p.items[1].image.as_str()), (2, Some(2000), "Bundle Name", ""));
         assert_eq!((p.items[2].defid,p.items[2].cost,p.items[2].quote_invalid),(4,None,false));
         assert_eq!((p.items[3].defid,p.items[3].cost,p.items[3].quote_invalid),(5,None,true));
+
+        let raw: Raw = serde_json::from_str(r#"{"response":{"definitions":[
+          {"appid":440,"defid":10,"community_item_class":3,"active":true,"community_item_data":{"item_image_large":"large.gif","item_image_small":"small.png","animated":null}},
+          {"appid":440,"defid":11,"community_item_class":3,"active":true,"community_item_data":{"item_image_large":" dup.png ","item_image_small":"dup.png"}},
+          {"appid":440,"defid":12,"community_item_class":3,"active":true,"community_item_data":{"item_image_large":"large.png","item_image_small":"https://bad.invalid/other.png"}},
+          {"appid":440,"defid":13,"community_item_class":3,"active":true,"community_item_data":{"item_image_large":"../bad.gif","item_image_small":"dir/tiny.webp"}},
+          {"appid":440,"defid":14,"community_item_class":3,"active":true,"community_item_data":{"item_image_large":"clip.mp4","item_image_small":"%2e%2e/wrong.gif","item_movie_mp4":"clip.mp4"}}
+        ]}}"#).unwrap();
+        let rows = page(raw.response).items;
+        assert_eq!(rows.len(), 5);
+        for (row, (id, primary, fallback)) in rows.iter().zip([
+            (10, "large.gif", Some("small.png")), (11, "dup.png", None), (12, "large.png", None),
+            (13, "dir/tiny.webp", None), (14, "", None),
+        ]) {
+            assert_eq!((row.defid, row.app_id, row.class), (id, 440, class::BACKGROUND));
+            let absolute = |leaf: &str| format!("{IMAGES}/440/{leaf}");
+            assert_eq!(row.image, if primary.is_empty() { String::new() } else { absolute(primary) });
+            assert_eq!(row.image_fallback, fallback.map(absolute));
+        }
+        assert!(!rows[0].animated, "an absent wire hint is not affirmative metadata");
+        assert!(rows[4].movie_mp4.ends_with("/440/clip.mp4"));
     }
 
     #[test]

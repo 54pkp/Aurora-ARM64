@@ -1825,41 +1825,63 @@ fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool
     result
 }
 
-/// Like [`paint_cover`], but animated GIFs, WebPs and APNGs play, at most
-/// `max_fps` frames a second and only while `rect` is on screen.
-pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, max_fps: f32) -> bool {
-    // Fully clipped art is handled without a fetch or static fallback.
-    if !ui.is_rect_visible(rect) { return true; }
+enum AnimatedFit {
+    Cover(CornerRadius),
+    Contain(Align2),
+}
+
+// The worker and upload budget can both be pending. A bool cannot distinguish
+// either from a real decode error, so callers choosing another source must use
+// the state from the request that would actually paint this candidate.
+fn paint_animated_state(ui: &Ui, rect: Rect, url: &str, fit: AnimatedFit, max_fps: f32) -> ImageState {
+    if !ui.is_rect_visible(rect) {
+        return ImageState::Loading; // no request or claim of a ready texture
+    }
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
-                paint_cover_texture(ui, rect, texture, radius);
-                return true;
+            match animation_texture(ctx, url, bytes, true, max_fps) {
+                Ok(TexturePoll::Ready { texture }) => {
+                    match fit {
+                        AnimatedFit::Cover(radius) => paint_cover_texture(ui, rect, texture, radius),
+                        AnimatedFit::Contain(align) => paint_contain_texture(ui, rect, texture, align),
+                    }
+                    ImageState::Ready
+                }
+                Ok(TexturePoll::Pending { .. }) => ImageState::Loading,
+                Err(_) => ImageState::Missing,
             }
-            false
         }
-        Ok(BytesPoll::Pending { .. }) => false,
-        _ => paint_cover(ui, rect, url, radius),
+        Ok(BytesPoll::Pending { .. }) => ImageState::Loading,
+        // Ordinary stills and texture-only loaders keep the existing sized
+        // image loader's permanent-failure versus bounded-retry semantics.
+        _ => match fit {
+            AnimatedFit::Cover(radius) => paint_cover_state(ui, rect, url, radius),
+            AnimatedFit::Contain(align) => paint_contain_state(ui, rect, url, align),
+        },
     }
+}
+
+/// Cover/crop, reporting the effective state of this exact image source.
+pub fn paint_cover_animated_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, max_fps: f32) -> ImageState {
+    paint_animated_state(ui, rect, url, AnimatedFit::Cover(radius), max_fps)
+}
+
+/// Contain, reporting the effective state of this exact image source.
+pub fn paint_contain_animated_state(ui: &Ui, rect: Rect, url: &str, align: Align2, max_fps: f32) -> ImageState {
+    paint_animated_state(ui, rect, url, AnimatedFit::Contain(align), max_fps)
+}
+
+/// Like [`paint_cover`], but animated GIFs, WebPs and APNGs play, at most
+/// `max_fps` frames a second and only while `rect` is on screen.
+pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, max_fps: f32) -> bool {
+    // Preserve the bool contract: invisible is handled without a fallback.
+    !ui.is_rect_visible(rect) || paint_cover_animated_state(ui, rect, url, radius, max_fps) == ImageState::Ready
 }
 
 /// Like [`paint_contain`], with animated GIF/WebP/APNG playback while visible.
 pub fn paint_contain_animated(ui: &Ui, rect: Rect, url: &str, align: Align2, max_fps: f32) -> bool {
-    // Fully clipped art is handled without a fetch or static fallback.
-    if !ui.is_rect_visible(rect) { return true; }
-    let ctx = ui.ctx();
-    match ctx.try_load_bytes(url) {
-        Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
-            if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
-                paint_contain_texture(ui, rect, texture, align);
-                return true;
-            }
-            false
-        }
-        Ok(BytesPoll::Pending { .. }) => false,
-        _ => paint_contain(ui, rect, url, align),
-    }
+    !ui.is_rect_visible(rect) || paint_contain_animated_state(ui, rect, url, align, max_fps) == ImageState::Ready
 }
 
 /// A remote picture `width` wide at its own shape (no cropping), at most
@@ -3127,6 +3149,14 @@ mod markup_tests {
         let mut output = ctx.run_ui(Default::default(), |_ui| {});
         textures.finish(&mut output);
         assert!(cache.0.lock().unwrap().entries.is_empty(), "unmount retires in-flight generations");
+        // A worker can have briefly upgraded the old weak mailbox just before
+        // retirement. Once that publication leaves, no later reply may attach.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ticket.strong_count() != 0 {
+            assert!(std::time::Instant::now() < deadline, "retired mailbox kept alive");
+            std::thread::yield_now();
+        }
+        assert!(!super::publish_animation(&ticket, super::Apng::Failed));
         ctx.forget_image(url);
         ctx.include_bytes(url, gif([0, 0, 255, 255]));
         let start = std::time::Instant::now();
@@ -3139,6 +3169,7 @@ mod markup_tests {
                 let state = cache.0.lock().unwrap();
                 if let Some(entry) = state.entries.get(&key) {
                     assert!(!std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.mailbox)));
+                    assert!(!super::publish_animation(&ticket, super::Apng::Failed), "stale worker cannot affect the re-entry");
                     if let super::Apng::Decoded(images, _, true) = &entry.body {
                         assert!(images.iter().all(|image| image.pixels[0] == egui::Color32::BLUE));
                         assert!(!entry.frames.is_empty());
