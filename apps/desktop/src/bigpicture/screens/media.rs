@@ -3546,6 +3546,28 @@ fn steam_shelf_input_fence(fenced: &mut bool, projection_changed: bool, contact_
     block
 }
 
+// An empty shelf has a single Retry button. Its two sources can fail
+// independently; the exact cloud page is part of the displayed action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EmptyShelfRetry {
+    local: bool,
+    cloud_page: Option<String>,
+}
+
+impl EmptyShelfRetry {
+    fn new(local: bool, coverage: CloudGalleryCoverage, page_key: impl FnOnce(u32) -> Option<String>) -> Self {
+        let cloud_page = match coverage {
+            CloudGalleryCoverage::Failed(page) => page_key(page),
+            _ => None,
+        };
+        Self { local, cloud_page }
+    }
+
+    fn requested(&self, activated: bool, allow_cloud: bool) -> (bool, bool) {
+        (activated && self.local, activated && allow_cloud && self.cloud_page.is_some())
+    }
+}
+
 // A newly painted retry is a focus destination, not authority for the
 // previous frame's A or an existing physical contact. Keep its actual slot,
 // source and visit rather than matching a label or an ordinal.
@@ -3602,6 +3624,38 @@ mod m35l_recording_read_contract {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_m36o_empty_retry_preserves_both_failures_and_retires_a_changed_page() {
+        use CloudGalleryCoverage::{Failed, Offline, Pending};
+        let paint = |page, lang| EmptyShelfRetry::new(true, Failed(page), |n| Some(format!("{lang}/{n}")));
+        let both = paint(1, "english");
+        let mut gate = RecordingRetryPaint::default();
+        let mut submit = |action: &EmptyShelfRetry, frame, contact| {
+            let fresh = gate.admits(Some((RecordingRead::Unavailable, action.cloud_page.clone())), frame, contact, false);
+            action.requested(fresh, true)
+        };
+        assert_eq!(submit(&both, 1, false), (false, false));
+        assert_eq!(submit(&both, 2, false), (true, true));
+        assert_eq!(both.requested(true, false), (true, false));
+        let new_page = paint(2, "english");
+        assert_eq!(submit(&new_page, 3, true), (false, false));
+        assert_eq!(submit(&new_page, 4, true), (false, false));
+        assert_eq!(submit(&new_page, 5, false), (false, false));
+        assert_eq!(submit(&new_page, 6, false), (true, true));
+        let new_query = paint(2, "schinese");
+        assert_eq!(submit(&new_query, 7, false), (false, false));
+        assert_eq!(submit(&new_query, 8, false), (true, true));
+        for coverage in [Pending(1), Offline] {
+            let local = EmptyShelfRetry::new(true, coverage, |_| panic!("not a failed page"));
+            assert_eq!(local.requested(true, true), (true, false));
+        }
+        let cloud = EmptyShelfRetry::new(false, Failed(1), |_| Some("english/1".into()));
+        assert_eq!(cloud.requested(true, true), (false, true));
+        assert_eq!(cloud.requested(false, true), (false, false));
+        let unavailable = EmptyShelfRetry::new(false, Failed(1), |_| None);
+        assert_eq!(unavailable.requested(true, true), (false, false));
     }
 
     #[test]
@@ -5981,7 +6035,7 @@ pub(in crate::bigpicture) struct Gallery {
     steam_list_sections: Vec<MediaListBreak>,
     steam_shelf_pointer_fence: bool,
     recording_retry_paint: RecordingRetryPaint<(MediaD01Scope, MediaTab, steam_skin_views::MediaViewMode,
-        RecordingRead, Id, Rect)>,
+        RecordingRead, Id, Rect, Option<String>)>,
     steam_shelf_anchor: Option<(Id, f32)>,
     steam_shelf_focus_anchor: Option<(Id, f32)>,
     steam_shelf_focus_origin: Option<(Id, MediaD01Origin, usize)>,
@@ -11883,7 +11937,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut retry_cloud_requested = false;
     let mut retry_local_requested = false;
     let loading_empty = use_steam_media_loading_grid(same, bp.media.pending.is_some(), bp.media.failed, bp.media.shot_error);
-    let retry_rect = (page_items.is_empty() && !loading_empty && (local_retry || cloud_retry))
+    let empty_retry = if page_items.is_empty() && !loading_empty {
+        EmptyShelfRetry::new(local_retry, cloud_coverage, |page| {
+            cloud_query.as_ref().filter(|_| cloud_retry).map(|query| query.key(page))
+        })
+    } else {
+        EmptyShelfRetry::default()
+    };
+    let retry_rect = (empty_retry.local || empty_retry.cloud_page.is_some())
         .then(|| {
             let size = vec2((260.0 * scale).min(viewport.width()), (48.0 * scale).max(44.0));
             let center = pos2(viewport.center().x,
@@ -11908,7 +11969,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let retry_returning = bp.media.steam_shelf_return.is_some() || bp.media.steam_grid_focus.is_some_and(|(old, _)|
         bp.focus.current == Some(old) && steam_shelf_position(&page_items, old).is_none());
     let contact = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
-    let recording_key = rec_retry_target.map(|(target, rect)| (scope, bp.media.tab, view_mode, rec_read, target, rect));
+    let recording_key = rec_retry_target.map(|(target, rect)| {
+        (scope, bp.media.tab, view_mode, rec_read, target, rect, empty_retry.cloud_page.clone())
+    });
     let stable_retry = bp.media.recording_retry_paint.admits(recording_key, frame, contact, retry_returning);
     let recording_input_ok = stable_retry && (rec_read == RecordingRead::Complete || rec_retry_target.is_some());
     let neutral_focus = rec_retry_target.map_or_else(|| steam_shelf_neutral_focus(retry_rect.is_some()), |(id, _)| id);
@@ -12369,13 +12432,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if let Some(retry_rect) = retry_rect {
             let h=super::super::steam_ui::primitives::sp_button(ui,&mut bp.focus,shot_id,retry_rect,grid_clip,
                 None,t!("Retry"),super::super::steam_ui::primitives::SpButtonKind::Neutral,None,scale);
-            if recording_input_ok && h.activated && !bp.focus.moved {
-                if local_retry { retry_local_requested = true; }
-                if cloud_retry && rec_read == RecordingRead::Complete && requested_tab.is_none()
-                    && !f.x && !f.y && !f.start && f.lt == f.rt {
-                    retry_cloud_requested = true;
-                }
-            }
+            (retry_local_requested, retry_cloud_requested) = empty_retry.requested(
+                recording_input_ok && h.activated && !bp.focus.moved,
+                requested_tab.is_none() && !f.x && !f.y && !f.start && f.lt == f.rt,
+            );
         }
         let local_text = if show_loading_grid {
             Some(t!("Loading…"))
@@ -14846,7 +14906,11 @@ mod tests {
         assert_eq!(query.coverage(&hub).1, CloudGalleryCoverage::Pending(1));
         publish_cloud_page(&mut hub, &query, 1, Err("fixture".into()));
         publish_cloud_page(&mut hub, &unrelated, 1, empty(0));
-        assert_eq!(query.coverage(&hub).1, CloudGalleryCoverage::Failed(1));
+        let failed = query.coverage(&hub).1;
+        assert_eq!(failed, CloudGalleryCoverage::Failed(1));
+        let retry = EmptyShelfRetry::new(true, failed, |page| Some(query.key(page)));
+        assert_eq!(retry.cloud_page, Some(query.key(1)));
+        assert_eq!(retry.requested(true, true), (true, true));
         assert!(query.retry_failed(&mut hub, CloudGalleryCoverage::Failed(1)));
         assert!(!query.retry_failed(&mut hub, CloudGalleryCoverage::Failed(1)));
         assert_eq!(unrelated.coverage(&hub).1, CloudGalleryCoverage::Exhausted { total: 0 });
