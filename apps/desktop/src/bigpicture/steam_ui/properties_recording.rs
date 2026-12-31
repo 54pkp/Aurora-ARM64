@@ -8,7 +8,7 @@
                 recording_policy_option_label, recording_property_hotkey_info,
                 recording_property_recent_shortcut, recording_replay_instruction_with_shortcut,
                 recording_property_input_pass, recording_live_label, recording_save_status,
-                recording_storage_issue,
+                recording_storage_issue, recording_property_idle_backend,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
                 recording_property_replay_retention, RecordingPropertyPickerParent, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
@@ -301,9 +301,9 @@
                 || reentry.as_ref().is_some_and(|save| save.busy);
             // Same nonblocking manager observation supplied cached readiness.
             // Unknown backend state is not an active grant.
-            let backend_unavailable = readback.backend_unavailable.filter(|_| runtime_current && idle);
+            let (backend_unavailable, review_eligible) = recording_property_idle_backend(
+                runtime_current, saving, &ctl, readback.backend_unavailable);
             let source = readback.source.filter(|_| runtime_current && !f.app.recording_private_surface());
-            let review_eligible = idle && !saving && ctl.can_review && backend_unavailable.is_none();
             let runtime_scope = identity.zip(launch).filter(|_| runtime_current).map(|(scope, launch)| {
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
