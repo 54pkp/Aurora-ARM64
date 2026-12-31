@@ -18125,6 +18125,7 @@ mod tests {
                 5 => {
                     assert!(frame(&mut state, scale, 1.3, vec![Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 12.0),
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::NONE,
                     }], idle).is_empty());
                 }
