@@ -46,7 +46,7 @@ struct ShelfMemo {
 }
 
 fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) -> Option<Id> {
-    let key=Id::unique("native-shelf-input-projection");
+    let key=Id::unique(("native-shelf-input-projection",ui.ctx().viewport_id()));
     let removed=bp.focus.current.filter(|id| ui.ctx().data(|d|d.get_temp::<ShelfMemo>(key))
         .is_some_and(|old|next.removed_focused_card(&old.projection,*id)));
     fence_projection_at(bp,ui,key,next);
@@ -799,8 +799,8 @@ mod family_store_nav_tests {
         // Clean pointer press+release on a clamped narrow control (360px @ 2.0x).
         bp.focus.current = None;
         let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
-        let pad = 48.0;
-        let max_w = (360.0 - 2.0 * pad).max(1.0);
+        let pad = 48.0_f32;
+        let max_w = (360.0_f32 - 2.0 * pad).max(1.0);
         let ptr_id = Id::new("narrow-shelf-pointer-retry");
         let click_pt = pos2(pad + 40.0, 20.0 + 72.0);
         for (events, expect_activate) in [
@@ -1270,54 +1270,94 @@ mod tests {
             waiting: None,
         };
 
+        let projection = |cards| ShelfProjection {
+            // Deliberately reuse the stamp: the viewport, not a difference
+            // in the query, must isolate each frame's projection and ticket.
+            stamp: Id::unique("w53-m29rr-shared-projection"),
+            cards,
+            offers: Vec::new(),
+            controls: (false, true, Some("USD"), 2),
+            anchor: pos2(40.0, 40.0),
+            width: 280.0,
+            scale: 1.0,
+            clip,
+        };
+        let mut frame = |viewport_id, paint: &mut dyn FnMut(&mut Ui)| {
+            let mut input = egui::RawInput { viewport_id, screen_rect: Some(clip), ..Default::default() };
+            if viewport_id != root_vp {
+                input.viewports.entry(viewport_id).or_default().parent = Some(root_vp);
+            }
+            let mut out = ctx.run_ui(input, paint);
+            textures.finish(&mut out);
+        };
+
         let mut root_key = None;
-        let mut out = ctx.run_ui(
-            egui::RawInput { viewport_id: root_vp, screen_rect: Some(clip), ..Default::default() },
-            |ui| {
-                bp_root.focus.begin(ui, None, false);
-                open_detail(&mut bp_root, ui.ctx(), 2.0, root_anchor);
-                assert_eq!(bp_root.page(), Page::StoreApp(42));
-                assert_eq!(bp_root.focus.current, Some(root_anchor.opener));
-                let key = return_key(ui.ctx());
-                root_key = Some(key);
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(key)), Some(root_anchor));
-                // Retained return ticket blocks fallback override without nesting Context locks.
-                recover_removed_card(&mut bp_root, ui, Some(root_anchor.opener), fallback);
-                assert_eq!(bp_root.focus.current, Some(root_anchor.opener));
-            },
-        );
-        textures.finish(&mut out);
+        frame(root_vp, &mut |ui| {
+            root_key = Some(return_key(ui.ctx()));
+            bp_root.focus.begin(ui, None, false);
+            let _ = fence_projection(&mut bp_root, ui, projection(vec![root_anchor.opener]));
+            open_detail(&mut bp_root, ui.ctx(), 2.0, root_anchor);
+        });
         let root_key = root_key.expect("root viewport return key");
+        assert_eq!(bp_root.page(), Page::StoreApp(42));
+        // Forward navigation changes the focus domain. The opener belongs
+        // to the remembered shelf, not the newly entered detail.
+        assert_eq!(bp_root.focus.current, None);
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
 
-        let mut out = ctx.run_ui(
-            egui::RawInput { viewport_id: secondary_vp, screen_rect: Some(clip), ..Default::default() },
-            |ui| {
-                bp_secondary.focus.begin(ui, None, false);
-                open_detail(&mut bp_secondary, ui.ctx(), 3.0, secondary_anchor);
-                assert_eq!(bp_secondary.page(), Page::StoreApp(99));
-                let secondary_key = return_key(ui.ctx());
-                assert_ne!(secondary_key, root_key);
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(secondary_key)), Some(secondary_anchor));
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
-                // Clearing secondary viewport does not touch root viewport's return ticket.
-                clear_return(ui.ctx());
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(secondary_key)), None);
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
-                // Once cleared, removed card falls back to the filter control.
-                recover_removed_card(&mut bp_secondary, ui, Some(secondary_anchor.opener), fallback);
-                assert_eq!(bp_secondary.focus.current, Some(fallback));
-            },
-        );
-        textures.finish(&mut out);
+        let mut secondary_key = None;
+        frame(secondary_vp, &mut |ui| {
+            secondary_key = Some(return_key(ui.ctx()));
+            bp_secondary.focus.begin(ui, None, false);
+            let _ = fence_projection(&mut bp_secondary, ui, projection(vec![secondary_anchor.opener]));
+            open_detail(&mut bp_secondary, ui.ctx(), 3.0, secondary_anchor);
+        });
+        let secondary_key = secondary_key.expect("secondary viewport return key");
+        assert_ne!(secondary_key, root_key);
+        assert_eq!(bp_secondary.page(), Page::StoreApp(99));
+        assert_eq!(bp_secondary.focus.current, None);
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(secondary_key)), Some(secondary_anchor));
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
 
-        let mut out = ctx.run_ui(
-            egui::RawInput { viewport_id: root_vp, screen_rect: Some(clip), ..Default::default() },
-            |ui| {
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
-                clear_return(ui.ctx());
-                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), None);
-            },
-        );
-        textures.finish(&mut out);
+        let mut secondary_return = None;
+        frame(secondary_vp, &mut |ui| {
+            bp_secondary.back(4.0);
+            let restored = bp_secondary.focus.current;
+            bp_secondary.focus.begin(ui, None, false);
+            let removed = fence_projection(&mut bp_secondary, ui, projection(Vec::new()));
+            recover_removed_card(&mut bp_secondary, ui, removed, fallback);
+            let retained = bp_secondary.focus.current;
+
+            // Only clearing this viewport lets its filter take focus.
+            clear_return(ui.ctx());
+            recover_removed_card(&mut bp_secondary, ui, removed, fallback);
+            secondary_return = Some((restored, removed, retained));
+        });
+        assert_eq!(bp_secondary.page(), secondary_shelf);
+        assert_eq!(secondary_return, Some((
+            Some(secondary_anchor.opener), Some(secondary_anchor.opener), Some(secondary_anchor.opener)
+        )));
+        assert_eq!(bp_secondary.focus.current, Some(fallback));
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(secondary_key)), None);
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
+        assert_eq!(bp_root.page(), Page::StoreApp(42));
+
+        let mut root_return = None;
+        frame(root_vp, &mut |ui| {
+            bp_root.back(5.0);
+            let restored = bp_root.focus.current;
+            bp_root.focus.begin(ui, None, false);
+            let removed = fence_projection(&mut bp_root, ui, projection(Vec::new()));
+            // The root still detects its own removed card, and its retained
+            // ticket blocks fallback without nesting Context locks.
+            recover_removed_card(&mut bp_root, ui, removed, fallback);
+            root_return = Some((restored, removed, bp_root.focus.current));
+            clear_return(ui.ctx());
+        });
+        assert_eq!(bp_root.page(), root_shelf);
+        assert_eq!(root_return, Some((
+            Some(root_anchor.opener), Some(root_anchor.opener), Some(root_anchor.opener)
+        )));
+        assert_eq!(ctx.data(|d| d.get_temp::<ShelfReturn>(root_key)), None);
     }
 }

@@ -2859,7 +2859,7 @@ mod tests {
             paint(&state, &mut view, false, vec![button(handle, false)]);
             for _ in 0..3 { paint(&state, &mut view, false, vec![]); }
             let saved = *view.reading_anchors.values().next().expect("settled mid-feed row");
-            let peer = state.group_messages[&room][0].from;
+            let peer = state.group_messages.get(&room).expect("synthetic chat room history")[0].from;
             assert!(saved.offset > 100. && saved.row.0 > 100, "{input:?}");
             view.history_prepend = Some(DesktopPrependAnchor { before, previous: None,
                 row: (saved.row.0, saved.row.1, peer), inset: saved.y, requested: std::time::Instant::now() });

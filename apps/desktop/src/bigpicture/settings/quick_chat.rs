@@ -1280,7 +1280,7 @@ mod tests {
     fn w53_private_native_quick_chat(case: QuickChatCase) {
         use QuickChatStep as Step;
         use crate::bigpicture::osk_prefs::OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
-        use crate::bigpicture::steam_skin_switch;
+        use crate::bigpicture::{Tab, steam_skin_switch};
         use egui::{Event,ImeEvent,Key,Modifiers};
         // Reuse the same isolated demo profile scheme as the original
         // actual Settings modal harness. No host owner/preferences IO.

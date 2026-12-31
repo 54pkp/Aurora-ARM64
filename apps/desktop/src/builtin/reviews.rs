@@ -127,6 +127,14 @@ impl ReviewHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingReviewScroll {
+    /// Pull a collapsed long card's top edge back to the scrollport top.
+    Anchor(f32),
+    /// Reset scroll position and inertia after disconnect.
+    Top,
+}
+
 pub struct ReviewWindow {
     pub app: AppId,
     name: String,
@@ -143,6 +151,7 @@ pub struct ReviewWindow {
     visit: Option<ReviewVisit>,
     view_id: u64,
     editor_id: u64,
+    list_id: u64,
     seed: bool,
     waiting: bool,
     own_read: Option<Result<Option<model::UserReview>, String>>,
@@ -152,6 +161,8 @@ pub struct ReviewWindow {
     confirm_delete: bool,
     /// Long reviews unfolded.
     expanded: std::collections::BTreeSet<String>,
+    scroll_offset: f32,
+    pending_scroll: Option<PendingReviewScroll>,
     loaded: bool,
     // The local text belongs to the same app and owner, not to an old ticket.
     reconnecting: bool,
@@ -182,6 +193,7 @@ impl ReviewWindow {
             visit: None,
             view_id: next_editor(),
             editor_id: next_editor(),
+            list_id: next_editor(),
             seed: write && owned,
             waiting: false,
             own_read: None,
@@ -190,6 +202,8 @@ impl ReviewWindow {
             pending: None,
             confirm_delete: false,
             expanded: Default::default(),
+            scroll_offset: 0.0,
+            pending_scroll: None,
             loaded: false,
             reconnecting: false,
             draft_needs_resume: false,
@@ -293,6 +307,7 @@ impl ReviewWindow {
         self.draft_needs_resume = false;
         self.ime_composing = false;
         self.focus_editor = false;
+        self.pending_scroll = None;
         self.editor_id = next_editor();
     }
 
@@ -331,6 +346,7 @@ impl ReviewWindow {
         {
             self.draft_needs_resume = false;
             self.focus_editor = true;
+            self.pending_scroll = None;
         }
     }
 
@@ -338,6 +354,7 @@ impl ReviewWindow {
         self.draft_needs_resume |= self.editing && !self.text.trim().is_empty();
         self.ime_composing = false;
         self.editor_id = next_editor();
+        self.list_id = next_editor();
         self.public = None;
         self.allow_comments = None;
         self.loaded = false;
@@ -345,6 +362,7 @@ impl ReviewWindow {
         self.own_read = None;
         self.history = ReviewHistory::default();
         self.expanded.clear();
+        self.pending_scroll = Some(PendingReviewScroll::Top);
         self.ticket = None;
         self.confirm_delete = false;
         self.pending = None;
@@ -456,14 +474,12 @@ impl ReviewWindow {
                 });
                 if !open { return; }
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("review-list", self.view_id))
-                    .min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-                    self.summary(ui, t, ctx);
+                self.show_review_scroll(ui, Some(height), None, |window, ui| {
+                    window.summary(ui, t, ctx);
                     ui.add_space(10.0);
-                    self.mine(ui, t, ctx, composing);
+                    window.mine(ui, t, ctx, composing);
                     ui.add_space(14.0);
-                    self.list(ui, t, ctx);
+                    window.list(ui, t, ctx);
                 });
             },
         );
@@ -472,6 +488,65 @@ impl ReviewWindow {
         }
         if open { self.delete_dialog(ui, t, ctx); }
         open
+    }
+
+    fn scroll_salt(&self) -> (&'static str, u64) {
+        ("review-list", self.view_id)
+    }
+
+    fn show_review_scroll<R>(
+        &mut self,
+        ui: &mut Ui,
+        height: Option<f32>,
+        explicit_offset: Option<f32>,
+        body: impl FnOnce(&mut Self, &mut Ui) -> R,
+    ) -> egui::scroll_area::ScrollAreaOutput<R> {
+        let salt = self.scroll_salt();
+        let scroll_id = ui.make_persistent_id(egui::IdSalt::new(salt));
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .animated(false);
+        if let Some(height) = height {
+            area = area
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false, false]);
+        }
+        let pending = self.pending_scroll.take();
+        let applied_offset = explicit_offset.or(match pending {
+            Some(PendingReviewScroll::Anchor(offset)) => Some(offset),
+            Some(PendingReviewScroll::Top) => Some(0.0),
+            None => None,
+        });
+        if let Some(offset) = applied_offset {
+            // Match ScrollArea's persistent ID and clear stale kinetic velocity
+            // or animation targets before begin() builds content_ui so the
+            // offset takes effect on this very paint.
+            egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
+            area = area.vertical_scroll_offset(offset);
+        }
+        let painted = area.show_viewport(ui, |ui, viewport| {
+            self.scroll_offset = viewport.top();
+            body(self, ui)
+        });
+        if let Some(target) = applied_offset
+            && (painted.state.clamped_offset().y - target).abs() > 0.5
+        {
+            ui.ctx().request_repaint();
+        }
+        painted
+    }
+
+    fn anchor_collapsed_review_top(&mut self, ui: &Ui, card: egui::Rect) {
+        // A long card cannot fit; pull its top edge back to the viewport top
+        // on the very next paint before ScrollArea::begin lays out content_ui.
+        let delta = ui.clip_rect().top() - card.top();
+        if delta.is_finite() && delta > 0.5 {
+            self.pending_scroll = Some(PendingReviewScroll::Anchor(
+                (self.scroll_offset - delta).max(0.0),
+            ));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn summary(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -484,11 +559,13 @@ impl ReviewWindow {
         });
         if before != self.filter {
             self.expanded.clear();
+            self.pending_scroll = None;
         }
         if ctx.state.account != "demo" && ctx.state.online() {
             let visit = self.feed_visit(ctx);
             if self.history.select(visit) {
                 self.expanded.clear();
+                self.pending_scroll = None;
                 self.request_page(ctx, None);
             }
         }
@@ -582,6 +659,7 @@ impl ReviewWindow {
             if review_button(ui, t, Some(icons::NOTE), t!("Edit review"), w::Kind::Secondary, w::Size::Sm).clicked() {
                 self.editing = true;
                 self.focus_editor = true;
+                self.pending_scroll = None;
                 self.text = r.text.clone();
                 self.recommended = Some(r.recommended);
             }
@@ -597,6 +675,7 @@ impl ReviewWindow {
             if review_button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Primary, w::Size::Sm).clicked() {
                 self.editing = true;
                 self.focus_editor = true;
+                self.pending_scroll = None;
             }
         }).response
     }
@@ -696,9 +775,7 @@ impl ReviewWindow {
             return;
         }
         for r in &reviews.items {
-            ui.push_id(("review", &r.id), |ui| {
-                let _ = self.public_review_card(ui, t, r);
-            });
+            let _ = self.public_review_card(ui, t, r);
             ui.add_space(6.0);
         }
         if let Some(reason) = &self.history.error {
@@ -725,46 +802,50 @@ impl ReviewWindow {
         let preview = review_preview(&r.text);
         let long = preview.is_some();
         let text = if open { &r.text } else { preview.as_ref().unwrap_or(&r.text) };
-        let card = w::card(t).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
-                ui.add(egui::Label::new(w::text(format!("{icon}  {label}"), 13.5, color)).wrap());
-                let hours = format!("{:.1}", r.minutes_played as f64 / 60.0);
-                ui.add(egui::Label::new(w::text(t!("{hours} hrs on record", hours = hours), 12.0, t.text_dim)).wrap());
-                if r.early_access {
-                    ui.add(egui::Label::new(w::text(t!("Early Access review"), 11.5, t.away)).wrap());
-                }
-                if r.free {
-                    ui.add(egui::Label::new(w::text(t!("Got it free"), 11.5, t.text_faint)).wrap());
-                }
-                let age = ui::ago(r.created);
-                let fits = ui.painter().layout_no_wrap(age.clone(), w::font(11.5), t.text_faint).size().x
-                    <= ui.available_width();
-                let label = egui::Label::new(w::text(age, 11.5, t.text_faint)).wrap();
-                if ui.max_rect().width() >= 560.0 && fits {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(label));
-                } else {
-                    ui.add(label);
-                }
-            });
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(w::text(text, 14.5, t.text)).wrap());
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                let toggle = long.then(|| {
-                    review_button(ui, t, None, if open { t!("Show less") } else { t!("Read more") }, w::Kind::Ghost, w::Size::Sm)
+        let card = ui.push_id(("review", self.list_id, &r.id), |ui| {
+            w::card(t).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommends it"), t.play) } else { (icons::THUMBS_DOWN, t!("Doesn't recommend it"), t.danger) };
+                    ui.add(egui::Label::new(w::text(format!("{icon}  {label}"), 13.5, color)).wrap());
+                    let hours = format!("{:.1}", r.minutes_played as f64 / 60.0);
+                    ui.add(egui::Label::new(w::text(t!("{hours} hrs on record", hours = hours), 12.0, t.text_dim)).wrap());
+                    if r.early_access {
+                        ui.add(egui::Label::new(w::text(t!("Early Access review"), 11.5, t.away)).wrap());
+                    }
+                    if r.free {
+                        ui.add(egui::Label::new(w::text(t!("Got it free"), 11.5, t.text_faint)).wrap());
+                    }
+                    let age = ui::ago(r.created);
+                    let fits = ui.painter().layout_no_wrap(age.clone(), w::font(11.5), t.text_faint).size().x
+                        <= ui.available_width();
+                    let label = egui::Label::new(w::text(age, 11.5, t.text_faint)).wrap();
+                    if ui.max_rect().width() >= 560.0 && fits {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(label));
+                    } else {
+                        ui.add(label);
+                    }
                 });
-                if r.helpful > 0 {
-                    ui.add(egui::Label::new(w::text(t!("{n} people found this helpful", n = r.helpful), 11.5, t.text_faint)).wrap());
-                }
-                toggle
-            }).inner
-        });
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(w::text(text, 14.5, t.text)).wrap());
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let toggle = long.then(|| {
+                        ui.push_id("toggle", |ui| {
+                            review_button(ui, t, None, if open { t!("Show less") } else { t!("Read more") }, w::Kind::Ghost, w::Size::Sm)
+                        }).inner
+                    });
+                    if r.helpful > 0 {
+                        ui.add(egui::Label::new(w::text(t!("{n} people found this helpful", n = r.helpful), 11.5, t.text_faint)).wrap());
+                    }
+                    toggle
+                }).inner
+            })
+        }).inner;
         if card.inner.as_ref().is_some_and(egui::Response::clicked) {
             if open {
                 self.expanded.remove(&r.id);
-                scroll_to_review_top(ui, card.response.rect);
+                self.anchor_collapsed_review_top(ui, card.response.rect);
             } else {
                 self.expanded.insert(r.id.clone());
             }
@@ -822,19 +903,6 @@ fn review_close_on_escape(ui: &Ui, popup_was_open: bool, confirm_delete: bool, c
     // The combo may already have closed its popup during this same Escape frame.
     !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) && !confirm_delete && !composing
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-}
-
-fn scroll_to_review_top(ui: &Ui, card: egui::Rect) {
-    // A long card cannot fit; pull its top edge back to the viewport top
-    // immediately so the collapsed card stays anchored on the next paint.
-    let delta = ui.clip_rect().top() - card.top();
-    if delta.is_finite() && delta > 0.5 {
-        ui.scroll_with_delta_animation(
-            vec2(0.0, delta),
-            egui::style::ScrollAnimation::none(),
-        );
-        ui.ctx().request_repaint();
-    }
 }
 
 fn review_preview(text: &str) -> Option<String> {
@@ -1376,19 +1444,18 @@ mod review_editor_tests {
         let mut paint = |events, explicit_offset: Option<f32>| {
             let mut result = None;
             review_frame(&ctx, screen, events, |ui| {
-                let mut scroll = egui::ScrollArea::vertical().id_salt("review-collapse-fixture");
-                if let Some(offset) = explicit_offset {
-                    scroll = scroll.vertical_scroll_offset(offset);
-                }
-                let painted = scroll.show(ui, |ui| {
+                let expected_id = ui.make_persistent_id(egui::IdSalt::new(window.scroll_salt()));
+                let painted = window.show_review_scroll(ui, None, explicit_offset, |window, ui| {
                     ui.add_space(320.0);
                     let card = window.public_review_card(ui, &theme, &row);
                     ui.add_space(600.0);
-                    (card.response.rect, card.inner.unwrap().rect)
+                    (card.response.rect, card.inner.map(|toggle| toggle.rect))
                 });
-                result = Some((painted.inner_rect, painted.inner.0, painted.inner.1));
+                result = Some((painted.id, expected_id, painted.inner_rect, painted.inner.0, painted.inner.1));
             });
-            result.unwrap()
+            let (scroll_id, expected_id, view, card, toggle) = result.unwrap();
+            assert_eq!(scroll_id, expected_id);
+            (view, card, toggle.unwrap())
         };
         let (view, card, toggle) = paint(vec![], None);
         assert!(card.height() > view.height());
@@ -1397,8 +1464,10 @@ mod review_editor_tests {
         assert!(view.contains(p), "the user reached the long review footer");
         paint(review_click(p, true), None);
         paint(review_click(p, false), None);
+        assert!(matches!(window.pending_scroll, Some(PendingReviewScroll::Anchor(_))));
         let (view, card, _) = paint(vec![], None);
         assert!((card.top() - view.top()).abs() < 16.0, "{card:?} not anchored in {view:?}");
+        assert!(window.pending_scroll.is_none());
         let (view, settled, _) = paint(vec![], None);
         assert!((settled.top() - view.top()).abs() < 16.0, "{settled:?} drifted out of {view:?}");
         assert!(!window.expanded.contains(&row.id));
@@ -1412,6 +1481,242 @@ mod review_editor_tests {
         assert!(window.expanded.contains(&row.id));
         window.disconnect();
         assert!(window.expanded.is_empty());
+        assert_eq!(window.pending_scroll, Some(PendingReviewScroll::Top));
+    }
+
+    #[test]
+    fn w53_review_collapse_keyboard_focus_disconnect_and_counterexamples() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 260.0));
+        let mut window = ReviewWindow::new(17, "Fixture", false, false);
+        let row = model::AppReview {
+            id: "the-long-review".into(),
+            text: "Wind keeps moving through the tall grass. ".repeat(180),
+            ..Default::default()
+        };
+        window.expanded.insert(row.id.clone());
+        let paint_card = |window: &mut ReviewWindow, events, explicit_offset: Option<f32>| {
+            let mut result = None;
+            review_frame(&ctx, screen, events, |ui| {
+                let expected_id = ui.make_persistent_id(egui::IdSalt::new(window.scroll_salt()));
+                let painted = window.show_review_scroll(ui, None, explicit_offset, |window, ui| {
+                    ui.add_space(320.0);
+                    let card = window.public_review_card(ui, &theme, &row);
+                    ui.add_space(600.0);
+                    (card.response.rect, card.inner.map(|toggle| (toggle.id, toggle.rect)))
+                });
+                result = Some((painted.id, expected_id, painted.inner_rect, painted.inner.0, painted.inner.1));
+            });
+            let (scroll_id, expected_id, view, card, toggle) = result.unwrap();
+            assert_eq!(scroll_id, expected_id);
+            let (toggle_id, toggle_rect) = toggle.unwrap();
+            (scroll_id, view, card, toggle_id, toggle_rect)
+        };
+
+        // Keyboard Enter collapse anchors the card on the first paint and keeps
+        // focus on the card's stable toggle ID without stealing editor focus.
+        let (first_scroll_id, view, _, _, toggle_rect) = paint_card(&mut window, vec![], None);
+        let (_, view, _, toggle_id, toggle_rect) =
+            paint_card(&mut window, vec![], Some(toggle_rect.center().y - view.center().y));
+        assert!(view.contains(toggle_rect.center()));
+        ctx.memory_mut(|m| m.request_focus(toggle_id));
+        paint_card(&mut window, vec![], None);
+        assert!(ctx.memory(|m| m.has_focus(toggle_id)));
+        paint_card(&mut window, vec![review_key(egui::Key::Enter, true)], None);
+        assert!(!window.expanded.contains(&row.id));
+        assert!(matches!(window.pending_scroll, Some(PendingReviewScroll::Anchor(_))));
+        let (_, view, card, collapsed_toggle_id, _) =
+            paint_card(&mut window, vec![review_key(egui::Key::Enter, false)], None);
+        assert!((card.top() - view.top()).abs() < 16.0, "{card:?} not anchored in {view:?}");
+        assert_eq!(collapsed_toggle_id, toggle_id);
+        assert!(ctx.memory(|m| m.has_focus(collapsed_toggle_id)));
+        assert!(!window.focus_editor);
+        let (_, view, settled, _, _) = paint_card(&mut window, vec![], None);
+        assert!((settled.top() - view.top()).abs() < 16.0, "{settled:?} drifted out of {view:?}");
+
+        // Disconnect before the queued anchor paints must retire both the
+        // pre-disconnect anchor and the old card focus, resetting scroll to top.
+        window.expanded.insert(row.id.clone());
+        let (_, view, _, _, toggle_rect) = paint_card(&mut window, vec![], None);
+        let target_offset = window.scroll_offset + toggle_rect.center().y - view.center().y;
+        let (_, view, _, old_toggle_id, toggle_rect) =
+            paint_card(&mut window, vec![], Some(target_offset));
+        assert!(view.contains(toggle_rect.center()));
+        ctx.memory_mut(|m| m.request_focus(old_toggle_id));
+        paint_card(&mut window, vec![], None);
+        paint_card(&mut window, vec![review_key(egui::Key::Space, true)], None);
+        assert!(matches!(window.pending_scroll, Some(PendingReviewScroll::Anchor(_))));
+        window.disconnect();
+        assert!(window.expanded.is_empty());
+        assert_eq!(window.pending_scroll, Some(PendingReviewScroll::Top));
+        let (_, _, _, new_toggle_id, _) =
+            paint_card(&mut window, vec![review_key(egui::Key::Space, false)], None);
+        assert_eq!(window.scroll_offset, 0.0);
+        assert_ne!(new_toggle_id, old_toggle_id);
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Independent counterexample 1: a reopened ReviewWindow for the same app
+        // owns a distinct ScrollArea ID and starts cleanly at offset 0.
+        let mut reopened = ReviewWindow::new(17, "Fixture", false, false);
+        assert_ne!(reopened.scroll_salt(), window.scroll_salt());
+        let (reopened_scroll_id, _, _, _, _) = paint_card(&mut reopened, vec![], None);
+        assert_ne!(reopened_scroll_id, first_scroll_id);
+        assert_eq!(reopened.scroll_offset, 0.0);
+
+        // Independent counterexample 2: collapsing a card whose top is already
+        // inside the viewport must not jump or overwrite the user's scroll offset.
+        let visible_ctx = egui::Context::default();
+        ui::install_fonts(&visible_ctx);
+        let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 560.0));
+        let mut visible_window = ReviewWindow::new(17, "Fixture", false, false);
+        let moderate = model::AppReview {
+            id: "visible-top-review".into(),
+            text: "Short review line. ".repeat(34),
+            ..Default::default()
+        };
+        visible_window.expanded.insert(moderate.id.clone());
+        let mut paint_visible = |events, explicit_offset: Option<f32>| {
+            let mut result = None;
+            review_frame(&visible_ctx, tall, events, |ui| {
+                let painted = visible_window.show_review_scroll(ui, None, explicit_offset, |window, ui| {
+                    ui.add_space(120.0);
+                    let card = window.public_review_card(ui, &theme, &moderate);
+                    ui.add_space(600.0);
+                    (card.response.rect, card.inner.map(|toggle| toggle.rect))
+                });
+                result = Some((painted.inner_rect, painted.inner.0, painted.inner.1));
+            });
+            let (view, card, toggle) = result.unwrap();
+            (view, card, toggle.unwrap())
+        };
+        let (view, card, toggle) = paint_visible(vec![], Some(40.0));
+        assert!(card.top() > view.top() + 16.0, "card top should stay inside viewport: {card:?}");
+        assert!(view.contains(toggle.center()), "toggle should be clickable without scrolling past top");
+        let p = toggle.center();
+        paint_visible(review_click(p, true), None);
+        paint_visible(review_click(p, false), None);
+        assert!(!visible_window.expanded.contains(&moderate.id));
+        assert!(visible_window.pending_scroll.is_none());
+        let (_, collapsed, _) = paint_visible(vec![], None);
+        assert!((visible_window.scroll_offset - 40.0).abs() < 1.0);
+        assert!((collapsed.top() - card.top()).abs() < 1.0);
+
+        // Independent counterexample 3: resuming a draft clears any stale
+        // collapse anchor so editor focus owns scrolling.
+        let mut draft = ReviewWindow::new(17, "Fixture", true, true);
+        draft.draft_needs_resume = true;
+        draft.own_read = Some(Ok(None));
+        draft.ticket = Some(Arc::new(()));
+        draft.pending_scroll = Some(PendingReviewScroll::Anchor(320.0));
+        draft.resume_draft();
+        assert!(draft.focus_editor);
+        assert!(draft.pending_scroll.is_none());
+    }
+
+    #[test]
+    fn w53_review_show_scroll_and_disconnect_path() {
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 520.0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let me = 76561198000000017;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut window = ReviewWindow::new(17, "Fixture", false, false);
+        let long_row = model::AppReview {
+            id: "the-long-review".into(),
+            text: "Wind keeps moving through the tall grass. ".repeat(180),
+            ..Default::default()
+        };
+
+        let show_once = |window: &mut ReviewWindow, state: &client::State, events: Vec<egui::Event>,
+                         registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+            let mut open = false;
+            review_frame(&egui, screen, events, |ui| {
+                let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, registry, actions);
+                open = window.show(ui, &theme, &mut ctx);
+            });
+            open
+        };
+
+        assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
+        let mut request = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::LoadAppReviewsScoped { request: receipt, .. } = cmd {
+                request = Some(receipt);
+            }
+        }
+        let request = request.expect("real ReviewWindow::show should request scoped reviews");
+        {
+            let event = client::Event::AppReviewsScoped {
+                request,
+                result: Ok(model::AppReviews {
+                    total: 2,
+                    items: vec![
+                        model::AppReview { id: "above".into(), text: "Short review.".into(), ..Default::default() },
+                        long_row.clone(),
+                    ],
+                    ..Default::default()
+                }),
+            };
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            window.on_event(&event, &mut ctx);
+        }
+        window.expanded.insert(long_row.id.clone());
+        for _ in 0..2 {
+            assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
+        }
+
+        // Scroll the real modal ScrollArea via trackpad wheel events, then
+        // disconnect and verify both expansion and scroll offset are retired.
+        let scroll_events = vec![
+            egui::Event::PointerMoved(screen.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 0.0),
+                phase: egui::TouchPhase::Start,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        assert!(show_once(&mut window, &state, scroll_events, &mut registry, &mut actions));
+        let end_scroll = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 0.0),
+            phase: egui::TouchPhase::End,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        assert!(show_once(&mut window, &state, end_scroll, &mut registry, &mut actions));
+        assert!(window.scroll_offset >= 200.0, "expected scrolled modal offset, got {}", window.scroll_offset);
+
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            window.on_event(&offline, &mut ctx);
+        }
+        assert!(window.expanded.is_empty());
+        assert_eq!(window.pending_scroll, Some(PendingReviewScroll::Top));
+        assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
+        assert_eq!(window.scroll_offset, 0.0);
+        assert!(window.pending_scroll.is_none());
     }
 
     #[test]

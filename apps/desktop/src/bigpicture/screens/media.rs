@@ -19875,7 +19875,13 @@ mod tests {
         let mut focus = crate::bigpicture::focus::Focus::default();
         focus.current = Some(fullscreen_close_id());
 
-        let mut run_step = |now: f64, events: Vec<egui::Event>, press: bool| -> FullscreenToolbarLayout {
+        let run_step = |now: f64,
+                        events: Vec<egui::Event>,
+                        press: bool,
+                        view: &mut FullscreenView,
+                        fullscreen: &mut bool,
+                        focus: &mut crate::bigpicture::focus::Focus|
+         -> FullscreenToolbarLayout {
             let mut out_layout = None;
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -19908,13 +19914,13 @@ mod tests {
                         && !stage_resp.dragged()
                         && !stage_resp.drag_stopped();
                     if (close_hit.activated && !focus.moved) || stage_close {
-                        fullscreen = false;
+                        *fullscreen = false;
                         view.reset();
                     } else if zoom_in_hit.activated && !focus.moved && view.can_zoom_in() {
                         view.zoom_in();
                     } else if can_reset && reset_hit.activated && !focus.moved {
                         view.reset();
-                        restore_focus(&mut focus, fullscreen_close_id());
+                        restore_focus(focus, fullscreen_close_id());
                     } else if view.is_zoomed()
                         && (stage_resp.dragged() || stage_resp.drag_delta() != Vec2::ZERO)
                     {
@@ -19929,7 +19935,7 @@ mod tests {
         };
 
         // Frame 1: measure layout; clicking Reset while in default state must do nothing.
-        let layout = run_step(0.05, Vec::new(), false);
+        let layout = run_step(0.05, Vec::new(), false, &mut view, &mut fullscreen, &mut focus);
         let reset_center = layout.reset.center();
         run_step(
             0.10,
@@ -19943,6 +19949,9 @@ mod tests {
                 },
             ],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         run_step(
             0.15,
@@ -19953,6 +19962,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         assert!(fullscreen && view.is_default());
 
@@ -19970,6 +19982,9 @@ mod tests {
                 },
             ],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         run_step(
             0.25,
@@ -19980,6 +19995,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         assert!(fullscreen && view.is_zoomed() && !view.is_default());
 
@@ -19998,8 +20016,18 @@ mod tests {
                 },
             ],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
-        run_step(0.35, vec![egui::Event::PointerMoved(drag_end)], false);
+        run_step(
+            0.35,
+            vec![egui::Event::PointerMoved(drag_end)],
+            false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
+        );
         run_step(
             0.40,
             vec![egui::Event::PointerButton {
@@ -20009,6 +20037,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         assert!(fullscreen, "dragging zoomed stage must not exit fullscreen");
         assert!(view.pan.x > 0.0 && view.pan.y < 0.0, "expected pan update, got {:?}", view.pan);
@@ -20026,6 +20057,9 @@ mod tests {
                 },
             ],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         run_step(
             0.50,
@@ -20036,6 +20070,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         assert!(fullscreen, "clicking zoomed stage must not exit fullscreen");
 
@@ -20052,6 +20089,9 @@ mod tests {
                 },
             ],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         run_step(
             0.60,
@@ -20062,6 +20102,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
             false,
+            &mut view,
+            &mut fullscreen,
+            &mut focus,
         );
         assert!(fullscreen && view.is_default());
         assert_eq!(focus.current, Some(fullscreen_close_id()));

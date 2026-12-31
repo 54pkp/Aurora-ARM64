@@ -1368,30 +1368,43 @@ mod tests {
                         cards.push(card.rect);
                     }
                 }
-                let card_with = |label: &str| {
-                    let ink = visible_ink(label).unwrap_or_else(|| panic!("missing visible {label} ink"));
-                    cards.iter().copied().find(|card| card.contains_rect(ink))
-                        .unwrap_or_else(|| panic!("no full-width painted card contains {label}"))
+                let same_column = |card: Rect, other: Rect| {
+                    (card.left() - other.left()).abs() < 1.0
+                        && (card.width() - other.width()).abs() < 1.0
                 };
-                let theme_card = card_with(t!("Current Keyboard Theme"));
-                let shop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_PointsShop", "Find More Keyboard Themes"));
-                let haptic_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Haptics", t!("Haptics")));
-                let desktop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")));
-                let overlay_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")));
+                let card_with = |label: &str, column: Option<Rect>| {
+                    let ink = visible_ink(label).unwrap_or_else(|| panic!("missing visible {label} ink"));
+                    cards.iter().copied().find(|card| {
+                        card.contains_rect(ink) && column.is_none_or(|other| same_column(*card, other))
+                    }).unwrap_or_else(|| panic!("no full-width painted card contains {label}: ink={ink:?}, column={column:?}, cards={cards:?}"))
+                };
+                let shop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_PointsShop", "Find More Keyboard Themes"), None);
+                // register_row emits the selector's smaller hit surface first.
+                // It can contain the label and pass the 60% coarse filter,
+                // but the shared card is the painted neighbor's full column.
+                let theme_card = card_with(t!("Current Keyboard Theme"), Some(shop_card));
+                let haptic_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Haptics", t!("Haptics")), None);
+                let desktop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")), None);
+                let overlay_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")), None);
                 let (_, preview_button, preview_clip, _, _) = bp.settings.keyboard_preview.opener
                     .expect("visible preview must publish its real focus geometry");
+                let button_painted_at_hit = shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(face)
+                        if face.rect == preview_button
+                            && (face.fill == steam_skin_settings::COLOR_SETTING_SELECTOR || face.fill == Color32::WHITE)
+                            && shape.clip_rect.contains_rect(face.rect))
+                });
                 assert!(theme_card.contains_rect(preview_button) && preview_clip.contains_rect(preview_button)
-                    && (theme_card.left() - shop_card.left()).abs() < 1.0
-                    && (theme_card.width() - shop_card.width()).abs() < 1.0,
-                    "the real preview button must share the full-width theme selector card");
+                    && same_column(theme_card, shop_card) && button_painted_at_hit,
+                    "the real preview button must share the full-width theme selector card: card={theme_card:?}, preview={preview_button:?}, clip={preview_clip:?}, painted={button_painted_at_hit}");
                 assert!([theme_card, shop_card, haptic_card, desktop_card, overlay_card].windows(2)
                     .all(|pair| pair[0].bottom() <= pair[1].top()), "painted keyboard cards in first-page order");
                 assert!((desktop_card.height() - haptic_card.height()).abs() < 1.0
                     && (overlay_card.height() - haptic_card.height()).abs() < 1.0,
                     "desktop and overlay initial location rows must match single-line haptics height");
-                let page_cards = cards.iter().filter(|card| (card.left() - theme_card.left()).abs() < 1.0
-                    && (card.width() - theme_card.width()).abs() < 1.0
-                    && card.top() >= theme_card.top()).count();
+                let page_cards = cards.iter()
+                    .filter(|card| same_column(**card, theme_card) && card.top() >= theme_card.top())
+                    .count();
                 assert!(page_cards >= 7, "expected >=7 full-width cards on page 1, got {page_cards}");
 
                 let lang = i18n::language();

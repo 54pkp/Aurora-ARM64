@@ -7073,7 +7073,7 @@ mod w25_bt_forget_tests {
             bp.settings.bt_cache = Some((next, snap1));
             let mut final_out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
-                publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: refreshed_rows }, false);
+                publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: refreshed_rows.clone() }, false);
             });
             textures.finish(&mut final_out);
 
@@ -12489,20 +12489,34 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn draw_live_network_details_from_cache(
-    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    hide_host: bool, clock: Option<&str>,
-) {
-    let control = &bp.sys_status.controls;
-    let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
-    let link = if hide_host { default_network_details::Wifi::Unknown }
-        else { bp.sys_status.visible_wifi_link() };
-    let readback = bp.settings.network_details.opened_at()
-        .and_then(|opened| control.scoped_wifi_readback_after(opened));
+struct ProjectedNetworkDetails {
+    connected: bool,
+    status: String,
+    observed_ssid: Option<String>,
+    ipv4: String,
+    gateway: String,
+    dns: Vec<String>,
+    unsettled: bool,
+    receipt_current: bool,
+    no_dns_reported: bool,
+    ipv6_address: Option<(std::net::Ipv6Addr, u8)>,
+    ipv6_gateway: Option<std::net::Ipv6Addr>,
+    ipv6_device: Option<String>,
+    route_readouts: Option<(Option<u64>, Option<net_diag::WifiLinkRates>, network_details::DefaultRouteDetails<String>)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_scoped_network_details(
+    link: default_network_details::Wifi,
+    unsettled: bool,
+    readback: Option<&net_diag::ScopedWifiReadback>,
+    wifi_read_pending: bool,
+    default_routes: Option<network_details::DefaultRouteDetails<String>>,
+) -> ProjectedNetworkDetails {
     let (projection, readback) = scoped_default_network(link, unsettled, readback);
     let connected = projection.link == default_network_details::Wifi::Connected;
     let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
-    let status = if !hide_host && control.wifi_read_pending() {
+    let status = if wifi_read_pending {
         t!("Wi-Fi operation pending").to_owned()
     } else {
         scoped_wifi_status(projection.link, projection.ssid, signal)
@@ -12518,43 +12532,87 @@ fn draw_live_network_details_from_cache(
     let ipv4 = projection.ipv4.unwrap_or_default().to_owned();
     let gateway = projection.gateway.unwrap_or_default().to_owned();
     let no_dns_reported = projection.no_dns_reported;
-    let dns: Vec<String> = projection.dns.into_iter().map(str::to_owned).collect();
+    let dns = projection.dns.into_iter().map(str::to_owned).collect();
     let receipt_current = connected && readback.is_some();
-    let ipv6_device = readback.map(|receipt| receipt.network.detail.device.clone());
-    let ipv6 = readback.map(|receipt| network_details::CachedIpv6 {
-        address: receipt.ipv6.address,
-        gateway: receipt.ipv6.gateway,
-        device: ipv6_device.as_deref(),
-    }).unwrap_or_default();
+    let (ipv6_address, ipv6_gateway, ipv6_device) = readback
+        .map(|receipt| (receipt.ipv6.address, receipt.ipv6.gateway, Some(receipt.network.detail.device.clone())))
+        .unwrap_or((None, None, None));
+    let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
+    let wifi_directional_rates = readback.and_then(|group| group.network.detail.directional_link_rates);
+    let route_readouts = default_routes.map(|routes| (wifi_rate_kbps, wifi_directional_rates, routes));
+    ProjectedNetworkDetails {
+        connected,
+        status,
+        observed_ssid,
+        ipv4,
+        gateway,
+        dns,
+        unsettled,
+        receipt_current,
+        no_dns_reported,
+        ipv6_address,
+        ipv6_gateway,
+        ipv6_device,
+        route_readouts,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn draw_projected_network_details(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    projected: &ProjectedNetworkDetails,
+    ethernet: Option<&net_diag::EthernetReadback>,
+    clock: Option<&str>,
+) {
+    let ipv6 = network_details::CachedIpv6 {
+        address: projected.ipv6_address,
+        gateway: projected.ipv6_gateway,
+        device: projected.ipv6_device.as_deref(),
+    };
     let snapshot = network_details::CachedNetwork {
-        link: if connected { network_details::Link::Connected } else { network_details::Link::Unknown },
-        status_label: Some(&status),
-        observed_ssid: observed_ssid.as_deref(),
+        link: if projected.connected { network_details::Link::Connected } else { network_details::Link::Unknown },
+        status_label: Some(&projected.status),
+        observed_ssid: projected.observed_ssid.as_deref(),
         // Both the displayed SSID and the scoped readback must be current,
         // never human-readable NetworkManager profile aliases.
-        cache_active_ssid: observed_ssid.as_deref().filter(|_| receipt_current),
-        cache_unsettled: unsettled,
-        address_receipt_current: receipt_current,
-        addresses: receipt_current.then_some(network_details::CachedAddresses {
-            ipv4: &ipv4,
-            gateway: &gateway,
-            dns: &dns,
+        cache_active_ssid: projected.observed_ssid.as_deref().filter(|_| projected.receipt_current),
+        cache_unsettled: projected.unsettled,
+        address_receipt_current: projected.receipt_current,
+        addresses: projected.receipt_current.then_some(network_details::CachedAddresses {
+            ipv4: &projected.ipv4,
+            gateway: &projected.gateway,
+            dns: &projected.dns,
         }),
         clock_status: clock,
     };
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, &snapshot,
+        Some(ipv6), ethernet, projected.route_readouts.clone(), projected.no_dns_reported);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_live_network_details_from_cache(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    hide_host: bool, clock: Option<&str>,
+) {
+    let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
+    let link = if hide_host { default_network_details::Wifi::Unknown }
+        else { bp.sys_status.visible_wifi_link() };
+    let control = &bp.sys_status.controls;
+    let readback = bp.settings.network_details.opened_at()
+        .and_then(|opened| control.scoped_wifi_readback_after(opened));
+    let wifi_read_pending = !hide_host && control.wifi_read_pending();
     let ethernet = if !hide_host {
         control.ethernet_readback().cloned()
     } else {
         None
     };
-    let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
-    let wifi_directional_rates = readback.and_then(|group| group.network.detail.directional_link_rates);
-    let route_readouts = (!hide_host).then(|| (
-        wifi_rate_kbps, wifi_directional_rates,
-        control.default_route_details().map(|(interface, absent)| (interface.map(str::to_owned), absent)),
-    ));
-    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, &snapshot,
-        Some(ipv6), ethernet.as_ref(), route_readouts, no_dns_reported);
+    let default_routes = (!hide_host).then(||
+        control.default_route_details().map(|(interface, absent)| (interface.map(str::to_owned), absent)));
+    let projected = project_scoped_network_details(
+        link, unsettled, readback, wifi_read_pending, default_routes,
+    );
+    draw_projected_network_details(bp, ui, view, pad, scale, &projected, ethernet.as_ref(), clock);
 }
 
 #[cfg(test)]
@@ -12562,9 +12620,10 @@ mod w41_network_settings_tests {
     use super::*;
     use default_network_details::Wifi;
 
-    fn live_details_frame(
+    fn details_frame_with(
         bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
+        mut draw: impl FnMut(&mut BigPicture, &Ui, Rect),
     ) -> Vec<String> {
         fn collect(shape: &egui::Shape, text: &mut Vec<String>) {
             match shape {
@@ -12581,14 +12640,122 @@ mod w41_network_settings_tests {
                 apply_network_transition_focus(bp);
             }
             assert!(network_details_open(bp));
-            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
+            draw(bp, &*ui, screen);
         });
+        textures.finish(&mut output);
         let mut text = Vec::new();
         output.shapes.iter().for_each(|shape| collect(&shape.shape, &mut text));
-        textures.finish(&mut output);
         text
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn projected_details_frame(
+        bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures, covered: bool,
+        link: Wifi, unsettled: bool,
+        readback: Option<&net_diag::ScopedWifiReadback>,
+        ethernet: Option<&net_diag::EthernetReadback>,
+    ) -> Vec<String> {
+        let projected = project_scoped_network_details(
+            link, unsettled, readback, false, Some([(None, false), (None, false)]),
+        );
+        details_frame_with(bp, ctx, textures, covered, |bp, ui, screen| {
+            draw_projected_network_details(bp, ui, screen, 12.0, 1.0, &projected, ethernet, None);
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn live_details_frame(
+        bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures, covered: bool,
+    ) -> Vec<String> {
+        details_frame_with(bp, ctx, textures, covered, |bp, ui, screen| {
+            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
+        })
+    }
+
+    #[test]
+    fn w53_wifi_details_reentry_renders_visit_states_and_focus_return() {
+        use net_diag::WifiReachability::{Full, NoInternet, Portal};
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings, 1.0);
+                bp.settings.section = INTERNET;
+                assert!(enter_network_details(&mut bp));
+                let opened = bp.settings.network_details.opened_at().unwrap();
+
+                let mut a = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+                assert_eq!(a.reachability, Portal);
+                a.network.detail.dns = vec!["192.0.2.53".to_owned()];
+                let wired = net_diag::EthernetReadback {
+                    status: net_diag::EthernetStatus::Connected,
+                    routes: Some(net_diag::EthernetRoutes {
+                        ipv4: "203.0.113.22/24".into(),
+                        ..Default::default()
+                    }),
+                };
+                let a_frame = projected_details_frame(
+                    &mut bp, &ctx, &mut textures, false, Wifi::Connected, false, Some(&a), Some(&wired),
+                ).join("\n");
+                assert!(a_frame.contains("192.0.2.53"));
+                assert!(a_frame.contains("192.0.2.27/24"));
+                assert!(a_frame.contains(default_network_details::wifi_reachability_label(Portal)));
+                assert!(a_frame.contains("203.0.113.22/24"));
+
+                assert!(close_network_details(&mut bp));
+                assert!(!network_details_open(&bp));
+                assert!(bp.settings.network_details.opened_at().is_none());
+                assert!(matches!(bp.settings.network_transition_focus, Some((id, _))
+                    if id == network_details::entry_id()));
+
+                assert!(enter_network_details(&mut bp));
+                let reopened = bp.settings.network_details.opened_at().unwrap();
+                assert!(reopened >= opened);
+                let early = projected_details_frame(
+                    &mut bp, &ctx, &mut textures, false, Wifi::Connected, false, None, Some(&wired),
+                ).join("\n");
+                assert!(!early.contains("192.0.2.53") && !early.contains("192.0.2.27/24"));
+                assert!(!early.contains(default_network_details::wifi_reachability_label(Portal)));
+                assert!(early.contains(t!("Connected")) && early.contains("203.0.113.22/24"));
+
+                let unsettled = projected_details_frame(
+                    &mut bp, &ctx, &mut textures, false, Wifi::Connected, true, Some(&a), Some(&wired),
+                ).join("\n");
+                assert!(!unsettled.contains("192.0.2.53") && !unsettled.contains("192.0.2.27/24"));
+                assert!(!unsettled.contains(default_network_details::wifi_reachability_label(Portal)));
+                assert!(unsettled.contains("203.0.113.22/24"));
+
+                let covered = projected_details_frame(
+                    &mut bp, &ctx, &mut textures, true, Wifi::Connected, false, None, Some(&wired),
+                ).join("\n");
+                assert!(!covered.contains("192.0.2.53") && covered.contains("203.0.113.22/24"));
+
+                let mut b = net_diag::bracketed_wifi_dns_fixture("", "", 1).unwrap();
+                assert_eq!(b.reachability, NoInternet);
+                b.network.detail.ip4_address = "198.51.100.41/24".into();
+                for expected in [NoInternet, Full] {
+                    b.reachability = expected;
+                    let visible = projected_details_frame(
+                        &mut bp, &ctx, &mut textures, false, Wifi::Connected, false, Some(&b), Some(&wired),
+                    ).join("\n");
+                    assert!(visible.contains("198.51.100.41/24"));
+                    assert!(visible.contains(default_network_details::wifi_reachability_label(expected)));
+                    assert!(!visible.contains("192.0.2.53"));
+                }
+                assert!(close_network_details(&mut bp));
+                assert!(matches!(bp.settings.network_transition_focus, Some((id, _))
+                    if id == network_details::entry_id()));
+            });
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w53_wifi_details_reentry_waits_for_post_open_observation() {
         use net_diag::WifiReachability::{Full, NoInternet, Portal};
@@ -12596,7 +12763,7 @@ mod w41_network_settings_tests {
             crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                settings_paint::publish_native_text_scale(&ctx, pct);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -12699,17 +12866,22 @@ mod w41_network_settings_tests {
             crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                settings_paint::publish_native_text_scale(&ctx, pct);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
                 bp.open(Page::Settings, 1.0);
                 bp.settings.section = INTERNET;
                 assert!(enter_network_details(&mut bp));
-                let monitor = crate::bigpicture::system::SystemMonitor::offline_test_monitor();
                 let opened = bp.settings.network_details.opened_at().unwrap();
-                let start = opened + Duration::from_micros(1);
-                monitor.seed_offline_network_details(Wifi::Connected, None, None, opened, 0);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let (monitor, start) = {
+                    let monitor = crate::bigpicture::system::SystemMonitor::offline_test_monitor();
+                    monitor.seed_offline_network_details(Wifi::Connected, None, None, opened, 0);
+                    (monitor, opened + Duration::from_micros(1))
+                };
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = opened;
                 for (i, (sample, expected, reachability)) in [
                     (Some(empty.clone()), t!("Not reported"), Some(NoInternet)),
                     (Some(mixed.clone()), "2001:db8::53", Some(Portal)),
@@ -12717,14 +12889,26 @@ mod w41_network_settings_tests {
                     (Some(partial.clone()), t!("Unknown"), Some(Portal)),
                     (retired.clone(), t!("Unknown"), None),
                 ].into_iter().enumerate() {
-                    let at = start + Duration::from_millis(i as u64);
-                    monitor.complete_offline_wifi_details(i as u64 + 1, at, at, sample, None);
-                    bp.sys_status = monitor.offline_cached_at(at);
-                    let (root, _) = scoped_default_network(Wifi::Connected, false,
-                        bp.sys_status.controls.scoped_wifi_readback());
-                    assert!(root.detail_value().split_once("DNS ").is_some_and(|(_, dns)| dns.starts_with(expected)));
-                    assert_eq!(root.reachability, reachability.unwrap_or_default());
-                    let detail = live_details_frame(&mut bp, &ctx, &mut textures, false);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let detail = {
+                        let at = start + Duration::from_millis(i as u64);
+                        monitor.complete_offline_wifi_details(i as u64 + 1, at, at, sample, None);
+                        bp.sys_status = monitor.offline_cached_at(at);
+                        let (root, _) = scoped_default_network(Wifi::Connected, false,
+                            bp.sys_status.controls.scoped_wifi_readback());
+                        assert!(root.detail_value().split_once("DNS ").is_some_and(|(_, dns)| dns.starts_with(expected)));
+                        assert_eq!(root.reachability, reachability.unwrap_or_default());
+                        live_details_frame(&mut bp, &ctx, &mut textures, false)
+                    };
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let detail = {
+                        let _ = i;
+                        let (root, _) = scoped_default_network(Wifi::Connected, false, sample.as_ref());
+                        assert!(root.detail_value().split_once("DNS ").is_some_and(|(_, dns)| dns.starts_with(expected)));
+                        assert_eq!(root.reachability, reachability.unwrap_or_default());
+                        projected_details_frame(&mut bp, &ctx, &mut textures, false,
+                            Wifi::Connected, false, sample.as_ref(), None)
+                    };
                     assert!(detail.iter().any(|value| value == expected));
                     if expected != t!("Not reported") {
                         assert!(!detail.iter().any(|value| value == t!("Not reported")));
@@ -13918,7 +14102,8 @@ mod wave8_settings_tests {
             let frame=ctx.cumulative_frame_nr();
             let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(rows.clone()),
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
-                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
+                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
+                connected_press_current: false};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
         });
         textures.finish(&mut out);
