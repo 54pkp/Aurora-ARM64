@@ -650,15 +650,25 @@ impl Iterator for KeyboardChars<'_> {
             return Some(mark);
         }
         let mut base = next_keyboard_char(&mut self.chars)?;
+        if !base.is_ascii() {
+            base = fold_greek_oxia(base);
+        }
         let cyrillic = matches!(base, '\u{0400}'..='\u{052f}') && base.is_alphabetic();
+        let greek = is_greek_keyboard_starter(base);
         let combining_class = |mark| keyboard_combining_class(mark, cyrillic);
-        if (!cyrillic && !is_latin_keyboard_starter(base))
+        if (!cyrillic && !greek && !is_latin_keyboard_starter(base))
             || !self.chars.peek().is_some_and(|&mark| combining_class(mark) != 0)
         {
             return Some(base);
         }
-        let pairs = if cyrillic { CYRILLIC_MARK_PAIRS } else { LATIN_MARK_PAIRS };
-        if base.is_ascii() || cyrillic {
+        let pairs = if greek {
+            GREEK_MARK_PAIRS
+        } else if cyrillic {
+            CYRILLIC_MARK_PAIRS
+        } else {
+            LATIN_MARK_PAIRS
+        };
+        if base.is_ascii() || cyrillic || is_plain_greek_vowel(base) {
             let mut look = self.chars.clone();
             if let Some(mark) = look.next()
                 && !matches!(mark, '\u{0340}' | '\u{0341}' | '\u{0343}' | '\u{0344}')
@@ -709,6 +719,37 @@ impl Iterator for KeyboardChars<'_> {
         Some(base)
     }
 }
+
+// Keep case for CamelCase word boundaries; callers still apply their existing
+// lowercase conversion. Only Greek letter aliases for tonos/dialytika fold.
+fn fold_greek_oxia(ch: char) -> char {
+    match ch {
+        '\u{1f71}' => 'ά', '\u{1f73}' => 'έ', '\u{1f75}' => 'ή', '\u{1f77}' => 'ί',
+        '\u{1f79}' => 'ό', '\u{1f7b}' => 'ύ', '\u{1f7d}' => 'ώ',
+        '\u{1fbb}' => 'Ά', '\u{1fc9}' => 'Έ', '\u{1fcb}' => 'Ή', '\u{1fdb}' => 'Ί',
+        '\u{1ff9}' => 'Ό', '\u{1feb}' => 'Ύ', '\u{1ffb}' => 'Ώ',
+        '\u{1fd3}' => 'ΐ', '\u{1fe3}' => 'ΰ',
+        _ => ch,
+    }
+}
+
+fn is_plain_greek_vowel(ch: char) -> bool {
+    matches!(ch, 'Α' | 'Ε' | 'Η' | 'Ι' | 'Ο' | 'Υ' | 'Ω' | 'α' | 'ε' | 'η' | 'ι' | 'ο' | 'υ' | 'ω')
+}
+
+fn is_greek_keyboard_starter(ch: char) -> bool {
+    is_plain_greek_vowel(ch)
+        || matches!(ch,
+            'Ά' | 'Έ' | 'Ή' | 'Ί' | 'Ό' | 'Ύ' | 'Ώ' | 'ά' | 'έ' | 'ή' | 'ί' | 'ό' | 'ύ' | 'ώ'
+            | 'Ϊ' | 'Ϋ' | 'ϊ' | 'ϋ' | 'ΐ' | 'ΰ')
+}
+
+// Modern Greek canonical NFC pairs. Same-class marks keep their input order:
+// diaeresis then acute can compose to ΐ/ΰ, but acute then diaeresis cannot.
+const GREEK_MARK_PAIRS: &[(char, &str)] = &[
+    ('\u{0301}', "ΑΆΕΈΗΉΙΊΟΌΥΎΩΏαάεέηήιίοόυύωώϊΐϋΰ"),
+    ('\u{0308}', "ΙΪΥΫιϊυϋ"),
+];
 
 fn is_latin_keyboard_starter(ch: char) -> bool {
     ch.is_ascii_alphabetic()
@@ -1556,5 +1597,85 @@ mod canonical_cyrillic_search {
                 assert_ne!(cmp_normalized(&decomposed, &starter.to_string()), Ordering::Equal);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod canonical_greek_search {
+    use super::*;
+    use crate::bigpicture::screens::library_search::Query;
+
+    #[test]
+    fn w53_greek_tonos_filter_exact_prefix_and_mixed_rank_keep_distinct_rows() {
+        const NFC: &str = "Κόσμος";
+        const NFD: &str = "Κο\u{0301}σμος";
+        const PLAIN: &str = "Κοσμος";
+        const LOOKALIKE: &str = "Kόσμος";
+
+        let mut scratch = SearchScratch::default();
+        for (key, title) in [(NFC, NFD), (NFD, NFC)] {
+            assert_eq!(cmp_normalized(key, title), Ordering::Equal);
+            assert!(Query::new(key).matches(title));
+            assert!(Query::new(key).matches_title_or_aliases("Display title", &[title]));
+            assert!(!Query::new(key).matches(PLAIN));
+            assert!(!Query::new(PLAIN).matches(title));
+            assert!(!Query::new(key).matches(LOOKALIKE));
+            assert_ne!(cmp_normalized(key, LOOKALIKE), Ordering::Equal);
+            assert_eq!(CompiledQuery::new(key).match_aliases("Different title", &[title], &mut scratch),
+                Some(MatchTier::Exact));
+            // Apply the same compiled ranker to multilingual in-memory inputs.
+            for suffix in [" Deluxe", " 游戏"] {
+                let longer = format!("{title}{suffix}");
+                assert_eq!(CompiledQuery::new(key).match_candidate(&longer, None, &mut scratch),
+                    Some(MatchTier::Prefix));
+                let rows = [(longer.as_str(), vec![], false), ("Display title", vec![NFC], false),
+                    ("Display title", vec![NFD], true), (PLAIN, vec![], false)];
+                assert_eq!(ranked_admitted_indices(key, &rows), [2, 1, 0, 3]);
+            }
+        }
+        assert!(Query::new("Κο\u{0301}σ").matches(NFC));
+        assert!(!Query::new("Κοσ").matches(NFC));
+    }
+
+    #[test]
+    fn w53_greek_dialytika_preserves_equal_class_order_and_unconsumed_marks() {
+        let scalars = |s: &str| KeyboardChars::new(s).collect::<String>();
+        for (nfc, nfd) in [
+            ("ΐ", "ι\u{0308}\u{0301}"), ("ΰ", "υ\u{0308}\u{0301}"),
+            ("Ϋ", "Ϋ"), ("Ι\u{0308}\u{0301}", "Ϊ\u{0301}"),
+            ("ΐ", "ι\u{0344}"), ("ΐ", "\u{1fd3}"),
+            ("Κόσμος", "Κ\u{1f79}σμος"),
+        ] {
+            assert_eq!(scalars(nfc), scalars(nfd));
+            assert!(Query::new(nfc).matches(nfd));
+            assert!(Query::new(nfd).matches(nfc));
+            assert_eq!(cmp_normalized(nfc, nfd), Ordering::Equal);
+        }
+        assert_eq!(scalars("ι\u{0301}\u{0308}"), "ί\u{0308}");
+        assert_ne!(scalars("ι\u{0301}\u{0308}"), scalars("ΐ"));
+        assert_ne!(cmp_normalized("ι\u{0301}\u{0308}", "ΐ"), Ordering::Equal);
+        assert_eq!(scalars("ι\u{034f}\u{0308}\u{0301}"), "ι\u{034f}\u{0308}\u{0301}");
+        assert_ne!(cmp_normalized("ι", "ϊ"), Ordering::Equal);
+        assert_eq!(scalars("Α\u{0301}"), "Ά"); // keep word-boundary case
+        assert_eq!(scalars("ガか\u{3099}"), "ガが");
+    }
+
+    #[test]
+    fn w53_greek_canonical_pairs_and_oxia_aliases_are_search_only() {
+        for &(mark, pairs) in GREEK_MARK_PAIRS {
+            let mut chars = pairs.chars();
+            while let (Some(starter), Some(composed)) = (chars.next(), chars.next()) {
+                let input = format!("{starter}{mark}");
+                assert!(KeyboardChars::new(&input).eq([composed]));
+                assert_ne!(cmp_normalized(&input, &starter.to_string()), Ordering::Equal);
+            }
+        }
+        for (alias, nfc) in "\u{1f71}\u{1f73}\u{1f75}\u{1f77}\u{1f79}\u{1f7b}\u{1f7d}\
+            \u{1fbb}\u{1fc9}\u{1fcb}\u{1fdb}\u{1ff9}\u{1feb}\u{1ffb}\u{1fd3}\u{1fe3}"
+            .chars().zip("άέήίόύώΆΈΉΊΌΎΏΐΰ".chars())
+        {
+            assert!(KeyboardChars::new(&alias.to_string()).eq([nfc]));
+        }
+        assert_ne!(cmp_normalized("\u{1fbe}", "ι"), Ordering::Equal); // not tonos/dialytika
     }
 }
