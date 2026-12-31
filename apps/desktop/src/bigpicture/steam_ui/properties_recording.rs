@@ -35,7 +35,7 @@
             let returned_to_opener=bp.focus.current==Some(Id::unique(("bp-game-recording-settings",id)))
                 && f.now>=bp.page_since && f.now-bp.page_since<=1.5;
             poll_recording_policy_warm(ui.ctx(),owner.filter(|_| !f.app.demo && !f.app.exiting
-                && property_view_clear(bp,ui,id,has_inline_confirm))
+                && !f.app.recording_private_surface() && property_view_clear(bp,ui,id,has_inline_confirm))
                 .map(|owner|warm_key(owner,bp.page_focus_epoch,bp.stack.len())),frame,returned_to_opener);
             let snapshot = try_recording_property_snapshot(f.app);
             let manager_available = snapshot.is_some();
@@ -602,6 +602,9 @@
                 if bp.page()==Page::Settings && bp.stack.len()==prior_depth+1
                     && bp.stack.ends_with(&[Page::GameManage(id),Page::Settings])
                     && let Some(owner)=owner
+                    && super::super::signed_recording_owner(f.app)==Some(owner)
+                    && f.app.state.launch_epoch==login && f.app.qam_identity_epochs().0==account_epoch
+                    && !f.app.recording_private_surface() && ui.ctx().viewport_id()==viewport
                 {
                     start_recording_policy_warm(RecordingPolicyWarmKey{owner,login,account_epoch,
                         app:id,depth:prior_depth,return_visit:bp.page_focus_epoch.wrapping_add(1),viewport},ui.ctx());
