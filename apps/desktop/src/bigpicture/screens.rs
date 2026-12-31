@@ -753,7 +753,11 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         let mut paint_receipt = None;
         let browse = ui.is_enabled() && menu_target.is_none();
 
+        let visit = bp.page_focus_epoch;
         let tab_bottom = draw_steam_library_collections_tab_bar(bp, ui, f, top, browse, vs);
+        if !bp.page_focus_frame_current(&Page::HiddenGames(owner), visit) {
+            return 0.0; // The tab owns this frame: no old view, art or card focus.
+        }
         let pad_x = (38.0 * vs).min(f.view.width() * 0.08);
         let left = f.view.left() + pad_x;
         let width = (f.view.width() - 2.0 * pad_x).max(1.0);
@@ -9764,6 +9768,17 @@ fn w52_library_genre_facets_rank_visible_members_without_duplicate_votes() {
     assert_eq!(project(LibraryTab::GreatOnDeck, None, None), ["Casual", "RPG", "Racing"]);
 }
 
+/// Title mode defaults to the same localized caption as the painted Steam card.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mixed_steam_sort_name<'a>(
+    mode: library_search::LibrarySortMode, sort_as: Option<&'a str>,
+    display: &'a str, member: &'a str,
+) -> &'a str {
+    sort_as.filter(|name| !name.trim().is_empty()).unwrap_or(
+        if mode == library_search::LibrarySortMode::Title { display } else { member },
+    )
+}
+
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
@@ -10208,8 +10223,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                     CollectionMemberRoute::Steam(id) => {
                         let Some(i) = steam_indices.get(&id).copied().flatten() else { continue; };
                         let row = &raw_games[i];
-                        let name = sort_names.and_then(|names|names.get(&id)).filter(|name|!name.trim().is_empty())
-                            .cloned().unwrap_or_else(|| member.title.clone());
+                        let name = mixed_steam_sort_name(mode, sort_names.and_then(|names| names.get(&id))
+                            .map(String::as_str), &row.item.title, &member.title).to_owned();
                         let rank = match mode {
                             Sort::Title if !name.trim().is_empty() => Rank::Title,
                             Sort::Recent => library_search::validated_past_timestamp(row.item.last_played_unix, row.sort_now)
@@ -16166,14 +16181,121 @@ fn notification_page_row_age(
     }
 }
 
-fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+const NOTIFICATION_PAGE_LIMIT: usize = 40;
+
+/// Same time/index ordering as QAM, retaining original slots for row identity.
+/// The Unread tab selects its own window after filtering, not the unread
+/// subset of an already truncated All tab.
+struct NotificationPageWindow<'a> {
+    rows: Vec<(Id, &'a model::Notification, bool)>,
+    may_mark_all: bool,
+}
+
+impl<'a> NotificationPageWindow<'a> {
+    fn from_data(data: Option<&'a model::Notifications>, unread_only: bool) -> Self {
+        use super::steam_ui::qam::activity::notice_window_indices;
+        let Some(data) = data else { return Self { rows: Vec::new(), may_mark_all: false }; };
+        let mut counts = HashMap::<u64, usize>::new();
+        let mut unread = 0usize;
+        let candidates: Vec<_> = data.items.iter().enumerate().filter(|(_, n)| {
+            *counts.entry(n.id).or_default() += 1;
+            unread += usize::from(!n.read);
+            !unread_only || !n.read
+        }).collect();
+        let rows: Vec<_> = notice_window_indices(&candidates, NOTIFICATION_PAGE_LIMIT, |(_, n)| n.time)
+            .into_iter().map(|idx| {
+                let (slot, notice) = candidates[idx];
+                let unique = notice.id != 0 && counts[&notice.id] == 1;
+                (notification_row_focus(notice.id, slot, unique), notice, unique)
+            }).collect();
+        // A ready Client status separately attests the exact frozen IDs from
+        // this snapshot. Do not offer a whole-inbox mutation from a partial view.
+        let may_mark_all = unread > 0 && u32::try_from(unread).ok() == Some(data.unread)
+            && counts.get(&0).is_none() && counts.values().all(|&n| n == 1)
+            && rows.iter().filter(|(_, n, _)| !n.read).count() == unread;
+        Self { rows, may_mark_all }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NotificationPageScope {
+    owner: model::SteamId, epoch: u64, login: u64, visit: u64, online: bool, steam: bool,
+}
+
+#[derive(Clone)]
+struct NotificationPageTab {
+    scope: NotificationPageScope,
+    selected: usize,
+    frame: u64,
+    row_focus: Vec<Id>,
+}
+
+fn notification_page_tab_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-notifications-tab-v53", ctx.viewport_id()))
+}
+
+fn notification_page_reset(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    *bp.scroller("page") = Default::default();
+    f.stick_scroll = 0.0;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.moved = false;
+    ui.ctx().request_repaint();
+}
+
+fn notification_page_reconcile_focus(
+    bp: &mut BigPicture, prior: Option<&NotificationPageTab>,
+    window: &NotificationPageWindow<'_>, scope_changed: bool, mark_available: bool,
+) {
+    let settings = Id::unique("bp-notification-settings");
+    let mark = Id::unique("bp-notifications-mark-all");
+    if let Some(current) = bp.focus.current {
+        let retired_row = prior.is_some_and(|p| p.row_focus.contains(&current))
+            && (scope_changed || !window.rows.iter().any(|(id, _, _)| *id == current));
+        if retired_row || current == mark && (scope_changed || !mark_available) {
+            // Only a retired row/action falls back. Settings, summary,
+            // tabs, chrome and still-valid rows keep their real focus.
+            bp.focus.current = Some(settings);
+            bp.focus.by_pointer = false;
+        }
+    } else if bp.preferred.is_none() {
+        bp.preferred = Some(settings);
+    }
+}
+
+fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, mut top: f32) -> f32 {
     use client::NotificationReadStatus as Read;
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let mut mark_read: Option<Option<u64>> = None;
-    let mut consumed = false;
-    let data = f.app.state.notifications.as_ref();
+    let scope = NotificationPageScope {
+        owner: f.app.state.steam_id, epoch: f.app.state.launch_epoch,
+        login: f.app.qam_identity_epochs().0, visit: bp.page_focus_epoch,
+        online: f.app.state.online(), steam: steam_skin,
+    };
+    let tab_key = notification_page_tab_key(ui.ctx());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prior = ui.data(|d| d.get_temp::<NotificationPageTab>(tab_key));
+    let scope_changed = prior.as_ref().is_none_or(|p| p.scope != scope);
+    let foreground = ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::handoff::focused(ui.ctx()) && !super::reader_frame_marked(ui.ctx(), "covered")
+        && bp.page() == Page::Notifications && !f.app.exiting;
+    let first = foreground && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && prior.as_ref().is_none_or(|p| p.frame != frame);
+    let mut active_tab = if steam_skin {
+        prior.as_ref().filter(|p| p.scope == scope).map_or(0, |p| p.selected)
+    } else { 2 };
+    let shoulder = steam_skin && first && !scope_changed && (f.lb || f.rb);
+    if shoulder { active_tab ^= 1; }
+    let changed = first && (scope_changed || shoulder);
+    if changed {
+        notification_page_reset(bp, ui, f);
+        top = f.view.top();
+    }
+    let mut consumed = changed;
     let mark_status = f.app.state.notification_read_status(None);
+    let mark_ready = !f.app.demo && crate::shell::notification_read_ready(mark_status);
+    let settings_id = Id::unique("bp-notification-settings");
 
     if steam_skin {
         use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
@@ -16187,38 +16309,40 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         let pad_x = (38.0 * vs).min(f.view.width() * 0.08);
         let left = f.view.left() + pad_x;
         let width = (f.view.width() - 2.0 * pad_x).min(SpMetrics::CONTENT_MAX_WIDTH * vs).max(1.0);
-        let mut y = top + 12.0 * vs;
         let clip = ui.clip_rect();
 
-        // GamepadTabbedPage tab strip (`All` / `Unread`, flanked by [LB]/[RB]).
-        let tab_key = Id::unique("bp-notifications-steam-tab");
-        let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_key)).unwrap_or(0).min(1);
-        if ui.is_enabled() {
-            if f.lb {
-                active_tab = if active_tab == 0 { 1 } else { 0 };
-            } else if f.rb {
-                active_tab = (active_tab + 1) % 2;
-            }
-        }
-        let all_count = data.map_or(0, |d| d.items.len());
-        let unread_count = data.map_or(0, |d| d.unread as usize);
+        // GamepadTabbedPage tab strip: All / Unread, flanked by [LB]/[RB].
+        let all_count = f.app.state.notifications.as_ref().map_or(0, |d| d.items.len());
+        let unread_count = f.app.state.notifications.as_ref().map_or(0, |d| d.unread as usize);
         let tab_items = [
             SpTabItem { id: Id::unique("bp-notif-tab-all"), label: t!("All"), count: Some(all_count), unread_dot: false },
             SpTabItem { id: Id::unique("bp-notif-tab-unread"), label: t!("Unread"), count: Some(unread_count), unread_dot: unread_count > 0 },
         ];
-        let tab_rect = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), (46.0 * vs).max(paint::MIN_HIT_TARGET_PX)));
+        let tab_h = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+        let tab_rect = Rect::from_min_size(pos2(f.view.left(), top + 12.0 * vs), vec2(f.view.width(), tab_h));
         let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
         let family = bp.active_glyph_family(pad_mode);
-        if let Some(picked) = sp_tab_bar(ui, &mut bp.focus, tab_rect, clip, &tab_items, active_tab, family, vs) {
+        if let Some(picked) = sp_tab_bar(ui, &mut bp.focus, tab_rect, clip, &tab_items, active_tab, family, vs)
+            && first && !changed && picked != active_tab
+        {
             active_tab = picked;
+            consumed = true;
+            notification_page_reset(bp, ui, f);
+            top = f.view.top();
         }
-        ui.ctx().data_mut(|d| d.insert_temp(tab_key, active_tab));
-        y = tab_rect.bottom() + 14.0 * vs;
+        let mut y = top + tab_h + 26.0 * vs;
+        let data = f.app.state.notifications.as_ref();
+        let window = NotificationPageWindow::from_data(data, active_tab == 1);
+        let mark_available = mark_ready && window.may_mark_all;
+        if first {
+            notification_page_reconcile_focus(bp, prior.as_ref(), &window, scope_changed, mark_available);
+            let tab = NotificationPageTab { scope, selected: active_tab, frame,
+                row_focus: window.rows.iter().map(|(id, _, _)| *id).collect() };
+            ui.data_mut(|d| d.insert_temp(tab_key, tab));
+        }
 
-        // Compact header action bar: `Settings` & optional `Mark all as read`.
+        // Compact header action bar: Settings & optional Mark all as read.
         let btn_h = (42.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        let settings_id = Id::unique("bp-notification-settings");
-        bp.preferred = Some(settings_id);
         let set_w = (paint::text_width(ui.painter(), t!("Settings"), w::font_bold(SpTypography::FIELD_LABEL * vs)) + 52.0 * vs).max(120.0 * vs);
         let set_rect = Rect::from_min_size(pos2(left, y), vec2(set_w.min(width), btn_h));
         let before = bp.focus.controller_press_on(settings_id);
@@ -16228,7 +16352,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             bp.settings.open_at(super::settings::NOTIFICATIONS);
             bp.open(Page::Settings, f.now);
         }
-        if !f.app.demo && crate::shell::notification_read_ready(mark_status) {
+        if mark_available {
             let mark_label = if mark_status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
             let mark_w = (paint::text_width(ui.painter(), mark_label, w::font_bold(SpTypography::FIELD_LABEL * vs)) + 52.0 * vs)
                 .max(150.0 * vs)
@@ -16292,21 +16416,9 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                 y = rect.bottom() + 4.0 * vs;
             }
         }
-        let filtered: Vec<_> = data
-            .map(|d| {
-                d.items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| active_tab == 0 || !n.read)
-                    .take(40)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !filtered.is_empty() {
+        if !window.rows.is_empty() {
             let private = f.app.prefs.hide_chat_previews;
-            for (idx, n) in filtered {
-                let unique = n.id != 0 && data.is_some_and(|d| d.items.iter().filter(|other| other.id == n.id).count() == 1);
-                let id = notification_row_focus(n.id, idx, unique);
+            for (id, n, unique) in window.rows {
                 let attempt = NotificationPageOpenAttempt::current(&f.app.state, bp.page_focus_epoch, active_tab, id);
                 let row_h = (72.0 * vs).max(paint::MIN_HIT_TARGET_PX);
                 let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
@@ -16364,17 +16476,25 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         return y - top + 24.0 * vs;
     }
 
+    let data = f.app.state.notifications.as_ref();
+    let window = NotificationPageWindow::from_data(data, false);
+    let mark_available = mark_ready && window.may_mark_all;
+    if first {
+        notification_page_reconcile_focus(bp, prior.as_ref(), &window, scope_changed, mark_available);
+        let tab = NotificationPageTab { scope, selected: 2, frame,
+            row_focus: window.rows.iter().map(|(id, _, _)| *id).collect() };
+        ui.data_mut(|d| d.insert_temp(tab_key, tab));
+    }
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
     heading(ui, f, &mut y, t!("Notifications"));
-    let settings_id = Id::unique("bp-notification-settings");
     let before = bp.focus.controller_press_on(settings_id);
     let (r, settings) = button(bp, ui, f, settings_id, pos2(left, y), 0.0, Some(icons::GEAR), t!("Settings"), Kind::Secondary, None);
     if notification_activate(bp, ui, f, 2, settings_id, r, ui.clip_rect(), before, &settings, true, &mut consumed) {
         bp.settings.open_at(super::settings::NOTIFICATIONS);
         bp.open(Page::Settings, f.now);
     }
-    if !f.app.demo && crate::shell::notification_read_ready(mark_status) {
+    if mark_available {
         let mark_id = Id::unique("bp-notifications-mark-all");
         let before = bp.focus.controller_press_on(mark_id);
         let mark_label = if mark_status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
@@ -16421,11 +16541,9 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             y += 74.0 * s;
         }
     }
-    if let Some(data) = data.filter(|data| !data.items.is_empty()) {
+    if !window.rows.is_empty() {
         let private = f.app.prefs.hide_chat_previews;
-        for (idx, n) in data.items.iter().take(40).enumerate() {
-            let unique = n.id != 0 && data.items.iter().filter(|other| other.id == n.id).count() == 1;
-            let id = notification_row_focus(n.id, idx, unique);
+        for (id, n, unique) in window.rows {
             let attempt = NotificationPageOpenAttempt::current(&f.app.state, bp.page_focus_epoch, 2, id);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
             let before = bp.focus.controller_press_on(id);
@@ -16466,6 +16584,471 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         ui.ctx().request_repaint();
     }
     y - top + 24.0 * s
+}
+
+#[cfg(test)]
+mod m30zp_screens_anchor_tests {
+    use super::*;
+    use std::sync::Arc;
+    use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
+
+    const OWNER: model::SteamId = 76561197960349943;
+    const OTHER: model::SteamId = OWNER + 1;
+
+    // A fresh process and explicit disposable profile keep real homes,
+    // auth, downloads and artwork transport outside these screen tests.
+    // Construct the app on one Context, then use a separate Context with no
+    // HTTP/image loader to exercise the real no-art geometry and focus.
+    fn isolated(
+        selector: &str, run: impl FnOnce(&egui::Context, &mut SteamApp,
+                                       &mut tokio::sync::mpsc::UnboundedReceiver<Command>),
+    ) {
+        const CHILD: &str = "AURORA_M30ZP_SCREENS_FIXTURE_CHILD";
+        const DONE: &str = "M30ZP_SCREENS_FIXTURE_OK";
+        if std::env::var(CHILD).ok().as_deref() != Some(selector) {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::{selector}");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, selector).env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
+            {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "{output:?}");
+            return;
+        }
+        let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let init = egui::Context::default();
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(init), None);
+        assert!(app.demo);
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.state = client::State::default();
+        app.local.steam_root = profile.path().to_path_buf();
+        app.registry = extensions::Registry::default();
+        app.prefs = crate::app::Prefs::default();
+        app.demo = false;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts_with(&ctx, false);
+        run(&ctx, &mut app, &mut commands);
+        println!("{DONE}");
+    }
+
+    fn login(state: &mut client::State, owner: u64, epoch: u64) -> client::Event {
+        let event = client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() };
+        state.apply(&event);
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state.apply(&client::Event::Link(client::Link::Online));
+        event
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_fixture_frame<T>(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut SteamApp, bp: &mut BigPicture, scale: f32,
+        events: Vec<egui::Event>, lb: bool, rb: bool, x: bool, press: bool,
+        mut draw: impl FnMut(&mut Ui, &mut Frame, &mut BigPicture) -> T,
+    ) -> T {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 64.0), pos2(1920.0, 1028.0));
+        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+            focused: true, events, ..Default::default() }, |ui| {
+            ui.set_clip_rect(view);
+            bp.preferred = None;
+            let preset = super::super::system::accessibility::AccessibilityConfig {
+                ui_text_scale_pct: if scale == 1.5 { 150 } else { 100 }, ..Default::default()
+            };
+            bp.settings.set_accessibility_for_test(preset);
+            bp.focus.begin(ui, None, press);
+            bp.recording_fresh_a = press;
+            let mut actions = Vec::new();
+            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                s: scale, view, pad: 24.0, now, x, y: false, lb, rb, lt: false, rt: false,
+                start: false, stick_scroll: 0.0 };
+            result = Some(draw(ui, &mut f, bp));
+            assert!(actions.is_empty());
+        });
+        textures.finish(&mut out);
+        result.unwrap()
+    }
+
+    fn publish_inbox(state: &mut client::State, refresh: u64, data: model::Notifications, ticket: &Arc<()>) {
+        let mut ids: Vec<_> = data.items.iter().filter(|n| !n.read).map(|n| n.id).collect();
+        ids.sort_unstable();
+        let (owner, login_epoch) = (state.steam_id, state.launch_epoch);
+        let snapshot = client::Event::NotificationSnapshot { owner, login_epoch, refresh,
+            ticket: Arc::downgrade(ticket), data };
+        state.apply(&snapshot);
+        state.apply(&client::Event::NotificationReadCohort { owner, login_epoch, refresh,
+            ticket: Arc::downgrade(ticket), ids });
+        assert_eq!(state.notification_read_status(None), client::NotificationReadStatus::Unread);
+    }
+
+    #[test]
+    fn w53_notifications_page_tab_scope_scroll_reset_and_mark_all_window_guard() {
+        isolated("w53_notifications_page_tab_scope_scroll_reset_and_mark_all_window_guard", |ctx, app, commands| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let old = notification_row_focus(1, 0, true);
+            let early_read = notification_row_focus(45, 44, true);
+            let late = notification_row_focus(81, 45, true);
+            let settings = Id::unique("bp-notification-settings");
+            let mark = Id::unique("bp-notifications-mark-all");
+            let ticket = Arc::new(());
+            let inbox = |unread_count: u32, late_arrival: bool| {
+                let mut items: Vec<_> = (1..=45).map(|id| model::Notification { id, time: id,
+                    read: id > u64::from(unread_count), ..Default::default() }).collect();
+                if late_arrival {
+                    items.push(model::Notification { id: 81, time: 100_000, ..Default::default() });
+                    items.push(model::Notification { id: 82, time: 100_000, ..Default::default() });
+                }
+                model::Notifications { items, unread: unread_count + 2 * u32::from(late_arrival), ..Default::default() }
+            };
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+                    for steam in [true, false] {
+                        let skin = if steam { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault };
+                        publish_active_skin(ctx, skin);
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(skin);
+                        bp.active = true;
+                        bp.open(Page::Notifications, 0.0);
+                        app.state = client::State::default();
+                        login(&mut app.state, OWNER, 9);
+                        publish_inbox(&mut app.state, 1, inbox(41, false), &ticket);
+                        let mut page = |app: &mut SteamApp, bp: &mut BigPicture, shoulder| {
+                            paint_fixture_frame(ctx, &mut textures, app, bp, scale, vec![], false,
+                                shoulder, false, false, |ui, f, bp| {
+                                    let top = f.view.top() - bp.scroller("page").pos;
+                                    assert!(notifications(bp, ui, f, top) > 0.0);
+                                    let key = notification_page_tab_key(ui.ctx());
+                                    let saved = ui.data(|d| d.get_temp::<NotificationPageTab>(key)).unwrap();
+                                    let scroll = *bp.scroller("page");
+                                    (saved.selected, saved.row_focus, bp.focus.exists(mark), (scroll.pos, scroll.target))
+                                })
+                        };
+                        let (tab, rows, shown, _) = page(app, &mut bp, false);
+                        assert_eq!(tab, if steam { 0 } else { 2 });
+                        assert_eq!(rows.len(), 40);
+                        assert!(!shown, "the authenticated cohort exceeds the 40-slot window");
+                        if steam {
+                            assert!(!page(app, &mut bp, true).2, "the Unread tab is also bounded");
+                            page(app, &mut bp, true);
+                        }
+
+                        publish_inbox(&mut app.state, 2, inbox(1, false), &ticket);
+                        assert!(!page(app, &mut bp, false).2, "a real but old unread row is outside All's window");
+                        if steam {
+                            bp.scroller("page").pos = 520.0;
+                            bp.scroller("page").target = 800.0;
+                            bp.focus.current = Some(early_read);
+                            let (tab, rows, shown, offsets) = page(app, &mut bp, true);
+                            assert_eq!((tab, rows, shown, offsets), (1, vec![old], true, (0.0, 0.0)));
+                            assert_eq!(bp.focus.current, Some(settings), "retired row falls back without a jump");
+                            assert_eq!(bp.preferred, None);
+                            page(app, &mut bp, true);
+                            assert_eq!(bp.focus.current, Some(settings), "valid focus is not reassigned");
+                            page(app, &mut bp, true);
+                            login(&mut app.state, OTHER, 12);
+                            publish_inbox(&mut app.state, 1, inbox(1, false), &ticket);
+                            assert_eq!(page(app, &mut bp, false).0, 0);
+                            page(app, &mut bp, true);
+                            bp.back(20.0);
+                            bp.open(Page::Notifications, 21.0);
+                            assert_eq!(page(app, &mut bp, false).0, 0);
+                            page(app, &mut bp, true);
+                            let owner = app.state.steam_id;
+                            app.state.apply(&client::Event::Link(client::Link::Offline));
+                            assert_eq!(page(app, &mut bp, false).0, 0);
+                            login(&mut app.state, owner, 13);
+                        }
+                        // The source slots remain (45,46); the late records
+                        // outrank the first 40 and preserve their tie order.
+                        publish_inbox(&mut app.state, 3, inbox(0, true), &ticket);
+                        let (_, rows, shown, _) = page(app, &mut bp, false);
+                        assert!(shown);
+                        assert_eq!(&rows[..2], &[late, notification_row_focus(82, 46, true)]);
+                    }
+                });
+            }
+            assert!(commands.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn m30ze_hidden_games_tab_switch_skips_stale_cards_and_focus() {
+        isolated("m30ze_hidden_games_tab_switch_skips_stale_cards_and_focus", |ctx, app, commands| {
+            use extensions::Extension;
+            use super::super::steam_ui::library::LibraryTab;
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let event = login(&mut app.state, OWNER, 9);
+            app.state.apps = Some([(10, model::OwnedApp { app_id: 10, kind: "game".into(),
+                name: "Synthetic hidden title".into(), ..Default::default() })].into_iter().collect());
+            let mut library = Library::default();
+            let mut actions = Vec::new();
+            let theme = ui::Theme::default();
+            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
+                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            library.load(&serde_json::json!({
+                "hidden":[10], "collections_base":[OWNER,{}], "collection_owner":OWNER,
+            }).to_string());
+            assert!(library.managed_hidden(OWNER, OWNER).unwrap().contains(&10));
+            app.registry.register(library);
+            while commands.try_recv().is_ok() {}
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            let card = Id::unique(("bp-restore-hidden", OWNER, 10_u32));
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+                    for edge in 0..3 {
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                        bp.active = true;
+                        bp.open(Page::HiddenGames(OWNER), 0.0);
+                        let target = if edge == 1 { LibraryTab::NonSteam } else { LibraryTab::Favorites };
+                        bp.focus.current = Some(if edge == 2 { target.id() } else { card });
+                        let mut page = |bp: &mut BigPicture, events, lb, rb, x, departing| {
+                            paint_fixture_frame(ctx, &mut textures, app, bp, scale, events, lb, rb, x,
+                                false, |ui, f, bp| {
+                                    bp.bg_want = None;
+                                    let key = hidden_view_key(bp, ui.ctx());
+                                    let before = ui.data(|d| d.get_temp::<HiddenView>(key)).and_then(|v| v.last_frame);
+                                    let top = f.view.top();
+                                    let height = hidden_games_page(bp, ui, f, top, OWNER);
+                                    if departing {
+                                        assert_eq!((height, bp.page()), (0.0, Page::Tab(Tab::Library)));
+                                        assert_eq!(bp.steam_library_tab, target);
+                                        assert!(!bp.focus.exists(card));
+                                        assert_ne!(bp.bg_want, Some(10));
+                                        assert_ne!(bp.preferred, Some(card));
+                                        assert_eq!(ui.data(|d| d.get_temp::<HiddenView>(key)).and_then(|v| v.last_frame), before);
+                                    } else {
+                                        assert!(height > 0.0 && bp.focus.exists(card), "real preview must contain its hidden card");
+                                        assert_eq!(bp.page(), Page::HiddenGames(OWNER));
+                                    }
+                                    bp.focus.focused().map(|(r, _)| r.center())
+                                })
+                        };
+                        let center = page(&mut bp, vec![], false, false, false, false);
+                        if edge == 2 {
+                            let pos = center.unwrap();
+                            let button = |pressed| egui::Event::PointerButton { pos, pressed,
+                                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                            page(&mut bp, vec![egui::Event::PointerMoved(pos), button(true)], false, false, false, false);
+                            page(&mut bp, vec![button(false)], false, false, false, true);
+                        } else {
+                            page(&mut bp, vec![], edge == 0, edge == 1, true, true);
+                        }
+                    }
+                });
+            }
+            assert!(commands.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn w53_paused_worker_queue_promote_is_not_download_now() {
+        isolated("w53_paused_worker_queue_promote_is_not_download_now", |ctx, app, commands| {
+            use client::download::{TransferActivity, TransferPause, transfer_readback};
+            let mut textures = crate::test_textures::FrameTextures::default();
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            login(&mut app.state, OWNER, 9);
+            let (a, b, c) = (17, 21, 31);
+            let queue = [c, b]; // A occupies its own worker slot, not this list.
+            let mut raw = model::DownloadStatus { app_id: a, paused: true,
+                phase: model::DownloadPhase::Downloading, downloaded: 20, download_total: 80,
+                disk_done: 12, disk_total: 48, speed: 81, disk_speed: 32, ..Default::default() };
+            let sample = transfer_readback(&raw, true, None);
+            let held = project_queue_worker(a, sample, Some(&raw)).unwrap();
+            assert_eq!(sample.phase, TransferActivity::Paused(TransferPause::Unspecified));
+            assert_eq!((sample.network_bps, sample.disk_bps, sample.eta_seconds), (0,0,None));
+            assert_eq!((held.speed, held.disk_speed), (0,0));
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || for scale in [1.0, 1.42, 1.5] {
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.switch_tab(Tab::Downloads, 0.0, true);
+                    let key = Id::unique(("bp-re5-dl-queue", OWNER, b));
+                    bp.focus.current = Some(key);
+                    let mut row_frame = |bp: &mut BigPicture, manual, job, events, press| {
+                        paint_fixture_frame(ctx, &mut textures, app, bp, scale, events, false, false,
+                            false, press, |ui, f, bp| {
+                                let manual_block: bool = manual;
+                                let row = re5_download_pending_row(f, b, 1, queue.len(), false, manual_block);
+                                let (action, label) = row.primary.as_ref().unwrap();
+                                assert_eq!(*action, Re5DownloadAction::Move(1, 0));
+                                assert_eq!(w35_move_ids(&queue, 1, 0), Some((b, c)));
+                                assert_eq!(re5_download_footer_primary(&row, true, false).as_ref(), Some(label));
+                                assert!(re5_download_footer_primary(&row, false, false).is_none());
+                                if manual_block {
+                                    assert!(row.promote_only);
+                                    assert_eq!(label.as_str(), t!("Move to top"));
+                                    let menu = re5_download_menu_entries(&row, false);
+                                    let primary: Vec<_> = menu.iter().filter(|(act, _)| *act == Some(*action)).collect();
+                                    assert_eq!(primary.len(), 1, "row two cannot also say Move up for the very same option");
+                                    assert_eq!(primary[0].1, label.as_str());
+                                } else {
+                                    assert!(!row.promote_only);
+                                    assert_eq!(label, &i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now"));
+                                }
+                                assert!(row.options.iter().all(|(act, _)| !matches!(act, Re5DownloadAction::Resume(_))));
+                                let worker_toggle = re5_worker_toggle(&held, true).unwrap();
+                                assert_eq!(worker_toggle.0, Re5DownloadAction::Resume(a));
+                                let frame = ui.ctx().cumulative_frame_nr();
+                                let key = re5_action_frame_key(ui);
+                                let scope = Id::new((OWNER, a, job, manual_block, queue));
+                                ui.data_mut(|d| d.insert_temp(key, Re5DownloadActionFrame { frame, scope, settled:true }));
+                                let layout = re5_download_row_layout(30.0, 1510.0, 260.0, scale);
+                                let pos = layout.action.center();
+                                let (activated, options) = re5_download_row(bp, ui, layout, &row, scale, true, false);
+                                assert!(!options);
+                                (activated.then_some(*action), pos)
+                            })
+                    };
+                    let (quiet, pos) = row_frame(&mut bp, true, 9_u64, vec![], false);
+                    assert!(quiet.is_none());
+                    assert_eq!(row_frame(&mut bp, true, 9, vec![], true).0, Some(Re5DownloadAction::Move(1,0)));
+                    assert!(row_frame(&mut bp, true, 9, vec![], false).0.is_none());
+                    let pointer = |pressed| egui::Event::PointerButton { pos, pressed,
+                        button:egui::PointerButton::Primary, modifiers:egui::Modifiers::NONE };
+                    for (block_after, job_after) in [(false,9), (true,10)] {
+                        row_frame(&mut bp, true, 9, vec![], false);
+                        assert!(row_frame(&mut bp, true, 9,
+                            vec![egui::Event::PointerMoved(pos), pointer(true)], false).0.is_none());
+                        assert!(row_frame(&mut bp, block_after, job_after, vec![pointer(false)], false).0.is_none(),
+                            "resume or same-AppID replacement retires an already-pressed plate");
+                    }
+                });
+            }
+            raw.paused = false;
+            let live = transfer_readback(&raw, true, None);
+            assert_eq!((live.network_bps, live.disk_bps), (81,32));
+            assert!(commands.try_recv().is_err(), "widgets only propose the same checked reorder; no worker command");
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m30zb_mixed_title_sort_follows_display_and_keeps_typed_ties() {
+        isolated("m30zb_mixed_title_sort_follows_display_and_keeps_typed_ties", |ctx, app, commands| {
+            use super::super::collections::manual_collection_catalog;
+            use super::super::steam_ui::library::{self, CollectionKey, LibraryTab, ShortcutView};
+            use crate::builtin::library::{BpCollectionSnapshot, ShortcutRow};
+            use client::collections::local::{Member, ShortcutSource};
+            use extensions::Extension;
+            use library_search::{LibraryFilterState, LibrarySortMode as Sort};
+            let event = login(&mut app.state, OWNER, 9);
+            app.state.apps = Some([(10, "Alpha", 900), (20, "Zulu", 400)].into_iter().map(|(id, name, release)|
+                (id, model::OwnedApp { app_id: id, kind: "game".into(), name: name.into(),
+                    library_sort: model::LibrarySortMetadata { release: Some(release), ..Default::default() },
+                    ..Default::default() })).collect());
+            let mut library = Library::default();
+            let mut actions = Vec::new();
+            let theme = ui::Theme::default();
+            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
+                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            library.load(&serde_json::json!({
+                "collections_base":[OWNER,{}], "collection_owner":OWNER,
+                "custom":[{"name":"Fixture Extra", "exe":"not-a-real-executable",
+                    "steam_app_id":10, "owner_account_id":OWNER, "collection_import_owner":OWNER,
+                    "shortcut_entity":"a".repeat(64)}],
+            }).to_string());
+            let projected = library.collection_shortcut_members(OWNER);
+            assert_eq!(projected.len(), 1);
+            let shortcut_key = projected[0].key;
+            let shortcut = projected[0].member.clone();
+            assert!(matches!(&shortcut, Member::Shortcut { app_id:10, source:ShortcutSource::UserImport, .. }));
+            app.registry.register(library);
+            while commands.try_recv().is_ok() {}
+            let members = [Member::Steam(10), Member::Steam(20), shortcut];
+            let key = CollectionKey::LocalGroup { owner: OWNER, id: 7 };
+            let root = client::store::preview_root().unwrap();
+            let fixture = serde_json::json!({ "owner":OWNER, "generation":8, "ids":[7],
+                "groups":[{"name":"Fixture","games":[10,20]}], "typed_members":{"7":&members} });
+            std::fs::write(root.join(format!("local-collections-{OWNER}.json")), fixture.to_string()).unwrap();
+            let card_ids = members.each_ref().map(|member| Id::unique(("bp-lib-mixed-catalog-card", &key, member)));
+            assert_ne!(card_ids[0], card_ids[2]);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            for (lang, expected) in [(i18n::Lang::English, [0,2,1]), (i18n::Lang::SimplifiedChinese, [2,1,0])] {
+                crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+                    let mut bp = BigPicture::default();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.active = true;
+                    bp.switch_tab(Tab::Library, 0.0, true);
+                    bp.steam_library_tab = LibraryTab::Collections;
+                    bp.steam_library_collection = Some((key.clone(), "Fixture".into()));
+                    let history = |a: &str, b: &str| vec![
+                        model::PlayerGame { app_id: 10, name: a.into(), ..Default::default() },
+                        model::PlayerGame { app_id: 20, name: b.into(), ..Default::default() },
+                    ];
+                    app.state.player_games.insert(OWNER, Ok(history("猫", "犬")));
+                    let mut order = |app: &mut SteamApp, bp: &mut BigPicture, mode, captions: [&str;2]| {
+                        let mut geometry = Vec::new();
+                        for (i, id) in card_ids.into_iter().enumerate() {
+                            bp.focus.current = Some(id);
+                            let rect = paint_fixture_frame(ctx, &mut textures, app, bp, scale, vec![],
+                                false, false, false, false, |ui, f, bp| {
+                                    let folders = check_folders(ui, f.app);
+                                    let catalog = Arc::new(manual_collection_catalog(f, OWNER).unwrap());
+                                    let input = SteamLibraryInputs { folders, draw_deck_badges:false,
+                                        steam_filter:LibraryFilterState { sort_mode:mode, ..Default::default() },
+                                        explicit_search_sort:None, ready_apps:Default::default(),
+                                        shortcut_view:ShortcutView::default(), shortcut_revision:1, sort_now:Some(2_000),
+                                        sources:SteamLibrarySources {
+                                            collections_snapshot:Arc::new(BpCollectionSnapshot { generation:1,
+                                                collection_rev:1, favorites:Default::default(), hidden:Default::default(),
+                                                collections:Default::default(), dynamic:Default::default() }),
+                                            imported:Some(1), discovered:Default::default(), discovered_generation:0,
+                                            shortcut_rows:vec![ShortcutRow { key:shortcut_key, name:"Fixture Extra".into(),
+                                                running:false, custom_cover:None }],
+                                            shortcut_sort_names: [(shortcut_key, "Fixture Extra".into())].into_iter().collect(),
+                                            shortcut_stops:vec![], shortcut_history:Default::default(),
+                                            collection_catalog:Some(catalog.clone()), collection_catalog_version:1,
+                                            manual_catalog:Some(catalog),
+                                        },
+                                    };
+                                    let model = Arc::new(build_steam_library_projection(bp, ui, f, false, input));
+                                    assert_eq!(model.typed_members.len(), 3);
+                                    for (i, expected) in captions.into_iter().enumerate() {
+                                        let row = model.games.iter().find(|r| r.app_id == [10,20][i]).unwrap();
+                                        assert_eq!(row.title, expected);
+                                    }
+                                    let top = f.view.top();
+                                    let (height, action) = library::draw(bp, ui, f, top, &model);
+                                    assert!(height > 0.0 && action.is_none());
+                                    assert!(card_ids.iter().all(|id| bp.focus.exists(*id)));
+                                    bp.focus.focused().unwrap().0
+                                });
+                            geometry.push((rect.top().round() as i32, rect.left().round() as i32, i));
+                        }
+                        geometry.sort_unstable();
+                        geometry.into_iter().map(|(_, _, i)| i).collect::<Vec<_>>()
+                    };
+                    let names = if lang == i18n::Lang::English { ["Alpha","Zulu"] } else { ["猫","犬"] };
+                    assert_eq!(order(app, &mut bp, Sort::Title, names), expected);
+                    assert!(app.prefs.set_bp_library_sort_as(OWNER, 20, "Aardvark"));
+                    assert_eq!(order(app, &mut bp, Sort::Title, names)[0], 1);
+                    assert!(app.prefs.set_bp_library_sort_as(OWNER, 20, ""));
+                    if lang == i18n::Lang::SimplifiedChinese {
+                        app.state.player_games.insert(OWNER, Ok(history("猫","猫")));
+                        assert_eq!(order(app, &mut bp, Sort::Title, ["猫","猫"]), [2,0,1]);
+                    }
+                    let caption = if lang == i18n::Lang::English { ["Alpha","Zulu"] } else { ["猫","猫"] };
+                    assert_eq!(order(app, &mut bp, Sort::ReleaseDate, caption), [0,1,2]);
+                });
+            }
+            assert!(commands.try_recv().is_err());
+        });
+    }
 }
 
 #[cfg(test)]
@@ -23360,6 +23943,7 @@ struct Re5DownloadRow {
     meta: String,
     right_status: Re5DownloadRightStatus,
     icon: super::steam_skin_views::DownloadActionIcon,
+    promote_only: bool,
     primary: Option<(Re5DownloadAction, String)>,
     options: Vec<(Re5DownloadAction, String)>,
     steam_os_compatible: bool,
@@ -23417,6 +24001,7 @@ impl Re5DownloadRow {
             meta,
             right_status: Re5DownloadRightStatus::None,
             icon: super::steam_skin_views::DownloadActionIcon::DownloadTray,
+            promote_only: false,
             primary: None,
             options: Vec::new(),
             steam_os_compatible: false,
@@ -23512,6 +24097,12 @@ pub(super) struct DownloadFooter {
     pub(super) options: bool,
     pub(super) menu: bool,
     pub(super) remote_clients: Option<usize>,
+}
+
+fn re5_download_footer_primary(row: &Re5DownloadRow, ready: bool, update_armed: bool) -> Option<String> {
+    row.primary.as_ref().filter(|(action, _)| ready
+        && (!matches!(action, Re5DownloadAction::Update(_)) || update_armed))
+        .map(|(_, label)| label.clone())
 }
 
 pub(super) fn download_footer(ui: &Ui, owner: model::SteamId, focus: Option<Id>) -> DownloadFooter {
@@ -24330,7 +24921,19 @@ fn re5_download_row(
                 else { (ssv::DOWNLOADS_FOCUS_ROW_BG, Color32::WHITE) };
             p.rect_filled(layout.action, paint::radius(2.0 * s), fill);
             let icon_inset = (layout.action.width() * (8.0 / 36.0)).max(2.0);
-            ssv::paint_download_action_icon(p, layout.action.shrink(icon_inset), row.icon, ink);
+            if row.promote_only {
+                // Queue-only promotion points to the top, not into the
+                // download tray that normally implies a transfer can start.
+                let c = layout.action.center();
+                let u = (layout.action.width() / 36.0).min(s);
+                let stroke = egui::Stroke::new((1.8 * u).max(1.0), ink);
+                p.line_segment([c + vec2(-8.0, -8.0) * u, c + vec2(8.0, -8.0) * u], stroke);
+                p.line_segment([c + vec2(0.0, 8.0) * u, c + vec2(0.0, -4.0) * u], stroke);
+                p.line_segment([c + vec2(-5.0, 1.0) * u, c + vec2(0.0, -4.0) * u], stroke);
+                p.line_segment([c + vec2(5.0, 1.0) * u, c + vec2(0.0, -4.0) * u], stroke);
+            } else {
+                ssv::paint_download_action_icon(p, layout.action.shrink(icon_inset), row.icon, ink);
+            }
         }
     }
     (activated, browse && !bp.focus.moved && (right_clicked || (focused && opts_pressed)))
@@ -25013,7 +25616,28 @@ fn re5_failed_copy_update(
 }
 
 
-fn re5_download_pending_row(f: &Frame, id: AppId, n: usize, queue_len: usize, next: bool) -> Re5DownloadRow {
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn re5_queue_manual_pause(
+    state: &client::State, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+) -> Option<(AppId, u64, std::mem::Discriminant<model::DownloadPhase>)> {
+    use client::download::{TransferActivity, TransferPause};
+    let frame = frame.filter(|f| f.queue_published && f.catalog_ready)?;
+    let (app, job) = frame.worker?;
+    let current = frame.current.as_ref()?;
+    let sample = state.downloads.get(&app)?;
+    (current.owner != 0 && current.login_epoch != 0
+        && (current.owner, current.login_epoch) == (state.steam_id, state.launch_epoch)
+        && (current.app, current.job) == (app, job) && sample.app_id == app
+        && state.held.worker_manually_paused((app, job))
+        && current.metrics.phase == TransferActivity::Paused(TransferPause::Unspecified)
+        && current.resumable
+        && client::ManualDownloadIntent::permits(sample, client::ManualDownloadDirection::Resume))
+        .then(|| (app, job, std::mem::discriminant(&sample.phase)))
+}
+
+fn re5_download_pending_row(
+    f: &Frame, id: AppId, n: usize, queue_len: usize, next: bool, manual_block: bool,
+) -> Re5DownloadRow {
     let status_opt = f.app.state.downloads.get(&id);
     let (done, total) = status_opt.map(model::DownloadStatus::shown).unwrap_or((0, 0));
     let owner = f.app.state.steam_id;
@@ -25031,8 +25655,19 @@ fn re5_download_pending_row(f: &Frame, id: AppId, n: usize, queue_len: usize, ne
         };
     }
     if n > 0 {
-        row.primary = Some((Re5DownloadAction::Move(n, 0), i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now")));
-        row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
+        let action = Re5DownloadAction::Move(n, 0);
+        let label = if manual_block { t!("Move to top").to_owned() }
+            else { i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now") };
+        if manual_block {
+            // For the second row Move up is the same action. Give the menu
+            // only the truthful primary caption, as on the plate and footer.
+            row.options.push((action, label.clone()));
+            row.promote_only = true;
+        }
+        row.primary = Some((action, label));
+        if n > 1 || !manual_block {
+            row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
+        }
     }
     row.icon = re5_pending_row_icon(row.primary.is_some());
     if n + 1 < queue_len { row.option(Re5DownloadAction::Move(n, n + 1), t!("Move down")); }
@@ -25293,6 +25928,12 @@ fn steam_downloads(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let reported_worker = native.as_ref().and_then(|lease| lease.worker);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let manual_pause = re5_queue_manual_pause(&f.app.state, native.as_ref());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let manual_block = manual_pause.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let manual_block = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let queue = native.as_ref().map_or(&[][..], |lease| lease.upcoming.as_slice());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_current = native.as_ref().and_then(|lease| lease.current.as_ref()).filter(|job| {
@@ -25356,7 +25997,7 @@ fn steam_downloads(
     let worker_scope = native.as_ref().map(|n| (n.worker, n.queue_published, n.catalog_ready,
         f.app.state.held.queued_target().and_then(|t| match t {
             client::download::held::CancelTarget::Queued{revision} => Some(revision), _=>None }),
-        n.current.as_ref().map(|j| (j.owner, j.login_epoch, j.app, j.job))));
+        n.current.as_ref().map(|j| (j.owner, j.login_epoch, j.app, j.job)), manual_pause));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker_scope: Option<()> = None;
     let active_keys: Vec<_> = active.iter().map(|d| (d.app_id, std::mem::discriminant(&d.phase), d.paused,
@@ -25643,7 +26284,7 @@ fn steam_downloads(
         hero_row = Some(row);
         bp.bg_want = bp.bg_want.or(Some(id));
     } else if let Some(Re5DownloadHero::Pending(id)) = hero_top {
-        let row = re5_download_pending_row(f, id, 0, queue.len(), true);
+        let row = re5_download_pending_row(f, id, 0, queue.len(), true, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { let visible=top_rect.intersect(ui.clip_rect()); if visible.is_positive(){drag_rows.push((id,Rect::NOTHING,visible));} }
         re5_download_top_input(bp, ui, top_rect, &row, None, browse, request_options, frame, &mut menu, &mut chosen);
@@ -25687,7 +26328,7 @@ fn steam_downloads(
         // Filter the rendered app, not the original queue index used by commands.
         if top_id == Some(id) { continue; }
         let next = upcoming.is_empty() && active_download.is_some();
-        upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next));
+        upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next, manual_block));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
@@ -26260,12 +26901,7 @@ fn steam_downloads(
         if menu.is_none() && let Some(id) = bp.focus.current {
             if let Some(row) = groups.iter().flatten().find(|row| row.key == id) {
                 footer.options = !row.options.is_empty();
-                if let Some((act, label)) = &row.primary
-                    && ready && (!matches!(act, Re5DownloadAction::Update(_)) || update_armed)
-                {
-                    footer.primary = Some(label.clone());
-                }
-
+                footer.primary = re5_download_footer_primary(row, ready, update_armed);
             } else if clear_available && id == remove_all_key {
                 if ready { footer.primary = Some(i18n::steam_loc_or("#Downloads_RemoveAll", "Clear All")); }
             } else if hero_key_opt == Some(id) {
@@ -26299,7 +26935,8 @@ fn steam_downloads(
                     == (new.owner,new.login_epoch,new.app,new.job));
             let current_live = live.as_ref().and_then(|q| q.current.as_ref());
             let permitted = match action {
-                Re5DownloadAction::Move(..) => queue_current,
+                Re5DownloadAction::Move(..) => queue_current
+                    && manual_pause == re5_queue_manual_pause(&f.app.state, live.as_ref()),
                 Re5DownloadAction::Stop(id, true, _) => queue_current && queue.contains(&id),
                 Re5DownloadAction::Pause(id) =>
                     worker_current && current_live.is_some_and(|job| job.app == id && job.pausable),

@@ -732,6 +732,12 @@ impl Queue {
         self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::GameplayPolicy) && !w.games.is_empty())
     }
 
+    /// Read-only observation of the manual origin on this exact live job.
+    /// A new job, even for the same AppID, never inherits the old origin.
+    pub fn worker_manually_paused(&self, (app, job): (AppId, u64)) -> bool {
+        app != 0 && job != 0 && self.worker() == Some((app, job)) && self.manually_paused(app)
+    }
+
     pub(crate) fn manually_paused(&self, id: AppId) -> bool {
         self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::Manual))
     }
@@ -1228,6 +1234,29 @@ mod tests {
 
     fn live() -> Queue {
         Queue { catalog_ready: true, ..Queue::default() }
+    }
+
+    #[test]
+    fn w53_manual_pause_projection_is_exact_worker_and_not_a_policy_pause() {
+        let mut queue = live();
+        let item = |job, pause_origin| Worker {
+            app_id: 17, job, pause_origin, games: Default::default(), frozen: None, persisted: false,
+        };
+        assert!(!queue.worker_manually_paused((17, 41)));
+        queue.worker = Some(item(41, None));
+        queue.manual_control(17, true);
+        assert!(queue.worker_manually_paused((17, 41)));
+        assert!(!queue.worker_manually_paused((18, 41)));
+        assert!(!queue.worker_manually_paused((17, 42)));
+        queue.manual_control(17, false);
+        assert!(!queue.worker_manually_paused((17, 41)));
+        for origin in [PauseOrigin::GameplayPolicy, PauseOrigin::Sleep, PauseOrigin::ScheduleWindow] {
+            queue.worker = Some(item(42, Some(origin)));
+            assert!(!queue.worker_manually_paused((17, 42)));
+        }
+        queue.worker = Some(item(42, Some(PauseOrigin::Manual)));
+        assert!(!queue.worker_manually_paused((17, 41)));
+        assert!(queue.worker_manually_paused((17, 42)));
     }
 
     #[test]
