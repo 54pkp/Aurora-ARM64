@@ -81,18 +81,17 @@ pub fn catalog_facts(app: &model::OwnedApp) -> FacetFacts {
 }
 
 /// V1 OR-category and exact-language semantics are kept; V2/V3 require all
-/// selected categories and trimmed language keys. Unknown versions fail.
+/// selected categories and the live Library's language identities. Unknown versions fail.
 pub fn metadata_matches(version: u8, categories: &BTreeSet<u32>, languages: &BTreeSet<String>,
     compatibility: Option<FacetCompatibility>, facts: &FacetFacts) -> bool {
     match version {
         1 => (categories.is_empty() || facts.categories.iter().any(|c| categories.contains(c)))
             && (languages.is_empty() || facts.languages.iter().any(|l|
                 languages.iter().any(|w| w.eq_ignore_ascii_case(l)))),
-        // Match Gap16's actual native predicate, including trimmed
-        // catalog language values. Never broaden a V2 category set.
+        // Match Gap16's live facet identity without broadening category matches.
         2 | 3 => categories.iter().all(|c| facts.categories.contains(c))
             && (languages.is_empty() || facts.languages.iter().any(|l|
-                languages.iter().any(|w| w.eq_ignore_ascii_case(l.trim()))))
+                languages.iter().any(|w| i18n::library_languages_match(l, w))))
             && compatibility.is_none_or(|c| c.matches(facts.categories.contains(&FULL_CONTROLLER_CATEGORY),
                 facts.deck_compat,facts.steamos_compat)),
         _ => false,
