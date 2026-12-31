@@ -93,6 +93,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     if detail_page {
         if hv.ach_page.bind(AchievementPageScope {
             owner, epoch: scope.epoch, app, friend, online, language: lang.clone(),
+            visit: launcher.map(|input| input.visit),
         }) == PageBinding::NewSubject {
             hv.ach_filter=0;
             hv.ach_sort=0;
@@ -604,6 +605,7 @@ struct AchievementPageScope {
     friend: Option<SteamId>,
     online: bool,
     language: String,
+    visit: Option<u64>,
 }
 
 #[derive(Default)]
@@ -611,6 +613,8 @@ pub(super) struct AchievementPage {
     scope: Option<AchievementPageScope>,
     global: bool,
     query: String,
+    // Only committed text crosses a native tab change, within this page visit.
+    inactive_query: String,
     draft: String,
     editing: bool,
     composing: bool,
@@ -627,7 +631,7 @@ enum PageBinding {
 impl AchievementPageScope {
     fn same_subject(&self, other: &Self) -> bool {
         self.owner == other.owner && self.epoch == other.epoch && self.app == other.app
-            && self.language == other.language && self.friend == other.friend
+            && self.language == other.language && self.friend == other.friend && self.visit == other.visit
     }
 }
 
@@ -649,6 +653,14 @@ impl AchievementPage {
                 PageBinding::NewSubject
             }
         }
+    }
+
+    fn select_native_tab(&mut self, global: bool) {
+        if self.global == global { return; }
+        std::mem::swap(&mut self.query, &mut self.inactive_query);
+        self.global = global;
+        self.cancel_search();
+        self.global_read.close();
     }
 
     fn submit_search(&mut self) {
@@ -732,13 +744,13 @@ fn draw_achievement_tabs(
                     response.clicked() && ui.ctx().current_pass_index() == 0
                 };
                 if hit && !page.editing && !ui.ctx().will_discard() && page.global != global {
-                    page.global = global;
                     if native_global {
-                        page.clear_search();
-                        page.global_read.close();
+                        page.select_native_tab(global);
                         if launcher.is_some() {
-                            bp::launcher_achievement_compare(ui, false);
+                            bp::launcher_achievement_tab_changed(ui, global);
                         }
+                    } else {
+                        page.global = global;
                     }
                     ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection); });
                 }
@@ -769,12 +781,19 @@ fn show_global_achievements(
     let scope = GlobalAchievementsScope {
         owner, epoch: view.epoch, login, app: view.app, language: language.to_owned(), visit,
     };
+    let may_act = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && ui.is_enabled() && ui.is_visible() && launcher.is_none_or(|input| input.allowed);
+    let (outcome, remaining)=global_attempt(io, page, scope, may_act);
+    draw_global_outcome(ui, t, page, launcher, anchor, may_act, outcome, remaining);
+}
+
+fn global_attempt(
+    io: &mut Io, page: &mut AchievementPage, scope: GlobalAchievementsScope, may_act: bool,
+) -> (Option<client::hub::GlobalAchievementsResult>, Option<std::time::Duration>) {
     if page.global_read.ticket.as_ref().is_some_and(|ticket| !ticket.current(&scope)) {
         page.global_read.retire_attempt();
     }
 
-    let may_act = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && ui.is_enabled() && ui.is_visible() && launcher.is_none_or(|input| input.allowed);
     if may_act && page.global_read.ticket.is_none()
         && let Some(ticket) = io.state.hub.begin_global_achievements(scope.clone())
     {
@@ -783,6 +802,16 @@ fn show_global_achievements(
     }
     let outcome = page.global_read.ticket.as_ref().and_then(|ticket| ticket.read(&scope));
     let remaining = page.global_read.ticket.as_ref().and_then(|ticket| ticket.remaining());
+    (outcome, remaining)
+}
+
+// Share exactly the same error/loading/results painter with offline synthetic
+// frames; only the host can mint, dispatch or publish a real scoped read.
+fn draw_global_outcome(
+    ui: &mut Ui, t: &Theme, page: &mut AchievementPage, launcher: Option<bp::LauncherAchievementInput>,
+    anchor: Option<Rect>, may_act: bool, outcome: Option<client::hub::GlobalAchievementsResult>,
+    remaining: Option<std::time::Duration>,
+) {
     let rows = match (outcome, remaining) {
         (Some(Ok(rows)), _) => { page.global_read.error_frame = None; rows },
         (None, Some(time)) => {
@@ -878,6 +907,8 @@ fn show_global_achievements(
 fn global_search_unavailable(ui: &Ui, page: &mut AchievementPage, launcher: Option<bp::LauncherAchievementInput>) {
     page.cancel_search();
     if launcher.is_some() {
+        // A submission made against a vanished field cannot be replayed by Retry.
+        let _=bp::launcher_achievement_take_search(ui);
         bp::launcher_achievement_editing(ui, false);
     }
 }
@@ -1744,10 +1775,197 @@ mod tests {
     }
 
     #[test]
+    fn w53_global_failure_returns_to_my_committed_query() {
+        use client::hub::GlobalAchievementsFailure;
+        use PadControl::{Search, Tab, RetryError};
+
+        struct Fixture {
+            ctx: egui::Context, textures: crate::test_textures::FrameTextures,
+            host: bp::AchievementPaintHarness, state: client::State, page: AchievementPage,
+            scope: AchievementPageScope, rows: Vec<Achievement>, issued: usize,
+            outcome: u8, paint: Vec<String>, scale: f32,
+        }
+        impl Fixture {
+            fn frame(&mut self, events: Vec<egui::Event>, confirm: bool) {
+                let ctx=self.ctx.clone();
+                let mut input=egui::RawInput{focused:true, events,
+                    screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,vec2(920.0,610.0)/self.scale)),
+                    ..Default::default()};
+                if let Some(view)=input.viewports.get_mut(&egui::ViewportId::ROOT){
+                    view.native_pixels_per_point=Some(self.scale);
+                }
+                let mut out=ctx.run_ui(input, |ui|{
+                    self.host.publish(&ctx,confirm);
+                    let launch=bp::launcher_achievement_input(ui,&self.state,self.scope.app,None);
+                    self.page.bind(self.scope.clone());
+                    let t=Theme::default();
+                    draw_achievement_tabs(ui,&mut self.page,launch,egui::Id::new("w53-selection"),true);
+                    if self.page.global {
+                        let visit=self.page.global_read.observe(ctx.cumulative_frame_nr());
+                        let mut io=Io::new(&self.state,false);
+                        let scope=GlobalAchievementsScope{owner:self.scope.owner,epoch:self.scope.epoch,
+                            login:17,app:self.scope.app,language:self.scope.language.clone(),visit};
+                        let (_,remaining)=global_attempt(&mut io,&mut self.page,scope,true);
+                        self.issued+=io.cmds.iter().filter(|cmd|matches!(cmd,Command::Hub(Request::GlobalAchievements(_)))).count();
+                        // Inject only the external service's outcome/clock, after real scope
+                        // and command issuance. Never wait on or connect to an actual service.
+                        let result=match self.outcome {
+                            0=>Some(Err(GlobalAchievementsFailure::Unavailable)),
+                            1=>None,
+                            _=>Some(Ok(vec![
+                                GlobalAchievement{name:"Public nebula".into(),description:"".into(),icon:None,percent:Some(4.0)},
+                                GlobalAchievement{name:"Public other".into(),description:"".into(),icon:None,percent:None},
+                            ].into())),
+                        };
+                        draw_global_outcome(ui,&t,&mut self.page,launch,None,true,result,
+                            if self.outcome==1 {None}else{remaining});
+                    }else{
+                        detail_search(ui,&t,&mut self.page,launch);
+                        let matched=vec![None;self.rows.len()];
+                        let mut rows=filtered_achievements(&self.rows,&matched,0,0,true);
+                        apply_detail_projection(&mut rows,&matched,&self.page,0,true);
+                        for (_,r) in rows {row(ui,&t,r,None,false,None,false,false,
+                            RowPresentation{detail_page:true,show_rarity:true});}
+                    }
+                    self.host.finish(&ctx);
+                });
+                self.textures.finish(&mut out);
+                self.paint=out.shapes.iter().filter_map(|c|match &c.shape{
+                    egui::Shape::Text(t)=>Some(t.galley.job.text.clone()), _=>None,
+                }).collect();
+            }
+            fn idle(&mut self){self.frame(vec![],false);}
+            fn click(&mut self,control:PadControl){
+                let pos=self.host.rect(control).expect("present, fully visible control").center();
+                for pressed in [true,false]{
+                    self.frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                        pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+                    }],false);
+                }
+            }
+            fn enter(&mut self,word:&str){
+                self.click(Search);
+                self.frame(vec![egui::Event::Text(word.to_owned())],false);
+                for pressed in [true,false]{
+                    self.frame(vec![egui::Event::Key{key:egui::Key::Enter,physical_key:None,
+                        pressed,repeat:false,modifiers:egui::Modifiers::NONE}],false);
+                }
+                self.idle();
+            }
+            fn has(&self,txt:&str)->bool{self.paint.iter().any(|s|s==txt)}
+        }
+
+        let owner=model::account_to_steam_id(104);
+        for (lang,language) in [(i18n::Lang::English,"english"),(i18n::Lang::SimplifiedChinese,"schinese")] {
+            crate::builtin::with_language(lang,||{
+                for scale in [1.0,1.5] {
+                    let ctx=egui::Context::default();
+                    let mut fonts=egui::FontDefinitions::default();
+                    let family=fonts.families[&egui::FontFamily::Proportional].clone();
+                    for font in [w::font(14.0),w::font_semibold(14.0),w::font_bold(14.0)] {
+                        fonts.families.insert(font.family,family.clone());
+                    }
+                    ctx.set_fonts(fonts);
+                    let mut state=client::State::default();
+                    state.apply(&client::Event::ConnectingScoped{attempt:1});
+                    state.apply(&client::Event::LoggedIn{steam_id:owner,account:"synthetic".into()});
+                    state.apply(&client::Event::LaunchEpoch{owner,epoch:3});
+                    state.apply(&client::Event::Link(client::Link::Online));
+                    let scope=AchievementPageScope{owner,epoch:3,app:42,friend:None,online:true,visit:Some(7),language:language.into()};
+                    let mut f=Fixture{ctx,textures:Default::default(),host:bp::AchievementPaintHarness::new(owner,3,42,7),
+                        state,page:Default::default(),scope,rows:vec![ach("Mine comet","","",true,false),
+                        ach("Mine orbit","","",true,false)],issued:0,outcome:0,paint:vec![],scale};
+                    f.idle();f.idle();
+                    f.enter("comet");
+                    assert_eq!((&*f.page.query,&*f.page.draft),("comet","comet"));
+                    assert!(f.has("comet") && f.has("Mine comet") && !f.has("Mine orbit"));
+                    for fault in [0,1] {
+                        f.outcome=fault;
+                        let before=f.issued;
+                        f.click(Tab(true));f.idle();f.idle();
+                        assert!(f.page.global && f.page.query.is_empty());
+                        assert!(f.host.rect(RetryError).is_some() && f.paint.iter().any(|s|s.contains(i18n::tr("Try again"))));
+                        assert_eq!(f.issued,before+1);
+                        let ticket=f.page.global_read.ticket.clone().unwrap();
+                        let scope=GlobalAchievementsScope{owner,epoch:3,login:17,app:42,language:language.into(),visit:f.page.global_read.id};
+                        assert!(ticket.current(&scope));
+                        // Fault must be presented first. A fresh click retires the old ticket;
+                        // only the next draw may request another even on the same tab visit.
+                        f.click(RetryError);
+                        assert_eq!(f.issued,before+1);
+                        assert!(!ticket.current(&scope));
+                        assert!(ticket.read(&scope).is_none());
+                        f.idle();
+                        let retry=f.page.global_read.ticket.clone().unwrap();
+                        assert!(retry.current(&scope));
+                        assert_eq!(f.issued,before+2);
+                        let old_retry_pos=f.host.rect(RetryError).unwrap().center();
+                        f.click(Tab(false));
+                        assert!(!f.page.global && f.host.armed().is_none());
+                        assert!(!retry.current(&scope));
+                        // Stray release, A and late unowned text on the return frame:
+                        // no fresh target, no retry/selection/search replay.
+                        f.frame(vec![egui::Event::PointerButton{pos:old_retry_pos,
+                            button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE},
+                            egui::Event::Text("late".into())],true);
+                        assert!(!f.page.global && !f.page.editing && f.host.armed().is_none());
+                        f.idle();
+                        assert_eq!(f.host.armed(),f.host.rect(Tab(false)).map(|r|(Tab(false),r)));
+                        assert!(f.host.armed().is_some());
+                        assert_eq!((&*f.page.query,&*f.page.draft),("comet","comet"));
+                        assert!(f.has("comet") && f.has("Mine comet") && !f.has("Mine orbit"));
+                        assert_eq!(f.issued,before+2);
+                    }
+
+                    f.outcome=2;f.click(Tab(true));f.idle();f.idle();f.enter("nebula");
+                    assert!(f.has("nebula") && f.has("Public nebula") && !f.has("Public other"));
+                    f.click(Tab(false));f.idle();f.idle();
+                    assert!(f.has("comet") && f.has("Mine comet") && !f.has("Mine orbit"));
+                    f.click(Tab(true));f.idle();f.idle();
+                    assert!(f.has("nebula") && f.has("Public nebula") && !f.has("Public other"));
+                    assert!(!f.has("comet"));
+                    f.click(Search);
+                    f.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit{
+                        text:"unsubmitted".into(),active_range_chars:None,
+                    })],false);
+                    assert!(f.page.editing && f.page.composing);
+                    assert_eq!(f.page.query,"nebula");
+                    f.outcome=0;f.idle();f.idle();
+                    assert!(!f.page.editing && !f.page.composing && f.page.draft=="nebula");
+                    f.click(Tab(false));f.idle();f.idle();
+                    assert!(f.has("comet") && !f.has("unsubmitted") && f.has("Mine comet"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_achievement_tab_discards_draft_and_revokes_both_queries_on_scope_change() {
+        let s=AchievementPageScope{owner:7,epoch:2,app:3,friend:None,online:true,language:"english".into(),visit:Some(9)};
+        for different in [
+            AchievementPageScope{app:4,..s.clone()},AchievementPageScope{friend:Some(11),..s.clone()},
+            AchievementPageScope{owner:8,..s.clone()},AchievementPageScope{epoch:7,..s.clone()},
+            AchievementPageScope{language:"schinese".into(),..s.clone()},AchievementPageScope{visit:Some(10),..s.clone()},
+        ]{
+            let mut page=AchievementPage::default();page.bind(s.clone());
+            page.draft="mine".into();page.submit_search();
+            page.draft="uncommitted IME".into();page.editing=true;page.composing=true;
+            page.select_native_tab(true);
+            assert!(!page.editing&&!page.composing&&page.draft.is_empty());
+            page.draft="public".into();page.submit_search();
+            page.select_native_tab(false);assert_eq!(page.draft,"mine");
+            assert_eq!(page.bind(different),PageBinding::NewSubject);
+            assert!(page.query.is_empty()&&page.draft.is_empty()&&page.inactive_query.is_empty());
+            assert_eq!(page.bind(s.clone()),PageBinding::NewSubject);
+            page.select_native_tab(true);assert!(page.query.is_empty()&&page.draft.is_empty());
+        }
+    }
+
+    #[test]
     fn w52_detail_query_cancel_scope_and_masked_global_order() {
         let mut page = AchievementPage::default();
         let scope = AchievementPageScope {
-            owner: 1, epoch: 3, app: 9, friend: None, online: true, language: "english".into(),
+            owner: 1, epoch: 3, app: 9, friend: None, online: true, language: "english".into(), visit: None,
         };
         page.bind(scope.clone());
         page.draft = "visible".into();
