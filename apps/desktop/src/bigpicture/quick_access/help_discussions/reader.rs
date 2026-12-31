@@ -1383,8 +1383,8 @@ mod tests {
                 self.drawer.record_footer_focus(&body, clip, clip, true);
                 result.footer_select = self.drawer.footer_witness.is_some();
             });
-            assert!(!output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
             self.textures.finish(&mut output);
+            assert!(!output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
             result.shapes = output.shapes;
             result
         }
