@@ -419,8 +419,28 @@ pub(crate) fn draw_action(
     (accepted, full)
 }
 
+fn covered_stop_review_caption(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::SimplifiedChinese => "先关闭快捷访问，再长按打开停止游戏确认。",
+        i18n::Lang::French => "Fermez l’accès rapide, puis maintenez ces touches pour ouvrir la confirmation d’arrêt.",
+        i18n::Lang::Spanish => "Cierra el acceso rápido y mantén pulsados estos botones para abrir la confirmación de cierre.",
+        i18n::Lang::Russian => "Закройте быстрый доступ, затем удерживайте эти кнопки, чтобы открыть подтверждение остановки игры.",
+        i18n::Lang::English => "Close Quick Access, then hold these buttons to open the game stop review.",
+    }
+}
+
+fn keyboard_help_lines() -> Vec<String> {
+    use super::super::super::input::{self, Press};
+    input::key_map(false).into_iter().filter_map(|(key, action)| match (key, action) {
+        (egui::Key::F2, Press::QuickAccess) => Some(format!("F2 · {}", t!("Quick Access"))),
+        (egui::Key::Escape, Press::B) => Some(format!("Esc · {}", t!("Back"))),
+        _ => None,
+    }).collect()
+}
+
 /// Content-only renderer. Returns the end of its viewport content, never an
 /// action; button/pointer presses on these rows have no command consumer.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_help(
     ui: &Ui,
@@ -433,18 +453,23 @@ pub(crate) fn draw_help(
     place: Place,
     model: &HelpModel,
 ) -> f32 {
-    // With no physical Guide combinations there is no shortcut sheet to
-    // scroll or focus. Leave the real Back control in the owning page.
-    if model.family == GlyphFamily::Keyboard {
-        if active && focus.current.is_some_and(|id| {
-            id == guide_row_id(SAVE_CLIP_UNAVAILABLE)
-                || rows(model).iter().any(|row| id == guide_row_id(row.key))
-        }) {
-            focus.redirect_direction(guide_row_id("help-detail-back"));
-            ui.ctx().request_repaint();
-        }
-        return start_y;
-    }
+    draw_help_sheet(ui, focus, clip, span, start_y, scale, active, place, model, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_qam_help(
+    ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
+    active: bool, place: Place, model: &HelpModel, reviewable_after_close: bool,
+) -> f32 {
+    draw_help_sheet(ui, focus, clip, span, start_y, scale, active, place, model,
+        Some(reviewable_after_close))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_help_sheet(
+    ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
+    active: bool, place: Place, model: &HelpModel, reviewable_after_close: Option<bool>,
+) -> f32 {
     if !span.min.is_finite() || !span.max.is_finite() || span.max <= span.min {
         return start_y;
     }
@@ -464,6 +489,32 @@ pub(crate) fn draw_help(
     let width = end_x - span.min;
     let pad = (10.0 * s).min(width * 0.08);
     let inner_w = (width - 2.0 * pad).max(1.0);
+    if model.family == GlyphFamily::Keyboard {
+        if active && focus.current.is_some_and(|id| {
+            id == guide_row_id(SAVE_CLIP_UNAVAILABLE)
+                || rows(model).iter().any(|row| id == guide_row_id(row.key))
+        }) {
+            focus.redirect_direction(guide_row_id("help-detail-back"));
+            focus.take_press();
+            focus.retire_drawer_pointer_for_repaint();
+            ui.ctx().request_repaint();
+        }
+        // This is text from the real keyboard mapper, not actionable rows
+        // or a guessed Steam client chord. Only the real Back owns a hit.
+        for line in keyboard_help_lines() {
+            let label = help_label(&body, &line, inner_w, s);
+            let rect = Rect::from_min_size(pos2(span.min, y), vec2(width, label.size().y + 10.0 * s));
+            let visible = rect.intersect(clip);
+            if visible.is_positive() {
+                body.with_clip_rect(visible).galley(
+                    pos2(span.min + pad, y + 5.0 * s) - label.rect.min.to_vec2(),
+                    label, SpPalette::HIGH_EMPHASIS,
+                );
+            }
+            y = rect.bottom();
+        }
+        return y;
+    }
     let chord = guide_row_id(SAVE_CLIP_CHORD);
     let unavailable = guide_row_id(SAVE_CLIP_UNAVAILABLE);
     if active {
@@ -480,7 +531,12 @@ pub(crate) fn draw_help(
         }
     }
 
-    let current_rows = rows(model);
+    let mut current_rows = rows(model);
+    if let Some(available_after_close) = reviewable_after_close {
+        let stop = &mut current_rows[6];
+        stop.enabled &= available_after_close;
+        stop.label = covered_stop_review_caption(i18n::language());
+    }
     if active && current_rows.iter().any(|row| {
         !row.enabled && row.key != SAVE_CLIP_CHORD && focus.current == Some(guide_row_id(row.key))
     }) {
@@ -997,7 +1053,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut focus = Focus::default();
                 focus.current = Some(old);
-                assert_eq!(draw_help(ui, &mut focus, screen, span, 7.0, 1.0, true, Place::Page, &model), 7.0);
+                assert!(draw_help(ui, &mut focus, screen, span, 7.0, 1.0, true, Place::Page, &model) > 7.0);
                 let back = guide_row_id("help-detail-back");
                 assert_eq!(focus.current, Some(if old == Id::unique("elsewhere") { old } else { back }));
             });

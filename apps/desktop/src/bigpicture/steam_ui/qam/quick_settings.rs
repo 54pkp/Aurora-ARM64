@@ -475,6 +475,8 @@ pub(crate) struct QuickSettingsAvailability {
     /// Actual host permits opening the existing Audio Settings visit; not gain permission.
     pub audio_navigation_available: bool,
     pub brightness_disabled: Option<&'static str>,
+    /// An accepted backlight write is awaiting the same endpoint's readback.
+    pub brightness_pending: bool,
     pub microphone_disabled: Option<&'static str>,
     /// Reserve the original rail while the provider cannot yet attest gain
     /// or definite absence. This never supplies a value or input capability.
@@ -863,7 +865,7 @@ pub(crate) fn retire_quick_level_drag(ui: &Ui, row: &'static str, request: Optio
             data.remove::<QamLevelDrag>(key);
         }
         if row == "brightness" {
-            data.remove::<BacklightTouchFocus>(ui.id().with("qam-quick-backlight-touch-focus"));
+            data.remove::<BacklightPendingFocus>(ui.id().with("qam-quick-backlight-pending-focus"));
         }
     });
 }
@@ -1012,7 +1014,7 @@ fn toggle_release_matches(
 // A pending backlight readback can temporarily hide the observed value.
 // This anchor never grants an input lease and stores no value to replay.
 #[derive(Clone, Copy)]
-struct BacklightTouchFocus {
+struct BacklightPendingFocus {
     scope: QuickSettingsDragScope,
     endpoint: u64,
     frame: u64,
@@ -1638,7 +1640,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     // Remember the frame as well so hiding/reopening the page while held
     // cannot resume an old gesture.
     let drag_key = ui.id().with("qam-quick-level-pointer");
-    let touch_focus_key = ui.id().with("qam-quick-backlight-touch-focus");
+    let pending_focus_key = ui.id().with("qam-quick-backlight-pending-focus");
     let frame = ui.ctx().cumulative_frame_nr();
     let (pointer_pressed, pointer_released, pointer_down, pointer_origin, pointer_pos, new_or_canceled_touch) = ui.input(|i| {
         (
@@ -1652,16 +1654,16 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             })),
         )
     });
-    let backlight_touch = ui.ctx().data_mut(|data| {
-        let previous = data.get_temp::<BacklightTouchFocus>(touch_focus_key);
-        data.remove::<BacklightTouchFocus>(touch_focus_key);
+    let backlight_focus = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<BacklightPendingFocus>(pending_focus_key);
+        data.remove::<BacklightPendingFocus>(pending_focus_key);
         previous.filter(|hold| {
             Some(hold.scope) == drag_scope && hold.frame.checked_add(1) == Some(frame)
                 && !pointer_pressed && !new_or_canceled_touch
         })
     });
     let keep_backlight_focus = super::super::super::handoff::focused(ui.ctx());
-    let mut backlight_touch_next = None;
+    let mut backlight_focus_next = None;
     let mut may_continue = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
@@ -1700,11 +1702,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let volume_mute = (key == "volume").then_some(model.volume_muted);
         let writable = writable && real_geometry.is_adjustable()
             && (key != "brightness" || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99));
-        let pending_touch_focus = backlight_touch.filter(|hold| {
+        let pending_focus = backlight_focus.filter(|hold| {
             key == "brightness" && whole && keep_backlight_focus && pct.is_none()
-                && availability.brightness_disabled == Some(t!("Busy"))
-                && Some(hold.endpoint) == endpoint
-                && focus.current == Some(id) && focus.by_pointer
+                && availability.brightness_pending && nav.is_none() && !manual_scroll
+                && ui.opacity() >= 0.99 && Some(hold.endpoint) == endpoint
+                && focus.current == Some(id)
         });
         if (interactive || nav_target.is_some()) && landing == Some(id) { focus.redirect_direction(id); }
         // Known read-only levels retain their reading location, not step/write.
@@ -1732,10 +1734,10 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             // An unknown gain remains unknown; this real direction may open
             // Settings but accepts no gain pointer or step.
             Some(focus.item(ui, id, rect, Rect::NOTHING, place))
-        } else if let Some(hold) = pending_touch_focus {
-            // Keep the focused reading location across a touch release while
-            // Busy, but do not register a pointer response or steppable rail.
-            backlight_touch_next = Some(BacklightTouchFocus { frame, ..hold });
+        } else if let Some(hold) = pending_focus {
+            // Preserve the reading location only: no value, pointer response
+            // or steppable rail until the backend publishes a new sample.
+            backlight_focus_next = Some(BacklightPendingFocus { frame, ..hold });
             Some(focus.item(ui, id, rect, Rect::NOTHING, place))
         } else {
             None
@@ -1895,10 +1897,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             focus.current = Some(id);
             focus.by_pointer = true;
             if key == "brightness" && next != pct && keep_backlight_focus
-                && matches!(contact, Some(QamContact::Touch(..)))
                 && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
             {
-                backlight_touch_next = Some(BacklightTouchFocus { scope, endpoint, frame });
+                backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
             }
             return (next != pct).then_some(next);
         }
@@ -1912,6 +1913,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             return None;
         }
         let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
+        if key == "brightness" && next != pct && keep_backlight_focus
+            && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
+        {
+            backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
+        }
         (next != pct).then_some(next)
     };
 
@@ -2183,8 +2189,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     if let Some(ticket) = drag_owner {
         ui.ctx().data_mut(|data| data.insert_temp(drag_key, ticket));
     }
-    if let Some(hold) = backlight_touch_next {
-        ui.ctx().data_mut(|data| data.insert_temp(touch_focus_key, hold));
+    if let Some(hold) = backlight_focus_next {
+        ui.ctx().data_mut(|data| data.insert_temp(pending_focus_key, hold));
     }
 
     // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
@@ -2592,6 +2598,7 @@ mod tests {
         visit: u64,
         now: f64,
         tab: Id,
+        brightness_endpoint: Option<u64>,
         volume_endpoint: Option<u64>,
         native_output: bool,
         rejected_level: Option<(&'static str, Option<u64>)>,
@@ -2618,7 +2625,7 @@ mod tests {
                     ..Default::default()
                 },
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
-                volume_endpoint: None, native_output: false,
+                brightness_endpoint: None, volume_endpoint: None, native_output: false,
                 rejected_level: None, bind_output_request: None,
             }
         }
@@ -2664,7 +2671,8 @@ mod tests {
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
                     self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
                     QuickSettingsDragTargets {
-                        scope: Some(scope), volume: self.volume_endpoint, ..Default::default()
+                        scope: Some(scope), brightness: self.brightness_endpoint,
+                        volume: self.volume_endpoint, ..Default::default()
                     },
                 );
                 if let Some(request) = self.bind_output_request.take() {
@@ -4174,9 +4182,9 @@ mod tests {
                 // previous admitted touch. There is no write/drag ticket.
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let frame = ui.ctx().cumulative_frame_nr();
-                    let hold_key = ui.id().with("qam-quick-backlight-touch-focus");
+                    let hold_key = ui.id().with("qam-quick-backlight-pending-focus");
                     ui.ctx().data_mut(|data| data.insert_temp(
-                        hold_key, BacklightTouchFocus { scope, endpoint: 1, frame },
+                        hold_key, BacklightPendingFocus { scope, endpoint: 1, frame },
                     ));
                 });
                 textures.finish(&mut out);
@@ -4188,8 +4196,11 @@ mod tests {
                     microphone_pct: None, airplane_mode: Some(false), wifi_enabled: Some(false),
                     bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
                 };
-                let reason = if scenario == "unavailable" { t!("Backlight unavailable") } else { t!("Busy") };
-                let avail = QuickSettingsAvailability { brightness_disabled: Some(reason), ..Default::default() };
+                let pending = scenario != "unavailable";
+                let reason = if pending { t!("Brightness change pending.") } else { t!("Backlight unavailable") };
+                let avail = QuickSettingsAvailability {
+                    brightness_disabled: Some(reason), brightness_pending: pending, ..Default::default()
+                };
                 let viewport = if scenario == "clip" {
                     Rect::from_min_max(pane.min, egui::pos2(pane.right(), pane.top() + 48.0 * s))
                 } else { pane };
@@ -4216,6 +4227,62 @@ mod tests {
                     assert_eq!(focus.current == Some(brightness), scenario == "same", "{scenario}");
                 });
                 textures.finish(&mut out);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_qam_brightness_pending_write_retains_focus_for_touch_mouse_and_dpad() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let id = row_id("brightness");
+        for scale in [1.0, 1.42, 1.42 * 1.5] {
+            for input in ["touch", "mouse", "dpad"] {
+                let mut h = RevealHarness::new(false, 280.0, 440.0);
+                h.scale = scale;
+                h.brightness_endpoint = Some(8);
+                h.focus.current = Some(id);
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                let control = h.focus.focused().expect("visible brightness control").0;
+                let pos = egui::pos2(control.left() + 0.75 * control.width(), control.center().y);
+                let button = |pressed| Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                };
+                let touch = |phase| Event::Touch {
+                    pos, phase, device_id: TouchDeviceId(18), id: TouchId(2), force: None,
+                };
+                let changed = if input == "dpad" {
+                    h.frame(0.0, Some(Dir::Right), false, false).2
+                } else {
+                    let mut down = vec![Event::PointerMoved(pos), button(true)];
+                    if input == "touch" { down.insert(0, touch(TouchPhase::Start)); }
+                    h.frame_with_events(0.0, None, false, false, down).2
+                };
+                let Some(QuickSettingsSectionIntent::SetBrightness(admitted)) = changed else {
+                    panic!("{scale} {input}: actual control must propose a brightness write, got {changed:?}");
+                };
+                assert_ne!(admitted, 48);
+                h.model.brightness_pct = None;
+                h.model.can_set_brightness = false;
+                h.availability.brightness_disabled = Some(t!("Brightness change pending."));
+                h.availability.brightness_pending = true;
+
+                let mut released = Vec::new();
+                if input == "touch" { released.push(touch(TouchPhase::End)); }
+                if input != "dpad" { released.extend([button(false), Event::PointerGone]); }
+                assert_eq!(h.frame_with_events(0.0, None, false, false, released).2, None);
+                assert_eq!(h.focus.current, Some(id), "{scale} {input}: hold the current reading location");
+                assert!(!h.focus.was_steppable(id));
+                assert_eq!(h.frame(0.0, None, true, false).2, None, "pending confirmation is inert");
+                assert_eq!(h.focus.current, Some(id));
+                assert!(!h.focus.was_steppable(id));
+
+                h.availability.brightness_pending = false;
+                h.availability.brightness_disabled = None;
+                h.model.brightness_pct = Some(admitted);
+                h.model.can_set_brightness = true;
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                assert_eq!(h.focus.current, Some(id), "readback resumes on this row");
+                assert!(h.focus.was_steppable(id));
             }
         }
     }

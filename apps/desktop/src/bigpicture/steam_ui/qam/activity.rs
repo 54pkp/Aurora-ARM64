@@ -153,6 +153,9 @@ pub(crate) struct NotificationsModel {
     pub pending_friends: u32,
     pub confirmations: u32,
     pub items: Vec<NotificationRowItem>,
+    /// Service slots with both a live open route and an exact typed invite witness.
+    /// Presentation only; original service identities and counts stay intact.
+    pub invite_alias_slots: std::collections::HashSet<usize>,
     /// Cache presence, not a substitute for the host's live authorization.
     pub service_available: bool,
 }
@@ -302,6 +305,30 @@ fn notice_slot_selectable(model: &NotificationsModel, slots: &std::collections::
         && model.items.get(item.index).is_some_and(|actual| actual.id == item.id && actual.index == item.index)
 }
 
+fn notice_alias_identity(
+    model: &NotificationsModel, selectable: &std::collections::HashSet<usize>, item: &NotificationRowItem,
+) -> Option<Id> {
+    use crate::bigpicture::screens::chat_invites::QamInviteNotice;
+    let identity = item.invite_identity?;
+    (model.service_available && item.is_chat && item.time != 0
+        && model.invite_alias_slots.contains(&item.index)
+        && notice_slot_selectable(model, selectable, item)
+        && Some(identity) != QamInviteNotice::Uncertain.identity()).then_some(identity)
+}
+
+fn order_display_notice_rows<'a>(
+    model: &'a NotificationsModel, selectable: &std::collections::HashSet<usize>,
+    day_of: impl Fn(u64) -> Option<u64>,
+) -> Vec<(Option<u64>, &'a NotificationRowItem)> {
+    let mut representatives = std::collections::HashSet::new();
+    let mut rows = order_notice_rows(&model.items, day_of);
+    // Keep the service window exactly as before. An invalid row is not a
+    // representative: it cannot consume the first legal route for this event.
+    rows.retain(|(_, row)| notice_alias_identity(model, selectable, row)
+        .is_none_or(|identity| representatives.insert(identity)));
+    rows
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NoticeRowStamp {
     id: u64,
@@ -311,6 +338,7 @@ struct NoticeRowStamp {
     read: bool,
     is_chat: bool,
     invite_identity: Option<Id>,
+    alias_identity: Option<Id>,
     selectable: bool,
 }
 
@@ -336,6 +364,7 @@ impl NoticeRoster {
             items: ordered.iter().map(|(day, n)| NoticeRowStamp {
                 id: n.id, index: n.index, time: n.time, day: *day, read: n.read, is_chat: n.is_chat,
                 invite_identity: n.invite_identity,
+                alias_identity: notice_alias_identity(model, &slots, n),
                 selectable: notice_slot_selectable(model, &slots, n),
             }).collect(),
             owner_epoch: model.owner_epoch,
@@ -394,7 +423,14 @@ impl NoticeRoster {
         {
             return Some(settings);
         }
-        if let Some(row) = self.same_event(old) {
+        let same = if let Some(identity) = old.alias_identity {
+            // Same typed event, a new legal service ID or slot. The roster's
+            // retirement barrier still consumes the preceding A/touch release.
+            self.items.iter().find(|row| row.alias_identity == Some(identity))
+        } else {
+            self.same_event(old)
+        };
+        if let Some(row) = same {
             return Some(notice_id(row.id, row.index));
         }
         // A typed invitation can expire or be revoked while Steam keeps its
@@ -456,7 +492,9 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
         // A new server refresh invalidates read gestures even if all painted
         // rows look alike; only a semantic reorder/owner change scrolls focus.
-        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity);
+        let layout_key = |n: &NoticeRowStamp| (
+            n.id, n.index, n.time, n.day, n.is_chat, n.selectable, n.invite_identity, n.alias_identity,
+        );
         let reflow = previous.as_ref().is_some_and(|p|
             p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
                 || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts
@@ -1510,8 +1548,8 @@ pub(crate) fn draw_notifications(
     use ActivityAction as A;
     use NotificationSummaryKind as K;
 
-    let ordered = order_notice_rows(&model.items, notice_local_day);
     let selectable_slots = selectable_notice_slots(&model.items);
+    let ordered = order_display_notice_rows(model, &selectable_slots, notice_local_day);
     observe_notice_roster(ui, focus, active, model, &ordered, preferences_open);
     let mut rows = Rows {
         ui,
@@ -2347,6 +2385,7 @@ mod tests {
 
     fn fixture() -> NotificationsModel {
         NotificationsModel {
+            invite_alias_slots: Default::default(),
             owner_epoch: Some((1, 1)), refresh: 1,
             unread: 1,
             can_mark_all: true,
@@ -3356,6 +3395,91 @@ mod tests {
         model.refresh += 1;
         assert_eq!(frame(&mut focus, &model, true, vec![], 1.5).0, None);
         assert_eq!(focus.current, Some(qa_id("notification-preferences")));
+    }
+
+    #[test]
+    fn m29yz_qam_duplicate_service_invite_alias_keeps_one_current_open() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(950.0, 1030.0));
+        let pane = Rect::from_min_max(pos2(50.0, 40.0), pos2(650.0, 1010.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut model = w27_live_notice_fixture();
+        let event = Id::unique("one authenticated fixture invite");
+        let other = Id::unique("same second, different authenticated destination");
+        let uncertain = crate::bigpicture::screens::chat_invites::QamInviteNotice::Uncertain.identity();
+        let time = 1_767_225_602;
+        for n in &mut model.items {
+            n.time = time;
+            n.is_chat = true;
+            n.invite_identity = Some(event);
+        }
+        model.invite_alias_slots.extend([0, 1]);
+        let copy = |id, index, invite_identity| NotificationRowItem {
+            id, index, time, invite_identity, is_chat: true,
+            read: false, age_label: String::new(), preview_text: "same title".into(),
+        };
+        model.items.extend([copy(88, 2, Some(other)), copy(94, 3, uncertain),
+            copy(0, 4, Some(event)), copy(95, 5, Some(event)), copy(96, 6, None)]);
+        model.invite_alias_slots.extend([2, 3, 4]); // typed receiver must still prove a usable slot
+        let slots = selectable_notice_slots(&model.items);
+        let ordered = order_display_notice_rows(&model, &slots, |_| None);
+        assert_eq!(ordered.iter().map(|(_, item)| item.id).collect::<Vec<_>>(), [42, 88, 94, 0, 95, 96]);
+        assert_eq!(model.items[1].id, 77, "alias is still independently addressable in the inbox");
+        let unread = model.unread;
+
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(42, 0));
+        let mut frame = |focus: &mut Focus, model: &NotificationsModel, press, events, t| {
+            let mut captured = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(t), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                let mut pictures = Vec::new();
+                let (_, action) = draw_notifications(ui, focus, pane, span, 80.0, 1.42,
+                    true, Place::Page, model, false, |_, id, slot, r| {
+                        pictures.push((id, slot, r.center()));
+                    });
+                let key = activity_press_key(ui, ActivityPressDomain::Notice);
+                let contact = ui.ctx().data(|d| d.get_temp::<NoticePress>(key));
+                captured = Some((action, pictures, contact));
+            });
+            textures.finish(&mut out);
+            captured.unwrap()
+        };
+
+        let (action, pictures, _) = frame(&mut focus, &model, false, vec![], 1.0);
+        assert_eq!(action, None);
+        assert!(!focus.exists(notice_id(77, 1)));
+        let pos = pictures.into_iter().find(|(id, _, _)| *id == 42).unwrap().2;
+        let touch = |pressed| vec![
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(3), id: TouchId(9), pos, force: None,
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+        ];
+        frame(&mut focus, &model, false, vec![Event::PointerMoved(pos)], 1.1);
+        let (action, _, contact) = frame(&mut focus, &model, false, touch(true), 1.2);
+        assert_eq!(action, None);
+        assert!(contact.is_some());
+
+        // Make the other service ID the representative of the very same event.
+        model.items.swap(0, 1);
+        model.items[0].index = 0;
+        model.items[1].index = 1;
+        model.refresh += 1;
+        let (action, _, contact) = frame(&mut focus, &model, true, touch(false), 1.3);
+        assert_eq!(action, None, "the old press and A cannot open the new row");
+        assert!(contact.is_none());
+        assert_eq!(focus.current, Some(notice_id(77, 0)));
+        assert_eq!(frame(&mut focus, &model, true, vec![], 1.4).0,
+            Some(ActivityAction::OpenNotification { id: 77, index: 0 }));
+        assert_eq!(model.unread, unread);
+        assert_eq!(model.items[1].id, 42);
     }
 
     #[test]
