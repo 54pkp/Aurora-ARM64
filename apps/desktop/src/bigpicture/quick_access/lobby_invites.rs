@@ -37,9 +37,9 @@ impl Scope {
     // A stale scope is never authority. Only a still-visible identical local
     // visit may describe the loss of its previous confirmed room, without
     // exposing any old friend, app title or lobby identifier.
-    fn room_lost(self, state: &State, visit: Visit) -> bool {
+    fn room_readback(self) -> RoomReadback {
         RoomReadback {visit:self.visit,owner:self.owner,epoch:self.epoch,connection:self.connection,
-            app:self.app,revision:self.revision,lobby:self.lobby}.lost(state,visit)
+            app:self.app,revision:self.revision,lobby:self.lobby}
     }
 }
 
@@ -143,7 +143,7 @@ pub(super) struct Picker {
     scope: Option<Scope>, stage: Stage, filter: Filter, presented: Presented,
     serial: u64, root_scroll: f32, list_scroll: f32,
     pending_nav: Option<Navigation>,
-    lost_room: Option<Scope>, // display-only, never a review or authority
+    lost_room: Option<RoomReadback>, // display-only, never a review or authority
     choice_focus: Option<ChoiceFocus>,
     returned_submission: Option<(SteamId, ReturnedSubmission)>,
 }
@@ -384,6 +384,37 @@ impl Picker {
         }
         rows
     }
+    fn rebind_scope(
+        &mut self, rows: &mut super::DrawerRows<'_>, state: &State, visit: Visit,
+        scope: Option<Scope>, prior: Option<RoomReadback>, pending_return: bool,
+    ) -> Option<Navigation> {
+        let had_returned = self.returned_submission.is_some();
+        let focused_entry = rows.focus.current == Some(activity::lobby_action_id(Action::Open));
+        let was = self.retire();
+        self.scope = scope;
+        activity::retire_lobby_contact(rows.ui);
+
+        if scope.is_none() && (was || pending_return || had_returned) {
+            self.lost_room = prior.filter(|old| old.lost(state, visit));
+        }
+        // The old Open stays invalid even if Back already closed the child
+        // or focus was still on the closed entry before this paint.
+        (was || pending_return || focused_entry)
+            .then(|| Navigation { focus: super::qa_id("friends-page"), scroll: 0.0 })
+    }
+
+    fn paint_scope_loss(&mut self, rows: &mut super::DrawerRows<'_>, state: &State, visit: Visit, real: bool) {
+        if real && self.lost_room.is_some_and(|old| !old.lost(state, visit)) {
+            self.lost_room = None;
+        }
+        if self.lost_room.is_some() && rows.active && real && rows.ui.is_visible() {
+            let notice = [LobbyRow::note(status_label(LobbyInviteStatus::Denied))];
+            let painted = activity::draw_lobby_rows(rows.ui, rows.focus, rows.clip, rows.span, rows.y,
+                rows.s, false, rows.place, self.serial, &notice);
+            rows.y = painted.end;
+        }
+    }
+
     /// Draw the real child, or the entry before ordinary Friends. No actor
     /// call on discard/extra pass, stale scope, missing target, or unready hit.
     pub(super) fn show(&mut self,rows:&mut super::DrawerRows<'_>,state:&State,
@@ -394,32 +425,13 @@ impl Picker {
         let real=ctx.current_pass_index()==0&&!ctx.will_discard();
         let mut nav=if real{self.pending_nav.take()}else{None};
         let scope=scope.filter(|s|s.current(state));
-        if real&&scope!=self.scope {
-            let prior=self.scope;
-            let pending_return=nav.is_some();
-            let was=self.retire();self.scope=scope;nav=None;
-            activity::retire_lobby_contact(rows.ui);
-            if was || pending_return {
-                // B may already have closed the stage before this paint sees
-                // a lost room. Its Open target no longer exists. Never keep
-                // or activate it on the new scope.
-                nav=Some(Navigation{focus:super::qa_id("friends-page"),scroll:0.0});
-                if scope.is_none() {
-                    self.lost_room=prior.filter(|old|old.room_lost(state,visit));
-                }
-            }
+        if real && scope != self.scope {
+            let prior = self.scope.map(Scope::room_readback);
+            nav = self.rebind_scope(rows, state, visit, scope, prior, nav.is_some());
         }
-        if scope.is_none()||scope!=self.scope {
-            if real && self.lost_room.is_some_and(|old|!old.room_lost(state,visit)) {
-                self.lost_room=None;
-            }
-            if self.lost_room.is_some() && rows.active && real && rows.ui.is_visible() {
-                let notice=[LobbyRow::note(status_label(LobbyInviteStatus::Denied))];
-                let painted=activity::draw_lobby_rows(rows.ui,rows.focus,rows.clip,rows.span,rows.y,
-                    rows.s,false,rows.place,self.serial,&notice);
-                rows.y=painted.end;
-            }
-            return (self.is_open(),nav);
+        if scope.is_none() || scope != self.scope {
+            self.paint_scope_loss(rows, state, visit, real);
+            return (self.is_open(), nav);
         }
         if real && self.update_returned_submission(state, ctx) {
             // A gesture begun while the previous receipt was in flight may
@@ -597,6 +609,68 @@ mod tests{
         assert!(!old.lost(&state,visit),"new transport must not inherit old room");
         state.connection_attempt_floor=11;state.steam_id=8;
         assert!(!old.lost(&state,visit),"different owner must not inherit old room");
+    }
+
+    #[test]
+    fn w53_closed_lobby_scope_loss_retires_returned_status_and_focused_entry() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let visit = Visit { drawer: 1, visit: 2, page: 3, login: 4,
+            game_instance: 5, wake: 6, viewport: ViewportId::ROOT };
+        let prior = RoomReadback { visit, owner: 7, epoch: 9, connection: 11,
+            app: 42, revision: 3, lobby: 55 };
+        let mut state = State::default();
+        state.steam_id = prior.owner;
+        state.launch_epoch = prior.epoch;
+        state.connection_attempt_floor = prior.connection;
+        state.playing = Some(prior.app);
+        state.playing_revision = prior.revision;
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "synthetic".into();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = Theme::daylight();
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+
+        // A synthetic display receipt has no actor ticket. Exercise the same
+        // transition and actual note painter that Picker::show uses.
+        for (returned, focused, offline, same_visit) in [
+            (true, false, true, true), (false, true, false, true),
+            (true, true, false, true), (true, true, true, false),
+        ] {
+            state.link = if offline { client::Link::Offline } else { client::Link::Online };
+            state.game_lobby = offline.then_some(prior.lobby);
+            let current_visit = if same_visit { visit } else { Visit { visit: 77, ..visit } };
+            let mut picker = Picker::default();
+            if returned {
+                picker.returned_submission = Some((20, ReturnedSubmission::Finished(LobbyInviteStatus::TransportSubmitted)));
+            }
+            let mut focus = Focus::default();
+            focus.current = focused.then(|| activity::lobby_action_id(Action::Open));
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: rect,
+                    span: rect.x_range(), y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true };
+                let nav = picker.rebind_scope(&mut rows, &state, current_visit, None, Some(prior), false);
+                picker.paint_scope_loss(&mut rows, &state, current_visit, true);
+                result = Some((nav.map(|nav| (nav.focus, nav.scroll)), rows.y));
+            });
+            textures.finish(&mut out);
+            let (nav, end) = result.unwrap();
+            assert_eq!(nav, focused.then(|| (super::super::qa_id("friends-page"), 0.0)));
+            assert_eq!(picker.lost_room.is_some(), returned && same_visit);
+            assert!(picker.returned_submission.is_none() && picker.scope.is_none() && !picker.is_open());
+            assert_eq!(end > 30.0, returned && same_visit);
+            let unavailable = status_label(LobbyInviteStatus::Denied);
+            let submitted = status_label(LobbyInviteStatus::TransportSubmitted);
+            let note = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(note.iter().any(|text| *text == unavailable), returned && same_visit);
+            assert!(!note.iter().any(|text| text.contains(submitted)));
+        }
     }
 
     #[test]
