@@ -842,7 +842,8 @@ impl Notifications {
                 continue;
             }
             if now < active.admitted { continue; }
-            let content = placement.bounds;
+            let aperture = if steam { placement.steam_aperture(reduced_motion) } else { placement };
+            let content = aperture.bounds;
             if !content.is_finite() || !content.is_positive() { break; }
             if stack.count > 0 {
                 // Do not squeeze a cropped stub into an already occupied
@@ -856,7 +857,7 @@ impl Notifications {
                 };
                 if !fits { break; }
             }
-            if let Some(resting) = self.show_card_at_time(active, ctx, theme, placement, reduced_motion, now) {
+            if let Some(resting) = self.show_card_at_time(active, ctx, theme, aperture, reduced_motion, now) {
                 let resting = resting.intersect(content);
                 if !resting.is_positive() { break; }
                 stack.occupied = Some(stack.occupied.map_or(resting, |old| old.union(resting)));
@@ -966,6 +967,174 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_hook_top_right_achievement_and_replay_avoid_same_frame_perf_ink() {
+        use crate::app::{ReplayFeedbackKey, Toast};
+        use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot, PerfOverlayLevel};
+        use crate::bigpicture::steam_skin_overlay::{TOAST_HEIGHT, TOAST_MARGIN};
+        use egui::{FontDefinitions, FontFamily, Shape};
+        use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
+
+        fn card(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+            let ink = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == label => {
+                    let ink = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                    ink.is_positive().then_some(ink)
+                }
+                _ => None,
+            })?;
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if (r.rect.height() - TOAST_HEIGHT).abs() < 0.1
+                    && r.rect.contains(ink.center()) => Some(r.rect.intersect(s.clip_rect)),
+                _ => None,
+            })
+        }
+
+        for (lang, names, replay_names) in [
+            (i18n::Lang::English, ["Award one", "Award two", "Award three"], ["Replay started", "Clip saved"]),
+            (i18n::Lang::SimplifiedChinese, ["成就一", "成就二", "成就三"], ["已开始回放", "已保存片段"]),
+        ] {
+            for (width_px, ppp) in [(1280.0, 1.0), (1280.0, 1.5), (560.0, 1.0), (560.0, 1.5)] {
+                for reduced in [false, true] {
+                    crate::builtin::with_language(lang, || {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let mut fonts = FontDefinitions::default();
+                        let fallback = fonts.families[&FontFamily::Proportional].clone();
+                        for family in ["semibold", "bold"] {
+                            fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+                        }
+                        ctx.set_fonts(fonts);
+                        sync_overlay_active_skin_ctx(&ctx, true);
+                        let theme = Theme::aurora();
+                        let at = Instant::now();
+                        let obs = NativeHookAchievements {
+                            scope: Some(HookAchievementScope { owner: 11, login: 1, app: 7, launch: 9 }),
+                            output: Some(HookAchievementOutput { connection: 1, output: 2, resource: 3, peer: 4, birth: 5 }),
+                        };
+                        let fps = PerfOverlayLevel::FpsOnly;
+                        let capture = PerfHudSnapshot { native_fps: Some(61.0), ..Default::default() };
+                        let mut notices = Notifications::default();
+                        notices.start_at(7, 100);
+                        let mut frame = |notices: &mut Notifications, time, height, level, observation, hud: &[Toast]| {
+                            let mut panel = None;
+                            let mut stack = StackFootprint::default();
+                            let mut raw = egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width_px / ppp, height))),
+                                ..Default::default()
+                            };
+                            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                            let mut out = ctx.run_ui(raw, |ui| {
+                                let ctx = ui.ctx();
+                                panel = paint_hook_perf_panel(ctx, level, &capture, HudCorner::TopRight, (7, 9), [None; 2]);
+                                let mut placement = ToastPlacement::new(ctx.content_rect(), Align2::RIGHT_TOP, false);
+                                placement.hook_perf = panel;
+                                stack = paint_game_notice_stack(notices, true, Some(observation),
+                                    HudQuiet::default().allowed(hud), false, true, ctx, &theme, 1.0, time,
+                                    true, true, placement, reduced, false);
+                            });
+                            textures.finish(&mut out);
+                            (panel, stack, out)
+                        };
+                        let h = 720.0 / ppp;
+                        let enqueue = |n: &mut Notifications, i: usize, now| {
+                            let unlock = Achievement { name: names[i].into(), unlocked: true, ..Default::default() };
+                            n.enqueue_at(7, 100, &[(i as u32 + 1, unlock)], now, 100);
+                            n.sync_native_hook(obs, &ctx, now);
+                        };
+                        enqueue(&mut notices, 0, at);
+                        // Tight but nonempty: the FPS pill fits, the original edge cannot fit a full card.
+                        let (p, stack, out) = frame(&mut notices, at, 76.0, fps, obs, &[]);
+                        assert!(p.is_some(), "the actual managed painter must submit a panel");
+                        assert_eq!(stack.count, 0);
+                        assert!(card(&out, names[0]).is_none());
+                        assert!(notices.active[0].visible_until.get().is_none());
+                        assert_eq!(notices.active[0].deadline(), at + PENDING_TOAST_TTL);
+
+                        for i in 0..3 {
+                            let now = at + Duration::from_millis(600 * (i as u64 + 1));
+                            if i > 0 { enqueue(&mut notices, i, now); }
+                            let _ = frame(&mut notices, now, h, fps, obs, &[]); // first ink may be transparent
+                            let (p, stack, out) = frame(&mut notices, now + Duration::from_millis(220), h, fps, obs, &[]);
+                            let p = p.expect("current, painted FPS panel");
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(_))
+                                && s.shape.visual_bounding_rect().intersect(s.clip_rect).intersect(p).is_positive()));
+                            assert_eq!(stack.count, i + 1);
+                            let cards: Vec<_> = names[..=i].iter().map(|label| card(&out, label).expect("actual card and label")).collect();
+                            assert!(cards.iter().all(|r| r.is_positive() && r.top() >= p.bottom()
+                                && !r.intersect(p).is_positive()));
+                            assert!(cards.windows(2).all(|w| w[0].bottom() < w[1].top()), "FIFO and nonoverlap");
+                            for label in &names[..=i] {
+                                let glyphs: Vec<_> = out.shapes.iter().filter(|s| matches!(&s.shape,
+                                    Shape::Text(t) if t.galley.job.text == *label)).cloned().collect();
+                                let mut has_ink = false;
+                                for prim in ctx.tessellate(glyphs, out.pixels_per_point) {
+                                    if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                                        let mut bounds = Rect::NOTHING;
+                                        for v in mesh.vertices.iter().filter(|v| v.color.a() > 0) {
+                                            bounds.extend_with(v.pos);
+                                        }
+                                        let ink = bounds.intersect(prim.clip_rect);
+                                        if ink.is_positive() {
+                                            assert!(!ink.intersect(p).is_positive(), "tessellated notice over HUD");
+                                            has_ink = true;
+                                        }
+                                    }
+                                }
+                                assert!(has_ink, "no visible font-atlas triangles for the drawn label");
+                            }
+                            assert_eq!(notices.active[i].visible_until.get(), Some(now + TOAST_DURATION));
+                        }
+
+                        let typed: Vec<_> = replay_names.iter().enumerate().map(|(i, title)| Toast::replay_feedback_for_test(
+                            ReplayFeedbackKey::new(11, 7, 3, 9, i as u64 + 1), *title, "", 5.0)).collect();
+                        let now = at + Duration::from_secs(3);
+                        let (p, stack, out) = frame(&mut notices, now, h, fps, obs, &typed);
+                        let p = p.expect("actual same-pass panel");
+                        assert_eq!(stack.count, 0, "typed replay feedback preempts the routine awards");
+                        assert!(names.iter().all(|s| card(&out, s).is_none()));
+                        let [start, saved] = replay_names.map(|s| card(&out, s).expect("typed replay ink"));
+                        assert!(saved.top() >= p.bottom() && saved.bottom() < start.top());
+                        assert!(!p.intersect(start).is_positive() && !p.intersect(saved).is_positive());
+
+                        let (p, _, out) = frame(&mut notices, now, h, PerfOverlayLevel::Off, obs, &typed);
+                        assert!(p.is_none());
+                        let saved = card(&out, replay_names[1]).expect("saved receipt remains visible");
+                        assert!((saved.top() - TOAST_MARGIN).abs() < 1.0, "Off releases the original corner immediately");
+
+                        // A new renderer cannot paint an old surface's offer even if the launch is unchanged.
+                        let fresh = "Fresh output receipt";
+                        let later = now + Duration::from_millis(100);
+                        notices.enqueue_at(7, 100, &[(99, Achievement { name: fresh.into(), unlocked: true,
+                            ..Default::default() })], later, 100);
+                        notices.sync_native_hook(obs, &ctx, later);
+                        let replacement = NativeHookAchievements {
+                            scope: obs.scope,
+                            output: obs.output.map(|old| HookAchievementOutput { birth: old.birth + 1, ..old }),
+                        };
+                        let (p, stack, out) = frame(&mut notices, later, h, PerfOverlayLevel::Off, replacement, &[]);
+                        assert!(p.is_none() && stack.count == 0 && card(&out, fresh).is_none());
+                        notices.sync_native_hook(replacement, &ctx, later);
+                        let _ = frame(&mut notices, later, h, PerfOverlayLevel::Off, replacement, &[]);
+                        let (_, _, out) = frame(&mut notices, later + Duration::from_millis(350), h,
+                            PerfOverlayLevel::Off, replacement, &[]);
+                        assert!((card(&out, fresh).expect("reauthorized output").top() - TOAST_MARGIN).abs() < 1.0);
+
+                        notices.start_at(8, 110);
+                        let next = NativeHookAchievements {
+                            scope: Some(HookAchievementScope { owner: 11, login: 1, app: 8, launch: 10 }),
+                            output: Some(HookAchievementOutput { connection: 2, output: 3, resource: 4, peer: 5, birth: 6 }),
+                        };
+                        notices.sync_native_hook(next, &ctx, now);
+                        let (p, stack, out) = frame(&mut notices, now, h, PerfOverlayLevel::Off, next, &[]);
+                        assert!(p.is_none() && stack.count == 0);
+                        assert!(names.iter().chain(replay_names.iter()).all(|s| card(&out, s).is_none()));
+                    });
+                }
+            }
+        }
+    }
 
     #[test]
     fn hud_and_achievement_paint_separate_cards_in_each_corner_on_both_skins() {

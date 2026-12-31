@@ -7435,7 +7435,7 @@ fn content(
         return confirm_stop_frame(app, &ctx, chrome_t, exit);
     }
     let in_game_renderer = capture.is_some();
-    fps_hud(app, &ctx, chrome_t, capture, hud_menu_bounds);
+    let hook_perf = fps_hud(app, &ctx, chrome_t, capture, hud_menu_bounds);
     let popups = app.refresh_popups();
     sync_hud_quiet(app, main_now);
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
@@ -7456,38 +7456,17 @@ fn content(
         let reduced_motion = steam_skin && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(
             &mut app.bigpicture, &app.prefs,
         );
-        let placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open);
+        let mut placement = ToastPlacement::from_policy(ctx.content_rect(), corner, app.overlay.open);
+        placement.hook_perf = hook_perf;
         let feedback_only = app.overlay.game.is_some() && suppress_passive_in_drm();
-        // Routine achievements cannot reserve the shared card budget ahead
-        // of visible, higher-priority typed feedback. Both skins use this gate.
-        let preemption = (award_visible && placement.bounds.is_positive()
-            && (in_game_renderer || !is_odin_session()))
-            .then(|| award_preemption(hud_toasts, app.prefs.hide_chat_previews, main_now, feedback_only))
-            .flatten();
-        let stack = if let Some(preemption) = preemption {
-            if preemption == AwardPreemption::ScopedScreenshot && app.overlay.game.is_some() {
-                app.overlay.achievement_notifications.yield_to_verified_screenshot_at(Instant::now());
-            } else {
-                app.overlay.achievement_notifications.yield_to_priority_feedback();
-            }
-            achievement_notifications::StackFootprint::default()
-        } else if award_visible && native_hook {
-            // The compositor can revoke or rotate the output after ROOT
-            // promoted the card or while computing this frame's layout.
-            let now = Instant::now();
-            let observation = native_hook_achievement_observation(app, capture, now);
-            app.overlay.achievement_notifications.show_native_hook_stack(
-                &ctx, chrome_t, placement, reduced_motion, observation, now,
-            )
-        } else if award_visible {
-            app.overlay.achievement_notifications.show_stack(&ctx, chrome_t, placement, reduced_motion)
-        } else {
-            achievement_notifications::StackFootprint::default()
-        };
-        render_toasts_hud_view_budget(
+        // ROOT admission is not a grant to paint on a replaced renderer.
+        let now = Instant::now();
+        let observation = (award_visible && native_hook)
+            .then(|| native_hook_achievement_observation(app, capture, now));
+        paint_game_notice_stack(
+            &mut app.overlay.achievement_notifications, award_visible, observation,
             hud_toasts, app.prefs.hide_chat_previews, steam_skin, &ctx, chrome_t,
-            main_now, in_game_renderer, placement.after(stack.occupied), reduced_motion, feedback_only,
-            achievement_notifications::MAX_VISIBLE_TOASTS.saturating_sub(stack.count),
+            main_now, now, in_game_renderer, app.overlay.game.is_some(), placement, reduced_motion, feedback_only,
         );
     }
     overview_window(app, &ctx, chrome_t);
@@ -9572,8 +9551,8 @@ fn basic_standalone_report_scope(
 fn fps_hud(
     app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>,
     menu_bounds: [Option<Rect>; 2],
-) {
-    use crate::bigpicture::perf_hud_layout::{self, HudCorner};
+) -> Option<Rect> {
+    use crate::bigpicture::perf_hud_layout::HudCorner;
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
     if is_steam_skin(app, ctx) {
@@ -9589,7 +9568,7 @@ fn fps_hud(
         let Some((key, level)) = selected else {
             // Non-hook frames belong to the native layer owner. Off, missing
             // data or explicitly blocked never revives the independent FPS.
-            return;
+            return None;
         };
         let scope = standalone_scope(level, true, Some((key.app_id, key.launch_revision)), capture);
         let measured = app.overlay.standalone_sample.sample_for_output(
@@ -9609,17 +9588,13 @@ fn fps_hud(
         let snapshot = with_visible_host_temperatures(
             snapshot, level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures,
         );
-        crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
-            let _ = perf_hud_layout::paint_perf_hud_for_managed_game_avoiding_menu(
-                ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
-                (key.app_id, key.launch_revision), menu_bounds,
-            );
-        });
-        return;
+        return paint_hook_perf_panel(ctx, level, &snapshot,
+            HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
+            (key.app_id, key.launch_revision), menu_bounds);
     }
-    let Some(fps) = app.overlay.fps else { return };
+    let fps = app.overlay.fps?;
     let (align, offset) = match corner {
-        FpsCorner::Off => return,
+        FpsCorner::Off => return None,
         FpsCorner::TopLeft => (Align2::LEFT_TOP, vec2(12.0, if app.overlay.open { STRIP + 10.0 } else { 10.0 })),
         FpsCorner::TopRight => (Align2::RIGHT_TOP, vec2(-12.0, if app.overlay.open { STRIP + 10.0 } else { 10.0 })),
         FpsCorner::BottomLeft => (Align2::LEFT_BOTTOM, vec2(12.0, -10.0)),
@@ -9649,6 +9624,22 @@ fn fps_hud(
                     );
                 });
         });
+    None // The legacy skin does not publish managed-game geometry.
+}
+
+// Only a painter which submitted ink can reserve space. The rectangle travels
+// on the stack of this hook pass; nothing is published to a viewport cache.
+fn paint_hook_perf_panel(
+    ctx: &egui::Context, level: PerfOverlayLevel,
+    snapshot: &crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
+    corner: crate::bigpicture::perf_hud_layout::HudCorner, launch: (AppId, u64),
+    menu: [Option<Rect>; 2],
+) -> Option<Rect> {
+    crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
+        crate::bigpicture::perf_hud_layout::paint_perf_hud_for_managed_game_avoiding_menu(
+            ctx, level, snapshot, corner, launch, menu,
+        ).map(|draw| draw.panel_rect)
+    })
 }
 
 #[cfg(test)]
@@ -9684,6 +9675,7 @@ fn hud_elapsed_ms(until: f64, main_now: f64) -> Option<u32> {
 struct ToastPlacement {
     anchor: Align2,
     bounds: Rect,
+    hook_perf: Option<Rect>,
 }
 
 impl ToastPlacement {
@@ -9696,7 +9688,35 @@ impl ToastPlacement {
         if open && anchor.y() == Align::Min {
             bounds.min.y = (bounds.min.y + STRIP).min(bounds.max.y);
         }
-        Self { anchor, bounds }
+        Self { anchor, bounds, hook_perf: None }
+    }
+
+    // Find the nearest full Steam card slot on the original edge. If the HUD
+    // splits the column, use the near portion first; the next card can still
+    // use the far portion. The painter clips text, glow and animation to this
+    // aperture rather than merely moving its resting rectangle.
+    fn steam_aperture(mut self, reduced_motion: bool) -> Self {
+        use crate::bigpicture::steam_skin_overlay as skin;
+        let Some(perf) = self.hook_perf.map(|r| r.intersect(self.bounds))
+            .filter(|r| r.is_finite() && r.is_positive()) else { return self };
+        let card = |r| skin::compute_toast_rect_in_corner(r, self.anchor, 0.0);
+        let first = card(self.bounds);
+        let travel = skin::SteamToastPose::entry_dx(self.anchor, reduced_motion);
+        let lane = first.union(first.translate(vec2(travel, 0.0))).expand(skin::TOAST_MARGIN);
+        if lane.right() <= perf.left() || lane.left() >= perf.right() { return self; }
+
+        let top = self.anchor.y() == Align::Min;
+        let mut near = self.bounds;
+        if top { near.max.y = perf.top(); } else { near.min.y = perf.bottom(); }
+        let fits = |r: Rect| r.is_positive() && card(r).height() >= skin::TOAST_HEIGHT;
+        if fits(near) {
+            self.bounds = near;
+        } else {
+            let mut far = self.bounds;
+            if top { far.min.y = perf.bottom(); } else { far.max.y = perf.top(); }
+            self.bounds = if fits(far) { far } else { Rect::NOTHING };
+        }
+        self
     }
 
     fn after(mut self, occupied: Option<Rect>) -> Self {
@@ -9764,6 +9784,38 @@ fn steam_hud_toast_spec(
     })
 }
 
+// Admission, FIFO clocks and typed feedback preemption use the same pass
+// and the same aperture as the actual game painters.
+#[allow(clippy::too_many_arguments)]
+fn paint_game_notice_stack(
+    awards: &mut achievement_notifications::Notifications, award_visible: bool,
+    observation: Option<achievement_notifications::NativeHookAchievements>, hud: HudView<'_>,
+    private: bool, steam_skin: bool, ctx: &egui::Context, theme: &Theme, main_now: f64, now: Instant,
+    in_game_renderer: bool, game: bool, placement: ToastPlacement, reduced: bool, feedback_only: bool,
+) -> achievement_notifications::StackFootprint {
+    use achievement_notifications::{MAX_VISIBLE_TOASTS, StackFootprint};
+    let preemption = (award_visible && placement.steam_aperture(reduced).bounds.is_positive()
+        && (in_game_renderer || !is_odin_session()))
+        .then(|| award_preemption(hud, private, main_now, feedback_only)).flatten();
+    let stack = if let Some(priority) = preemption {
+        if priority == AwardPreemption::ScopedScreenshot && game {
+            awards.yield_to_verified_screenshot_at(now);
+        } else {
+            awards.yield_to_priority_feedback();
+        }
+        StackFootprint::default()
+    } else if !award_visible {
+        StackFootprint::default()
+    } else if let Some(observation) = observation {
+        awards.show_native_hook_stack(ctx, theme, placement, reduced, observation, now)
+    } else {
+        awards.show_stack(ctx, theme, placement, reduced)
+    };
+    render_toasts_hud_view_budget(hud, private, steam_skin, ctx, theme, main_now, in_game_renderer,
+        placement.after(stack.occupied), reduced, feedback_only, MAX_VISIBLE_TOASTS.saturating_sub(stack.count));
+    stack
+}
+
 // Existing sibling renderer fixtures deliberately take a plain queue.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -9813,16 +9865,26 @@ fn render_toasts_hud_view_budget(
         let painter = ctx.layer_painter(id);
         // 20 px clears the next card's full 14 px of entry travel as well.
         let step = skin::TOAST_HEIGHT + 20.0;
+        let mut cursor = placement;
         for (idx, spec) in hud_candidates(toasts, feedback_only)
             .filter_map(|toast| steam_hud_toast_spec(toast, hide_chat_previews, main_now))
             .take(budget)
             .enumerate()
         {
-            let card = skin::compute_toast_rect_in_corner(content, placement.anchor, step * idx as f32);
-            if !card.is_positive() {
-                break;
-            }
-            let _ = skin::paint_steam_toast_at(&painter, content, &spec, placement.anchor, reduced_motion, card);
+            let (viewport, card) = if placement.hook_perf.is_some() {
+                let aperture = cursor.steam_aperture(reduced_motion).bounds;
+                if !aperture.is_positive() { break; }
+                let card = skin::compute_toast_rect_in_corner(aperture, placement.anchor, 0.0);
+                if card.height() < skin::TOAST_HEIGHT { break; }
+                // The next slot's own edge margin supplies the spacing.
+                if placement.anchor.y() == Align::Min { cursor.bounds.min.y = card.bottom(); }
+                else { cursor.bounds.max.y = card.top(); }
+                (aperture, card)
+            } else {
+                (content, skin::compute_toast_rect_in_corner(content, placement.anchor, step * idx as f32))
+            };
+            if !card.is_positive() { break; }
+            let _ = skin::paint_steam_toast_at(&painter, viewport, &spec, placement.anchor, reduced_motion, card);
         }
         return;
     }
