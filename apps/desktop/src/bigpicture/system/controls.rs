@@ -1716,6 +1716,9 @@ enum Request {
 #[derive(Clone, Default)]
 struct Job {
     audio: Option<Request>,
+    // Only the legacy automatic cap/mute fallback carries this revocable
+    // lease. Explicit mixer, volume, mute and route actions are independent.
+    audio_hotplug_lease: Option<(Arc<std::sync::atomic::AtomicBool>, Instant)>,
     light: Option<(Backlight, u8)>,
     light_seen_raw: Option<u32>,
     adaptive_light: Option<adaptive::WriteTicket>,
@@ -1758,6 +1761,12 @@ struct Job {
 }
 
 impl Job {
+    fn hotplug_live(&self) -> bool {
+        self.audio_hotplug_lease.as_ref().is_none_or(|(lease, observed)| {
+            lease.load(Ordering::Acquire) && audio_mixer::mono::mixer_read_current(*observed)
+        })
+    }
+
     fn changes_output_route(&self) -> bool {
         match &self.audio {
             Some(Request::Switch { .. } | Request::SpeakerFallback { .. }) => true,
@@ -1852,6 +1861,11 @@ impl Job {
     }
 
     fn levels(&mut self, target: &Target, volume: Option<u8>, mute: bool) {
+        if let Some((lease, _)) = self.audio_hotplug_lease.take() {
+            // A new explicit level gesture cannot inherit a previous automatic mute.
+            lease.store(false, Ordering::Release);
+            self.audio = None;
+        }
         if let Some(Request::Levels { target: old, volume: v, mute: m }) = &mut self.audio
             && old == target
         {
@@ -1975,6 +1989,7 @@ trait Backend {
 #[derive(Default)]
 struct Report {
     audio: Option<Audio>,
+    audio_route_sampled_at: Option<Instant>,
     settings_output: Option<SettingsOutputWitness>,
     qam_pulse: Option<QamPulseRoute>,
     light: Option<Light>,
@@ -2015,8 +2030,11 @@ impl Request {
     fn valid_for(&self, audio: &Audio, require_muted: bool) -> bool {
         match self {
             Self::LimitSpeaker { target, .. } => audio.current.target == *target
+                && !mono_inlet_target(target)
                 && output_to_mixer_device(&audio.current, audio.volume, audio.muted).device_kind == AudioDeviceKind::BuiltInSpeakers,
-            Self::Switch { from, to } | Self::SpeakerFallback { from, to, .. } => {
+            Self::SpeakerFallback { from, to, .. } => audio.current.target == *from
+                && !mono_inlet_target(to) && audio.outputs.iter().any(|o| o.target == *to),
+            Self::Switch { from, to } => {
                 audio.current.target == *from && audio.outputs.iter().any(|o| o.target == *to)
             }
             Self::QamOutput { ticket, action } => ticket.key.from.target == audio.current.target
@@ -2052,7 +2070,15 @@ fn reconcile_audio_snapshot(audio: Option<Audio>) -> Option<Audio> {
     Some(audio)
 }
 
+fn mono_inlet_target(target: &Target) -> bool {
+    let name = match target {
+        Target::Pulse { name, .. } | Target::PulsePort { name, .. } | Target::Wire { name, .. } => name,
+    };
+    audio_mixer::mono::playback_inlet_name(name)
+}
+
 fn is_preferred_internal_audio(output: &Output) -> bool {
+    if mono_inlet_target(&output.target) { return false; }
     let text = match &output.target {
         Target::Pulse { name, .. } => format!("{name} {}", output.label),
         Target::PulsePort { name, port, .. } => format!("{name} {port} {}", output.label),
@@ -2084,7 +2110,7 @@ pub(crate) fn select_fallback_audio_output<'a>(
 ) -> Option<&'a Output> {
     let mut first_valid: Option<&'a Output> = None;
     for output in outputs {
-        if output.target == *unplugged {
+        if output.target == *unplugged || mono_inlet_target(&output.target) {
             continue;
         }
         if is_preferred_internal_audio(output) {
@@ -2916,9 +2942,15 @@ fn execute_with_proofs<B: Backend>(backend: &mut B, job: &Job, running: impl Fn(
     if (job.read_sysfs || job.read_levels || job.light.is_some()) && !running() {
         return report;
     }
+    if job.audio.is_some() || job.read_audio || job.read_levels {
+        // This is capture start, not receipt delivery; a graph cutover
+        // during a slow read must not renew a physical hotplug lease.
+        report.audio_route_sampled_at = Some(Instant::now());
+    }
     if let Some(req) = &job.audio {
         let queued = job.audio_queued_at.or(job.queued_at).unwrap_or(started);
         let audio_fresh = || running() && queued.elapsed() < Duration::from_secs(2)
+            && job.hotplug_live()
             && match req {
                 Request::QamOutput { ticket, .. } => ticket.live(Instant::now()),
                 _ => true,
@@ -3868,6 +3900,7 @@ impl State {
         } else {
             let job = Job {
                 audio: self.queued.audio.take(),
+                audio_hotplug_lease: self.queued.audio_hotplug_lease.take(),
                 light: self.queued.light.take(),
                 light_seen_raw: self.queued.light_seen_raw.take(),
                 adaptive_light: self.queued.adaptive_light.take(),
@@ -4140,6 +4173,23 @@ impl State {
         true
     }
 
+    fn retire_unverified_hotplug_route(&mut self) {
+        // The existing guard's None path keeps only the last definitely seen
+        // personal physical output, and revokes all of its old restore leases.
+        let _ = self.unplug_guard.observe_active_output(None, false);
+        for pending in [&self.active, &self.active_fast] {
+            if let Some((lease, _)) = &pending.audio_hotplug_lease {
+                lease.store(false, Ordering::Release);
+            }
+        }
+        if let Some((lease, _)) = self.queued.audio_hotplug_lease.take() {
+            lease.store(false, Ordering::Release);
+            self.queued.audio = None;
+            self.queued.audio_queued_at = None;
+            self.queued.require_muted = false;
+        }
+    }
+
     fn complete_job(&mut self, job: Job, mut report: Report, started_gens: Option<(u64, u64)>) {
         if !self.current() {
             return;
@@ -4253,7 +4303,13 @@ impl State {
         }
         // Even an obsolete output reply may have crossed the physical route.
         if job.changes_output_route() { self.retire_track_route(Instant::now()); }
-        let stale_audio = obsolete_qam || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
+        let revoked_hotplug = !job.hotplug_live();
+        if revoked_hotplug {
+            // A late automatic write/readback cannot replace the graph that
+            // revoked it or retire a newer physical lease. Read afresh.
+            self.queued.read_audio = true;
+        }
+        let stale_audio = obsolete_qam || revoked_hotplug || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
         let stale_light = started_gens.is_some_and(|(_, lg)| {
             lg != self.light_gen || self.active_fast.light.is_some() || self.queued.light.is_some()
         });
@@ -4373,6 +4429,9 @@ impl State {
                 discarded = volume.take().is_some();
             }
             if revoked || (discarded && matches!(self.queued.audio, Some(Request::Levels { mute: false, .. }))) {
+                if let Some((lease, _)) = self.queued.audio_hotplug_lease.take() {
+                    lease.store(false, Ordering::Release);
+                }
                 self.queued.audio = None;
                 self.queued.require_muted = false;
                 self.queued.audio_queued_at = None;
@@ -4393,9 +4452,17 @@ impl State {
             } else {
                 None
             };
-            // An open is a level-only read. Leave hotplug preferences and guard history
-            // to full route refreshes; do not read settings or enqueue a write here.
-            if !job.read_levels && let Some(audio) = self.report.audio.clone() {
+            // A Mono inlet is an intermediate playback node, not a physical
+            // endpoint. Even a level-only receipt can revoke old hotplug work,
+            // but only a verified full physical graph can authorize new work.
+            let intermediate = self.report.audio.as_ref().is_some_and(|a| mono_inlet_target(&a.current.target));
+            let missing_graph = !job.read_levels && self.report.audio.as_ref()
+                .is_none_or(|a| a.outputs.is_empty());
+            let observed = report.audio_route_sampled_at.unwrap_or(now);
+            let unsettled_graph = !audio_mixer::mono::mixer_read_current(observed);
+            if intermediate || missing_graph || unsettled_graph {
+                self.retire_unverified_hotplug_route();
+            } else if !job.read_levels && let Some(audio) = self.report.audio.clone() {
                 let prefs = self.live_audio_prefs();
                 let dev = output_to_mixer_device(&audio.current, audio.volume, audio.muted);
                 // Only auto-mute speakers on passive hotplug refreshes when user enabled auto_mute_on_unplug.
@@ -4409,9 +4476,11 @@ impl State {
                         self.queued.audio = Some(Request::LimitSpeaker {
                             target: audio.current.target, ceiling, mute,
                         });
+                        self.queued.audio_hotplug_lease = Some((Arc::new(std::sync::atomic::AtomicBool::new(true)), observed));
                         self.queued.audio_queued_at = Some(now);
                     } else if mute {
                         self.queued.levels(&audio.current.target, None, true);
+                        self.queued.audio_hotplug_lease = Some((Arc::new(std::sync::atomic::AtomicBool::new(true)), observed));
                         self.queued.audio_queued_at = Some(now);
                     }
                 }
@@ -4428,8 +4497,12 @@ impl State {
             let expected = job.light.as_ref().map(|(key, pct)| key.raw_target(*pct))
                 .or_else(|| self.report.light.as_ref().map(|l| l.raw));
             let raw_light_present = report.light.is_some();
-            if job.adaptive_light.is_none() && self.report.light.as_ref().zip(report.light.as_ref())
-                .is_some_and(|(before,after)|before.raw!=after.raw) {
+            // A changed physical raw that is not this ticket's exact target
+            // is external evidence, even on an adaptive job's own completion.
+            // An unsuccessful write with unchanged raw remains unconfirmed.
+            if self.report.light.as_ref().zip(report.light.as_ref())
+                .is_some_and(|(before, after)| before.raw != after.raw
+                    && job.adaptive_light.as_ref().is_none_or(|t| after.raw != t.desired)) {
                 self.revoke_adaptive();
             }
             let adaptive_confirmed=!report.light_error;
@@ -7853,6 +7926,112 @@ fn odin3_perceptual_backlight_curve_is_monotonic_and_sublinear() {
         let light = Light { id: panel.clone(), raw, writable: true };
         // Anti-blackout floor (raw >= 1) never reports a false 0%.
         assert_eq!(light.percent(), pct.max(1));
+    }
+}
+
+#[test]
+fn w53_mono_inlet_never_arms_speaker_hotplug_write() {
+    // Use the real Pulse Host parser and normal worker/reducer boundary, never
+    // device I/O. The native virtual inlet deliberately has no active port.
+    struct Pulse {
+        rows: Vec<(&'static str, &'static str, u32)>,
+        current: &'static str,
+        writes: Vec<Vec<String>>,
+    }
+    impl host::Executor for Pulse {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            match (tool, args) {
+                ("pactl", ["get-default-sink"]) => Some(self.current.into()),
+                ("pactl", ["--format=json", "list", "sinks"]) => {
+                    let rows: Vec<_> = self.rows.iter().map(|(name, label, index)| serde_json::json!({
+                        "name": name, "description": label, "index": index, "mute": false,
+                        "volume": {"front-left": {"value_percent":"140%", "value":91750}},
+                    })).collect();
+                    Some(serde_json::to_string(&rows).unwrap())
+                }
+                ("pactl", ["set-sink-volume" | "set-sink-mute" | "set-default-sink", ..])
+                | ("wpctl", ["set-volume" | "set-mute" | "set-default", ..]) => {
+                    self.writes.push(args.iter().map(|s| s.to_string()).collect());
+                    None
+                }
+                _ => None,
+            }
+        }
+    }
+    const USB: (&str, &str, u32) = ("alsa_output.usb.synthetic", "USB A", 1);
+    const BT_A: (&str, &str, u32) = ("bluez_output.synthetic_a", "Bluetooth A", 2);
+    const BT_B: (&str, &str, u32) = ("bluez_output.synthetic_b", "Bluetooth B", 3);
+    const SPEAKER: (&str, &str, u32) = ("alsa_output.internal.speaker", "Built-in Speakers", 4);
+    const INLET: (&str, &str, u32) = ("aurora.accessibility.mono.21-9.in", "Aurora Mono Audio", 5);
+    fn refresh(state: &mut State, host: &mut host::Host<Pulse>, rows: &[(&'static str, &'static str, u32)], current: &'static str) {
+        host.exec.rows = rows.to_vec();
+        host.exec.current = current;
+        state.queued.read_audio = true;
+        let job = state.next();
+        let report = execute(host, &job, || true);
+        assert!(report.audio.is_some(), "a genuine complete graph must reach State");
+        state.complete(report);
+    }
+    for personal in [USB, BT_A] {
+        for auto in [false, true] {
+            for next in [SPEAKER, BT_B] {
+                let mut state = State::default();
+                state.audio_prefs_override = Some(AudioUiPrefs {
+                    auto_mute_on_unplug: auto, max_safe_volume_pct: 75, ..Default::default()
+                });
+                let mut host = host::Host { exec: Pulse { rows: vec![], current: personal.0, writes: vec![] } };
+                refresh(&mut state, &mut host, &[personal, SPEAKER], personal.0);
+                for _ in 0..2 {
+                    refresh(&mut state, &mut host, &[personal, SPEAKER, INLET], INLET.0);
+                    assert!(state.queued.audio.is_none());
+                    assert!(!state.unplug_guard.speaker_needs_cap);
+                    let audio = state.report.audio.as_ref().unwrap();
+                    assert!(mono_inlet_target(&audio.current.target));
+                    let personal_target = &audio.outputs.iter().find(|o| matches!(&o.target,
+                        Target::Pulse { name, .. } if name == personal.0)).unwrap().target;
+                    assert!(select_fallback_audio_output(personal_target,
+                        &[audio.current.clone()]).is_none());
+                    assert!(!(Request::LimitSpeaker { target: audio.current.target.clone(), ceiling: 75, mute: true })
+                        .valid_for(audio, false));
+                    assert!(host.exec.writes.is_empty());
+                }
+                if next == SPEAKER {
+                    refresh(&mut state, &mut host, &[SPEAKER], next.0);
+                } else {
+                    refresh(&mut state, &mut host, &[next, SPEAKER], next.0);
+                }
+                if next == SPEAKER {
+                    // Only the real replacement is protected, irrespective of
+                    // whether the separate auto-mute preference is on.
+                    assert!(matches!(&state.queued.audio,
+                        Some(Request::LimitSpeaker { target: Target::Pulse { name, .. }, ceiling: 75, mute })
+                            if name == SPEAKER.0 && *mute == auto));
+                    let old = state.next_fast();
+                    assert!(old.hotplug_live());
+                    // Observe another intermediate graph before the old
+                    // fast fallback worker acts, then even the same numeric
+                    // physical speaker cannot revive the revoked old write.
+                    host.exec.rows = vec![personal, SPEAKER, INLET];
+                    host.exec.current = INLET.0;
+                    state.queued.read_audio = true;
+                    let (slow, ag, lg) = state.next_slow();
+                    let report = execute(&mut host, &slow, || true);
+                    state.complete_slow(report, ag, lg);
+                    assert!(!old.hotplug_live());
+                    host.exec.current = SPEAKER.0;
+                    let late = execute(&mut host, &old, || true);
+                    assert!(late.audio_error);
+                    assert!(host.exec.writes.is_empty());
+                    state.complete_fast(late);
+                    assert!(state.report.audio.as_ref().is_some_and(|a| mono_inlet_target(&a.current.target)));
+                } else {
+                    assert!(state.queued.audio.is_none(), "another real personal output is not speakers");
+                }
+                refresh(&mut state, &mut host, &[personal, SPEAKER], personal.0);
+                assert!(state.queued.audio.is_none());
+                assert!(host.exec.writes.is_empty(), "no gain, mute or reselect during virtual transitions");
+            }
+        }
     }
 }
 
