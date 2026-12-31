@@ -5993,8 +5993,12 @@ struct UpdatePolicyReview {
     global_background:Option<bool>,
 }
 impl UpdatePolicyReview {
+    fn raw(self) -> (u8, u8) {
+        (self.auto, self.background)
+    }
+
     fn same_local(self,other:Self)->bool {
-        (self.auto,self.background)==(other.auto,other.background)
+        self.raw() == other.raw()
     }
 }
 fn property_update_review(f:&mut Frame<'_>,owner:model::SteamId,id:AppId)->Option<UpdatePolicyReview> {
@@ -6067,6 +6071,112 @@ fn property_update_choice(
             .filter(|mode| *mode <= 2 && *mode != review.background),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateApplyAttempt {
+    Stale,
+    Refused,
+    Readback(Option<(u8, u8)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateApplyStatus {
+    Rejected,
+    Unconfirmed,
+    SessionOnly,
+}
+
+// A view-local acknowledgement. The library's setters can only acknowledge
+// live state, not the host's later asynchronous save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UpdateApplyNotice {
+    key: Id,
+    kind: PropertiesDropdownKind,
+    last_frame: u64,
+    previous: (u8, u8),
+    readback: Option<(u8, u8)>,
+    desired: u8,
+    status: UpdateApplyStatus,
+}
+
+impl UpdateApplyNotice {
+    fn displayed_value(self, live: u8) -> u8 {
+        if self.status == UpdateApplyStatus::SessionOnly || live == u8::MAX { live }
+        else if self.kind == PropertiesDropdownKind::AutoUpdate { self.previous.0 }
+        else { self.previous.1 }
+    }
+}
+
+fn apply_properties_update_choice(
+    key: Id, kind: PropertiesDropdownKind, shown: Option<UpdatePolicyReview>,
+    observed: Option<UpdatePolicyReview>, outcome: SpDropdownOutcome, frame: u64,
+    apply: impl FnOnce(UpdatePolicyReview, u8) -> UpdateApplyAttempt,
+) -> Option<UpdateApplyNotice> {
+    let SpDropdownOutcome::Selected(index) = outcome else { return None; };
+    let desired = property_update_choice(kind, shown, observed, index)?;
+    let observed = observed?;
+    let previous = observed.raw();
+    let expected = match kind {
+        PropertiesDropdownKind::AutoUpdate => (desired, previous.1),
+        PropertiesDropdownKind::BackgroundDownloads => (previous.0, desired),
+        _ => return None,
+    };
+    let (status, readback) = match apply(observed, desired) {
+        UpdateApplyAttempt::Stale => return None,
+        UpdateApplyAttempt::Refused => (UpdateApplyStatus::Rejected, None),
+        UpdateApplyAttempt::Readback(Some(pair)) if pair == expected =>
+            (UpdateApplyStatus::SessionOnly, Some(pair)),
+        UpdateApplyAttempt::Readback(readback) => (UpdateApplyStatus::Unconfirmed, readback),
+    };
+    Some(UpdateApplyNotice { key, kind, last_frame: frame, previous, readback, desired, status })
+}
+
+fn properties_update_apply_key() -> Id {
+    Id::unique("properties-updates-apply-notice")
+}
+
+fn observe_properties_update_apply(
+    ctx: &egui::Context, key: Option<Id>, live: Option<UpdatePolicyReview>, frame: u64,
+) -> Option<UpdateApplyNotice> {
+    let id = properties_update_apply_key();
+    ctx.data_mut(|data| {
+        let notice = data.get_temp::<UpdateApplyNotice>(id)?;
+        let same_raw = live.is_some_and(|review| {
+            review.raw() == notice.readback.unwrap_or(notice.previous)
+        });
+        if Some(notice.key) != key || !performance_contiguous(notice.last_frame, frame)
+            || !same_raw
+        {
+            data.remove::<UpdateApplyNotice>(id);
+            return None;
+        }
+        let current = UpdateApplyNotice { last_frame: frame, ..notice };
+        data.insert_temp(id, current);
+        Some(current)
+    })
+}
+
+fn properties_update_apply_subtitle<'a>(
+    source: Option<&'a str>, notice: Option<UpdateApplyNotice>, live: u8, writable: bool,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    let Some(notice) = notice else { return source.map(Cow::Borrowed); };
+    let mut lines = source.map_or_else(String::new, |source| format!("{source}\n"));
+    match notice.status {
+        UpdateApplyStatus::Rejected => lines.push_str(t!("Could not save settings.")),
+        UpdateApplyStatus::Unconfirmed => lines.push_str(t!("Not verified")),
+        UpdateApplyStatus::SessionOnly => lines.push_str(&format!(
+            "{} · {}: {}", t!("Current session"), t!("Save"), t!("Not verified"),
+        )),
+    }
+    // Retry is a new explicit selection in the same control. A mode already
+    // live in this session is not a new selection and must never be replayed.
+    if notice.status != UpdateApplyStatus::SessionOnly && writable && live != notice.desired {
+        lines.push_str(" · ");
+        lines.push_str(t!("Retry"));
+    }
+    Some(Cow::Owned(lines))
 }
 
 fn property_update_block(review: Option<UpdatePolicyReview>, write_ready: bool) -> Option<&'static str> {
@@ -6239,6 +6349,205 @@ fn w52_updates_rows_and_picker_agree_and_reject_stale_revision() {
             UpdatePolicyReview { background: 2, ..current },
         ] {
             assert_eq!(pick(Some(stale), 1), None);
+        }
+    }
+}
+
+#[test]
+fn m34q_updates_both_choices_validate_target_sibling_and_never_replay() {
+    use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
+    use UpdateApplyAttempt::{Readback, Refused, Stale};
+    use UpdateApplyStatus::{Rejected, SessionOnly, Unconfirmed};
+    let current = UpdatePolicyReview {
+        auto: 0, background: 0, global_auto: Some(true), global_auto_revision: 4,
+        hard_gate: Some(true), global_background: Some(false),
+    };
+    let key = Id::new((44_u64, 90_u32, 1_u64, GamePropertiesTab::Updates));
+    for (kind, correct, wrong_sibling) in [
+        (AutoUpdate, (1, 0), (1, 2)), (BackgroundDownloads, (0, 1), (2, 1)),
+    ] {
+        let calls = std::cell::Cell::new(0);
+        let choose = |shown, observed, index, result| {
+            apply_properties_update_choice(key, kind, shown, observed, SpDropdownOutcome::Selected(index), 12, |review, desired| {
+                calls.set(calls.get() + 1);
+                assert_eq!(review, current);
+                assert_eq!(desired, 1, "selecting an explicit mode is distinct from inheritance");
+                result
+            })
+        };
+        let changed_global = UpdatePolicyReview { global_auto_revision: 5, ..current };
+        for (shown, observed, index) in [
+            (Some(current), Some(current), 0), // current, not an edit
+            (Some(current), Some(current), usize::MAX), // out-of-range
+            (None, Some(current), 1), (Some(current), None, 1), // no paint or no read scope
+            (Some(current), Some(changed_global), 1), // stale displayed review
+        ] {
+            assert_eq!(choose(shown, observed, index, Refused), None);
+        }
+        assert_eq!(calls.get(), 0);
+        assert_eq!(choose(Some(current), Some(current), 1, Stale), None);
+        assert_eq!(calls.get(), 1, "late preflight mismatch was tested, not retried");
+        for (result, status, readback, displayed) in [
+            (Refused, Rejected, None, 0),
+            (Readback(None), Unconfirmed, None, 0),
+            (Readback(Some(current.raw())), Unconfirmed, Some(current.raw()), 0),
+            (Readback(Some(wrong_sibling)), Unconfirmed, Some(wrong_sibling), 0),
+            (Readback(Some(correct)), SessionOnly, Some(correct), 1),
+        ] {
+            let before = calls.get();
+            let n = choose(Some(current), Some(current), 1, result).unwrap();
+            assert_eq!((n.key, n.kind, n.previous, n.readback, n.status),
+                (key, kind, current.raw(), readback, status));
+            let live = readback.map_or(0, |pair| if kind == AutoUpdate { pair.0 } else { pair.1 });
+            assert_eq!(n.displayed_value(live), displayed);
+            assert_eq!(calls.get(), before + 1, "no implicit retry after a result");
+        }
+    }
+}
+
+#[test]
+fn m34q_updates_actual_picker_accepts_fresh_choice_but_cancel_never_writes() {
+    let read = UpdatePolicyReview {
+        auto: 0, background: 0, global_auto: Some(true), global_auto_revision: 4,
+        hard_gate: Some(true), global_background: Some(false),
+    };
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
+    for kind in [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads] {
+        let labels = update_picker_labels(kind, read);
+        let options: Vec<_> = labels.iter().map(String::as_str).collect();
+        for (target, expected) in [(1, SpDropdownOutcome::Selected(1)), (options.len(), SpDropdownOutcome::Cancelled)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut input = PropertiesDropdownInput::default();
+            let id = kind.origin(90).with("m34q-picker");
+            let mut writes = 0;
+            for step in 0..3 {
+                let mut outcome = SpDropdownOutcome::Open;
+                let mut frame = 0;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let press = step == 2;
+                    if press { focus.current = Some(id.with(target)); }
+                    focus.begin(ui, None, press);
+                    frame = ui.ctx().cumulative_frame_nr();
+                    outcome = show_properties_adaptive_picker(ui, &mut focus, screen, id,
+                        super::gap5_geometry::Menu::Resolution, &options, Some(0), 1.0,
+                        t!("Updates"), &mut input);
+                });
+                textures.finish(&mut out);
+                assert_eq!(outcome, if step == 2 { expected } else { SpDropdownOutcome::Open });
+                let result = apply_properties_update_choice(id, kind, Some(read), Some(read), outcome, frame,
+                    |_, _| { writes += 1; UpdateApplyAttempt::Refused });
+                assert_eq!(result.is_some(), step == 2 && target == 1);
+            }
+            assert_eq!(writes, usize::from(target == 1));
+        }
+    }
+}
+
+#[test]
+fn m34q_updates_receipt_scope_expires_without_reappearing() {
+    let ctx = egui::Context::default();
+    let read = UpdatePolicyReview {
+        auto: 0, background: 2, global_auto: Some(true), global_auto_revision: 4,
+        hard_gate: Some(true), global_background: Some(false),
+    };
+    let key = Id::new((400_u64, 90_u32, 1_u64, GamePropertiesTab::Updates));
+    let id = properties_update_apply_key();
+    let notice = apply_properties_update_choice(
+        key, PropertiesDropdownKind::AutoUpdate, Some(read), Some(read), SpDropdownOutcome::Selected(1), 10,
+        |_, _| UpdateApplyAttempt::Refused,
+    ).unwrap();
+    for (next_key, next_read, frame) in [
+        (None, Some(read), 11), // navigation away / covered
+        (Some(Id::new((401_u64, 90_u32, 1_u64, GamePropertiesTab::Updates))), Some(read), 11),
+        (Some(Id::new((400_u64, 91_u32, 1_u64, GamePropertiesTab::Updates))), Some(read), 11),
+        (Some(Id::new((400_u64, 90_u32, 2_u64, GamePropertiesTab::Updates))), Some(read), 11),
+        (Some(key), None, 11),
+        (Some(key), Some(UpdatePolicyReview { background: 1, ..read }), 11),
+        (Some(key), Some(read), 13), // parent did not render the intervening frame
+    ] {
+        ctx.data_mut(|data| data.insert_temp(id, notice));
+        assert_eq!(observe_properties_update_apply(&ctx, Some(key), Some(read), 10), Some(notice));
+        assert_eq!(observe_properties_update_apply(&ctx, next_key, next_read, frame), None);
+        assert_eq!(observe_properties_update_apply(&ctx, Some(key), Some(read), frame), None);
+    }
+    ctx.data_mut(|data| data.insert_temp(id, notice));
+    assert_eq!(observe_properties_update_apply(&ctx, Some(key), Some(read), 11)
+        .map(|seen| (seen.last_frame, seen.status)), Some((11, UpdateApplyStatus::Rejected)));
+    assert!(observe_properties_update_apply(&ctx, Some(key), Some(read), 12).is_some());
+}
+
+#[test]
+fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verified() {
+    use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 840.0));
+    let old = UpdatePolicyReview {
+        auto: 0, background: 0, global_auto: Some(true), global_auto_revision: 4,
+        hard_gate: Some(true), global_background: Some(false),
+    };
+    let scope = Id::new("update-receipt-paint-scope");
+    for (kind, pair) in [(AutoUpdate, (1, 0)), (BackgroundDownloads, (0, 1))] {
+        for (scale, width) in [(1.0_f32, 500.0), (1.5_f32, 330.0)] {
+            for (attempt, live) in [
+                (UpdateApplyAttempt::Refused, 0),
+                (UpdateApplyAttempt::Readback(Some(old.raw())), 0),
+                (UpdateApplyAttempt::Readback(Some(pair)), 1),
+            ] {
+                let row = kind.origin(90);
+                let notice = apply_properties_update_choice(scope, kind, Some(old), Some(old),
+                    SpDropdownOutcome::Selected(1), 10, |_, _| attempt).unwrap();
+                let accepted = notice.status == UpdateApplyStatus::SessionOnly;
+                let mode = notice.displayed_value(live);
+                let (value, source) = if kind == AutoUpdate {
+                    property_auto_update_readout(mode, old.global_auto, old.hard_gate)
+                } else {
+                    let (value, source) = property_background_update_label(mode, old.global_background);
+                    (value.to_owned(), source)
+                };
+                let subtitle = properties_update_apply_subtitle(source, Some(notice), live, true).unwrap();
+                assert!(subtitle.contains(if accepted { t!("Current session") }
+                    else if attempt == UpdateApplyAttempt::Refused { t!("Could not save settings.") }
+                    else { t!("Not verified") }));
+                assert_eq!(subtitle.contains(t!("Retry")), !accepted);
+                if accepted { assert!(subtitle.contains(t!("Not verified"))); }
+                let mut focus = Focus::default();
+                let mut activated = false;
+                let mut bottom = 0.0;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, true);
+                    let fields = WideBody { top: 20.0, unit: scale };
+                    (activated, bottom) = if kind == AutoUpdate {
+                        wide_update_selector(ui, &mut focus, row, viewport, 20.0, 20.0, width,
+                            t!("Automatic updates"), None, &value, Some(&subtitle), None, fields)
+                    } else {
+                        background_update_selector(ui, &mut focus, row, viewport, 20.0, 20.0, width,
+                            "Downloads while playing?", &value, Some(&subtitle), None, fields)
+                    };
+                });
+                textures.finish(&mut out);
+                assert!(!activated, "a painted receipt is not a write");
+                assert!(ctx.read_response(row).is_some(), "same selector remains available");
+                let shape = |content: &str| out.shapes.iter().find_map(|item| {
+                    if let egui::Shape::Text(text) = &item.shape && text.galley.job.text == content {
+                        assert!(!text.galley.elided);
+                        return Some(Rect::from_min_size(text.pos, text.galley.size()));
+                    }
+                    None
+                }).expect("complete receipt paint");
+                let value_rect = shape(&value);
+                let subtitle_rect = shape(&subtitle);
+                assert!(value_rect.bottom() < subtitle_rect.top());
+                assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
+            }
         }
     }
 }
@@ -11067,6 +11376,12 @@ fn draw_properties_inner(
     let preference_key = property_preference_key(
         bp, ui, id, dropdown_owner, &f.app.state, has_inline_confirm,
     );
+    let updates_preference_key = preference_key.filter(|_| {
+        live_scope.is_some_and(|scope| scope.tab == GamePropertiesTab::Updates)
+    });
+    let update_apply_notice = observe_properties_update_apply(
+        ui.ctx(), updates_preference_key, update_policy_review, frame,
+    );
     if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
         || !sheet.preference_current(preference_key)
         || !sheet.auto_review_current(auto_update_review)
@@ -11441,25 +11756,39 @@ fn draw_properties_inner(
                             keep_open = true;
                             bp.focus.take_press();
                             ui.ctx().request_repaint();
-                        } else if !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
-                            && let Some(desired) = property_update_choice(dd_kind, sheet.update_policy_review, fresh, idx)
-                            && let Some(review) = fresh
+                        } else if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 {
+                            keep_open = true;
+                        } else if let Some(key) = sheet.preference_key
+                            && let Some(notice) = apply_properties_update_choice(
+                                key, dd_kind, sheet.update_policy_review, fresh, SpDropdownOutcome::Selected(idx), frame,
+                                |review, desired| {
+                                    with_library(f.app, f.actions, |lib, cx| {
+                                        let read = |lib: &crate::builtin::library::Library| {
+                                            lib.game_auto_update_review(cx.state, sheet.scope.owner, id)
+                                                .map(|auto| (auto, lib.game_manage_snapshot(id).background))
+                                        };
+                                        let Some(before) = read(lib) else { return UpdateApplyAttempt::Refused; };
+                                        if before != review.raw() { return UpdateApplyAttempt::Stale; }
+                                        match dd_kind {
+                                            PropertiesDropdownKind::AutoUpdate => {
+                                                if !lib.compare_game_auto_update(
+                                                    cx.state, sheet.scope.owner, id, review.auto, desired,
+                                                ) {
+                                                    return UpdateApplyAttempt::Refused;
+                                                }
+                                            }
+                                            PropertiesDropdownKind::BackgroundDownloads =>
+                                                lib.set_game_background_downloads(id, desired),
+                                            _ => return UpdateApplyAttempt::Stale,
+                                        }
+                                        UpdateApplyAttempt::Readback(read(lib))
+                                    }).unwrap_or(UpdateApplyAttempt::Refused)
+                                },
+                            )
                         {
-                            with_library(f.app, f.actions, |lib, cx| {
-                                match dd_kind {
-                                    PropertiesDropdownKind::AutoUpdate => lib.compare_game_auto_update(
-                                        cx.state, sheet.scope.owner, id, review.auto, desired,
-                                    ),
-                                    PropertiesDropdownKind::BackgroundDownloads => {
-                                        if lib.game_auto_update_review(cx.state, sheet.scope.owner, id) != Some(review.auto)
-                                            || lib.game_manage_snapshot(id).background != review.background
-                                        { return false; }
-                                        lib.set_game_background_downloads(id, desired);
-                                        lib.game_manage_snapshot(id).background == desired
-                                    }
-                                    _ => false,
-                                }
-                            });
+                            let notice_id = properties_update_apply_key();
+                            ui.ctx().data_mut(|data| data.insert_temp(notice_id, notice));
+                            ui.ctx().request_repaint();
                         }
                     }
                     PropertiesDropdownKind::SteamInput => {
@@ -13162,13 +13491,21 @@ fn draw_properties_inner(
             }
         }
         GamePropertiesTab::Updates => {
-            let auto_mode = auto_update_review.unwrap_or(u8::MAX);
-            let background_mode=update_policy_review.map_or(u8::MAX,|review|review.background);
+            let auto_live = auto_update_review.unwrap_or(u8::MAX);
+            let background_live = update_policy_review.map_or(u8::MAX, |review| review.background);
+            let auto_notice = update_apply_notice.filter(|notice| notice.kind == PropertiesDropdownKind::AutoUpdate);
+            let bg_notice = update_apply_notice.filter(|notice| notice.kind == PropertiesDropdownKind::BackgroundDownloads);
+            let auto_mode = auto_notice.map_or(auto_live, |notice| notice.displayed_value(auto_live));
+            let background_mode = bg_notice.map_or(background_live, |notice| notice.displayed_value(background_live));
             let (global_auto,hard_gate,global_background)=update_policy_review.map_or((None,None,None),
                 |review|(review.global_auto,review.hard_gate,review.global_background));
             let (auto_label, auto_source) = property_auto_update_readout(auto_mode, global_auto, hard_gate);
             let auto_label = auto_label.as_str();
             let (background_label, background_source) = property_background_update_label(background_mode, global_background);
+            let auto_subtitle = properties_update_apply_subtitle(auto_source, auto_notice, auto_live, update_block.is_none());
+            let bg_subtitle = properties_update_apply_subtitle(background_source, bg_notice, background_live, update_block.is_none());
+            let auto_source = auto_subtitle.as_deref();
+            let background_source = bg_subtitle.as_deref();
             let auto_id = PropertiesDropdownKind::AutoUpdate.origin(id);
             let background_id = PropertiesDropdownKind::BackgroundDownloads.origin(id);
             bp.preferred = update_block.is_none().then_some(auto_id);
@@ -13177,7 +13514,7 @@ fn draw_properties_inner(
                 let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
                     fields.first(), width, t!("Automatic updates"), None, auto_label, auto_source, update_block, fields);
                 (auto, bottom + 28.0 * fields.unit, fields)
-            } else if update_block.is_some()
+            } else if update_block.is_some() || auto_notice.is_some()
                 || [auto_label, background_label].into_iter().any(|text| paint::text_width(ui.painter(), text,
                     w::font(SpTypography::FIELD_LABEL * s)) > (width * 0.44).min(242.0 * s))
                 || [auto_source, background_source].into_iter().flatten().any(|text| paint::text_width(ui.painter(), text,
