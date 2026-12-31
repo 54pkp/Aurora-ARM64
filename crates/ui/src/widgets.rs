@@ -2958,8 +2958,8 @@ mod markup_tests {
                 saved.push(entry.frames[0].texture.id());
                 assert!(state.gpu_bytes() <= super::ANIMATION_FRAME_BYTES);
             });
-            let id = *saved.last().unwrap();
             textures.with_frame(&mut output, |frame, output| {
+                let id = *saved.last().unwrap();
                 assert!(output.textures_delta.set.contains_key(&id));
                 let image = frame.image(id).expect("actual animation upload");
                 assert_eq!(image.size, expected.size);
@@ -3067,9 +3067,9 @@ mod markup_tests {
         // Offscreen/replaced view, no paint of the old consumer: end-pass
         // removes tickets and textures immediately (without a further load).
         let mut output = a.run_ui(Default::default(), |_ui| {});
-        assert!(ca.0.lock().unwrap().entries.is_empty());
-        assert!(fresh.upgrade().is_none());
         a_textures.with_frame(&mut output, |frame, output| {
+            assert!(ca.0.lock().unwrap().entries.is_empty());
+            assert!(fresh.upgrade().is_none());
             assert!(uploaded.iter().all(|id| output.textures_delta.free.contains(id)));
             assert!(uploaded.iter().all(|&id| frame.image(id).is_some()));
         });
