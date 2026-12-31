@@ -376,7 +376,7 @@ fn row(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,proof:Id,choice:Choice,enable
 // revalidated, mandatory endpoint ticket.
 pub(super) fn open_calibration<E: Clone + Send + Sync + 'static>(
     bp: &mut BigPicture, ui: &Ui, now: f64, owner: model::SteamId, app: AppId,
-    target: super::controller_layout::ReadOnlyStickTarget<E>,
+    target: super::controller_stick_feed::ReadOnlyStickTarget<E>,
     context: impl FnOnce(&BigPicture) -> Option<ControllerCalibrationVisit>,
 ) {
     super::open_controller_calibration(bp, ui, now, owner, app, Some(target), context);
@@ -474,7 +474,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
             Choice::Calibration=>{
                 // Carry the already revalidated native proof, not a new lookup or
                 // floating roster selection. This remains a passive read-only route.
-                let target = super::controller_layout::ReadOnlyStickTarget::from_native(origin.endpoint);
+                let target = super::controller_stick_feed::ReadOnlyStickTarget::from_native(origin.endpoint);
                 open_calibration(bp, ui, f.now, origin.visit.owner, game, target,
                     |bp| super::controller_calibration_context(bp, ui, f.app, game));
             }

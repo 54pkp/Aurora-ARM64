@@ -67,6 +67,7 @@ pub(super) fn cancel_pending_voice(bp: &mut BigPicture, ctx: &egui::Context,
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
+mod controller_stick_feed;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_view;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -16287,7 +16288,7 @@ struct ControllerCalibrationRoute<E = client::pads::NativeEndpoint> {
     visit: ControllerCalibrationVisit,
     page_epoch: u64,
     viewport: egui::ViewportId,
-    target: Option<controller_layout::ReadOnlyStickTarget<E>>,
+    target: Option<controller_stick_feed::ReadOnlyStickTarget<E>>,
 }
 
 fn clear_controller_calibration_route<E: Clone + Send + Sync + 'static>(ui: &egui::Context) {
@@ -16350,7 +16351,7 @@ fn controller_calibration_context(
 
 fn open_controller_calibration<E: Clone + Send + Sync + 'static>(
     bp: &mut BigPicture, ui: &Ui, now: f64, owner: model::SteamId, id: AppId,
-    target: Option<controller_layout::ReadOnlyStickTarget<E>>,
+    target: Option<controller_stick_feed::ReadOnlyStickTarget<E>>,
     context: impl FnOnce(&BigPicture) -> Option<ControllerCalibrationVisit>,
 ) {
     clear_controller_calibration_route::<E>(ui.ctx());
@@ -16826,7 +16827,7 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
     use super::steam_ui::controller::{self, ControllerAxesReadback};
     use super::steam_skin_switch::ActiveSkin;
     use super::system::display_ergonomics::ViewScalePreference;
-    use controller_layout::{ReadOnlyStickFeed, ReadOnlyStickTarget};
+    use controller_stick_feed::{ReadOnlyStickFeed, ReadOnlyStickTarget};
     use std::time::Instant;
     let route = Page::ControllerCalibration(owner, game);
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2200.0, 1500.0));
