@@ -5780,6 +5780,174 @@ mod row_renderer {
         }
     }
 
+    // The existing private Quick Chat field stays untouched. Only a real
+    // download-cap value that cannot fit that exact single-line inner lane
+    // gets a separate measured value field, with the same field-only hit.
+    fn download_cap_compact_fits(p:&egui::Painter,row:Rect,scale:f32,value:&str,font:egui::FontId)->bool{
+        let Some(geometry)=quick_chat_host::field_geometry(row,scale) else{return false;};
+        let inner=geometry.field.shrink2(vec2(12.0*scale,4.0*scale));
+        let exact=p.layout_no_wrap(value.to_owned(),font,SpPalette::HIGH_EMPHASIS);
+        inner.is_positive() && exact.size().x<=inner.width() && exact.size().y<=inner.height()
+    }
+
+    struct DownloadCapExactField {
+        label:std::sync::Arc<egui::Galley>,value:std::sync::Arc<egui::Galley>,
+        inset:f32,pad:f32,vertical:f32,gap:f32,field_height:f32,height:f32,
+    }
+    impl DownloadCapExactField {
+        fn measure(p:&egui::Painter,width:f32,scale:f32,label:&str,value:&str,font:egui::FontId)->Self{
+            let u=primitives::sanitize_scale(scale);
+            let inset=(12.0*u).min(width.max(0.0)*0.08);
+            let field_width=(width-2.0*inset).max(1.0);
+            let pad=(12.0*u).min(field_width*0.1);
+            let ink=SpPalette::HIGH_EMPHASIS;
+            let wrap=|text:&str,room:f32| {
+                let mut job=egui::text::LayoutJob::simple(text.to_owned(),font.clone(),ink,room.max(1.0));
+                job.wrap.break_anywhere=true;
+                job.wrap.max_rows=usize::MAX;
+                p.layout_job(job)
+            };
+            let label=wrap(label,field_width);
+            let value=wrap(value,field_width-2.0*pad);
+            let vertical=4.0*u;
+            let gap=8.0*u;
+            let field_height=(40.0*u).max(value.size().y+2.0*vertical).max(paint::MIN_HIT_TARGET_PX);
+            let height=2.0*inset+label.size().y+gap+field_height;
+            Self{label,value,inset,pad,vertical,gap,field_height,height}
+        }
+        fn field(&self,row:Rect)->Rect {
+            Rect::from_min_size(pos2(row.left()+self.inset,row.top()+self.inset+self.label.size().y+self.gap),
+                vec2((row.width()-2.0*self.inset).max(1.0),self.field_height))
+        }
+        fn paint(&self,p:&egui::Painter,row:Rect,clip:Rect,focused:bool,scale:f32)->Rect {
+            let field=self.field(row);
+            let ink=SpPalette::HIGH_EMPHASIS;
+            let p=p.with_clip_rect(row.intersect(clip));
+            p.galley(pos2(row.left()+self.inset,row.top()+self.inset),self.label.clone(),ink);
+            let p=p.with_clip_rect(field.intersect(p.clip_rect()));
+            p.rect_filled(field,paint::radius(2.0*scale),
+                if focused {Color32::from_rgb(64,68,76)}else{Color32::from_rgb(14,20,27)});
+            let inner=field.shrink2(vec2(self.pad,self.vertical));
+            if inner.is_positive() {
+                p.with_clip_rect(inner.intersect(p.clip_rect())).galley(
+                    pos2(inner.left(),inner.center().y-self.value.size().y*0.5),self.value.clone(),ink);
+            }
+            field
+        }
+    }
+
+    fn wide_email_reason<'a>(visible_scope:bool,enabled:bool,value:Option<bool>,
+        passive:Option<&'a str>,note:&'a str)->Option<&'a str>{
+        if !visible_scope{return None;}
+        passive.or_else(||((!enabled||value.is_none())&&!note.is_empty()).then_some(note))
+    }
+
+    // An indeterminate value has no action and must not look like a
+    // confirmed unchecked preference. Retain the ordinary checkbox paint
+    // for Some(true/false), and a distinct neutral dash only for None.
+    fn paint_wide_optional_email(p:&egui::Painter,rect:Rect,clip:Rect,value:Option<bool>,enabled:bool,scale:f32){
+        let p=p.with_clip_rect(rect.intersect(clip));
+        settings_paint::paint_account_notification_checkbox(&p,rect,value.unwrap_or(false),
+            enabled&&value.is_some(),scale);
+        if value.is_none() && rect.is_positive() {
+            let half=(5.0*scale).min(rect.width()*0.18).min(rect.height()*0.18);
+            let center=rect.center();
+            p.line_segment([center-vec2(half,0.0),center+vec2(half,0.0)],
+                egui::Stroke::new((2.0*scale).max(1.0),SpPalette::GREYNEUTRAL_10));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m35g_download_cap_exact_unit_readout_uses_measured_field_without_clipping(){
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1600.0,900.0));
+        let mut narrow_fallback=false;
+        let mut wide_compact=false;
+        for label in ["Speed limit","\u{901f}\u{5ea6}\u{9650}\u{5236}"] {
+            for value in ["819191.808 Kbps","102398.976 KB/s"] {
+                for scale in [1.0_f32,1.42,1.5] {
+                    for text in [1.0_f32,1.5] {
+                        for width in [320.0_f32,1000.0] {
+                            let mut measured=None;
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                                let p=ui.painter();
+                                let font=w::font(16.0*scale*text);
+                                let compact_h=quick_chat_host::row_height(scale,font.size);
+                                let base=Rect::from_min_size(pos2(20.0,20.0),vec2(width,compact_h));
+                                let fits=download_cap_compact_fits(p,base,scale,value,font.clone());
+                                let (row,field)=if fits {
+                                    let Some(geometry)=quick_chat_host::field_geometry(base,scale) else{return;};
+                                    quick_chat_host::paint_field(p,geometry,screen,label,Some(value),true,scale,font.clone());
+                                    (base,geometry.field)
+                                }else{
+                                    let face=DownloadCapExactField::measure(p,width,scale,label,value,font);
+                                    let row=Rect::from_min_size(base.min,vec2(width,face.height));
+                                    (row,face.paint(p,row,screen,true,scale))
+                                };
+                                measured=Some((fits,row,field));
+                            });
+                            textures.finish(&mut out);
+                            let (fits,row,field)=measured.unwrap();
+                            if width==320.0&&text==1.5&&!fits{narrow_fallback=true;}
+                            if width==1000.0&&text==1.0&&fits{wide_compact=true;}
+                            assert!(row.contains_rect(field));
+                            let shape=out.shapes.iter().find_map(|shape|match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.job.text==value=>Some((shape.clip_rect,t)),
+                                _=>None,
+                            }).expect("actual exact value+unit galley");
+                            let (clip,t)=shape;
+                            assert!(!t.galley.elided);
+                            assert!(clip.expand(0.1).contains_rect(t.galley.rect.translate(t.pos.to_vec2())));
+                            assert!(field.contains_rect(clip),"paint and hit remain in exact value field");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(narrow_fallback&&wide_compact);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m35g_wide_email_unconfirmed_value_has_neutral_mark_and_scoped_reason(){
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
+        for scale in [1.0_f32,1.42,1.5] {
+            let mut seen=Vec::new();
+            for value in [Some(false),Some(true),None] {
+                let rect=Rect::from_min_size(pos2(80.0,80.0),vec2(60.0*scale,44.0*scale));
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    paint_wide_optional_email(ui.painter(),rect,screen,value,value.is_some(),scale);
+                });
+                textures.finish(&mut out);
+                // The explicit indeterminate dash, not ordinary On/Off.
+                let half=(5.0*scale).min(rect.width()*0.18).min(rect.height()*0.18);
+                let endpoints=[rect.center()-vec2(half,0.0),rect.center()+vec2(half,0.0)];
+                let marked=out.shapes.iter().any(|s|matches!(&s.shape,
+                    egui::Shape::LineSegment{points,stroke} if *points==endpoints
+                        && stroke.color==SpPalette::GREYNEUTRAL_10));
+                seen.push(marked);
+            }
+            assert_eq!(seen,[false,false,true]);
+        }
+        let loading="Loading email preferences from Steam.";
+        let applying="Waiting for Steam to confirm this change.";
+        let missing="Steam did not return this email preference.";
+        for note in [loading,applying,missing] {
+            assert_eq!(wide_email_reason(true,false,None,None,note),Some(note));
+            assert_eq!(wide_email_reason(false,false,None,None,note),None);
+        }
+        assert_eq!(wide_email_reason(true,true,Some(false),None,""),None);
+        assert_eq!(wide_email_reason(true,true,Some(true),None,""),None);
+        assert_eq!(wide_email_reason(true,false,Some(false),None,"Read only"),Some("Read only"));
+        assert_eq!(wide_email_reason(true,false,None,Some("Expired"),loading),Some("Expired"));
+        assert_eq!(wide_email_reason(false,false,None,Some("Expired"),loading),None);
+    }
+
     fn ordinary_controller_mixed_label(
         p: &egui::Painter, label: &str, font: egui::FontId, ink: Color32, width: f32, scale: f32,
     ) -> (f32, f32, std::sync::Arc<egui::Galley>) {
@@ -6372,19 +6540,23 @@ mod row_renderer {
                             column.row(0.0,1.0),control_scale) else{continue;};
                         let ink=steam_skin_settings::COLOR_SETTING_LABEL;
                         let label_g=layout_wrapped(&q,label,field_label_font.clone(),ink,geometry.label.width(),usize::MAX);
-                        // Only the already-focused passive failure gets an
-                        // inline reason, while the ordinary disabled cell keeps
-                        // its existing read-only semantics and no action.
+                        // Only a current actual optional email cell may reveal
+                        // its provider-generated read reason. Preserve the
+                        // focused passive-expiry reason and existing Retry gate.
                         let note_ink=SpPalette::HIGH_EMPHASIS;
-                        let passive_note=match &email {
-                            AccountEmailCell::Optional(Some(cell)) if body_input.active && child.is_enabled()
-                                && child.is_visible() && !skin_overlay && !child.ctx().will_discard()
-                                && bp.focus.current==Some(Id::unique(("bp-set-row",section,cell.key.as_str()))) =>
-                                notification_provider::notification_email::passive_matrix_reason(
-                                    bp,f,child.ctx(),&cell.key),
+                        let current_email_scope=account_scope.is_some() && body_input.active && child.is_enabled()
+                            && child.is_visible() && !skin_overlay && !child.ctx().will_discard();
+                        let read_note=match &email {
+                            AccountEmailCell::Optional(Some(cell)) if current_email_scope=>{
+                                let value=notification_provider::notification_email::matrix_value(child.ctx(),&cell.key);
+                                let passive=(bp.focus.current==Some(Id::unique(("bp-set-row",section,cell.key.as_str()))))
+                                    .then(||notification_provider::notification_email::passive_matrix_reason(
+                                        bp,f,child.ctx(),&cell.key)).flatten();
+                                wide_email_reason(current_email_scope,cell.enabled,value,passive,&cell.note)
+                            }
                             _=>None,
                         };
-                        let note_g=passive_note.map(|reason|layout_wrapped(&q,reason,field_note_font.clone(),
+                        let note_g=read_note.map(|reason|layout_wrapped(&q,reason,field_note_font.clone(),
                             note_ink,geometry.label.width(),usize::MAX));
                         let note_h=note_g.as_ref().map_or(0.0,|g|g.size().y);
                         let h=field_height(label_g.size().y,note_h,note_g.is_some()).max((44.0*control_scale).max(44.0));
@@ -6446,7 +6618,7 @@ mod row_renderer {
                                     control,cell_clip.intersect(q.clip_rect()),
                                     account_body.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
                                     !account_body.scrolling&&account_body.visible(email_rect,Some(control)));
-                                settings_paint::paint_account_notification_checkbox(&q,email_rect,value.unwrap_or(false),enabled,control_scale);
+                                paint_wide_optional_email(&q,email_rect,cell_clip,value,enabled,control_scale);
                                 if !enabled && hold_account_cell(bp, &child, id, true) {
                                     bp.focus.take_press();
                                     let hit = account_body.focus_item(&mut bp.focus, &child, id, email_rect, Rect::NOTHING);
@@ -6455,8 +6627,7 @@ mod row_renderer {
                                         bp.settings.last_row_index = Some(rendered_rows.len());
                                         reveal = Some(bounds);
                                         steam_skin_settings::paint_settings_field_card(&q,email_rect,true,row_scale);
-                                        settings_paint::paint_account_notification_checkbox(&q,email_rect,
-                                            value.unwrap_or(false),false,control_scale);
+                                        paint_wide_optional_email(&q,email_rect,cell_clip,value,false,control_scale);
                                     }
                                     rendered_rows.push(bounds);
                                     account_rows.push(id);
@@ -6473,7 +6644,7 @@ mod row_renderer {
                                         bp.settings.last_row_index=Some(index);
                                         reveal=Some(bounds);
                                         steam_skin_settings::paint_settings_field_card(&q,email_rect,true,row_scale);
-                                        settings_paint::paint_account_notification_checkbox(&q,email_rect,value.unwrap_or(false),true,control_scale);
+                                        paint_wide_optional_email(&q,email_rect,cell_clip,value,true,control_scale);
                                         if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
                                             let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                             child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
@@ -8361,21 +8532,30 @@ mod row_renderer {
                         if steam_skin && steam_launcher && section == DOWNLOADS
                             && let Act::OpenDownloadCap(offer) = &act
                         {
-                            let h = quick_chat_host::row_height(control_scale, field_label_font.size);
-                            let r = column.next(&mut y, h, row_gap);
-                            let Some(geometry) = quick_chat_host::field_geometry(r, control_scale) else { continue; };
-                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
-                                &mut first_row, &mut reveal, &key, r, &label);
-                            let allowed = offer.editable() && !skin_overlay && child.is_enabled();
-                            let value = offer.display();
-                            if let Some(response) = &hit.response {
-                                response.widget_info(|| egui::WidgetInfo::labeled(
-                                    egui::Role::Button, allowed, format!("{label}: {value}")));
+                            let value=offer.display();
+                            let compact_h=quick_chat_host::row_height(control_scale,field_label_font.size);
+                            let exact=(!download_cap_compact_fits(&q,column.row(0.0,compact_h),control_scale,
+                                &value,field_label_font.clone())).then(||DownloadCapExactField::measure(
+                                    &q,width,control_scale,&label,&value,field_label_font.clone()));
+                            let h=exact.as_ref().map_or(compact_h,|face|face.height);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,
+                                &mut first_row,&mut reveal,&key,r,&label);
+                            let allowed=offer.editable()&&!skin_overlay&&child.is_enabled();
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(
+                                    egui::Role::Button,allowed,format!("{label}: {value}")));
                             }
-                            quick_chat_host::paint_field(&q, geometry, row_clip, &label,
-                                Some(&value), hit.focused && allowed, control_scale, field_label_font.clone());
-                            dispatch_body(&child, &mut picked, f.actions, id, &hit, shown, Some(geometry.field),
-                                allowed && row_clip.contains_rect(geometry.field), None, act);
+                            let field=if let Some(face)=exact {
+                                face.paint(&q,r,row_clip,hit.focused&&allowed,control_scale)
+                            } else {
+                                let Some(geometry)=quick_chat_host::field_geometry(r,control_scale) else{continue;};
+                                quick_chat_host::paint_field(&q,geometry,row_clip,&label,Some(&value),
+                                    hit.focused&&allowed,control_scale,field_label_font.clone());
+                                geometry.field
+                            };
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(field),
+                                allowed&&field.width()>=paint::MIN_HIT_TARGET_PX&&row_clip.contains_rect(field),None,act);
                             continue;
                         }
                         if steam_skin && steam_launcher && section==SYSTEM
