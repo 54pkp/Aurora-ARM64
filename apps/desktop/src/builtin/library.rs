@@ -5372,10 +5372,7 @@ impl Extension for Library {
         self.pending_dlc.retain(|_,frozen|frozen.draft.scope.owner==ctx.state.steam_id
             &&frozen.draft.scope.epoch==ctx.state.launch_epoch);
         if let client::Event::DlcPlanReceipt{owner,login_epoch,app_id,ticket,accepted}=event {
-            let exact=self.pending_dlc.get(ticket).is_some_and(|frozen|frozen.draft.scope.owner==*owner
-                &&frozen.draft.scope.epoch==*login_epoch&&frozen.draft.scope.app==*app_id
-                &&*owner==ctx.state.steam_id&&*login_epoch==ctx.state.launch_epoch);
-            if exact && let Some(frozen)=self.pending_dlc.remove(ticket) {
+            if let Some(frozen)=self.take_pending_dlc_receipt(ctx.state,*owner,*login_epoch,*app_id,*ticket) {
                 // Admission proves the actor accepted the frozen work, not
                 // that every preference in an unchecked draft was eligible.
                 if *accepted && frozen.catalog_matches(ctx.state) && self.save_verified_dlc_preferences(&frozen) {
@@ -18966,6 +18963,45 @@ impl Library {
         self.auto_update_schedule.wait(self.auto_update_rules(state, flags), now)
     }
 
+    fn take_pending_dlc_receipt(&mut self, state: &client::State, owner: model::SteamId,
+        login_epoch: u64, app_id: AppId, ticket: u64) -> Option<FrozenDlcReview> {
+        // Same exact worker receipt gate; consuming one ticket neither
+        // consumes another nor implies any local installation succeeded.
+        let exact = self.pending_dlc.get(&ticket).is_some_and(|frozen|
+            frozen.draft.scope.owner == owner && frozen.draft.scope.epoch == login_epoch
+            && frozen.draft.scope.app == app_id && owner == state.steam_id && login_epoch == state.launch_epoch);
+        if exact { self.pending_dlc.remove(&ticket) } else { None }
+    }
+
+    /// Read-only witness of the currently outstanding frozen dispatch. The
+    /// ticket is the map key, not an app-level pending flag or a UI draft.
+    /// The selected installation and its already-read manifest evidence must
+    /// still match. Reopening Properties may look up the same pending ticket;
+    /// it cannot inherit a different copy or revive a terminal ticket.
+    pub(crate) fn pending_dlc_row_choices(
+        &self, state: &client::State, owner: model::SteamId,
+        game: &InstalledGame, build: &(u64, String), depots: &[local::manage::InstalledDepot],
+    ) -> Option<(u64, BTreeMap<AppId, bool>)> {
+        if owner == 0 || self.account != Some(owner) || state.steam_id != owner
+            || state.launch_epoch == 0 || state.phase != client::state::Phase::LoggedIn
+            || !state.online() || game.app_id == 0 || build.0 == 0
+        { return None; }
+        let mut matches = self.pending_dlc.iter().filter(|(_, frozen)| {
+            let scope = &frozen.draft.scope;
+            scope.owner == owner && scope.epoch == state.launch_epoch && scope.app == game.app_id
+        });
+        let (&ticket, frozen) = matches.next()?;
+        if ticket == 0 || matches.next().is_some() || !frozen.draft.scope.matches_game(game)
+            || frozen.request.app_id != game.app_id || frozen.request.library != game.library
+            || &frozen.installed_build != build || !frozen.has_file_changes()
+            || frozen.verified_preferences(&self.game_manage_snapshot(game.app_id)).is_none()
+        { return None; }
+        let mut mounted: Vec<_> = depots.iter().map(|d| (d.depot, d.manifest, d.size, d.dlc_app)).collect();
+        mounted.sort_unstable();
+        if mounted != frozen.installed_depots { return None; }
+        Some((ticket, frozen.choices.iter().map(|(&id, choice)| (id, choice.enable)).collect()))
+    }
+
     /// Per-game settings & state snapshot for Big Picture's Manage page.
     pub(crate) fn game_manage_snapshot(&self, id: AppId) -> GameManageSnapshot {
         let s = self.games.get(&id);
@@ -22075,6 +22111,76 @@ mod w14_dlc_transaction_tests {
         let choices=verify_dlc_choices(&app,&owned,lookup,&draft,&w35_request(&draft),&installed,&target).unwrap();
         assert!(matches!(&choices[&203].source,DlcChoiceSource::Installed(rows) if rows==&vec![installed[2]]));
         assert!(choices[&203].file_change);
+    }
+
+    #[test]
+    fn m35g_dlc_exact_pending_rows_only_live_ticket_and_copy() {
+        let mut draft = w35_draft();
+        draft.baseline_enabled.extend([202, 203]);
+        draft.enabled.extend([202, 203]);
+        draft.set(201, true);
+        draft.set(202, false);
+        let row = (1, 11, 1024, None);
+        let frozen = FrozenDlcReview { request: w35_request(&draft), draft,
+            installed_build: (51, "beta".into()), installed_language: Some("english".into()),
+            installed_depots: vec![row], target_depots: vec![row], release: (51, 90),
+            choices: BTreeMap::from([
+                (201, VerifiedDlcChoice { enable: true, source: DlcChoiceSource::Target(vec![(2, 22, 1024, Some(201))]), file_change: true }),
+                (202, VerifiedDlcChoice { enable: false, source: DlcChoiceSource::Installed(vec![(3, 33, 1024, Some(202))]), file_change: true }),
+            ]),
+        };
+        let mut lib = Library::default();
+        lib.account = Some(10);
+        lib.games.insert(100, GameSettings { enabled_dlc: BTreeSet::from([202, 203]), branch: "beta".into(), ..Default::default() });
+        let mut state = client::State::default();
+        state.steam_id = 10;
+        state.launch_epoch = 20;
+        state.account = "dlc-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let mut game = InstalledGame { app_id: 100, name: "Fixture".into(),
+            library: PathBuf::from("/fixture/library"), install_dir: PathBuf::from("/fixture/game"),
+            size_on_disk: 456, last_updated: Some(1), last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: InstallState::Installed };
+        let depots = [local::manage::InstalledDepot { depot: 1, manifest: 11, size: 1024, dlc_app: None }];
+        let build = (51, "beta".to_owned());
+        let read = |lib: &Library, state: &client::State, game: &InstalledGame|
+            lib.pending_dlc_row_choices(state, 10, game, &build, &depots);
+        assert!(read(&lib, &state, &game).is_none());
+        lib.pending_dlc.insert(71, frozen.clone());
+        assert_eq!(read(&lib, &state, &game), Some((71, BTreeMap::from([(201, true), (202, false)]))));
+        assert_eq!(lib.game_manage_snapshot(100).enabled_dlc, BTreeSet::from([202, 203]));
+        state.steam_id = 11;
+        assert!(read(&lib, &state, &game).is_none());
+        state.steam_id = 10;
+        state.launch_epoch = 21;
+        assert!(read(&lib, &state, &game).is_none());
+        state.launch_epoch = 20;
+        state.link = client::Link::Offline;
+        assert!(read(&lib, &state, &game).is_none());
+        state.link = client::Link::Online;
+        game.app_id = 200;
+        assert!(read(&lib, &state, &game).is_none());
+        game.app_id = 100;
+        let original = game.install_dir.clone();
+        game.install_dir = PathBuf::from("/fixture/other-copy");
+        assert!(read(&lib, &state, &game).is_none());
+        game.install_dir = original;
+        assert!(lib.pending_dlc_row_choices(&state, 10, &game, &(52, "beta".into()), &depots).is_none());
+        assert!(lib.pending_dlc_row_choices(&state, 10, &game, &build,
+            &[local::manage::InstalledDepot { depot: 1, manifest: 12, size: 1024, dlc_app: None }]).is_none());
+        lib.pending_dlc.insert(72, frozen.clone());
+        assert!(read(&lib, &state, &game).is_none(), "ambiguous tickets cannot be selected by ordering");
+        assert!(lib.take_pending_dlc_receipt(&state, 10, 20, 100, 71).is_some());
+        assert_eq!(read(&lib, &state, &game).map(|x| x.0), Some(72));
+        assert!(lib.take_pending_dlc_receipt(&state, 10, 20, 100, 71).is_none());
+        assert!(lib.take_pending_dlc_receipt(&state, 11, 20, 100, 72).is_none());
+        assert!(lib.take_pending_dlc_receipt(&state, 10, 19, 100, 72).is_none());
+        assert!(lib.take_pending_dlc_receipt(&state, 10, 20, 101, 72).is_none());
+        assert_eq!(read(&lib, &state, &game).map(|x| x.0), Some(72));
+        assert!(lib.take_pending_dlc_receipt(&state, 10, 20, 100, 72).is_some()); // terminal, no implicit save
+        assert!(read(&lib, &state, &game).is_none());
+        assert_eq!(lib.game_manage_snapshot(100).enabled_dlc, BTreeSet::from([202, 203]));
     }
 
     #[test]

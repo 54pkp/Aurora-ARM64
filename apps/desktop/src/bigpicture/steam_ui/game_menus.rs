@@ -8725,6 +8725,29 @@ fn cached_dlc_payload_table(
     table
 }
 
+/// Pending intent is not a saved preference or an install result. Keep all
+/// three readbacks independent, and use full wrapping on locked rows.
+fn pending_dlc_row_label(enable: bool, saved_status: &str, installed: bool, size: Option<&str>) -> String {
+    let requested = match (i18n::language(), enable) {
+        (i18n::Lang::English, true) => "Enable requested, awaiting confirmation",
+        (i18n::Lang::English, false) => "Disable requested, awaiting confirmation",
+        (i18n::Lang::SimplifiedChinese, true) => "\u{5df2}\u{8bf7}\u{6c42}\u{542f}\u{7528}\u{ff0c}\u{7b49}\u{5f85}\u{786e}\u{8ba4}",
+        (i18n::Lang::SimplifiedChinese, false) => "\u{5df2}\u{8bf7}\u{6c42}\u{7981}\u{7528}\u{ff0c}\u{7b49}\u{5f85}\u{786e}\u{8ba4}",
+        (i18n::Lang::Spanish, true) => "Activaci\u{00f3}n solicitada, pendiente de confirmaci\u{00f3}n",
+        (i18n::Lang::Spanish, false) => "Desactivaci\u{00f3}n solicitada, pendiente de confirmaci\u{00f3}n",
+        (i18n::Lang::French, true) => "Activation demand\u{00e9}e, en attente de confirmation",
+        (i18n::Lang::French, false) => "D\u{00e9}sactivation demand\u{00e9}e, en attente de confirmation",
+        (i18n::Lang::Russian, true) => "\u{0417}\u{0430}\u{043f}\u{0440}\u{043e}\u{0448}\u{0435}\u{043d}\u{043e} \u{0432}\u{043a}\u{043b}\u{044e}\u{0447}\u{0435}\u{043d}\u{0438}\u{0435}, \u{043e}\u{0436}\u{0438}\u{0434}\u{0430}\u{043d}\u{0438}\u{0435} \u{043f}\u{043e}\u{0434}\u{0442}\u{0432}\u{0435}\u{0440}\u{0436}\u{0434}\u{0435}\u{043d}\u{0438}\u{044f}",
+        (i18n::Lang::Russian, false) => "\u{0417}\u{0430}\u{043f}\u{0440}\u{043e}\u{0448}\u{0435}\u{043d}\u{043e} \u{043e}\u{0442}\u{043a}\u{043b}\u{044e}\u{0447}\u{0435}\u{043d}\u{0438}\u{0435}, \u{043e}\u{0436}\u{0438}\u{0434}\u{0430}\u{043d}\u{0438}\u{0435} \u{043f}\u{043e}\u{0434}\u{0442}\u{0432}\u{0435}\u{0440}\u{0436}\u{0434}\u{0435}\u{043d}\u{0438}\u{044f}",
+    };
+    // No unique child manifest is not proof that shared/entitlement-only
+    // content is absent. Do not claim a per-child installation result.
+    let mounted = if installed { t!("Installed") } else { t!("Not confirmed") };
+    let mut label = format!("{requested} / {}: {saved_status} / {mounted}", t!("Saved"));
+    if let Some(size) = size { label.push_str(&format!(" / {size}")); }
+    label
+}
+
 struct DlcRowLayout {
     height: f32,
     pad: f32,
@@ -14129,6 +14152,14 @@ fn draw_properties_inner(
             let online = f.app.state.online();
             let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
             let rows_read_only = dlc_busy || owner.is_none() || edit_copy != DlcEditCopy::Verified || !catalog_loaded;
+            // Query the live exact receipt map, never the ephemeral draft or
+            // the parent-level Busy bit. Do not cache row requests across frames.
+            let pending_rows = if snap.dlc_pending && edit_copy == DlcEditCopy::Verified && catalog_loaded {
+                owner.and_then(|owner| installed.as_ref().and_then(|g|
+                    with_library(f.app, f.actions, |lib, cx| lib.pending_dlc_row_choices(
+                        cx.state, owner, g, &bp.manage.installed_build, &bp.manage.installed_depots,
+                    )).flatten())).map(|(_, rows)| rows)
+            } else { None };
             let apply_locked = rows_read_only || !online;
             let title=if catalog_loaded {t!("DLC ({n})",n=dlcs.len()).to_owned()} else {t!("DLC").to_owned()};
             if odin_body {
@@ -14280,6 +14311,8 @@ fn draw_properties_inner(
                         };
                         let label = sub.as_deref().map_or_else(|| format!("{reason} · {status}"),
                             |size| format!("{reason} · {status} · {size}"));
+                        let label = pending_rows.as_ref().and_then(|rows| rows.get(&dlc_id)).map_or(label,
+                            |enable| pending_dlc_row_label(*enable, status, readout.installed, sub.as_deref()));
                         let row_layout = dlc_row_layout(
                             ui.painter(), width, base_item_h, dlc_name, Some(&label), odin_body, s,
                         );
@@ -15062,6 +15095,66 @@ mod tests {
         assert_eq!(read(7, false, true).disk_bytes, None, "no copy must not inherit old depot bytes");
         let ambiguous = [depot(42, 1, 10, Some(7)), depot(42, 1, 10, Some(8))];
         assert_eq!(dlc_payload_readout(7, true, true, &ambiguous, &snap).disk_bytes, None);
+    }
+
+    #[test]
+    fn m35g_dlc_pending_locked_row_real_paint_multiframe() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for (width, scale) in [(360.0, 1.0), (210.0, 1.5)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut focus = Focus::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 20.0, 1200.0));
+                let title = "Same named DLC synthetic long row";
+                let a = pending_dlc_row_label(true, t!("Disabled"), false, None);
+                let b = pending_dlc_row_label(false, t!("Enabled"), true, Some("32 B"));
+                let c = format!("{} / {}", t!("Busy"), t!("Enabled"));
+                assert_ne!(a, b);
+                assert!(a.contains(t!("Disabled")) && a.contains(t!("Not confirmed")));
+                assert!(b.contains(t!("Enabled")) && b.contains(t!("Installed")) && b.contains("32 B"));
+                assert!(!c.contains(a.as_str()) && !c.contains(b.as_str()));
+                // Stable child identity despite identical names, reversed
+                // order and re-opened frame. No old A or pointer can activate
+                // a pending row; complete text wrapping is layout-owned.
+                for (order, old_press, down) in [([7, 8, 9], true, true), ([9, 8, 7], true, false), ([7, 8, 9], false, false)] {
+                    let mut seen = Vec::new();
+                    let pos = pos2(width * 0.75, 20.0);
+                    let events = if old_press { vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                            pressed: down, modifiers: egui::Modifiers::NONE },
+                    ] } else { Vec::new() };
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        focus.begin(ui, None, old_press);
+                        let mut y = 0.0;
+                        for child in order {
+                            let target = dlc_payload_row_id(50, child);
+                            focus.current = Some(target); // synthetic retired focus edge
+                            let (label, saved) = match child { 7 => (&a, false), 8 => (&b, true), _ => (&c, true) };
+                            let layout = dlc_row_layout(ui.painter(), width, 45.0, title, Some(label), true, scale);
+                            let rect = Rect::from_min_size(pos2(0.0, y), vec2(width, layout.height));
+                            let active = paint_dlc_toggle_row(ui, &mut focus, target, rect, screen,
+                                title, Some(label), &layout, Some(saved), false, true, scale);
+                            let sub = layout.sub_galley.as_ref();
+                            seen.push((child, active, focus.current, sub.map(|g| (g.text().to_owned(), g.elided, g.size().x)), layout.text_w));
+                            y += layout.height;
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(seen.len(), 3);
+                    for expected in [&a, &b, &c] {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text() == expected.as_str())),
+                            "actual locked row must paint the exact text");
+                    }
+                    for (child, active, current, ink, text_w) in seen {
+                        let (text, elided, w) = ink.expect("pending row must retain full subtext");
+                        assert!(!active && current.is_none() && !elided && w <= text_w + 1.0);
+                        assert_eq!(text.as_str(), (match child { 7 => &a, 8 => &b, _ => &c }).as_str());
+                    }
+                }
+            });
+        }
     }
 
     #[test]
