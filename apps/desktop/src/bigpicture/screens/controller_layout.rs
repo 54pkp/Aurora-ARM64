@@ -16108,7 +16108,19 @@ mod tests {
                         s: *scale, view, pad: 24.0, now, x: edges.compatibility, y: false,
                         lb: false, rb: edges.next_tab, lt: false, rt: false, start: false, stick_scroll: 0.0 };
                     let scope = visit(bp, &f, GAME).expect("active synthetic game visit");
-                    bp.focus.begin(ui, None, edges.confirm);
+                    // ROOT clears the one-frame preference before body paint. A
+                    // valid Back opener is set again by the chooser that paints it.
+                    let painted_page = bp.page();
+                    let painted_epoch = bp.page_focus_epoch;
+                    bp.preferred = None;
+                    let covered = |bp: &BigPicture| bp.launcher_background_covers(
+                        bp.menu.is_some() || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+                            || bp.osk_open() || bp.pin_modal_open() || bp.cloud_conflict.is_open()
+                            || bp.activate_product.is_open()
+                            || crate::bigpicture::settings::settings_dropdown_visible(bp),
+                    ).1;
+                    let was_covered = covered(bp);
+                    if was_covered { bp.focus.pause_frame(); } else { bp.focus.begin(ui, None, edges.confirm); }
                     let mut picker = std::mem::take(&mut bp.settings.layout);
                     match picker.view {
                         View::Templates => {
@@ -16130,8 +16142,20 @@ mod tests {
                         }
                         other => panic!("unexpected fixture view: {:?}", std::mem::discriminant(&other)),
                     }
-                    if let Some(id) = bp.preferred { bp.focus.end(&[id], Id::NULL); }
                     bp.settings.layout = picker;
+                    if bp.retire_stale_page_focus_frame(&painted_page, painted_epoch) {
+                        ui.ctx().request_repaint();
+                    } else if was_covered || covered(bp) {
+                        bp.focus.pause_frame();
+                    } else if bp.active
+                        && !crate::bigpicture::screens::controller_view::transition_frame(bp, ui.ctx())
+                        && !crate::bigpicture::screens::controller_templates_preview::transition_frame(bp, ui.ctx())
+                    {
+                        // A fresh Controller page has no preferred ID; its actual
+                        // registered page controls still need ROOT's reconciliation.
+                        let first = bp.preferred.as_slice();
+                        bp.focus.end(first, crate::bigpicture::top_search_id());
+                    }
                     assert!(actions.is_empty(), "read-only chooser emitted a side effect");
                 });
                 textures.finish(&mut out);
@@ -16264,9 +16288,15 @@ mod tests {
             for scale in [1.0, 1.42, 1.5] {
                 crate::builtin::with_language(lang, || {
                     let mut r = Replay::new(scale, lang);
+                    assert_eq!(r.bp.focus.current, None, "fresh Controller visit has no old focus");
                     let first = r.frame(Edges::default());
+                    assert_eq!(r.bp.preferred, None, "no opener was restored on this neutral first frame");
+                    let first_id = r.bp.focus.current.expect("ROOT assigns a registered page target without a preference");
+                    assert!(r.bp.focus.exists(first_id) && r.bp.focus.focused().is_some_and(
+                        |(rect, place)| place == Place::Page && rect.is_positive()));
                     assert!(sees(&first, heading) && sees(&first, i18n::tr("Most popular")), "{lang:?} {scale}");
                     let (old, old_visit) = r.query(client::CommunitySort::Votes);
+                    assert!(r.commands.try_recv().is_err(), "initial focus added no command to the scoped query");
 
                     let p = &r.bp.settings.layout;
                     let sort = Id::unique(("bp-community-sort", r.owner(), GAME, p.epoch, p.catalog_search.revision));
@@ -16325,6 +16355,9 @@ mod tests {
                     // Same count, new attestation: hold the old touch until
                     // a same-ID card has actually returned on the other pad.
                     r.frame(Edges::default());
+                    assert_eq!(r.bp.preferred, None, "Back's one-frame preference leaked into the idle frame");
+                    assert_eq!(r.bp.focus.current, Some(returned), "the registered Official card retains focus");
+                    assert!(r.commands.try_recv().is_err(), "return and idle did not issue a command");
                     r.frame(touch(pos, true));
                     let replacement = device(true);
                     assert!(r.bp.settings.layout.sync_device_roster(1, Some(roster(&replacement))));
@@ -16345,6 +16378,7 @@ mod tests {
                     r.frame(touch(pos, false));
                     assert!(matches!(r.bp.settings.layout.view, View::Templates), "stale contact crossed devices");
                     assert!(r.bp.settings.layout.official_review.is_none());
+                    assert!(r.commands.try_recv().is_err(), "old-device release cannot start another request");
 
                     r.frame(Edges::default());
                     r.bp.focus.current = Some(replacement_id);
