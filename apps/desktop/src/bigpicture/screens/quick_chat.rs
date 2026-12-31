@@ -238,7 +238,11 @@ pub(super) fn draw(
         && bp.drafts.accepts_picker_edge(target, frame);
     let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
-    let released = if stable { tap.release(ui, &targets) } else { None };
+    // Moving a finger retires its tap; Quick Chat has no swipe paging.
+    let (released, native_drag) = if stable { tap.cell_gesture(ui, &targets) } else { (None, false) };
+    if native_drag {
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
     let native_release = ctx.input(|input| native_popup_release(released, &input.raw.events));
     if native_release.is_some() {
         let _ = bp.focus.take_press();
@@ -348,25 +352,33 @@ mod tests {
             device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None,
         };
         let mut tap = VisibleTap::default();
-        for (event, expected) in [
-            (touch(TouchPhase::Start, b.center()), None),
-            (touch(TouchPhase::End, a.center()), None),
-            (touch(TouchPhase::Start, b.center()), None),
-            (touch(TouchPhase::End, b.center()), Some(second)),
+        let center = b.center();
+        let excursion = center + vec2(24.0, 0.0);
+        assert!(b.contains(excursion));
+        for (events, expected) in [
+            (vec![touch(TouchPhase::Start, center)], None),
+            (vec![touch(TouchPhase::End, a.center())], None),
+            (vec![touch(TouchPhase::Start, center)], None),
+            (vec![touch(TouchPhase::End, excursion)], None),
+            (vec![touch(TouchPhase::Start, center)], None),
+            (vec![touch(TouchPhase::Move, excursion), touch(TouchPhase::End, center)], None),
+            (vec![touch(TouchPhase::Start, center)], None),
+            (vec![touch(TouchPhase::End, center + vec2(1.0, 2.0))], Some(second)),
         ] {
+            let mut exact = None;
             let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), events: vec![event], ..Default::default()
+                screen_rect: Some(screen), events, ..Default::default()
             }, |ui| {
-                let released = tap.release(ui, &targets);
-                let exact = ui.input(|input| native_popup_release(released, &input.raw.events));
-                assert_eq!(exact, expected);
-                if let Some(id) = exact {
-                    assert!(picked_slot(Some(id), second, true, true));
-                    assert!(!picked_slot(Some(id), first, true, true));
-                    assert!(!picked_slot(Some(id), second, true, false));
-                }
+                let (released, _) = tap.cell_gesture(ui, &targets);
+                exact = ui.input(|input| native_popup_release(released, &input.raw.events));
             });
             textures.finish(&mut output);
+            assert_eq!(exact, expected);
+            if let Some(id) = exact {
+                assert!(picked_slot(Some(id), second, true, true));
+                assert!(!picked_slot(Some(id), first, true, true));
+                assert!(!picked_slot(Some(id), second, true, false));
+            }
         }
         let native_end = touch(TouchPhase::End, b.center());
         let projected_end = Event::PointerButton {
