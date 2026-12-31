@@ -167,10 +167,13 @@ impl Flow {
     }
     pub(super) fn editor_press(&mut self, p: Press, from_keys: bool) {
         if let Some(editor) = &mut self.editor && !from_keys {
-            if matches!(p, Press::B | Press::ToggleOsk) {
-                editor.cancel = true;
-                editor.input = Default::default();
-            } else if !editor.cancel && editor.first_paint.is_some() {
+            if matches!(p, Press::ToggleOsk) {
+                editor.close();
+            } else if matches!(p, Press::B) {
+                // Resolve against the frame that owns the text and all other
+                // controller edges, including RT queued in the same batch.
+                editor.back_pending = true;
+            } else if !editor.cancel && !editor.back_pending && editor.first_paint.is_some() {
                 editor.input.handle_press(p, false);
             }
         }
@@ -268,9 +271,11 @@ struct Editor {
     input: osk::OskInput,
     events: Vec<Event>,
     event_frame: Option<u64>,
-    // The multiline path bypasses the shared physical edit filter. Its edit
-    // authority must still exclude competing Done actions on every re-pass.
-    multiline_frame: Option<u64>,
+    // Physical paste/rollback and retiring a keyboard layer own their frame,
+    // including later sizing/discarded passes.
+    submit_block_frame: Option<u64>,
+    back_frame: Option<u64>,
+    back_pending: bool,
     opened: u64,
     first_paint: Option<u64>,
     cancel: bool,
@@ -288,12 +293,14 @@ impl Editor {
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
         Self {
             text, keyboard, input: Default::default(), events: Vec::new(),
-            event_frame: None, multiline_frame: None, opened: frame, first_paint: None, cancel: false,
+            event_frame: None, submit_block_frame: None, back_frame: None, back_pending: false,
+            opened: frame, first_paint: None, cancel: false,
         }
     }
 
     fn accepts_edit(&self, frame: u64) -> bool {
-        !self.cancel && self.first_paint.is_some_and(|painted| frame > painted)
+        !self.cancel && self.back_frame != Some(frame)
+            && self.first_paint.is_some_and(|painted| frame > painted)
     }
 
     fn accepts_cancel(&self, frame: u64) -> bool {
@@ -301,13 +308,9 @@ impl Editor {
     }
 
     fn capture(&mut self, frame: u64, events: Vec<Event>) {
-        if self.accepts_cancel(frame) && events.iter().any(osk::draft_escape_edge) {
-            // Match controller B: retire only this editor and let the existing
-            // Report visit keep its committed draft and edit-row focus.
-            self.cancel = true;
-            self.input = Default::default();
-            self.event_frame = None;
-            self.events.clear();
+        let physical_back = self.accepts_cancel(frame) && events.iter().any(osk::draft_escape_edge);
+        if std::mem::take(&mut self.back_pending) || physical_back {
+            self.back(frame);
             return;
         }
         if !self.accepts_edit(frame) || events.is_empty() { return; }
@@ -315,6 +318,32 @@ impl Editor {
             self.events.clear();
         }
         self.events.extend(events);
+    }
+
+    fn close(&mut self) {
+        self.cancel = true;
+        self.back_pending = false;
+        self.input = Default::default();
+        self.event_frame = None;
+        self.events.clear();
+    }
+
+    fn back(&mut self, frame: u64) {
+        if self.cancel || self.back_frame == Some(frame) { return; }
+        if !self.keyboard.extended_popup_cancel() {
+            if !self.keyboard.composing() {
+                self.close();
+                return;
+            }
+            // Shared OSK cancellation also retires the held confirmation
+            // and clears the active Pinyin word without applying it.
+            self.keyboard.retire_for_physical_text();
+        }
+        self.back_frame = Some(frame);
+        self.submit_block_frame = Some(frame);
+        self.input = Default::default();
+        self.event_frame = None;
+        self.events.clear();
     }
 
     fn take_events(&mut self, frame: u64) -> Vec<Event> {
@@ -351,7 +380,7 @@ impl Editor {
                     // Apply preceding caret/selection edits first. Report
                     // repro steps are multiline; shared OSK paste is not.
                     multiline_paste = true;
-                    self.multiline_frame = Some(ctx.cumulative_frame_nr());
+                    self.submit_block_frame = Some(ctx.cumulative_frame_nr());
                     changed |= self.apply_physical_segment(ctx, &mut ordinary).0;
                     if self.keyboard.accepts_input(ctx) {
                         self.keyboard.retire_for_physical_text();
@@ -370,6 +399,8 @@ impl Editor {
             self.text = before;
             self.keyboard.caret = caret;
             self.keyboard.selected_all = selected;
+            self.submit_block_frame = Some(ctx.cumulative_frame_nr());
+            return false;
         } else if changed || changed_tail {
             ctx.request_repaint();
         }
@@ -404,24 +435,24 @@ impl Editor {
     }
 
     fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, theme: &ui::Theme, now: f64) -> Option<bool> {
-        if self.cancel { return Some(false); }
         let frame = ui.ctx().cumulative_frame_nr();
+        if std::mem::take(&mut self.back_pending) { self.back(frame); }
+        if self.cancel { return Some(false); }
         if frame <= self.opened { ui.ctx().request_repaint(); return None; }
         // The current owner needs the same layout for physical edits and
         // draft geometry as for the shared overlay drawn later in this pass.
         self.keyboard.sync_prefs(ui.ctx());
         let mut input = std::mem::take(&mut self.input);
         if !self.accepts_edit(frame) { input = Default::default(); }
+        let was_composing = self.keyboard.composing();
         let events = self.take_events(frame);
         if !events.is_empty() {
             input.rt |= self.edit_captured(ui.ctx(), events);
         }
         let allow_actions = self.accepts_edit(frame);
-        if self.multiline_frame == Some(frame) {
-            // As for other local physical drafts, an attempted paste owns
-            // this frame even when rejected by the length limit. RT, touch
-            // or a later same-frame Enter cannot commit the edited field;
-            // the shared OSK still admits its genuine Cancel gesture.
+        if self.submit_block_frame == Some(frame) {
+            // A rejected physical edit or a locally retired keyboard layer
+            // cannot share an edge with Done/Enter/RT on any pass.
             self.keyboard.reserve_physical_draft_frame(ui.ctx());
         }
         let top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, s, &self.keyboard);
@@ -430,14 +461,46 @@ impl Editor {
         if let Some(band) = draft_band(screen, height, top, s) {
             self.paint_draft(ui, band, s, theme);
         }
+        let composing = self.keyboard.composing();
         let actions = osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input);
+        if was_composing || composing || self.keyboard.composing() {
+            self.submit_block_frame = Some(frame);
+        }
         // The first draw may see an old pointer release (including on another
         // pass of the same frame). It is not authority to edit or submit.
-        for action in actions.into_iter().filter(|_| allow_actions) {
-            let result = osk::apply_overlay_action(&mut self.keyboard, &mut self.text, action, Some(LIMIT), false);
-            if result.hide { return Some(false); }
-            if result.submitted { return Some(true); }
-            if result.changed { ui.ctx().request_repaint(); }
+        if allow_actions {
+            if actions.iter().any(|action| matches!(action, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
+                return Some(false);
+            }
+            let word_scalars = if composing {
+                actions.iter().filter(|a| matches!(a, osk::OverlayAction::Char(_))).count()
+            } else { 0 };
+            let selection = self.keyboard.chat_selection_range(&self.text);
+            let used = if self.keyboard.selected_all { 0 } else {
+                self.text.chars().count().saturating_sub(selection.map_or(0, |span| span.len()))
+            };
+            // A selected word is one owner edit, not a sequence of scalar
+            // inserts that can leave a clipped prefix at the draft limit.
+            if word_scalars <= LIMIT.saturating_sub(used) {
+                let before_word = (word_scalars != 0).then(|| (
+                    self.text.clone(), self.keyboard.caret, self.keyboard.selected_all,
+                ));
+                for action in actions {
+                    // Precheck the whole word, then apply without per-scalar
+                    // clipping. A mixed action batch can move the selection:
+                    // validate the result as a unit before retaining it.
+                    let max = if word_scalars != 0 { None } else { Some(LIMIT) };
+                    let result = osk::apply_overlay_action(&mut self.keyboard, &mut self.text, action, max, false);
+                    if result.hide { return Some(false); }
+                    if result.submitted && self.submit_block_frame != Some(frame) { return Some(true); }
+                    if result.changed { ui.ctx().request_repaint(); }
+                }
+                if let Some((before, caret, selected)) = before_word && !Flow::valid_text(&self.text) {
+                    self.text = before;
+                    self.keyboard.caret = caret;
+                    self.keyboard.selected_all = selected;
+                }
+            }
         }
         if !ui.is_sizing_pass() && !ui.ctx().will_discard() {
             self.first_paint.get_or_insert(frame);
@@ -879,6 +942,118 @@ use crate::test_textures::FrameTextures;
         assert_eq!(flow.draft(), "Synthetic draft");
         assert_eq!(flow.stage, Stage::Editing);
         assert!(!flow.copy_requested());
+    }
+
+
+    #[test]
+    fn w53_report_editor_back_cancels_popup_and_preedit_before_closing_and_blocks_limit_submit() {
+        use crate::bigpicture::osk_prefs::{OskInputLanguage, OskPreferences};
+
+        fn report(text: &str) -> Flow {
+            let mut flow = Flow::default();
+            flow.observe(Some(scope()), true);
+            assert!(flow.open());
+            flow.restore_draft(text.to_owned());
+            flow
+        }
+
+        fn spell_ceshi(h: &mut W52ReportLanguage, flow: &mut Flow, start: f64) {
+            // The production Zh-CN grid shares these QWERTY letter positions.
+            for (index, (row, column)) in [(3usize, 2usize), (1, 2), (2, 1), (2, 5), (1, 7)]
+                .into_iter().enumerate()
+            {
+                let cap = egui::Id::unique(("bp-osk-k", row, column));
+                let editor = flow.editor.as_mut().unwrap();
+                assert!(editor.keyboard.focus.exists(cap), "painted spelling key is owned");
+                editor.keyboard.focus.current = Some(cap);
+                h.frame(flow, start + index as f64 * 0.1, vec![], false, &[Press::A]);
+            }
+            assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_preedit_len(), 5);
+        }
+
+        for pad in [false, true] {
+            let mut h = W52ReportLanguage::new();
+            h.allow_chinese(true);
+            let mut flow = report("Retained local draft");
+            h.settle(&mut flow, 1.0);
+            h.press_globe(&mut flow, 1.30);
+            assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_language(), "ZhCnPinyin");
+            spell_ceshi(&mut h, &mut flow, 1.45);
+
+            let mut events = vec![key(Key::Enter, false)];
+            if !pad { events.push(key(Key::Escape, false)); }
+            let presses: &[Press] = if pad { &[Press::Rt, Press::B, Press::Rt] } else { &[Press::Rt] };
+            h.frame(&mut flow, 2.00, events, false, presses);
+            let editor = flow.editor.as_ref().expect("Back must only retire active Pinyin");
+            assert!(!editor.keyboard.composing());
+            assert_eq!(editor.text, "Retained local draft");
+            assert!(!flow.copy_requested());
+
+            h.frame(&mut flow, 2.10, vec![release(Key::Enter), release(Key::Escape)], false, &[]);
+            let events = if pad { vec![] } else { vec![key(Key::Escape, false)] };
+            h.frame(&mut flow, 2.20, events, false, if pad { &[Press::B] } else { &[] });
+            assert!(!flow.editor_open(), "the next fresh Back closes only the editor");
+            assert_eq!(flow.stage, Stage::Editing);
+            assert_eq!(flow.draft(), "Retained local draft");
+        }
+
+        for (language, expected, pad) in [
+            (OskInputLanguage::FrFrAzerty, "FrFrAzerty", true),
+            (OskInputLanguage::EsEsQwerty, "EsEsQwerty", false),
+        ] {
+            let mut h = W52ReportLanguage::new();
+            let prefs = OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty, language],
+                key_hover_haptics: false,
+                ..Default::default()
+            };
+            h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_osk_prefs"), prefs));
+            let mut flow = report("Draft with accents");
+            h.settle(&mut flow, 3.0);
+            h.press_globe(&mut flow, 3.30);
+            h.frame(&mut flow, 3.40, vec![], false, &[]);
+            let editor = flow.editor.as_mut().unwrap();
+            assert_eq!(editor.keyboard.qa_language(), expected);
+            let cap = egui::Id::unique(("bp-osk-k", 1usize, 2usize));
+            assert!(editor.keyboard.focus.exists(cap));
+            assert!(editor.keyboard.open_extended_popup(
+                cap, Rect::from_min_size(egui::pos2(180.0, 570.0), egui::vec2(54.0, 44.0)), 'e',
+            ));
+            h.frame(&mut flow, 3.50, vec![], false, &[]);
+            assert!(flow.editor.as_ref().unwrap().keyboard.has_extended_popup());
+            let mut events = vec![key(Key::Enter, false)];
+            if !pad { events.push(key(Key::Escape, false)); }
+            h.frame(&mut flow, 3.60, events, false, if pad { &[Press::B, Press::Rt] } else { &[Press::Rt] });
+            let editor = flow.editor.as_ref().expect("Back must dismiss only the accent strip");
+            assert!(!editor.keyboard.has_extended_popup());
+            assert_eq!(editor.text, "Draft with accents");
+            h.frame(&mut flow, 3.70, vec![release(Key::Enter), release(Key::Escape)], false, &[]);
+            let events = if pad { vec![] } else { vec![key(Key::Escape, false)] };
+            h.frame(&mut flow, 3.80, events, false, if pad { &[Press::B] } else { &[] });
+            assert!(!flow.editor_open());
+            assert_eq!(flow.draft(), "Draft with accents");
+            assert!(!flow.copy_requested());
+        }
+
+        for (room, suffix) in [(1, ""), (2, "测试")] {
+            let mut h = W52ReportLanguage::new();
+            h.allow_chinese(true);
+            let original = "x".repeat(LIMIT - room);
+            let mut flow = report(&original);
+            h.settle(&mut flow, 5.0);
+            h.press_globe(&mut flow, 5.30);
+            spell_ceshi(&mut h, &mut flow, 5.45);
+            h.frame(&mut flow, 6.00, vec![], false, &[Press::Rt]);
+            let editor = flow.editor.as_ref().expect("RT selecting a word is not Done");
+            assert_eq!(editor.text, format!("{original}{suffix}"));
+            assert_eq!(flow.draft(), original);
+            if room == 1 {
+                h.frame(&mut flow, 6.10, vec![Event::Paste("no".into()), key(Key::Enter, false)], false, &[Press::Rt]);
+                assert_eq!(flow.editor.as_ref().unwrap().text, original, "no partial paste or same-frame submit");
+                assert_eq!(flow.draft(), original);
+            }
+            assert!(!flow.copy_requested());
+        }
     }
 
     #[test]
