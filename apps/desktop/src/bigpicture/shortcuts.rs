@@ -8478,6 +8478,32 @@ mod tests {
         assert_eq!(Sha256::digest(&disk_bytes).as_slice(), vdf_hash.as_slice());
     }
 
+    #[test]
+    fn m35b_shortcut_cover_receipt_distinguishes_clear_from_publisher_default() {
+        use crate::builtin::library::ShortcutPropertyValues;
+        let default = ShortcutPropertyValues {
+            name: "Synthetic".into(),
+            exe: "/synthetic/no-launch".into(),
+            ..Default::default()
+        };
+        let mut inherited = serde_json::to_value(&default).unwrap();
+        // Old null and absent fields both meant no override to the old reader.
+        inherited["cover"] = serde_json::Value::Null;
+        assert_eq!(serde_json::from_value::<ShortcutPropertyValues>(inherited.clone()).unwrap(), default);
+        inherited.as_object_mut().unwrap().remove("cover");
+        assert_eq!(serde_json::from_value::<ShortcutPropertyValues>(inherited).unwrap(), default);
+
+        let mut receipts = Vec::new();
+        for cover in [None, Some(None), Some(Some("/synthetic/owned.png".into()))] {
+            let original = ShortcutPropertyValues { cover, ..default.clone() };
+            let bytes = serde_json::to_vec(&original).unwrap();
+            let readback: ShortcutPropertyValues = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(readback, original, "the atomic writer compares this exact value after replacement");
+            assert!(!receipts.contains(&bytes), "distinct cover choices need distinct receipts");
+            receipts.push(bytes);
+        }
+    }
+
     // Production native bytes/image/texture loaders, synthetic files only. Neither
     // renderer gets a texture handle, filesystem URL, or picker preview from the test.
     #[test]
@@ -8664,9 +8690,22 @@ mod tests {
         let fresh = replay(&mut lib, &again, &mut cold, Some(palette[1])).unwrap();
         assert_ne!(fresh, next);
         assert!(!crate::local_art::is_registered_uri(&foreign));
+        let before_clear = lib.shortcut_property_draft(a, key_a).unwrap();
         lib.set_shortcut_cover(key_a, None).unwrap();
         assert_eq!(replay(&mut lib, &again, &mut cold, None), None);
         assert!(!crate::local_art::is_registered_uri(&fresh));
+
+        // A late save from the preceding cover must not undo the clear. A new
+        // clear of the already cleared row is idempotent, including its receipt.
+        let cleared = lib.shortcut_property_draft(a, key_a).unwrap();
+        assert_eq!(cleared.values.cover, Some(None));
+        let committed = std::fs::read(&metadata).unwrap();
+        assert!(lib.commit_shortcut_properties(&before_clear, before_clear.values.clone()).is_err());
+        assert_eq!(lib.set_shortcut_cover(key_a, None).unwrap(), None);
+        assert_eq!(lib.shortcut_property_draft(a, key_a).unwrap(), cleared);
+        assert_eq!(std::fs::read(&metadata).unwrap(), committed);
+        assert_eq!(select_owner(&mut lib, b), key_b);
+        assert!(replay(&mut lib, &state_for(b, 34), &mut cold, Some(palette[2])).is_some());
         // Consume release frames on both original Contexts with their own persistent caches.
         for (ctx, textures) in [&mut native_a, &mut cold] {
             let mut out = ctx.run_ui(Default::default(), |_| {});
