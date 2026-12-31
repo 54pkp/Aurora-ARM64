@@ -3924,6 +3924,7 @@ struct PropertiesDropdownSession {
     steam_input_pending: Option<(u64, u8)>,
     // The passive parent image must not outlive the controller topology it displayed.
     steam_input_devices: Option<Id>,
+    steam_input_scope: Option<Id>,
     auto_update_expected: Option<u8>,
     update_policy_review: Option<UpdatePolicyReview>,
     // Resolution's real extra supported modes share the same owner/visit
@@ -3960,7 +3961,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
                 resolution_parent: None, resolution_backdrop: None, resolution_return_pending: false,
                 language_review: None,
             })
@@ -4002,9 +4003,25 @@ impl PropertiesDropdownSession {
             || self.preference_key.is_some() && self.preference_key == live_key
     }
 
+    #[cfg(test)]
     fn controller_review_current(&self, live: Option<SteamInputReview>, devices: Id) -> bool {
         self.steam_input_devices == Some(devices)
             && self.steam_input_review.is_some_and(|review| review.current(live))
+    }
+
+    fn controller_witness_state(&self, current_scope: Option<Id>, live: Option<SteamInputReview>,
+        witness: Option<Id>) -> ControllerWitnessState
+    {
+        ControllerWitnessState::at(self.steam_input_scope, current_scope,
+            self.steam_input_review.is_some_and(|saved| saved.current(live)),
+            self.steam_input_devices, witness)
+    }
+
+    /// Sample again at the actual stage/finish boundary, not just when the menu painted.
+    fn with_controller_witness<R>(&self, scope: Option<Id>, live: Option<SteamInputReview>,
+        read_now: impl FnOnce() -> Option<Id>, action: impl FnOnce() -> R) -> Option<R>
+    {
+        self.controller_witness_state(scope, live, read_now()).when_current(action)
     }
 
     fn auto_review_current(&self, live: Option<u8>) -> bool {
@@ -5948,22 +5965,332 @@ impl SteamInputReview {
     }
 }
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use crate::bigpicture::settings::property_input::{PROPERTY_INPUT_STATUS_LEN, PropertyConnectionSample};
+
+const STEAM_STATUS_LEASE: Duration = Duration::from_secs(2);
+type StatusSubscription = Box<dyn Send + Sync>;
+type ConnectionCounts = [Option<usize>; PROPERTY_INPUT_STATUS_LEN];
+
+fn status_wake_epoch() -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { 0 }
+}
+
+use property_roster_core::ControllerWitnessState;
+
+// Plain data at the passive producer boundary. Keep raw identities on the stack of
+// this observation only; the consumer holds a stamp, never controller names or reports.
+mod property_roster_core {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ControllerWitnessState { Current, ReadOnly, Retired }
+
+    impl ControllerWitnessState {
+        pub(super) fn at<S: Eq, K: Eq>(opened_scope: Option<S>, scope: Option<S>,
+            same_review: bool, opening: Option<K>, fresh: Option<K>) -> Self
+        {
+            if opened_scope.is_none() || opened_scope != scope || !same_review || opening.is_none() {
+                return Self::Retired;
+            }
+            match fresh {
+                None => Self::ReadOnly,
+                Some(now) if opening.as_ref() == Some(&now) => Self::Current,
+                Some(_) => Self::Retired,
+            }
+        }
+
+        pub(super) fn when_current<R>(self, action: impl FnOnce() -> R) -> Option<R> {
+            (self == Self::Current).then(action)
+        }
+    }
+
+    pub(super) type Endpoint<'a> = (&'a str, &'a str, u32, u16, u16, Option<usize>, u8, bool, bool);
+
+    pub(super) fn stamp<'a>(backend: &str, complete: bool, rows: impl Iterator<Item=Endpoint<'a>>)
+        -> (u64, bool)
+    {
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_unstable();
+        let mut proved = complete && !backend.trim().is_empty() && !rows.is_empty();
+        let mut assigned = std::collections::BTreeSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            // Same backend/instance twice is ambiguous, even if both rows look alike.
+            // Two distinct endpoints asserting the same assigned slot is not a pure reorder.
+            proved &= row.0 == backend && !row.0.is_empty() && !row.1.is_empty()
+                && (i == 0 || (rows[i-1].0, rows[i-1].1) != (row.0, row.1))
+                && row.5.is_none_or(|slot| assigned.insert(slot));
+        }
+        let mut hash = DefaultHasher::new();
+        (backend, complete, rows).hash(&mut hash);
+        (hash.finish(), proved)
+    }
+
+    #[derive(Default)]
+    pub(super) struct Lease {
+        key: Option<u64>,
+        seen: Option<Instant>,
+        revision: u64,
+    }
+
+    impl Lease {
+        const MAX_AGE: Duration = Duration::from_millis(900);
+        pub(super) fn observe(&mut self, key: Option<u64>, now: Instant) {
+            // A -> C -> A, a missing publication, or an age gap retires the old edge;
+            // repeatedly publishing an identical set in a new order does not.
+            if key != self.key || self.seen.is_some_and(|at|
+                now.checked_duration_since(at).is_none_or(|age| age >= Self::MAX_AGE))
+            { self.revision = self.revision.saturating_add(1); }
+            self.key = key;
+            self.seen = Some(now);
+        }
+        pub(super) fn current(&self, now: Instant) -> Option<(u64,u64)> {
+            if self.revision == u64::MAX || now.checked_duration_since(self.seen?)? >= Self::MAX_AGE {
+                return None;
+            }
+            Some((self.revision, self.key?))
+        }
+    }
+
+    #[cfg(test)]
+    mod witness_cases {
+        use super::*;
+        fn pad(id: &'static str, slot: usize) -> Endpoint<'static> {
+            ("SDL3",id,1,1,2,Some(slot),1,false,false)
+        }
+        fn observed(rows: &[Endpoint<'_>]) -> Option<u64> {
+            let (key, ok) = stamp("SDL3",true,rows.iter().copied()); ok.then_some(key)
+        }
+        #[test]
+        fn w53_endpoint_multiset_preserves_slots_transport_and_capability() {
+            let a=pad("a",0); let b=pad("b",1);
+            let old=observed(&[a,b]).unwrap();
+            assert_eq!(observed(&[b,a]),Some(old));
+            assert_ne!(observed(&[pad("a",1),pad("b",0)]),Some(old));
+            assert_ne!(observed(&[pad("c",0),b]),Some(old));
+            let mut changed=a; changed.6=2; assert_ne!(observed(&[changed,b]),Some(old));
+            changed=a; changed.8=true; assert_ne!(observed(&[changed,b]),Some(old));
+            assert_eq!(observed(&[]),None); assert_eq!(observed(&[a,a]),None);
+            assert_eq!(observed(&[a,pad("c",0)]),None); assert_eq!(observed(&[pad("",0)]),None);
+            assert!(!stamp("SDL3",false,[a,b].into_iter()).1);
+            assert!(!stamp("different-backend",true,[a,b].into_iter()).1);
+        }
+        #[test]
+        fn w53_same_app_stage_and_finish_require_the_live_roster_and_visit() {
+            let start=Instant::now(); let at=|ms| start+Duration::from_millis(ms);
+            let mut lease=Lease::default(); let a=pad("a",0); let b=pad("b",1);
+            let own=Some((7,42,9,2)); // account, game, visit, wake
+            let other=Some((7,43,9,2)); let woke=Some((7,42,9,3));
+            lease.observe(observed(&[a,b]),at(0)); let opening=lease.current(at(0));
+            lease.observe(observed(&[b,a]),at(12));
+            let gate=|lease:&Lease,scope,opening,now| ControllerWitnessState::at(own,scope,true,
+                opening,lease.current(now));
+            let token=gate(&lease,own,opening,at(12)).when_current(|| 77).unwrap();
+            lease.observe(observed(&[pad("c",0),b]),at(24));
+            let mut writes=vec![];
+            assert!(gate(&lease,own,opening,at(24)).when_current(|| writes.push((42,token))).is_none());
+            let fresh=lease.current(at(24));
+            assert!(gate(&lease,other,fresh,at(25)).when_current(|| writes.push((43,token))).is_none());
+            assert!(gate(&lease,woke,fresh,at(25)).when_current(|| writes.push((42,token))).is_none());
+            assert!(gate(&lease,own,fresh,at(25)).when_current(|| writes.push((42,78))).is_some());
+            lease.observe(None,at(26)); let missing=gate(&lease,own,fresh,at(26));
+            assert_eq!(missing,ControllerWitnessState::ReadOnly);
+            assert!(missing.when_current(|| writes.push((42,79))).is_none());
+            assert_eq!(writes,vec![(42,78)]);
+        }
+        #[test]
+        fn w53_old_confirmation_cannot_survive_replacement_or_observation_gap() {
+            let start=Instant::now(); let at=|ms| start+Duration::from_millis(ms);
+            let mut lease=Lease::default(); let a=pad("a",0); let b=pad("b",1);
+            lease.observe(observed(&[a,b]),at(0)); let opening=lease.current(at(0)).unwrap();
+            lease.observe(observed(&[b,a]),at(12)); assert_eq!(lease.current(at(12)),Some(opening));
+            lease.observe(observed(&[pad("c",0),b]),at(24)); assert_ne!(lease.current(at(24)),Some(opening));
+            lease.observe(observed(&[a,b]),at(36)); assert_ne!(lease.current(at(36)),Some(opening));
+            let reopened=lease.current(at(36)).unwrap();
+            assert_eq!(lease.current(at(935)),Some(reopened)); assert_eq!(lease.current(at(936)),None);
+            lease.observe(observed(&[a,b]),at(1000)); assert_ne!(lease.current(at(1000)),Some(reopened));
+            let next=lease.current(at(1000)).unwrap();
+            lease.observe(None,at(1012)); assert_eq!(lease.current(at(1012)),None);
+            lease.observe(observed(&[a,b]),at(1024)); assert_ne!(lease.current(at(1024)),Some(next));
+        }
+    }
+}
+
+struct SteamStatusFeed {
+    wake: u64,
+    visible_at: Instant,
+    retired: bool,
+    sample: Option<PropertyConnectionSample>,
+    roster: property_roster_core::Lease,
+    origin: Instant,
+}
+impl SteamStatusFeed {
+    fn new(wake: u64, now: Instant) -> Self {
+        Self { wake, visible_at: now, retired: false, sample: None, roster: Default::default(), origin: now }
+    }
+
+    fn retire(&mut self) {
+        self.retired = true;
+        self.sample = None;
+        self.roster = Default::default();
+    }
+
+    fn active_at(&mut self, now: Instant, wake: u64) -> bool {
+        if self.retired || self.wake != wake
+            || now.saturating_duration_since(self.visible_at) >= STEAM_STATUS_LEASE
+        {
+            self.retire();
+            return false;
+        }
+        true
+    }
+
+    fn observe(&mut self, snapshot: &client::DetectionSnapshot, now: Instant,
+        wake: impl Fn() -> u64) -> bool
+    {
+        if !self.active_at(now, wake()) { return false; }
+        // A source/topology change takes effect on this producer frame;
+        // never wait for (or refresh age from) the overview cache.
+        let sample = PropertyConnectionSample::from_producer(self.sample, snapshot, now);
+        if !self.active_at(now, wake()) { return false; }
+        let (key, proved) = property_endpoint_stamp(snapshot);
+        self.roster.observe(proved.then_some(key), now);
+        self.sample = Some(sample);
+        true
+    }
+
+    fn current_roster(&self, now: Instant, wake: u64, scope: Id) -> Option<Id> {
+        if self.retired || self.wake != wake || now.checked_duration_since(self.visible_at)? >= STEAM_STATUS_LEASE
+        { return None; }
+        Some(scope.with((self.origin, self.roster.current(now)?)))
+    }
+
+    fn visible_counts(&mut self, now: Instant, wake: impl Fn() -> u64)
+        -> Option<Option<ConnectionCounts>>
+    {
+        if !self.active_at(now, wake()) { return None; }
+        let counts = self.sample.and_then(|sample| sample.counts_at(now));
+        if !self.active_at(now, wake()) { return None; }
+        self.visible_at = now;
+        Some(counts)
+    }
+}
+
+struct SteamStatusWatch {
+    scope: Id,
+    feed: Arc<Mutex<SteamStatusFeed>>,
+    subscription: Arc<Mutex<Option<StatusSubscription>>>,
+}
+impl SteamStatusWatch {
+    fn new(scope: Id, wake: u64, now: Instant) -> Self {
+        let feed = Arc::new(Mutex::new(SteamStatusFeed::new(wake, now)));
+        let subscription = Arc::new(Mutex::new(None::<StatusSubscription>));
+        let stop = Arc::downgrade(&subscription);
+        let sink = Arc::clone(&feed);
+        let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
+            let mut feed = sink.lock().unwrap_or_else(|e| e.into_inner());
+            if !feed.observe(snapshot, Instant::now(), status_wake_epoch) {
+                drop(feed);
+                if let Some(stop) = stop.upgrade() {
+                    stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+        });
+        // The callback can run before observe_inputs returns. Do not
+        // install an observer guard if that feed has already retired.
+        {
+            let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            if feed.active_at(Instant::now(), status_wake_epoch()) {
+                *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
+            }
+        }
+        Self { scope, feed, subscription }
+    }
+
+    fn retire(&self) {
+        self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
+        self.subscription.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+}
+
+
+/// Page + login + wake fence. The settings overview cache is not evidence of the current endpoint.
+fn property_roster_scope(ctx: &egui::Context, preference: Id, pads: usize) -> Id {
+    preference.with((ctx.viewport_id(), status_wake_epoch(), pads))
+}
+
+fn property_roster_watch_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-steam-controller-status", ctx.viewport_id()))
+}
+
+// Only the visible controller page creates/renews a subscription. Active sheets renew the
+// same lease; missing evidence on confirm never creates an observer or starts an enumeration.
+fn visible_property_pad_readback(ctx: &egui::Context, scope: Option<Id>)
+    -> (Option<Id>, Option<ConnectionCounts>)
+{
+    let key = property_roster_watch_key(ctx);
+    let current = ctx.data(|d| d.get_temp::<Arc<SteamStatusWatch>>(key));
+    let Some(scope) = scope else {
+        if let Some(old) = current { old.retire(); }
+        ctx.data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(key));
+        return (None, None);
+    };
+    let wake = status_wake_epoch();
+    let now = Instant::now();
+    ctx.request_repaint_after(Duration::from_millis(250));
+    if let Some(watch) = current.as_ref().filter(|w| w.scope == scope) {
+        let mut feed = watch.feed.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(counts) = feed.visible_counts(now, status_wake_epoch) {
+            let roster = feed.current_roster(now, wake, scope);
+            if status_wake_epoch() == wake { return (roster, counts); }
+        }
+    }
+    if let Some(old) = current { old.retire(); }
+    let next = Arc::new(SteamStatusWatch::new(scope, wake, now));
+    ctx.data_mut(|d| d.insert_temp(key, next));
+    (None, None)
+}
+
+fn current_property_pad_witness(ctx: &egui::Context, scope: Option<Id>) -> Option<Id> {
+    let scope = scope?;
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    if let Some(fixture) = crate::bigpicture::settings::game_input::SyntheticPolicy::current(ctx) {
+        return Some(scope.with(("synthetic-property-endpoint", fixture.device())));
+    }
+    let key = property_roster_watch_key(ctx);
+    let watch = ctx.data(|d| d.get_temp::<Arc<SteamStatusWatch>>(key))?;
+    if watch.scope != scope { return None; }
+    let wake = status_wake_epoch();
+    let key = watch.feed.lock().unwrap_or_else(|e| e.into_inner())
+        .current_roster(Instant::now(), wake, scope)?;
+    (status_wake_epoch() == wake).then_some(key)
+}
+
 // Keep identity and the capabilities used to describe the device; an axis change or
 // battery update must not invalidate a selection. Never retain or display raw IDs.
 fn property_controller_devices(pads: usize, observed: &client::DetectionSnapshot, settled: bool) -> Id {
     let counts = super::controller::property_readback::property_connection_status(Some((observed, settled)));
-    observed.controllers.iter().fold(
-        Id::new((pads, settled, observed.backend, observed.note.is_none(), counts)),
-        |key, pad| key.with((pad.backend, &pad.id, pad.family.bit(), pad.vendor_id, pad.product_id,
-            pad.slot, pad.connection as u8, pad.has_rumble, pad.has_gyro)),
-    )
+    Id::new((pads, settled, counts, property_endpoint_stamp(observed).0))
+}
+
+fn property_endpoint_stamp(snapshot: &client::DetectionSnapshot) -> (u64, bool) {
+    property_roster_core::stamp(snapshot.backend, snapshot.note.is_none(), snapshot.controllers.iter()
+        .map(|pad| (pad.backend.trim(), pad.id.trim(), pad.family.bit(), pad.vendor_id,
+            pad.product_id, pad.slot, pad.connection as u8, pad.has_rumble, pad.has_gyro)))
 }
 
 fn observe_property_controller_devices(bp: &mut BigPicture, ctx: &egui::Context) -> (Id, bool) {
     let pads = bp.pads;
     let (observed, settled) = bp.settings.observe_controllers(pads, ctx);
-    // The sampler schedules reconnect followups. Also recheck same-count replacements
-    // on an idle open picker, which otherwise replays only the passive parent image.
+    // The overview/settings rows retain their existing bounded refresh and settling rules.
+    // This cache is deliberately not the Steam Input picker's live write witness.
     if settled { ctx.request_repaint_after(std::time::Duration::from_millis(3_100)); }
     (property_controller_devices(pads, observed, settled), settled)
 }
@@ -12406,12 +12733,20 @@ fn draw_properties_inner(
         ui.ctx().request_repaint();
     }
 
+    let roster_scope = preference_key.map(|key| property_roster_scope(ui.ctx(), key, bp.pads));
+    let mut steam_input_readonly = false;
     // Do not replay stale family status or let a held edge select from it.
     // The same eligible parent can restore its real selector on this paint.
     if let Some(sheet) = dropdown_session.filter(|sheet| sheet.kind == PropertiesDropdownKind::SteamInput) {
         let live = current_steam_input_review(id);
-        let devices = observe_property_controller_devices(bp, ui.ctx()).0;
-        if !sheet.controller_review_current(live, devices) {
+        #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+        let synthetic = crate::bigpicture::settings::game_input::SyntheticPolicy::current(ui.ctx()).is_some();
+        #[cfg(not(all(test, target_os = "linux", target_arch = "aarch64")))]
+        let synthetic = false;
+        let devices = if synthetic { current_property_pad_witness(ui.ctx(), roster_scope) }
+            else { visible_property_pad_readback(ui.ctx(), roster_scope).0 };
+        let state = sheet.controller_witness_state(roster_scope, live, devices);
+        if state == ControllerWitnessState::Retired {
             reflow_opener = live.is_some().then_some(sheet.kind.origin(id));
             retire_properties_dropdown(ui.ctx());
             dropdown_session = None;
@@ -12420,6 +12755,11 @@ fn draw_properties_inner(
             bp.focus.set_first_page_entry(false);
             bp.focus.current = Some(bp.manage.property_tab.id());
             ui.ctx().request_repaint();
+        } else if state == ControllerWitnessState::ReadOnly {
+            steam_input_readonly = true;
+            if let Some(sheet) = dropdown_session.as_mut() { sheet.steam_input_pending = None; }
+            // Never consume B/Cancel as a side effect of missing producer evidence.
+            // The read-only labels also retire input armed under the editable geometry.
         }
     }
 
@@ -12535,6 +12875,9 @@ fn draw_properties_inner(
             &language_observation))
             .with((orig_view.width().to_bits(), orig_view.height().to_bits(), s.to_bits(),
                 super::settings_paint::native_text_scale_pct(ui.ctx())));
+        let readonly_steam_labels = steam_input_readonly.then(|| [
+            t!("Disable Steam Input"), t!("Use the default settings"), t!("Enable Steam Input"),
+        ].map(|label| format!("{label} · {}", t!("Not verified"))));
         let language_confirmation = sheet.language_review.and_then(|review| review.index(language_signature));
         if sheet.language_review.is_some() && language_confirmation.is_none() {
             sheet.language_review = None;
@@ -12578,11 +12921,9 @@ fn draw_properties_inner(
             PropertiesDropdownKind::SteamInput => {
                 let selected = sheet.steam_input_review
                     .and_then(|review| steam_input_choice_index(review.mode)).unwrap_or(usize::MAX);
-                (t!("Steam Input"), vec![
-                    t!("Disable Steam Input"),
-                    t!("Use the default settings"),
-                    t!("Enable Steam Input"),
-                ], selected)
+                (t!("Steam Input"), readonly_steam_labels.as_ref().map_or_else(
+                    || vec![t!("Disable Steam Input"), t!("Use the default settings"), t!("Enable Steam Input")],
+                    |labels| labels.iter().map(String::as_str).collect()), selected)
             }
         };
         // Option IDs in the shared painter derive from title/index; bind
@@ -12707,7 +13048,11 @@ fn draw_properties_inner(
                     bp, ui, id, identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
                     &f.app.state, has_inline_confirm))
                 && (!dd_kind.requires_preference_key() || language_write_ready)
-                && (dd_kind != PropertiesDropdownKind::SteamInput || !ui.ctx().will_discard()) =>
+                && (dd_kind != PropertiesDropdownKind::SteamInput || (!ui.ctx().will_discard()
+                    && ui.ctx().current_pass_index() == 0
+                    && !steam_input_readonly
+                    && sheet.controller_witness_state(roster_scope, current_steam_input_review(id),
+                        current_property_pad_witness(ui.ctx(), roster_scope)) == ControllerWitnessState::Current)) =>
             {
                 let mut keep_open = false;
                 match dd_kind {
@@ -12841,7 +13186,10 @@ fn draw_properties_inner(
                                     failed = true;
                                 } else {
                                     match with_library(f.app,f.actions,|lib,cx| {
-                                        lib.finish_game_input(cx.state,sheet.scope.owner,id,token,frame)
+                                        sheet.with_controller_witness(roster_scope,live,
+                                            || current_property_pad_witness(ui.ctx(),roster_scope),
+                                            || lib.finish_game_input(cx.state,sheet.scope.owner,id,token,frame))
+                                            .unwrap_or(Some(false))
                                     }) {
                                         Some(None) => keep_open = true,
                                         Some(Some(true)) => {}
@@ -12851,7 +13199,10 @@ fn draw_properties_inner(
                             } else {
                                 failed = !commit_steam_input_review(Some(review),live,choice,|value| {
                                     let Some(token) = with_library(f.app,f.actions,|lib,cx| {
-                                        lib.stage_game_input(cx.state,sheet.scope.owner,id,review.mode,value,review.revision,frame)
+                                        sheet.with_controller_witness(roster_scope,live,
+                                            || current_property_pad_witness(ui.ctx(),roster_scope),
+                                            || lib.stage_game_input(cx.state,sheet.scope.owner,id,review.mode,value,review.revision,frame))
+                                            .flatten()
                                     }).flatten() else { return false };
                                     sheet.steam_input_pending = Some((token,value));
                                     keep_open = true;
@@ -15463,12 +15814,13 @@ fn draw_properties_inner(
         }
         if kind == PropertiesDropdownKind::SteamInput {
             let (review, devices) = opening_steam_input?;
-            if !review.current(current_steam_input_review(id)) {
+            if !review.current(current_steam_input_review(id)) || current_property_pad_witness(ui.ctx(), roster_scope) != Some(devices) {
                 ui.ctx().request_repaint();
                 return None;
             }
             sheet.steam_input_review = Some(review);
             sheet.steam_input_devices = Some(devices);
+            sheet.steam_input_scope = roster_scope;
         }
         if sheet.back.is_none() {
             sheet.back = Some(PropertiesPickerReturn::capture(
@@ -21953,7 +22305,7 @@ mod tests {
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None,
+                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None,
                 auto_update_expected: (kind==PropertiesDropdownKind::AutoUpdate).then_some(0),
                 update_policy_review: kind.is_updates().then_some(UpdatePolicyReview{
                     auto:0,background:0,global_auto:Some(true),global_auto_revision:1,hard_gate:Some(true),global_background:Some(false)}),
@@ -24409,6 +24761,18 @@ mod tests {
         assert!(!current(&seen));
         seen.controllers[0].family = client::ControllerFamily::Generic;
         assert!(current(&seen));
+        let mut second = seen.controllers[0].clone();
+        second.id = "fixture-other".into();
+        second.slot = Some(1);
+        seen.controllers.push(second);
+        let pair = property_controller_devices(2, &seen, true);
+        seen.controllers.reverse();
+        assert_eq!(pair, property_controller_devices(2, &seen, true), "enumeration order alone");
+        seen.controllers[0].slot = Some(0);
+        seen.controllers[1].slot = Some(1);
+        assert_ne!(pair, property_controller_devices(2, &seen, true), "real slot swap");
+        seen.controllers.remove(0);
+        seen.controllers[0].slot = Some(0);
         assert_ne!(pristine, property_controller_devices(1, &seen, false));
         assert_ne!(pristine, property_controller_devices(0, &seen, true));
         seen.note = Some("incomplete observation".into());
@@ -24416,6 +24780,167 @@ mod tests {
         seen.controllers.clear();
         seen.note = None;
         assert!(!current(&seen));
+    }
+
+    #[test]
+    fn w53_properties_override_reorder_and_same_count_replacement_use_live_witness() {
+        let pad = |id: &str, slot| client::DetectedController {
+            id: id.into(), name: "Same name".into(), family: client::ControllerFamily::Xbox,
+            vendor_id: 1, product_id: 2, connection: client::ConnectionKind::Wired,
+            slot: Some(slot), battery_percent: None, backend: "SDL3",
+            has_rumble: false, has_gyro: false, live: Default::default(),
+        };
+        let pair = client::DetectionSnapshot { backend: "SDL3", note: None,
+            controllers: vec![pad("synthetic-a", 0), pad("synthetic-b", 1)] };
+        let app = 42;
+        let owner = 7;
+        let wake = status_wake_epoch();
+        let opens = PropertiesDropdownScope { owner, app, visit: 11, tab: GamePropertiesTab::Controller };
+        let review = SteamInputReview { mode: 0, family_mask: 15, revision: 9 };
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                let title = t!("Steam Input");
+                let labels = [t!("Disable Steam Input"), t!("Use the default settings"), t!("Enable Steam Input")];
+                for scale in [1.0, 1.5] {
+                    let ctx = w09_h6_picker_context();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+                    let bounds = Rect::from_min_max(pos2(0.0, 74.0), pos2(800.0, 380.0));
+                    // Warm font loading before the passive lease begins; never lengthen the expiry.
+                    let mut warm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        ..Default::default() }, |ui| { ui.label(title); });
+                    textures.finish(&mut warm);
+                    let scope = property_roster_scope(&ctx, Id::new((opens, 2_u64)), 2);
+                    let read = || current_property_pad_witness(&ctx, Some(scope));
+                    // No global subscription, device reader, preference change or file worker. Populate
+                    // the SAME watch consumed by the actual active-sheet and confirmation paths.
+                    let feed = Arc::new(Mutex::new(SteamStatusFeed::new(wake, Instant::now())));
+                    let watch = Arc::new(SteamStatusWatch { scope, feed: Arc::clone(&feed),
+                        subscription: Arc::new(Mutex::new(None)) });
+                    let key = property_roster_watch_key(&ctx);
+                    ctx.data_mut(|d| d.insert_temp(key, watch));
+                    let publish = |s: &client::DetectionSnapshot| {
+                        assert!(feed.lock().unwrap().observe(s, Instant::now(), || wake));
+                    };
+                    publish(&pair);
+                    let first = visible_property_pad_readback(&ctx, Some(scope)).0.unwrap();
+                    let kind = PropertiesDropdownKind::SteamInput;
+                    let mut sheet = PropertiesDropdownSession::new(opens, kind, 1).unwrap();
+                    sheet.steam_input_review = Some(review);
+                    sheet.steam_input_scope = Some(scope);
+                    sheet.steam_input_devices = Some(first);
+                    let state = |sheet: &PropertiesDropdownSession, owner_scope| {
+                        sheet.controller_witness_state(owner_scope, Some(review), read())
+                    };
+                    let mut swapped_enum = pair.clone();
+                    swapped_enum.controllers.reverse();
+                    publish(&swapped_enum);
+                    assert_eq!(state(&sheet, Some(scope)), ControllerWitnessState::Current);
+                    assert!(sheet.current(Some(opens), 2));
+                    let target = properties_dropdown_option_id(title, 2);
+                    let mut focus = Focus::default();
+                    focus.current = Some(target);
+                    let mut draw = |focus: &mut Focus, press| {
+                        let mut hit = SpDropdownOutcome::Open;
+                        let mut geom = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            ..Default::default() }, |ui| {
+                            focus.begin(ui, None, press);
+                            hit = paint_properties_d01_dropdown(ui, focus, screen, bounds, title,
+                                &labels, 1, true, false, scale);
+                            geom = focus.focused().map(|(rect, _)| rect);
+                        });
+                        textures.finish(&mut out);
+                        assert!(geom.is_some_and(|r| r.is_positive() && bounds.contains_rect(r)));
+                        hit
+                    };
+                    assert_eq!(draw(&mut focus, false), SpDropdownOutcome::Open);
+                    assert_eq!(focus.current, Some(target));
+                    // Same count/name/slot/transport, published between retained paint and the A edge.
+                    let mut replacement = pair.clone();
+                    replacement.controllers[0].id = "synthetic-c".into();
+                    let cached_parent = property_controller_devices(2, &pair, true);
+                    let touched = draw(&mut focus, true);
+                    assert_eq!(touched, SpDropdownOutcome::Selected(2));
+                    // A file prepared on the valid opening is not an applied change. Use the same
+                    // final authority gate as Library::finish_game_input, with only the I/O replaced.
+                    let staged = sheet.with_controller_witness(Some(scope),Some(review),read,|| 8_u64).unwrap();
+                    publish(&replacement);
+                    assert_eq!(property_controller_devices(2, &pair, true), cached_parent);
+                    assert_ne!(property_controller_devices(2, &replacement, true), cached_parent);
+                    assert!(sheet.with_controller_witness(Some(scope),Some(review),read,
+                        || panic!("stale staged token {staged} reached finish")).is_none());
+                    let mut writes = Vec::new();
+                    let mut commit = |sheet: &PropertiesDropdownSession, edge| {
+                        let SpDropdownOutcome::Selected(i) = edge else { return false; };
+                        sheet.with_controller_witness(Some(scope),Some(review),read,|| {
+                            commit_steam_input_review(sheet.steam_input_review, Some(review),
+                                steam_input_choice_value(i).unwrap(), |value| {
+                                    writes.push((sheet.scope.app, value)); true
+                                })
+                        }).unwrap_or(false)
+                    };
+                    assert!(!commit(&sheet,touched));
+                    assert_eq!(state(&sheet,Some(scope)), ControllerWitnessState::Retired);
+                    // Even an A -> C -> A between two paints cannot revive the old stage/finish token.
+                    publish(&pair);
+                    assert!(!commit(&sheet,SpDropdownOutcome::Selected(2)));
+                    sheet.steam_input_devices = read(); // reopen same app under newly verified evidence
+                    assert!(!sheet.current(Some(PropertiesDropdownScope { app: 43, ..opens }), 2));
+                    assert_eq!(state(&sheet,Some(scope.with("another login"))), ControllerWitnessState::Retired);
+                    let other_game = property_roster_scope(&ctx,
+                        Id::new((PropertiesDropdownScope { app: 43, ..opens }, 2_u64)), 2);
+                    assert!(sheet.with_controller_witness(Some(other_game),Some(review),read,
+                        || panic!("old game reached stage")).is_none());
+                    assert!(!commit(&sheet, draw(&mut focus,false)));
+                    assert!(commit(&sheet, draw(&mut focus,true)));
+                    focus.current = Some(properties_dropdown_cancel_id(title));
+                    assert_eq!(draw(&mut focus,false), SpDropdownOutcome::Open);
+                    let cancel = draw(&mut focus,true);
+                    assert_eq!(cancel,SpDropdownOutcome::Cancelled);
+                    assert!(!commit(&sheet,cancel));
+                    let mut real_swap = pair.clone();
+                    real_swap.controllers[0].slot = Some(1);
+                    real_swap.controllers[1].slot = Some(0);
+                    publish(&real_swap);
+                    assert_eq!(state(&sheet,Some(scope)), ControllerWitnessState::Retired);
+                    let mut ambiguous = pair.clone();
+                    ambiguous.controllers[1].id = ambiguous.controllers[0].id.clone();
+                    for invalid in [
+                        client::DetectionSnapshot { backend: "SDL3", ..Default::default() },
+                        client::DetectionSnapshot { note: Some("partial".into()), ..pair.clone() },
+                        ambiguous, client::DetectionSnapshot { controllers: vec![pad("",0)], ..pair.clone() },
+                    ] {
+                        publish(&invalid);
+                        assert_eq!(state(&sheet,Some(scope)), ControllerWitnessState::ReadOnly);
+                        assert!(!commit(&sheet,SpDropdownOutcome::Selected(2)));
+                    }
+                    assert_eq!(writes, vec![(app,1)]);
+                    publish(&pair);
+                    {
+                        let locked = feed.lock().unwrap();
+                        let now = Instant::now();
+                        assert!(locked.current_roster(now, wake.wrapping_add(1), scope).is_none());
+                        assert!(locked.current_roster(now+Duration::from_millis(900), wake, scope).is_none());
+                    }
+
+                    let mut bp = BigPicture::default();
+                    bp.open(Page::GameManage(app), 1.0);
+                    bp.manage.property_tab = GamePropertiesTab::Controller;
+                    let parent = PropertiesDropdownScope { visit: bp.page_since.to_bits(), ..opens };
+                    sheet.scope = parent;
+                    sheet.last_frame = ctx.cumulative_frame_nr();
+                    sheet.back = Some(PropertiesPickerReturn::capture(&bp,&ctx,parent,2,kind.origin(app)));
+                    let dropdown_key = properties_dropdown_key();
+                    ctx.data_mut(|d| d.insert_temp(dropdown_key,sheet));
+                    assert!(dismiss_ordinary_properties_dropdown_on_back(&mut bp,&ctx,Some(owner)));
+                    let opener = properties_picker_return_opener(&bp,&ctx,Some(parent),2).unwrap();
+                    restore_properties_picker_opener(&mut bp.focus,opener);
+                    assert_eq!(bp.focus.current,Some(kind.origin(app)));
+                    assert!(!bp.focus.take_press());
+                }
+            });
+        }
     }
 
     #[test]
