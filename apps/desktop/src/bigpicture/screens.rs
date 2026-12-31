@@ -2523,6 +2523,107 @@ fn soundtrack_track_focus(
     Id::new(("bp-detail-soundtrack-track", key, relative))
 }
 
+// A cursor has no dispatch authority. The frame-bound lease still uses the full
+// revision, manifest and painted geometry, even when an exact track is revealed.
+#[derive(Clone, PartialEq, Eq)]
+struct SoundtrackInstallScope {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+    visit: u64,
+    launch: u64,
+    root: std::path::PathBuf,
+    library: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+    installed: (u64, Option<u64>, Option<u64>),
+}
+
+fn soundtrack_cursor_scope(app: &SteamApp, key: SoundtrackDetailKey,
+    rows: &[&model::InstalledGame], root: &std::path::Path) -> Option<SoundtrackInstallScope> {
+    if super::signed_recording_owner(app) != Some(key.owner)
+        || !app.state.has_current_catalog_license(key.app)
+        || !root.is_absolute() || !local::soundtrack::is_valid_music_dir_path(root) {
+        return None;
+    }
+    let leaf = root.file_name()?;
+    let mut exact = rows.iter().filter(|row| {
+        let apps = row.library.join("steamapps");
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if app.local.incomplete_scans.contains(&row.library) { return false; }
+        row.app_id == key.app && row.state == model::InstallState::Installed
+            && row.library.is_absolute() && app.local.libraries.contains(&row.library)
+            && root == apps.join("music").join(leaf)
+            && (row.install_dir == root || row.install_dir == apps.join("common").join(leaf))
+    });
+    let row = *exact.next()?;
+    if exact.next().is_some() { return None; }
+    Some(SoundtrackInstallScope {
+        owner:key.owner, login:key.login, app:key.app, visit:key.visit, launch:app.state.launch_epoch,
+        root:root.to_owned(), library:row.library.clone(), install_dir:row.install_dir.clone(),
+        installed:(row.size_on_disk,row.last_updated,row.last_update_bytes),
+    })
+}
+
+#[derive(Clone)]
+struct SoundtrackTrackCursor {
+    scope: SoundtrackInstallScope,
+    key: SoundtrackDetailKey,
+    relative: std::path::PathBuf,
+    frame: u64,
+}
+impl SoundtrackTrackCursor {
+    fn target(&self) -> Id { soundtrack_track_focus(self.key, &self.relative) }
+    fn current(&self, scope: Option<&SoundtrackInstallScope>, focus: Option<Id>,
+        frame: u64, navigation: bool) -> bool {
+        scope == Some(&self.scope) && focus == Some(self.target())
+            && frame.checked_sub(self.frame).is_some_and(|gap| gap <= 1) && !navigation
+    }
+    fn restored_target(&self, key: SoundtrackDetailKey, album: &local::soundtrack::SoundtrackAlbum) -> Option<Id> {
+        if album.root_dir != self.scope.root || key.owner != self.scope.owner || key.login != self.scope.login || key.app != self.scope.app || key.visit != self.scope.visit { return None; }
+        let mut exact = album.tracks.iter().filter(|track|
+            track.path.strip_prefix(&album.root_dir).ok() == Some(self.relative.as_path()));
+        exact.next()?;
+        exact.next().is_none().then(|| soundtrack_track_focus(key, &self.relative))
+    }
+}
+
+fn hold_soundtrack_loading_cursor(bp: &mut BigPicture, ui: &Ui,
+    mut cursor: SoundtrackTrackCursor, row: Rect, frame: u64) -> SoundtrackTrackCursor {
+    let _ = bp.focus.take_press();
+    let _ = bp.focus.item(ui, cursor.target(), row, Rect::NOTHING, Place::Page);
+    cursor.frame = frame;
+    cursor
+}
+
+fn reveal_soundtrack_cursor(bp: &mut BigPicture, ui: &Ui, target: Id, row: Rect, clip: Rect) {
+    let _ = bp.focus.take_press();
+    bp.focus.current = Some(target);
+    bp.focus.moved = true;
+    if !clip.contains_rect(row) && clip.is_positive() {
+        let scroll = bp.scroller("page");
+        let start = row.top() - clip.top() + scroll.pos;
+        scroll.reveal(start, start + row.height(), clip.height(), 0.0);
+        ui.ctx().request_repaint();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SoundtrackControlCursor {
+    key: SoundtrackDetailKey,
+    source: (u64, Id),
+    generation: u64,
+    target: Id,
+    frame: u64,
+}
+impl SoundtrackControlCursor {
+    fn matches(self, key: SoundtrackDetailKey, source: Option<(u64, Id)>,
+        generation: u64, focus: Option<Id>, frame: u64, navigation: bool) -> bool {
+        self.key == key && Some(self.source) == source && self.generation == generation
+            && self.target == focus.unwrap_or(Id::NULL)
+            && frame.checked_sub(self.frame).is_some_and(|gap| gap <= 1) && !navigation
+    }
+}
+
 fn soundtrack_detail_can_activate(clip: Rect, row: Rect, moved: bool) -> bool {
     row.is_positive() && clip.contains_rect(row) && !moved
 }
@@ -2534,6 +2635,17 @@ fn soundtrack_caption(label: &str) -> String {
 
 // The catalogue/grant is checked again by the actor, but the visible
 // detail must not admit a gesture against a stale owner or install either.
+fn soundtrack_detail_heading(detail: Option<&super::soundtrack::DetailReadback>) -> (&'static str, String) {
+    use super::soundtrack::DetailReadback;
+    match detail {
+        Some(DetailReadback::Ready(snapshot, _, _)) => (
+            if snapshot.paused { t!("Paused") } else { t!("Listening") },
+            soundtrack_caption(&snapshot.title),
+        ),
+        Some(DetailReadback::OutputAbsent(_)) => (t!("Soundtracks"), t!("Player output not confirmed").to_owned()),
+        _ => (t!("Soundtracks"), String::new()),
+    }
+}
 fn soundtrack_album_manifest(key:SoundtrackDetailKey,album:&local::soundtrack::SoundtrackAlbum)->Option<Id>{
     if album.is_empty(){return None;}
     let mut seen=std::collections::HashSet::new();
@@ -2688,6 +2800,7 @@ fn draw_soundtrack_repeat_shuffle_rows(
     ui: &Ui,
     key: SoundtrackDetailKey,
     detail: Option<&super::soundtrack::DetailReadback>,
+    inert_focus: Option<Id>,
     interactive: bool,
     input: SoundtrackContact,
     lease: &mut Option<SoundtrackLease>,
@@ -2734,7 +2847,8 @@ fn draw_soundtrack_repeat_shuffle_rows(
         }
     } else {
         let waiting = matches!(detail, Some(DetailReadback::Awaiting(Transport::Player(SettingChange::Repeat { .. }))));
-        if interactive && waiting && bp.focus.current == Some(repeat_id) {
+        if interactive && (waiting || inert_focus == Some(repeat_id)) && bp.focus.current == Some(repeat_id) {
+            if inert_focus == Some(repeat_id) { let _ = bp.focus.take_press(); }
             let _ = bp.focus.item(ui, repeat_id, repeat_row, Rect::NOTHING, Place::Page);
         }
         if repeat_row.intersects(clip) {
@@ -2777,7 +2891,8 @@ fn draw_soundtrack_repeat_shuffle_rows(
         }
     } else {
         let waiting = matches!(detail, Some(DetailReadback::Awaiting(Transport::Player(SettingChange::Shuffle { .. }))));
-        if interactive && waiting && bp.focus.current == Some(shuffle_id) {
+        if interactive && (waiting || inert_focus == Some(shuffle_id)) && bp.focus.current == Some(shuffle_id) {
+            if inert_focus == Some(shuffle_id) { let _ = bp.focus.take_press(); }
             let _ = bp.focus.item(ui, shuffle_id, shuffle_row, Rect::NOTHING, Place::Page);
         }
         if shuffle_row.intersects(clip) {
@@ -2837,6 +2952,16 @@ fn draw_soundtrack_tracks(
         d.remove::<SoundtrackLease>(lease_key);
         old
     })}else{None};
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cursor_key = Id::new(("bp-soundtrack-track-cursor", ui.ctx().viewport_id()));
+    let control_key = Id::new(("bp-soundtrack-control-cursor", ui.ctx().viewport_id()));
+    let (prior_track, prior_control) = if real { ui.ctx().data_mut(|d| {
+        let track = d.get_temp::<SoundtrackTrackCursor>(cursor_key);
+        let control = d.get_temp::<SoundtrackControlCursor>(control_key);
+        d.remove::<SoundtrackTrackCursor>(cursor_key);
+        d.remove::<SoundtrackControlCursor>(control_key);
+        (track, control)
+    }) } else { (None, None) };
     let rows = soundtrack_detail_rows(f.app, id);
     let Some(key) = soundtrack_detail_key(bp, f.app, id, &rows) else { return 0.0; };
     if rows.is_empty() {
@@ -2861,8 +2986,24 @@ fn draw_soundtrack_tracks(
     };
 
     let player_available = cfg!(target_os = "linux");
+    let surface = can_dispatch && player_available && bp.active && bp.page() == Page::Game(id)
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !f.lb && !f.rb && !f.start
+        && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
+        && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx()) && real;
+    let navigation = bp.focus.moved || bp.focus.last_dir.is_some();
+    let prior_track = prior_track.filter(|old| surface && old.current(
+        soundtrack_cursor_scope(f.app, key, &rows, &old.scope.root).as_ref(),
+        bp.focus.current, frame, navigation));
     let album = match read {
         SoundtrackDetailRead::Loading => {
+            if let Some(old) = prior_track {
+                // Keep the original logical cursor inert through this loading
+                // frame. A navigation, pointer retarget or retired scope drops it.
+                let old = hold_soundtrack_loading_cursor(bp, ui, old, rect_at(y), frame);
+                ui.ctx().data_mut(|d| d.insert_temp(cursor_key, old));
+            }
             info(&mut y, t!("Soundtracks"), t!("Loading…"));
             return y - top + 16.0 * s;
         }
@@ -2886,36 +3027,38 @@ fn draw_soundtrack_tracks(
         _ => None,
     };
     let awaiting = matches!(&detail, Some(DetailReadback::Awaiting(_)));
-    if let Some((snapshot, _, _)) = readback {
-        // A title cannot identify a unique file across discs. Show the real
-        // playback title once, not a guessed "playing" badge on every match.
-        let title = soundtrack_caption(&snapshot.title);
-        info(&mut y, if snapshot.paused { t!("Paused") } else { t!("Listening") }, &title);
-    } else {
-        info(&mut y, t!("Soundtracks"), "");
-    }
+    let output_generation = match &detail { Some(DetailReadback::OutputAbsent(generation)) => Some(*generation), _ => None };
+    // A title cannot identify a unique file across discs. Render only the
+    // current detail projection, never a cached title/reason from another visit.
+    let (heading, value) = soundtrack_detail_heading(detail.as_ref());
+    info(&mut y, heading, &value);
     if !player_available {
         info(&mut y, t!("Soundtracks"), t!("Unavailable"));
     }
     let source=soundtrack_dispatch_source(bp,f.app,key,&rows,&album);
-    let interactive = source.is_some() && can_dispatch && player_available && bp.active && bp.page() == Page::Game(id)
-        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
-        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
-        && !f.lb && !f.rb && !f.start
-        && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
-        && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
-        && real;
-    let input=soundtrack_contact(ui);
+    let interactive = source.is_some() && surface;
+    let track_scope = interactive.then(|| soundtrack_cursor_scope(f.app, key, &rows, &album.root_dir)).flatten();
+    let restoring_track = prior_track.as_ref().filter(|old| old.key != key && track_scope.as_ref() == Some(&old.scope))
+        .and_then(|old| old.restored_target(key, &album));
+    let inert_control = output_generation.and_then(|generation| prior_control.filter(|old|
+        interactive && old.matches(key, source, generation, bp.focus.current, frame, navigation)));
+    let inert_focus = inert_control.map(|old| old.target);
+    let mut input=soundtrack_contact(ui);
     // Position ticks never invalidate the target. A transport generation,
     // pause state, skip availability or repeat/shuffle change retires an in-flight gesture.
     let playback_guard = readback.map(|(snapshot, _, settings)| (
         snapshot.generation, snapshot.paused, snapshot.can_previous, snapshot.can_next,
         settings.map(|s| (s.repeat, s.shuffle, s.album, s.can_shuffle)),
     ));
+    let projection = source.map(|source| soundtrack_input_projection(key, source, (playback_guard, output_generation), clip, rect_at(y), row_h));
+    // A controller confirmation on a discontinuity is not a neutral frame.
+    // Drain it as well as pointer contact before accepting a subsequent edge.
+    if projection.is_some_and(|p| prior.is_none_or(|old| old.projection != p))
+        && bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target)) {
+        input.invalid = true;
+    }
     let mut lease=if interactive{
-        source.map(|source|SoundtrackLease::observe(prior,
-            soundtrack_input_projection(key, source, playback_guard, clip, rect_at(y), row_h),
-            ui.ctx().cumulative_frame_nr(),input))
+        projection.map(|projection| SoundtrackLease::observe(prior, projection, frame, input))
     }else{None};
     let clock = readback.map(|(_, clock, _)| clock);
     let mut play_album=false;
@@ -2975,7 +3118,8 @@ fn draw_soundtrack_tracks(
                 let waiting = matches!(&detail, Some(DetailReadback::Awaiting(pending))
                     if *pending == action || (action == toggle
                         && matches!(*pending, Transport::Pause | Transport::Resume)));
-                if interactive && waiting && bp.focus.current == Some(target_id) {
+                if interactive && (waiting || inert_focus == Some(target_id)) && bp.focus.current == Some(target_id) {
+                    if inert_focus == Some(target_id) { let _ = bp.focus.take_press(); }
                     let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
                 }
                 if row.intersects(clip) {
@@ -3015,7 +3159,8 @@ fn draw_soundtrack_tracks(
                 }
             } else {
                 let waiting = matches!(&detail, Some(DetailReadback::Awaiting(Transport::Seek(_))));
-                if interactive && waiting && bp.focus.current == Some(target_id) {
+                if interactive && (waiting || inert_focus == Some(target_id)) && bp.focus.current == Some(target_id) {
+                    if inert_focus == Some(target_id) { let _ = bp.focus.take_press(); }
                     let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
                 }
                 if row.intersects(clip) {
@@ -3024,7 +3169,7 @@ fn draw_soundtrack_tracks(
             }
         }
         player_setting = draw_soundtrack_repeat_shuffle_rows(
-            bp, ui, key, detail.as_ref(), interactive, input, &mut lease,
+            bp, ui, key, detail.as_ref(), inert_focus, interactive, input, &mut lease,
             clip, left, width, row_h, &mut y, s,
         );
     }
@@ -3044,6 +3189,9 @@ fn draw_soundtrack_tracks(
         if interactive {
             let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
             let target_id=soundtrack_track_focus(key,relative);
+            if restoring_track == Some(target_id) {
+                reveal_soundtrack_cursor(bp, ui, target_id, row, clip);
+            }
             let controller=bp.focus.controller_press_on(target_id);
             let hit = sp_row_action(ui, &mut bp.focus, target_id,
                 row, hit_clip, &label, None, Some(&format), false, s);
@@ -3061,6 +3209,30 @@ fn draw_soundtrack_tracks(
         } else if row.intersects(clip) {
             sp_row_info(ui.painter(), row, &label, &format, s);
         }
+    }
+    if interactive && let (Some(scope), Some(focused)) = (track_scope, bp.focus.current) {
+        let mut exact = album.tracks.iter().filter_map(|track| track.path.strip_prefix(&album.root_dir).ok())
+            .filter(|relative| soundtrack_track_focus(key,relative) == focused);
+        if let Some(relative) = exact.next() && exact.next().is_none() {
+            let cursor = SoundtrackTrackCursor { scope, key, relative: relative.to_owned(), frame };
+            ui.ctx().data_mut(|d| d.insert_temp(cursor_key, cursor));
+        }
+    }
+    if interactive && let Some(target) = bp.focus.current {
+        let control = if let (Some(source), Some((snapshot, clock, settings))) = (source, readback) {
+            let toggle = if snapshot.paused { Transport::Resume } else { Transport::Pause };
+            let transport = [("bp-soundtrack-toggle", toggle), ("bp-soundtrack-previous", Transport::Previous),
+                ("bp-soundtrack-next", Transport::Next)].into_iter()
+                .any(|(tag, action)| target == Id::new((tag, key)) && snapshot.allows_detail_control(action));
+            let seek = [(false,"back"), (true,"forward")].into_iter().any(|(forward,tag)|
+                target == Id::new(("bp-soundtrack-seek",key,tag)) && clock.seek_target(forward).is_some());
+            let setting = settings.is_some_and(|s| target == Id::new(("bp-soundtrack-repeat",key))
+                || (target == Id::new(("bp-soundtrack-shuffle",key)) && s.album && s.can_shuffle));
+            (transport || seek || setting).then_some(SoundtrackControlCursor {
+                key, source, generation:snapshot.generation, target, frame,
+            })
+        } else { inert_control.filter(|old| old.target == target).map(|old| SoundtrackControlCursor { frame, ..old }) };
+        if let Some(control) = control { ui.ctx().data_mut(|d| d.insert_temp(control_key, control)); }
     }
     if let Some(mut lease)=lease{
         lease.finish(input);
@@ -3319,6 +3491,82 @@ fn w52_soundtrack_album_real_row_touch_release_rejects_changed_projection(){
 }
 
 #[test]
+fn w53_soundtrack_track_cursor_loading_and_reordered_same_title() {
+    let key = SoundtrackDetailKey { owner:3, login:5, app:8, visit:13, sources:Id::new("old-revision") };
+    let next = SoundtrackDetailKey { sources:Id::new("new-revision"), ..key };
+    let root = std::path::PathBuf::from("synthetic/steamapps/music/album");
+    let scope = SoundtrackInstallScope {
+        owner:3,login:5,app:8,visit:13,launch:2,root:root.clone(),
+        library:"synthetic".into(), install_dir:root.clone(),installed:(10,None,None),
+    };
+    let track = |relative:&str| local::soundtrack::SoundtrackTrack {
+        path:root.join(relative), relative_path:relative.into(), title:"Same".into(), format:local::soundtrack::AudioFormat::Flac,
+        disc_number:None, track_number:None, size_bytes:1,
+    };
+    let a = track("Disc A/Same.flac");
+    let b = track("Disc B/Same.flac");
+    let album = local::soundtrack::SoundtrackAlbum { root_dir:root.clone(), tracks:vec![b.clone(),a.clone()] };
+    let cursor = SoundtrackTrackCursor { scope:scope.clone(),key,relative:"Disc B/Same.flac".into(),frame:1 };
+    let old = cursor.target();
+    let target = soundtrack_track_focus(next,std::path::Path::new("Disc B/Same.flac"));
+    assert_eq!(cursor.restored_target(next,&album),Some(target));
+    assert_ne!(target,soundtrack_track_focus(next,std::path::Path::new("Disc A/Same.flac")));
+    let missing = local::soundtrack::SoundtrackAlbum {root_dir:root.clone(),tracks:vec![a.clone()]};
+    let duplicate = local::soundtrack::SoundtrackAlbum {root_dir:root.clone(),tracks:vec![b.clone(),b.clone()]};
+    assert_eq!(cursor.restored_target(next,&missing),None);
+    assert_eq!(cursor.restored_target(next,&duplicate),None);
+    for other in [
+        SoundtrackInstallScope {owner:4,..scope.clone()}, SoundtrackInstallScope {login:6,..scope.clone()},
+        SoundtrackInstallScope {visit:14,..scope.clone()}, SoundtrackInstallScope {launch:3,..scope.clone()},
+        SoundtrackInstallScope {root:"other-root".into(),..scope.clone()},
+        SoundtrackInstallScope {installed:(11,None,None),..scope.clone()},
+    ] { assert!(!cursor.current(Some(&other),Some(old),2,false)); }
+    assert!(!cursor.current(Some(&scope),Some(old),3,false));
+    assert!(!cursor.current(Some(&scope),Some(old),2,true));
+    assert!(!cursor.current(Some(&scope),Some(target),2,false));
+    assert!(cursor.current(Some(&scope),Some(old),2,false));
+
+    use super::steam_ui::primitives::sp_row_action;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang,|| {
+            for scale in [1.0_f32,1.42,1.5] {
+                let mut bp=BigPicture{active:true,..Default::default()};
+                let viewport=Rect::from_min_size(pos2(0.,0.),vec2(800.,360.));
+                let h=paint::row_height(56.,scale);
+                let visible=Rect::from_min_size(pos2(20.,30.),vec2(600.,h));
+                let clipped=visible.translate(vec2(0.,viewport.height()+h));
+                bp.focus.current=Some(old);
+                let mut cursor=cursor.clone();
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),focused:true,..Default::default()},|ui| {
+                    bp.focus.begin(ui,None,true);
+                    cursor=hold_soundtrack_loading_cursor(&mut bp,ui,cursor.clone(),visible,2);
+                    bp.focus.end(&[],old);
+                });
+                textures.finish(&mut out);
+                assert_eq!(bp.focus.current,Some(old));
+                assert!(cursor.current(Some(&scope),Some(old),3,false));
+                let mut activated=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),focused:true,..Default::default()},|ui| {
+                    bp.focus.begin(ui,None,true);
+                    reveal_soundtrack_cursor(&mut bp,ui,target,clipped,viewport);
+                    let hit=sp_row_action(ui,&mut bp.focus,target,clipped,Rect::NOTHING,
+                        "Same",None,Some("FLAC"),false,scale);
+                    activated=hit.activated;
+                    bp.focus.end(&[],target);
+                });
+                textures.finish(&mut out);
+                assert_eq!(bp.focus.current,Some(target));
+                assert!(!activated);
+                assert!(bp.scroller("page").target>0.);
+            }
+        });
+    }
+}
+
+#[test]
 fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
     let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
     let current = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
@@ -3373,7 +3621,7 @@ fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_
     let mut time = 1.0_f64;
     for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
         crate::builtin::with_language(lang, || {
-            for scale in [1.0_f32, 1.5_f32] {
+            for scale in [1.0_f32, 1.42, 1.5_f32] {
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
                 let left = 40.0 * scale;
                 let width = 600.0 * scale;
@@ -3383,7 +3631,7 @@ fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_
                 let shuffle_center = pos2(left + width * 0.5, start_y + row_h * 1.5);
                 let mut bp = BigPicture { active: true, ..Default::default() };
                 let mut prior: Option<SoundtrackLease> = None;
-
+                let mut control_cursor: Option<SoundtrackControlCursor> = None;
                 let mut step = |bp: &mut BigPicture,
                                 detail: Option<&DetailReadback>,
                                 events: Vec<Event>|
@@ -3408,17 +3656,25 @@ fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_
                                 )),
                                 _ => None,
                             };
+                            let frame=ui.ctx().cumulative_frame_nr();
+                            let absent=match detail {Some(DetailReadback::OutputAbsent(g))=>Some(*g),_=>None};
+                            let inert=absent.and_then(|g|control_cursor.filter(|old|
+                                old.matches(key,Some(source),g,bp.focus.current,frame,false))).map(|old|old.target);
                             let proj = soundtrack_input_projection(
-                                key, source, guard, screen,
+                                key, source, (guard,absent), screen,
                                 Rect::from_min_size(pos2(left, start_y), vec2(width, row_h)),
                                 row_h,
                             );
                             let mut lease = Some(SoundtrackLease::observe(
                                 prior, proj, ui.ctx().cumulative_frame_nr(), input,
                             ));
+                            let (heading, value)=soundtrack_detail_heading(detail);
+                            super::steam_ui::primitives::sp_row_info(ui.painter(),
+                                Rect::from_min_size(pos2(left,start_y-row_h),vec2(width,row_h)),
+                                heading,&value,scale);
                             let mut y = start_y;
                             chosen = draw_soundtrack_repeat_shuffle_rows(
-                                bp, ui, key, detail, true, input, &mut lease,
+                                bp, ui, key, detail, inert, true, input, &mut lease,
                                 screen, left, width, row_h, &mut y, scale,
                             );
                             if let Some(mut lease) = lease {
@@ -3426,6 +3682,9 @@ fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_
                                 prior = Some(lease);
                             }
                             bp.focus.end(&[], repeat_id);
+                            control_cursor=if let Some(DetailReadback::Ready(s,_,Some(_)))=detail {
+                                bp.focus.current.filter(|target|*target==repeat_id||*target==shuffle_id).map(|target|SoundtrackControlCursor{key,source,generation:s.generation,target,frame})
+                            } else {control_cursor.filter(|old| inert==Some(old.target)).map(|old|SoundtrackControlCursor{frame,..old})};
                         },
                     );
                     let texts: Vec<String> = out.shapes.iter().filter_map(|c| match &c.shape {
@@ -3473,6 +3732,29 @@ fn m29v_detail_readback_retains_awaiting_for_player_settings_and_exposes_repeat_
                 assert!(c.is_none());
                 assert_eq!(bp.focus.current, Some(shuffle_id));
                 assert!(!texts.iter().any(|txt| txt == t!("Unavailable")));
+
+                // Real row input crosses an output loss with no pending action.
+                // An old pointer release does not become a repeat/shuffle command;
+                // same generation and focus survive inertly, a fresh edge works once.
+                bp.focus.current=Some(repeat_id);
+                step(&mut bp,Some(&ready_album),vec![]);
+                let (c,_)=step(&mut bp,Some(&ready_album),vec![Event::PointerMoved(repeat_center),click(repeat_center,true)]);
+                assert!(c.is_none());
+                let lost=DetailReadback::OutputAbsent(6);
+                let (c,texts)=step(&mut bp,Some(&lost),vec![click(repeat_center,false)]);
+                assert!(c.is_none());
+                assert!(texts.iter().any(|txt|txt==t!("Player output not confirmed")));
+                assert!(!texts.iter().any(|txt|txt==t!("Listening")||txt==t!("Paused")));
+                assert_eq!(bp.focus.current,Some(repeat_id));
+                assert_eq!(soundtrack_detail_heading(None),(t!("Soundtracks"),String::new()));
+                let paused=DetailReadback::Ready(Snapshot{paused:true,..snap.clone()},clock.clone(),Some(album_settings));
+                let (c,_)=step(&mut bp,Some(&paused),vec![]);
+                assert!(c.is_none());
+                step(&mut bp,Some(&paused),vec![]);
+                let (c,_)=step(&mut bp,Some(&paused),vec![Event::PointerMoved(repeat_center),click(repeat_center,true)]);
+                assert!(c.is_none());
+                let (c,_)=step(&mut bp,Some(&paused),vec![click(repeat_center,false)]);
+                assert_eq!(c,Some((6,SettingChange::Repeat{from:RepeatMode::Off})));
 
                 // Non-album playback: Shuffle is non-interactive and displays "Album playback required",
                 // while Repeat remains interactive (Off -> One).

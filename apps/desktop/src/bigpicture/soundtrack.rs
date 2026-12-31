@@ -252,6 +252,8 @@ impl TrackClockView {
 pub(super) enum DetailReadback {
     Ready(Snapshot, TrackClockView, Option<PlayerSettings>),
     Awaiting(Transport),
+    // Current grant/generation reported absent output; never a timing or action witness.
+    OutputAbsent(u64),
 }
 
 impl Snapshot {
@@ -683,6 +685,10 @@ impl Active {
             || !now.fresh_since(self.grant_seen_at)
         {
             return None;
+        }
+        if self.output_unconfirmed_at(now) {
+            return self.latest_generation.filter(|g| *g != 0 && self.closed_generation != Some(*g))
+                .map(DetailReadback::OutputAbsent);
         }
         #[cfg(any(target_os = "linux", test))]
         if self.rejected_skip.is_some() {
@@ -2702,10 +2708,22 @@ mod tests {
 
         // Without pending, output_unknown also reports and admits Stop for exact generation.
         active.retire_pending();
+        active.grant_seen_at = at(20, 5_005);
         assert!(active.worker_clock_readback(5, &grant, 6, None, path, None, at(20, 5_005)));
         assert!(active.note_output_unknown(5, &grant, 6, at(20, 5_005)));
         assert!(active.output_unconfirmed_at(at(25, 5_010)));
         assert!(active.admits_transport(6, Transport::Stop, at(25, 5_010)));
+        assert!(matches!(active.detail_view(4, &grant.root, |_| false, at(25, 5_010)),
+            Some(DetailReadback::OutputAbsent(6))));
+        assert!(active.detail_view(5, &grant.root, |_| false, at(25, 5_010)).is_none());
+        assert!(active.detail_view(4, Path::new("other-root"), |_| false, at(25, 5_010)).is_none());
+        assert!(active.detail_view(4, &grant.root, |_| false, at(26, 9_000)).is_none());
+        let restored = Snapshot { app_id: 4, title: "Fixture".into(), paused: true,
+            can_next: true, can_previous: true, generation: 6 };
+        active.grant_seen_at = at(26, 9_000);
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(restored), path, Some(vals), at(27, 9_001)));
+        assert!(matches!(active.detail_view(4, &grant.root, |clock| clock.matches_track(&grant.root, &grant.root.join(path)), at(28, 9_002)),
+            Some(DetailReadback::Ready(s, _, _)) if s.paused && s.generation == 6));
     }
 
     #[test]
