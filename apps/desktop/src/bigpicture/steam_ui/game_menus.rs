@@ -262,6 +262,7 @@ pub(crate) enum DeviceTarget { Face, Preset }
 enum DeviceOrigin {
     Gear(GearReturn),
     Controller(Id),
+    NativePreset { row: Id, proof: Id },
     Properties(Id),
 }
 
@@ -269,7 +270,7 @@ impl DeviceOrigin {
     fn row(self) -> Id {
         match self {
             Self::Gear(gear) => gear.row,
-            Self::Controller(row) | Self::Properties(row) => row,
+            Self::Controller(row) | Self::NativePreset { row, .. } | Self::Properties(row) => row,
         }
     }
 }
@@ -356,10 +357,10 @@ pub(crate) fn open_device_preferences(
 /// A native Controller Overview context menu keeps its real opener instead
 /// of restoring a different quick row. The ordinary callers are unchanged.
 pub(crate) fn open_device_preferences_from_controller(
-    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,target:DeviceTarget,now:f64,opener:Id,
+    bp:&mut BigPicture,ui:&mut Ui,owner:model::SteamId,id:AppId,now:f64,proof:Id,
 ){
-    if bp.page()!=Page::Controller(id) || opener!=super::controller::settings_id(id) {return;}
-    open_device_preferences_with_opener(bp,ui,owner,id,target,now,Some(opener));
+    if bp.page()!=Page::Controller(id) {return;}
+    open_device_preferences_with_opener(bp,ui,owner,id,DeviceTarget::Preset,now,Some(proof));
 }
 
 fn open_device_preferences_with_opener(
@@ -375,11 +376,14 @@ fn open_device_preferences_with_opener(
     let origin = match bp.page() {
         Page::Controller(app) if app == id => {
             let key = match target { DeviceTarget::Face => "face-layout", DeviceTarget::Preset => "device-preset" };
-            let row = opener.unwrap_or_else(||Id::unique(("bp-controller-quick", id, key)));
+            let row = if opener.is_some() { super::controller::settings_id(id) }
+                else { Id::unique(("bp-controller-quick", id, key)) };
             // Remember the native opener even on an exact pointer activation.
-            bp.focus.current = Some(row);
+            // A later, ordinary Back must also be safe if the native ticket was
+            // retired by a different page/account. Upgrade only after rechecking.
+            bp.focus.current = Some(if opener.is_some() { super::controller::choose_layout_id(id) } else { row });
             bp.open(Page::GameManage(id), now);
-            DeviceOrigin::Controller(row)
+            opener.map_or(DeviceOrigin::Controller(row), |proof| DeviceOrigin::NativePreset { row, proof })
         }
         Page::GameManage(app) if app == id && target == DeviceTarget::Face
             && bp.manage.property_tab == GamePropertiesTab::Controller =>
@@ -405,6 +409,23 @@ fn restore_device_opener(
     bp: &mut BigPicture, ctx: &egui::Context, origin: DeviceOrigin, parent: Option<&Page>,
     owner: model::SteamId, app: AppId, now: f64,
 ) {
+    // Validate the native menu's exact child and fresh connection *before*
+    // popping. An invalid account/visit/viewport cannot borrow another page.
+    let target = match origin {
+        DeviceOrigin::NativePreset { proof, .. } => {
+            if parent!=Some(&Page::Controller(app)) { bp.focus.take_press(); return; }
+            #[cfg(any(test, all(target_os="linux",target_arch="aarch64")))]
+            {
+                let Some(row) = super::super::screens::controller_device_menu::take_preset_return(
+                    bp, ctx, owner, app, proof,
+                ) else { bp.focus.take_press(); return; };
+                Some(row)
+            }
+            #[cfg(not(any(test, all(target_os="linux",target_arch="aarch64"))))]
+            { let _ = proof; return; }
+        }
+        _ => None,
+    };
     bp.focus.pause_frame();
     bp.focus.set_first_page_entry(false);
     if let Some(parent) = parent {
@@ -426,7 +447,8 @@ fn restore_device_opener(
                 state.root_return_scroll = gear.root_scroll;
             }
         }
-        DeviceOrigin::Controller(row) | DeviceOrigin::Properties(row) => {
+        DeviceOrigin::Controller(row) | DeviceOrigin::NativePreset { row, .. } | DeviceOrigin::Properties(row) => {
+            let row = target.unwrap_or(row);
             bp.focus.current = Some(row);
             bp.focus.by_pointer = false;
             bp.preferred = Some(row);
@@ -471,7 +493,7 @@ fn device_open_current(request: DeviceOpen, bp: &BigPicture, owner: model::Steam
 fn device_origin_parent(bp: &BigPicture, origin: DeviceOrigin, id: AppId) -> Option<Page> {
     let previous = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
     match origin {
-        DeviceOrigin::Controller(_) if previous == Page::Controller(id) => Some(previous),
+        DeviceOrigin::Controller(_) | DeviceOrigin::NativePreset { .. } if previous == Page::Controller(id) => Some(previous),
         DeviceOrigin::Gear(_) if matches!(previous, Page::Game(app) if app == id)
             || matches!(previous, Page::Tab(super::super::Tab::Home | super::super::Tab::Library)) => Some(previous),
         _ => None,
@@ -597,15 +619,36 @@ fn draw_device_preferences(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, id: AppId,
     owner: Option<model::SteamId>, busy: bool, blocked: bool, scale: f32,
 ) -> bool {
-    use client::device_emulation::{self, DeviceEmulationPreset, FaceButtonLayout};
+    use client::device_emulation as policy;
+    let current_owner = identity::viewer(&f.app.state);
+    draw_device_preferences_frame(bp, ui, id, owner, busy, blocked, scale,
+        current_owner, f.app.state.launch_epoch, f.now, f.actions,
+        || policy::read_device_preference_at(&policy::store_path(), id),
+        |expected, change| policy::save_device_preference(id, expected, change))
+}
+
+// Storage stays app-scoped. Headless interaction tests supply an in-memory
+// policy at this boundary; they drive the same child renderer and Back paths.
+pub(in crate::bigpicture) fn draw_device_preferences_frame(
+    bp:&mut BigPicture, ui:&mut Ui, id:AppId, owner:Option<model::SteamId>,
+    busy:bool, blocked:bool, scale:f32, current_owner:Option<model::SteamId>,
+    login:u64, now:f64, actions:&mut Vec<extensions::Action>,
+    read:impl FnOnce()->std::io::Result<client::device_emulation::DeviceEmulationPolicy>,
+    save:impl FnOnce(&client::device_emulation::DeviceEmulationPolicy,client::device_emulation::DevicePreferenceChange)->std::io::Result<bool>,
+)->bool {
+    use client::device_emulation::{DeviceEmulationPreset, FaceButtonLayout};
     let ctx = ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let key = device_sheet_key(&ctx);
     let (request, prior) = take_device_preferences(&ctx);
     if request.is_none() && prior.is_none() { return false; }
-    let current_owner = identity::viewer(&f.app.state);
     let source_owner = current_owner.unwrap_or_default();
-    let login = f.app.state.launch_epoch;
+    #[cfg(any(test, all(target_os="linux",target_arch="aarch64")))]
+    if let Some(DeviceOrigin::NativePreset { proof, .. }) = prior.as_ref().map(|s|s.origin).or(request.map(|r|r.origin))
+        && !super::super::screens::controller_device_menu::preset_visit_current(bp,&ctx,source_owner,id,proof) {
+        bp.focus.take_press();
+        return false;
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let blocked = blocked || bp.manage.move_review_open();
     let live = owner.filter(|o| Some(*o) == current_owner && *o != 0 && login != 0
@@ -623,7 +666,7 @@ fn draw_device_preferences(
                 && previous.scope.viewport == ctx.viewport_id()
                 && !blocked && property_view_clear(bp, ui, id, false)
             {
-                restore_device_opener(bp, &ctx, previous.origin, previous.parent.as_ref(), source_owner, id, f.now);
+                restore_device_opener(bp, &ctx, previous.origin, previous.parent.as_ref(), source_owner, id, now);
             }
             ctx.request_repaint();
             return !blocked;
@@ -637,17 +680,17 @@ fn draw_device_preferences(
         let Some(scope) = live else {
             if !blocked && property_view_clear(bp, ui, id, false) {
                 let hint = if busy { t!("Game is busy") } else { t!("Unavailable") };
-                f.actions.push(extensions::Action::Toast(hint.into()));
-                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, f.now);
+                actions.push(extensions::Action::Toast(hint.into()));
+                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, now);
                 return true;
             }
             return false;
         };
-        let saved = match device_emulation::read_device_preference_at(&device_emulation::store_path(), id) {
+        let saved = match read() {
             Ok(policy) => policy,
             Err(_) => {
-                f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into()));
-                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, f.now);
+                actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into()));
+                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, now);
                 return true;
             }
         };
@@ -686,9 +729,9 @@ fn draw_device_preferences(
     match outcome {
         SpDropdownOutcome::Selected(index) if frame > sheet.opened => {
             if let Some(change) = device_choice(sheet.target, index) {
-                match device_emulation::save_device_preference(id, &sheet.saved, change) {
+                match save(&sheet.saved, change) {
                     Ok(true) => {
-                        f.actions.push(extensions::Action::Toast(t!("Saved for the next launch").into()));
+                        actions.push(extensions::Action::Toast(t!("Saved for the next launch").into()));
                     }
                     Ok(false) => {}
                     Err(err) => {
@@ -697,14 +740,14 @@ fn draw_device_preferences(
                         } else {
                             t!("Could not save device emulation settings")
                         };
-                        f.actions.push(extensions::Action::Toast(hint.into()));
+                        actions.push(extensions::Action::Toast(hint.into()));
                     }
                 }
             }
-            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, f.now);
+            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, now);
         }
         SpDropdownOutcome::Cancelled => {
-            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, f.now);
+            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, now);
         }
         _ => {
             // Opening click/press, including multiple passes of its frame,
