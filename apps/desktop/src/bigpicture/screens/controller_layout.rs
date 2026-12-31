@@ -901,6 +901,45 @@ impl ActionSetContext {
         self.overview_set_labels().get_mut(index)?.take()
     }
 
+    fn editor_set_plain_labels(&self, saved: &str, active: &str) -> Vec<String> {
+        let mut labels: Vec<_> = self.overview_set_labels().into_iter()
+            .map(|label| label.unwrap_or_else(|| t!("Unknown").into()))
+            .collect();
+        let prefixes = [format!("{saved}: "), format!("{active}: ")];
+        // A user title can look exactly like a different row's verified status.
+        // Mark only those shadows, before applying live status. Their width then
+        // stays stable as selection and applied readback change.
+        let authored: BTreeSet<_> = labels.iter().map(String::as_str).collect();
+        let shadows: Vec<_> = labels.iter().map(|label| {
+            prefixes.iter().filter_map(|prefix| label.strip_prefix(prefix.as_str()))
+                .any(|bare| authored.contains(bare))
+        }).collect();
+        let mut used = BTreeSet::new();
+        let mut reserve = |caption: &str| {
+            if let Some(number) = caption.strip_prefix('#')
+                .and_then(|s| s.split_once(" · "))
+                .and_then(|(number, _)| number.parse::<usize>().ok())
+            {
+                used.insert(number);
+            }
+        };
+        for label in &labels {
+            reserve(label);
+            for bare in prefixes.iter().filter_map(|prefix| label.strip_prefix(prefix.as_str())) {
+                reserve(bare);
+            }
+        }
+        let mut number = 1usize;
+        for (label, shadow) in labels.iter_mut().zip(shadows) {
+            if shadow {
+                while used.contains(&number) { number += 1; }
+                *label = format!("#{number} · {label}");
+                number += 1;
+            }
+        }
+        labels
+    }
+
     fn editor_set_label(&self, cfg: &GameControllerConfig, index: usize, label: &str) -> String {
         if self.selected(cfg) == Some(index) {
             let active = self.endpoint.is_some() && self.actor_login != 0
@@ -8761,14 +8800,17 @@ fn draw_steam_configurator_editor(
             if let Some(reason)=action_reason {
                 y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,reason);
             }
-            for (idx, label) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.overview_set_labels().into_iter().enumerate()) {
+            let saved_status = t!("Saved");
+            let active_status = t!("Active");
+            for (idx, plain) in action_sets.as_ref().into_iter()
+                .flat_map(|ctx| ctx.editor_set_plain_labels(saved_status, active_status).into_iter().enumerate())
+            {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
-                let plain=label.unwrap_or_else(|| t!("Unknown").into());
                 let name = ctx.editor_set_label(cfg, idx, &plain);
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                let active=format!("{}: {plain}",t!("Active"));
-                let saved_label=format!("{}: {plain}",t!("Saved"));
+                let active=format!("{active_status}: {plain}");
+                let saved_label=format!("{saved_status}: {plain}");
                 let row_h=cfg_paint::actionset_card_height_variants(
                     &body_painter,base,cs,&[&name,&plain,&active,&saved_label]);
                 let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
@@ -12574,8 +12616,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             PrivateSetOperation::Author(author)=>author.label(),
         };
         heading(ui, f, &mut y, title);
-        if let PrivateSetOperation::Author(author)=&edit.op{
-            action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document);
+        match &edit.op {
+            PrivateSetOperation::Author(author) =>
+                action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document),
+            PrivateSetOperation::Rename(key) =>
+                action_set_editor::paint_base_rename_target(ui, f, &mut y, &edit.source.document, key),
+            _ => {}
         }
         let field_label=match &edit.op {
             PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{..})=>t!("Action set name"),
@@ -17170,6 +17216,117 @@ mod tests {
                         if frame < 2 { assert_eq!(action, None); }
                     }
                     assert_eq!(action, Some(c::ControllerOverviewAction::SelectActionSet(Some(prove(i)))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_editor_action_set_status_shadows_distinguish_painted_rows() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let saved = t!("Saved", @lang lang);
+            let active = t!("Active", @lang lang);
+            let title = if lang == i18n::Lang::SimplifiedChinese {
+                "合成巡逻动作集的长标题".repeat(7)
+            } else {
+                "Synthetic patrol action-set title ".repeat(3).trim_end().to_owned()
+            };
+            let encoded = format!(r##""controller_mappings" {{
+                "actions" {{
+                    "Patrol" {{ "title" "{title}" }}
+                    "UseSaved" {{ "title" "{saved}: {title}" }}
+                    "UseActive" {{ "title" "{active}: {title}" }}
+                    "Reserve" {{ "title" "{saved}: #1 · Authored title" }}
+                }}
+                "preset" {{ "name" "Patrol" }}
+                "preset" {{ "name" "UseSaved" }}
+                "preset" {{ "name" "UseActive" }}
+                "preset" {{ "name" "Reserve" }}
+            }}"##);
+            let document = LayoutDocument::parse(&encoded).unwrap();
+            let (_, sets) = client::parse_vdf_summary(&document.write());
+            let source = ActionSetContext {
+                document, digest: "fixture".into(), device: None, endpoint: None, sets,
+                choice: BindingChoice::Auto, revision: 1,
+                scope: serde_json::json!({"account":1,"game":2,"device":{"id":"one"},"layout_sha256":"fixture"}),
+                install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1,
+            };
+            let index = |name: &str| source.sets.iter().position(|set| set.name == name).unwrap();
+            let patrol = index("Patrol");
+            let peers = [index("UseSaved"), index("UseActive")];
+            let plain = source.editor_set_plain_labels(saved, active);
+            assert_eq!(plain[patrol], title);
+            assert_eq!(plain[index("Reserve")], format!("{saved}: #1 · Authored title"));
+            for (peer, status) in peers.into_iter().zip([saved, active]) {
+                let shadow = format!("{status}: {title}");
+                assert_eq!(source.overview_set_label(peer).as_deref(), Some(shadow.as_str()));
+                assert!(plain[peer].starts_with('#') && !plain[peer].starts_with("#1 · "));
+                assert!(plain[peer].ends_with(&shadow));
+            }
+
+            let visit = Visit { owner: 1, game: 2, opened: 3 };
+            let proofs = [patrol, peers[0], peers[1]].map(|i| source.overview_set_proof(visit, i).unwrap());
+            assert_ne!(proofs[0], proofs[1]);
+            assert_ne!(proofs[0], proofs[2]);
+            assert_ne!(proofs[1], proofs[2]);
+            for (i, proof) in [patrol, peers[0], peers[1]].into_iter().zip(proofs) {
+                assert_eq!(action_index_for_overview(&source, visit, proof), Some(i));
+                assert_eq!(action_index_for_overview(&source, Visit { opened: 4, ..visit }, proof), None);
+            }
+            let mut cfg = GameControllerConfig::default();
+            cfg.action_set_scope = source.identity(patrol);
+            let actual_saved = source.editor_set_label(&cfg, patrol, &plain[patrol]);
+            assert_eq!(actual_saved, format!("{}: {title}", t!("Saved")));
+            // No endpoint or exact applied receipt: never infer Active from a title or index.
+            assert_eq!(source.editor_set_label(&cfg, peers[1], &plain[peers[1]]), plain[peers[1]]);
+            cfg.action_set_scope.as_mut().unwrap()["layout_sha256"] = serde_json::json!("old");
+            assert_eq!(source.editor_set_label(&cfg, patrol, &plain[patrol]), title);
+
+            for scale in [1.0, 1.5] {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 1300.0));
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let chosen = [patrol, peers[0], peers[1]];
+                let mut prior_gears = None;
+                for (frame, state) in [Some(saved), Some(active), None, Some(saved)].into_iter().enumerate() {
+                    // Both localized verified-state variants use the same renderer and bounds.
+                    let visible = chosen.map(|i| match state {
+                        Some(status) if i == patrol => format!("{status}: {}", plain[i]),
+                        _ => plain[i].clone(),
+                    });
+                    let mut gears = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(rect), time: Some(1.0 + frame as f64 * 0.1), ..Default::default()
+                    }, |ui| {
+                        let mut y = 10.0;
+                        for (i, name) in chosen.into_iter().zip(&visible) {
+                            let base = Rect::from_min_size(pos2(20.0, y),
+                                vec2(350.0, cfg_paint::EDITOR_CARD_H_CSS * scale));
+                            let saved_variant = format!("{saved}: {}", plain[i]);
+                            let active_variant = format!("{active}: {}", plain[i]);
+                            let height = cfg_paint::actionset_card_height_variants(ui.painter(), base, scale,
+                                &[name, &plain[i], &active_variant, &saved_variant]);
+                            let card = Rect::from_min_size(base.min, vec2(base.width(), height));
+                            let row = cfg_paint::paint_actionset_row_card(ui.painter(), card, scale, false,
+                                name, cfg_paint::ControlVisualState::Normal);
+                            gears.push(row.gear_btn);
+                            y += height + 10.0;
+                        }
+                    });
+                    textures.finish(&mut out);
+                    assert_ne!(visible[0], visible[1]);
+                    assert_ne!(visible[0], visible[2]);
+                    assert_ne!(visible[1], visible[2]);
+                    if let Some(prior) = &prior_gears { assert_eq!(prior, &gears); }
+                    prior_gears = Some(gears);
+                    for name in &visible {
+                        let shape = out.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == name.as_str() => Some((t, s.clip_rect)),
+                            _ => None,
+                        }).expect("exact final production caption");
+                        assert!(!shape.0.galley.elided);
+                        assert!(shape.1.expand(1.0).contains_rect(shape.0.galley.rect.translate(shape.0.pos.to_vec2())));
+                    }
                 }
             }
         }
