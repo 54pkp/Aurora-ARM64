@@ -1559,6 +1559,17 @@ mod tests {
     fn seed_reader_env<const TRACE_RETIRE: bool>(
         mut app: Box<SteamApp>, saved: ReaderHostLocale, app_id: u32,
     ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
+        let seed = seed_reader_host::<TRACE_RETIRE>(&mut app, saved, app_id);
+        if TRACE_RETIRE { retire_phase(b"m38g second-page/new\n"); }
+        let mut bp = boxed_reader_bigpicture();
+        let (origin, family) = seed_reader_page::<TRACE_RETIRE>(&app, &mut bp, app_id, seed);
+        (app, bp, origin, family)
+    }
+
+    #[inline(never)]
+    fn seed_reader_host<const TRACE_RETIRE: bool>(
+        app: &mut SteamApp, saved: ReaderHostLocale, app_id: u32,
+    ) -> (u64, u64, &'static str, DetailActivityTarget) {
         let ReaderHostLocale { locale, preferred, lang } = saved;
         let viewer = model::account_to_steam_id(21);
         let actor = model::account_to_steam_id(22);
@@ -1570,9 +1581,15 @@ mod tests {
         reset_reader_state(&mut app.state);
         if TRACE_RETIRE { retire_phase(b"m38g state/seed\n"); }
         let target = seed_reader_news(&mut app.state, app_id, viewer, actor, lang);
+        (viewer, actor, lang, target)
+    }
 
-        if TRACE_RETIRE { retire_phase(b"m38g second-page/new\n"); }
-        let mut bp = boxed_reader_bigpicture();
+    #[inline(never)]
+    fn seed_reader_page<const TRACE_RETIRE: bool>(
+        app: &SteamApp, bp: &mut BigPicture, app_id: u32,
+        seed: (u64, u64, &'static str, DetailActivityTarget),
+    ) -> (Origin, u64) {
+        let (viewer, actor, lang, target) = seed;
         bp.active = true;
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
         if TRACE_RETIRE { retire_phase(b"m38g second-page/open\n"); }
@@ -1605,19 +1622,44 @@ mod tests {
         // the real source and page gates here too, so every previously failing
         // entry still starts from an exact admitted row, not a relaxed mock.
         assert!(origin.source(&app.state).is_some());
-        assert!(origin.same_page(&bp, &app));
+        assert!(origin.same_page(bp, app));
         let wrong_owner = Origin {
             nav: DetailNavScope { owner: actor, ..origin.nav },
             ..origin
         };
         assert!(wrong_owner.source(&app.state).is_none());
-        assert!(!wrong_owner.same_page(&bp, &app));
+        assert!(!wrong_owner.same_page(bp, app));
         let other_visit = Origin {
             nav: DetailNavScope { visit: origin.nav.visit.wrapping_add(1), ..origin.nav },
             ..origin
         };
-        assert!(!other_visit.same_page(&bp, &app));
-        (app, bp, origin, 2)
+        assert!(!other_visit.same_page(bp, app));
+        (origin, 2)
+    }
+
+    // Same-thread staged construction from the successful M39A pattern.
+    // Keep the unpolled future allocation separate; only borrow its stored
+    // fixture. No executor or stack changes, and unwinding still drops it.
+    #[inline(never)]
+    fn m39m_reader_storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut fixture = make();
+            std::future::ready(()).await;
+            visit(&mut fixture);
+        })
+    }
+
+    #[inline(never)]
+    fn m39m_with_reader_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let mut storage = m39m_reader_storage(make, visit);
+        // The only await is ready. No executor, worker thread, or stack override.
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
     }
 
     fn install_synthetic_reader(
@@ -1973,19 +2015,36 @@ mod tests {
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             retire_phase(b"m38g env/enter\n");
-            // Sibling calls, not the complete fixture builder under SteamApp::new:
-            // its page, target and three Origin values are not live during boot.
-            let (app, saved) = fresh_reader_host::<true>(&ctx);
-            let (mut app, mut bp, origin, family) = seed_reader_env::<true>(app, saved, 42);
-            retire_phase(b"m38g replay/enter\n");
-            replay(&ctx, &mut textures, &mut bp, &mut app, origin, family, scale, view, draft);
-            // The next scale marker (or done) follows the original implicit drops.
-            retire_phase(b"m38g fixtures/drop\n");
+            // The real large host and second page are now independently pinned
+            // before replay. No boxed by-value host return or page return slots.
+            let saved = ReaderHostLocale::capture();
+            retire_phase(b"m38g app/new\n");
+            m39m_with_reader_fixture(
+                || {
+                    retire_phase(b"m39b host/enter\n");
+                    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                    retire_phase(b"m39b kittest/ready\n");
+                    SteamApp::new(&cc, None)
+                },
+                |app| {
+                    // Keep the established marker for the now pinned host.
+                    retire_phase(b"m39b host/boxed\n");
+                    retire_phase(b"m38g app/ready\n");
+                    let seed = seed_reader_host::<true>(app, saved, 42);
+                    retire_phase(b"m38g second-page/new\n");
+                    m39m_with_reader_fixture(BigPicture::default, |bp| {
+                        let (origin, family) = seed_reader_page::<true>(app, bp, 42, seed);
+                        retire_phase(b"m38g replay/enter\n");
+                        replay(&ctx, &mut textures, bp, app, origin, family, scale, view, draft);
+                        // The next scale (or done) is after both fixture drops.
+                        retire_phase(b"m38g fixtures/drop\n");
+                    });
+                },
+            );
         }
         retire_phase(b"m38g done\n");
 
-        // The host constructor may use a sizeable return slot. Build both
-        // boxed fixtures before entering the nine-frame replay, not below it.
+        // Borrow both completed fixtures, preserving the nine-frame replay.
         #[inline(never)]
         fn replay(
             ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
