@@ -67,6 +67,140 @@ pub(super) fn overview_saved_label(mode: GyroBehaviorMode, scope: &serde_json::V
         format!("{} \u{00b7} {} \u{00b7} {}: {}", mode.label(), t!("Saved"), t!("Activation"), activation_label(Some(gate))))
 }
 
+// Only this native activation editor owns a candidate. Keep its ticket's
+// original tuning immutable: the ordinary scoped writer compares it with
+// independent readback, never with the candidate itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationPick { Target(usize), Direct(usize), Stage(usize), Save }
+
+#[derive(Default)]
+pub(super) struct ActivationReview {
+    draft: Option<ActivationDraft>,
+    revision: u64,
+}
+struct ActivationDraft {
+    scope: serde_json::Value,
+    original: ScopedAxisTuning,
+    candidate: ScopedAxisTuning,
+    frame: u64,
+}
+
+pub(super) struct ActivationRows {
+    pub labels: Vec<String>,
+    pub intents: Vec<Option<ActivationPick>>,
+    pub selected: usize,
+}
+
+fn activation_indices(selected_set: bool) -> std::ops::Range<usize> {
+    let start = GyroBehaviorMode::CHOICES.len();
+    // None, five non-button activation modes, two polarities per physical button.
+    start..start + if selected_set { 6 + 2 * activation_buttons().len() } else { 0 }
+}
+
+impl ActivationReview {
+    pub(super) fn revision(&self) -> u64 { self.revision }
+    pub(super) fn has_draft(&self) -> bool { self.draft.is_some() }
+
+    pub(super) fn retarget(&mut self) {
+        self.draft = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn candidate(&self, scope: &serde_json::Value, original: ScopedAxisTuning) -> Option<&ActivationDraft> {
+        self.draft.as_ref().filter(|draft| &draft.scope == scope && draft.original == original)
+    }
+
+    pub(super) fn stage(&mut self, ticket: &ScopedAxisEdit, choice: usize, frame: u64) -> bool {
+        let Some(caps) = ticket.gyro_caps else { return false; };
+        if !ticket.gyro || !activation_indices(is_set(&ticket.scope)).contains(&choice) { return false; }
+        let Some(next) = choices(ticket).get(choice).and_then(|(_, next)| *next) else { return false; };
+        self.stage_candidate(&ticket.scope, ticket.tuning, next, caps, is_set(&ticket.scope),
+            client::pads::gyro_source_review_pending(&ticket.expected.native_axes,&ticket.scope), frame)
+    }
+
+    fn stage_candidate(&mut self, scope: &serde_json::Value, original: ScopedAxisTuning,
+        next: ScopedAxisTuning, caps: GyroEditorCapabilities, selected_set: bool, pending: bool, frame: u64) -> bool {
+        if !selected_set || next != (ScopedAxisTuning { gyro_gate: next.gyro_gate, ..original })
+            || !next.valid() || !can_write_choice(original, next, caps, selected_set, pending)
+        { return false; }
+        if self.draft.is_some() && self.candidate(scope, original).is_none() { return false; }
+        self.revision = self.revision.wrapping_add(1);
+        self.draft = (next != original).then(|| ActivationDraft {
+            scope: scope.clone(), original, candidate: next, frame,
+        });
+        true
+    }
+
+    pub(super) fn save_candidate(&self, ticket: &ScopedAxisEdit, frame: u64) -> Option<ScopedAxisTuning> {
+        if !ticket.gyro { return None; }
+        self.save_candidate_for(&ticket.scope, ticket.tuning, ticket.gyro_caps?,
+            is_set(&ticket.scope), client::pads::gyro_source_review_pending(&ticket.expected.native_axes,&ticket.scope), frame)
+    }
+    fn save_candidate_for(&self, scope: &serde_json::Value, original: ScopedAxisTuning,
+        caps: GyroEditorCapabilities, selected_set: bool, pending: bool, frame: u64) -> Option<ScopedAxisTuning> {
+        let draft = self.candidate(scope, original)?;
+        (frame > draft.frame && draft.candidate.valid()
+            && can_write_choice(original,draft.candidate,caps,selected_set,pending)).then_some(draft.candidate)
+    }
+
+    pub(super) fn status(&self, ticket: &ScopedAxisEdit) -> Option<String> {
+        let draft = self.candidate(&ticket.scope, ticket.tuning)?;
+        Some(format!("{}: {} · {}: {}", t!("Saved"), activation_label(draft.original.gyro_gate),
+            t!("Pending"), activation_label(draft.candidate.gyro_gate)))
+    }
+
+    pub(super) fn rows(&self, ticket: &ScopedAxisEdit) -> ActivationRows {
+        self.project(&ticket.scope, ticket.tuning, target_labels(ticket), choices(ticket), is_set(&ticket.scope))
+    }
+
+    fn project(&self, scope: &serde_json::Value, tuning: ScopedAxisTuning,
+        targets: Vec<String>, choices: Vec<(String, Option<ScopedAxisTuning>)>, selected_set: bool) -> ActivationRows {
+        let gates = activation_indices(selected_set);
+        if self.draft.is_some() {
+            let Some(draft) = self.candidate(scope, tuning) else {
+                return ActivationRows { labels: vec![], intents: vec![], selected: usize::MAX };
+            };
+            // Explicit Save is a new distinct row, not a changed meaning for
+            // the original selection. Other settings/targets cannot commit it.
+            let save = choices.iter().enumerate().any(|(i, (_, next))|
+                gates.contains(&i) && *next == Some(draft.candidate));
+            let save_label = format!("{}: {}", t!("Save"), activation_label(draft.candidate.gyro_gate));
+            let mut rows = ActivationRows { labels: vec![], intents: vec![], selected: usize::MAX };
+            if !save {
+                rows.labels.push(save_label.clone());
+                rows.intents.push(None);
+            }
+            for (i, (label, next)) in choices.into_iter().enumerate().filter(|(i, _)| gates.contains(i)) {
+                let selected = next == Some(draft.candidate);
+                if selected {
+                    // Keep Save next to the pending row (including a long
+                    // translated label / narrow scroller); never default focus
+                    // to Save on the stage that opened this new owner.
+                    rows.labels.push(save_label.clone());
+                    rows.intents.push(Some(ActivationPick::Save));
+                    rows.selected = rows.labels.len();
+                }
+                rows.labels.push(if selected { format!("{label} · {}", t!("Pending")) } else { label });
+                rows.intents.push(next.map(|_| ActivationPick::Stage(i)));
+            }
+            return rows;
+        }
+        // Before a proposal, preserve all original target/mode/activation/
+        // response row indices, including unavailable non-actionable rows.
+        let start = targets.len();
+        let selected = GyroBehaviorMode::CHOICES.iter()
+            .position(|m| *m == GyroBehaviorMode::from_scoped(tuning.gyro_mode))
+            .map_or(usize::MAX, |i| start + i);
+        let mut rows = ActivationRows { labels: targets,
+            intents: (0..start).map(|i| Some(ActivationPick::Target(i))).collect(), selected };
+        for (i, (label, next)) in choices.into_iter().enumerate() {
+            rows.labels.push(label);
+            rows.intents.push(next.map(|_| if gates.contains(&i) { ActivationPick::Stage(i) } else { ActivationPick::Direct(i) }));
+        }
+        rows
+    }
+}
+
 /// The dropdown stays in the existing review workflow. Unavailable entries
 /// retain their label and reason but map to no action; never shift indices at
 /// apply. The displayed gate is persisted independently from the behavior.
@@ -413,6 +547,122 @@ mod tests {
                 ..off
             }, caps, true, false));
             assert_eq!(serde_json::from_value::<ScopedAxisTuning>(serde_json::to_value(off).unwrap()).unwrap(), off);
+        }
+    }
+
+    #[test]
+    fn m35s_activation_proposal_keeps_saved_polarity_and_button_until_fresh_save() {
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad,
+            activation:GyroActivationCapabilities::default()};
+        let current_scope=serde_json::json!({"gyro_set_version":1,"set":"Fixture","index":0,
+            "device":{"id":"synthetic","generation":1},"copy":"A"});
+        let replacement=serde_json::json!({"gyro_set_version":1,"set":"Fixture","index":0,
+            "device":{"id":"synthetic","generation":7},"copy":"B"});
+        let x=activation_buttons()[0].1;
+        let y=activation_buttons()[1].1;
+        for (polarity,reverse) in [(GyroActivation::ButtonHold,GyroActivation::ButtonNotHeld),
+            (GyroActivation::ButtonNotHeld,GyroActivation::ButtonHold)] {
+            let saved=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+                gyro_gate:Some(ScopedGyroGate{activation:polarity,button_mask:x}),
+                gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(165),deadzone_deg_s:Some(4)},
+                gyro_stick_response:ScopedGyroResponse{sensitivity_pct:Some(90),deadzone_deg_s:Some(7)},
+                ..Default::default()};
+            let same_button=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:reverse,button_mask:x}),..saved};
+            let another_button=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:reverse,button_mask:y}),..saved};
+            let options=||choices_for(saved,caps,true,GyroBehaviorMode::Off);
+            let mut proposal=ActivationReview::default();
+            let initial=proposal.project(&current_scope,saved,vec!["Fixture target".into()],options(),true);
+            assert_eq!(initial.intents[0],Some(ActivationPick::Target(0)));
+            assert!(initial.intents.iter().any(|a|matches!(a,Some(ActivationPick::Stage(_)))));
+            assert!(!initial.intents.contains(&Some(ActivationPick::Save)));
+            let old_config=serde_json::to_value(saved).unwrap();
+            assert!(proposal.stage_candidate(&current_scope,saved,same_button,caps,true,false,3));
+            assert_eq!(proposal.revision(),1);
+            assert_eq!(serde_json::to_value(saved).unwrap(),old_config);
+            assert!(proposal.save_candidate_for(&current_scope,saved,caps,true,false,3).is_none(),
+                "no same-frame Save");
+            let rows=proposal.project(&current_scope,saved,vec!["Fixture target".into()],options(),true);
+            assert_eq!(rows.intents[rows.selected-1],Some(ActivationPick::Save));
+            assert!(rows.labels[rows.selected].contains(t!("Pending")));
+            assert!(rows.labels.iter().any(|s|s.contains(t!("Current"))));
+            assert!(!rows.intents.iter().any(|a|matches!(a,Some(ActivationPick::Target(_)|ActivationPick::Direct(_)))));
+            assert!(proposal.stage_candidate(&current_scope,saved,another_button,caps,true,false,4));
+            assert_eq!(proposal.revision(),2);
+            assert!(proposal.save_candidate_for(&current_scope,saved,caps,true,false,4).is_none());
+            assert!(proposal.save_candidate_for(&replacement,saved,caps,true,false,5).is_none());
+            assert!(proposal.save_candidate_for(&current_scope,same_button,caps,true,false,5).is_none());
+            assert!(proposal.save_candidate_for(&current_scope,saved,caps,true,true,5).is_none());
+            assert_eq!(proposal.save_candidate_for(&current_scope,saved,caps,true,false,5),Some(another_button));
+            let invalid=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:reverse,button_mask:0}),..saved};
+            assert!(!proposal.stage_candidate(&current_scope,saved,invalid,caps,true,false,6));
+            assert!(!proposal.stage_candidate(&replacement,saved,another_button,caps,true,false,6));
+            assert!(!proposal.stage_candidate(&current_scope,saved,another_button,caps,false,false,6));
+            // Actual cancel/failed writer retires the entire review; reopening
+            // starts with saved tuning and cannot replay a previous candidate.
+            drop(proposal);
+            let mut reopened=ActivationReview::default();
+            assert!(!reopened.has_draft());
+            let rows=reopened.project(&current_scope,saved,vec![],options(),true);
+            assert!(!rows.intents.contains(&Some(ActivationPick::Save)));
+            assert!(reopened.save_candidate_for(&current_scope,saved,caps,true,false,7).is_none());
+            assert!(reopened.stage_candidate(&current_scope,saved,same_button,caps,true,false,7));
+            assert!(reopened.stage_candidate(&current_scope,saved,saved,caps,true,false,8));
+            assert!(!reopened.has_draft()); // selected the original; no write
+            assert_eq!(serde_json::to_value(saved).unwrap(),old_config);
+        }
+    }
+
+    #[test]
+    fn m35s_activation_candidate_native_dropdown_and_back_keep_exact_origin() {
+        use crate::bigpicture::{focus::Focus,steam_ui::primitives::{self,SpDropdownOutcome}};
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad, activation:Default::default()};
+        let scope=serde_json::json!({"gyro_set_version":1,"set":"Synthetic long action set","index":0});
+        let saved=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+            gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:activation_buttons()[0].1}),
+            ..Default::default()};
+        let next=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonNotHeld,button_mask:activation_buttons()[1].1}),..saved};
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1440.0,1000.0));
+        let visit=Visit{owner:7,game:42,opened:1};
+        let origin=ReviewOrigin::Card(2,"drop",0);
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||for scale in [1.0,1.42,1.5] {
+                let ctx=egui::Context::default();
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let mut focus=Focus::default();
+                let mut review=ActivationReview::default();
+                let labels=||choices_for(saved,caps,true,GyroBehaviorMode::Off);
+                let owner=Id::new("m35s-synthetic-gyro");
+                let opener=origin.id(visit,7);
+                for phase in 0..3 {
+                    if phase==1{ assert!(review.stage_candidate(&scope,saved,next,caps,true,false,1)); }
+                    let mut rows=review.project(&scope,saved,vec!["Synthetic target".repeat(3)],labels(),true);
+                    rows.labels.push(t!("Cancel").into()); // same host explicit cancellation
+                    let mut enabled:Vec<_>=rows.intents.iter().map(Option::is_some).collect();enabled.push(true);
+                    let refs:Vec<_>=rows.labels.iter().map(String::as_str).collect();
+                    let real_owner=owner.with(review.revision());
+                    let mut observed=None;
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,
+                        time:Some(phase as f64+1.0),..Default::default()},|ui|{
+                        focus.begin(ui,None,false);
+                        observed=Some(primitives::sp_dropdown_overlay_owned_with_enabled_rows(ui,&mut focus,view,
+                            t!("Activation"),&refs,&enabled,rows.selected,scale,real_owner,opener,false));
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(observed,Some(SpDropdownOutcome::Open)); // stage/repaint never saves
+                    if phase>0 {
+                        assert_eq!(rows.intents[rows.selected-1],Some(ActivationPick::Save));
+                        assert!(rows.labels[rows.selected].contains(t!("Pending")));
+                    }
+                }
+                let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                    kind:ReviewKind::Gyro,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                    expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,
+                    endpoint:None,axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,
+                    deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:review,
+                }),..Default::default()};
+                assert!(picker.back() && picker.view==View::Browse && picker.config_review.is_none());
+                assert_eq!(picker.config_return.unwrap().id(visit,picker.epoch),origin.id(visit,picker.epoch));
+            });
         }
     }
 
