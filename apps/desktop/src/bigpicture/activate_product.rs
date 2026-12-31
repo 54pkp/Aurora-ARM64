@@ -30,10 +30,71 @@ pub(crate) const MIN_KEY_LEN: usize = 5;
 
 // A local syntax check only: the service, not the UI, determines entitlement.
 // Do not assume a fixed number or width of groups (retail formats vary).
-fn valid_key_draft(raw: &str) -> bool {
+pub(crate) fn valid_key_draft(raw: &str) -> bool {
     let key = raw.trim();
     key.bytes().filter(u8::is_ascii_alphanumeric).count() >= MIN_KEY_LEN
         && key.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Interpret only the service's stable key-error messages. Any other
+/// transport or protocol text is unconfirmed and must not be shown verbatim
+/// (or treated as permission to submit the same key again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationRejection {
+    InvalidKey,
+    Owned,
+    Region,
+    Used,
+    MissingBase,
+    RateLimited,
+    ConflictingEntitlement,
+    Unconfirmed,
+}
+
+impl ActivationRejection {
+    pub(crate) fn from_receipt(error: &str) -> Self {
+        match error {
+            "That key isn't valid" => Self::InvalidKey,
+            "You already own this product" => Self::Owned,
+            "This product isn't available in your region" => Self::Region,
+            "That key has already been used" => Self::Used,
+            "This needs a game you don't own (for example, the base game)" => Self::MissingBase,
+            "Too many attempts. Try again in an hour" => Self::RateLimited,
+            "You own something that prevents this activation" => Self::ConflictingEntitlement,
+            _ => Self::Unconfirmed,
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::InvalidKey => t!("That key isn't valid"),
+            Self::Owned => t!("You already own this product"),
+            Self::Region => t!("This product isn't available in your region"),
+            Self::Used => t!("That key has already been used"),
+            Self::MissingBase => t!("This needs a game you don't own (for example, the base game)"),
+            Self::RateLimited => t!("Too many attempts. Try again in an hour"),
+            Self::ConflictingEntitlement => t!("You own something that prevents this activation"),
+            Self::Unconfirmed => t!("Not confirmed"),
+        }.to_string()
+    }
+}
+
+pub(crate) fn activation_result_editable(result: Option<&Result<Vec<String>, String>>) -> bool {
+    match result {
+        None => true,
+        Some(Err(error)) => ActivationRejection::from_receipt(error) == ActivationRejection::InvalidKey,
+        Some(Ok(_)) => false,
+    }
+}
+
+pub(crate) fn local_key_hint(raw: &str) -> Option<String> {
+    let key = raw.trim();
+    if key.is_empty() || valid_key_draft(key) { return None; }
+    if key.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        Some(t!("Enter at least 5 characters.").to_string())
+    } else {
+        Some(format!("{}  (A–Z, 0–9, -)", t!("That key isn't valid")))
+    }
 }
 
 /// Focusable control inside the Activate Product modal.
@@ -123,7 +184,7 @@ impl Session {
             && self.connection == ActivationConnection::Ready
             && self.submit_frame != Some(frame)
             && self.back_frame != Some(frame)
-            && !matches!(self.result.as_ref(), Some(Ok(_)))
+            && self.result.is_none()
             && self.field_enter_frame != Some(frame)
             && valid_key_draft(&self.key)
             && online
@@ -131,20 +192,29 @@ impl Session {
             && self.armed(frame)
     }
 
+    fn can_edit_key(&self) -> bool {
+        !self.busy && activation_result_editable(self.result.as_ref())
+    }
+
     fn can_retry_entry(&self) -> bool {
-        self.gap7_entry && !self.busy && matches!(self.result.as_ref(), Some(Err(_)))
+        self.gap7_entry && self.can_edit_key() && self.result.is_some()
     }
 
     // Retry always means "edit"; it must never silently resubmit the old key.
     fn retry_entry(&mut self) -> bool {
         if !self.can_retry_entry() { return false }
-        self.result = None;
+        // Leave the rejection in place until a real draft edit. Merely
+        // opening and closing the keyboard must not re-arm the rejected key.
         self.focused = ModalControl::KeyField;
         self.osk_open = true;
         true
     }
 
     fn move_focus(&mut self, dir: Dir) {
+        if !self.can_edit_key() {
+            self.focused = ModalControl::Cancel;
+            return;
+        }
         self.focused = match (self.focused, dir) {
             (ModalControl::KeyField, Dir::Down) => ModalControl::Activate,
             (ModalControl::Activate | ModalControl::Cancel, Dir::Up) => ModalControl::KeyField,
@@ -169,7 +239,7 @@ impl Session {
                 ModalOutcome::None
             }
             Press::ToggleOsk => {
-                if !self.busy {
+                if self.can_edit_key() {
                     self.focused = ModalControl::KeyField;
                     self.osk_open = true;
                     ModalOutcome::OpenOsk
@@ -183,7 +253,7 @@ impl Session {
                 }
                 match self.focused {
                     ModalControl::KeyField => {
-                        if self.busy {
+                        if !self.can_edit_key() {
                             ModalOutcome::None
                         } else if from_keys {
                             // Physical Enter on the input moves focus to Activate; never auto-submits.
@@ -248,7 +318,9 @@ impl ActivateProductModal {
     /// Open a fresh product-key activation session for `owner` on `frame`.
     pub(crate) fn open(&mut self, owner: SteamId, frame: u64) {
         self.close(); // A replacement must wipe the old editor just like a Back action.
-        self.session = Some(Session::new(owner, frame));
+        let mut session = Session::new(owner, frame);
+        if self.outstanding { session.focused = ModalControl::Cancel; }
+        self.session = Some(session);
     }
 
     /// Close the modal and wipe any draft key / result state.
@@ -286,7 +358,7 @@ impl ActivateProductModal {
         let Some(s) = self.session.as_mut() else {
             return false;
         };
-        if s.busy {
+        if !s.can_edit_key() {
             return false;
         }
         s.focused = ModalControl::KeyField;
@@ -308,18 +380,16 @@ impl ActivateProductModal {
 
     /// Handle OSK Submit: close the keyboard and focus `Activate` without auto-submitting.
     pub(crate) fn on_osk_submit(&mut self) {
-        if let Some(s) = self.session.as_mut() {
+        if let Some(s) = self.session.as_mut().filter(|s| s.can_edit_key()) {
             s.osk_open = false;
             s.focused = ModalControl::Activate;
         }
     }
 
-    /// Clear any previous error/result banner when the user edits the key text.
+    /// Clear a correctable rejection only after a real draft edit.
     pub(crate) fn on_key_edited(&mut self) {
-        if let Some(s) = self.session.as_mut() {
-            if !s.busy {
-                s.result = None;
-            }
+        if let Some(s) = self.session.as_mut().filter(|s| s.can_edit_key()) {
+            s.result = None;
         }
     }
 
@@ -327,11 +397,7 @@ impl ActivateProductModal {
     pub(crate) fn key_mut(&mut self) -> Option<&mut String> {
         if self.outstanding { return None; }
         let s = self.session.as_mut()?;
-        if s.busy {
-            None
-        } else {
-            Some(&mut s.key)
-        }
+        s.can_edit_key().then_some(&mut s.key)
     }
 
     /// Observe `client::Event::KeyActivated`.
@@ -340,11 +406,14 @@ impl ActivateProductModal {
         if let Some(s) = self.session.as_mut().filter(|s| s.busy) {
             s.busy = false;
             s.result = Some(result.clone());
-            if result.is_ok() {
+            if !s.can_edit_key() {
                 crate::login::wipe_secret(&mut s.key);
+                s.osk_open = false;
                 s.focused = ModalControl::Cancel;
             } else if s.gap7_entry {
-                s.focused = ModalControl::Activate; // the explicit "Retry" editor action
+                s.focused = ModalControl::Activate; // the explicit editor action
+            } else {
+                s.focused = ModalControl::KeyField;
             }
         }
     }
@@ -387,6 +456,7 @@ impl ActivateProductModal {
         self.outstanding = true;
         s.busy = true;
         s.submit_frame = Some(frame);
+        s.focused = ModalControl::Cancel;
         s.osk_open = false;
         s.result = None;
         client.send(client::Command::ActivateKey { key });
@@ -404,7 +474,15 @@ impl ActivateProductModal {
         let Some(s) = self.session.as_mut() else {
             return ModalOutcome::None;
         };
-        if self.outstanding && press != Press::B { return ModalOutcome::None; }
+        if self.outstanding {
+            // Dismiss only the modal, not the request being processed by Steam.
+            return match press {
+                Press::B => ModalOutcome::Close,
+                Press::Move(_) => { s.focused = ModalControl::Cancel; ModalOutcome::None }
+                Press::A if s.armed(frame) && s.focused == ModalControl::Cancel => ModalOutcome::Close,
+                _ => ModalOutcome::None,
+            };
+        }
         s.handle_press(press, from_keys, online, demo, frame)
     }
 }
@@ -552,6 +630,7 @@ pub(crate) fn show(
     let can_submit = bp.activate_product.can_submit(online, demo, frame);
     let retry = online && !demo && session.can_retry_entry();
     let busy = bp.activate_product.is_busy();
+    let editable = !busy && session.can_edit_key();
     let osk_is_open = session.osk_open && !busy;
     let focused = session.focused;
     let key_text = session.key.clone();
@@ -599,23 +678,28 @@ pub(crate) fn show(
     let subtitle = compact.is_none().then(|| t!("Enter a product key from a retail box, a bundle or a gift email."));
     let mut status = Vec::new();
     let spinner = busy && online && !demo;
-    if spinner {
-        status.push((t!("Activating…").to_string(), w::font_medium(16.0 * ts), accent, 30.0 * s, 30.0 * s));
-    } else if demo {
-        status.push((format!("{}  {}", icons::WARNING, t!("Product key activation is unavailable in Demo mode.")), w::font_medium(15.5 * ts), error_fg, 0.0, 30.0 * s));
-    } else if !online {
-        status.push((format!("{}  {}", icons::WARNING, t!("Offline — connect to Steam to activate a product key.")), w::font_medium(15.5 * ts), error_fg, 0.0, 30.0 * s));
-    } else if let Some(Ok(items)) = &result_clone {
+    if let Some(Ok(items)) = &result_clone {
         status.push((format!("{}  {}", icons::CHECK, t!("Activated!")), w::font_semibold(16.5 * ts), success_fg, 0.0, 28.0 * s));
-        for item in items.iter().take(4) {
+        for item in items {
             status.push((format!("•  {item}"), w::font(15.0 * ts), header_fg, 12.0 * s, 22.0 * s));
         }
     } else if let Some(Err(err)) = &result_clone {
-        status.push((format!("{}  {}", icons::WARNING, i18n::tr_dyn(err)), w::font_medium(15.5 * ts), error_fg, 0.0, 44.0 * s));
-    } else if !key_text.trim().is_empty() && !valid_key_draft(&key_text) {
-        let reason = if key_text.trim().len() < MIN_KEY_LEN { t!("Enter at least 5 characters.") }
-            else { t!("Enter a product key from a retail box, a bundle or a gift email.") };
-        status.push((reason.to_string(), w::font(15.0 * ts), body_fg, 0.0, 28.0 * s));
+        let rejection = ActivationRejection::from_receipt(err);
+        let color = if rejection == ActivationRejection::Unconfirmed { body_fg } else { error_fg };
+        status.push((format!("{}  {}", icons::WARNING, rejection.label()), w::font_medium(15.5 * ts), color, 0.0, 44.0 * s));
+    } else if busy {
+        let message = if spinner { t!("Activating…") } else { t!("Not confirmed") };
+        status.push((message.to_string(), w::font_medium(16.0 * ts), accent,
+            if spinner { 30.0 * s } else { 0.0 }, 30.0 * s));
+    } else if let Some(reason) = local_key_hint(&key_text) {
+        status.push((reason, w::font(15.0 * ts), body_fg, 0.0, 28.0 * s));
+    }
+    // Connection availability is a separate fact from any issued receipt.
+    if demo || !online {
+        let unavailable = if demo { t!("Product key activation is unavailable in Demo mode.") }
+            else { t!("Offline — connect to Steam to activate a product key.") };
+        status.push((format!("{}  {}", icons::WARNING, unavailable), w::font_medium(15.5 * ts),
+            error_fg, 0.0, 30.0 * s));
     }
     let title_x = if compact.is_some() { 0.0 } else { (42.0 * s).min(inner_w * 0.18) };
     let body = ActivationBody::measure(
@@ -623,7 +707,7 @@ pub(crate) fn show(
         steam_skin, compact, header_fg, body_fg,
     );
     let act_label = if retry { t!("Retry") } else if busy { t!("Activating…") } else { t!("Activate") };
-    let cancel_label = if is_activated { t!("Close") } else { t!("Cancel") };
+    let cancel_label = if !busy && !editable { t!("Close") } else { t!("Cancel") };
     let button_base = compact.map_or(
         if steam_skin { zoo::BUTTON_HEIGHT_CSS * s } else { 52.0 * s },
         |u| 76.0*u,
@@ -738,17 +822,17 @@ pub(crate) fn show(
             w::font_semibold(20.0 * ts),
             &field_theme,
             f.now,
-            (field_focused || osk_is_open) && !busy,
+            (field_focused || osk_is_open) && editable,
             bp.osk.caret,
             bp.osk.selected_all,
         );
         let visible_field = field_rect.intersect(visible_clip);
-        bp.osk.field_rect = visible_field.is_positive().then_some(visible_field);
-        field_ready = affirmative_visible(modal_active && d01_ready, field_rect, visible_clip);
+        bp.osk.field_rect = (editable && visible_field.is_positive()).then_some(visible_field);
+        field_ready = affirmative_visible(editable && modal_active && d01_ready, field_rect, visible_clip);
         if wants_reveal && scroll_active && !visible_clip.contains_rect(field_rect) {
             ui.scroll_to_rect_animation(field_rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
         }
-        if visible_field.is_positive() && !osk_is_open {
+        if editable && visible_field.is_positive() && !osk_is_open {
             let field_resp = ui.interact(visible_field, key_field_id(), Sense::click());
             if field_resp.hovered() && armed && field_ready {
                 if let Some(sess) = bp.activate_product.session.as_mut() {
@@ -806,8 +890,8 @@ pub(crate) fn show(
     let cancel_ready = activation_button_visible(modal_active, cancel_rect, action_clip);
     let mut pointer_submit = false;
     let mut pointer_close = dismissed_outside && armed;
-    if !osk_is_open && let Some(act_resp) = activation_button_hit(ui, act_rect, action_clip, activate_btn_id(), act_ready) {
-        if act_resp.hovered() && armed && act_ready {
+    if !osk_is_open && let Some(act_resp) = activation_button_hit(ui, act_rect, action_clip, activate_btn_id(), act_ready && (can_submit || retry)) {
+        if act_resp.hovered() && armed && act_ready && (can_submit || retry) {
             if let Some(sess) = bp.activate_product.session.as_mut() {
                 sess.focused = ModalControl::Activate;
             }
@@ -1130,7 +1214,10 @@ mod tests {
         assert!(!run(1.533,true,vec![]));
         assert!(!run(1.55,true,vec![event(true)]));
         assert!(run(1.566,true,vec![event(false)]));
-        assert!(!affirmative_visible(true,target,card.intersect(Rect::from_min_max(card.min,point))));
+        let clipped = card.intersect(Rect::from_min_max(card.min, point));
+        assert!(!affirmative_visible(true, target, clipped));
+        assert!(!activation_button_visible(true, target, clipped));
+        assert!(activation_button_visible(true, target, card));
     }
 
 
@@ -1353,6 +1440,16 @@ mod tests {
             assert!(!modal.is_open());
             assert!(!modal.submit_with(&client, true, false, 3));
             assert!(commands.try_recv().is_err());
+
+            modal.open(1, 4);
+            *modal.key_mut().unwrap() = "FIXTURE-PENDING".into();
+            assert!(modal.submit_with(&client, true, false, 5));
+            assert!(modal.close_on_back(&batch, physical, 6));
+            assert!(!modal.is_open() && !modal.submit_with(&client, true, false, 6));
+            modal.on_key_activated(&Ok(vec!["Dismissed fixture".into()]));
+            assert!(!modal.is_activated());
+            assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { .. })));
+            assert!(commands.try_recv().is_err());
         }
     }
 
@@ -1449,12 +1546,19 @@ mod tests {
         assert!(modal.session.as_ref().unwrap().result.is_none());
         assert!(modal.submit_with(&client, true, false, 13));
         assert!(matches!(rx.try_recv(), Ok(client::Command::ActivateKey { .. })));
-        modal.on_key_activated(&Err("simulated rejection".into()));
+        modal.on_key_activated(&Err("That key isn't valid".into()));
         assert!(matches!(modal.session.as_ref().unwrap().result, Some(Err(_))));
         assert_eq!(modal.handle_press(Press::A, false, true, false, 14), ModalOutcome::OpenOsk);
         assert!(modal.osk_open());
-        assert!(modal.session.as_ref().unwrap().result.is_none());
-        assert!(rx.try_recv().is_err()); // the real error -> Retry action only edits
+        assert!(modal.session.as_ref().unwrap().result.is_some());
+        modal.on_osk_submit();
+        assert!(!modal.can_submit(true, false, 15)); // same draft is not a retry
+        assert!(modal.open_osk());
+        modal.key_mut().unwrap().push('2');
+        modal.on_key_edited();
+        modal.on_osk_submit();
+        assert!(modal.can_submit(true, false, 15));
+        assert!(rx.try_recv().is_err()); // neither opening nor editing dispatches
         modal.close();
         assert!(modal.key_mut().is_none());
     }
@@ -1519,12 +1623,124 @@ mod tests {
         modal.on_key_activated(&Ok(vec!["Test Product".into()]));
         assert!(!modal.is_busy());
         assert!(modal.is_activated());
-        assert!(modal.key_mut().unwrap().is_empty());
+        assert!(modal.key_mut().is_none());
+        assert!(modal.session.as_ref().unwrap().key.is_empty());
         assert!(!modal.submit_with(&client, true, false, 103));
         modal.on_key_activated(&Err("late result".into()));
         assert!(modal.is_activated());
         assert!(rx.try_recv().is_err());
         assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Cancel);
+    }
+
+    #[test]
+    fn m29ye_activation_pending_cancel_and_confirmed_result_visibility() {
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 10);
+        *modal.key_mut().unwrap() = "FIXTURE-FIRST".into();
+        assert!(modal.submit_with(&client, true, false, 11));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { .. })));
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 12), ModalOutcome::Close);
+        modal.close();
+        modal.open(7, 13);
+        assert!(modal.is_busy() && !modal.open_osk());
+        assert!(!modal.submit_with(&client, true, false, 14));
+        modal.on_key_activated(&Ok(vec!["Old fixture".into()]));
+        assert!(!modal.is_activated());
+
+        *modal.key_mut().unwrap() = "FIXTURE-SECOND".into();
+        assert!(modal.submit_with(&client, true, false, 15));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { .. })));
+        let confirmed = Ok(vec!["Fixture A".into(), "Fixture B".into(), "Fixture C".into()]);
+        modal.on_key_activated(&confirmed);
+        modal.on_disconnect_or_account_change(false);
+        modal.on_key_activated(&Err("late fixture".into()));
+        assert_eq!(modal.session.as_ref().unwrap().result.as_ref(), Some(&confirmed));
+        assert!(modal.key_mut().is_none() && !modal.open_osk());
+        assert!(!modal.submit_with(&client, true, false, 16));
+        assert!(commands.try_recv().is_err());
+        modal.open(7, 17);
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(modal.key_mut().unwrap().is_empty());
+    }
+
+    #[test]
+    fn m29ye_activation_status_and_buttons_fit_with_osk_at_large_text() {
+        use super::super::steam_ui::settings_paint::{
+            native_text_scale_pct, publish_native_text_scale, text_scale_factor,
+        };
+        for score in [vec2(960.0, 540.0), vec2(1920.0, 1080.0)] {
+            let ctx = egui::Context::default();
+            publish_native_text_scale(&ctx, 150);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, score);
+            let keyboard = Rect::from_min_max(pos2(0.0, score.y * 0.53), screen.max);
+            let aperture = Rect::from_min_max(screen.min, pos2(score.x, keyboard.top()));
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for detail in [
+                "This synthetic product has a long localized display name.",
+                "Cet article de test porte un nom long dans la liste des produits confirmes.",
+                "\u{4ea7}\u{54c1}\u{6fc0}\u{6d3b}\u{786e}\u{8ba4}\u{6d4b}\u{8bd5}",
+            ] {
+                for row_count in [0, 4, 7] {
+                    let mut measured = None;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let s = 1.25;
+                        let ts = s * text_scale_factor(native_text_scale_pct(ui.ctx()));
+                        let width = 510.0 * s;
+                        let pad = 24.0 * s;
+                        let gap = 12.0 * s;
+                        let inner = width - 2.0 * pad;
+                        let button_w = (inner - gap) * 0.5;
+                        let rows = (0..row_count).map(|index| (
+                            format!("{index} {}", detail.repeat(3)),
+                            w::font(15.0 * ts), Color32::WHITE, 0.0, 22.0 * s,
+                        )).collect();
+                        let body = ActivationBody::measure(ui.painter(), detail, Some(detail), rows,
+                            inner, 29.0 * s, s, ts, true, None, Color32::WHITE, Color32::WHITE);
+                        let footer = activation_button_height(ui.painter(), ["Activate", "Close"],
+                            button_w, s, ts, 52.0 * s);
+                        let geometry = ActivationGeometry::new(aperture, width, pad, footer, body.height, s, None);
+                        let clip = geometry.body_at(geometry.card, pad);
+                        let (primary, close) = geometry.buttons_at(geometry.card, pad, gap, button_w);
+                        measured = Some((geometry.card, clip, primary, close, body.status.len(), body.height));
+                    });
+                    textures.finish(&mut output);
+                    let (card, clip, primary, close, status_count, body_height) = measured.unwrap();
+                    assert_eq!(status_count, row_count);
+                    assert!(aperture.contains_rect(card));
+                    assert!(activation_button_visible(true, primary, aperture));
+                    assert!(activation_button_visible(true, close, aperture));
+                    assert!(clip.bottom() <= primary.top() && clip.bottom() <= close.top());
+                    assert!(close.bottom() <= keyboard.top());
+                    if row_count == 7 && score.y == 540.0 {
+                        assert!(body_height > clip.height(), "status has a real scroll range");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m33c_only_definitive_invalid_receipt_allows_correcting_the_key() {
+        use ActivationRejection::*;
+        for (receipt, category) in [
+            ("That key isn't valid", InvalidKey),
+            ("You already own this product", Owned),
+            ("That key has already been used", Used),
+            ("Too many attempts. Try again in an hour", RateLimited),
+            ("transport error containing fixture detail", Unconfirmed),
+        ] {
+            assert_eq!(ActivationRejection::from_receipt(receipt), category);
+            let result = Err(receipt.to_owned());
+            assert_eq!(activation_result_editable(Some(&result)), category == InvalidKey);
+            if category == Unconfirmed { assert!(!category.label().contains("fixture detail")); }
+        }
+        for invalid in ["", "1234", "ABCDE!", "ABC DE", "-ABCDE", "ABCDE--12345"] {
+            assert!(!valid_key_draft(invalid));
+        }
+        assert!(valid_key_draft("  ABCDE-12345  "));
     }
 
     #[test]
