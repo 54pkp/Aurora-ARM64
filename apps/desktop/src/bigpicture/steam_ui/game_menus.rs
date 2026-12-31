@@ -1489,6 +1489,21 @@ fn property_language_change_allowed(code: &str, state: game_language::ChoiceRead
     state.selectable() && (code.is_empty() || client::game_language::platform_key(code))
 }
 
+// Only selectable canonical options gain the extra display name. Keep
+// unavailable/clear/other informational entries and closed values unchanged.
+fn property_language_picker_labels(codes: &[String], options: &[(game_language::ChoiceReadback,Option<Id>)]) -> Vec<String> {
+    let ui_language=i18n::language();
+    property_language_distinct_labels(codes, |code| {
+        let selectable=!code.is_empty() && codes.iter().position(|candidate|candidate==code)
+            .and_then(|index|options.get(index))
+            .is_some_and(|(state,_)|property_language_change_allowed(code,*state));
+        if selectable {game_language::property_option_label(ui_language,code)}
+        else {property_language_label(code)}
+    }).into_iter().zip(options).map(|(caption,(state,_))| {
+        if state.label().is_empty() {caption} else {format!("{caption} / {}",state.label())}
+    }).collect()
+}
+
 // Only actual choice tokens may enter either stage of the write review.
 // Informational and navigation indices are deliberately outside this vector.
 fn property_language_writable_choice<'a>(codes: &'a [String], options: &[(game_language::ChoiceReadback, Option<Id>)],
@@ -11437,10 +11452,7 @@ fn draw_properties_inner(
             sheet.input = PropertiesDropdownInput::default();
             bp.focus.take_press();
         }
-        let language_labels: Vec<_> = property_language_distinct_labels(&language_codes, property_language_label)
-            .into_iter().zip(&language_options).map(|(label, (readback, _))| {
-            if readback.label().is_empty() { label } else { format!("{label} / {}", readback.label()) }
-        }).collect();
+        let language_labels = property_language_picker_labels(&language_codes,&language_options);
         let language_apply = language_confirmation.and_then(|idx| language_labels.get(idx))
             .map(|target| format!("{}: {target}", t!("Apply")));
         let update_labels=update_policy_review.filter(|_|dd_kind.is_updates())
@@ -20124,6 +20136,96 @@ mod tests {
             assert_eq!(draw(None, false, vec![key(egui::Key::ArrowDown, false), key(egui::Key::Enter, false)]).0,
                 SpDropdownOutcome::Open);
             assert_eq!(draw(None, false, vec![key(egui::Key::Enter, true)]).0, SpDropdownOutcome::Selected(2));
+        }
+    }
+
+
+    #[test]
+    fn w53_m34v_property_language_picker_bilingual_tokens_keep_selection_and_retire_locale_touch() {
+        use super::super::gap5_geometry::Menu;
+        use super::game_language::ChoiceReadback::{Available,Keep,Unavailable};
+        use i18n::Lang::{English,SimplifiedChinese};
+        let app=model::OwnedApp{app_id:42,supported_languages:client::game_language::PLATFORM.iter()
+            .map(|key|(*key).to_owned()).collect(),..Default::default()};
+        let (codes,selected)=property_language_tokens(&app,"zh-CN");
+        let index=|code:&str|codes.iter().position(|c|c==code).expect("actual token");
+        let traditional=index("tchinese");
+        let english=index("english");
+        let german=index("german");
+        let finnish=index("finnish");
+        assert_eq!(codes[selected],"schinese");
+        let states:Vec<_>=codes.iter().map(|code|(
+            if code.is_empty(){Keep}else if code=="finnish"{Unavailable}else{Available},None
+        )).collect();
+
+        crate::builtin::with_language(SimplifiedChinese,|| {
+            let labels=property_language_picker_labels(&codes,&states);
+            assert_eq!(labels[0],t!("Keep game language"));
+            assert_eq!(labels[english],format!("English（英语） / {}",Available.label()));
+            assert_eq!(labels[german],format!("Deutsch（德语） / {}",Available.label()));
+            assert_eq!(labels[traditional],format!("繁體中文（繁体中文） / {}",Available.label()));
+            assert_eq!(labels[selected],format!("简体中文 / {}",Available.label()));
+            assert_eq!(labels[finnish],format!("{} / {}",property_language_label("finnish"),Unavailable.label()));
+            assert_eq!(property_language_label("english"),"英语","closed value stays single-name");
+            assert!(property_language_writable_choice(&codes,&states,finnish,selected).is_none());
+            assert!(property_language_writable_choice(&codes,&states,selected,selected).is_none());
+            assert!(property_language_writable_choice(&codes,&states,codes.len(),selected).is_none());
+            let unknown=vec!["custom_pack".to_owned()];
+            let labels=property_language_picker_labels(&unknown,&[(Available,None)]);
+            assert_eq!(labels[0],format!("{} / {}",property_language_label("custom_pack"),Available.label()));
+            assert!(property_language_writable_choice(&unknown,&[(Available,None)],0,usize::MAX).is_none());
+        });
+        crate::builtin::with_language(English,|| {
+            let (new_codes,new_selected)=property_language_tokens(&app,"zh-CN");
+            assert_eq!((new_codes,new_selected),(codes.clone(),selected));
+            let labels=property_language_picker_labels(&codes,&states);
+            assert_eq!(labels[english],format!("English / {}",Available.label()));
+            assert_eq!(labels[german],format!("Deutsch (German) / {}",Available.label()));
+        });
+
+        for scale in [1.0,1.42,1.5] {
+            let ctx=w09_h6_picker_context();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(480.0,340.0));
+            let mut focus=Focus::default();
+            let mut input=PropertiesDropdownInput::default();
+            let mut draw=|lang,press,events|crate::builtin::with_language(lang,|| {
+                let labels=property_language_picker_labels(&codes,&states);
+                let options:Vec<_>=labels.iter().map(String::as_str).collect();
+                let title=t!("Language");
+                // The native caller binds its picker to the presented options
+                // and selected token. The locale repaint must retire old edges.
+                let id=Id::new(("m34v-projection",title,&options,selected));
+                let mut outcome=SpDropdownOutcome::Open;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
+                    ui.set_clip_rect(screen);
+                    focus.begin(ui,None,press);
+                    outcome=show_properties_adaptive_picker(
+                        ui,&mut focus,screen,id,Menu::Language,&options,Some(selected),scale,title,&mut input);
+                });
+                textures.finish(&mut out);
+                (outcome,id,focus.current)
+            });
+            assert_eq!(draw(SimplifiedChinese,false,vec![]).0,SpDropdownOutcome::Open);
+            let (outcome,old,focused)=draw(SimplifiedChinese,false,vec![]);
+            assert_eq!(outcome,SpDropdownOutcome::Open);
+            assert_eq!(focused,Some(old.with(selected)));
+            let before=ctx.read_response(old.with(traditional)).expect("adjacent option").interact_rect;
+            assert!(before.is_positive() && screen.contains_rect(before));
+            let edge=|pos,pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+            assert_eq!(draw(SimplifiedChinese,false,edge(before.center(),true)).0,SpDropdownOutcome::Open);
+            let (outcome,new,focused)=draw(English,true,edge(before.center(),false));
+            assert_ne!(new,old);
+            assert_eq!(outcome,SpDropdownOutcome::Open,"old locale release and confirm cannot select");
+            assert_eq!(focused,Some(new.with(selected)));
+            assert_eq!(draw(English,false,vec![]).0,SpDropdownOutcome::Open);
+            assert_eq!(draw(English,false,vec![]).0,SpDropdownOutcome::Open);
+            let after=ctx.read_response(new.with(traditional)).expect("same canonical option after relabel").interact_rect;
+            assert!(after.is_positive()&&screen.contains_rect(after));
+            assert_eq!(draw(English,false,edge(after.center(),true)).0,SpDropdownOutcome::Open);
+            assert_eq!(draw(English,false,edge(after.center(),false)).0,SpDropdownOutcome::Selected(traditional));
+            assert_eq!(property_language_writable_choice(&codes,&states,traditional,selected),Some(("tchinese",Available)));
         }
     }
 

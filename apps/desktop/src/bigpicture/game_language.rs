@@ -22,6 +22,81 @@ fn label_for_language(ui_language: i18n::Lang, key: &str) -> Cow<'_, str> {
     i18n::library_language_name(ui_language, key)
 }
 
+// Endonyms are presentation only. Use the same ordinary language names as
+// the system-language display, without coupling game choices to that setting
+// or changing shared library captions. Platform admission is independent.
+fn property_option_endonym(key: &str) -> Option<&'static str> {
+    if !client::game_language::platform_key(key) { return None; }
+    match key {
+        "spanish" => return Some("Español - España"),
+        "latam" => return Some("Español - Latinoamérica"),
+        "portuguese" => return Some("Português - Portugal"),
+        "brazilian" => return Some("Português - Brasil"),
+        _ => {}
+    }
+    if let Some(lang) = i18n::Lang::ALL.into_iter().find(|lang| lang.steam_name()==key) {
+        return Some(lang.native_name());
+    }
+    Some(match key {
+        "arabic" => "العربية",
+        "bulgarian" => "Български",
+        "tchinese" => "繁體中文",
+        "czech" => "Čeština",
+        "danish" => "Dansk",
+        "dutch" => "Nederlands",
+        "finnish" => "Suomi",
+        "german" => "Deutsch",
+        "greek" => "Ελληνικά",
+        "hungarian" => "Magyar",
+        "indonesian" => "Bahasa Indonesia",
+        "italian" => "Italiano",
+        "japanese" => "日本語",
+        "koreana" => "한국어",
+        "malay" => "Bahasa Melayu",
+        "norwegian" => "Norsk",
+        "polish" => "Polski",
+        "romanian" => "Română",
+        "swedish" => "Svenska",
+        "thai" => "ไทย",
+        "turkish" => "Türkçe",
+        "ukrainian" => "Українська",
+        "vietnamese" => "Tiếng Việt",
+        _ => return None,
+    })
+}
+
+// Keep existing localized regional names, but separate the region with a
+// dash in this list so the enclosing bilingual parentheses remain clear.
+fn property_region_caption(key: &str, label: &str) -> String {
+    if matches!(key,"spanish"|"latam"|"portuguese"|"brazilian") {
+        for (open,close) in [(" (",')'),("（",'）')] {
+            if let Some((language,region))=label.split_once(open)
+                && let Some(region)=region.strip_suffix(close)
+                && !language.is_empty() && !region.is_empty()
+            {
+                return format!("{language} - {region}");
+            }
+        }
+    }
+    label.to_owned()
+}
+
+/// Only the Properties selectable list uses the two-name caption. The
+/// closed selector, review readback, and in-game-only list keep label().
+pub(super) fn property_option_label(ui_language: i18n::Lang, raw: &str) -> String {
+    let canonical=client::game_language::canonical_token(raw);
+    let key=canonical.as_deref().unwrap_or(raw);
+    let local=label_for_language(ui_language,key);
+    let Some(endonym)=property_option_endonym(key) else {return local.into_owned();};
+    let local=property_region_caption(key,&local);
+    if endonym==local {return local;}
+    if matches!(ui_language,i18n::Lang::SimplifiedChinese) {
+        format!("{endonym}（{local}）")
+    } else {
+        format!("{endonym} ({local})")
+    }
+}
+
 fn in_game_language_names(ui_language: i18n::Lang, keys: &[String]) -> String {
     keys.iter()
         .map(|key| label_for_language(ui_language, key))
@@ -1684,6 +1759,40 @@ mod tests {
         assert!(missing_language_notice("tchinese").starts_with(label("tchinese").as_ref()));
         assert!(missing_language_notice("schinese").starts_with(label("schinese").as_ref()));
         assert!(!missing_language_notice("custom_pack").contains("custom_pack"));
+    }
+
+
+    #[test]
+    fn w53_m34v_property_language_endonyms_cover_real_platform_choices_without_unknowns() {
+        use i18n::Lang;
+        let zh=Lang::SimplifiedChinese;
+        let en=Lang::English;
+        for (code,expected) in [
+            ("english","English（英语）"),("german","Deutsch（德语）"),
+            ("japanese","日本語（日语）"),("tchinese","繁體中文（繁体中文）"),
+            ("schinese","简体中文"),("zh-CN","简体中文"),
+            ("spanish","Español - España（西班牙语 - 西班牙）"),
+        ] {
+            assert_eq!(property_option_label(zh,code),expected);
+        }
+        assert_eq!(property_option_label(en,"english"),"English");
+        assert_eq!(property_option_label(en,"german"),"Deutsch (German)");
+        assert_eq!(property_option_label(Lang::French,"french"),"Français");
+        assert_eq!(property_option_label(Lang::Spanish,"spanish"),"Español - España");
+        assert_eq!(property_option_label(Lang::Spanish,"latam"),"Español - Latinoamérica");
+        for &key in client::game_language::PLATFORM {
+            let native=property_option_endonym(key).expect("every actual platform choice has an endonym");
+            assert!(!native.is_empty() && native!=key);
+            let caption=property_option_label(en,key);
+            assert!(caption.starts_with(native));
+        }
+        for raw in ["custom_pack","hindi","maori","bad,value"] {
+            assert!(property_option_endonym(raw).is_none());
+            assert_eq!(property_option_label(zh,raw),label_for_language(zh,raw).as_ref());
+        }
+        // Shared non-picker labels have their original single-name contract.
+        assert_eq!(label_for_language(zh,"german"),"德语");
+        assert_eq!(in_game_language_names(zh,&["hindi".into(),"japanese".into()]),"印地语  ·  日语");
     }
 
     #[test]
