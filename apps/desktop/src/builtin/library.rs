@@ -4438,6 +4438,205 @@ struct BpCollectionSnapshotStamp {
     account_dynamic_len: usize,
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w53_move_completion_notice_requires_current_ticket_and_scanned_destination() {
+    use client::odin_storage::{MoveSnapshot, MoveTicket, Selection};
+    use local::manage::{MovePhase, MoveReport};
+    use local::odin_storage::LibraryId;
+    use crate::bigpicture::steam_skin_overlay::{SteamToastKind, SteamToastSpec, paint_steam_toast};
+
+    struct RestoreLanguage(i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) { i18n::set_language(self.0); }
+    }
+    let _restore = RestoreLanguage(i18n::language());
+    fn volume(root: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root":root,"canonical":root,"boot":"fixture-boot",
+            "mount":mount,"unique_mount":mount,"mount_point":"/fixture",
+            "device":mount,"root_inode":1,"apps_inode":2,"apps_device":mount
+        })).unwrap()
+    }
+    let source = model::InstalledGame { app_id:42, name:"Fixture".into(),
+        library:"/fixture/source".into(), install_dir:"/fixture/source/steamapps/common/Title".into(),
+        size_on_disk:32, last_updated:Some(1), last_update_bytes:None, last_played:None,
+        playtime_minutes:None, state:model::InstallState::Installed };
+    let dest = model::InstalledGame { library:"/fixture/t".into(),
+        install_dir:"/fixture/t/steamapps/common/Title".into(), ..source.clone() };
+    let other = model::InstalledGame { library:"/fixture/other".into(),
+        install_dir:"/fixture/other/steamapps/common/Title".into(), ..source.clone() };
+    let report = MoveReport { app_id:42, from_library:source.library.clone(), to_library:dest.library.clone(),
+        new_install_dir:dest.install_dir.clone(), bytes_moved:32, files_moved:1,
+        workshop_moved:false, used_rename:false };
+    let selection = Selection::selected(volume("/fixture/source",10),volume("/fixture/t",20)).unwrap();
+    let ticket = MoveTicket::new(10,3,42,9,selection.clone(),&source);
+    let make_snapshot = |ticket: MoveTicket, phase| {
+        let mut s = MoveSnapshot::read(ticket, &local::manage::Progress::default());
+        s.phase = phase;
+        s
+    };
+    let make_state = || {
+        let mut s = client::State::default();
+        s.phase = client::state::Phase::LoggedIn;
+        s.account = "fixture".into();
+        s.steam_id = 10; s.launch_epoch = 3;
+        s.moving.insert(99,client::state::TransferProgress {done_bytes:1,total_bytes:32});
+        s
+    };
+    let make_local = || local::LocalState { libraries:vec![source.library.clone(),dest.library.clone()],
+        installations:vec![dest.clone(),other.clone()],
+        // The deduplicated app list may still be stale; only the complete
+        // current inventory is allowed to supply a completion path.
+        games:vec![source.clone()], ..Default::default() };
+    let discovery = || vec![(source.library.clone(),Ok(volume("/fixture/source",10))),
+        (dest.library.clone(),Ok(volume("/fixture/t",20)))];
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    let theme = Theme::default();
+
+    fn text_shapes(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(row) => texts.push(row.galley.text().to_owned()),
+            egui::epaint::Shape::Vec(rows) => rows.iter().for_each(|row| text_shapes(row, texts)),
+            _ => {}
+        }
+    }
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        i18n::set_language(lang);
+        let success = t!("{name} moved to {path}", name = "Fixture", path = dest.library.display());
+        let pending = t!("Move status pending. Check both libraries.");
+        for zoom in [1.0,1.5] {
+            let egui = egui::Context::default();
+            egui.set_pixels_per_point(zoom);
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            for family in ["semibold","bold","medium"] {
+                fonts.families.insert(egui::FontFamily::Name(family.into()),fallback.clone());
+            }
+            egui.set_fonts(fonts);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.0,720.0));
+            let feed = |library: &mut Library, state: &mut client::State, local: &local::LocalState,
+                event: &client::Event, actions: &mut Vec<extensions::Action>| {
+                state.apply(event);
+                let mut registry = extensions::Registry::default();
+                let mut ctx = Ctx::new(state,local,&theme,zoom,&client,&mut registry,actions);
+                library.on_event(event,&mut ctx);
+            };
+            let messages = |actions: &[extensions::Action]| -> Vec<String> {
+                actions.iter().filter_map(|a| if let extensions::Action::Toast(s)=a {Some(s.clone())} else {None}).collect()
+            };
+            let reloads = |actions: &[extensions::Action]| actions.iter().filter(|a| matches!(a,extensions::Action::ReloadLocal)).count();
+            let terminal = client::Event::MoveTerminal { snapshot:make_snapshot(ticket.clone(),MovePhase::Completed),result:Ok(report.clone()) };
+            let legacy = client::Event::MoveFinished { app_id:42,result:Ok(report.clone()) };
+
+            // Positive, missing target, replacement target/source, absent or
+            // wrong/duplicate destination copy, result mismatch, newer same-App
+            // job, old login, and logout. Exact identities are all synthetic.
+            for case in 0..=12 {
+                let mut library = Library::default();
+                let mut state = make_state();
+                let mut local = make_local();
+                let mut discovered = discovery();
+                let mut observed_report = report.clone();
+                match case {
+                    1 => { let _ = discovered.pop(); }
+                    2 => { discovered[1].1=Ok(volume("/fixture/t",21)); }
+                    3 => { discovered[0].1=Ok(volume("/fixture/source",11)); }
+                    4 => { local.installations=vec![other.clone()]; }
+                    5 => { local.installations[0].last_updated=Some(2); }
+                    6 => { local.installations.push(dest.clone()); }
+                    7 => { observed_report.to_library="/fixture/stale".into(); }
+                    11 => { local.incomplete_scans.push(dest.library.clone()); }
+                    _ => {}
+                }
+                // Without synthetic injection the real paired inventory proof
+                // must reject a LocalState missing its volume scan snapshot.
+                if case != 12 { library.move_notice_discovery_fixture=Some(discovered); }
+                let mut actions=Vec::new();
+                feed(&mut library,&mut state,&local,
+                    &client::Event::MoveAccepted(make_snapshot(ticket.clone(),MovePhase::Preparing)),&mut actions);
+                feed(&mut library,&mut state,&local,
+                    &client::Event::MoveProgressScoped(make_snapshot(ticket.clone(),MovePhase::Completed)),&mut actions);
+                // Legacy success cannot supply a positive notification even
+                // when a periodic tick happens to report the terminal phase.
+                feed(&mut library,&mut state,&local,&legacy,&mut actions);
+                assert!(messages(&actions).is_empty());
+                assert_eq!(reloads(&actions),1);
+                actions.clear();
+                if case == 8 {
+                    let next=MoveTicket::new(10,3,42,10,selection.clone(),&source);
+                    feed(&mut library,&mut state,&local,
+                        &client::Event::MoveAccepted(make_snapshot(next,MovePhase::Preparing)),&mut actions);
+                } else if case == 9 {
+                    state.launch_epoch=4;
+                } else if case == 10 {
+                    state.phase=client::state::Phase::LoggedOut;
+                }
+                let settled = client::Event::MoveTerminal { snapshot:make_snapshot(ticket.clone(),MovePhase::Completed),
+                    result:Ok(observed_report) };
+                feed(&mut library,&mut state,&local,&settled,&mut actions);
+                feed(&mut library,&mut state,&local,&legacy,&mut actions);
+                assert_eq!(reloads(&actions),1,"legacy completion still schedules inventory rescan");
+                let expected = if case == 0 { vec![success.clone()] }
+                    else if case <= 7 || case >= 11 { vec![pending.to_owned()] } else { vec![] };
+                assert_eq!(messages(&actions),expected);
+                // The actual action message is the real feedback toast title.
+                // Paint it via the Steam renderer without applying ReloadLocal.
+                for message in messages(&actions) {
+                    let mut painted = None;
+                    let mut out = egui.run_ui(egui::RawInput { screen_rect:Some(screen),focused:true,..Default::default() },|ui| {
+                        painted=paint_steam_toast(ui.painter(),screen,&SteamToastSpec {
+                            kind:SteamToastKind::SystemFeedback {title:message.clone(),subtitle:String::new()},
+                            elapsed_ms:1000,duration_ms:5000,hide_preview:false,
+                        });
+                    });
+                    crate::test_textures::finish_frame(&egui,&mut out);
+                    assert!(painted.is_some_and(|r| screen.contains_rect(r)));
+                    let mut text=vec![];
+                    for shape in &out.shapes { text_shapes(&shape.shape,&mut text); }
+                    if case == 0 {
+                        assert!(text.iter().any(|s| s.contains("Fixture")));
+                    } else {
+                        assert!(text.iter().all(|s| !s.contains("/fixture/")));
+                    }
+                }
+                actions.clear();
+                feed(&mut library,&mut state,&local,&terminal,&mut actions);
+                feed(&mut library,&mut state,&local,&legacy,&mut actions);
+                assert!(messages(&actions).is_empty(),"duplicate terminal/legacy cannot produce another success");
+                assert_eq!(reloads(&actions),1);
+                if case == 8 {
+                    assert_eq!(state.move_status(42).unwrap().ticket.job(),10);
+                    assert!(state.moving.contains_key(&42));
+                }
+                assert!(state.moving.contains_key(&99),"unrelated job retained");
+            }
+
+            // Cancellation and failure retain the existing legacy localized
+            // reason and exactly one rescan; no scoped successful path notice.
+            for (phase, reason) in [(MovePhase::Cancelled,"Move canceled after copying. The source was kept. Check both libraries before trying again."),
+                (MovePhase::Failed,"No space left on device")] {
+                let mut library=Library::default();
+                let mut state=make_state();
+                let local=make_local();
+                library.move_notice_discovery_fixture=Some(discovery());
+                let mut actions=Vec::new();
+                feed(&mut library,&mut state,&local,&client::Event::MoveAccepted(make_snapshot(ticket.clone(),MovePhase::Preparing)),&mut actions);
+                feed(&mut library,&mut state,&local,&client::Event::MoveTerminal {
+                    snapshot:make_snapshot(ticket.clone(),phase),result:Err(reason.into()) },&mut actions);
+                assert!(messages(&actions).is_empty());
+                feed(&mut library,&mut state,&local,&client::Event::MoveFinished {
+                    app_id:42,result:Err(reason.into()) },&mut actions);
+                let shown=install_storage::failure(reason).unwrap_or_else(||format_generic_io_error(reason));
+                assert_eq!(messages(&actions),vec![shown]);
+                assert_eq!(reloads(&actions),1);
+            }
+            assert!(rx.try_recv().is_err(),"fixture must never send a real command or rescan");
+        }
+    }
+}
+
 static NEXT_BP_COLLECTION_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -4518,6 +4717,10 @@ pub struct Library {
     integrity_cancel_sent: Vec<client::IntegrityVerifyTicket>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     toasted_integrity_verify: BTreeSet<(SteamId, u64, AppId, u64)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    toasted_move_job: BTreeMap<(SteamId, u64, AppId), u64>,
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    move_notice_discovery_fixture: Option<Vec<(PathBuf, Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>)>>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
@@ -4804,6 +5007,8 @@ impl Extension for Library {
                 ticket.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
                     && ctx.state.integrity_verifies.get(&ticket.app_id())
                         .is_some_and(|s| s.ticket == *ticket && s.phase.active()));
+            self.toasted_move_job.retain(|&(owner, epoch, _), _|
+                epoch == ctx.state.launch_epoch && crate::offline_ui::session_owner(ctx.state) == Some(owner));
             self.toasted_integrity_verify.retain(|&(owner, epoch, _, _)|
                 owner == ctx.state.steam_id && epoch == ctx.state.launch_epoch
                     && crate::offline_ui::session_owner(ctx.state) == Some(owner));
@@ -4943,9 +5148,12 @@ impl Extension for Library {
             client::Event::VerifyFinished { app_id, result, qa_request } => self.verify_finished(ctx, *app_id, result, *qa_request),
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::VerifyFinished { app_id, result } => self.verify_finished(ctx, *app_id, result),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::MoveTerminal { snapshot, result } => self.scoped_move_completion_notice(snapshot, result, ctx),
             client::Event::MoveFinished { app_id, result } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { self.invalidate_qa_check(*app_id); self.reports.remove(app_id); }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let name = ctx
                     .state
                     .app_name(*app_id)
@@ -4954,7 +5162,12 @@ impl Extension for Library {
                     .unwrap_or_else(|| app_id.to_string());
                 match result {
                     Ok(rep) => {
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         ctx.toast(t!("{name} moved to {path}", name = name, path = rep.to_library.display()));
+                        // ARM64 legacy completion still re-scans, but carries
+                        // no current ticket or volume/inventory authority.
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let _ = rep;
                         ctx.act(extensions::Action::ReloadLocal);
                     }
                     Err(e) => {
@@ -8005,6 +8218,46 @@ impl Library {
             self.custom_selected = None;
             self.plugin_selected = None;
             self.collections_view = None;
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn scoped_move_completion_notice(&mut self, snapshot: &client::odin_storage::MoveSnapshot,
+        result: &Result<local::manage::MoveReport, String>, ctx: &mut Ctx) {
+        use local::manage::MovePhase;
+        let Ok(report) = result else { return; }; // legacy failures retain their exact reason and rescan
+        let ticket = &snapshot.ticket;
+        let app = ticket.app();
+        let owner = ticket.owner();
+        let epoch = ticket.login_epoch();
+        if snapshot.phase != MovePhase::Completed
+            || crate::offline_ui::session_owner(ctx.state) != Some(owner)
+            || !ticket.matches_session(ctx.state.steam_id, ctx.state.launch_epoch)
+            || ctx.state.move_status(app) != Some(snapshot)
+            || ctx.state.moving.contains_key(&app) { return; }
+        let key = (owner, epoch, app);
+        if self.toasted_move_job.get(&key) == Some(&ticket.job()) { return; }
+
+        #[cfg(test)]
+        let mounts = if let Some(fixture) = &self.move_notice_discovery_fixture {
+            ticket.observed_mounts_with(&ctx.local.libraries, &ctx.local.incomplete_scans, |path|
+                fixture.iter().find(|(root, _)| root.as_path() == path).map(|(_, id)| id.clone())
+                    .unwrap_or(Err(local::odin_storage::StorageError::Unavailable)))
+        } else {
+            ticket.observed_mounts_for_local(ctx.local)
+        };
+        #[cfg(not(test))]
+        let mounts = ticket.observed_mounts_for_local(ctx.local);
+        self.toasted_move_job.insert(key, ticket.job());
+        if mounts.source && mounts.destination && ticket.matches_report(report)
+            && let Some(copy) = ticket.scanned_destination(&ctx.local.installations)
+        {
+            let name = ctx.state.app_name(app).map(String::from).unwrap_or_else(|| copy.name.clone());
+            ctx.toast(t!("{name} moved to {path}", name = name, path = copy.library.display()));
+        } else {
+            // The actor confirmed a historical outcome; inventory or original
+            // mounts may already be different. No location or available-copy claim.
+            ctx.toast(t!("Move status pending. Check both libraries."));
         }
     }
 
