@@ -2160,6 +2160,201 @@ fn gap5_metadata_builds(app: &model::OwnedApp) -> (bool, bool) {
     (os("linux"), windows)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn gap5_option_is_listed(option: &runtime_ui::ToolOption, current: Option<&str>, show_all: bool) -> bool {
+    show_all
+        || option.badge.is_empty()
+        || option.value.as_deref().zip(current)
+            .is_some_and(|(key, saved)| client::runtime_config::tool_name_matches(key, saved))
+}
+
+/// Project already-admitted rows without changing their order, values or witnesses.
+#[cfg(any(target_os = "linux", test))]
+fn gap5_project_tool_labels(choices: Vec<runtime_ui::ToolOption>) -> Vec<(Option<String>, String)> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut counts = HashMap::new();
+    let mut reserved_ordinals = HashSet::new();
+    for choice in &choices {
+        let label = choice.label.trim();
+        *counts.entry(label).or_insert(0usize) += 1;
+        // A registry caption may legitimately start with our marker syntax.
+        // Keep it unchanged and never assign that visible marker to another row.
+        if let Some(ordinal) = label.split_once(" \u{00b7} ").and_then(|(prefix, _)| prefix.parse::<usize>().ok()) {
+            reserved_ordinals.insert(ordinal);
+        }
+    }
+    let mut duplicates: Vec<_> = choices.iter().enumerate()
+        .filter_map(|(idx, option)| (counts[option.label.trim()] > 1).then_some(idx))
+        .collect();
+    // Only assign presentation ordinals in exact-key order, not discovery order.
+    // The original key never becomes visible, and the original rows never move.
+    duplicates.sort_unstable_by(|&a, &b| {
+        choices[a].value.cmp(&choices[b].value).then_with(|| choices[a].label.cmp(&choices[b].label))
+    });
+
+    let mut rows: Vec<_> = choices.into_iter().map(|option| (option.value, option.label)).collect();
+    let mut ordinal = 0;
+    for idx in duplicates {
+        ordinal += 1;
+        while reserved_ordinals.contains(&ordinal) {
+            ordinal += 1;
+        }
+        // Keep the discriminator at the leading edge of the actual wrapped row.
+        let prefix = format!("{ordinal} \u{00b7} ");
+        let visible_name: String = rows[idx].1.trim().chars().take(96 - prefix.chars().count()).collect();
+        rows[idx].1 = prefix + &visible_name;
+    }
+    rows
+}
+
+#[cfg(test)]
+fn gap5_duplicate_label_fixture(long: &str) -> Vec<client::runtime_config::DiscoveredTool> {
+    use client::runtime_config::{CompatToolOrigin, DiscoveredTool};
+    let tool = |name: &str, display: String, origin| DiscoveredTool {
+        name: name.to_owned(), display, origin, arm64: true,
+    };
+    vec![
+        tool("fixture-z", "Same display".into(), CompatToolOrigin::CustomCompatTool),
+        tool("fixture-a", "Same\u{202e} display ".into(), CompatToolOrigin::WineCellar),
+        tool("fixture-long-a", format!("{long}\u{0000} A"), CompatToolOrigin::CustomCompatTool),
+        tool("fixture-long-z", format!("{long} Z"), CompatToolOrigin::WineCellar),
+        tool("fixture-reserved", "1 \u{00b7} Public caption".into(), CompatToolOrigin::CustomCompatTool),
+    ]
+}
+
+#[test]
+fn w53_compat_duplicate_labels_show_all_keeps_keys_and_order() {
+    let long = "ARM64 \u{517c}\u{5bb9}\u{5de5}\u{5177} ".repeat(12);
+    let tools = gap5_duplicate_label_fixture(&long);
+    let projected = |tools: &[client::runtime_config::DiscoveredTool], show_all, native| {
+        let choices: Vec<_> = runtime_ui::tool_choices(native, true, None, tools).into_iter()
+            .filter(|o| gap5_option_is_listed(o, None, show_all)).collect();
+        let before = choices.clone();
+        let rows = gap5_project_tool_labels(choices);
+        assert_eq!(rows.iter().map(|row| &row.0).collect::<Vec<_>>(),
+                   before.iter().map(|option| &option.value).collect::<Vec<_>>());
+        for (idx, (key, label)) in rows.iter().enumerate() {
+            assert!(label.chars().count() <= 96);
+            assert!(!label.contains("fixture-") && !label.contains('\u{202e}') && !label.contains('\0'));
+            if !show_all || key.is_none() || key.as_deref() == Some(client::NATIVE)
+                || key.as_deref() == Some("fixture-reserved")
+            {
+                assert_eq!(label, &before[idx].label);
+            } else {
+                assert_ne!(label, &before[idx].label);
+                assert!(!label.starts_with("1 \u{00b7} "));
+            }
+        }
+        assert_eq!(rows.iter().map(|row| &row.1).collect::<BTreeSet<_>>().len(), rows.len());
+        rows.into_iter().collect::<std::collections::BTreeMap<_, _>>()
+    };
+    // Both metadata-only and installed production paths feed this same
+    // projection. Exercise with and without the installed-style Native row.
+    for native in [false, true] {
+        let full = projected(&tools, true, native);
+        let hidden = projected(&tools, false, native);
+        assert_eq!(full.len(), hidden.len() + 2);
+        let reversed: Vec<_> = tools.iter().cloned().rev().collect();
+        assert_eq!(full, projected(&reversed, true, native));
+    }
+}
+
+#[test]
+fn w53_compat_duplicate_marker_is_painted_in_large_text_and_esc_cancels() {
+    use super::steam_ui::{gap5_geometry::Menu, gap5_picker, primitives::SpDropdownOutcome, settings_paint};
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, FontDefinitions, FontFamily, Key, Modifiers, RawInput, Shape, ViewportId};
+    use std::sync::Arc;
+
+    for word in ["\u{517c}\u{5bb9}\u{5de5}\u{5177}", "Compatibility runtime"] {
+        let long = format!("{word} ").repeat(44);
+        let tools = gap5_duplicate_label_fixture(&long);
+        for native in [false, true] {
+            let rows = gap5_project_tool_labels(runtime_ui::tool_choices(native, true, None, &tools));
+            for (key, label) in rows.iter().filter(|(key, _)| key.as_deref().is_some_and(|k| k.starts_with("fixture-long-"))) {
+                for (scale, ppp, text_pct) in [(1.0, 1.0, 100), (1.5, 1.42, 150)] {
+                    let ctx = egui::Context::default();
+                    let mut fonts = FontDefinitions::default();
+                    fonts.font_data.insert("w53_compat_zh".into(), Arc::new(egui::FontData::from_static(
+                        include_bytes!("steam_ui/sort_font_w52/DroidSansFallback-W52.ttf"),
+                    )));
+                    let family = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
+                    family.push("w53_compat_zh".into());
+                    let fallback = family.clone();
+                    fonts.families.insert(w::font_medium(30.0).family, fallback);
+                    ctx.set_fonts(fonts);
+                    settings_paint::publish_native_text_scale(&ctx, text_pct);
+                    let mut textures = FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 340.0));
+                    let opener = Id::unique(("bp-manage-compat-tool", 42u32));
+                    let sheet = opener.with("duplicate-compat");
+                    let index = rows.iter().position(|(row_key, _)| row_key == key).unwrap();
+                    let labels: Vec<_> = rows.iter().map(|row| row.1.as_str()).chain(["Cancel"]).collect();
+                    let escape = Event::Key {
+                        key: Key::Escape, physical_key: None, pressed: true, repeat: false,
+                        modifiers: Modifiers::NONE,
+                    };
+                    for pass in 0..3 {
+                        let mut raw = RawInput {
+                            time: Some(1.0 + f64::from(pass) / 60.0), screen_rect: Some(screen),
+                            focused: true, events: if pass == 2 { vec![escape.clone()] } else { Vec::new() },
+                            ..Default::default()
+                        };
+                        raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                        let mut outcome = None;
+                        let mut output = ctx.run_ui(raw, |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            outcome = Some(gap5_picker::show_with_title(
+                                ui, &mut focus, screen, sheet, Menu::Proton, &labels, Some(index),
+                                gap5_picker::adaptive_unit(screen, scale), scale, "Choose compatibility tool",
+                            ));
+                        });
+                        textures.finish(&mut output);
+                        if pass == 1 {
+                            assert_eq!(focus.current, Some(sheet.with(index)));
+                            let marker = label.split_once(" \u{00b7} ").unwrap().0;
+                            let shape = output.shapes.iter().find_map(|shape| match &shape.shape {
+                                Shape::Text(text) if text.galley.job.text == *label => Some((shape.clip_rect, text)),
+                                _ => None,
+                            }).expect("selected compatibility row actually painted");
+                            let (clip, text) = shape;
+                            let first = &text.galley.rows[0];
+                            let visible_marker: String = first.glyphs.iter().take(marker.len()).map(|glyph| glyph.chr).collect();
+                            assert_eq!(visible_marker, marker);
+                            let first_row = first.rect().translate(text.pos.to_vec2());
+                            assert!(clip.expand(0.01).contains(first_row.min));
+                            let last = &first.glyphs[marker.len() - 1];
+                            assert!(first_row.min.x + last.pos.x + last.advance_width <= clip.right() + 0.01);
+                        }
+                        assert!(matches!(outcome, Some(SpDropdownOutcome::Open)) == (pass < 2));
+                        if pass == 2 {
+                            assert!(matches!(outcome, Some(SpDropdownOutcome::Cancelled)));
+                        }
+                    }
+                    // The production B handler restores the exact per-app opener
+                    // and retires the sheet without invoking the save path.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mut manage = ManageState::default();
+                        manage.gap5_tools = Some(Gap5Tools {
+                            owner: 7, id: 42, path: native.then(|| PathBuf::from("fixture/game")),
+                            current: key.clone(), properties_generation: 1, options: rows.clone(),
+                            registrations: Vec::new(), catalog: Gap5Catalog::default(), armed: true,
+                            initial_index: index,
+                        });
+                        assert!(manage.cancel_inline_confirm(&mut focus));
+                        assert_eq!(focus.current, Some(opener));
+                        assert!(manage.gap5_tools.is_none());
+                        assert!(!manage.cancel_inline_confirm(&mut focus));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
@@ -2180,8 +2375,7 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
     let mut visible_registrations = Vec::new();
     let choices: Vec<_> = choices.into_iter().filter(|opt| {
         let key = opt.value.as_deref();
-        let listed = show_all || opt.badge.is_empty()
-            || key.zip(current.as_deref()).is_some_and(|(a, b)| client::runtime_config::tool_name_matches(a, b));
+        let listed = gap5_option_is_listed(opt, current.as_deref(), show_all);
         if !listed || (key == Some(client::DEFAULT_PROTON) && default.is_none()) { return false; }
         if requires_compat_tool_registration(key) {
             let Some(registration) = compat_tool_registration(registrations, key) else { return false };
@@ -2190,7 +2384,7 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
         true
     }).collect();
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
-    let options = choices.into_iter().map(|opt| (opt.value, opt.label)).collect();
+    let options = gap5_project_tool_labels(choices);
     let missing_runtime_entries = client::runtime_config::missing_properties_compat_runtime_entries(
         visible_registrations.iter().chain(default.iter())
             .filter_map(|registration| registration.dependency_app_ids()[1]),
