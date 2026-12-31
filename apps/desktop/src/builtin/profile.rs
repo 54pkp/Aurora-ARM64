@@ -196,6 +196,9 @@ pub struct Profile {
     review_page: u32,
     lists_requested: HashSet<(SteamId, Section, u32)>,
     review_retry: Option<ProfileReviewRetry>,
+    // Only this route owns the strong token; State and workers use weak receipts.
+    review_retry_ticket: Option<(std::sync::Arc<()>, client::ProfileReviewRequest)>,
+    review_retry_painted: bool,
     review_retry_input_epoch: u64,
     /// The card collection shown: game and foil set.
     cards: (model::AppId, bool),
@@ -247,17 +250,34 @@ impl Profile {
         self.review_retry
     }
 
+    fn drop_review_retry_ticket(&mut self) {
+        if self.review_retry_ticket.take().is_some() && let Some(retry) = self.review_retry {
+            self.lists_requested.remove(&(retry.scope.2, Section::Reviews, retry.scope.3));
+        }
+    }
+
     fn retire_review_retry(&mut self) {
+        self.drop_review_retry_ticket();
         self.review_retry = None;
         self.review_retry_input_epoch = self.review_retry_input_epoch.wrapping_add(1);
     }
 
     fn interrupt_review_retry(&mut self) {
+        self.drop_review_retry_ticket();
         if let Some(retry) = &mut self.review_retry {
             retry.interrupted = true;
         }
         // A press from the previous connection cannot activate a new Retry.
         self.review_retry_input_epoch = self.review_retry_input_epoch.wrapping_add(1);
+    }
+
+    fn start_review_retry(&mut self, ctx: &Ctx, scope: ReviewRetryScope) {
+        let Some((owner, request)) = ctx.state.begin_profile_review_retry(scope.2, scope.3) else { return; };
+        if request.scope() != scope || !self.lists_requested.insert((scope.2, Section::Reviews, scope.3)) { return; }
+        self.review_retry = Some(ProfileReviewRetry { scope, interrupted: false });
+        self.review_retry_ticket = Some((owner, request.clone()));
+        self.review_retry_input_epoch = self.review_retry_input_epoch.wrapping_add(1);
+        ctx.send(Command::LoadProfileReviewsScoped { request });
     }
 
     fn bind_surface(&mut self, surface: ProfileSurface) -> bool {
@@ -451,6 +471,9 @@ impl Extension for Profile {
         }
         match event {
             client::Event::LaunchEpoch { owner, epoch } if *owner == ctx.state.steam_id && *epoch == ctx.state.launch_epoch => {
+                if self.review_retry.is_some_and(|retry| retry.scope.0 != *owner || retry.scope.1 != *epoch) {
+                    self.retire_review_retry();
+                }
                 self.cards_requested.retain(|(viewer, login, ..)| viewer == owner && login == epoch);
                 self.badges_requested.retain(|(viewer, login, _)| viewer == owner && login == epoch);
             }
@@ -471,7 +494,21 @@ impl Extension for Profile {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
             client::Event::Showcases { steam_id, .. } => { self.showcase_requested.remove(steam_id); }
-            client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
+            client::Event::Reviews { steam_id, page, .. } => {
+                let scoped = self.review_retry_ticket.as_ref().is_some_and(|(_, request)| {
+                    let (_, _, subject, p) = request.scope();
+                    subject == *steam_id && p == *page
+                });
+                if !scoped { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
+            }
+            client::Event::ProfileReviewsScoped { request, .. } => {
+                if self.review_retry_ticket.as_ref().is_some_and(|(_, current)| current.same_request(request))
+                    && ctx.state.scoped_profile_review_for(request).is_some()
+                {
+                    let (_, _, subject, page) = request.scope();
+                    self.lists_requested.remove(&(subject, Section::Reviews, page));
+                }
+            }
             client::Event::Connecting | client::Event::LoginCancelled
             | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.retire_alias_menu(),
             _ => {}
@@ -493,6 +530,16 @@ impl Extension for Profile {
                 }
                 Err(e) => ctx.toast(t!("Couldn't post the comment: {error}", error = i18n::tr_dyn(e))),
             }
+        }
+    }
+
+    fn tick(&mut self, _ctx: &mut Ctx) {
+        // Registry tick runs after paint, including while hidden in the
+        // tray. Leaving this list drops its request without a new fetch.
+        if !std::mem::take(&mut self.review_retry_painted)
+            && self.review_retry_ticket.is_some()
+        {
+            self.interrupt_review_retry();
         }
     }
 
@@ -606,6 +653,11 @@ impl Extension for Profile {
         let section_access = self.access_for_section(access, online, remote_ready);
         if section_access != ProfileContentAccess::Open {
             self.retire_badge_return();
+            if self.section == Section::Reviews && self.review_retry.is_some_and(|retry| !retry.interrupted) {
+                // Covered or unconfirmed content cannot retain a live retry.
+                // Reconnect still needs a new explicit Retry, not auto replay.
+                self.interrupt_review_retry();
+            }
             let new_restricted_route = changed || self.restricted_section != Some(self.section);
             self.restricted_section = Some(self.section);
             ui.push_id(("profile-restricted", self.surface_generation, self.section), |ui| {

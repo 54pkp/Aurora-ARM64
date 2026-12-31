@@ -298,6 +298,12 @@ pub struct State {
     pub badges: crate::read_cache::ReadCache<SteamId, Result<model::Badges, String>, 64>,
     /// Profile reviews by (profile, page).
     pub reviews: crate::read_cache::ReadCache<(SteamId, u32), Result<model::UserReviews, String>, 64>,
+    // Retired is false for a new State/connection; clones share revocation.
+    profile_review_connection: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // A fresh authentication requires its own admitted numeric epoch.
+    profile_review_login: Option<(SteamId, u64)>,
+    scoped_profile_reviews: crate::read_cache::ReadCache<usize,
+        (crate::ProfileReviewRequest, Result<model::UserReviews, String>), 16>,
     /// Reviews of games by filter (summary and pages loaded so far).
     pub app_reviews: crate::read_cache::ReadCache<(AppId, model::ReviewFilter), Result<model::AppReviews, String>, 64>,
     /// Claimable scoped receipts; intentionally not part of the unscoped review cache.
@@ -1214,6 +1220,39 @@ impl State {
             && self.launch_outcome.as_ref() == Some(outcome)
     }
 
+    /// Issue the weak receipt identity for an explicit live profile retry.
+    /// Construction is local and performs no request.
+    pub fn begin_profile_review_retry(&self, subject: SteamId, page: u32)
+        -> Option<(std::sync::Arc<()>, crate::ProfileReviewRequest)>
+    {
+        let owner = std::sync::Arc::new(());
+        let request = crate::ProfileReviewRequest { viewer: self.steam_id, login: self.launch_epoch,
+            subject, page, connection: std::sync::Arc::downgrade(&self.profile_review_connection),
+            request: std::sync::Arc::downgrade(&owner) };
+        self.profile_review_request_current(&request).then_some((owner, request))
+    }
+
+    pub fn profile_review_request_current(&self, request: &crate::ProfileReviewRequest) -> bool {
+        self.phase == Phase::LoggedIn && self.account != "demo"
+            && self.profile_review_login == Some((self.steam_id, self.launch_epoch))
+            && request.current(self.steam_id, self.launch_epoch, self.online())
+            && request.connection.ptr_eq(&std::sync::Arc::downgrade(&self.profile_review_connection))
+    }
+
+    pub fn scoped_profile_review_for(&self, request: &crate::ProfileReviewRequest)
+        -> Option<&Result<model::UserReviews, String>>
+    {
+        if !self.profile_review_request_current(request) { return None; }
+        let (receipt, result) = self.scoped_profile_reviews.get(&(request.request.as_ptr() as usize))?;
+        receipt.same_request(request).then_some(result)
+    }
+
+    fn retire_profile_review_receipts(&mut self) {
+        self.profile_review_connection.store(true, std::sync::atomic::Ordering::Release);
+        self.profile_review_connection = Default::default();
+        self.scoped_profile_reviews.clear();
+    }
+
     /// Respond only to the owner of an exact live request, not another
     /// cursor, language, filter, page visit, or signed-in viewer.
     pub fn scoped_app_reviews_for(&self, request: &std::sync::Arc<()>)
@@ -1502,6 +1541,22 @@ impl State {
     }
 
     fn apply_projected(&mut self, e: &Event) {
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+        {
+            self.profile_review_login = None;
+        }
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(e, Event::Link(link) if *link != crate::Link::Online)
+            || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
+        {
+            self.retire_profile_review_receipts();
+        } else if !self.scoped_profile_reviews.is_empty() {
+            // A cancelled view cannot read its weak receipt even before
+            // the next event; that event also drops its bounded cache data.
+            self.scoped_profile_reviews.retain(|_, (ticket, _)| ticket.live());
+        }
         // A same-account authentication invalidates its old reads immediately,
         // even before the actor publishes the new numeric LaunchEpoch. A
         // transport coming back Online alone does not re-arm the old epoch.
@@ -1768,6 +1823,16 @@ impl State {
             }
             Event::Reviews { steam_id, page, result } => {
                 self.reviews.insert((*steam_id, *page), result.clone());
+            }
+            Event::ProfileReviewsScoped { request, result } => {
+                if self.profile_review_request_current(request) {
+                    let key = request.request.as_ptr() as usize;
+                    // A single request has one terminal receipt; duplicates
+                    // cannot replace it, and never populate reviews.
+                    if !self.scoped_profile_reviews.contains_key(&key) {
+                        self.scoped_profile_reviews.insert(key, (request.clone(), result.clone()));
+                    }
+                }
             }
             // Scoped pages belong only to their request, never to the shared
             // snapshot. A weak key must not keep a cancelled request alive.
@@ -2698,6 +2763,7 @@ impl State {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
+                    self.profile_review_login = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
                     self.retire_recent_players_reads();
                     if *owner != 0 && self.account != "demo" && *epoch > self.recent_players_epoch_floor {
@@ -8498,6 +8564,84 @@ mod m27b_direct_history_tests {
         ui.apply(&event(next,&[(1,0,12,"stale")],false));
         assert!(ui.older_friend_history(12,(17,1)).is_none());
         assert!(ui.chats.get(&12).is_none());assert_eq!(ui.unread.get(&12),None);
+    }
+}
+
+#[cfg(test)]
+mod m35c_profile_review_retry_tests {
+    use crate::{Event, Link, State};
+
+    fn total(state: &State, request: &crate::ProfileReviewRequest) -> Option<u32> {
+        state.scoped_profile_review_for(request).and_then(|result| result.as_ref().ok()).map(|r| r.total)
+    }
+
+    #[test]
+    fn explicit_profile_review_receipts_are_exact_one_shot_and_retire() {
+        let mut state = State::default();
+        let viewer = 7;
+        let subject = 9;
+        let login = 8;
+        let page = 2;
+        state.apply(&Event::LoggedIn { steam_id: viewer, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        assert!(state.begin_profile_review_retry(subject, page).is_none());
+        state.apply(&Event::LaunchEpoch { owner: viewer, epoch: login });
+        let success = |request: &crate::ProfileReviewRequest, total| Event::ProfileReviewsScoped {
+            request: request.clone(), result: Ok(model::UserReviews { total, items: vec![] }),
+        };
+        // Legacy sidebar stays compatible and is never a scoped receipt.
+        state.apply(&Event::Reviews { steam_id: subject, page,
+            result: Ok(model::UserReviews { total: 10, items: vec![] }) });
+        let (old_owner, old) = state.begin_profile_review_retry(subject, page).unwrap();
+        let (_new_owner, new) = state.begin_profile_review_retry(subject, page).unwrap();
+        assert_eq!(old.scope(), new.scope());
+        assert!(!old.same_request(&new));
+        drop(old_owner);
+        state.apply(&success(&old, 11));
+        assert!(state.scoped_profile_review_for(&old).is_none());
+        assert!(state.scoped_profile_review_for(&new).is_none());
+        state.apply(&success(&new, 12));
+        state.apply(&success(&old, 13));
+        state.apply(&success(&new, 14)); // duplicate terminal cannot replace 12
+        assert_eq!(total(&state, &new), Some(12));
+        assert_eq!(state.reviews.get(&(subject, page)).unwrap().as_ref().unwrap().total, 10);
+        let (_other_owner, other) = state.begin_profile_review_retry(subject + 1, page + 1).unwrap();
+        state.apply(&success(&other, 15));
+        assert_eq!(total(&state, &new), Some(12));
+        assert_eq!(total(&state, &other), Some(15));
+
+        // Even if the view keeps both strong handles or a State clone
+        // alive during transport loss, their connection is revoked.
+        let _old_state = state.clone();
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        assert!(state.scoped_profile_reviews.is_empty());
+        assert!(!new.live());
+        assert!(state.begin_profile_review_retry(subject, page).is_none());
+        state.apply(&success(&new, 16));
+        state.apply(&Event::Link(Link::Online));
+        let (fresh_owner, fresh) = state.begin_profile_review_retry(subject, page).unwrap();
+        assert_eq!(fresh.scope(), new.scope());
+        state.apply(&success(&new, 17));
+        assert!(state.scoped_profile_review_for(&fresh).is_none());
+        state.apply(&success(&fresh, 18));
+        assert_eq!(total(&state, &fresh), Some(18));
+        drop(fresh_owner);
+        state.apply(&success(&fresh, 19));
+        assert!(state.scoped_profile_review_for(&fresh).is_none());
+        assert!(state.scoped_profile_reviews.is_empty());
+
+        let (_pending_owner, pending) = state.begin_profile_review_retry(subject, page).unwrap();
+        state.apply(&Event::LoggedIn { steam_id: viewer, account: "fixture".into() });
+        assert!(!pending.live());
+        assert!(state.begin_profile_review_retry(subject, page).is_none(), "old numeric login not rearmed");
+        state.apply(&Event::LaunchEpoch { owner: viewer, epoch: login + 1 });
+        let (_new_login_owner, new_login) = state.begin_profile_review_retry(subject, page).unwrap();
+        state.apply(&success(&pending, 20));
+        assert!(state.scoped_profile_review_for(&new_login).is_none());
+        state.apply(&Event::LoggedIn { steam_id: viewer + 1, account: "other fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: viewer + 1, epoch: login + 2 });
+        state.apply(&success(&new_login, 21));
+        assert!(state.scoped_profile_reviews.is_empty());
     }
 }
 

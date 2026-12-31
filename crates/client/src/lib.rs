@@ -1832,6 +1832,40 @@ impl MoveAdmissionRegistry {
     }
 }
 
+/// One explicit profile-review retry. The UI owns the sole strong request
+/// handle; the authenticated State owns a revocable connection witness.
+/// Neither the worker nor a receipt can keep a retired request alive.
+#[derive(Clone, Debug)]
+pub struct ProfileReviewRequest {
+    viewer: SteamId,
+    login: u64,
+    subject: SteamId,
+    page: u32,
+    connection: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    request: std::sync::Weak<()>,
+}
+
+impl ProfileReviewRequest {
+    pub fn scope(&self) -> (SteamId, u64, SteamId, u32) {
+        (self.viewer, self.login, self.subject, self.page)
+    }
+
+    pub fn same_request(&self, other: &Self) -> bool {
+        self.scope() == other.scope() && self.connection.ptr_eq(&other.connection)
+            && self.request.ptr_eq(&other.request)
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.viewer != 0 && self.login != 0 && self.subject != 0 && self.page != 0
+            && self.request.strong_count() != 0 && self.connection.upgrade().is_some_and(|retired|
+                !retired.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn current(&self, viewer: SteamId, login: u64, online: bool) -> bool {
+        online && self.viewer == viewer && self.login == login && self.live()
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -2045,6 +2079,8 @@ pub enum Command {
     LoadBadges { steam_id: SteamId },
     /// A page (1-based) of a profile's reviews.
     LoadReviews { steam_id: SteamId, page: u32 },
+    /// Explicit current-profile Retry; never publishes into the legacy sidebar cache.
+    LoadProfileReviewsScoped { request: ProfileReviewRequest },
     /// A game's reviews (Steam language name or "all"). `cursor`: the next
     /// page after the ones loaded (`AppReviews::cursor`); `None` for the first.
     LoadAppReviews { app_id: AppId, language: String, cursor: Option<String>, filter: model::ReviewFilter },
@@ -2638,6 +2674,8 @@ impl std::fmt::Debug for Command {
             Command::DeleteComment { steam_id, comment_id } => f.debug_struct("DeleteComment").field("steam_id", steam_id).field("comment_id", comment_id).finish(),
             Command::LoadBadges { steam_id } => f.debug_struct("LoadBadges").field("steam_id", steam_id).finish(),
             Command::LoadReviews { steam_id, page } => f.debug_struct("LoadReviews").field("steam_id", steam_id).field("page", page).finish(),
+            Command::LoadProfileReviewsScoped { request } => f.debug_struct("LoadProfileReviewsScoped")
+                .field("scope", &request.scope()).finish_non_exhaustive(),
             Command::LoadAppReviews { app_id, language, cursor, filter } => {
                 f.debug_struct("LoadAppReviews").field("app_id", app_id).field("language", language).field("cursor", cursor).field("filter", filter).finish()
             }
@@ -3550,6 +3588,8 @@ pub enum Event {
     Blocked { steam_id: SteamId, result: Result<bool, String> },
     Badges { steam_id: SteamId, result: Result<model::Badges, String> },
     Reviews { steam_id: SteamId, page: u32, result: Result<model::UserReviews, String> },
+    /// Claimable only by the exact living explicit retry, not a sidebar page.
+    ProfileReviewsScoped { request: ProfileReviewRequest, result: Result<model::UserReviews, String> },
     /// A page of a game's reviews (`more`: added after the loaded ones).
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
     /// Does not update the shared, unscoped Store cache.

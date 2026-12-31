@@ -1451,6 +1451,35 @@ pub struct TransactionReview {
     pub default: Decision,
 }
 
+fn profile_review_receipt(request: crate::ProfileReviewRequest,
+    result: Result<model::UserReviews, String>) -> Option<Event> {
+    request.live().then_some(Event::ProfileReviewsScoped { request, result })
+}
+
+#[cfg(test)]
+#[test]
+fn m35c_profile_review_worker_emits_only_live_scoped_receipts() {
+    let owner = 7;
+    let epoch = 8;
+    let mut state = crate::State::default();
+    state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner, epoch });
+    state.apply(&Event::Link(Link::Online));
+    let (hold, request) = state.begin_profile_review_retry(9, 2).unwrap();
+    assert!(request.current(owner, epoch, true));
+    assert!(!request.current(owner + 1, epoch, true));
+    assert!(!request.current(owner, epoch + 1, true));
+    assert!(!request.current(owner, epoch, false));
+    assert!(matches!(profile_review_receipt(request.clone(), Err("fixture".into())),
+        Some(Event::ProfileReviewsScoped { request: returned, .. }) if returned.same_request(&request)));
+    drop(hold);
+    assert!(profile_review_receipt(request, Err("retired".into())).is_none());
+    let (_hold, disconnected) = state.begin_profile_review_retry(9, 2).unwrap();
+    state.apply(&Event::Link(Link::Offline));
+    state.apply(&Event::Link(Link::Online));
+    assert!(profile_review_receipt(disconnected, Err("late old transport".into())).is_none());
+}
+
 enum ReviewRequest {
     Open { kind: TransactionKind, owner: SteamId, currency: Option<i32>, ticket: std::sync::Arc<()>,
            reply: tokio::sync::oneshot::Sender<TransactionReview> },
@@ -14417,6 +14446,17 @@ async fn online(
                     let result = crate::social::reviews(web.as_deref().ok(), steam_id, page).await;
                     sink(Event::Reviews { steam_id, page, result });
                 }),
+                Some(Command::LoadProfileReviewsScoped { request }) => {
+                    if !request.current(st.me, st.launch_epoch, st.link == Link::Online) { continue; }
+                    // Same existing read path and web permission behavior. A
+                    // delayed worker never emits an unscoped Reviews event.
+                    let (_, _, steam_id, page) = request.scope();
+                    st.with_web(sink, move |web, sink| async move {
+                        if !request.live() { return; }
+                        let result = crate::social::reviews(web.as_deref().ok(), steam_id, page).await;
+                        if let Some(receipt) = profile_review_receipt(request, result) { sink(receipt); }
+                    });
+                }
                 Some(Command::LoadGroups { steam_id }) => st.with_web(sink, move |web, sink| async move {
                     let result = crate::social::groups(web.as_deref().ok(), steam_id).await;
                     sink(Event::Groups { steam_id, result });
