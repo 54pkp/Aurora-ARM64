@@ -24214,6 +24214,54 @@ struct Re5DownloadMenu {
     last_seen: u64,
 }
 
+// A physical Back is handled before Downloads builds its rows. Retain only the
+// Back actually shown by that menu, never a replacement ticket found afterward.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
+struct Re5HeldMenuBack {
+    identity: Id,
+    target: Id,
+    opened: u64,
+    visit: u64,
+    ticket: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Re5HeldMenuBack {
+    fn capture(identity: Id, menu: Re5DownloadMenu, visit: u64, row: &Re5DownloadRow) -> Option<Self> {
+        use client::download::held::Action;
+        let mut tickets = row.options.iter().filter_map(|(action, _)| match *action {
+            Re5DownloadAction::Held(ticket, Action::Back) => Some(ticket),
+            _ => None,
+        });
+        let ticket = tickets.next()?;
+        (tickets.next().is_none() && row.key == menu.target)
+            .then_some(Self { identity, target: row.key, opened: menu.opened, visit, ticket })
+    }
+
+    fn take(ctx: &egui::Context, menu_key: Id, frame: u64) -> Option<Self> {
+        if ctx.current_pass_index() != 0 { return None; }
+        let key = menu_key.with("held-dismissed-back");
+        ctx.data_mut(|d| {
+            let pending = d.get_temp::<(u64, Self)>(key);
+            d.remove::<(u64, Self)>(key);
+            pending
+        }).filter(|(at, _)| frame.checked_sub(*at).is_some_and(|age| age <= 1))
+            .map(|(_, pending)| pending)
+    }
+
+    fn command<'a>(
+        self, identity: Id, rows: impl IntoIterator<Item = &'a Re5DownloadRow>,
+        visit: u64, current_visit: u64,
+    ) -> Option<client::Command> {
+        if self.identity != identity || self.visit != visit { return None; }
+        let mut rows = rows.into_iter().filter(|row| row.key == self.target);
+        let row = rows.next()?;
+        if rows.next().is_some() { return None; }
+        re5_held_menu_command(Some(row), self.ticket, client::download::held::Action::Back, visit, current_visit)
+    }
+}
+
 // Every ordinary download menu, including the current hero, retains exactly
 // the identity and commands offered on its opening frame. A pending hero can
 // keep its row key across queue reordering and active jobs across pause.
@@ -24277,6 +24325,18 @@ pub(super) fn close_download_options_on_back(bp: &mut BigPicture, ctx: &egui::Co
     let frame = ctx.cumulative_frame_nr();
     let Some(menu) = ctx.data_mut(|d| {
         let open = d.get_temp::<Re5DownloadMenu>(key);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let shown = key.with("held-shown-back");
+            let back = d.get_temp::<Re5HeldMenuBack>(shown);
+            d.remove::<Re5HeldMenuBack>(shown);
+            if let Some(back) = back.filter(|back| open.is_some_and(|menu|
+                frame.saturating_sub(menu.last_seen) <= 1
+                    && back.target == menu.target && back.opened == menu.opened))
+            {
+                d.insert_temp(key.with("held-dismissed-back"), (frame, back));
+            }
+        }
         let lease_key = key.with("lower-row-lease");
         let lease = d.get_temp::<Re5LowerMenuLease>(lease_key);
         d.remove::<Re5LowerMenuLease>(lease_key);
@@ -25495,9 +25555,9 @@ fn re5_download_menu_ui(
     let frame = ui.ctx().cumulative_frame_nr();
     let input_pass = ui.ctx().current_pass_index() == 0;
     let fresh = menu.opened == frame;
-    let mut outcome = if !ui.is_enabled()
-        || (!fresh && (menu_key || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))))
-    {
+    let dismissed = ui.is_enabled() && !fresh
+        && (menu_key || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)));
+    let mut outcome = if !ui.is_enabled() || dismissed {
         Re5DownloadMenuOutcome::Close
     } else {
         Re5DownloadMenuOutcome::Open
@@ -25607,6 +25667,11 @@ fn re5_download_menu_ui(
             && (clip, start, height, visible) == (options_clip, first, h, shown));
     if ordinary && input_pass { ui.data_mut(|d| d.insert_temp(geometry_key, geometry)); }
     let mut choice = None;
+    if dismissed && input_pass && has_explicit_back {
+        let mut backs = items.iter().map(|(action, _)| *action).filter(|&action| is_back_action(action));
+        let back = backs.next().flatten();
+        if backs.next().is_none() { choice = back; }
+    }
     for (i, (action, label)) in items.iter().copied().enumerate() {
         let id = row.key.with(("options", i, menu.opened));
         // Keep logical neighbours registered for D-pad navigation. Only the
@@ -26153,6 +26218,11 @@ fn steam_downloads(
     let menu_key = Id::unique(("bp-re5-download-options", owner, bp.in_game()));
     let mut menu = ui.ctx().data(|d| d.get_temp::<Re5DownloadMenu>(menu_key))
         .filter(|m| ui.is_enabled() && frame.saturating_sub(m.last_seen) <= 1);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let physical_back = Re5HeldMenuBack::take(ui.ctx(), menu_key, frame).filter(|_| menu.is_none());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let browse = ui.is_enabled() && menu.is_none() && physical_back.is_none();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let browse = ui.is_enabled() && menu.is_none();
     // Freeze the exact current page/owner/worker/queue together. A change
     // between pointer down and up retires the contact, even for the same AppID.
@@ -26810,7 +26880,7 @@ fn steam_downloads(
             }
         }
     }
-    if browse && menu.is_none() && ui.ctx().current_pass_index() == 0 {
+    if ui.is_enabled() && menu.is_none() && ui.ctx().current_pass_index() == 0 {
         let return_key = menu_key.with("lower-row-return");
         let pending = ui.data_mut(|d| {
             let pending = d.get_temp::<(u64, Re5LowerMenuLease)>(return_key);
@@ -26863,6 +26933,13 @@ fn steam_downloads(
         with_library(f.app, f.actions, |lib, cx| lib.download_scan_wait(cx.state, std::time::SystemTime::now())).flatten()
     });
     let mut menu_row = hero_row.as_ref().filter(|row| menu.is_some_and(|m| m.target == row.key));
+    // Keep the dismissed row registered for focus restoration without
+    // reopening its menu or allowing other rows to accept this Back frame.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let physical_focus = physical_back.filter(|back| ui.is_enabled()
+        && back.identity == lower_menu_identity && back.visit == visit.id).map(|back| back.target);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let physical_focus: Option<Id> = None;
     let mut preferred = false;
     for (i, rows) in groups.iter().enumerate() {
         // Official `sp.js:14058550`: HIDE `已安排`, `未安排`, and `已完成` completely when empty!
@@ -26938,8 +27015,8 @@ fn steam_downloads(
                 let target=layout.row.intersect(ui.clip_rect());
                 if target.is_positive() {drag_rows.push((id,layout.art.intersect(target),target));}
             }
-            let row_browse = browse && chosen.is_none() && menu.is_none();
-            let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options);
+            let row_browse = (browse || physical_focus == Some(row.key)) && chosen.is_none() && menu.is_none();
+            let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options && browse);
             if row_browse && !preferred && bp.preferred.is_none() {
                 bp.preferred = Some(row.key);
                 preferred = true;
@@ -26947,13 +27024,13 @@ fn steam_downloads(
             if row_browse && bp.focus.current == Some(row.key) && (i == 1 || i == 2) && matches!(row.primary, Some((Re5DownloadAction::Update(0), _))) {
                 reveal_first_update(bp, ui, f, top, hdr, layout.row, row.key);
             }
-            if re5_download_row_opens_options(row, activate, options) {
+            if browse && re5_download_row_opens_options(row, activate, options) {
                 let new = Re5DownloadMenu { target: row.key, opened: frame, last_seen: frame };
                 bp.focus.current = Some(row.key.with(("options", 0usize, frame)));
                 bp.focus.by_pointer = false;
                 menu = Some(new);
                 ui.ctx().request_repaint();
-            } else if activate {
+            } else if browse && activate {
                 chosen = row.primary.as_ref().map(|(action, _)| *action);
             }
             if menu.is_some_and(|m| m.target == row.key) { menu_row = Some(row); }
@@ -26975,6 +27052,8 @@ fn steam_downloads(
             download_queue::select_dragged_transfer(bp, owner, source, &groups[0]);
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut held_menu_back = None;
     if let (Some(row), Some(open)) = (menu_row, menu) {
         // Detail/held review has its own ticket + page checks and deliberate
         // multi-step transitions. All other menus freeze the offered action
@@ -26997,6 +27076,10 @@ fn steam_downloads(
             // index as a new transfer command.
             (Re5DownloadMenuOutcome::Close, None)
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if outcome == Re5DownloadMenuOutcome::Open {
+            held_menu_back = Re5HeldMenuBack::capture(lower_menu_identity, open, visit.id, row);
+        }
         let (next_menu, next_focus, next_action) =
             re5_download_menu_transition(row.key, open, frame, outcome, action);
         if let Some(focus_id) = next_focus {
@@ -27054,7 +27137,15 @@ fn steam_downloads(
             observation.has_warning, observation.paused,
         );
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let input_pass = ui.ctx().current_pass_index() == 0;
     ui.ctx().data_mut(|data| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if input_pass {
+            let shown = menu_key.with("held-shown-back");
+            if let Some(back) = held_menu_back { data.insert_temp(shown, back); }
+            else { data.remove::<Re5HeldMenuBack>(shown); }
+        }
         if let Some(menu) = menu { data.insert_temp(menu_key, menu); }
         else {
             data.remove::<Re5DownloadMenu>(menu_key);
@@ -27088,6 +27179,12 @@ fn steam_downloads(
         browse&&menu.is_none()&&chosen.is_none()){
         // A recovered successor has no action from the old removed row.
         chosen=None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(back) = physical_back.filter(|_| re5_download_commands_ready(bp, ui, f))
+        && let Some(cmd) = back.command(lower_menu_identity, groups.iter().flatten(), visit.id, f.app.state.held.visit())
+    {
+        visit.send(cmd, |cmd| f.app.client.send(cmd));
     }
     if let Some(action) = chosen.filter(|_| re5_download_commands_ready(bp, ui, f)) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -29323,6 +29420,130 @@ mod re5_download_tests {
         assert!(menu.is_none());
         assert_eq!(confirmed_action, Some(Re5DownloadAction::Manage(391540)));
         assert_eq!(removed_action, Some(Re5DownloadAction::Stop(391540, false, false)));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m31w_held_menu_escape_and_physical_back_dispatch_held_back_reset() {
+        use client::download::held::Action;
+        let owner = 7_u64;
+        let visit = 3_u64;
+        let ticket = 101_u64;
+        let key = re5_held_row_key(owner, visit, 99);
+        let identity = Id::new(("fixture-login", owner));
+        let menu_key = Id::unique(("bp-re5-download-options", owner, false));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let back = Re5DownloadAction::Held(ticket, Action::Back);
+        let expected = (Re5DownloadMenuOutcome::Close, Some(back));
+        let ptr = |pressed| egui::Event::PointerButton {
+            pos: pos2(40.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let expect_command = |cmd| {
+            assert!(matches!(cmd, Some(client::Command::HeldDownload {
+                ticket: sent, visit: active_visit, action: Action::Back,
+            }) if sent == ticket && active_visit == visit));
+        };
+
+        // Real popup and controls at each supported UI scale. Back owns the
+        // same frame even if an activation is aimed at the destructive item.
+        for (scale, destructive) in [(1.0, Action::Confirm), (1.42, Action::Remove), (1.5, Action::Enable)] {
+            let mut row = Re5DownloadRow::new(key, Some(17), "Fixture".into(), String::new());
+            row.detail = Some("Synthetic confirmation".into());
+            row.option(back, "Back");
+            row.option(Re5DownloadAction::Held(ticket, destructive), "Destructive option");
+
+            for mode in 0..3 {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let mut opened = None;
+                let mut render = |events, start, a| {
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let opened = *opened.get_or_insert(frame);
+                        let menu = Re5DownloadMenu { target: key, opened, last_seen: frame };
+                        bp.focus.current = Some(key.with(("options", 1usize, opened)));
+                        bp.focus.begin(ui, None, a);
+                        result = Some(re5_download_menu_ui(&mut bp, ui, start, false, scale,
+                            &row, menu, true, re5_download_menu_is_back_action, re5_download_menu_stays_open));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    result.unwrap()
+                };
+                assert_eq!(render(Vec::new(), true, false), (Re5DownloadMenuOutcome::Open, None),
+                    "the opening Start press must not immediately dismiss the popup");
+                let result = match mode {
+                    0 => render(vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: Some(egui::Key::Escape),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }], false, true),
+                    1 => render(Vec::new(), true, true),
+                    _ => {
+                        assert_eq!(render(vec![egui::Event::PointerMoved(pos2(40.0, 40.0)), ptr(true)], false, false),
+                            (Re5DownloadMenuOutcome::Open, None));
+                        render(vec![ptr(false)], false, true)
+                    }
+                };
+                assert_eq!(result, expected);
+                let Some(Re5DownloadAction::Held(sent, action)) = result.1 else { unreachable!() };
+                expect_command(re5_held_menu_command(Some(&row), sent, action, visit, visit));
+            }
+
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.tab = Tab::Downloads;
+            bp.stack.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let menu = Re5DownloadMenu { target: key, opened: frame, last_seen: frame };
+                let shown = Re5HeldMenuBack::capture(identity, menu, visit, &row);
+                ui.data_mut(|d| {
+                    d.insert_temp(menu_key, menu);
+                    if let Some(shown) = shown { d.insert_temp(menu_key.with("held-shown-back"), shown); }
+                });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let consumed = close_download_options_on_back(&mut bp, &ctx, owner);
+            let duplicate = close_download_options_on_back(&mut bp, &ctx, owner);
+            let mut captured = None;
+            let mut replay = None;
+            let mut expired = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                captured = Re5HeldMenuBack::take(ui.ctx(), menu_key, frame);
+                replay = Re5HeldMenuBack::take(ui.ctx(), menu_key, frame);
+                if let Some(back) = captured {
+                    ui.data_mut(|d| d.insert_temp(menu_key.with("held-dismissed-back"), (frame, back)));
+                    expired = Re5HeldMenuBack::take(ui.ctx(), menu_key, frame + 2);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert!(consumed && !duplicate);
+            assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+            assert_eq!(bp.focus.current, Some(key));
+            assert!(replay.is_none() && expired.is_none());
+            let captured = captured.expect("the dismissed popup owns precisely one Back receipt");
+            expect_command(captured.command(identity, [&row], visit, visit));
+            assert!(captured.command(Id::new("changed login"), [&row], visit, visit).is_none());
+            assert!(captured.command(identity, [&row], visit + 1, visit + 1).is_none());
+            assert!(captured.command(identity, [&row], visit, visit + 1).is_none());
+            assert!(captured.command(identity, [&row, &row], visit, visit).is_none());
+            assert!(captured.command(identity, [], visit, visit).is_none());
+            row.options[0].0 = Re5DownloadAction::Held(ticket + 1, Action::Back);
+            assert!(captured.command(identity, [&row], visit, visit).is_none());
+            row.options.clear();
+            assert!(captured.command(identity, [&row], visit, visit).is_none());
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
