@@ -71,6 +71,17 @@ mod imp {
     }
 
     impl Taskbar {
+        /// Offline fixture with no HWND or COM ownership from the first value.
+        #[cfg(test)]
+        pub(crate) fn for_offline_test() -> Self {
+            Self {
+                hwnd: HWND(std::ptr::null_mut()),
+                bar: None,
+                com_inited: false,
+                last: TaskbarState::None,
+            }
+        }
+
         pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
             let hwnd = cc
                 .window_handle()
@@ -122,6 +133,27 @@ mod imp {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn offline_taskbar_has_no_platform_resources() {
+        let assert_inert = |taskbar: &Taskbar| {
+            assert!(taskbar.hwnd.0.is_null());
+            assert!(taskbar.bar.is_none());
+            assert!(!taskbar.com_inited);
+            assert_eq!(taskbar.last, TaskbarState::None);
+        };
+        let first = Taskbar::for_offline_test();
+        let second = Taskbar::for_offline_test();
+        assert_inert(&first);
+        assert_inert(&second);
+        assert!(!std::ptr::eq(&first, &second));
+        // No COM/progress operation can be reached by this destructor: the
+        // exact guards are empty. Do not attempt platform resource creation.
+        drop(first);
+        assert_inert(&second);
+        drop(second);
     }
 
     impl Drop for Taskbar {
@@ -208,6 +240,17 @@ mod imp {
     }
 
     impl Taskbar {
+        /// Offline fixture: no watch/shutdown channel, worker or D-Bus start.
+        #[cfg(test)]
+        pub(crate) fn for_offline_test() -> Self {
+            Self {
+                last: TaskbarState::None,
+                tx: None,
+                shutdown: None,
+                worker: None,
+            }
+        }
+
         pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
             Self::start()
         }
@@ -242,6 +285,26 @@ mod imp {
                 let _ = tx.send(next);
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn offline_taskbar_has_no_platform_resources() {
+        let assert_inert = |taskbar: &Taskbar| {
+            assert_eq!(taskbar.last, TaskbarState::None);
+            assert!(taskbar.tx.is_none());
+            assert!(taskbar.shutdown.is_none());
+            assert!(taskbar.worker.is_none());
+        };
+        let first = Taskbar::for_offline_test();
+        let second = Taskbar::for_offline_test();
+        assert_inert(&first);
+        assert_inert(&second);
+        assert!(!std::ptr::eq(&first, &second));
+        // The normal Drop takes empty options and cannot join a worker.
+        drop(first);
+        assert_inert(&second);
+        drop(second);
     }
 
     impl Drop for Taskbar {
@@ -311,11 +374,30 @@ mod imp {
     pub struct Taskbar;
 
     impl Taskbar {
+        #[cfg(test)]
+        pub(crate) fn for_offline_test() -> Self {
+            Self
+        }
+
         pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
             Self
         }
 
         pub fn update(&mut self, _downloads: &HashMap<AppId, DownloadStatus>) {}
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn offline_taskbar_has_no_platform_resources() {
+        let first = Taskbar::for_offline_test();
+        let second = Taskbar::for_offline_test();
+        assert_eq!(std::mem::size_of_val(&first), 0);
+        assert_eq!(std::mem::size_of_val(&second), 0);
+        assert!(!std::mem::needs_drop::<Taskbar>());
+        // The fallback is a genuine zero-state no-op, not a fabricated
+        // platform handle. As a ZST it need not have a unique address.
+        drop(first);
+        drop(second);
     }
 }
 
