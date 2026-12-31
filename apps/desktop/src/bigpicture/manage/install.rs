@@ -564,34 +564,41 @@ fn w52_install_default_root_never_retargets_after_replacement() {
 }
 
 /// Navigation proof only: the last really painted controller-focused root
-/// and its physical volume. A focus receipt never becomes an install choice.
+/// (main row, including partially clipped rows still scrolling in, or a
+/// read-only continuation line) and its physical volume. A focus receipt never
+/// becomes an install choice.
 #[derive(Clone)]
 struct InstallRowFocus<V> {
     visit: InstallVisit,
     frame: u64,
     batch: Weak<Results>,
     key: Id,
+    row_key: Id,
     root: PathBuf,
     volume: V,
+    read_line: Option<usize>,
     waiting: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InstallFocusStep { Abandon, Keep, Wait, Restore(Id), Recheck }
+enum InstallFocusStep { Abandon, Keep, Wait, Restore(Id), RestoreReadLine(Id, usize), Recheck }
 
 fn install_focus_follow<V>(
     old: &InstallRowFocus<V>, visit: InstallVisit, frame: u64, batch_changed: bool,
-    new_key: Id, current: Option<Id>, refresh: Id, navigated: bool, exact: Option<bool>,
+    new_row_key: Id, current: Option<Id>, refresh: Id, navigated: bool, exact: Option<bool>,
 ) -> InstallFocusStep {
     if old.visit != visit || old.frame.checked_add(1) != Some(frame) || navigated
         || current != Some(if old.waiting { refresh } else { old.key })
     { return InstallFocusStep::Abandon; }
-    if !old.waiting && !batch_changed && new_key == old.key && exact == Some(true) {
+    if !old.waiting && !batch_changed && new_row_key == old.row_key && exact == Some(true) {
         return InstallFocusStep::Keep;
     }
     match exact {
         None => InstallFocusStep::Wait,
-        Some(true) => InstallFocusStep::Restore(new_key),
+        Some(true) => match old.read_line {
+            Some(line) => InstallFocusStep::RestoreReadLine(new_row_key, line),
+            None => InstallFocusStep::Restore(new_row_key),
+        },
         Some(false) => InstallFocusStep::Recheck,
     }
 }
@@ -604,7 +611,7 @@ fn w52_install_focus_restores_only_actual_continuing_volume_not_default_index() 
     let refresh=Id::new("recheck");
     let new=Id::new("same physical drive new probe");
     let mut old=InstallRowFocus{visit,frame:20,batch:Arc::downgrade(&cell),key:before,
-        root:PathBuf::from("/fixture/old"),volume:2u64,waiting:false};
+        row_key:before,root:PathBuf::from("/fixture/old"),volume:2u64,read_line:None,waiting:false};
     let step=|old:&InstallRowFocus<u64>,visit,frame,changed,key,current,moved,exact|
         install_focus_follow(old,visit,frame,changed,key,current,refresh,moved,exact);
     assert_eq!(step(&old,visit,21,false,before,Some(before),false,Some(true)),InstallFocusStep::Keep);
@@ -626,6 +633,22 @@ fn w52_install_focus_restores_only_actual_continuing_volume_not_default_index() 
     assert_eq!(unique_install_root(&entries,&a).map(|(_,v)|*v),Some(2));
     assert_eq!(unique_install_root(&entries,&b).map(|(_,v)|*v),Some(9));
     assert!(unique_install_root(&[(a.clone(),2u64),(a,3)],&entries[1].0).is_none());
+
+    // Read-only continuation line focus follows the same physical-volume proof.
+    let read_id = before.with(("read-line", 1usize));
+    let mut read_old = InstallRowFocus {
+        visit, frame: 30, batch: Arc::downgrade(&cell), key: read_id, row_key: before,
+        root: PathBuf::from("/fixture/old"), volume: 2u64, read_line: Some(1), waiting: false,
+    };
+    assert_eq!(step(&read_old, visit, 31, false, before, Some(read_id), false, Some(true)), InstallFocusStep::Keep);
+    assert_eq!(step(&read_old, visit, 31, true, new, Some(read_id), false, None), InstallFocusStep::Wait);
+    assert_eq!(step(&read_old, visit, 31, true, new, Some(read_id), false, Some(true)), InstallFocusStep::RestoreReadLine(new, 1));
+    assert_eq!(step(&read_old, visit, 31, true, new, Some(read_id), false, Some(false)), InstallFocusStep::Recheck);
+    assert_eq!(step(&read_old, visit, 31, true, new, Some(before), false, Some(true)), InstallFocusStep::Abandon);
+    read_old.waiting = true;
+    read_old.frame = 31;
+    assert_eq!(step(&read_old, visit, 32, false, new, Some(refresh), false, Some(true)), InstallFocusStep::RestoreReadLine(new, 1));
+    assert_eq!(step(&read_old, visit, 32, false, new, Some(refresh), false, Some(false)), InstallFocusStep::Recheck);
 }
 
 #[derive(Default)]
@@ -1016,18 +1039,28 @@ impl InstallReadableProof {
 fn draw_install_readable(
     ui: &Ui, bp: &mut BigPicture, key: Id, left: f32, y: &mut f32, width: f32,
     clip: Rect, title: &str, status: &str, usable: bool, s: f32,
-) -> (Vec<Rect>, bool) {
+    restore_line: Option<usize>,
+) -> (Vec<Rect>, bool, Option<usize>) {
     use super::super::steam_skin::SpPalette;
     let pad = (12.0 * s).min(width * 0.1);
     let galley = install_readable_galley(ui.painter(), title, status, width - 2.0 * pad, s);
     let origin = pos2(left + pad, *y);
     let lines = install_line_bounds(&galley, origin);
+    let restored_line = restore_line
+        .and_then(|want| (!lines.is_empty()).then(|| want.min(lines.len() - 1)));
+    if let Some(target) = restored_line {
+        bp.focus.current = Some(key.with(("read-line", target)));
+    }
+    let mut focused_line = None;
     for (index, &line) in lines.iter().enumerate() {
         let stop = Rect::from_min_max(pos2(left, line.top()), pos2(left + width, line.bottom()));
         let hit = bp.focus.item(ui, key.with(("read-line", index)), stop, clip, Place::Page);
         if hit.focused {
+            focused_line = Some(index);
             bp.focus.ring_around_clipped(stop, 0.0, clip);
-            if !bp.focus.by_pointer && (bp.focus.moved || bp.focus.last_dir.is_some() || hit.activated)
+            if !bp.focus.by_pointer
+                && (bp.focus.moved || bp.focus.last_dir.is_some() || hit.activated
+                    || restored_line == Some(index))
                 && !install_row_fully_visible(stop, clip)
             {
                 ui.scroll_to_rect(stop, None);
@@ -1044,7 +1077,7 @@ fn draw_install_readable(
         p.galley(origin, galley, ink);
     }
     *y += height;
-    (lines, full)
+    (lines, full, focused_line)
 }
 
 fn install_display_status(incomplete: bool, probe: &Probe, estimated: u64,
@@ -1319,6 +1352,7 @@ pub(crate) fn locations(
         ui.ctx().data(|data| data.get_temp(focus_key))
     } else { None };
     let mut focus_transition = None;
+    let mut restore_read_line: Option<(PathBuf, usize)> = None;
     if let Some(old) = focus_proof.as_mut() {
         let next_key = Id::unique(("bp-install-lib",owner,id,first,old.root.as_path()));
         let exact = ready.map(|entries| unique_install_root(entries,&old.root)
@@ -1347,10 +1381,24 @@ pub(crate) fn locations(
                 bp.focus.take_press();
                 bp.focus.moved=true;
                 old.key=key;
+                old.row_key=key;
+                old.read_line=None;
                 old.waiting=false;
                 old.frame=frame;
                 old.batch=Arc::downgrade(&rows);
                 focus_transition=Some(key);
+                ui.ctx().request_repaint();
+            }
+            InstallFocusStep::RestoreReadLine(row_key, line) => {
+                bp.focus.by_pointer=false;
+                bp.focus.take_press();
+                bp.focus.moved=true;
+                old.row_key=row_key;
+                old.waiting=false;
+                old.frame=frame;
+                old.batch=Arc::downgrade(&rows);
+                restore_read_line=Some((old.root.clone(), line));
+                focus_transition=Some(row_key);
                 ui.ctx().request_repaint();
             }
             InstallFocusStep::Recheck => {
@@ -1549,6 +1597,27 @@ pub(crate) fn locations(
                 let presentation = install_readable_presentation(
                     key, &title, &status, row_width, ms, &estimate, long);
                 if selected { current_presentation = Some(presentation); }
+                let mut want_read_line = restore_read_line.as_ref()
+                    .filter(|(root, _)| !missing && root.as_path() == path)
+                    .map(|(_, line)| *line);
+                if want_read_line.is_none()
+                    && let Some(old) = focus_proof.as_ref()
+                    && !missing && !old.waiting && old.root.as_path() == path
+                    && let Some(line) = old.read_line
+                    && bp.focus.current == Some(old.key)
+                    && (!long || presentation.with(("read-line", line)) != old.key)
+                {
+                    want_read_line = Some(line);
+                }
+                if want_read_line.is_some() && !long {
+                    bp.focus.current = Some(key);
+                    bp.focus.by_pointer = false;
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    focus_transition = Some(key);
+                    want_read_line = None;
+                    ui.ctx().request_repaint();
+                }
 
                 let row_h = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
                 let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
@@ -1586,7 +1655,8 @@ pub(crate) fn locations(
                     record_install_location_qa(&hit, key, path, &f.app.local.steam_root, number - 1);
                 }
                 if steam_skin && !visible && hit.focused && !bp.focus.by_pointer
-                    && (bp.focus.last_dir.is_some() || !shown || hit.activated)
+                    && (bp.focus.last_dir.is_some() || !shown || hit.activated
+                        || focus_transition == Some(key))
                 {
                     ui.scroll_to_rect(row_rect, None);
                 }
@@ -1600,16 +1670,19 @@ pub(crate) fn locations(
                 let fully_revealed = install_row_fully_visible(row_rect, clip)
                     && hit.response.as_ref().is_some_and(|r|
                         r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
-                let target_active = !missing && input_active && !ui.ctx().will_discard()
-                    && ui.is_visible() && fully_revealed;
-                // Capture only the real, complete focused row. Hover or a
-                // missing/ambiguous probe cannot become a return target.
-                if target_active && hit.focused && !bp.focus.by_pointer
+                let row_nav_active = !missing && input_active && !ui.ctx().will_discard()
+                    && ui.is_visible();
+                let target_active = row_nav_active && fully_revealed;
+                // Capture the real controller-focused row (including a partially
+                // clipped row still scrolling in) for navigation recovery only.
+                // Hover or a missing/ambiguous probe cannot become a return
+                // target, and selection still requires `target_active`.
+                if row_nav_active && hit.focused && !bp.focus.by_pointer
                     && let Ok((volume,_))=probe
                 {
                     painted_focus=Some(InstallRowFocus {
-                        visit,frame,batch:Arc::downgrade(&rows),key,root:path.to_owned(),
-                        volume:volume.clone(),waiting:false,
+                        visit,frame,batch:Arc::downgrade(&rows),key,row_key:key,
+                        root:path.to_owned(),volume:volume.clone(),read_line:None,waiting:false,
                     });
                 }
                 let previous = previously_revealed.iter().copied().find(|old| old.same_presentation(target));
@@ -1646,8 +1719,30 @@ pub(crate) fn locations(
                 let mut reviewed = selected && !long && install_row_fully_visible(row_rect, clip);
                 *y += row_h + row_gap;
                 if long {
-                    let (lines, unelided) = draw_install_readable(ui, bp, presentation, left, y,
-                        row_width, clip, &title, &status, usable && !awaiting_reselect, ms);
+                    let (lines, unelided, focused_line) = draw_install_readable(
+                        ui, bp, presentation, left, y, row_width, clip,
+                        &title, &status, usable && !awaiting_reselect, ms, want_read_line,
+                    );
+                    if let Some(line_idx) = focused_line {
+                        let line_key = presentation.with(("read-line", line_idx));
+                        if want_read_line.is_some() {
+                            focus_transition = Some(line_key);
+                            ui.ctx().request_repaint();
+                        }
+                        if row_nav_active && !bp.focus.by_pointer
+                            && let Ok((volume, _)) = probe
+                        {
+                            painted_focus = Some(InstallRowFocus {
+                                visit, frame, batch: Arc::downgrade(&rows), key: line_key,
+                                row_key: key, root: path.to_owned(), volume: volume.clone(),
+                                read_line: Some(line_idx), waiting: false,
+                            });
+                        }
+                    } else if want_read_line.is_some() {
+                        bp.focus.current = Some(key);
+                        focus_transition = Some(key);
+                        ui.ctx().request_repaint();
+                    }
                     *y += row_gap;
                     if selected && unelided && input_active && !changed
                         && ui.is_visible() && !ui.ctx().will_discard()
@@ -1709,6 +1804,11 @@ pub(crate) fn locations(
             draw_rows(ui, y);
         }
         drop(draw_rows);
+        if restore_read_line.is_some() && painted_focus.is_none() {
+            bp.focus.current = Some(refresh);
+            focus_transition = Some(refresh);
+            focus_proof = None;
+        }
         if recovery {
             bp.install_plan_cache = None;
             return Location::Settings;
@@ -4241,6 +4341,305 @@ mod tests {
             // 2 drive rows + compact summary strip leave room for modal header, shortcut toggle, and Install/Cancel.
             let used = 2.0 * (row_h + row_gap) + summary_h + row_gap;
             assert!(used <= card_h * 0.42 + 4.0 * ms, "locations section {used} too tall for D01 card {card_h}");
+        }
+    }
+
+    #[test]
+    fn w53_m30w_install_long_name_read_line_and_clipped_row_focus_survive_refresh() {
+        use super::super::super::steam_ui::modals::zoo;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let main = PathBuf::from("/fixture/internal");
+        let long_path = PathBuf::from(format!(
+            "/run/media/fixture/{}/SteamLibrary-LongVolume",
+            "长卷名_long_drive_label_".repeat(8)
+        ));
+        let vol_a = install_media_fixture("/fixture/internal", "/", 1);
+        let vol_b = install_media_fixture(long_path.to_str().unwrap(), long_path.to_str().unwrap(), 2);
+        let vol_b_replaced = install_media_fixture(long_path.to_str().unwrap(), long_path.to_str().unwrap(), 99);
+        let make_probe = |vol: &local::odin_storage::LibraryId, gib: u64| -> Probe {
+            Ok((vol.clone(), Space { available: gib << 30, allocation_unit: 4096 }))
+        };
+
+        let owner = 71u64;
+        let app_id = 42u32;
+        let visit: InstallVisit = (owner, 11, 3, app_id);
+        let refresh = Id::unique(("bp-install-refresh", app_id));
+        let estimate = CurrentInstallEstimate::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 560.0));
+        let mut time = 1.0f64;
+
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let (ms, row_h, row_gap, _) = steam_install_modal_metrics(560.0 * scale.min(1.42), scale);
+            let list_rect = Rect::from_min_size(pos2(24.0, 40.0), vec2(360.0, row_h * 1.45));
+            let mut bp = BigPicture::default();
+            let mut picker = Picker::default();
+            let chosen = PathBuf::new();
+            let probe_a = make_probe(&vol_a, 64);
+            let probe_b_1 = make_probe(&vol_b, 128);
+            let probe_b_2 = make_probe(&vol_b, 127); // free space changed on 8s refresh, same physical volume
+            let probe_b_replaced = make_probe(&vol_b_replaced, 127);
+            picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_1.clone())]).unwrap();
+
+            let mut focus_proof: Option<InstallRowFocus<local::odin_storage::LibraryId>> = None;
+            let mut first_batch_nr = 1u64;
+            let mut frame_nr = 10u64;
+
+            // Helper rendering one real ScrollArea pass using production focus-follow,
+            // zoo_action_row and draw_install_readable.
+            let mut render_frame = |bp: &mut BigPicture,
+                                    picker: &Picker,
+                                    focus_proof: &mut Option<InstallRowFocus<local::odin_storage::LibraryId>>,
+                                    first: u64,
+                                    frame: u64,
+                                    force_focus: Option<Id>,
+                                    scroll_id_salt: &str| -> (Option<Id>, Option<Id>, bool, bool, Option<Id>) {
+                time += 0.016;
+                let rows = picker.rows.clone();
+                let ready = rows.get();
+                let mut painted_focus: Option<InstallRowFocus<local::odin_storage::LibraryId>> = None;
+                let mut focus_transition: Option<Id> = None;
+                let mut restore_read_line: Option<(PathBuf, usize)> = None;
+                let mut scrolled_row_or_line = false;
+                let mut fully_revealed_b = true;
+                let mut observed_pres_b: Option<Id> = None;
+
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    focused: true,
+                    ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    if let Some(id) = force_focus {
+                        bp.focus.current = Some(id);
+                        bp.focus.by_pointer = false;
+                    }
+                    if let Some(old) = focus_proof.as_mut() {
+                        let next_key = Id::unique(("bp-install-lib", owner, app_id, first, old.root.as_path()));
+                        let exact = ready.map(|entries| unique_install_root(entries, &old.root)
+                            .and_then(|(_, probe)| probe.as_ref().ok())
+                            .is_some_and(|(volume, _)| volume == &old.volume));
+                        let step = install_focus_follow(
+                            old, visit, frame, !old.batch.ptr_eq(&Arc::downgrade(&rows)),
+                            next_key, bp.focus.current, refresh,
+                            bp.focus.moved || bp.focus.by_pointer || bp.focus.last_dir.is_some(), exact,
+                        );
+                        match step {
+                            InstallFocusStep::Abandon => *focus_proof = None,
+                            InstallFocusStep::Keep => { old.frame = frame; }
+                            InstallFocusStep::Wait => {
+                                if !old.waiting {
+                                    bp.focus.current = Some(refresh);
+                                    bp.focus.by_pointer = false;
+                                    bp.focus.take_press();
+                                    bp.focus.moved = true;
+                                }
+                                old.waiting = true;
+                                old.frame = frame;
+                                old.batch = Arc::downgrade(&rows);
+                                focus_transition = Some(refresh);
+                            }
+                            InstallFocusStep::Restore(key) => {
+                                bp.focus.current = Some(key);
+                                bp.focus.by_pointer = false;
+                                bp.focus.take_press();
+                                bp.focus.moved = true;
+                                old.key = key;
+                                old.row_key = key;
+                                old.read_line = None;
+                                old.waiting = false;
+                                old.frame = frame;
+                                old.batch = Arc::downgrade(&rows);
+                                focus_transition = Some(key);
+                            }
+                            InstallFocusStep::RestoreReadLine(row_key, line) => {
+                                bp.focus.by_pointer = false;
+                                bp.focus.take_press();
+                                bp.focus.moved = true;
+                                old.row_key = row_key;
+                                old.waiting = false;
+                                old.frame = frame;
+                                old.batch = Arc::downgrade(&rows);
+                                restore_read_line = Some((old.root.clone(), line));
+                                focus_transition = Some(row_key);
+                            }
+                            InstallFocusStep::Recheck => {
+                                bp.focus.current = Some(refresh);
+                                bp.focus.by_pointer = false;
+                                bp.focus.take_press();
+                                bp.focus.moved = true;
+                                *focus_proof = None;
+                                focus_transition = Some(refresh);
+                            }
+                        }
+                    }
+
+                    if let Some(entries) = ready {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+                            ui.set_clip_rect(list_rect);
+                            egui::ScrollArea::vertical()
+                                .id_salt((scroll_id_salt, scale.to_bits()))
+                                .max_height(list_rect.height())
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let clip = ui.clip_rect().intersect(list_rect);
+                                    let row_width = list_rect.width().min(ui.available_width()).max(1.0);
+                                    let mut y = ui.min_rect().top();
+                                    for (idx, (path, probe)) in entries.iter().enumerate() {
+                                        let key = Id::unique(("bp-install-lib", owner, app_id, first, path.as_path()));
+                                        let (usable, status, awaiting_reselect) = install_display_status(false, probe, 0, false, false);
+                                        let title = install_target_title(path, &main, probe, idx + 1);
+                                        let title_font = w::font_medium(16.0 * ms);
+                                        let title_w = install_compact_title_width(ui.painter(), row_width, ms, &status, false);
+                                        let long = paint::text_width(ui.painter(), &title, title_font.clone()) > title_w;
+                                        let presentation = install_readable_presentation(key, &title, &status, row_width, ms, &estimate, long);
+                                        if path == &long_path {
+                                            observed_pres_b = Some(presentation);
+                                        }
+                                        let want_read_line = restore_read_line.as_ref()
+                                            .filter(|(root, _)| root.as_path() == path.as_path())
+                                            .map(|(_, line)| *line);
+                                        let row_rect = Rect::from_min_size(pos2(list_rect.left(), y), vec2(row_width, row_h));
+                                        let visible = install_row_fully_visible(row_rect, clip);
+                                        if path == &long_path {
+                                            fully_revealed_b = visible;
+                                        }
+                                        let fit = install_title_for_width(ui.painter(), &title, title_font, title_w);
+                                        let hit = zoo::zoo_action_row(
+                                            ui, &mut bp.focus, key, row_rect, clip,
+                                            Some(icons::DRIVES), &fit, &status, false, false, ms,
+                                        );
+                                        if !visible && hit.focused && !bp.focus.by_pointer
+                                            && (bp.focus.last_dir.is_some() || focus_transition == Some(key))
+                                        {
+                                            ui.scroll_to_rect(row_rect, None);
+                                            scrolled_row_or_line = true;
+                                        }
+                                        if hit.focused && !bp.focus.by_pointer && let Ok((volume, _)) = probe {
+                                            painted_focus = Some(InstallRowFocus {
+                                                visit, frame, batch: Arc::downgrade(&rows),
+                                                key, row_key: key, root: path.clone(),
+                                                volume: volume.clone(), read_line: None, waiting: false,
+                                            });
+                                        }
+                                        y += row_h + row_gap;
+                                        if long {
+                                            let (lines, _, focused_line) = draw_install_readable(
+                                                ui, bp, presentation, list_rect.left(), &mut y,
+                                                row_width, clip, &title, &status,
+                                                usable && !awaiting_reselect, ms, want_read_line,
+                                            );
+                                            if let Some(line_idx) = focused_line {
+                                                let line_key = presentation.with(("read-line", line_idx));
+                                                if want_read_line.is_some() {
+                                                    focus_transition = Some(line_key);
+                                                    if lines.get(line_idx).is_some_and(|r| !install_row_fully_visible(*r, clip)) {
+                                                        scrolled_row_or_line = true;
+                                                    }
+                                                }
+                                                if !bp.focus.by_pointer && let Ok((volume, _)) = probe {
+                                                    painted_focus = Some(InstallRowFocus {
+                                                        visit, frame, batch: Arc::downgrade(&rows),
+                                                        key: line_key, row_key: key, root: path.clone(),
+                                                        volume: volume.clone(), read_line: Some(line_idx), waiting: false,
+                                                    });
+                                                }
+                                            }
+                                            y += row_gap;
+                                        }
+                                    }
+                                    ui.set_min_height((y - ui.min_rect().top()).max(0.0));
+                                });
+                        });
+                    }
+                    bp.focus.end(&[focus_transition.unwrap_or(refresh)], refresh);
+                });
+                textures.finish(&mut out);
+
+                *focus_proof = painted_focus
+                    .filter(|v| bp.focus.current == Some(v.key))
+                    .or_else(|| focus_proof.clone().filter(|v| bp.focus.current == Some(if v.waiting { refresh } else { v.key })));
+                (bp.focus.current, focus_transition, scrolled_row_or_line, fully_revealed_b, observed_pres_b)
+            };
+
+            // 1) Long-name read-line focus survives pending -> settled picker.rows refresh when volume is unchanged.
+            let (_, _, _, _, pres_b_1) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, None, "read-line-case");
+            let read_line_1 = pres_b_1.expect("long drive presentation in batch 1").with(("read-line", 1usize));
+
+            frame_nr += 1;
+            let (cur, _, _, _, _) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, Some(read_line_1), "read-line-case");
+            assert_eq!(cur, Some(read_line_1));
+            assert_eq!(focus_proof.as_ref().and_then(|p| p.read_line), Some(1));
+
+            // 8s refresh starts: picker.rows replaced with pending empty cell.
+            picker.rows = Arc::new(Results::new());
+            frame_nr += 1;
+            let (cur, trans, _, _, _) = render_frame(&mut bp, &picker, &mut focus_proof, frame_nr, frame_nr, None, "read-line-case");
+            assert_eq!(cur, Some(refresh));
+            assert_eq!(trans, Some(refresh));
+            assert!(focus_proof.as_ref().is_some_and(|p| p.waiting && p.read_line == Some(1)));
+
+            // Batch settles with updated free space (first increments, presentation changes) on the SAME physical volume.
+            picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_2.clone())]).unwrap();
+            frame_nr += 1;
+            first_batch_nr = frame_nr;
+            let (cur, trans, scrolled, _, pres_b_2) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, None, "read-line-case");
+            let expected_read_line_2 = pres_b_2.expect("long drive presentation in batch 2").with(("read-line", 1usize));
+            assert_ne!(read_line_1, expected_read_line_2);
+            assert_eq!(cur, Some(expected_read_line_2), "read-line focus must follow same physical volume across refresh at scale {scale}");
+            assert_eq!(trans, Some(expected_read_line_2));
+            assert!(scrolled, "restored offscreen read-line must trigger scroll_to_rect at scale {scale}");
+            assert_eq!(focus_proof.as_ref().and_then(|p| p.read_line), Some(1));
+            assert!(!picker.marks_selected(&chosen, &long_path, &probe_b_2), "navigation recovery must never authorize disk selection");
+
+            // 2) Physical volume replaced at the same path -> focus returns to Recheck, no auto-selection.
+            picker.rows = Arc::new(Results::new());
+            picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_replaced.clone())]).unwrap();
+            frame_nr += 1;
+            first_batch_nr = frame_nr;
+            let (cur, trans, _, _, _) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, None, "read-line-case");
+            assert_eq!(cur, Some(refresh), "replaced physical volume must fall back to Recheck");
+            assert_eq!(trans, Some(refresh));
+            assert!(focus_proof.is_none());
+            assert!(!picker.marks_selected(&chosen, &long_path, &probe_b_replaced));
+
+            // 3) Clipped main drive row (!fully_revealed) survives refresh when volume is unchanged,
+            //    triggers scroll_to_rect, and returns to Recheck when volume disappears.
+            picker.rows = Arc::new(Results::new());
+            picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_1.clone())]).unwrap();
+            frame_nr += 1;
+            first_batch_nr = frame_nr;
+            let clipped_row_1 = Id::unique(("bp-install-lib", owner, app_id, first_batch_nr, long_path.as_path()));
+            let (cur, _, _, fully_revealed_b, _) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, Some(clipped_row_1), "clipped-row-case");
+            assert_eq!(cur, Some(clipped_row_1));
+            assert!(!fully_revealed_b, "drive B row must start clipped in compact list_rect at scale {scale}");
+            assert!(focus_proof.as_ref().is_some_and(|p| p.read_line.is_none() && p.key == clipped_row_1));
+
+            picker.rows = Arc::new(Results::new());
+            picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_2.clone())]).unwrap();
+            frame_nr += 1;
+            first_batch_nr = frame_nr;
+            let clipped_row_2 = Id::unique(("bp-install-lib", owner, app_id, first_batch_nr, long_path.as_path()));
+            let (cur, trans, scrolled, _, _) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, None, "clipped-row-case");
+            assert_eq!(cur, Some(clipped_row_2), "clipped main row focus must survive refresh on same volume at scale {scale}");
+            assert_eq!(trans, Some(clipped_row_2));
+            assert!(scrolled, "restored clipped row must trigger scroll_to_rect at scale {scale}");
+            assert!(!picker.marks_selected(&chosen, &long_path, &probe_b_2));
+
+            // Disappearing physical volume returns focus to Recheck without selecting Drive A.
+            picker.rows = Arc::new(Results::new());
+            picker.rows.set(vec![(main.clone(), probe_a.clone())]).unwrap();
+            frame_nr += 1;
+            first_batch_nr = frame_nr;
+            let (cur, trans, _, _, _) = render_frame(&mut bp, &picker, &mut focus_proof, first_batch_nr, frame_nr, None, "clipped-row-case");
+            assert_eq!(cur, Some(refresh), "removed physical volume must fall back to Recheck");
+            assert_eq!(trans, Some(refresh));
+            assert!(focus_proof.is_none());
+            assert!(!picker.marks_selected(&chosen, &main, &probe_a));
+            assert!(chosen.as_os_str().is_empty());
         }
     }
 }
