@@ -3180,7 +3180,7 @@ fn with_account_hidden<R>(
         return None;
     }
     super::screens::with_library(f.app, f.actions, |lib, ctx| {
-        let hidden = lib.managed_hidden(owner, ctx.state.steam_id)?;
+        let hidden = lib.managed_hidden_readonly(owner, ctx.state.steam_id)?;
         Some(read(ctx.state, hidden))
     }).flatten()
 }
