@@ -2073,10 +2073,10 @@ fn steamos_catalog_eligible(app: &model::OwnedApp) -> bool {
 fn steamos_library_coverage(state:&client::State)->client::StoreOsCoverage {
     use client::StoreOsCoverage as C;
     let status=state.store_os_coverage();
-    // Even an empty tab needs an accepted current catalog, not merely
-    // an in-progress license turn accompanied by a Complete publication.
-    if status==C::Complete && (state.apps.is_none() ||
-        state.current_catalog_license.as_ref().is_none_or(|p|p.apps.is_none())) {
+    // Even an empty tab needs the accepted, scoped general catalogue that
+    // produced this rating projection. Private unrestricted action membership
+    // is deliberately independent and cannot stand in for display evidence.
+    if status==C::Complete && !state.store_os_display_catalog_current() {
         C::Incomplete
     } else {status}
 }
@@ -2090,7 +2090,7 @@ fn observe_steamos_visible_catalog_row(counts:&mut super::steam_ui::library::Lib
         // with no verdict, or an AppID outside the current licensed turn.
         // This only downgrades displayed certainty; never issues a read.
         counts.observe_steamos_catalog_witness(
-            app.app_id==id && state.has_current_catalog_license(app.app_id),
+            state.has_current_store_os_catalog_row(id,app),
             matches!(library_steamos_rating(app.steamos_compat),Some(1|2)));
     }
 }
@@ -10732,6 +10732,7 @@ fn steam_library_fingerprint(bp: &BigPicture, ui: &Ui, f: &Frame, inputs: &Steam
     // Coverage can change even with an identical catalogue length and Apps
     // revision. Only this Library presentation cache depends on the status.
     f.app.state.store_os_coverage().hash(&mut h);
+    f.app.state.store_os_display_catalog_revision().hash(&mut h);
     f.app.state.store_os_resume_offer().hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
@@ -41344,6 +41345,8 @@ mod steam_skin_screens_tests {
         let license=|turn,apps|Event::CurrentCatalogLicense(CurrentCatalogLicense{owner:7,epoch:1,turn,apps});
         let report=|turn|Event::StoreOsCoverage(StoreOsCoveragePublication{owner:7,epoch:1,generation:0,turn,
             status:C::Complete,resume:None});
+        let catalog_witness=|turn,rows:&[model::OwnedApp]|Event::StoreOsCatalogWitness(
+            client::state::StoreOsCatalogWitness::from_rows(7,1,0,turn,true,rows));
         // Even an apparently complete zero before the license set is proven
         // cannot certify an empty catalog.
         state.apply(&Event::Apps(vec![]));
@@ -41351,6 +41354,8 @@ mod steam_skin_screens_tests {
         state.apply(&report(1));
         assert_eq!(steamos_library_coverage(&state),C::Incomplete);
         state.apply(&license(1,Some(std::sync::Arc::new(BTreeSet::new()))));
+        assert_eq!(steamos_library_coverage(&state),C::Incomplete); // private license is not full display proof
+        state.apply(&catalog_witness(1,&[]));
         assert_eq!(steamos_library_coverage(&state),C::Complete);
 
         let rows=vec![app(1,"game",1,3),app(2,"demo",0,3),app(3,"demo",2,0),
@@ -41358,6 +41363,7 @@ mod steam_skin_screens_tests {
         state.apply(&license(2,None));
         state.apply(&Event::Apps(rows.clone()));
         state.apply(&license(2,Some(std::sync::Arc::new((1..=7).collect()))));
+        state.apply(&catalog_witness(2,&rows));
         state.apply(&report(2)); // injected legacy optimistic publication
         assert_eq!(steamos_library_coverage(&state),C::Complete);
         let mut counts=LibraryTabCounts{steamos_coverage:steamos_library_coverage(&state),..Default::default()};
@@ -41385,6 +41391,7 @@ mod steam_skin_screens_tests {
         state.apply(&license(3,None));
         state.apply(&Event::Apps(rated.clone()));
         state.apply(&license(3,Some(std::sync::Arc::new((1..=7).collect()))));
+        state.apply(&catalog_witness(3,&rated));
         state.apply(&report(2));
         assert_eq!(steamos_library_coverage(&state),C::Loading);
         state.apply(&report(3));
@@ -41394,6 +41401,63 @@ mod steam_skin_screens_tests {
         state.apply(&Event::Link(client::Link::Offline));
         state.apply(&report(3));
         assert_eq!(steamos_library_coverage(&state),C::Stale);
+    }
+
+    #[test]
+    fn m36v_steamos_visible_catalog_count_includes_restricted_only_game_after_scoped_backfill() {
+        use client::{CurrentCatalogLicense, Event, StoreOsCoverage as C, StoreOsCoveragePublication};
+        use crate::bigpicture::steam_ui::library::LibraryTabCounts;
+        let app=|id,kind:&str,rating,deck|model::OwnedApp{app_id:id,name:"Fixture".into(),
+            kind:kind.into(),steamos_compat:rating,deck,..Default::default()};
+        let mut state=client::State::default();
+        state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        let receipt=|turn,apps|Event::CurrentCatalogLicense(CurrentCatalogLicense{owner:7,epoch:1,turn,apps});
+        let coverage=|turn,status|Event::StoreOsCoverage(StoreOsCoveragePublication{owner:7,epoch:1,generation:5,turn,status,resume:None});
+        let witness=|turn,initial,rows:&[model::OwnedApp]|Event::StoreOsCatalogWitness(
+            client::state::StoreOsCatalogWitness::from_rows(7,1,5,turn,initial,rows));
+        let private=Some(std::sync::Arc::new([11].into_iter().collect()));
+        let mut rows=vec![app(11,"game",2,0),app(22,"game",0,3)];
+        let count=|state:&client::State,rows:&[model::OwnedApp],hide:Option<AppId>| {
+            let mut counts=LibraryTabCounts{steamos_coverage:steamos_library_coverage(state),..Default::default()};
+            for a in rows {
+                let hidden=hide==Some(a.app_id);
+                observe_steamos_visible_catalog_row(&mut counts,state,a.app_id,Some(a),hidden);
+                if visible_steamos_compatible(Some(a),hidden) {counts.great_on_deck+=1;}
+            }
+            (counts.steamos_coverage,counts.great_on_deck)
+        };
+        state.apply(&receipt(1,None));
+        state.apply(&Event::Apps(rows.clone()));
+        state.apply(&witness(1,true,&rows));
+        state.apply(&receipt(1,private.clone()));
+        state.apply(&coverage(1,C::Loading));
+        assert_eq!(count(&state,&rows,None),(C::Loading,1)); // no exact display count until complete
+        assert!(state.has_current_catalog_license(11));
+        assert!(!state.has_current_catalog_license(22));
+        assert!(!visible_steamos_compatible(Some(&rows[1]),false)); // not Deck substituted
+
+        rows[1].steamos_compat=2;
+        state.apply(&Event::Apps(rows.clone()));
+        assert_eq!(count(&state,&rows,None),(C::Loading,2)); // tentative visible rows, still no exact numeral
+        state.apply(&witness(1,false,&rows));
+        state.apply(&coverage(1,C::Complete));
+        assert_eq!(count(&state,&rows,None),(C::Complete,2));
+        assert_eq!(count(&state,&rows,Some(22)),(C::Complete,1)); // existing hidden-row semantics
+        assert!(!state.has_current_catalog_license(22)); // display cannot grant actions
+        let other=app(99,"game",2,3);
+        assert_eq!(count(&state,&[rows[0].clone(),other],None),(C::Incomplete,2));
+
+        // A newer turn, or ordinary cached row on a rejected/incomplete turn,
+        // must not use yesterday's exact total. Preserve real visible rows.
+        state.apply(&receipt(2,None));state.apply(&coverage(1,C::Complete));
+        assert_eq!(count(&state,&rows,None),(C::Loading,2));
+        state.apply(&coverage(2,C::Complete));
+        assert_eq!(count(&state,&rows,None),(C::Incomplete,2));
+        state.apply(&Event::Link(client::Link::Offline));
+        state.apply(&witness(1,false,&rows));state.apply(&coverage(1,C::Complete));
+        assert_eq!(count(&state,&rows,None),(C::Stale,2));
     }
 
     #[test]

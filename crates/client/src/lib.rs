@@ -3432,6 +3432,9 @@ pub enum Event {
     Apps(Vec<OwnedApp>),
     /// Current authenticated StoreOS coverage, independent of cached Apps.
     StoreOsCoverage(StoreOsCoveragePublication),
+    /// Read-only witness of the accepted general catalogue used for StoreOS display.
+    /// Never grants a personal license, request, or action.
+    StoreOsCatalogWitness(state::StoreOsCatalogWitness),
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
     /// A receive-only category snapshot from an authenticated CM generation.
