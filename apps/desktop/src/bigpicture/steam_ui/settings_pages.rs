@@ -2998,6 +2998,14 @@ impl SettingsPageLayout {
         Some((a, b))
     }
 
+    // Full wrapping is for version/build strings, not update or diagnostic
+    // entries that may share the Device group.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn system_device_version_label(label: &str, lang: i18n::Lang) -> bool {
+        [t!("Aurora version", @lang lang), t!("OS Version", @lang lang),
+            t!("Kernel", @lang lang), t!("Mesa Driver", @lang lang)].contains(&label)
+    }
+
     /// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
     /// label + multi-line value) while preserving the minimum row/touch height.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -3025,10 +3033,10 @@ impl SettingsPageLayout {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn layout_steam_system_status_fields(
         p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
-        update_text_scale: Option<f32>,
+        expanded_text_scale: Option<f32>,
     ) -> SteamSystemStatus {
         let s = primitives::sanitize_scale(scale);
-        let text = update_text_scale.unwrap_or(1.0);
+        let text = expanded_text_scale.unwrap_or(1.0);
         let pad = steam_skin_settings::settings_field_inset(width, s);
         let inner = (width - 2.0 * pad).max(1.0);
         let stacked = !value.is_empty() && inner < 320.0 * s * text;
@@ -3049,10 +3057,10 @@ impl SettingsPageLayout {
         let font = settings_paint::with_text_scale(w::font(16.0 * s), text);
         let layout = |caption: &str, col, max_width, max_rows, break_anywhere| {
             let mut job = egui::text::LayoutJob::simple(caption.into(), font.clone(), col, max_width);
-            // The compact Updates readback grows for its real wrapped label
-            // and value. It never borrows rows from the primary action card.
-            job.wrap.max_rows = if update_text_scale.is_some() { usize::MAX } else { max_rows };
-            job.wrap.break_anywhere = break_anywhere || update_text_scale.is_some();
+            // Expanded readbacks own their complete measured height, including
+            // words longer than a column (for example a Kernel build suffix).
+            job.wrap.max_rows = if expanded_text_scale.is_some() { usize::MAX } else { max_rows };
+            job.wrap.break_anywhere = break_anywhere || expanded_text_scale.is_some();
             job.wrap.overflow_character = Some('…');
             p.layout_job(job)
         };
@@ -4779,6 +4787,66 @@ mod row_renderer {
         }));
     }
 
+
+    #[test]
+    fn w53_system_device_versions_keep_measured_paint_and_following_row() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            assert!(system_device_version_label(t!("OS Version", @lang lang), lang));
+            assert!(system_device_version_label(t!("Kernel", @lang lang), lang));
+            assert!(!system_device_version_label("Device serial", lang));
+        }
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (width, scale, text) in [(620.0, 1.0, 1.0), (285.0, 1.42, 1.0), (285.0, 1.5, 1.5)] {
+            let mut evidence = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 2400.0))),
+                ..Default::default()
+            }, |ui| {
+                evidence.clear();
+                let p = ui.painter();
+                let short = SettingsPageLayout::layout_steam_system_status_fields(
+                    p, "Kernel", "6.12.1", 620.0, 1.0, false, Some(1.0));
+                let old_short = SettingsPageLayout::layout_steam_system_status_fields(
+                    p, "Kernel", "6.12.1", 620.0, 1.0, false, None);
+                for (label, suffix) in [("Kernel", "linux-arm64-"), ("操作系统版本", "设备更新版本")] {
+                    let value = format!("6.12.0-{}-FINAL-SUFFIX", suffix.repeat(20));
+                    let layout = SettingsPageLayout::layout_steam_system_status_fields(
+                        p, label, &value, width, scale, true, Some(text));
+                    let origin = if label == "Kernel" { pos2(20.0, 18.0) } else { pos2(20.0, 1120.0) };
+                    let row = Rect::from_min_size(origin, vec2(width, layout.height));
+                    let next = SettingsPageLayout::layout_steam_system_status_fields(
+                        p, "Aurora version", "0.1.0", width, scale, false, Some(text));
+                    let next_row = Rect::from_min_size(pos2(row.left(), row.bottom() + 6.0 * scale),
+                        vec2(width, next.height));
+                    evidence.push((value, row, next_row, layout.stacked, layout.label.size().y,
+                        layout.value.as_ref().map(|g| (g.elided, g.rows.len(), g.size().y)),
+                        short.stacked, short.height, old_short.height));
+                    SettingsPageLayout::paint_steam_system_status(p, row, layout);
+                    SettingsPageLayout::paint_steam_system_status(p, next_row, next);
+                }
+            });
+            textures.with_frame(&mut out, |_, out| {
+                assert_eq!(evidence.len(), 2);
+                for (value, row, next_row, stacked, label_h, meta, short_stacked, short_h, old_h) in &evidence {
+                    let (elided, lines, height) = meta.expect("actual value galley");
+                    assert!(!elided && lines > 3, "{value}");
+                    let content = if *stacked { label_h + 4.0 * scale + height } else { label_h.max(height) };
+                    assert!(row.height() >= content + 21.9 * scale);
+                    assert!(!*short_stacked);
+                    assert_eq!(short_h, old_h);
+                    let shape = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == *value => Some((shape.clip_rect, t)),
+                        _ => None,
+                    }).expect("complete device value painted");
+                    assert!((shape.1.pos.y + height) < next_row.top());
+                    assert!(shape.0.contains_rect(Rect::from_min_size(shape.1.pos, shape.1.galley.size())));
+                }
+            });
+        }
+    }
+
     #[test]
     fn w52_store_typed_existing_native_info_wraps_all_four_scales_without_losing_text() {
         let ctx=egui::Context::default();
@@ -5717,6 +5785,8 @@ mod row_renderer {
             let mut update_card_remaining: u8 = 0;
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             let mut in_system_updates = false;
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            let mut in_system_device = false;
             let mut display_subheader = None;
             let display_output_scope = if steam_skin && steam_launcher && section == DISPLAY {
                 display::launcher_output_scope(child.ctx())
@@ -6276,6 +6346,7 @@ mod row_renderer {
                         // group uses two 64 CSS px cards.
                         update_card_remaining = system_tall_card_budget(gap2_system, group);
                         in_system_updates = group == SystemGroup::Updates;
+                        in_system_device = group == SystemGroup::Device;
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                         // The same measured, scaled heading advances the next
@@ -6546,10 +6617,15 @@ mod row_renderer {
                             // its actual text, independently of the OS Updates group or scale.
                             let cache_status = section == SYSTEM && steam_skin && steam_launcher
                                 && label == system::cache_status_label();
-                            let update_text = (update_status || cache_status).then_some(text);
-                            let system_status = if update_text.is_some() {
+                            // Use the existing measured two-field layout at every text scale;
+                            // version strings can have long, unbroken distribution suffixes.
+                            let device_version = section == SYSTEM && in_system_device
+                                && system_device_version_label(&label, i18n::language());
+                            let expanded_status_text = (update_status || cache_status || (device_version && steam_skin))
+                                .then_some(text);
+                            let system_status = if expanded_status_text.is_some() {
                                 Some(SettingsPageLayout::layout_steam_system_status_fields(
-                                    &q, &label, &value, width, control_scale, false, update_text))
+                                    &q, &label, &value, width, control_scale, false, expanded_status_text))
                             } else {
                                 (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
                                     .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale))
@@ -6613,7 +6689,7 @@ mod row_renderer {
                                 // reveal path remain in use, with no new action.
                                 let status = if (calibrated || update_status) && hit.focused {
                                     SettingsPageLayout::layout_steam_system_status_fields(
-                                        &q, &label, &value, width, control_scale, true, update_text,
+                                        &q, &label, &value, width, control_scale, true, expanded_status_text,
                                     )
                                 } else {
                                     status
