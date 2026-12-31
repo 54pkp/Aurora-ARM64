@@ -652,6 +652,26 @@ fn select_movie_act(
     })
 }
 
+/// Only the real same-request capacity rejection gets this passive message.
+/// Translation is local to the settings surface, matching the project's
+/// five-language inline guidance pattern without a new preference or action.
+fn movie_download_room_notice(result: Result<(), owned_cache::DownloadRejection>) -> Option<&'static str> {
+    if result != Err(owned_cache::DownloadRejection::NoSlot) { return None; }
+    Some(match i18n::language() {
+        i18n::Lang::English => "Both download slots are busy. Wait for one to finish or cancel one, then choose Download or Retry again.",
+        i18n::Lang::French => "Deux téléchargements sont en cours. Attendez la fin de l’un d’eux ou annulez-en un, puis choisissez à nouveau Télécharger ou Réessayer.",
+        i18n::Lang::Spanish => "Hay dos descargas en curso. Espera a que termine una o cancela una y vuelve a elegir Descargar o Reintentar.",
+        i18n::Lang::Russian => "Уже идут две загрузки. Дождитесь завершения одной или отмените её, затем снова выберите «Загрузить» или «Повторить».",
+        i18n::Lang::SimplifiedChinese => "两个下载槽位已满。等待一项完成或取消一项，再按下载或重试。",
+    })
+}
+
+
+fn emit_movie_download_feedback(actions: &mut Vec<Action>, result: Result<(), owned_cache::DownloadRejection>) {
+    if let Some(notice) = movie_download_room_notice(result) {
+        actions.push(Action::Toast(notice.into()));
+    }
+}
 fn cache_download_act(
     scope: Scope,
     stamp: Id,
@@ -665,7 +685,8 @@ fn cache_download_act(
             return;
         }
         if let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) {
-            owned_cache::request_download(f.app._rt.handle(), ctx, scope.login_scope(), spec);
+            let result = owned_cache::request_download(f.app._rt.handle(), ctx, scope.login_scope(), spec);
+            emit_movie_download_feedback(f.actions, result);
         }
         ctx.request_repaint();
     })
@@ -1498,6 +1519,69 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn w53_movie_capacity_feedback_is_localized_passive_and_exactly_rejection_scoped() {
+        use owned_cache::DownloadRejection::*;
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let mut actions = Vec::new();
+                for result in [Ok(()),Err(NotCurrent),Err(AlreadyDownloading),Err(AlreadyCached)] {
+                    emit_movie_download_feedback(&mut actions,result);
+                }
+                assert!(actions.is_empty(),"other denials and accepted work never get capacity notice");
+                emit_movie_download_feedback(&mut actions,Err(NoSlot));
+                assert_eq!(actions.len(),1);
+                assert!(matches!(actions.as_slice(),[Action::Toast(message)]
+                    if Some(message.as_str()) == movie_download_room_notice(Err(NoSlot))));
+                let text = movie_download_room_notice(Err(NoSlot)).unwrap();
+                match lang {
+                    i18n::Lang::English => assert!(text.contains("finish") && text.contains("cancel") && text.contains("again") && !text.contains("queue")),
+                    i18n::Lang::SimplifiedChinese => assert!(text.contains("完成") && text.contains("取消") && text.contains("再按") && !text.contains("排队")),
+                    _ => assert!(!text.is_empty()),
+                }
+                // The existing CTAs for each of three distinct identities
+                // remain in place; capacity is passive feedback, not a new
+                // card state, selected item, queue, or synthetic focus row.
+                let scope = Scope { owner: 11,epoch:2,visit:5,since:0 };
+                let mut catalog = synthetic_catalog();
+                let old = catalog.rows[0].clone();
+                for id in [10,11] {
+                    let mut row = old.clone();
+                    row.id=id;
+                    row.playable.as_mut().unwrap().id=id;
+                    row.playable.as_mut().unwrap().url=format!("https://fixture.invalid/{id}.mp4");
+                    catalog.rows.push(row);
+                }
+                let saved=Selection { owner:11,id:9,shuffle:false,resume:true };
+                let current=saved.effective(scope.owner,&catalog);
+                for candidate in [CacheStatus::NotDownloaded,CacheStatus::Failed] {
+                    let statuses=HashMap::from([(9,CacheStatus::Downloading),(10,CacheStatus::Downloading),(11,candidate)]);
+                    let collect=|scope,online| {
+                        let mut rows=Vec::new();
+                        append_movie_cards_with_cache(&mut rows,scope,catalog.stamp(),saved,current,
+                            &catalog,online,&statuses);
+                        rows.into_iter().filter_map(|r| if let Row::Button{key,..}=r {Some(key)} else {None}).collect::<Vec<_>>()
+                    };
+                    owned_cache::clear_card_readouts();
+                    let keys=collect(scope,true);
+                    assert!(keys.contains(&catalog.rows[0].key(scope,"cache-cancel")));
+                    assert!(keys.contains(&catalog.rows[1].key(scope,"cache-cancel")));
+                    let control=if candidate==CacheStatus::Failed {"cache-retry"} else {"cache-download"};
+                    let cta=catalog.rows[2].key(scope,control);
+                    assert!(keys.contains(&cta));
+                    assert_eq!(keys,collect(scope,true),"rejection does not modify card identities");
+                    let returned=Scope{visit:6,..scope};
+                    assert!(!collect(returned,true).contains(&cta));
+                    let replaced=Scope{owner:22,epoch:3,..scope};
+                    assert!(!collect(replaced,true).contains(&cta));
+                    assert!(!collect(scope,false).contains(&cta));
+                    owned_cache::clear_card_readouts();
+                }
+            });
+        }
+    }
+
 
     #[test]
     fn w52_m27q_cards_emit_real_cache_actions_and_preserve_preview_and_unavailable_rows() {
