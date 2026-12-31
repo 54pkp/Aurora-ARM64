@@ -2972,6 +2972,11 @@ struct DetailPrimaryGesture {
 }
 
 impl DetailPrimaryGesture {
+    fn has_preceding_visible_frame(self, frame: u64) -> bool {
+        self.visible.is_some()
+            && self.frame.is_some_and(|last| last.checked_add(1) == Some(frame))
+    }
+
     fn observe(&mut self, frame: u64, visible: Option<Id>, press: bool,
         inside: bool, down: bool, release: bool, clicked: bool, activation: bool) -> bool {
         if self.frame.is_some_and(|last| frame > last.saturating_add(1)) {
@@ -3002,8 +3007,7 @@ impl DetailPrimaryGesture {
         inside: bool, down: bool, release: bool, clicked: bool, activation: bool,
         navigation_batch: bool) -> bool
     {
-        let stable = visible.is_some() && self.visible == visible
-            && self.frame.is_some_and(|last| last.checked_add(1) == Some(frame));
+        let stable = self.has_preceding_visible_frame(frame) && self.visible == visible;
         if !stable || navigation_batch { self.pressed = None; }
         if self.frame == Some(frame) {
             self.visible = None;
@@ -3029,6 +3033,46 @@ fn w53_m29rl_frame_zero_witness_and_wrong_scope_release() {
     assert!(!g.observe_presented(4, a, false, false, false, false, false, false, false));
     assert!(!g.observe_presented(5, a, true, true, true, false, false, false, false));
     assert!(!g.observe_presented(6, b, false, true, false, true, true, true, false));
+}
+
+#[test]
+fn w53_m31b_detail_primary_gesture_preceding_visible_frame_witness() {
+    let a = Some(Id::new("detail-secondary-a"));
+    // None frame (default or unframed) is never a preceding witness.
+    assert!(!DetailPrimaryGesture::default().has_preceding_visible_frame(0));
+    assert!(!DetailPrimaryGesture::default().has_preceding_visible_frame(1));
+    assert!(!(DetailPrimaryGesture { frame: None, visible: a, pressed: None })
+        .has_preceding_visible_frame(1));
+
+    // Frame zero is a real presentation: it witnesses frame 1, not frame 0 or 2.
+    let mut g = DetailPrimaryGesture::default();
+    assert!(!g.observe_presented(0, a, false, false, false, false, false, true, false));
+    assert!(!g.has_preceding_visible_frame(0));
+    assert!(g.has_preceding_visible_frame(1));
+    assert!(!g.has_preceding_visible_frame(2));
+
+    // Non-visible observation at frame 0 or later cannot witness the next frame.
+    let mut hidden = DetailPrimaryGesture::default();
+    assert!(!hidden.observe_presented(0, None, false, false, false, false, false, true, false));
+    assert!(!hidden.has_preceding_visible_frame(1));
+    assert!(!hidden.observe_presented(1, None, false, false, false, false, false, true, false));
+    assert!(!hidden.has_preceding_visible_frame(2));
+
+    // u64::MAX cannot overflow or wrap to frame 0.
+    let mut max_frame = DetailPrimaryGesture::default();
+    assert!(!max_frame.observe_presented(u64::MAX, a, false, false, false, false, false, true, false));
+    assert!(!max_frame.has_preceding_visible_frame(0));
+    assert!(!max_frame.has_preceding_visible_frame(u64::MAX));
+    assert!(!max_frame.observe_presented(0, a, false, false, false, false, false, true, false));
+    assert!(!max_frame.observe_presented(u64::MAX, a, false, false, false, false, false, true, false));
+
+    // Only the exact adjacent next frame passes; earlier, same, or skipped frames fail.
+    let mut mid = DetailPrimaryGesture::default();
+    assert!(!mid.observe_presented(5, a, false, false, false, false, false, true, false));
+    assert!(!mid.has_preceding_visible_frame(4));
+    assert!(!mid.has_preceding_visible_frame(5));
+    assert!(mid.has_preceding_visible_frame(6));
+    assert!(!mid.has_preceding_visible_frame(7));
 }
 
 fn primary_release_id(ui: &Ui) -> Id {
@@ -3069,8 +3113,7 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d| {
         let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
-        let stable = visible.is_some() && gesture.visible == visible
-            && gesture.frame.is_some_and(|last| last.checked_add(1) == Some(frame));
+        let stable = gesture.has_preceding_visible_frame(frame) && gesture.visible == visible;
         let accepted = gesture.observe(frame, visible, press, inside && stable, down,
             release, clicked, stable && hit.activated && (clicked || controller_eligible));
         d.insert_temp(key, gesture);
@@ -13344,9 +13387,10 @@ mod tests {
                 bp.recording_fresh_a = fresh;
                 bp.focus.begin(ui, None, fresh);
                 if let Some(id) = secondary_target.filter(|_| fresh && !start) {
+                    let frame = ui.ctx().cumulative_frame_nr();
                     let key = private_ui_id(("detail-secondary-gesture", id, ui.ctx().viewport_id()));
                     assert!(ui.ctx().data(|d| d.get_temp::<DetailPrimaryGesture>(key)).is_some_and(|g|
-                        g.visible.is_some() && g.frame.checked_add(1) == Some(ui.ctx().cumulative_frame_nr())),
+                        g.has_preceding_visible_frame(frame)),
                         "secondary action requires a genuinely observed preceding visible frame");
                 }
                 let (_, act) = draw_inner(
