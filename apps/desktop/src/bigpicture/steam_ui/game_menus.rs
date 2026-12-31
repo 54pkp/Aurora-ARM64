@@ -14535,11 +14535,9 @@ fn draw_properties_inner(
             ));
             let manual_scroll = wheel || f.stick_scroll != 0.0;
             let reflow_copy = focus_copy.filter(|_| projection_uncovered && !manual_scroll && !pointer_gesture);
-            if dlc_view::reveal_reordered_child(
+            let reflow = dlc_view::take_passive_reflow(
                 ui.ctx(), bp, id, reflow_copy, &dlcs, &projection.indices,
-            ) {
-                projection.blocked = true;
-            }
+            );
             let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
                 i18n::language().code(),online,dlc_busy,edit_copy as u8,projection.identity));
 
@@ -14638,8 +14636,16 @@ fn draw_properties_inner(
                         row_clip.height(),
                     );
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_layout.height));
+                    if reflow.as_ref().is_some_and(|anchor|
+                        anchor.protect(ui.ctx(), bp, target, rect, row_clip, top)) {
+                        projection.blocked = true;
+                    }
                     if !row_clip.intersects(rect) {
                         retire_dlc_payload_input(ui.ctx(), target);
+                        // Passive registration must not turn an old A into a
+                        // ROOT reveal while a manual scroll or contact owns it.
+                        if (manual_scroll || pointer_gesture || projection.blocked)
+                            && bp.focus.current == Some(target) { bp.focus.take_press(); }
                         bp.focus.item(ui, target, rect, Rect::NOTHING, Place::Page);
                         y += row_layout.height + row_gap;
                         continue;
@@ -14676,7 +14682,7 @@ fn draw_properties_inner(
                 if view_clear && !review && !rows_read_only && row_fits {
                     dlc_view::remember_painted_child(
                         ui.ctx(), bp, id, owner, f.app.state.launch_epoch, &dlcs,
-                        &projection.indices, projection.blocked, reflow_copy, row_clip,
+                        &projection.indices, projection.blocked, reflow_copy, row_clip, top,
                     );
                 }
                 if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
@@ -17296,6 +17302,86 @@ mod tests {
                 assert!(!bp.focus.exists(first_key), "busy controls must remain read-only");
                 assert_eq!(snapshot(&bp), checked);
                 app.state.download_queue.retain(|&queued| queued != id);
+
+                if sort == Sort::NameAsc {
+                    // Same authorized catalog and NameAsc "Pack" query; only
+                    // Pack 100 changes. Pack 200 remains the eleventh result.
+                    let middle = first + 10;
+                    let middle_key = dlc_payload_row_id(id, middle);
+                    let publish_pack = |app: &mut crate::app::SteamApp, suffix: &str| {
+                        let catalog = app.state.apps.as_ref().unwrap().values().cloned().map(|mut row| {
+                            if children.contains(&row.app_id) {
+                                let n = 100 + 10 * (row.app_id - first);
+                                row.name = if row.app_id == first { format!("Pack 100{suffix}") }
+                                    else { format!("Pack {n:03}") };
+                            }
+                            row
+                        }).collect();
+                        app.state.apply(&client::Event::Apps(catalog));
+                        let rows = dlc_view::catalog(&app.state, id).expect("accepted Apps refresh");
+                        let mut projection = dlc_filter::ProjectionCache::default();
+                        let ids = projection.project(&rows, &[], "Pack", Sort::NameAsc);
+                        assert_eq!(rows[ids[10]], (middle, "Pack 200".to_owned()));
+                    };
+                    let arm = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, scroll: &mut Scroller,
+                                   tick: &mut dyn FnMut(&mut crate::app::SteamApp, &mut BigPicture,
+                                        &mut Scroller, bool, f32, Vec<egui::Event>) -> (Rect, bool, bool)| {
+                        publish_pack(app, "");
+                        bp.focus.current = Some(middle_key);
+                        bp.focus.by_pointer = false;
+                        let probed_at = scroll.pos;
+                        let (probe, _, _) = tick(app, bp, scroll, false, 0.0, vec![]);
+                        assert!(probe.is_positive());
+                        scroll.pos = (probed_at + probe.bottom() - view.bottom() + 1.0).max(0.0);
+                        scroll.target = scroll.pos;
+                        let (shown, _, _) = tick(app, bp, scroll, false, 0.0, vec![]);
+                        assert!(view.contains_rect(shown) && (shown.bottom() - view.bottom()).abs() <= 2.0);
+                        shown
+                    };
+                    // Pick by the REAL registered displacement, not by the
+                    // reveal flag: line breaks depend on the locale and DPI.
+                    let mut long = None;
+                    for copies in 1..=48 {
+                        arm(app, &mut bp, &mut scroll, &mut tick);
+                        let suffix = format!(" {}", word.repeat(copies));
+                        publish_pack(app, &suffix);
+                        let (shifted, moved, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        if shifted.top() <= view.bottom() { continue; }
+                        assert!(moved, "{lang:?}: a neutral licensed refresh must reveal the same AppID");
+                        assert_eq!(bp.focus.current, Some(middle_key));
+                        let (shown, again, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(view.contains_rect(shown) && !again);
+                        long = Some(suffix);
+                        break;
+                    }
+                    let long = long.expect("a wrapped preceding row moves the whole Pack 200 out of view");
+                    for mode in ["A", "stick", "touch", "still-visible"] {
+                        let shown = arm(app, &mut bp, &mut scroll, &mut tick);
+                        let before_pos = scroll.pos;
+                        let pos = shown.center();
+                        if mode == "touch" {
+                            tick(app, &mut bp, &mut scroll, false, 0.0, vec![
+                                egui::Event::PointerMoved(pos), touch(egui::TouchPhase::Start, pos),
+                                button(true, pos)]);
+                        }
+                        publish_pack(app, if mode == "still-visible" { "." } else { &long });
+                        let events = if mode == "touch" {
+                            vec![touch(egui::TouchPhase::End, pos), button(false, pos)]
+                        } else { vec![] };
+                        let stick = if mode == "stick" { -8.0 } else { 0.0 };
+                        let (shifted, moved, _) = tick(app, &mut bp, &mut scroll, mode != "touch", stick, events);
+                        assert_eq!(moved, mode == "A", "{mode}: only a passive offscreen row requests scrolling");
+                        assert_eq!(bp.focus.current, Some(middle_key));
+                        if mode == "still-visible" { assert!(view.contains_rect(shifted)); }
+                        else { assert!(shifted.top() > view.bottom()); }
+                        if !moved { assert!((scroll.pos - (before_pos + stick)).abs() < 1.0); }
+                        let (after, again, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(!again);
+                        if mode == "A" { assert!(view.contains_rect(after)); }
+                        assert_eq!(snapshot(&bp), checked, "{mode}: old input must not toggle another row");
+                        assert!(bp.manage.dlc_plan.is_none());
+                    }
+                }
 
                 if lang == i18n::Lang::Russian {
                     // A new login may display the same synthetic catalog,

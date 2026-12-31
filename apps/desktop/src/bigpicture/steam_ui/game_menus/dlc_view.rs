@@ -35,6 +35,33 @@ struct PaintedOrder {
     query: String,
     child: AppId,
     index: usize,
+    geometry: RowGeometry,
+}
+
+// Page-relative bounds distinguish a reflow from an ordinary scroll, even
+// when the previous visible row now registers entirely outside the aperture.
+#[derive(Clone, Copy)]
+struct RowGeometry {
+    content_top: f32,
+    height: f32,
+    aperture: f32,
+}
+
+impl RowGeometry {
+    fn measured(row: Rect, clip: Rect, page_top: f32) -> Self {
+        Self { content_top: row.top() - page_top, height: row.height(), aperture: clip.height() }
+    }
+
+    fn needs_reveal(self, rank_changed: bool, row: Rect, clip: Rect, page_top: f32) -> bool {
+        if !row.is_finite() || !clip.is_finite() || !row.is_positive() || !clip.is_positive()
+            || row.height() > clip.height() || row.left() < clip.left() || row.right() > clip.right()
+            || complete_row_clip(row, clip) {
+            return false;
+        }
+        let now = Self::measured(row, clip, page_top);
+        rank_changed || (now.content_top - self.content_top).abs() > 0.5
+            || (now.height - self.height).abs() > 0.5 || now.aperture < self.aperture - 0.5
+    }
 }
 
 impl PaintedOrder {
@@ -471,33 +498,44 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
 }
 
 
-// Mark an actual move for the existing ROOT reveal consumer, even though the
-// navigation ID has not changed. Never transfer focus to the same ordinal.
-pub(super) fn reveal_reordered_child(
-    ctx: &egui::Context, bp: &mut BigPicture, app: AppId, copy: Option<Id>,
+// Take the immediately preceding, fully visible controller row only once.
+pub(super) struct PassiveReflow { target: Id, rank_changed: bool, geometry: RowGeometry }
+
+pub(super) fn take_passive_reflow(
+    ctx: &egui::Context, bp: &BigPicture, app: AppId, copy: Option<Id>,
     rows: &[(AppId, String)], indices: &[usize],
-) -> bool {
+) -> Option<PassiveReflow> {
     let frame = ctx.cumulative_frame_nr();
-    if ctx.current_pass_index() != 0 || ctx.will_discard() {
-        return false;
-    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = v.painted_order.take();
-    let Some(previous) = previous.filter(|old| old.remains_current(copy, frame, v.sort, &v.query)
-        && v.editor.is_none() && !bp.focus.by_pointer && !bp.focus.moved
-        && bp.focus.last_dir.is_none()) else { return false; };
+    let previous = v.painted_order.take()?;
+    if !previous.remains_current(copy, frame, v.sort, &v.query) || v.editor.is_some()
+        || bp.focus.by_pointer || bp.focus.moved || bp.focus.last_dir.is_some() { return None; }
     let target = dlc_payload_row_id(app, previous.child);
-    if bp.focus.current != Some(target) {
-        return false;
+    if bp.focus.current != Some(target) { return None; }
+    let rank = unique_child_rank(rows, indices, previous.child)?;
+    Some(PassiveReflow { target, rank_changed: rank != previous.index, geometry: previous.geometry })
+}
+
+impl PassiveReflow {
+    // Called at the actual measured row, before either offscreen registration
+    // or the toggle. Never scroll an already visible row or select by rank.
+    pub(super) fn protect(&self, ctx: &egui::Context, bp: &mut BigPicture, target: Id,
+        row: Rect, clip: Rect, page_top: f32) -> bool {
+        if target != self.target || bp.focus.current != Some(target) || bp.focus.by_pointer
+            || bp.focus.moved || bp.focus.last_dir.is_some() { return false; }
+        if self.geometry.needs_reveal(self.rank_changed, row, clip, page_top) {
+            restore_focus(bp, ctx, target);
+            return true;
+        }
+        if self.rank_changed {
+            // Order still changed. Fence its old input even without scrolling.
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
+        self.rank_changed
     }
-    let moved = unique_child_rank(rows, indices, previous.child)
-        .is_some_and(|slot| slot != previous.index);
-    if moved {
-        drop(v);
-        restore_focus(bp, ctx, target);
-    }
-    moved
 }
 
 // Observe the actual row after painting: a touch can change focus during
@@ -505,7 +543,7 @@ pub(super) fn reveal_reordered_child(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId,
     owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize],
-    blocked: bool, copy: Option<Id>, clip: Rect) {
+    blocked: bool, copy: Option<Id>, clip: Rect, page_top: f32) {
     if blocked || ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
     let Some(scope) = binding(bp,owner,epoch) else { return; };
     let h = handle(ctx);
@@ -521,13 +559,13 @@ pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId
 
     let frame = ctx.cumulative_frame_nr();
     v.painted_order = copy.zip(v.focused_child)
-        .filter(|_| !bp.focus.by_pointer
-            && bp.focus.focused().is_some_and(|(rect, place)| {
-                place == Place::Page && complete_row_clip(rect, clip)
-            }))
+        .filter(|_| !bp.focus.by_pointer)
         .and_then(|(copy, child)| {
+            let (row, place) = bp.focus.focused()?;
+            if place != Place::Page || !complete_row_clip(row, clip) { return None; }
             let index = unique_child_rank(rows, indices, child)?;
-            Some(PaintedOrder { frame, copy, sort: v.sort, query: v.query.clone(), child, index })
+            let geometry = RowGeometry::measured(row, clip, page_top);
+            Some(PaintedOrder { frame, copy, sort: v.sort, query: v.query.clone(), child, index, geometry })
         });
 }
 
@@ -547,8 +585,11 @@ fn m34d_passive_name_rank_receipt_preserves_exact_child_and_boundaries() {
         let before = projection.project(&rows, &[], query, sort);
         let index = unique_child_rank(&rows, &before, selected).unwrap();
         assert_eq!(index, 0);
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 180.0));
+        let row = Rect::from_min_size(pos2(0.0, 110.0), vec2(360.0, 60.0));
+        let geometry = RowGeometry::measured(row, clip, -40.0);
         let receipt = PaintedOrder { copy, frame: 20, sort, query: query.to_owned(),
-            child: selected, index };
+            child: selected, index, geometry };
         rows[0].1 = end.to_owned();
         let after = projection.project(&rows, &[], query, sort);
         assert!(receipt.remains_current(Some(copy), 21, sort, query));
@@ -569,6 +610,14 @@ fn m34d_passive_name_rank_receipt_preserves_exact_child_and_boundaries() {
         rows.pop();
         let returned = projection.project(&rows, &[], query, sort);
         assert_eq!(unique_child_rank(&rows, &returned, receipt.child), Some(receipt.index));
+        // Same rank after a larger preceding title or shorter viewport. An
+        // equal translation of both row and page is scrolling, not reflow.
+        let down = vec2(0.0, 80.0);
+        assert!(geometry.needs_reveal(false, row.translate(down), clip, -40.0));
+        assert!(!geometry.needs_reveal(false, row.translate(down), clip, 40.0));
+        assert!(!geometry.needs_reveal(true, row, clip, -40.0));
+        let short = Rect::from_min_size(clip.min, vec2(clip.width(), 100.0));
+        assert!(geometry.needs_reveal(false, row, short, -40.0));
     }
 }
 
@@ -932,7 +981,7 @@ mod tests{
                     if pass_discard&&ui.ctx().current_pass_index()==0 {
                         ui.ctx().request_discard("DLC child witness in discarded layout");
                     }
-                    remember_painted_child(ui.ctx(), &bp, app, Some(7), 2, &rows, &[0], blocked, None, screen);
+                    remember_painted_child(ui.ctx(), &bp, app, Some(7), 2, &rows, &[0], blocked, None, screen, screen.top());
                 });
                 textures.finish(&mut out);
                 assert_eq!(pass_count,if pass_discard {2} else {1});
