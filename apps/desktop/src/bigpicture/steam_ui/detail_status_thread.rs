@@ -67,6 +67,9 @@ struct Reader {
     origin: Origin,
     visit: DetailFriendThreadVisit,
     parent_scroll: Scroller,
+    // The saved parent coordinates belong to the opening frame, not the
+    // most recent scale of the independently drawn reader/editor.
+    parent_scale: f32,
     parent_gap: Option<f32>,
     parent_key: String,
     scale: f32,
@@ -322,7 +325,8 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
     bp.focus.by_pointer = false;
     let key = key(ctx);
     ctx.data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
-        origin, visit, parent_scroll, parent_gap, parent_key, scale: f.s, last_focus: None, first_draw: true,
+        origin, visit, parent_scroll, parent_scale: f.s, parent_gap, parent_key,
+        scale: f.s, last_focus: None, first_draw: true,
         resume_pending: true, editor_scroll: None,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions: Actions::default(), intent: None, suspended: None,
@@ -676,7 +680,7 @@ impl Reader {
     fn restore(&self, bp: &mut BigPicture, app: &SteamApp, scale: Option<f32>) -> Id {
         let same = self.origin.same_page(bp, app);
         let opener = (same && current_source(self, app)).then(|| self.origin.focus());
-        let (scroll, focus) = parent_view(same.then_some((self.parent_scroll, self.scale)),
+        let (scroll, focus) = parent_view(same.then_some((self.parent_scroll, self.parent_scale)),
             scale, opener, bp.steam_detail_tab.id());
         *bp.scroller("page") = scroll;
         focus
@@ -989,7 +993,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
-    let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    let display = reader.access_current();
     if active && real_pass(ctx) && ((!display && was_editing)
         || reader.actions.retired_focus(screen, bp.focus.current, display))
     {
@@ -1533,6 +1537,7 @@ mod tests {
             origin,
             visit,
             parent_scroll: Scroller::default(),
+            parent_scale: scale,
             parent_gap: None,
             parent_key: String::new(),
             scale,
@@ -1633,6 +1638,177 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn w53_detail_thread_return_uses_open_scale_after_live_reader_frames() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let clip = view.with_min_y(80.0);
+        for (open_scale, read_scale) in [(1.0_f32, 1.42_f32), (1.0, 1.5), (1.42, 1.0), (1.5, 1.0)] {
+            // Cover normal B, readback retiring the original row, and a
+            // different game or new visit to the same game.
+            for exit in 0..4 {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let (mut app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, open_scale);
+                let intent = DetailNavIntent { scope: origin.nav,
+                    target: DetailNavTarget::Comments(origin.target) };
+                let focus = origin.focus();
+                let tab = DetailTab::Activity.id();
+                bp.scroller("page").pos = 640.0 * open_scale;
+                bp.scroller("page").target = 680.0 * open_scale;
+
+                let input = |scale, time| {
+                    let mut input = RawInput { screen_rect: Some(view), focused: true, time: Some(time),
+                        ..Default::default() };
+                    let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    vp.focused = Some(true);
+                    vp.native_pixels_per_point = Some(scale);
+                    input
+                };
+                for (turn, fresh) in [false, true].into_iter().enumerate() {
+                    let mut opened = false;
+                    let mut actions = Vec::new();
+                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        s: open_scale, view, pad: 24.0, now: turn as f64 * 0.1, x: false, y: false,
+                        lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let mut out = ctx.run_ui(input(open_scale, f.now), |ui| {
+                        ui.set_clip_rect(clip);
+                        bp.focus.current = Some(focus);
+                        bp.focus.by_pointer = false;
+                        bp.recording_fresh_a = fresh;
+                        bp.focus.begin(ui, None, fresh);
+                        let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * open_scale),
+                            vec2(320.0, 1.0));
+                        opened = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, open_scale, true).1;
+                        if opened { open(&mut bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
+                        bp.focus.end(&[focus], focus);
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(opened, fresh);
+                }
+                let stored = saved(&ctx).expect("real Comments opener installs reader");
+                {
+                    let mut reader = stored.lock().unwrap();
+                    // Supply only the same synthetic access witness used by
+                    // the other reader tests. The scoped visit, rendering,
+                    // owner gates and retirement are the production path.
+                    reader.test_access = Some(true);
+                    reader.stage = Stage::Ready;
+                    reader.rows.push(FriendThreadComment {
+                        id: 11, author: origin.target.actor, timestamp: 101, text: "synthetic reply".into(),
+                    });
+                }
+                let mut actions = Vec::new();
+                let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                    s: read_scale, view, pad: 24.0, now: 1.0, x: false, y: false,
+                    lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                // A local presentation fixture: don't request achievements,
+                // store art or other account data from the normal model builder.
+                let model = GameDetailModel {
+                    app_id: origin.nav.app,
+                    name: "Synthetic game".into(),
+                    is_soundtrack: false,
+                    full_game: None,
+                    favorite: false,
+                    active_tab: DetailTab::Activity,
+                    primary_cta: super::super::PrimaryCtaKind::Play,
+                    exit_problem: None,
+                    cloud_status: String::new(),
+                    cloud_syncing: false,
+                    cloud_requires_attention: false,
+                    last_played: String::new(),
+                    last_played_unix: None,
+                    play_time: String::new(),
+                    compat_badge: super::super::DetailCompatBadge::Verified,
+                    compat_summary: String::new(),
+                    install_launch_preview: None,
+                    game_info_features: [false; 3],
+                    achievements_unlocked: 0,
+                    achievements_total: 0,
+                    achievements: Vec::new(),
+                    dlc_count: 0,
+                    collections: Vec::new(),
+                    category_badges: Vec::new(),
+                    friends_playing: Vec::new(),
+                    activities: Vec::new(),
+                    has_media_page: false,
+                    has_workshop_page: false,
+                    has_community_news_page: false,
+                    controller_summary: String::new(),
+                    developer_publisher: String::new(),
+                    game_info_summary: None,
+                };
+                let mut painted = false;
+                let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
+                    bp.focus.begin(ui, None, false);
+                    painted = page(&mut bp, ui, &f, view.top(), &model).is_some();
+                });
+                textures.finish(&mut out);
+                assert!(painted);
+                assert_eq!(stored.lock().unwrap().scale, read_scale, "verified reader frame changed scale");
+                assert!((stored.lock().unwrap().parent_gap.unwrap() - 120.0).abs() < 0.01);
+
+                if exit == 0 {
+                    let result = consume_back(&mut bp, &ctx, &app, false, read_scale);
+                    assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
+                    let restored = *bp.scroller("page");
+                    assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
+                    assert!((restored.target - 680.0 * read_scale).abs() < 0.01);
+                    bp.focus.current = Some(focus);
+                    let mut out = ctx.run_ui(input(read_scale, 2.0), |ui| {
+                        ui.set_clip_rect(clip);
+                        bp.focus.begin(ui, None, false);
+                        let rect = Rect::from_min_size(pos2(24.0, clip.top() + 120.0 * read_scale + 48.0),
+                            vec2(320.0, 1.0));
+                        let _ = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, read_scale, true);
+                        bp.focus.end(&[focus], focus);
+                    });
+                    textures.finish(&mut out);
+                    let corrected = *bp.scroller("page");
+                    assert!((corrected.pos - (640.0 * read_scale + 48.0)).abs() < 0.01);
+                    assert_eq!(corrected.target, corrected.pos);
+                } else {
+                    if exit == 1 {
+                        let Some(client::Command::LoadAppUserNews { read, .. }) =
+                            app.state.refresh_app_user_news(origin.nav.app, origin.nav.language)
+                        else { panic!("replacement detail feed ticket"); };
+                        app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![]) });
+                    } else {
+                        bp.open(Page::Game(43), 1.5);
+                        if exit == 3 { bp.open(Page::Game(origin.nav.app), 1.75); }
+                        bp.steam_detail_tab = DetailTab::Activity;
+                        bp.scroller("page").pos = 91.0;
+                        bp.scroller("page").target = 113.0;
+                    }
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        s: read_scale, view, pad: 24.0, now: 2.0, x: false, y: false,
+                        lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let mut retired = None;
+                    let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
+                        retired = retire_elsewhere(&mut bp, ui, &mut f);
+                    });
+                    textures.finish(&mut out);
+                    let restored = bp.scroller("page");
+                    if exit == 1 {
+                        assert!(retired.is_some());
+                        assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
+                        assert!((restored.target - 680.0 * read_scale).abs() < 0.01);
+                        restored.clamp(950.0 * read_scale, 300.0 * read_scale);
+                        assert!((restored.pos - 640.0 * read_scale).abs() < 0.01);
+                        assert!((restored.target - 650.0 * read_scale).abs() < 0.01);
+                        assert_eq!(bp.focus.current, Some(tab));
+                    } else {
+                        assert!(retired.is_none());
+                        assert_eq!((restored.pos, restored.target), (91.0, 113.0));
+                    }
+                }
+                assert!(saved(&ctx).is_none());
+            }
         }
     }
 
