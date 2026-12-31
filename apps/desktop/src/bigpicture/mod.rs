@@ -15000,7 +15000,7 @@ impl BigPicture {
         }
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
-        self.background(ui, &f);
+        let backdrop_moving = self.background(ui, &f);
         self.osk.field_rect = None;
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         let pin_policy_before = self.pin_controller.as_ref().map(|c| c.policy());
@@ -16030,6 +16030,11 @@ impl BigPicture {
         // need this 500 ms clock. Queue/state/terminal events still wake ROOT
         // immediately; exit/power predicates and Downloads graph own clocks.
         let same_visit = self.page_focus_frame_current(&painted_page, painted_focus_epoch);
+        // An input-blocking side drawer may still expose the backdrop. Don't treat
+        // partial dimming/independent overlay requests as a fully occluded ROOT.
+        let backdrop_current = same_visit && self.active && !self.in_game() && !f.app.exiting
+            && !self.is_lock_screen_active();
+        let backdrop_only = mark_root_backdrop_motion(&mut self.frame_pacer, &ctx, backdrop_moving, backdrop_current);
         let header_clip = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + top_h));
         let transfer_consumer = W21DownloadPaintConsumer::from_draw(
             &painted_page,
@@ -16047,7 +16052,7 @@ impl BigPicture {
             .set_clock_boundary_ms(self.sys_status.secs_until_next_minute.clamp(1, 60) * 1_000);
         let now_ms = (now.max(0.0) * 1_000.0) as u64;
         let plan = self.frame_pacer.plan_repaint(now_ms);
-        plan.apply(&ctx);
+        plan.apply_root_backdrop_at(&ctx, Instant::now(), backdrop_only);
 
         // Only the last painted owner can supply the final focused, fully
         // visible row. A later owner or sensitive modal retires old offers.
@@ -16143,7 +16148,7 @@ impl BigPicture {
 
     /// The focused game's art, cross-faded cleanly with two slots (no per-frame idle spin);
     /// soft static theme glow behind everything.
-    fn background(&mut self, ui: &mut Ui, f: &Frame) {
+    fn background(&mut self, ui: &mut Ui, f: &Frame) -> bool {
         let (t, _s, now) = (&f.t, f.s, f.now);
         let screen = ui.max_rect();
         let p = ui.painter().clone();
@@ -16151,7 +16156,7 @@ impl BigPicture {
             // Do not sample or dim the old Hero at all. The normal art cache
             // remains untouched and can resume when the parent is restored.
             steam_ui::chrome::paint_controller_view_background(&p, screen);
-            return;
+            return false;
         }
         self.paint_backdrop(ui, t, screen);
         if !self.is_steam_skin() || self.page() != Page::Tab(Tab::Home) {
@@ -16165,17 +16170,15 @@ impl BigPicture {
                 if w::paint_cover(ui, screen, bg_url, egui::CornerRadius::ZERO) {
                     p.rect_filled(screen, 0.0, t.bg.gamma_multiply(0.58));
                     w::gradient(&p, screen, t.bg.gamma_multiply(0.25), t.bg.gamma_multiply(0.88), false);
-                    return;
+                    return false;
                 }
             }
         }
 
         let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
         if let Page::Game(id) | Page::GameManage(id) | Page::GameLanguage(id) = self.page() {
-            let e = motion_since(ui, self.page_since, 0.7, reduced_motion);
-            let rect = paint::grow(screen, 1.0 + (1.0 - e) * 0.04);
-            let artwork = paint::faded(ui, screen, motion_since(ui, self.page_since, 0.35, reduced_motion));
-            let uri = w::paint_blurred_cover_first(&artwork, screen, rect, &[&model::art::hero(id), &model::art::header(id)]);
+            let root = !self.in_game() && ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+            let (uri, moving) = paint_game_backdrop_art(ui, screen, id, now, self.page_since, reduced_motion, root);
             if self.game_backdrop != uri {
                 if let Some(old) = self.game_backdrop.take() {
                     ui.ctx().forget_image(&old);
@@ -16189,7 +16192,7 @@ impl BigPicture {
             };
             w::gradient(&p, screen, scrim_base.gamma_multiply(0.08), scrim_base.gamma_multiply(0.94), false);
             w::fade_right(ui, screen, scrim_base.gamma_multiply(0.65), 0.58);
-            return;
+            return moving;
         }
         if let Some(uri) = self.game_backdrop.take() {
             ui.ctx().forget_image(&uri);
@@ -16202,7 +16205,7 @@ impl BigPicture {
             self.bg_want = None;
             self.bg_cur = None;
             self.bg_prev = None;
-            return;
+            return false;
         }
 
         // Pages say which game is focused while drawing: crossfade cleanly with 2 slots.
@@ -16213,19 +16216,9 @@ impl BigPicture {
             self.bg_cur = Some(want);
             self.bg_since = now;
         }
-        let fade = motion_since(ui, self.bg_since, 0.55, reduced_motion);
-        if fade >= 1.0 {
-            self.bg_prev = None;
-        }
-        let big = paint::grow(screen, 1.06);
-        if let Some(prev) = self.bg_prev {
-            let c = paint::faded(ui, screen, (1.0 - fade) * 0.38);
-            w::paint_cover_first(&c, big, &[&model::art::hero(prev), &model::art::header(prev)], egui::CornerRadius::ZERO);
-        }
-        if let Some(cur) = self.bg_cur {
-            let c = paint::faded(ui, screen, fade * 0.38);
-            w::paint_cover_first(&c, big, &[&model::art::hero(cur), &model::art::header(cur)], egui::CornerRadius::ZERO);
-        }
+        let root = !self.in_game() && !self.is_steam_skin() && ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+        let moving = paint_crossfade_backdrop_art(ui, screen, self.bg_cur, &mut self.bg_prev,
+            now, self.bg_since, reduced_motion, root);
         // Darken toward the bottom and left so text stays readable.
         let scrim_base = if self.is_steam_skin() {
             steam_skin::SpPalette::GREYNEUTRAL_3
@@ -16234,6 +16227,7 @@ impl BigPicture {
         };
         w::gradient(&p, screen, scrim_base.gamma_multiply(0.55), scrim_base.gamma_multiply(0.97), false);
         w::fade_right(ui, screen, scrim_base.gamma_multiply(0.75), 0.6);
+        moving
     }
 
     fn paint_clock_recovery_banner(&mut self, ui: &mut Ui, f: &Frame, screen: Rect, top_h: f32) {
@@ -17931,6 +17925,231 @@ fn top_level_pose_shape(entry:&mut egui::epaint::ClippedShape,screen:Rect,pose:T
         };
         entry.clip_rect=tx.mul_rect(entry.clip_rect).intersect(screen);
         entry.transform_after_tessellation=tx*entry.transform_after_tessellation;
+    }
+}
+
+// Sample the exact authored curve without waking ROOT mid-paint. Other surfaces keep
+// their own existing repaint owner; they do not enter the launcher's frame budget.
+fn backdrop_sample(ui: &Ui, now: f64, since: f64, secs: f32, reduced: bool, root: bool) -> (f32, bool) {
+    if !root {
+        return (motion_since(ui, since, secs, reduced), false);
+    }
+    let duration = motion_duration(secs, reduced);
+    if duration <= 0.0 { return (1.0, false); }
+    let linear = (((now - since) as f32) / duration).clamp(0.0, 1.0);
+    (focus::ease(linear), linear < 1.0)
+}
+
+fn paint_game_backdrop_art(ui: &mut Ui, screen: Rect, id: AppId, now: f64, since: f64,
+    reduced: bool, root: bool) -> (Option<String>, bool)
+{
+    let (zoom, zooming) = backdrop_sample(ui, now, since, 0.7, reduced, root);
+    let (alpha, fading) = backdrop_sample(ui, now, since, 0.35, reduced, root);
+    let rect = paint::grow(screen, 1.0 + (1.0 - zoom) * 0.04);
+    let artwork = paint::faded(ui, screen, alpha);
+    // The loader's returned URI is a lifetime handle (also returned when pending), not
+    // proof of a draw. Count only work submitted by this paint, not the static scrim.
+    let layer = artwork.layer_id();
+    let entries = || artwork.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let before = ((zooming || fading) && ui.opacity() > 0.0 && ui.is_visible()
+        && ui.clip_rect().intersect(screen).is_positive()).then(&entries);
+    let uri = w::paint_blurred_cover_first(&artwork, screen, rect, &[&model::art::hero(id), &model::art::header(id)]);
+    (uri, before.is_some_and(|n| entries() > n))
+}
+
+fn paint_crossfade_backdrop_art(ui: &mut Ui, screen: Rect, current: Option<AppId>,
+    previous: &mut Option<AppId>, now: f64, since: f64, reduced: bool, root: bool) -> bool
+{
+    let (fade, changing) = backdrop_sample(ui, now, since, 0.55, reduced, root);
+    if fade >= 1.0 { *previous = None; }
+    let big = paint::grow(screen, 1.06);
+    let mut painted = false;
+    if let Some(prev) = *previous {
+        let c = paint::faded(ui, screen, (1.0 - fade) * 0.38);
+        painted |= w::paint_cover_first(&c, big, &[&model::art::hero(prev), &model::art::header(prev)], egui::CornerRadius::ZERO);
+    }
+    if let Some(cur) = current {
+        let c = paint::faded(ui, screen, fade * 0.38);
+        painted |= w::paint_cover_first(&c, big, &[&model::art::hero(cur), &model::art::header(cur)], egui::CornerRadius::ZERO);
+    }
+    changing && painted && ui.opacity() > 0.0 && ui.is_visible() && ui.clip_rect().intersect(screen).is_positive()
+}
+
+fn mark_root_backdrop_motion(pacer: &mut frame_pacer::FramePacerState, ctx: &egui::Context,
+    moving: bool, current: bool) -> bool
+{
+    if moving && current && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard()
+        && !ctx.input(|i| i.viewport().occluded == Some(true) || i.viewport().minimized == Some(true))
+    {
+        return pacer.mark_root_backdrop_animation();
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn w53_root_game_backdrop_respects_60_cap_and_parks_after_terminal() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use frame_pacer::{FramePacerState, RepaintReason};
+
+    // No URLs leave this Context. Return a real synthetic upload through the same lookup
+    // used by both the frosted Game painter and the ordinary two-slot crossfade.
+    struct Art(egui::TextureId, egui::TextureId);
+    impl egui::load::TextureLoader for Art {
+        fn id(&self) -> &str { "w53-root-backdrop-memory-art" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint)
+            -> egui::load::TextureLoadResult
+        {
+            let id = if uri.starts_with(model::art::hero(42).as_str()) { self.0 }
+                else if uri.starts_with(model::art::hero(43).as_str()) { self.1 }
+                else { return Ok(egui::load::TexturePoll::Pending { size: None }); };
+            Ok(egui::load::TexturePoll::Ready { texture: egui::load::SizedTexture {
+                id, size: vec2(8.0, 4.0),
+            } })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[derive(Debug, Eq, PartialEq, Clone, Copy)]
+    enum Case { Solo, Foreground, Uncapped, Overdue, Settled, Reduced, Covered, LeftVisit, Clipped, Occluded, Pending, OtherDeadline }
+    use Case::*;
+
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let t = ctx.load_texture("w53-synthetic-backdrop",
+        egui::ColorImage::filled([8, 4], Color32::from_rgb(36, 148, 224)), egui::TextureOptions::LINEAR);
+    let other = ctx.load_texture("w53-synthetic-outgoing",
+        egui::ColorImage::filled([8, 4], Color32::from_rgb(192, 48, 30)), egui::TextureOptions::LINEAR);
+    ctx.add_texture_loader(Arc::new(Art(t.id(), other.id())));
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    ctx.set_request_repaint_callback({
+        let wakes = wakes.clone();
+        move |i| wakes.lock().unwrap().push((i.viewport_id, i.delay))
+    });
+    let root = egui::ViewportId::ROOT;
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 180.0));
+    let anchor = Instant::now();
+    let mut tick = 0u64;
+    let cap = Duration::from_nanos(16_666_667);
+
+    for hz in [120, 60] {
+        for game in [true, false] {
+            for case in [Solo, Foreground, Uncapped, Overdue, Settled, Reduced, Covered,
+                LeftVisit, Clipped, Occluded, Pending, OtherDeadline]
+            {
+                tick += 1;
+                let start = anchor + Duration::from_secs(tick);
+                let cost = Duration::from_millis(if case == Overdue { 26 } else { 2 });
+                let raw = |seconds, occluded| {
+                    let mut input = egui::RawInput { screen_rect: Some(screen), time: Some(seconds),
+                        predicted_dt: 1.0 / hz as f32, ..Default::default() };
+                    input.viewports.entry(root).or_default().occluded = Some(occluded);
+                    input
+                };
+                // Drain startup/previous immediate's automatic second pass. Never discard
+                // a request after entering the measured paint: the earliest callback wins.
+                for step in 0..3 {
+                    let mut out = ctx.run_ui(raw(tick as f64 + step as f64 * 0.001, case == Occluded), |_| {});
+                    textures.finish(&mut out);
+                }
+                wakes.lock().unwrap().clear();
+                let age = if case == Settled { 0.8 } else { 0.12 };
+                let time = tick as f64 + age;
+                let child = egui::ViewportId::from_hash_of(("independent-backdrop-probe", tick));
+                let mut out = ctx.run_ui(raw(time, case == Occluded), |ui| {
+                    if case == Covered { ui.set_invisible(); }
+                    ui.set_clip_rect(if case == Clipped { Rect::NOTHING } else { screen });
+                    let _budget = frame_pacer::enter_frame_cap_wait_at(Some(&ctx),
+                        frame_pacer::cap_fps_wait(case != Uncapped, None), start);
+                    let id = if case == Pending { 99 } else { 42 };
+                    let mut prev = (case != Pending).then_some(43);
+                    let moving = if game {
+                        paint_game_backdrop_art(ui, screen, id, time, tick as f64, case == Reduced, true).1
+                    } else {
+                        paint_crossfade_backdrop_art(ui, screen, Some(id), &mut prev,
+                            time, tick as f64, case == Reduced, true)
+                    };
+                    let mut pacer = FramePacerState::new();
+                    pacer.begin_frame();
+                    if case == Foreground {
+                        pacer.mark_reason(RepaintReason::ActiveAnimation);
+                        pacer.mark_reason(RepaintReason::UserInput);
+                    }
+                    let solo = mark_root_backdrop_motion(&mut pacer, &ctx, moving, case != LeftVisit);
+                    if case == OtherDeadline {
+                        ctx.request_repaint_after(Duration::from_millis(4));
+                        ctx.request_repaint_after_for(Duration::from_millis(1), child);
+                    }
+                    pacer.set_clock_boundary_ms(30_000);
+                    pacer.plan_repaint(0).apply_root_backdrop_at(&ctx, start + cost, solo);
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    if matches!(case, Solo | Foreground | Settled | Reduced) {
+                        let brush = output.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == t.id()) => Some(r),
+                            _ => None,
+                        }).expect("the actual cover painter must submit a textured rect");
+                        assert!(frame.image(t.id()).is_some());
+                        let end = matches!(case, Settled | Reduced);
+                        let expected_alpha = if game {
+                            if end { 1.0 } else { focus::ease((age / 0.35) as f32) }
+                        } else {
+                            (if end { 1.0 } else { focus::ease((age / 0.55) as f32) }) * 0.38
+                        };
+                        assert!((brush.fill.a() as f32 - expected_alpha * 255.0).abs() <= 1.1, "unchanged alpha");
+                        if !game {
+                            let previous = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                                if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == other.id())));
+                            assert_eq!(previous, !end, "outgoing slot retires at the terminal sample");
+                        }
+                        if game {
+                            let e = if case == Reduced { 1.0 } else { focus::ease((age / 0.7) as f32) };
+                            let width = screen.width() * (1.0 + (1.0 - e) * 0.04);
+                            assert!((brush.rect.width() - width).abs() <= 1.01, "unchanged zoom curve");
+                        }
+                        assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter().any(|p|
+                            matches!(&p.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == t.id() && !m.indices.is_empty())));
+                    }
+                });
+                let callbacks = wakes.lock().unwrap();
+                let first = callbacks.iter().filter(|(vp, _)| *vp == root).map(|(_, d)| *d).min();
+                let deadline = first.map(|delay| start + cost + delay);
+                let expected = match case {
+                    Solo | Foreground => start + cap,
+                    Uncapped | Overdue => start + cost + Duration::from_nanos(1),
+                    OtherDeadline => start + cost + Duration::from_millis(4),
+                    _ => start + cost + Duration::from_secs(30),
+                };
+                assert_eq!(deadline, Some(expected), "earliest callback: hz={hz}, game={game}, case={case:?}, {callbacks:?}");
+                if case == OtherDeadline {
+                    assert!(callbacks.contains(&(child, Duration::from_millis(1))), "overlay keeps its own clock");
+                }
+                drop(callbacks);
+                if matches!(case, Uncapped | Overdue) {
+                    // The due continuation was a one-shot: even without warmup between
+                    // samples it must not leave egui's extra zero-delay repaint behind.
+                    wakes.lock().unwrap().clear();
+                    let then = tick as f64 + 0.9;
+                    let mut parked = ctx.run_ui(raw(then, false), |ui| {
+                        let mut prev = Some(43);
+                        let moving = if game { paint_game_backdrop_art(ui, screen, 42, then, tick as f64, false, true).1 }
+                            else { paint_crossfade_backdrop_art(ui, screen, Some(42), &mut prev, then, tick as f64, false, true) };
+                        let mut pacer = FramePacerState::new();
+                        pacer.begin_frame();
+                        let solo = mark_root_backdrop_motion(&mut pacer, &ctx, moving, true);
+                        pacer.set_clock_boundary_ms(30_000);
+                        pacer.plan_repaint(0).apply_root_backdrop_at(&ctx, start + Duration::from_millis(900), solo);
+                    });
+                    textures.finish(&mut parked);
+                    assert_eq!(wakes.lock().unwrap().iter().filter(|(vp, _)| *vp == root)
+                        .map(|(_, d)| *d).min(), Some(Duration::from_secs(30)));
+                }
+            }
+        }
     }
 }
 
