@@ -178,7 +178,8 @@ impl FamilyReadout {
         self.last_refresh = None;
         self.expired_receipt = None;
         self.retry = None;
-        self.scoped_mode = false;
+        // Drop the request, not its provenance requirement. On a renewed
+        // transport a passive push is still not a receipt from Settings.
         self.scoped_read = None;
         self.enqueue_rejected = false;
     }
@@ -323,6 +324,14 @@ impl FamilyReadout {
                     personas.insert(persona.steam_id, MemberPresentation::observed(persona, now));
                 }
             }
+        }
+        // A passive read is never a receipt for this request. It can only
+        // retire an already displayed, contradicted fact. Do it at delivery:
+        // two passive changes may occur before the next paint.
+        if self.scoped_mode && matches!(event, Event::Family { steam_id, .. } if Some(*steam_id) == me)
+            && self.receipt.as_ref().is_some_and(|r| matches!(r.snapshot, Snapshot::NoFamily { .. }))
+        {
+            self.current(state, now);
         }
         let roster = match event {
             Event::SettingsFamilyReadback { request, result } if self.scoped_mode
@@ -536,7 +545,7 @@ impl Snapshot {
     // Compare the actual membership incarnation too, not names, counts, or group ID alone.
     fn matches_roster(&self, me: SteamId, live: &FamilyStatus) -> bool {
         match (self, &live.family) {
-            (Self::NoFamily { .. }, None) => live.role == FamilyRole::Unknown,
+            (Self::NoFamily { incoming }, None) => live.role == FamilyRole::Unknown && *incoming == live.invites.len(),
             (Self::Family { id, roles, .. }, Some(group)) => {
                 *id == group.id
                     && roles.len() == group.members.len()
@@ -551,7 +560,7 @@ impl Snapshot {
 
     fn matches_unscoped_catalog(&self,live:&FamilyStatus)->bool{
         match (self,&live.family){
-            (Self::NoFamily{..},None)=>true,
+            (Self::NoFamily { .. }, None) => true, // matches_roster already verified the live count
             (Self::Family{shared,roles,..},Some(group))=>{
                 let members=roles.iter().map(|(id,_,_)|*id).collect::<BTreeSet<_>>();
                 shared.as_ref()==group.shared_available.then(||Catalog::verified(group,&members)).as_ref()
@@ -1567,6 +1576,51 @@ mod tests {
         apply(&mut page, &mut state, login(8), None, later);
         apply(&mut page, &mut state, Event::Link(Link::Online), None, later);
         assert_eq!(read(&mut page, &state, later), single("Not verified for this session"));
+    }
+
+    #[test]
+    fn w53_m29zt_scoped_nofamily_invite_count_retires_on_passive_change() {
+        let start = FamilyReceiptStamp::now();
+        let ctx = egui::Context::default();
+        let status = |n: usize| FamilyStatus {
+            invites: (0..n).map(|i| model::FamilyInvite {
+                family_id: 10 + i as u64, inviter: 9, role: FamilyRole::Child, awaiting_2fa: false,
+            }).collect(), ..Default::default()
+        };
+        for (original, changed) in [(0, 1), (1, 0)] {
+            let mut state = State::default();
+            let mut page = FamilyReadout::default();
+            apply(&mut page, &mut state, login(7), None, start);
+            apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 }, None, start);
+            apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, start);
+            let mut request = None;
+            assert!(page.submit_refresh(&state, start, false, |r| { request = Some(r); true }));
+            let request = request.unwrap();
+            let now = advance(start, Duration::from_secs(1));
+            let passive = |n| Event::Family { steam_id: 7, result: Ok(status(n)) };
+            let exact = |r, n| Event::SettingsFamilyReadback { request: r, result: Ok(status(n)) };
+            apply(&mut page, &mut state, passive(original), Some(now), now);
+            apply(&mut page, &mut state, exact(request.clone(), original), Some(now), now);
+            assert!(english(|| page.rows(&ctx, &state, now)).contains(&("Incoming invitations".into(), original.to_string())));
+            apply(&mut page, &mut state, passive(changed), Some(now), now);
+            apply(&mut page, &mut state, passive(original), Some(now), now); // before paint
+            apply(&mut page, &mut state, exact(request.clone(), original), Some(now), now);
+            assert!(page.current(&state, now).is_none());
+            let later = advance(now, MAX_AGE);
+            let mut next = None;
+            assert!(page.submit_refresh(&state, later, true, |r| { next = Some(r); true }));
+            let after = advance(later, Duration::from_secs(1));
+            apply(&mut page, &mut state, passive(changed), Some(after), after);
+            apply(&mut page, &mut state, exact(request, original), Some(after), after);
+            assert!(page.current(&state, after).is_none() && page.retry.is_some());
+            let next = next.unwrap();
+            apply(&mut page, &mut state, exact(next.clone(), changed), Some(after), after);
+            assert!(english(|| page.rows(&ctx, &state, after)).contains(&("Incoming invitations".into(), changed.to_string())));
+            apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, after);
+            apply(&mut page, &mut state, passive(changed), Some(after), after);
+            apply(&mut page, &mut state, exact(next, changed), Some(after), after);
+            assert!(page.current(&state, after).is_none());
+        }
     }
 
     #[test]

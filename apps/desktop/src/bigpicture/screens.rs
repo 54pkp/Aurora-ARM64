@@ -33380,8 +33380,20 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
         area
     };
     let mut builder = egui::UiBuilder::new().max_rect(content_area).layout(egui::Layout::top_down(egui::Align::Min));
-    if let Some(h) = family_shell {
-        builder = builder.ui_stack_info(egui::UiStackInfo::default().with_tag_value(super::gap8::FAMILY_HEADER_TAG, h));
+    if page == "bp-family-management" {
+        // Bind the confirmation to what the native page can actually present,
+        // not just a page name left behind a PIN, drawer, OSK or another visit.
+        let visible = ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(content_area)
+            && ui.opacity() >= 0.99 && super::handoff::focused(ui.ctx())
+            && bp.active && !bp.in_game() && !f.app.demo && !f.app.exiting
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.launch_dialog
+            && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.guide_chord_sheet && !bp.chat_input_blocked;
+        let mut tags = egui::UiStackInfo::default().with_tag_value(
+            crate::builtin::settings::FAMILY_WEB_VISIT_TAG, visible.then_some(bp.page_focus_epoch));
+        if let Some(h) = family_shell { tags = tags.with_tag_value(super::gap8::FAMILY_HEADER_TAG, h); }
+        builder = builder.ui_stack_info(tags);
     }
     let mut child = ui.new_child(builder);
     child.set_clip_rect(content_area.intersect(ui.clip_rect()));

@@ -47,8 +47,21 @@ struct Prompt {
     online: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Surface {
+    #[default]
+    Desktop,
+    Family(u64),
+    Covered,
+}
+
 #[derive(Default)]
 pub(crate) struct Handoff {
+    surface: Surface,
+    origin: Option<egui::Id>,
+    restore: Option<egui::Id>,
+    #[cfg(test)]
+    capture: Option<Vec<Intent>>, // offline fixture: never dispatch a real external action
     pending: Option<Prompt>,
 }
 
@@ -61,9 +74,24 @@ enum Intent {
 impl Handoff {
     pub(crate) fn clear(&mut self) {
         self.pending = None;
+        self.origin = None;
+        self.restore = None;
+    }
+
+    pub(crate) fn bind_surface(&mut self, next: Surface) {
+        if self.surface != next || next == Surface::Covered { self.clear(); }
+        self.surface = next;
+    }
+
+    fn restore_origin(&mut self, trigger: &egui::Response) {
+        if self.restore == Some(trigger.id) {
+            self.restore = None;
+            trigger.request_focus();
+        }
     }
 
     fn begin(&mut self, site: Site, visit: Option<AccountVisit>, frame: u64, online: bool) {
+        if self.surface == Surface::Covered { return; }
         if let Some(visit) = visit.filter(|visit| visit.valid() && self.pending.is_none()) {
             self.pending = Some(Prompt {
                 site,
@@ -135,27 +163,37 @@ impl Handoff {
                 ctx.state.online(),
             );
         } else {
+            #[cfg(test)]
+            if let Some(intents) = &mut self.capture {
+                intents.push(Intent::Open(site));
+                return;
+            }
             crate::links::open_http(site.url());
         }
     }
 
-    pub(crate) fn show(&mut self, ui: &Ui, t: &Theme, ctx: &Ctx) {
-        if self.pending.is_none() {
-            return;
+    pub(crate) fn family_trigger(&mut self, ui: &Ui, ctx: &Ctx, trigger: &egui::Response) {
+        self.restore_origin(trigger);
+        if trigger.clicked() && self.pending.is_none() {
+            self.request(ui, ctx, Site::Family);
+            if self.pending.is_some() { self.origin = Some(trigger.id); }
         }
-        let Some(p) = self.current(
-            visit(ui, ctx),
-            ui.ctx().cumulative_frame_nr(),
-            ctx.state.online(),
-        ) else {
-            return;
+    }
+
+    // Rendering and the choice are shared with the offline harness. Only show()
+    // below dispatches an intent, so drawing tests never open a URL.
+    fn paint_prompt(&mut self, ui: &Ui, t: &Theme, live: Option<AccountVisit>, online: bool) -> Option<Intent> {
+        self.pending?;
+        let Some(p) = self.current(live, ui.ctx().cumulative_frame_nr(), online) else {
+            self.clear();
+            return None;
         };
         let mut cancel = false;
         let mut copy = false;
         let mut open = false;
         let id = egui::Id::unique(("settings-web", p.first, p.site.url()));
         let modal = w::modal(ui.ctx(), id).show(ui.ctx(), |ui| {
-            ui.set_width(410.0);
+            ui.set_width((ui.ctx().content_rect().width() - 72.0).clamp(1.0, 410.0));
             ui.label(w::text_bold(t!("Open in browser"), 18.0, t.text));
             let notice = if p.online {
                 t!("Check which account is signed in to Steam in your browser before making changes.")
@@ -178,7 +216,23 @@ impl Handoff {
             });
         });
         cancel |= modal.should_close() || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-        match self.choose(cancel, copy, open) {
+        let origin = self.origin;
+        let intent = self.choose(cancel, copy, open);
+        if self.pending.is_none() {
+            self.restore = origin;
+            ui.ctx().request_repaint();
+        }
+        intent
+    }
+
+    pub(crate) fn show(&mut self, ui: &Ui, t: &Theme, ctx: &Ctx) -> bool {
+        let intent = self.paint_prompt(ui, t, visit(ui, ctx), ctx.state.online());
+        #[cfg(test)]
+        if let Some(intents) = &mut self.capture {
+            intents.extend(intent);
+            return self.pending.is_some();
+        }
+        match intent {
             Some(Intent::Copy(site)) => ui.ctx().copy_text(site.url().into()),
             Some(Intent::Open(site))
                 if site.url().starts_with("https://help.steampowered.com/") =>
@@ -188,6 +242,7 @@ impl Handoff {
             Some(Intent::Open(site)) => crate::links::open_page(ui.ctx(), site.url()),
             None => {}
         }
+        self.pending.is_some()
     }
 }
 
@@ -203,6 +258,69 @@ mod tests {
         h.begin(Site::Guard, visit(7), 10, true);
         h
     }
+    #[test]
+    fn m29zt_embedded_child_family_web_handoff_reaches_dialog_and_returns_focus() {
+        use crate::builtin::{settings::family_render_fixture::Frames, settings_account::AccountPages};
+        use client::Event;
+        use model::{Family, FamilyMember, FamilyRole, FamilyStatus};
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            for (width, zoom) in [(900.0, 1.0), (640.0, 1.35)] {
+                let mut frames = Frames::new(width, zoom);
+                let mut state = client::State::default();
+                state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+                state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+                state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+                let child = Event::Family { steam_id: 7, result: Ok(FamilyStatus {
+                    role: FamilyRole::Child, family: Some(Family { id: 11, name: "Fixture".into(),
+                        members: vec![FamilyMember { steam_id: 7, role: FamilyRole::Child, ..Default::default() }],
+                        ..Default::default() }), ..Default::default() }) };
+                state.apply(&child);
+                let mut page = AccountPages::default();
+                page.family_event(&child, &state);
+                page.web.capture = Some(Vec::new());
+                let key = egui::Id::unique("bp_family_submodal_open");
+                let event = |pos, pressed| egui::Event::PointerButton { pos, pressed,
+                    button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                let rows = frames.paint(&mut page, &state, Some(17), vec![]);
+                let rows = if rows.iter().any(|(label, _)| label.ends_with(t!("Open on Steam"))) { rows }
+                    else { frames.paint(&mut page, &state, Some(17), vec![]) };
+                let pos = rows.iter().find(|(label, _)| label.ends_with(t!("Open on Steam"))).expect("visible real child Steam trigger").1;
+                let click = |frames: &mut Frames, page: &mut AccountPages| {
+                    frames.paint(page, &state, Some(17), vec![egui::Event::PointerMoved(pos), event(pos, true)]);
+                    frames.paint(page, &state, Some(17), vec![event(pos, false)]);
+                };
+                click(&mut frames, &mut page);
+                if !client::STANDALONE_ARM {
+                    assert_eq!(page.web.capture.as_deref(), Some(&[Intent::Open(Site::Family)][..]));
+                    assert!(page.web.pending.is_none());
+                    assert_ne!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(true));
+                    continue;
+                }
+                let origin = page.web.origin.expect("actual initiating button");
+                let rows = frames.paint(&mut page, &state, Some(17), vec![]);
+                assert!(rows.iter().any(|(s, _)| s == t!("Cancel")));
+                assert!(rows.iter().any(|(s, _)| s == t!("Copy link")));
+                assert!(rows.iter().any(|(s, _)| s == t!("Open in browser")));
+                assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(true));
+                // The existing controller bridge maps one B to this egui Escape.
+                let esc = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+                frames.paint(&mut page, &state, Some(17), vec![esc(true)]);
+                assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(false));
+                frames.paint(&mut page, &state, Some(17), vec![esc(false)]);
+                assert!(frames.gui.memory(|m| m.has_focus(origin)));
+                assert!(page.web.capture.as_ref().unwrap().is_empty());
+                click(&mut frames, &mut page);
+                assert!(page.web.pending.is_some());
+                frames.paint(&mut page, &state, None, vec![]); // PIN/drawer owns this frame
+                frames.paint(&mut page, &state, Some(18), vec![]);
+                assert!(page.web.pending.is_none() && page.web.restore.is_none());
+                assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(false));
+                assert!(page.web.capture.as_ref().unwrap().is_empty());
+            }
+        });
+    }
+
     #[test]
     fn only_fixed_websites() {
         for site in [
