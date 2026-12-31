@@ -211,6 +211,7 @@ impl MotionPreference {
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
+    stock_visit: crate::sized_images::HomeStockVisit,
     seen: Option<(egui::ViewportId, u64)>,
     selection: Option<(AppId, usize)>,
     // The last sampled motion time is held while focus is outside the carousel.
@@ -251,6 +252,7 @@ fn key() -> Id {
 pub(super) fn clear(ctx: &Context) {
     custom::clear(ctx);
     if let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<Scene>(key())) {
+        state.stock_visit.retire();
         state.clear_held_upgrade(ctx);
         // Preload uses the ordinary cache key; a different view may share it.
         // Drop Home's reference, not the other consumer's global texture.
@@ -697,7 +699,8 @@ impl Scene {
             });
         }
         let request = self.held_upgrade.as_ref().expect("one current demand").clone();
-        let polled = ctx.try_load_texture(&request.uri, egui::TextureOptions::LINEAR, Default::default());
+        let polled = self.stock_visit.poll(ctx, &request.uri, ||
+            ctx.try_load_texture(&request.uri, egui::TextureOptions::LINEAR, Default::default()));
         if self.held_upgrade.as_ref() != Some(&request) {
             return;
         }
@@ -837,6 +840,7 @@ fn poll(
     paint: custom::Paint,
     keep: [Option<AppId>; 2],
     resident: Option<&Art>,
+    stock_visit: &crate::sized_images::HomeStockVisit,
 ) -> (Option<Art>, Option<String>, bool, Option<Duration>) {
     let registered = gap15::registered_hero_url(art, app);
     if registered.is_none() {
@@ -883,7 +887,7 @@ fn poll(
     // A resident is admitted only for this exact AppID, after the per-pass
     // lease check. It is never used for a different app or changed source.
     let resident = resident.filter(|a| a.app == app && a._owner.is_none());
-    let (texture, uri, pending) = poll_urls_with_resident(ui, rect, &urls, resident);
+    let (texture, uri, pending) = poll_urls_with_resident(ui, rect, &urls, resident, Some(stock_visit));
     let ready = texture.zip(uri.as_ref()).map(|(texture, uri)| Art {
         app,
         uri: uri.clone(),
@@ -901,7 +905,7 @@ pub(super) fn poll_urls(
     rect: Rect,
     urls: &[String],
 ) -> (Option<SizedTexture>, Option<String>, bool) {
-    poll_urls_with_resident(ui, rect, urls, None)
+    poll_urls_with_resident(ui, rect, urls, None, None)
 }
 
 fn poll_urls_with_resident(
@@ -909,6 +913,7 @@ fn poll_urls_with_resident(
     rect: Rect,
     urls: &[String],
     resident: Option<&Art>,
+    visit: Option<&crate::sized_images::HomeStockVisit>,
 ) -> (Option<SizedTexture>, Option<String>, bool) {
     if !primitives::rect_is_finite(rect.intersect(ui.clip_rect())) {
         return (None, None, false);
@@ -929,10 +934,9 @@ fn poll_urls_with_resident(
         } else {
             home_hero_uri(url, rect.size(), density)
         };
-        match ui
-            .ctx()
-            .try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default())
-        {
+        let load = || ui.ctx().try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default());
+        let polled = if let Some(visit) = visit { visit.poll(ui.ctx(), &uri, load) } else { load() };
+        match polled {
             Ok(TexturePoll::Ready { texture })
                 if usable_hero_texture(texture) =>
             {
@@ -1000,6 +1004,7 @@ pub(super) fn paint(
         .data_mut(|d| d.remove_temp::<Scene>(key()))
         .unwrap_or_default();
     if scene.scope != Some(scope) {
+        scene.stock_visit.retire();
         scene.clear_held_upgrade(ctx);
         custom::clear(ctx);
         super::clear_home_backdrop_cache(ctx, None, None);
@@ -1042,6 +1047,7 @@ pub(super) fn paint(
         focused_index
     };
     let Some(index) = scene.index(cards, focus) else {
+        scene.stock_visit.retire();
         scene.clear_held_upgrade(ctx);
         custom::clear(ctx);
         return None;
@@ -1189,7 +1195,7 @@ pub(super) fn paint(
         {
             let _ = poll(
                 ui, rect, sources, app, custom::Paint::Preload { animate: true },
-                scene.custom_keep(), None,
+                scene.custom_keep(), None, &scene.stock_visit,
             );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
@@ -1222,6 +1228,7 @@ pub(super) fn paint(
             scene.custom_paint(app, now, moving),
             scene.custom_keep(),
             resident,
+            &scene.stock_visit,
         );
         // The poll can publish a replacement or confirmed miss. Do not keep
         // an outgoing/return ticket to that now-retired version.
@@ -1340,7 +1347,7 @@ pub(super) fn paint(
         if scene.warm_due(id, rect.size(), ctx.pixels_per_point(), false, now) {
             scene.preloaded = poll(
                 ui, rect, sources, id, custom::Paint::Preload { animate: false },
-                scene.custom_keep(), None,
+                scene.custom_keep(), None, &scene.stock_visit,
             ).1;
         }
     } else {
@@ -3635,10 +3642,17 @@ mod tests {
 
         let wakes: std::sync::Arc<std::sync::Mutex<Vec<(egui::ViewportId, Duration)>>> =
             Default::default();
+        let deadlines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         ctx.set_request_repaint_callback({
             let wakes = std::sync::Arc::clone(&wakes);
+            let deadlines = std::sync::Arc::clone(&deadlines);
             move |info| {
                 wakes.lock().unwrap().push((info.viewport_id, info.delay));
+                if info.delay > Duration::ZERO
+                    && let Some(source) = crate::sized_images::HomeStockVisit::test_repaint_source()
+                {
+                    deadlines.lock().unwrap().push((info.viewport_id, info.delay, source));
+                }
             }
         });
         let take_wakes = || std::mem::take(&mut *wakes.lock().unwrap());
@@ -3681,6 +3695,11 @@ mod tests {
         let card_b_shared_cold = w53_card(53008, "SHARED-COLD");
         let card_b_shared_sized = w53_card(53009, "SHARED-SIZED");
 
+        let card_retired = [
+            w53_card(53012, "VISIBLE-COLD"), w53_card(53013, "VISIBLE-SIZED"),
+            w53_card(53014, "ORDINARY-COLD"), w53_card(53015, "ORDINARY-SIZED"),
+        ];
+
         let mut stock_url = |app_id: AppId| -> (String, String) {
             let mut url = String::new();
             let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 0.05), |ui| {
@@ -3700,8 +3719,11 @@ mod tests {
         let (b_shared_cold_url, b_shared_cold_uri) = stock_url(card_b_shared_cold.app_id);
         let (b_shared_sized_url, b_shared_sized_uri) = stock_url(card_b_shared_sized.app_id);
 
+        let retired_sources = card_retired.each_ref().map(|card| stock_url(card.app_id));
+
         let a_png = w53_solid_png(160, 80, A_RGB);
         let b_png = w53_solid_png(160, 80, B_RGB);
+        for (source, _) in &retired_sources { cache.test_seed_disk(source, &b_png); }
         cache.test_seed_disk(&a_url, &a_png);
         cache.test_seed_disk(&b_ready_url, &b_png);
         cache.test_seed_disk(&b_join_cold_url, &b_png);
@@ -4241,6 +4263,131 @@ mod tests {
         let (c2_ready, c2_uploaded, _) = poll_other_vp(&mut textures, &b_shared_sized_uri, 282.07);
         assert_eq!(c2_uploaded.iter().filter(|u| *u == &b_shared_sized_uri).count(), 1);
         assert!(w53_pixel_matches(c2_ready.expect("secondary viewport drew shared B").1, B_RGB));
+        // C3/C4: unlike warm-only C1/C2, the old Home actually SELECTS B.
+        // A remains the resident/drawn backdrop: B cannot be retired by an LRU forget.
+        let root = egui::ViewportId::ROOT;
+        for (i, (url, uri)) in retired_sources.iter().enumerate() {
+            let cold = i % 2 == 0;
+            let ordinary_root = i >= 2;
+            let base_t = 300.0 + 60.0 * i as f64;
+            let t = base_t + 52.0;
+            let visit = 30 + 2 * i as u64;
+            let cards = [card_a.clone(), card_retired[i].clone()];
+            let (a, _) = mount_static_a(&mut textures, &mut backdrop, base_t, visit, &mut queue);
+            assert!(poll_other_vp(&mut textures, uri, t).0.is_none());
+            if !cold {
+                w53_drive_cache(&rt, &cache, url);
+                assert!(poll_other_vp(&mut textures, uri, t + 0.01).0.is_none());
+                assert_eq!(sized.test_pending_waiters(uri), Some(1));
+            }
+            let child_pass = ctx.cumulative_pass_nr_for(other_vp);
+            let old = run_home(&mut textures, &mut backdrop, &cards, Some(1), t + 0.02, true, visit);
+            assert_eq!(old.drawn.len(), 1);
+            assert_eq!(old.drawn[0].0, a);
+            assert!(w53_pixel_matches(old.drawn[0].3, A_RGB));
+            assert!(!old.uploaded_uris.contains(uri));
+            assert_eq!(backdrop.as_deref(), Some(a_uri.as_str()));
+            let old_scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            assert_eq!(old_scene.selection, Some((card_retired[i].app_id, 1)));
+            if cold {
+                assert_eq!(cache.test_waiter_count(url), 2);
+                assert!(cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit));
+            } else {
+                assert_eq!(sized.test_pending_waiters(uri), Some(2));
+                assert!(sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit));
+            }
+
+            let mut gone = ctx.run_ui(make_raw(root, t + 0.03), |ui| {
+                retain_secondary(ui);
+                if ordinary_root {
+                    // C5/C6: another ROOT screen really watches the same job before
+                    // end-pass removes Home. Its ordinary witness must win the join.
+                    assert!(matches!(ui.ctx().try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default()),
+                        Ok(TexturePoll::Pending { .. })));
+                }
+            });
+            textures.finish(&mut gone);
+            backdrop = None;
+            assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
+            assert_eq!(ctx.cumulative_pass_nr_for(other_vp), child_pass);
+            let _ = take_wakes();
+            if cold {
+                assert!(cache.test_is_pending(url));
+                assert_eq!(cache.test_admitted_in_flight(), 1);
+                assert!(!cache.test_home_waiter(url, &ctx, root, &old_scene.stock_visit));
+                w53_drive_cache(&rt, &cache, url);
+            } else {
+                assert_eq!(sized.test_queued_jobs(), 1);
+                assert!(!sized.test_home_waiter(uri, &ctx, root, &old_scene.stock_visit));
+                assert!(sized.test_run_next_job(&mut queue));
+            }
+            let completed = take_wakes();
+            assert_eq!(completed.iter().filter(|w| **w == (other_vp, Duration::ZERO)).count(), 1);
+            assert_eq!(completed.iter().filter(|w| **w == (root, Duration::ZERO)).count(), usize::from(ordinary_root),
+                "retired Home cannot wake ROOT; a separate live ROOT consumer still can");
+            assert_eq!(completed.len(), 1 + usize::from(ordinary_root));
+
+            if cold && ordinary_root {
+                assert!(poll_other_vp(&mut textures, uri, t + 0.04).0.is_none());
+                assert_eq!(sized.test_queued_jobs(), 1);
+                let _ = take_wakes();
+                assert!(sized.test_run_next_job(&mut queue));
+                assert_eq!(take_wakes(), vec![(other_vp, Duration::ZERO)]);
+            } else if cold {
+                // The child turns the completed bytes into one still-suspended resize.
+                let (pending, uploads, _) = poll_other_vp(&mut textures, uri, t + 0.04);
+                assert!(pending.is_none() && !uploads.contains(uri));
+                assert_eq!(sized.test_pending_waiters(uri), Some(1));
+                let before_attach = ctx.cumulative_pass_nr_for(other_vp);
+                // No synthetic warm-up pass: drive only a genuine preceding ZERO
+                // if egui carried an immediate tick. The first positive aggregate
+                // must be the new Home's OWN request from its exact source/paint pass.
+                for delivery in 0..=1 {
+                    deadlines.lock().unwrap().clear();
+                    let attached = run_home(&mut textures, &mut backdrop, &cards[1..], Some(0),
+                        t + 0.05 + 0.001 * f64::from(delivery), true, visit + 1);
+                    let fresh = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+                    assert_ne!(fresh.scope, old_scene.scope);
+                    assert!(!fresh.stock_visit.same(&old_scene.stock_visit));
+                    assert!(sized.test_home_waiter(uri, &ctx, root, &fresh.stock_visit));
+                    assert_eq!(sized.test_pending_waiters(uri), Some(2));
+                    assert_eq!(sized.test_queued_jobs(), 1);
+                    assert!(!sized.test_is_ready(uri));
+                    assert!(attached.drawn.is_empty() && !attached.uploaded_uris.contains(uri));
+                    assert_eq!(ctx.cumulative_pass_nr_for(other_vp), before_attach);
+                    if delivery == 0 && attached.delay == Duration::ZERO { continue; }
+                    assert!(attached.delay > Duration::ZERO && attached.delay <= Duration::from_millis(325));
+                    let observed = deadlines.lock().unwrap();
+                    let first = observed.first().expect("positive deadline must originate inside stock poll");
+                    let (target, delay, (owner, source_view, pass, texture)) = first;
+                    assert_eq!((*target, *source_view), (root, root));
+                    assert_eq!(Some((root, *pass)), fresh.seen);
+                    assert!(owner.same(&fresh.stock_visit) && texture == uri);
+                    assert_eq!(*delay, attached.delay, "unrelated/child positive cannot satisfy the deadline");
+                    break;
+                }
+
+                let _ = take_wakes();
+                assert!(sized.test_run_next_job(&mut queue));
+                let finished = take_wakes();
+                assert_eq!(finished.len(), 2);
+                for vp in [root, other_vp] {
+                    assert_eq!(finished.iter().filter(|w| **w == (vp, Duration::ZERO)).count(), 1);
+                }
+            }
+            assert!(!sized.test_run_next_job(&mut queue), "no duplicate shared job");
+            let (ready, uploads, _) = poll_other_vp(&mut textures, uri, t + 0.07);
+            assert_eq!(uploads.iter().filter(|u| *u == uri).count(), 1);
+            let (id, pixel) = ready.expect("live child must draw B");
+            assert!(w53_pixel_matches(pixel, B_RGB));
+            if cold && !ordinary_root {
+                let same = run_home(&mut textures, &mut backdrop, &cards[1..], Some(0), t + 0.08, true, visit + 1);
+                assert_eq!(same.drawn.len(), 1);
+                assert_eq!(same.drawn[0].0, id);
+                assert!(w53_pixel_matches(same.drawn[0].3, B_RGB));
+                assert!(!same.uploaded_uris.contains(uri), "ROOT reuses the child's single upload");
+            }
+        }
         secondary.set(None);
 
         // ---------- Stage D: Localized ?aurora_art= alias warm-only vs visible join ----------
@@ -4248,7 +4395,7 @@ mod tests {
         let loc_warm_uri = home_hero_uri(loc_warm_url, logical_size, scale);
         cache.test_seed_disk(loc_warm_url, &b_png);
         let _ = take_wakes();
-        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.0), |ui| {
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 580.0), |ui| {
             assert!(matches!(
                 crate::sized_images::warm_load_image(ui.ctx(), &loc_warm_uri),
                 Ok(ImagePoll::Pending { .. })
@@ -4265,7 +4412,7 @@ mod tests {
         let loc_join_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/53011/zh/library_hero.jpg?aurora_art=schinese,en/library_hero.jpg";
         let loc_join_uri = home_hero_uri(loc_join_url, logical_size, scale);
         cache.test_seed_disk(loc_join_url, &b_png);
-        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.05), |ui| {
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 580.05), |ui| {
             assert!(matches!(
                 crate::sized_images::warm_load_image(ui.ctx(), &loc_join_uri),
                 Ok(ImagePoll::Pending { .. })
@@ -4273,7 +4420,7 @@ mod tests {
         });
         textures.finish(&mut out);
         assert_eq!(cache.test_waiter_count(loc_join_url), 0);
-        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 290.06), |ui| {
+        let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 580.06), |ui| {
             assert!(matches!(
                 ui.ctx().try_load_image(&loc_join_uri, Default::default()),
                 Ok(ImagePoll::Pending { .. })

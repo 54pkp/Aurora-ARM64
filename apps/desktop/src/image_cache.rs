@@ -204,35 +204,7 @@ fn maybe_schedule_trim(rt: &tokio::runtime::Handle, dir: &PathBuf) {
 
 const MAX_BYTES_WAITERS: usize = 4;
 
-#[derive(Clone)]
-struct BytesWake {
-    ctx: egui::Context,
-    view: egui::ViewportId,
-}
-
-impl BytesWake {
-    fn new(ctx: &egui::Context) -> Self {
-        Self { ctx: ctx.clone(), view: ctx.viewport_id() }
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        self.ctx == other.ctx && self.view == other.view
-    }
-
-    fn repaint(&self) {
-        self.ctx.request_repaint_of(self.view);
-    }
-}
-
-fn push_unique_bytes_waiter(waiters: &mut Vec<BytesWake>, ctx: &egui::Context) {
-    if waiters.len() >= MAX_BYTES_WAITERS {
-        return;
-    }
-    let wake = BytesWake::new(ctx);
-    if !waiters.iter().any(|previous| previous.same(&wake)) {
-        waiters.push(wake);
-    }
-}
+use crate::sized_images::CompletionWake as BytesWake;
 
 #[derive(Clone)]
 enum Entry {
@@ -475,11 +447,11 @@ impl ImageCache {
         unsafe { String::from_utf8_unchecked(hex.to_vec()) }
     }
 
-    fn load_with_mode(&self, ctx: &egui::Context, uri: &str, visible: bool) -> BytesLoadResult {
+    fn load_with_mode(&self, ctx: &egui::Context, uri: &str, visible: bool, demand_uri: &str) -> BytesLoadResult {
         if let Some((slot, sources)) = localized_art_sources(uri) {
             // Cache successful bytes and failures under the actual URL, never
             // under the locale alias (fallback must not poison the primary).
-            return load_first_art_checked(&sources, |source| self.load_with_mode(ctx, source, visible), |source, bytes| {
+            return load_first_art_checked(&sources, |source| self.load_with_mode(ctx, source, visible, demand_uri), |source, bytes| {
                 let header = ready_art_header(&lock_unpoisoned(&self.entries), source, bytes);
                 if header.is_none() && visible { ctx.request_repaint_after(LOAD_RETRY); }
                 header.map(|header| header.accepts(slot))
@@ -501,7 +473,7 @@ impl ImageCache {
                     Entry::Pending(waiters) => {
                         if lock_unpoisoned(&self.live_loads).get(uri).and_then(Weak::upgrade).is_some() {
                             if visible {
-                                push_unique_bytes_waiter(waiters, ctx);
+                                BytesWake::new(ctx, demand_uri).join(waiters, MAX_BYTES_WAITERS);
                             }
                             return Ok(BytesPoll::Pending { size: None });
                         }
@@ -560,7 +532,7 @@ impl ImageCache {
             let epoch = self.generation.load(Ordering::Acquire);
             let path = self.dir.join(Self::key(source));
             let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only && !suppress_remote).then(|| path.clone()));
-            let waiters = if visible { vec![BytesWake::new(ctx)] } else { Vec::new() };
+            let waiters = if visible { vec![BytesWake::new(ctx, demand_uri)] } else { Vec::new() };
             map.insert(uri.to_string(), Entry::Pending(waiters));
             (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission, suppress_remote)
         };
@@ -592,9 +564,7 @@ impl ImageCache {
                     _ => Vec::new(),
                 };
                 for wake in extra {
-                    if !waiters.iter().any(|existing| existing.same(wake)) {
-                        waiters.push(wake.clone());
-                    }
+                    wake.clone().join(&mut waiters, usize::MAX);
                 }
                 insert_cache_entry(&mut map, &mut lock_unpoisoned(&oversize), uri.clone(), e, std::time::Instant::now());
                 drop(map);
@@ -613,9 +583,7 @@ impl ImageCache {
                     _ => Vec::new(),
                 };
                 for wake in extra {
-                    if !waiters.iter().any(|existing| existing.same(wake)) {
-                        waiters.push(wake.clone());
-                    }
+                    wake.clone().join(&mut waiters, usize::MAX);
                 }
                 remember_oversize(&mut map, &mut lock_unpoisoned(&oversize), &uri, saved, std::time::Instant::now());
                 drop(map);
@@ -917,6 +885,13 @@ impl ImageCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_home_waiter(&self, uri: &str, ctx: &egui::Context, view: egui::ViewportId, visit: &crate::sized_images::HomeStockVisit) -> bool {
+        let key = Self::test_source_key(uri);
+        matches!(lock_unpoisoned(&self.entries).get(&key), Some(Entry::Pending(waiters))
+            if waiters.iter().any(|w| w.live_home(ctx, view, visit)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_waiter_count(&self, uri: &str) -> usize {
         let key = Self::test_source_key(uri);
         match lock_unpoisoned(&self.entries).get(&key) {
@@ -1118,7 +1093,7 @@ impl BytesLoader for ImageCache {
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
         let visible = !crate::sized_images::is_warm_bytes_demand(ctx, uri);
-        self.load_with_mode(ctx, uri, visible)
+        self.load_with_mode(ctx, uri, visible, uri)
     }
 
     fn forget(&self, uri: &str) {
