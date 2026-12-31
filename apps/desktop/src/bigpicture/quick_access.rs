@@ -6083,6 +6083,12 @@ impl QuickAccess {
             }
             self.voice_active = tab == SteamRailTab::Voice;
             self.help_active = tab == SteamRailTab::Help;
+            if self.help_active {
+                // A different rail was active. Start from the Help root's
+                // first complete row, never the previous visit's scroll,
+                // inertia, pending row reveal or pointer focus.
+                enter_help_view(&mut self.help_state, tab.tab_id());
+            }
             if self.voice_active {
                 // Stock subsystem and B routing stay on an inert Friends base;
                 // the live call tab has its own focus and scroll registry.
@@ -21731,10 +21737,25 @@ fn help_guide_intro(rows: &mut DrawerRows<'_>) {
         i18n::Lang::Russian => "Проверяйте уведомления и меняйте настройки, не выходя из игры.",
         i18n::Lang::English => "Check notifications and change settings without leaving your game.",
     };
-    help_paragraph(rows, caption);
+    help_paragraph_with_read_stops(rows, caption, Some(qa_id("help-guide-intro-body")));
+}
+
+fn help_intro_read_stop(rows: &mut DrawerRows<'_>, id: Id, rect: Rect, clip: Rect) {
+    // Unclipped geometry participates in directional reveal, but never
+    // registers a hit region or claims Select on a read-only line group.
+    rows.focus.passive_page_geometry(rows.ui, std::iter::once((id, rect)));
+    let visible = rect.intersect(clip);
+    if rows.active && rows.focus.current == Some(id) && visible.is_positive() {
+        rows.ui.painter().with_clip_rect(clip)
+            .rect_filled(visible, paint::radius(3.0 * rows.s), rows.theme.surface);
+    }
 }
 
 fn help_caption(rows: &mut DrawerRows<'_>, caption: &str) {
+    help_caption_with_read_stop(rows, caption, None);
+}
+
+fn help_caption_with_read_stop(rows: &mut DrawerRows<'_>, caption: &str, read_id: Option<Id>) {
     let s = rows.s;
     let pad = (4.0*s).min(rows.span.span()*0.1);
     let galley = qam_full_text_layout(rows.ui.painter(), caption, w::font_semibold(15.5*s),
@@ -21745,20 +21766,40 @@ fn help_caption(rows: &mut DrawerRows<'_>, caption: &str) {
     rows.y += 6.0*s;
     let rect = Rect::from_min_size(pos2(rows.span.min+pad, rows.y),
         vec2(rows.span.span()-2.0*pad, h));
-    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()).intersect(rect));
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
+    if let Some(id) = read_id { help_intro_read_stop(rows, id, rect, clip); }
+    let painter = rows.ui.painter().with_clip_rect(clip);
     paint::line_galley(&painter, rect.left_center(), Align2::LEFT_CENTER,
         caption, galley, rows.theme.text_faint);
     rows.y = rect.bottom()+6.0*s;
 }
 
 fn help_paragraph(rows: &mut DrawerRows<'_>, caption: &str) {
+    help_paragraph_with_read_stops(rows, caption, None);
+}
+
+fn help_paragraph_with_read_stops(rows: &mut DrawerRows<'_>, caption: &str, read_id: Option<Id>) {
     let p = rows.ui.painter().clone();
     let pad = (4.0*rows.s).min(rows.span.span()*0.1);
     let galley = qam_full_text_layout(&p, caption, w::font(18.0*rows.s), rows.theme.text,
         rows.span.span()-2.0*pad);
     let rect = rows.next_rect(galley.size().y / rows.s);
-    p.with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()).intersect(rect))
-        .galley(rect.min + vec2(pad, 0.0) - galley.rect.min.to_vec2(), galley, rows.theme.text);
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let clip = viewport.intersect(rect);
+    let origin = rect.min + vec2(pad, 0.0) - galley.rect.min.to_vec2();
+    if let Some(id) = read_id {
+        // Leave room for the view's reveal margin and adjacent reading groups.
+        // Stable per-line IDs never overlap either real action's widget ID.
+        let budget = viewport.height() * 0.7;
+        for (start, top, bottom) in qam::help::text_reveal_pages(&galley, budget) {
+            let group = Rect::from_min_max(
+                pos2(rect.left() + pad, origin.y + top),
+                pos2(rect.right() - pad, origin.y + bottom),
+            );
+            help_intro_read_stop(rows, id.with(start), group, clip);
+        }
+    }
+    p.with_clip_rect(clip).galley(origin, galley, rows.theme.text);
 }
 
 fn draw_help_visit(
@@ -21789,7 +21830,8 @@ fn draw_help_visit(
             }
         }
         HelpVisit::Guide { shortcuts: false } => {
-            help_caption(rows, &format!("1. {}", t!("Quick Access")));
+            help_caption_with_read_stop(rows, &format!("1. {}", t!("Quick Access")),
+                Some(qa_id("help-guide-intro-heading")));
             help_guide_intro(rows);
             if help_button(rows, style, qa_id("help-guide-next"), t!("STEAM Shortcuts")) {
                 next = Some(HelpNav::ShowShortcuts);
@@ -21807,6 +21849,133 @@ fn draw_help_visit(
     if back { Some(HelpNav::Back) } else { next }
 }
 
+
+#[test]
+fn w53_qam_help_root_rail_reentry_reveals_support_and_retires_old_input() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let theme = Theme::daylight();
+    let full = Rect::from_min_size(pos2(0., 0.), vec2(900., 550.));
+    let support = HelpEntry::Support.id();
+    let guide = HelpEntry::Guide.id();
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (auto_view, pct) in [(true, 100), (true, 150), (false, 100), (false, 150)] {
+                let (_, s) = rail::LauncherQamFrame { full, body: full, picture_scale: 1.42, auto_view }
+                    .layout(1.0, pct, false, 1.0);
+                let style = Gap12::for_surface(full, full, 1.0, s, true).unwrap();
+                let step = style.px(60.0).max(paint::MIN_HIT_TARGET_PX) + style.px(30.0);
+                let clip = Rect::from_min_size(pos2(550., 40.), vec2(320., step * 1.1));
+                let mut drawer = QuickAccess::new(0., Section::System);
+                drawer.steam_mode = true;
+                let select = |drawer: &mut QuickAccess, tab| {
+                    drawer.apply_steam_rail_selection(SteamRailActivation { tab, enter_decky_body: false })
+                };
+                let contact = |pressed| vec![
+                    Event::PointerMoved(pos2(clip.center().x, clip.top() + step * 0.2)),
+                    Event::PointerButton {
+                        pos: pos2(clip.center().x, clip.top() + step * 0.2),
+                        pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                    },
+                ];
+                let mut frame = |drawer: &mut QuickAccess, press: bool, events| {
+                    let active = !drawer.body_input_gate.blocked();
+                    let mut receipt = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(full), events, ..Default::default()
+                    }, |ui| {
+                        let body = clipped_child(ui, clip, clip);
+                        let offset = drawer.help_state.scroll.pos;
+                        let focus = &mut drawer.help_state.focus;
+                        focus.begin_drawer(&body, None, active && press, |_| false, false);
+                        let mut rows = DrawerRows { ui: &body, theme: &theme, focus, clip,
+                            span: clip.x_range(), y: clip.top() - offset, s, active,
+                            place: Place::Page, open_style: true };
+                        let nav = help_root_rows(&mut rows, Some(style));
+                        let support_visible = ctx.viewport(|v| v.this_pass.widgets.get(support)
+                            .is_some_and(|w| clip.contains_rect(w.rect) && w.interact_rect.is_positive()));
+                        receipt = Some((nav, support_visible));
+                    });
+                    textures.finish(&mut out);
+                    receipt.unwrap()
+                };
+                assert!(select(&mut drawer, SteamRailTab::Help));
+                drawer.body_input_gate.presented(SteamRailTab::Help, true, true, false);
+                drawer.help_state.scroll.pos = 2.0 * step;
+                drawer.help_state.scroll.target = 2.0 * step;
+                drawer.help_state.steam_manual_row = Some(guide);
+                drawer.help_state.focus.current = Some(guide);
+                let visit = drawer.visit;
+                // A same-tab selection isn't a new visit and must not snap
+                // the current manually scrolled root back to the top.
+                drawer.select_steam_tab(SteamRailTab::Help);
+                assert_eq!(drawer.visit, visit);
+                assert_eq!(drawer.help_state.scroll.pos, 2.0 * step);
+                assert_eq!(drawer.help_state.steam_manual_row, Some(guide));
+                assert_eq!(frame(&mut drawer, false, vec![]), (None, false));
+                assert_eq!(frame(&mut drawer, false, contact(true)), (None, false));
+
+                assert!(select(&mut drawer, SteamRailTab::Media));
+                assert!(select(&mut drawer, SteamRailTab::Help));
+                assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Help.tab_id()));
+                assert_eq!((drawer.help_state.scroll.pos, drawer.help_state.scroll.target), (0.0, 0.0));
+                assert_eq!(drawer.help_state.steam_manual_row, None);
+                assert_ne!(drawer.visit, visit);
+                drawer.body_input_gate.presented(SteamRailTab::Help, true, true, true);
+                assert!(drawer.body_input_gate.blocked());
+                assert_eq!(frame(&mut drawer, true, contact(false)).0, None);
+                drawer.body_input_gate.presented(SteamRailTab::Help, true, true, false);
+                assert_eq!(frame(&mut drawer, false, vec![]), (None, true));
+                drawer.help_state.focus.current = Some(support);
+                assert_eq!(
+                    frame(&mut drawer, true, vec![]).0,
+                    Some(HelpNav::Enter(HelpEntry::Support)),
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn w53_qam_tour_intro_long_paragraph_paints_every_passive_group() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let theme = Theme::daylight();
+    let full = Rect::from_min_size(pos2(0., 0.), vec2(900., 550.));
+    let clip = Rect::from_min_size(pos2(550., 25.), vec2(180., 100.));
+    let id = qa_id("help-guide-intro-body");
+    let text = "Synthetic label with four words and a long reading span. ".repeat(16) + "Final marker.";
+    let mut focus = Focus::default();
+    let mut receipt = None;
+    let mut out = ctx.run_ui(egui::RawInput {
+        focused: true, screen_rect: Some(full), ..Default::default()
+    }, |ui| {
+        let body = clipped_child(ui, clip, clip);
+        focus.current = Some(id.with(0_usize));
+        focus.begin_drawer(&body, None, true, |_| false, false);
+        let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus, clip,
+            span: clip.x_range(), y: clip.top(), s: 1.5, active: true,
+            place: Place::Page, open_style: true };
+        help_paragraph_with_read_stops(&mut rows, &text, Some(id));
+        let registered = (0_usize..256).filter(|&i| rows.focus.exists(id.with(i))).collect::<Vec<_>>();
+        let hit_regions = ctx.viewport(|v| registered.iter().any(|&i| v.this_pass.widgets.get(id.with(i)).is_some()));
+        receipt = Some((registered, hit_regions, rows.focus.take_press()));
+    });
+    textures.with_frame(&mut out, |_, output| {
+        let actual = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.text() == text.as_str() => Some(&text_shape.galley),
+            _ => None,
+        }).expect("production layout keeps the full text");
+        let pages = qam::help::text_reveal_pages(actual, clip.height() * 0.7);
+        let (registered, hit_regions, unconsumed_a) = receipt.take().unwrap();
+        assert!(pages.len() > 4 && actual.text().ends_with("Final marker."));
+        assert_eq!(registered, pages.iter().map(|page| page.0).collect::<Vec<_>>());
+        assert!(!hit_regions && !unconsumed_a);
+    });
+}
 
 #[test]
 fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
@@ -21898,6 +22067,46 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
             let (root, _) = frame(&mut drawer, &bp, None, Some(guide), true, Some(0.0), clip, vec![]);
             assert_eq!(root.0, Some(HelpNav::Enter(HelpEntry::Guide)));
             apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, root.0.unwrap(), HelpSupport::SignIn);
+            let intro = Rect::from_min_size(clip.min, vec2(180., 145.));
+            let intro_heading = qa_id("help-guide-intro-heading");
+            let intro_body_first = qa_id("help-guide-intro-body").with(0_usize);
+            let intro_key = |key| [true, false].into_iter().map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+            }).collect::<Vec<_>>();
+            frame(&mut drawer, &bp, None, None, false, None, intro, vec![]);
+            assert_eq!(frame(&mut drawer, &bp, None, None, false, None, intro, vec![]).0.2, Some(next));
+            let mut stops = Vec::new();
+            for _ in 0..32 {
+                let (move_up, _) = frame(&mut drawer, &bp, None, None, false, None, intro, intro_key(egui::Key::ArrowUp));
+                let id = move_up.2.expect("Intro Up finds a reading stop");
+                assert!(id != next && id != back && !stops.contains(&id));
+                assert_eq!((move_up.0, move_up.4), (None, None), "reading never shows Select");
+                stops.push(id);
+                let (shown, _) = frame(&mut drawer, &bp, None, None, false, None, intro, vec![]);
+                assert_eq!((shown.2, shown.4), (Some(id), None));
+                let target = shown.1.expect("registered Intro geometry");
+                assert!(intro.expand(0.5).contains_rect(target), "the active line group is readable");
+                let (enter, _) = frame(&mut drawer, &bp, None, None, false, None, intro, intro_key(egui::Key::Enter));
+                assert_eq!((enter.0, enter.2, enter.4), (None, Some(id), None));
+                let (pad_a, _) = frame(&mut drawer, &bp, None, None, true, None, intro, vec![]);
+                assert_eq!((pad_a.0, pad_a.2, pad_a.4), (None, Some(id), None));
+                let pos = target.center();
+                for pressed in [true, false] {
+                    let (tap, _) = frame(&mut drawer, &bp, None, None, false, None, intro,
+                        vec![Event::PointerMoved(pos), Event::PointerButton {
+                            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                        }]);
+                    assert_eq!((tap.0, tap.2, tap.4), (None, Some(id), None));
+                }
+                if id == intro_heading { break; }
+            }
+            assert_eq!(stops.last(), Some(&intro_heading));
+            assert!(stops.contains(&intro_body_first), "Up can read the first paragraph lines");
+            for id in stops.iter().rev().skip(1).copied().chain(std::iter::once(next)) {
+                let (down, _) = frame(&mut drawer, &bp, None, None, false, None, intro, intro_key(egui::Key::ArrowDown));
+                assert_eq!((down.0, down.2), (None, Some(id)));
+            }
+            drawer.help_state.scroll = Scroller::default();
             let (first, _) = frame(&mut drawer, &bp, None, Some(next), false, Some(0.0), clip, vec![]);
             let next_rect = first.1.expect("actual next target was laid out");
             let offset = if clip.contains_rect(next_rect) { 0.0 } else { next_rect.top() - clip.top() - 4.0 };
