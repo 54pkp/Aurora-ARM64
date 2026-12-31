@@ -11730,6 +11730,7 @@ mod tests {
             entered_shapes.push(egui::epaint::ClippedShape {
                 clip_rect: quiet.rect,
                 shape: Shape::circle_filled(center,radius,SpPalette::BLUE_8),
+                transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
             });
             assert!(!news_dot_in_hit(&entered_shapes,entered.interact_rect),
                 "a circle clipped out of the current hit is not a painted dot");
