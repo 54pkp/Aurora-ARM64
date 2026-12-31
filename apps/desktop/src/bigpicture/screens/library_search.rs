@@ -168,10 +168,32 @@ pub(crate) struct LibraryFacetEntry<'a> {
     pub genres_and_tags: &'a [&'a str],
 }
 
+/// Truthful local install observation. Existing ordinary-game callers keep
+/// their legacy boolean policy; soundtrack candidates require exact proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum LibraryInstallObservation {
+    #[default]
+    Absent,
+    Verified,
+    Pending,
+    Unavailable,
+}
+
+impl LibraryInstallObservation {
+    pub(crate) fn from_legacy(installed:bool)->Self {
+        if installed {Self::Verified}else{Self::Absent}
+    }
+    pub(crate) fn verified(self)->bool {self==Self::Verified}
+    pub(crate) fn unresolved(self)->bool {matches!(self,Self::Pending|Self::Unavailable)}
+}
+
 /// A zero or missing manifest size is not a verified byte count. Installed
 /// evidence is independent of a known count; no installed copy is last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LibrarySizeFact {
+    // Distinct non-size observations sort after known absence.
+    InstallUnavailable,
+    InstallPending,
     #[default]
     NotInstalled,
     InstalledUnknown,
@@ -180,8 +202,16 @@ pub(crate) enum LibrarySizeFact {
 
 impl LibrarySizeFact {
     pub(crate) fn from_observation(installed: bool, bytes: Option<u64>) -> Self {
-        if !installed { return Self::NotInstalled; }
-        bytes.filter(|n| *n > 0).map_or(Self::InstalledUnknown, Self::Known)
+        Self::from_install_observation(LibraryInstallObservation::from_legacy(installed),bytes)
+    }
+    pub(crate) fn from_install_observation(local:LibraryInstallObservation,bytes:Option<u64>)->Self {
+        match local {
+            LibraryInstallObservation::Absent=>Self::NotInstalled,
+            LibraryInstallObservation::Pending=>Self::InstallPending,
+            LibraryInstallObservation::Unavailable=>Self::InstallUnavailable,
+            LibraryInstallObservation::Verified=>bytes.filter(|n|*n>0)
+                .map_or(Self::InstalledUnknown,Self::Known),
+        }
     }
 }
 
@@ -282,13 +312,19 @@ impl LibraryFilterState {
 
     /// Pure multi-facet predicate checking whether `entry` satisfies all active filters.
     pub(crate) fn matches(&self, entry: &LibraryFacetEntry<'_>) -> bool {
+        self.matches_with_local_observation(entry,LibraryInstallObservation::from_legacy(entry.installed_local))
+    }
+
+    pub(crate) fn matches_with_local_observation(&self,entry:&LibraryFacetEntry<'_>,
+        local:LibraryInstallObservation)->bool
+    {
         if !self.compatibility().matches(entry.controller_full,entry.deck_compat,entry.steamos_compat) {
             return false;
         }
         match self.install_scope {
             LibraryInstallScope::All => {}
             LibraryInstallScope::InstalledLocal => {
-                if !entry.installed_local {
+                if !local.verified() {
                     return false;
                 }
             }
@@ -298,7 +334,7 @@ impl LibraryFilterState {
                 }
             }
             LibraryInstallScope::NotInstalled => {
-                if entry.installed_local || entry.installed_remote {
+                if local!=LibraryInstallObservation::Absent || entry.installed_remote {
                     return false;
                 }
             }
