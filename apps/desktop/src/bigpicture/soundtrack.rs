@@ -686,6 +686,7 @@ impl Active {
         {
             return None;
         }
+        #[cfg(any(target_os = "linux", test))]
         if self.output_unconfirmed_at(now) {
             return self.latest_generation.filter(|g| *g != 0 && self.closed_generation != Some(*g))
                 .map(DetailReadback::OutputAbsent);

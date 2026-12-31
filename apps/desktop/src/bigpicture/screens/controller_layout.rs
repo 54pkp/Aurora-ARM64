@@ -16798,6 +16798,8 @@ mod tests {
 
     #[test]
     fn w53_digital_trigger_bank_reproof_never_falls_back_to_base() {
+        use client::pads::{NativeActivator, NativeCommand};
+
         let raw=r#""controller_mappings" {
             "actions" {"A" {"title" "First"} "B" {"title" "Second"}}
             "preset" {"id" "0" "name" "A"} "preset" {"id" "1" "name" "B"}

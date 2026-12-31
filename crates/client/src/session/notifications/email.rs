@@ -571,7 +571,10 @@ pub(super) mod tests {
         let (Intent::Watch(view), watch) = watch(&state).unwrap() else { panic!("watch") };
         let scope=Scope::new(7,9,2,true).unwrap();
         let flight=Flight { scope, job:Box::pin(std::future::pending()), live:Arc::new(AtomicBool::new(true)), issued:Arc::new(AtomicBool::new(false)), reply:None };
-        let mut gate=Gate{scope:Some(scope),view:Some(view),flight:Some(flight),..Gate::default()};
+        let mut gate = Gate::default();
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        gate.flight = Some(flight);
         gate.complete(Next::Finished(Ok(Observed { since:Instant::now(),data:wire::fixture() })),Some(scope));
         (gate,watch,state,scope)
     }

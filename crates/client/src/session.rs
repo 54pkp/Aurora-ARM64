@@ -3490,15 +3490,26 @@ mod j1_voice_routing_tests {
     use super::*;
     use model::voice::CallTarget;
 
+    fn voice_engine_client() -> (crate::Client, mpsc::UnboundedReceiver<Queued>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client = crate::Client {
+            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
+            transfer_origin: Default::default(),
+            legacy_link_origin: Default::default(),
+            generations: Default::default(),
+            voice_rooms: Default::default(),
+            current_controller: Default::default(),
+            invite_lane: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            move_admissions: Default::default(),
+        };
+        (client, rx)
+    }
+
     #[test]
     fn w52_room_admission_predispatch_refuses_only_its_own_click() {
         use crate::voice::RoomJoinStatus;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let client = crate::Client {
-            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
-            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
-        };
+        let (client, mut rx) = voice_engine_client();
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let groups = crate::chat_groups::ActiveGroups::default();
         groups.test_replace_voice_room(4, 5);
@@ -3531,12 +3542,7 @@ mod j1_voice_routing_tests {
     #[test]
     fn w52_leave_queue_and_session_refusals_are_private_and_scoped() {
         use crate::voice::LeaveStatus;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let client = crate::Client {
-            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
-            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
-        };
+        let (client, mut rx) = voice_engine_client();
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let call = VoiceCallScope { session, generation: 3, target: CallTarget::Room { group: 4, room: 5 } };
         let sink: Sink = std::sync::Arc::new(|_| panic!("no unscoped leave diagnostics"));

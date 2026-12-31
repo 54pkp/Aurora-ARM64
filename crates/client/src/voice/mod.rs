@@ -5872,7 +5872,8 @@ mod tests {
             let media = TrackedAudio::open(&runner.audio_owners, || Gate {
                 entered: Some(started), release: gate,
             });
-            runner.stop_engine_with(|_| Some(Arc::new(media)));
+            // Move the only owner to the blocking destructor. No shared access to the receiver is needed.
+            runner.stop_engine_with(|_| Some(media));
             tokio::time::timeout(Duration::from_secs(3), entered).await.unwrap().unwrap();
             release
         }
