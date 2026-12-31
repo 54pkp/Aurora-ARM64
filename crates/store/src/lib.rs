@@ -1964,16 +1964,43 @@ mod tests {
                     "name": "Brotato",
                     "price": { "currency": "USD", "initial": "499", "final": "374" },
                     "platforms": null
+                }, {
+                    "type": "app",
+                    "id": 1,
+                    "name": "Unquoted fixture"
+                }, {
+                    "type": "app",
+                    "id": 2,
+                    "name": "Explicit zero fixture",
+                    "price": { "currency": "USD", "initial": 0, "final": "0" }
                 }]
             }"#,
         )
         .unwrap();
-        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.items.len(), 3);
         assert_eq!(search.items[0].id, 1942280);
         let sp = search.items[0].price.as_ref().unwrap();
-        assert_eq!(sp.initial, 499);
-        assert_eq!(sp.final_, 374);
+        assert_eq!(sp.initial, Some(499));
+        assert_eq!(sp.final_, Some(374));
         assert_eq!(search.items[0].platforms.windows, None);
+        assert!(search.items[1].price.is_none());
+        let free = search.items[2].price.as_ref().unwrap();
+        assert_eq!((free.initial, free.final_), (Some(0), Some(0)));
+
+        let items = super::parse_search_items(search);
+        assert_eq!(items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [1942280, 1, 2]);
+        let priced = &items[0].price;
+        assert_eq!((priced.initial, priced.final_, priced.discount), (Some(499), Some(374), 25));
+        assert_eq!(priced.label(), "$3.74");
+        assert_eq!(priced.original_label().as_deref(), Some("$4.99"));
+        let unquoted = &items[1].price;
+        assert_eq!((unquoted.initial, unquoted.final_, unquoted.discount), (None, None, 0));
+        assert!(unquoted.label().is_empty());
+        assert_eq!(unquoted.original_label(), None);
+        let free = &items[2].price;
+        assert_eq!((free.initial, free.final_, free.discount), (Some(0), Some(0), 0));
+        assert_eq!(free.label(), "Free");
+        assert_eq!(free.original_label(), None);
         let flags: super::RawPlatforms = serde_json::from_str(r#"{"windows":true,"mac":false}"#).unwrap();
         assert_eq!(flags.evidence().positive(), (true, false, false));
         assert_eq!(flags.evidence().mac, Some(false));
