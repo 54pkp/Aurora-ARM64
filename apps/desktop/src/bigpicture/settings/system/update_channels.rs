@@ -327,6 +327,8 @@ struct UpdateState {
     // because the Settings page repaints after a wake or logind reconnect.
     badge_wake: Option<(u64, Option<Instant>)>,
     os_check: OsCheckFeedback,
+    // The dismissal pass still owns input, even if egui rebuilds this frame.
+    os_check_exit: Option<(CacheVisit, u64)>,
 }
 
 impl UpdateState {
@@ -366,8 +368,20 @@ impl UpdateState {
         self.managed.drive_native(&mut self.native, now);
         self.sync_catalogs();
         self.poll(now); // revoke superseded reviews before drawing or accepting actions
-        let readout = os_update_readout(self.status(Target::Os), self.lookup(Target::Os), now);
-        self.os_check = self.os_check.observe(readout, self.status(Target::Os), now);
+        self.observe_os_check(now);
+    }
+
+    fn observe_os_check(&mut self, now: Instant) {
+        let status = self.status(Target::Os);
+        let readout = os_update_readout(status, self.lookup(Target::Os), now);
+        self.os_check = self.os_check.observe(readout, status, now);
+    }
+
+    fn next_managed_wake(&self, now: Instant) -> Option<Duration> {
+        self.managed.next_wake(now).into_iter().chain(self.native.next_wake(now))
+            .chain(if let OsCheckFeedback::Checking(attempt) = self.os_check {
+                attempt.issued.checked_add(OS_CHECK_MAX_AGE).map(|end| end.saturating_duration_since(now))
+            } else { None }).min()
     }
 
     fn cached_badge_deadline(&self, now: Instant, wake_epoch: u64) -> Option<Instant> {
@@ -388,6 +402,7 @@ impl UpdateState {
         self.preview = None;
         self.resolution = None;
         self.os_check = OsCheckFeedback::Idle;
+        self.os_check_exit = None;
         self.observe_cache_visit(None);
         self.managed.suspend_native(&mut self.native);
         self.sync_catalogs();
@@ -579,7 +594,7 @@ enum OsCheckFeedback {
     #[default]
     Idle,
     Checking(OsCheckAttempt),
-    Failed { attempt: OsCheckAttempt, reason: Lookup, shown_at: Option<u64> },
+    Failed { attempt: OsCheckAttempt, reason: Lookup, failed_at: Instant, shown_at: Option<u64> },
 }
 
 impl OsCheckFeedback {
@@ -591,6 +606,16 @@ impl OsCheckFeedback {
     }
 
     fn observe(self, readout: UpdateReadout<'_>, status: Option<&ManagedStatus>, now: Instant) -> Self {
+        let success = matches!(readout, UpdateReadout::Available(..) | UpdateReadout::NoUpdateReported);
+        if let Self::Failed { failed_at, .. } = self {
+            // A passive projection or a receipt from before/at the failure
+            // cannot unmask the modal. The real readback reducer already
+            // verifies the live peer, ticket, and revision independently.
+            let newer = status.is_some_and(|status| status.belongs_to(Target::Os)
+                && [status.current.seen, status.allowed.seen, status.candidate.seen]
+                    .into_iter().all(|seen| failed_at < seen && seen <= now));
+            return if success && newer { Self::Idle } else { self };
+        }
         let Self::Checking(attempt) = self else { return self };
         let fresh_result = status.is_some_and(|status| {
             status.current.seen >= attempt.issued && status.candidate.seen >= attempt.issued
@@ -604,7 +629,7 @@ impl OsCheckFeedback {
             _ if !fresh(now, attempt.issued, OS_CHECK_MAX_AGE) => Lookup::TimedOut,
             _ => return self,
         };
-        Self::Failed { attempt, reason, shown_at: None }
+        Self::Failed { attempt, reason, failed_at: now, shown_at: None }
     }
 }
 
@@ -1122,12 +1147,7 @@ pub(super) fn rows(ctx: &egui::Context, page_epoch: u64) -> UpdateRows {
             value.lookup(Target::Client),
             value.managed.can_recheck(&value.native, Target::Os),
             value.managed.can_recheck(&value.native, Target::Client),
-            if focused {
-                value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now))
-                    .chain(if let OsCheckFeedback::Checking(attempt) = value.os_check {
-                        attempt.issued.checked_add(OS_CHECK_MAX_AGE).map(|end| end.saturating_duration_since(now))
-                    } else { None }).min()
-            } else { None },
+            if focused { value.next_managed_wake(now) } else { None },
             cache_value(&value, now),
             value.cache_control(),
             value.pending.is_some(),
@@ -1178,6 +1198,8 @@ pub(super) fn rows(ctx: &egui::Context, page_epoch: u64) -> UpdateRows {
 pub(in crate::bigpicture::settings) const OS_CHECK_ROW: &str = "sys-os-update-read-retry";
 pub(in crate::bigpicture::settings) const OS_REVIEW_ROW: &str = "sys-os-review-release";
 
+// The production System renderer deliberately uses this single physical
+// focus ID for the changing Software Updates face (Check, disabled, Review).
 fn os_check_row_id() -> Id { Id::unique(("bp-set-row", SYSTEM, OS_CHECK_ROW)) }
 fn os_check_dismiss_id() -> Id { Id::unique("sys-os-check-failure-dismiss") }
 fn os_check_back_id() -> Id { Id::unique("sys-os-check-failure-back") }
@@ -1195,26 +1217,91 @@ pub(in crate::bigpicture::settings) fn consume_os_check_back(bp: &mut BigPicture
 pub(in crate::bigpicture::settings) fn show_os_check_failure(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
 ) -> bool {
+    show_os_check_failure_with(bp, ui, f, Instant::now(), UpdateState::refresh_managed)
+}
+
+fn finish_os_check_failure(
+    bp: &mut BigPicture, ctx: &egui::Context, state: &mut UpdateState,
+    visit: CacheVisit, frame: u64,
+) {
+    state.os_check = OsCheckFeedback::Idle;
+    state.os_check_exit = Some((visit, frame));
+    // Do not hand the dismiss/recovery frame's A or Enter to the newly
+    // visible Review action. B has already been offered to the modal owner.
+    bp.focus.take_press();
+    let opener = os_check_row_id();
+    bp.focus.redirect_direction(opener);
+    bp.preferred = Some(opener);
+    bp.settings.last_focus = Some(opener);
+    bp.settings.pending_step = None;
+    ctx.request_repaint();
+}
+
+fn show_os_check_failure_with(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, now: Instant,
+    refresh: impl FnOnce(&mut UpdateState, Instant),
+) -> bool {
     let ctx = ui.ctx();
     let Some(shared) = ctx.data(|d| d.get_temp::<Shared>(Id::new(STATE_KEY))) else {
         return false;
     };
     let frame = ctx.cumulative_frame_nr();
+    let visit = CacheVisit { page: bp.page_focus_epoch, wake: current_wake_epoch() };
+    let owns = can_own_os_check(bp, f, ctx);
     let mut state = lock(&shared);
+    if owns && state.os_check_exit == Some((visit, frame)) {
+        bp.focus.take_press();
+        return true;
+    }
+    state.os_check_exit = None;
     let Some(attempt) = state.os_check.attempt() else { return false };
-    if !can_own_os_check(bp, f, ctx) || attempt.page_epoch != bp.page_focus_epoch
-        || attempt.wake_epoch != current_wake_epoch()
+    if !owns || attempt.page_epoch != visit.page || attempt.wake_epoch != visit.wake
         || state.last_frame.is_none_or(|last| frame.saturating_sub(last) > 2)
     {
+        let shown = matches!(state.os_check, OsCheckFeedback::Failed { shown_at: Some(_), .. });
         state.os_check = OsCheckFeedback::Idle;
         if matches!(bp.settings.last_focus, Some(id) if id == os_check_dismiss_id() || id == os_check_back_id()) {
             bp.settings.last_focus = None;
         }
+        if matches!(bp.preferred, Some(id) if id == os_check_dismiss_id() || id == os_check_back_id()) {
+            bp.preferred = None;
+        }
+        if owns && shown {
+            // Scope retirement is not a recovery. Suppress this frame without
+            // restoring the retired visit's opener or scheduling another read.
+            state.os_check_exit = Some((visit, frame));
+            bp.focus.take_press();
+            bp.settings.pending_step = None;
+            ctx.request_repaint();
+            return true;
+        }
         return false;
     }
-    let OsCheckFeedback::Failed { reason, shown_at, .. } = state.os_check else { return false };
+    let OsCheckFeedback::Failed { reason, failed_at, shown_at, .. } = state.os_check else { return false };
     if !ctx.will_discard() {
         state.last_frame = Some(frame);
+        // The parent skips System rows while the modal owns input. Drive the
+        // same bounded, read-only provider/reducer here; never activate or
+        // run a row action to resolve a failure.
+        refresh(&mut state, now);
+        if let Some(wake) = state.next_managed_wake(now) {
+            ctx.request_repaint_after(wake);
+        }
+        if state.os_check == OsCheckFeedback::Idle {
+            if current_wake_epoch() == visit.wake {
+                finish_os_check_failure(bp, ctx, &mut state, visit, frame);
+            } else {
+                // A concurrent wake can invalidate the old modal, but
+                // doesn't prove a recovery or carry its opener forward.
+                state.os_check_exit = Some((CacheVisit { wake: current_wake_epoch(), ..visit }, frame));
+                bp.focus.take_press();
+                bp.preferred = None;
+                bp.settings.last_focus = None;
+                bp.settings.pending_step = None;
+                ctx.request_repaint();
+            }
+            return true;
+        }
     }
     drop(state);
 
@@ -1251,16 +1338,10 @@ pub(in crate::bigpicture::settings) fn show_os_check_failure(
     let mut state = lock(&shared);
     if !ctx.will_discard() {
         if armed && (back || bt_pair_escape(ui) || dialog.inner) {
-            state.os_check = OsCheckFeedback::Idle;
-            let opener = os_check_row_id();
-            bp.focus.redirect_direction(opener);
-            bp.preferred = Some(opener);
-            bp.settings.last_focus = Some(opener);
-            bp.settings.pending_step = None;
-            ctx.request_repaint();
+            finish_os_check_failure(bp, ctx, &mut state, visit, frame);
         } else {
             if shown_at.is_none() {
-                state.os_check = OsCheckFeedback::Failed { attempt, reason, shown_at: Some(frame) };
+                state.os_check = OsCheckFeedback::Failed { attempt, reason, failed_at, shown_at: Some(frame) };
                 ctx.request_repaint();
             }
             if !back { bp.settings.last_focus = Some(close); }
@@ -1806,7 +1887,7 @@ mod tests {
         let deadline = issued + OS_CHECK_MAX_AGE;
         let attempt = OsCheckAttempt { page_epoch: 7, wake_epoch: 11, issued };
         let pending = Checking(attempt);
-        let failure = Failed { attempt, reason: Lookup::ProviderGone, shown_at: None };
+        let failure = Failed { attempt, reason: Lookup::ProviderGone, failed_at: issued, shown_at: None };
         let unavailable = UpdateReadout::Unavailable(Lookup::ProviderGone);
         // Passive source loss does not seize focus or show a dialog.
         assert_eq!(Idle.observe(unavailable, None, issued), Idle);
@@ -1830,7 +1911,258 @@ mod tests {
         let draining = UpdateReadout::Checking(Lookup::WaitingForReader);
         assert_eq!(pending.observe(draining, None, deadline - Duration::from_millis(1)), pending);
         assert_eq!(pending.observe(draining, None, deadline),
-            Failed { attempt, reason: Lookup::TimedOut, shown_at: None });
+            Failed { attempt, reason: Lookup::TimedOut, failed_at: deadline, shown_at: None });
+
+        // Same clock is not new and neither a client lane nor a retired
+        // failure can substitute for a fresh, complete managed OS receipt.
+        assert_eq!(failure.observe(none, Some(&new), issued), failure);
+        let recovered_at = issued + Duration::from_secs(2);
+        let mut recovered = status(Target::Os, recovered_at);
+        recovered.current.value = Some(Channel::Preview);
+        recovered.peer = managed::fake_peer(Target::Os, 2);
+        let view = os_update_readout(Some(&recovered), Lookup::Ready, recovered_at);
+        assert_eq!(failure.observe(view, Some(&recovered), recovered_at), Idle);
+        let wrong = status(Target::Client, recovered_at);
+        assert_eq!(failure.observe(view, Some(&wrong), recovered_at), failure);
+        let mut stale = recovered.clone();
+        stale.allowed.seen = issued;
+        assert_eq!(failure.observe(view, Some(&stale), recovered_at), failure);
+        assert_eq!(Idle.observe(unavailable, None, recovered_at), Idle);
+        recovered.candidate.value = None;
+        assert_eq!(failure.observe(UpdateReadout::NoUpdateReported, Some(&recovered), recovered_at), Idle);
+    }
+
+    #[test]
+    fn w53_system_os_check_failure_modal_releases_after_fresh_recovery() {
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        use managed::{Contact, ReadPort, Readback, Ticket};
+
+        struct Port {
+            peers: [Contact; 2],
+            reads: [Option<Ticket>; 2],
+            replies: [Option<Readback>; 2],
+        }
+
+        impl ReadPort for Port {
+            fn contact(&self, target: Target) -> Contact { self.peers[target.index()].clone() }
+            fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
+                let lane = ticket.target.index();
+                self.reads[lane] = Some(ticket);
+                Ok(())
+            }
+            fn take_readback(&mut self, target: Target) -> Option<Readback> {
+                self.replies[target.index()].take()
+            }
+        }
+
+        impl Port {
+            fn snapshot(ticket: Ticket, now: Instant, revision: u64, channel: Channel,
+                candidate: Option<&str>) -> Readback
+            {
+                let mut receipt = status(ticket.target, now);
+                receipt.expires = ticket.issued + CACHE_MAX_AGE;
+                receipt.peer = ticket.peer.clone();
+                receipt.revision = revision;
+                receipt.current.value = Some(channel);
+                receipt.candidate.value = candidate.map(str::to_owned);
+                Readback::Snapshot { ticket, status: receipt }
+            }
+        }
+
+        const CHILD: &str = "AURORA_W53_OS_FAILURE_RECOVERY_FIXTURE";
+        const DONE: &str = "w53-os-check-recovery-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+        store::disable_for_preview().unwrap();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 900.0));
+        let area = Rect::from_min_max(pos2(200.0, 40.0), pos2(1320.0, 860.0));
+        let opener = os_check_row_id();
+        for (lang, text_pct, candidate, simultaneous_input) in [
+            (i18n::Lang::English, 100, Some("2.1.0-fixture"), false),
+            (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true),
+            (i18n::Lang::SimplifiedChinese, 150, None, false),
+        ] {
+            i18n::set_language(lang);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = crate::app::SteamApp::new(&cc, None);
+            assert!(app.demo);
+            app.demo = false; // Enable the real launcher modal gate, but do not dispatch any row.
+            app.prefs.bigpicture_instant_menus = true;
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open_settings_at(SYSTEM, 1.0);
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            let shared = Shared::default();
+            ctx.data_mut(|data| data.insert_temp(Id::new(STATE_KEY), shared.clone()));
+            let initial = Instant::now();
+            let base = initial + Duration::from_secs(1);
+            let mut port = Port {
+                peers: [Contact::Bound(managed::fake_peer(Target::Os, 1)),
+                    Contact::Bound(managed::fake_peer(Target::Client, 1))],
+                reads: Default::default(),
+                replies: Default::default(),
+            };
+            lock(&shared).managed.drive_fixture(&mut port, initial);
+            let old_os = port.reads[0].clone().expect("initial OS read");
+            let client = port.reads[1].clone().expect("independent client read");
+            let mut pump_ticks = 0;
+
+            // 0 fails, 1 sees no OS proof (including unrelated client), 2
+            // sees old OS proof, 3 accepts a genuinely newer OS observation.
+            // 4 paints the newly available Check or Review face; 5/6 prove
+            // the independently still-failing dialog also supports real B.
+            // 7/8 retire a shown failure across a visit change without
+            // giving the retired visit's confirm or recovery to the new one.
+            for phase in 0..=8 {
+                let when = base + Duration::from_secs(phase);
+                let now = 1.0 + phase as f64 / 30.0;
+                let mut seen = (false, false, None, false, false, None);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    focused: true, time: Some(now), ..Default::default() }, |ui| {
+                    publish_native_text_scale(ui.ctx(), text_pct);
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut app, actions: &mut actions,
+                        t: ui::Theme::default(), s: 1.0, view: screen, pad: 24.0, now,
+                        x: false, y: false, lt: false, rt: false, lb: false, rb: false,
+                        start: false, stick_scroll: 0.0 };
+                    if phase == 8 {
+                        bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+                    }
+                    bp.focus.begin(ui, None, phase == 3 && simultaneous_input || phase == 8);
+                    if phase == 3 && simultaneous_input || phase == 6 {
+                        // Real Settings Back owner, before rendering, as on the host.
+                        seen.1 = consume_active_settings_back(&mut bp);
+                    }
+                    if [0, 5, 7].contains(&phase) {
+                        let mut model = lock(&shared);
+                        model.last_frame = Some(ui.ctx().cumulative_frame_nr());
+                        model.os_check = OsCheckFeedback::Checking(OsCheckAttempt {
+                            page_epoch: bp.page_focus_epoch, wake_epoch: current_wake_epoch(), issued: when,
+                        });
+                        port.peers[0] = Contact::Unavailable(if phase == 0 {
+                            Lookup::ProviderGone
+                        } else { Lookup::TimedOut });
+                        model.managed.drive_fixture(&mut port, when);
+                        model.observe_os_check(when);
+                    }
+                    seen.0 = show_os_check_failure_with(&mut bp, ui, &mut f, when, |model, at| {
+                        // Use the real bounded ticket/peer/revision reducer;
+                        // all transport observations are isolated and synthetic.
+                        pump_ticks += 1;
+                        match phase {
+                            1 => port.replies[1] = Some(Port::snapshot(client.clone(), at, 1,
+                                Channel::Beta, Some("9.0-client"))),
+                            2 => {
+                                port.peers[0] = Contact::Bound(managed::fake_peer(Target::Os, 2));
+                                port.replies[0] = Some(Port::snapshot(old_os.clone(), at, 99,
+                                    Channel::Beta, Some("9.0-retired")));
+                            }
+                            3 => {
+                                if let Some(ticket) = port.reads[0].clone() {
+                                    port.replies[0] = Some(Port::snapshot(ticket, at, 9,
+                                        Channel::Preview, candidate));
+                                }
+                            }
+                            8 => panic!("retired visit called the read pump"),
+                            _ => {}
+                        }
+                        model.managed.drive_fixture(&mut port, at);
+                        model.sync_catalogs();
+                        model.observe_os_check(at);
+                    });
+                    if phase == 3 || phase == 8 {
+                        seen.3 = bp.focus.take_press();
+                        seen.4 = show_os_check_failure_with(&mut bp, ui, &mut f, when,
+                            |_, _| panic!("same dismissal frame reran provider"));
+                    }
+                    if !seen.0 {
+                        let mut model = lock(&shared);
+                        // Delivery of a previously retired failure cannot
+                        // recreate the dialog without a new manual check.
+                        port.replies[0] = Some(Readback::Denied { ticket: old_os.clone() });
+                        model.managed.drive_fixture(&mut port, when);
+                        model.sync_catalogs();
+                        model.observe_os_check(when);
+                        let os = model.status(Target::Os).cloned();
+                        let epoch = model.catalog_epoch(Target::Os);
+                        let body_lookup = model.lookup(Target::Os);
+                        drop(model);
+                        let mut groups = project_rows(&shared, when, RowProjection {
+                            installed_os: None, steam_channel: None, os, client: None,
+                            os_epoch: epoch, client_epoch: 0, os_lookup: body_lookup,
+                            client_lookup: Lookup::Platform, retry_os: true, retry_client: false,
+                            cache: t!("Unknown").into(), cache_control: CacheControl::Unavailable,
+                            preview: None, resolution: None,
+                        });
+                        seen.2 = groups.updates.iter().find_map(|row| match row {
+                            Row::Button { key, .. } => Some(key.clone()),
+                            _ => None,
+                        });
+                        seen.5 = groups.beta.iter().find_map(|row| match row {
+                            Row::Choice { key, value, .. } if key == OS_ROW => Some(value.clone()),
+                            _ => None,
+                        });
+                        groups.updates.append(&mut groups.beta);
+                        let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(),
+                            width: area.width(), header_scrolls: false, reduced_motion: true,
+                            steam_skin: true, steam_launcher: true, launcher_page_scale: Some(1.0),
+                            reference: None, gap_style: None, gap_group: None, gap2: false,
+                            gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                            gap19_security: false, download_unit: None, gap1b_cards: false,
+                            controller_inventory: false, visible_controller_cards: 0,
+                            gap18_inventory: false, gap18_advanced: false, security_grouped: false,
+                            security_more_open: false, security_more_id: Id::NULL, skin_overlay: false,
+                            dir: None };
+                        let body = dropdowns::W21BodyInput { native: true, active: true,
+                            scrolling: false, direction: None, clip: area.intersect(ui.clip_rect()),
+                            reveal: std::cell::Cell::new(None) };
+                        let rendered = pass.render(&mut bp, ui, &mut f, groups.updates, &body);
+                        seen.4 = rendered.rendered_rows.iter().any(|row| row.0 == opener)
+                            && rendered.picked.is_none() && rendered.picked_step.is_none();
+                    }
+                    bp.focus.end(&[], nav_id(SYSTEM));
+                });
+                textures.finish(&mut out);
+                assert_eq!(seen.0, phase != 4, "incorrect body ownership in phase {phase}");
+                assert_eq!(seen.1, phase == 3 && simultaneous_input || phase == 6, "modal Back routing");
+                assert!(!seen.3, "dismissal leaked the confirm edge");
+                assert_eq!(seen.4, [3, 4, 8].contains(&phase), "same-frame fence or real opener missing");
+                let model = lock(&shared);
+                if [0, 1, 2, 5, 7].contains(&phase) {
+                    let reason = if phase >= 5 { Lookup::TimedOut } else { Lookup::ProviderGone };
+                    assert!(matches!(model.os_check, OsCheckFeedback::Failed { reason: r, .. } if r == reason));
+                    let expected = os_lookup_note(reason);
+                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
+                        if t.galley.text() == expected && !t.galley.elided && entry.clip_rect.is_positive())));
+                } else {
+                    assert_eq!(model.os_check, OsCheckFeedback::Idle);
+                    assert_eq!(bp.settings.last_focus, (phase != 8).then_some(opener));
+                }
+                assert!(model.preview.is_none(), "old confirm opened a review");
+                if phase == 4 {
+                    let key = if candidate.is_some() { OS_REVIEW_ROW } else { OS_CHECK_ROW };
+                    assert_eq!(seen.2.as_deref(), Some(key));
+                    assert_eq!(seen.5.as_deref(), Some(channel_label(Channel::Preview)));
+                    let expected = candidate.unwrap_or_else(no_verified_candidate);
+                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
+                        if t.galley.text() == expected && !t.galley.elided && entry.clip_rect.is_positive())));
+                }
+            }
+            assert!(pump_ticks >= 7, "bounded read pump stopped under modal ownership");
+        }
+        println!("{DONE}");
     }
 
     #[test]
