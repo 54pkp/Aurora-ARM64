@@ -3716,6 +3716,23 @@ mod row_renderer {
         }
     }
 
+    // One native readout painter shared by the real settings row and synthetic
+    // rendering regression. A pending/unverified value has a rail but no thumb;
+    // only a verified boolean reaches either original switch painter. No stale
+    // animation phase from the previous owner can masquerade as a saved value.
+    fn paint_screenshot_toggle_readout(p: &egui::Painter, track: Rect,
+        face: super::in_game::ScreenshotReadout, enabled: bool, focused: bool, scale: f32)
+    {
+        use super::in_game::ScreenshotReadout;
+        match face {
+            ScreenshotReadout::Known(on) if enabled =>
+                primitives::sp_toggle(p, track, on, focused, if on { 1.0 } else { 0.0 }, scale),
+            ScreenshotReadout::Known(on) =>
+                steam_skin_settings::paint_locked_settings_toggle(p, track, on),
+            _ => settings_paint::paint_switch_track(p, track, SpPalette::GREYNEUTRAL_10),
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum AudioBodyGroup { Output, Voice, General, Advanced }
 
@@ -3942,6 +3959,87 @@ mod row_renderer {
             }
         });
         crate::test_textures::finish_frame(&ctx, &mut frame);
+    }
+
+    #[test]
+    fn m34u_shot_readback_native_track_text_and_clipped_reveal_frames() {
+        use super::in_game::ScreenshotReadout::*;
+        use crate::app::ScreenshotUiView;
+        use super::host::dropdowns::{W21BodyActivation as A, W21BodyInput};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1800.0));
+        let off = ScreenshotUiView::default();
+        let on = ScreenshotUiView { enabled: true, ..off };
+        // Same Context and cache: On -> Unknown -> pending -> failure -> recovered.
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for (width, scale, text) in [(620.0, 1.42, 1.0), (310.0, 1.0, 1.0), (310.0, 1.5, 1.5)] {
+                for (owner, view, editable, expected) in [
+                    (true, off, true, Known(false)), (true, on, true, Known(true)),
+                    (true, on, false, Known(true)), (false, on, false, Unknown),
+                    (true, ScreenshotUiView { pending: Some(true), ..off }, true, PendingOpen),
+                    (true, ScreenshotUiView { pending: Some(false), ..off }, false, PendingCancel),
+                    (true, ScreenshotUiView { failed: true, ..off }, true, Failed),
+                    (true, off, true, Known(false)),
+                ] {
+                    let face = super::in_game::ScreenshotReadout::project(owner, view);
+                    let note = face.caption(editable, lang);
+                    let mut evidence = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let p = ui.painter();
+                        let label = i18n::tr_for_language(lang, "Include Steam UI elements in screenshots");
+                        let (ink, dim) = ordinary_toggle_ink(editable, false, false, !editable);
+                        let probe = Rect::from_min_size(pos2(40.0, 80.0), vec2(width, 44.0 * scale));
+                        let room = steam_skin_settings::settings_toggle_geometry(probe, scale, !note.is_empty()).label.width();
+                        let title = layout_wrapped(p, label, w::font(16.0 * scale * text), ink, room, usize::MAX);
+                        let description = (!note.is_empty()).then(|| layout_wrapped(
+                            p, &note, w::font(12.0 * scale * text), dim, room, usize::MAX));
+                        let h = (title.size().y + description.as_ref().map_or(0.0, |g| 6.0 * scale + g.size().y)
+                            + 24.0 * scale).max(46.0 * scale);
+                        let row = Rect::from_min_size(probe.min, vec2(width, h));
+                        let geom = steam_skin_settings::settings_toggle_geometry(row, scale, !note.is_empty());
+                        let fits = !title.elided && description.as_ref().is_none_or(|g| !g.elided);
+                        steam_skin_settings::paint_settings_toggle_text(p, geom.label, title, description, (ink, dim), scale);
+                        paint_screenshot_toggle_readout(p, geom.track, face, editable, false, scale);
+                        // Current W21 real body gate: an A on a clipped target reveals,
+                        // never dispatches. Fresh action after the normal reveal is
+                        // still fenced by the original Visit/Presented reducer.
+                        let hidden = row.translate(vec2(0.0, -row.height()));
+                        let clip = Rect::from_min_max(pos2(row.left(), row.top() - 4.0),
+                            pos2(row.right(), row.bottom() + 4.0));
+                        let input = W21BodyInput { native: true, active: true, scrolling: false,
+                            direction: None, clip, reveal: std::cell::Cell::new(None) };
+                        let hit = Hit { focused: true, activated: true, glow: 1.0, response: None };
+                        let id = Id::unique(("bp-set-row", OVERLAY, "ov-screenshot-include-ui"));
+                        let activation = input.activate(ui, id, &hit, hidden,
+                            Some(geom.track.translate(vec2(0.0, -row.height()))));
+                        evidence = Some((row, geom.label, geom.track, fits, activation == A::None,
+                            input.reveal.get().is_some()));
+                    });
+                    textures.with_frame(&mut out, |_, out| {
+                        let (row, label, track, fits, no_action, reveal) = evidence.unwrap();
+                        assert_eq!(face, expected);
+                        assert!(row.contains_rect(track) && row.contains_rect(label) && label.right() <= track.left());
+                        assert!(fits && no_action && reveal);
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                            if r.rect.min.distance(track.min) < 0.02 && r.rect.max.distance(track.max) < 0.02)), "switch rail must remain: {face:?}");
+                        let thumbs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Circle(c) if track.contains(c.center) => Some(c.center),
+                            _ => None,
+                        }).collect();
+                        if let Known(on) = expected {
+                            assert!(!thumbs.is_empty(), "verified thumb missing");
+                            assert!(thumbs.iter().all(|c| (c.x > track.center().x) == on));
+                        } else { assert!(thumbs.is_empty(), "unverified value drew a thumb"); }
+                        if !note.is_empty() {
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                if t.galley.job.text == note && s.clip_rect.intersects(label))));
+                        }
+                    });
+                }
+            }
+        }
     }
 
     #[test]
@@ -7532,6 +7630,8 @@ mod row_renderer {
                             && notification_provider::fixed_email_fallback(&key);
                         let account_fallback=steam_skin && section==NOTIFICATIONS
                             && (notification_provider::matrix_position(&key).is_some() || fixed_mail_fallback);
+                        let screenshot_row = steam_skin && steam_launcher && section == OVERLAY
+                            && super::in_game::screenshot_key(&key);
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
                         let known_email = email_row && notification_provider::notification_email::known_option(&key);
@@ -7544,7 +7644,7 @@ mod row_renderer {
                             steam_skin && steam_launcher, section, &key, enabled)
                             || unavailable_appearance_reason(steam_skin && steam_launcher, section, &key, enabled)
                             || (steam_skin && steam_launcher && section == APPEARANCE && !enabled
-                                && super::startup_movie_cards::fixed_toggle_key(&key));
+                                && super::startup_movie_cards::fixed_toggle_key(&key)) || (screenshot_row && !enabled);
                         let toggle_label_col = |focused: bool| {
                             if steam_skin {
                                 ordinary_toggle_ink(enabled, focused, high_contrast, readable_locked_reason).0
@@ -7659,12 +7759,15 @@ mod row_renderer {
                             let geom = steam_skin_settings::settings_toggle_geometry(toggle_row, control_scale, note_geometry);
                             // A locked row stays static and retires any in-flight visual
                             // phase, without changing its existing action/permission gate.
-                            let switch_secs = if reduced_motion || !enabled { 0.0 } else { SpMotion::TOGGLE_SECS };
+                            let switch_secs = if reduced_motion || !enabled || screenshot_row { 0.0 } else { SpMotion::TOGGLE_SECS };
                             let anim_t = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
                                 &child, id.with("sp-switch"), geom.track, q.clip_rect(),
                                 on, switch_secs <= 0.0,
                             );
-                            if account_fallback {
+                            if screenshot_row {
+                                paint_screenshot_toggle_readout(&q, geom.track,
+                                    super::in_game::screenshot_readout(f.app), enabled, hit.focused, control_scale);
+                            } else if account_fallback {
                                 settings_paint::paint_account_notification_checkbox(&q,geom.track,on,enabled,control_scale);
                             } else if email_row && notification_provider::notification_email::matrix_option(&key).is_some() {
                                 let value=notification_provider::notification_email::matrix_value(child.ctx(),&key);
@@ -7811,6 +7914,10 @@ mod row_renderer {
                             }else if visible && hit.focused && !stable{
                                 child.ctx().request_repaint();
                             }
+                        } else if screenshot_row && !enabled {
+                            // Preserve focus/scroll reveal without dispatching a disabled
+                            // screenshot preference action or announcing a confirmation.
+                            let _ = body_input.activate(&child, id, &hit, action_rect, primary);
                         } else {
                             dispatch_body(&child, &mut picked, f.actions, id, &hit, action_rect, primary, true,
                                 (!enabled).then_some(note.as_str()), act);
