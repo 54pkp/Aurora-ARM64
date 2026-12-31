@@ -134,6 +134,7 @@ struct Visit {
     scope: Scope,
     pass: Pass,
     current: Option<QuickSet>,
+    visit_read: Option<prefs::VisitRead>,
     draft: Option<Draft>,
     parked: Option<ParkedDraft>,
     parked_cover: bool,
@@ -295,14 +296,16 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
             return;
         }
     }
-    let next=refresh_visit(scope,pass,prefs::snapshot(scope.owner),previous);
-    if next.parked.is_some() && next.current.is_none() {ctx.request_repaint_after(std::time::Duration::from_millis(240));}
+    let ticket = previous.as_ref().and_then(|v| v.visit_read.clone()).unwrap_or_default();
+    let mut next = refresh_visit(scope, pass, prefs::visit_snapshot(scope.owner, &ticket), previous);
+    next.visit_read = Some(ticket);
+    schedule_pending_readback(ctx, &next);
     write(ctx,next);
 }
 
 fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
-    let (draft, parked, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
-        .map_or((None, None, false), |v| {
+    let (draft, parked, changed, visit_read) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
+        .map_or((None, None, false, None), |v| {
             // A durable readback may arrive before its single receipt is
             // consumed by this visit. Don't call it external conflict until
             // the exact receipt itself resolves.
@@ -313,9 +316,9 @@ fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: 
             // live visit; never update its before-image or reauthorize Save.
             let parked = v.parked.filter(|d|
                 draft_witness(&d.before, current.as_ref()) != DraftWitness::Superseded);
-            (v.draft, parked, changed)
+            (v.draft, parked, changed, v.visit_read)
         });
-    Visit { scope, pass, current, draft, parked, parked_cover:false, changed }
+    Visit { scope, pass, current, visit_read, draft, parked, parked_cover:false, changed }
 }
 
 pub(in crate::bigpicture) fn is_field_key(key: &str) -> bool {
@@ -1275,6 +1278,118 @@ mod tests {
             client::Event::Link(client::Link::Online),
         ] { state.apply(&event); }
         state
+    }
+
+    #[test]
+    fn w53_quick_chat_fresh_keyboard_visit_reloads_external_revision() {
+        use crate::bigpicture::{settings::quick_chat_host, steam_skin_switch};
+
+        // SteamApp fixture must not use the host profile or network.
+        const CHILD: &str = "AURORA_W53_QC_VISIT_READ_FIXTURE";
+        const DONE: &str = "w53-qc-visit-read-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").output().expect("isolated offline quick-chat fixture");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+        store::disable_for_preview().unwrap();
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.demo = false;
+        app.state = quick_chat_login(17, 3);
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.settings.osk_prefs_loaded = true;
+        let ctx = egui::Context::default();
+        steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open_settings_at(KEYBOARD, 1.0);
+        let fixture = prefs::visit_fixture::Fixture::warm(17);
+        fixture.external_edit(17, "revision N");
+        let attempts = prefs::denied_save_attempts();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut textures = FrameTextures::default();
+        let mut now = 1.0;
+        let mut render = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+            expected: Option<&str>, edit: bool, back: bool| {
+            now += 0.24;
+            let mut actions = Vec::new();
+            let mut first = true;
+            let mut observed = None;
+            let mut draft = None;
+            let raw = egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(now), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let ctx = ui.ctx();
+                quick_chat_host::prepare_root(bp, &app.state, app.demo, app.exiting, ctx);
+                quick_chat_host::prepare_root(bp, &app.state, app.demo, app.exiting, ctx);
+                observed = field_value(bp, ctx, KEYS[0]);
+                if edit {
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ::ui::Theme::default(),
+                        s: 1.0, view: screen, pad: 24.0, now, x: false, y: false, lt: false,
+                        rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    open(bp, &mut f, ctx, 0, false);
+                }
+                draft = read(ctx).and_then(|v| v.draft).map(|d| d.before.slots[0].clone());
+                if back { quick_chat_host::consume_exit(bp, ctx); }
+            });
+            textures.finish(&mut output);
+            assert_eq!(observed.as_deref(), expected, "numbered field must use the current visit's readback");
+            assert_eq!(draft.as_deref(), if edit { expected } else { None });
+        };
+
+        render(&mut bp, &mut app, None, true, false);
+        let initial = fixture.take_load().expect("first real Settings read");
+        render(&mut bp, &mut app, None, false, false);
+        assert!(fixture.take_load().is_none(), "repaint does not duplicate the load");
+        initial();
+        render(&mut bp, &mut app, Some("revision N"), false, false);
+        assert!(fixture.take_load().is_none());
+
+        bp.open(Page::Tab(Tab::Library), 2.0);
+        render(&mut bp, &mut app, None, false, false);
+        fixture.external_edit(17, "revision N+1");
+        bp.open_settings_at(KEYBOARD, 2.1);
+        render(&mut bp, &mut app, None, true, false);
+        let first_return = fixture.take_load().expect("same owner needs a new load");
+        bp.open(Page::Tab(Tab::Library), 2.2);
+        render(&mut bp, &mut app, None, false, false);
+        bp.open_settings_at(KEYBOARD, 2.3);
+        render(&mut bp, &mut app, None, true, false);
+        let current = fixture.take_load().expect("new visit cannot reuse a prior request");
+        first_return();
+        render(&mut bp, &mut app, None, true, false);
+        current();
+        render(&mut bp, &mut app, Some("revision N+1"), true, true);
+        assert!(read(&ctx).is_some_and(|v| v.draft.is_none()));
+        render(&mut bp, &mut app, Some("revision N+1"), false, false);
+        assert!(fixture.take_load().is_none());
+        assert_eq!(prefs::denied_save_attempts(), attempts, "Back and repaint never invoke Save");
+
+        app.state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 4 });
+        render(&mut bp, &mut app, None, true, false);
+        let previous_epoch = fixture.take_load().expect("new login epoch needs fresh read");
+        app.state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 5 });
+        render(&mut bp, &mut app, None, true, false);
+        let previous_owner = fixture.take_load().expect("same-owner relogin needs fresh read");
+        previous_epoch();
+        render(&mut bp, &mut app, None, true, false);
+        app.state = quick_chat_login(29, 9);
+        fixture.external_edit(29, "other owner");
+        render(&mut bp, &mut app, None, true, false);
+        let other = fixture.take_load().expect("new owner needs fresh read");
+        previous_owner();
+        render(&mut bp, &mut app, None, true, false);
+        other();
+        render(&mut bp, &mut app, Some("other owner"), false, false);
+        assert_eq!(prefs::denied_save_attempts(), attempts);
+        println!("{DONE}");
     }
 
     fn w53_private_native_quick_chat(case: QuickChatCase) {
