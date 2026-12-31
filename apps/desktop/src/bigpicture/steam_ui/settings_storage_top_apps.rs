@@ -139,13 +139,19 @@ pub(super) fn first_volume_games(entry: &StorageEntry) -> Vec<super::storage_det
 }
 
 pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
-    measured_detail_games(entry, distinct_copies(entry), None)
+    measured_detail_games(entry, distinct_copies(entry), VolumeTitles::default())
 }
 
 /// Read-only projection for an exact accounted root whose shared volume
 /// intentionally withholds the legacy action sentinel on secondary roots.
 pub(super) fn accounted_detail_games(
     entry: &StorageEntry, complete: bool,
+) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
+    accounted_detail_games_with_titles(entry, complete, VolumeTitles::default())
+}
+
+pub(super) fn accounted_detail_games_with_titles(
+    entry: &StorageEntry, complete: bool, titles: VolumeTitles<'_>,
 ) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
     if !complete || entry.path.as_os_str().is_empty()
         || entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -160,8 +166,7 @@ pub(super) fn accounted_detail_games(
     if entry.breakdown.games_bytes == 0 {
         return Some((Vec::new(), 0));
     }
-    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies),
-        Some(DetailGameKind::InstalledGame)))
+    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies), titles))
 }
 
 /// Minimal read-only storage projection for strictly verified tools/runtimes
@@ -231,7 +236,7 @@ pub(super) fn accounted_detail_runtimes(
 }
 
 fn measured_detail_games(
-    entry: &StorageEntry, copies: Vec<&CachedCopy>, kind: Option<DetailGameKind>,
+    entry: &StorageEntry, copies: Vec<&CachedCopy>, titles: VolumeTitles<'_>,
 ) -> (Vec<super::storage_details::GameLine>, usize) {
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());
     let games = copies.into_iter().map(|copy| {
@@ -240,6 +245,7 @@ fn measured_detail_games(
             + u128::from(a.shader_cache_bytes)
             + u128::from(a.compatdata_bytes)
             + u128::from(a.workshop_bytes));
+        let kind = titles.installed_game_kind(&entry.path, copy);
         super::storage_details::GameLine { app_id: copy.app_id, name: copy.name.clone(), bytes, kind }
     }).collect();
     (games, omitted)
@@ -285,11 +291,25 @@ impl<'a> VolumeTitles<'a> {
         Self(state.apps.as_ref())
     }
 
+    fn current_app(self, id: AppId) -> Option<&'a model::OwnedApp> {
+        if id == 0 || model::art::is_shortcut_app_id(id) { return None; }
+        self.0?.get(&id).filter(|app| app.app_id == id)
+    }
+
+    /// The ordinary manifest list includes soundtracks and unknown app types.
+    /// A badge needs both current catalog evidence and this root's ordinary
+    /// installation, not a same-name folder, another disk, or the byte count.
+    /// Only inspect the received path; never probe the filesystem here.
+    fn installed_game_kind(self, root: &Path, copy: &CachedCopy) -> Option<DetailGameKind> {
+        if self.current_app(copy.app_id)?.kind != "game" { return None; }
+        let relative = copy.install_dir.strip_prefix(root).ok()?;
+        let folder = relative.file_name()?.to_str()?;
+        (relative.parent() == Some(Path::new("steamapps/common")) && local::is_valid_folder_name(folder))
+            .then_some(DetailGameKind::InstalledGame)
+    }
+
     pub(super) fn apply(self, id: AppId, title: &mut String) {
-        if id == 0 || model::art::is_shortcut_app_id(id) { return; }
-        let Some(app) = self.0.and_then(|apps| apps.get(&id)).filter(|app| app.app_id == id) else {
-            return;
-        };
+        let Some(app) = self.current_app(id) else { return };
         let name = app.name.trim();
         if !matches!(app.kind.as_str(), "game" | "demo" | "application" | "tool" | "music" | "video" | "dlc")
             || !super::super::screens::library_search::usable_title(name)
