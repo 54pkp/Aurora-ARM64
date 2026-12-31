@@ -12195,6 +12195,71 @@ pub(crate) mod install_storage {
         }
     }
 
+    pub(crate) const INSTALL_MAX_UNRETURNED: usize = 2;
+    pub(crate) type LauncherProbeVisit = (SteamId, u64, u64, AppId);
+
+    // A worker lease (not a result cell) remains outstanding until the
+    // actual thread returns. UI clones and timeout-filled cells do not
+    // consume or free slots. The Context retains only weak leases across
+    // cancel, reopen, inventory changes and owner/visit replacement.
+    #[derive(Clone, Default)]
+    struct LauncherProbeBudget(Vec<std::sync::Weak<()>>);
+
+    impl LauncherProbeBudget {
+        fn capacity(&self) -> bool {
+            self.0.iter().filter(|w| w.strong_count() != 0).count() < INSTALL_MAX_UNRETURNED
+        }
+
+        fn reserve(&mut self) -> Option<Arc<()>> {
+            self.0.retain(|w| w.strong_count() != 0);
+            if !self.capacity() { return None; }
+            let lease = Arc::new(());
+            self.0.push(Arc::downgrade(&lease));
+            Some(lease)
+        }
+    }
+
+    fn launcher_budget_key() -> egui::Id {
+        egui::Id::unique("bp-install-worker-budget")
+    }
+
+    #[cfg(test)]
+    pub(crate) mod launcher_fixture {
+        use super::*;
+        pub(crate) struct Job {
+            pub(crate) root: PathBuf,
+            pub(crate) known: Vec<PathBuf>,
+            pub(crate) choice: PathBuf,
+            pub(crate) rows: Arc<OnceLock<Rows>>,
+            _lease: Arc<()>,
+        }
+        impl Job {
+            pub(crate) fn publish(self, rows: Rows) -> bool { self.rows.set(rows).is_ok() }
+        }
+        thread_local! {
+            static JOBS: std::cell::RefCell<Option<Vec<Job>>> = const { std::cell::RefCell::new(None) };
+        }
+        pub(crate) fn run<R>(f: impl FnOnce() -> R) -> R {
+            struct Reset;
+            impl Drop for Reset { fn drop(&mut self) { JOBS.with(|jobs| { jobs.borrow_mut().take(); }); } }
+            JOBS.with(|jobs| { assert!(jobs.borrow_mut().replace(Vec::new()).is_none()); });
+            let _reset = Reset;
+            f()
+        }
+        pub(crate) fn take() -> Vec<Job> { JOBS.with(|jobs| std::mem::take(jobs.borrow_mut().as_mut().unwrap())) }
+        pub(super) fn capture(root: &std::path::Path, known: &[PathBuf], choice: &std::path::Path,
+            rows: &Arc<OnceLock<Rows>>, lease: &Arc<()>) -> bool
+        {
+            JOBS.with(|jobs| {
+                let mut slot = jobs.borrow_mut();
+                let Some(jobs) = slot.as_mut() else { return false; };
+                jobs.push(Job { root: root.to_owned(), known: known.to_owned(), choice: choice.to_owned(),
+                    rows: rows.clone(), _lease: lease.clone() });
+                true
+            })
+        }
+    }
+
     #[derive(Clone, Default)]
     pub(crate) struct Picker {
         owner: Option<SteamId>,
@@ -12202,6 +12267,8 @@ pub(crate) mod install_storage {
         known: Vec<PathBuf>,
         pub rows: Arc<OnceLock<Rows>>,
         selected: Option<LibraryId>,
+        launcher_visit: Option<LauncherProbeVisit>,
+        launcher_waiting: bool,
     }
 
     impl Picker {
@@ -12221,10 +12288,76 @@ pub(crate) mod install_storage {
             self.restart(ui, choice);
         }
 
+        pub(crate) fn launcher_waiting(&self) -> bool { self.launcher_waiting }
+
+        pub(crate) fn launcher_capacity(&self, ctx: &egui::Context) -> bool {
+            let key = launcher_budget_key();
+            ctx.data(|data| data.get_temp::<LauncherProbeBudget>(key)
+                .is_none_or(|budget| budget.capacity()))
+        }
+
+        /// Native launcher only. All inventory, initial, periodic, reconnect,
+        /// manual and failed-preflight requests pass this single admission.
+        /// Keep the latest revision as intent, not a queued closure or an old
+        /// capacity grant; launch only under the currently valid visit.
+        pub(crate) fn refresh_launcher(&mut self, ui: &Ui, visit: Option<LauncherProbeVisit>,
+            root: &std::path::Path, known: &[PathBuf], choice: &mut PathBuf, force: bool, admit: bool)
+        {
+            let Some(visit) = visit.filter(|v| v.0 != 0 && v.1 != 0 && !root.as_os_str().is_empty()) else {
+                if self.launcher_visit.take().is_some() || self.selected.is_some() || self.rows.get().is_some() {
+                    self.rows = Arc::new(OnceLock::new());
+                    self.selected = None;
+                    self.owner = None;
+                    self.root.clear();
+                    self.known.clear();
+                    choice.clear();
+                }
+                self.launcher_waiting = false;
+                return;
+            };
+            let same = self.owner == Some(visit.0) && self.root == root && self.launcher_visit == Some(visit);
+            let changed = !same || self.known != known;
+            if !changed && !self.launcher_waiting && (!force || self.rows.get().is_none()) { return; }
+            if !same { choice.clear(); }
+            if changed { self.selected = None; }
+            self.owner = Some(visit.0);
+            self.root = root.to_owned();
+            self.known = known.to_vec();
+            self.launcher_visit = Some(visit);
+
+            let key = launcher_budget_key();
+            let lease = if admit {
+                ui.ctx().data_mut(|data| data.get_temp_mut_or_default::<LauncherProbeBudget>(key).reserve())
+            } else { None };
+            if let Some(lease) = lease {
+                // Even a timed-out deferred placeholder must never be written
+                // by a newly admitted worker. The latest result has its own cell.
+                self.launcher_waiting = false;
+                self.rows = Arc::new(OnceLock::new());
+                self.spawn_probe(ui, choice, Some(lease));
+            } else {
+                // Only the first deferred revision replaces the visible cell;
+                // subsequent churn cannot reset its wait age or recover consent.
+                if !self.launcher_waiting || !same {
+                    self.rows = Arc::new(OnceLock::new());
+                }
+                self.launcher_waiting = true;
+                self.selected = None;
+            }
+        }
+
         pub(super) fn restart(&mut self, ui: &Ui, choice: &std::path::Path) {
             self.rows = Arc::new(OnceLock::new());
+            self.spawn_probe(ui, choice, None);
+        }
+
+        fn spawn_probe(&self, ui: &Ui, choice: &std::path::Path, lease: Option<Arc<()>>) {
             let (root, known, choice) = (self.root.clone(), self.known.clone(), choice.to_owned());
             let (cell, ctx) = (self.rows.clone(), ui.ctx().clone());
+            #[cfg(test)]
+            if let Some(lease) = lease.as_ref() && launcher_fixture::capture(&root, &known, &choice, &cell, lease) {
+                return;
+            }
             let job = std::thread::Builder::new().name("install-libraries".into()).spawn(move || {
                 let mut paths = local::install_locations(&root, Some(&choice));
                 for path in known {
@@ -12237,6 +12370,7 @@ pub(crate) mod install_storage {
                     (path, result)
                 }).collect();
                 let _ = cell.set(rows);
+                drop(lease);
                 ctx.request_repaint();
             });
             if job.is_err() {
@@ -12246,15 +12380,17 @@ pub(crate) mod install_storage {
 
         pub(crate) fn select(&mut self, choice: &mut PathBuf, path: &std::path::Path, probe: &Probe) {
             *choice = path.to_owned();
-            self.selected = probe.as_ref().ok().map(|(id, _)| id.clone());
+            self.selected = if self.launcher_waiting { None } else { probe.as_ref().ok().map(|(id, _)| id.clone()) };
         }
 
         // A retained path alone cannot put a checkmark on a replacement card.
         pub(crate) fn marks_selected(&self, choice: &std::path::Path, path: &std::path::Path, probe: &Probe) -> bool {
-            choice == path && probe.as_ref().is_ok_and(|(id, _)| self.selected.as_ref() == Some(id))
+            !self.launcher_waiting && choice == path
+                && probe.as_ref().is_ok_and(|(id, _)| self.selected.as_ref() == Some(id))
         }
 
         pub(crate) fn checked(&self, path: &std::path::Path) -> Result<(&LibraryId, Space), &'static str> {
+            if self.launcher_waiting { return Err(t!("Busy")); }
             let rows = self.rows.get().ok_or_else(|| t!("Checking storage…"))?;
             if path.as_os_str().is_empty() {
                 return Err(t!("Choose an install location"));
