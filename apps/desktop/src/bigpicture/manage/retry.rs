@@ -506,9 +506,32 @@ fn focus_downloads_after_retry(bp: &mut BigPicture, ui: &Ui, focus_key: Id, down
     {
         // This already presented row only navigates. Do not pass the retired
         // Retry press through to it or to another actionable row.
+        if bp.preferred == previous {
+            bp.preferred = Some(downloads_key);
+        }
         bp.focus.take_press();
         bp.focus.redirect_direction(downloads_key);
         ui.ctx().request_repaint();
+    }
+}
+
+fn retire_retry_focus(bp: &mut BigPicture, ui: &Ui, focus_key: Id) -> bool {
+    let previous = ui.ctx().data(|data| data.get_temp::<Id>(focus_key));
+    if previous.is_some() && bp.focus.current == previous
+        && ui.is_enabled() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx())
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+    {
+        if bp.preferred == previous {
+            bp.preferred = None;
+        }
+        bp.focus.current = None;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+        true
+    } else {
+        false
     }
 }
 
@@ -710,13 +733,20 @@ pub(super) fn show(
         tracker
     });
 
+    let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
+    let local_worker = worker && !transfer_worker;
+    if local_worker {
+        retire_retry_focus(bp, ui, focus_key);
+    }
     if lifecycle == TransferLifecycle::Cancelled {
+        if !local_worker {
+            focus_downloads_after_retry(bp, ui, focus_key, downloads_recovery_id(st.steam_id, st.launch_epoch, id));
+        }
         return false;
     }
-    let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
     let interrupted = lifecycle == TransferLifecycle::Failed && observed.is_some_and(|status|
         classify_failure(status.error.as_deref()) == FailureKind::InterruptedTransfer);
-    if !st.online() || queued || held || transfer_worker || interrupted {
+    if !local_worker && (!st.online() || queued || held || transfer_worker || interrupted) {
         focus_downloads_after_retry(bp, ui, focus_key, downloads_recovery_id(st.steam_id, st.launch_epoch, id));
     }
     if interrupted {
@@ -1550,4 +1580,188 @@ fn cdn_403_auth_expired_uses_transient_network_backoff_and_handles_non_finite_cl
     assert_eq!(tracker.remaining_cooldown(10.0), 2);
     assert_eq!(tracker.remaining_cooldown(f64::INFINITY), 0);
     assert_eq!(tracker.remaining_cooldown(f64::NAN), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn m31w_retry_cancelled_handoff_moves_focus_to_downloads_and_drops_press() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    paint::set_reduced_motion_ctx(&ctx, true);
+
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = crate::app::SteamApp::new(&cc, None);
+    app.demo = false;
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.client = client::Client::from_sender(cmd_tx);
+
+    let owner: model::SteamId = 77;
+    let epoch: u64 = 3;
+    let id: AppId = 42;
+    app.state.phase = client::state::Phase::LoggedIn;
+    app.state.steam_id = owner;
+    app.state.launch_epoch = epoch;
+    app.state.link = client::Link::Online;
+    app.state.apps = Some(std::collections::BTreeMap::from([(
+        id,
+        model::OwnedApp { app_id: id, name: "Fixture".into(), ..Default::default() },
+    )]));
+
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    bp.open(Page::GameManage(id), 1.0);
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 900.0));
+    let view = screen.shrink2(vec2(24.0, 24.0));
+    let pad = 24.0;
+    let width = view.width() - 2.0 * pad;
+    let dl_key = downloads_recovery_id(owner, epoch, id);
+    let focus_key = Id::unique(("bp-manage-retry-row", owner, epoch, id, bp.page_focus_epoch));
+    let trailing_id = Id::unique("m31w-trailing-row");
+
+    let run_manage_frame = |ctx: &egui::Context,
+                            textures: &mut crate::test_textures::FrameTextures,
+                            app: &mut crate::app::SteamApp,
+                            bp: &mut BigPicture,
+                            press: bool,
+                            now: f64| {
+        let mut progress_acted = false;
+        let mut retry_acted = false;
+        let mut trailing_activated = false;
+        let mut remaining_press = false;
+        let mut dl_exists = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                bp.focus.begin(ui, None, press);
+                let mut actions = Vec::new();
+                let mut f = Frame {
+                    app: &mut *app,
+                    actions: &mut actions,
+                    t: ui::Theme::default(),
+                    s: 1.0,
+                    view,
+                    pad,
+                    now,
+                    x: false,
+                    y: false,
+                    lb: false,
+                    rb: false,
+                    lt: false,
+                    rt: false,
+                    start: false,
+                    stick_scroll: 0.0,
+                };
+                let mut y = view.top() + pad;
+                progress_acted = super::progress::show(bp, ui, &mut f, id, &mut y, width);
+                dl_exists = bp.focus.exists(dl_key);
+                retry_acted = show(bp, ui, &mut f, id, false, false, &mut y, width);
+                let trailing_rect = Rect::from_min_size(pos2(view.left() + pad, y), vec2(width, 58.0));
+                let trailing = bp.focus.item(ui, trailing_id, trailing_rect, view, Place::Page);
+                trailing_activated = trailing.activated;
+                remaining_press = bp.focus.take_press();
+            },
+        );
+        textures.finish(&mut out);
+        let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (progress_acted, retry_acted, trailing_activated, remaining_press, dl_exists, repaint)
+    };
+
+    // Frame 1: settled non-cancelled failure paints both Open Downloads and Retry.
+    app.state.downloads.insert(
+        id,
+        DownloadStatus {
+            phase: DownloadPhase::Failed,
+            error: Some("HTTP 503 Service Unavailable".into()),
+            ..Default::default()
+        },
+    );
+    let (progress_acted, retry_acted, _, _, dl_exists, _) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.0);
+    assert!(!progress_acted && !retry_acted);
+    assert!(dl_exists, "failed download should expose Open Downloads");
+    let retry_id = ctx
+        .data(|data| data.get_temp::<Id>(focus_key))
+        .expect("retry::show should record active retry row focus ID");
+
+    // Frame 2: user focused Retry, then download settles to Cancelled with a pending A press.
+    bp.focus.current = Some(retry_id);
+    bp.preferred = Some(retry_id);
+    app.state.downloads.insert(
+        id,
+        DownloadStatus {
+            phase: DownloadPhase::Failed,
+            error: Some("Download canceled.".into()),
+            ..Default::default()
+        },
+    );
+    let (progress_acted, retry_acted, trailing_activated, remaining_press, dl_exists, repaint) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, true, 2.1);
+    assert!(!progress_acted && !retry_acted);
+    assert!(dl_exists, "cancelled download should still present Open Downloads");
+    assert_eq!(
+        bp.focus.current,
+        Some(dl_key),
+        "vanished retry focus must hand off to Open Downloads on Cancelled"
+    );
+    assert_eq!(bp.preferred, Some(dl_key));
+    assert!(!remaining_press, "retired retry press must be consumed");
+    assert!(!trailing_activated, "retired retry press must not leak to trailing row");
+    assert_eq!(repaint, Duration::ZERO, "focus handoff must request repaint");
+
+    // Frame 3: focus Retry on a failed download again, then a local backup worker takes over
+    // (worker == true, transfer_worker == false) where Open Downloads is not rendered.
+    app.state.downloads.insert(
+        id,
+        DownloadStatus {
+            phase: DownloadPhase::Failed,
+            error: Some("HTTP 503 Service Unavailable".into()),
+            ..Default::default()
+        },
+    );
+    let _ = run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.2);
+    let retry_id = ctx
+        .data(|data| data.get_temp::<Id>(focus_key))
+        .expect("retry::show should record retry row focus ID before local worker takeover");
+
+    bp.focus.current = Some(retry_id);
+    bp.preferred = Some(retry_id);
+    app.state.backing_up.insert(
+        id,
+        client::state::TransferProgress { done_bytes: 16, total_bytes: 64 },
+    );
+    let (progress_acted, retry_acted, trailing_activated, remaining_press, dl_exists, repaint) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, true, 2.3);
+    assert!(!progress_acted && !retry_acted);
+    assert!(!dl_exists, "local backup worker hides Open Downloads");
+    assert_eq!(
+        bp.focus.current, None,
+        "local worker takeover must retire vanished retry focus without redirecting to absent Open Downloads"
+    );
+    assert_eq!(bp.preferred, None);
+    assert!(!remaining_press, "retired retry press must be consumed on local worker takeover");
+    assert!(!trailing_activated, "retired retry press must not leak to trailing row");
+    assert_eq!(repaint, Duration::ZERO, "retired retry focus must request repaint");
+
+    // Frame 4: unrelated focus must remain untouched on both local worker and Cancelled states.
+    bp.focus.current = Some(trailing_id);
+    app.state.downloads.insert(
+        id,
+        DownloadStatus {
+            phase: DownloadPhase::Failed,
+            error: Some("Download canceled.".into()),
+            ..Default::default()
+        },
+    );
+    let _ = run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.4);
+    assert_eq!(bp.focus.current, Some(trailing_id));
+
+    app.state.backing_up.remove(&id);
+    let _ = run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 2.5);
+    assert_eq!(bp.focus.current, Some(trailing_id));
 }
