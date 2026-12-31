@@ -17008,7 +17008,7 @@ impl<'a> NotificationPageWindow<'a> {
     fn from_data(data: Option<&'a model::Notifications>, unread_only: bool) -> Self {
         use super::steam_ui::qam::activity::notice_window_indices;
         let Some(data) = data else { return Self { rows: Vec::new(), may_mark_all: false }; };
-        let mut counts = HashMap::<u64, usize>::new();
+        let mut counts = std::collections::HashMap::<u64, usize>::new();
         let mut unread = 0usize;
         let candidates: Vec<_> = data.items.iter().enumerate().filter(|(_, n)| {
             *counts.entry(n.id).or_default() += 1;
@@ -24160,7 +24160,13 @@ mod m33j_install_entry_tests {
                 h.ctx.read_response(key).is_some_and(|response|response.rect.contains_rect(full)));
             if !fully_visible(self) {
                 self.frame(false,Some(key),vec![egui::Event::PointerMoved(self.view.center()),
-                    egui::Event::MouseWheel { unit:egui::MouseWheelUnit::Point,delta:vec2(0.,-2000.),modifiers:egui::Modifiers::NONE }]);
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., -2000.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
                 self.neutral();
                 self.frame(false,Some(key),vec![]);
             }
