@@ -2085,10 +2085,9 @@ impl DetailNavIntent {
     }
 }
 
-// Metadata read state, not visible album rows. The legacy admitted gallery
-// does not attest complete per-source enumeration; its observer can only
-// produce Pending/Partial/Failed. No production caller constructs Complete
-// until an independent complete metadata producer is available.
+// Metadata-only read state independent of gallery rows and filters.
+// Complete is produced only by the exact admitted bounded index receipt;
+// ordinary legacy successful delivery alone still produces Partial.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::bigpicture) enum PersonalMediaRead {
     #[default]
@@ -2096,7 +2095,6 @@ pub(in crate::bigpicture) enum PersonalMediaRead {
     Pending,
     Partial,
     Failed,
-    #[cfg(test)]
     Complete(usize),
 }
 impl PersonalMediaRead {
@@ -2106,7 +2104,6 @@ impl PersonalMediaRead {
             Self::Pending => t!("Loading…").to_owned(),
             Self::Partial => t!("Unknown").to_owned(),
             Self::Failed => t!("Failed").to_owned(),
-            #[cfg(test)]
             Self::Complete(count) => count.to_string(),
         }
     }
