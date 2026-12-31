@@ -103,6 +103,302 @@ pub(in super::super) fn repair_presented_projection(
     true
 }
 
+
+#[derive(Clone, Copy)]
+struct PresentedCategoryRow {
+    scope: Id,
+    owner_login: (u64, u64),
+    revision: Revision,
+    stamp: u64,
+    frame: u64,
+    partition: Partition,
+    member: u64,
+    index: usize,
+    rect: egui::Rect,
+    clip: egui::Rect,
+    scroll: (f32, f32),
+    manual: bool,
+}
+
+impl PresentedCategoryRow {
+    fn id(self) -> Id { row_id(self.revision, self.partition, self.member) }
+}
+
+pub(in super::super) fn manual_reorder_scroll(ui:&Ui,stick:f32,other:bool) -> bool {
+    stick!=0.0 || other || ui.input(|i| i.smooth_scroll_delta!=egui::Vec2::ZERO
+        || i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+        || i.raw.events.iter().any(|event|matches!(event,
+            egui::Event::Touch{..}|egui::Event::MouseWheel{..})))
+}
+
+fn settled(scroll: (f32, f32)) -> bool {
+    scroll.0.is_finite() && scroll.1.is_finite() && (scroll.0 - scroll.1).abs() < 0.5
+}
+
+fn positive_finite_rect(rect: egui::Rect) -> bool {
+    rect.is_positive() && [rect.min.x,rect.min.y,rect.max.x,rect.max.y].into_iter().all(f32::is_finite)
+}
+
+/// The prior rectangle proves actual visibility, never action authority.
+/// The actual new virtualized row supplies geometry; generic moved-follow
+/// is unchanged and cannot add a margin to this minimal reveal.
+pub(in super::super) struct ReorderFrame {
+    key: Id,
+    frame: u64,
+    scope: Id,
+    owner_login: (u64, u64),
+    revision: Option<Revision>,
+    stamp: u64,
+    scroll: (f32, f32),
+    presentable: bool,
+    manual: bool,
+    retired: bool,
+    reveal: Option<PresentedCategoryRow>,
+    observed: Option<PresentedCategoryRow>,
+}
+
+impl ReorderFrame {
+    pub(in super::super) fn begin(
+        bp: &mut BigPicture, ui: &Ui, state: &client::State, roster: &FriendRoster,
+        custom: &Collapse, scope: Id, presentable: bool, manual: bool,
+    ) -> Self {
+        Self::begin_with(bp,ui,roster,custom,scope,presentable,manual,
+            |section,member|section.still_live(state, member))
+    }
+
+    fn begin_with(
+        bp: &mut BigPicture, ui: &Ui, roster: &FriendRoster, custom: &Collapse,
+        scope: Id, presentable: bool, manual: bool,
+        member_live: impl Fn(&super::super::FriendSectionOrder,u64) -> bool,
+    ) -> Self {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let key = Id::unique(("bp-friend-reorder-row",bp.in_game(),ui.ctx().viewport_id()));
+        let presentable = presentable && ui.is_enabled() && super::super::super::handoff::focused(ui.ctx())
+            && !ui.ctx().will_discard() && ui.ctx().current_pass_index()==0;
+        let manual = manual || bp.focus.by_pointer || bp.focus.moved || bp.focus.last_dir.is_some();
+        let sc = bp.scroller("page");
+        let scroll=(sc.pos,sc.target);
+        let revision=roster.revision.filter(|r|valid_revision(*r));
+        let previous = if presentable { ui.data_mut(|d| {
+            let old=d.get_temp::<PresentedCategoryRow>(key);
+            d.remove::<PresentedCategoryRow>(key);
+            old
+        }) } else {None};
+        let changed = previous.filter(|old| {
+            old.frame.checked_add(1)==Some(frame) && old.scope==scope && old.owner_login==roster.owner_login
+                && Some(old.revision)==revision && old.stamp!=roster.stamp
+                && bp.focus.current==Some(old.id())
+                && matches!(old.partition,Partition::Category(_))
+        }).filter(|old| roster.sections.iter().any(|section|
+            section.partition()==old.partition && section.revision==revision
+                && !section.collapsed(&bp.friends_collapsed,custom)
+                && member_live(section,old.member)
+                && section.row_by_focus.get(&old.id()).is_some_and(|&index|
+                    index!=old.index && section.members.get(index)==Some(&old.member))
+                && section.members.iter().filter(|&&sid|sid==old.member).count()==1));
+        let retired=changed.is_some();
+        if retired {
+            // Drain old A/contact before any changed category row registers.
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
+        let reveal=changed.filter(|old| !manual && !old.manual && settled(old.scroll) && settled(scroll)
+            && (old.scroll.0-scroll.0).abs()<0.5
+            && positive_finite_rect(old.rect) && positive_finite_rect(old.clip)
+            && old.clip.contains_rect(old.rect));
+        Self{key,frame,scope,owner_login:roster.owner_login,revision,stamp:roster.stamp,
+            scroll,presentable,manual,retired,reveal,observed:None}
+    }
+
+    pub(in super::super) fn retired(&self) -> bool { self.retired }
+
+    pub(in super::super) fn reveal_row(
+        &mut self,bp:&mut BigPicture,ui:&Ui,id:Id,rect:egui::Rect,clip:egui::Rect,
+    ) {
+        if !self.reveal.is_some_and(|old|old.id()==id) { return; }
+        let Some(old)=self.reveal.take() else { return; };
+        // Only vertical reveal can solve the actual paint geometry. Reject
+        // resize/reflow, a still visible row, or an impossible full clip.
+        if bp.focus.current!=Some(id) || bp.focus.moved || bp.focus.last_dir.is_some()
+            || clip!=old.clip || !positive_finite_rect(rect) || !positive_finite_rect(clip)
+            || (rect.width()-old.rect.width()).abs()>=0.5
+            || (rect.height()-old.rect.height()).abs()>=0.5
+            || (rect.left()-old.rect.left()).abs()>=0.5 || clip.contains_rect(rect)
+            || rect.left()<clip.left() || rect.right()>clip.right() || rect.height()>clip.height() {
+            return;
+        }
+        let sc=bp.scroller("page");
+        if !settled((sc.pos,sc.target)) || (sc.pos-self.scroll.0).abs()>=0.5 { return; }
+        let start=rect.top()-clip.top()+sc.pos;
+        sc.reveal(start,start+rect.height(),clip.height(),0.);
+        // Do not set Focus::moved: ROOT would add its general margin/snap.
+        ui.ctx().request_repaint();
+    }
+
+    pub(in super::super) fn observe_row(
+        &mut self,bp:&BigPicture,section:&super::super::FriendSectionOrder,member:u64,index:usize,
+        rect:egui::Rect,clip:egui::Rect,live:bool,
+    ) {
+        if !self.presentable || !live || !matches!(section.partition(),Partition::Category(_))
+            || bp.focus.current!=Some(section.row_id(member)) || section.revision!=self.revision
+            || section.members.get(index)!=Some(&member)
+            || !positive_finite_rect(rect) || !positive_finite_rect(clip) {return;}
+        let Some(revision)=self.revision else{return;};
+        self.observed=Some(PresentedCategoryRow{scope:self.scope,owner_login:self.owner_login,revision,
+            stamp:self.stamp,frame:self.frame,partition:section.partition(),member,index,rect,clip,
+            scroll:self.scroll,manual:self.manual||bp.focus.by_pointer||bp.focus.moved});
+    }
+
+    pub(in super::super) fn finish(self,bp:&BigPicture,ui:&Ui) {
+        if !self.presentable {return;}
+        if let Some(row)=self.observed.filter(|row|bp.focus.current==Some(row.id())
+            && bp.page()==super::super::Page::Tab(super::super::Tab::Friends)) {
+            ui.data_mut(|d|d.insert_temp(self.key,row));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_friend_category_reorder_live_rect_once_and_manual_scroll_wins() {
+    use super::super::{native_friend_category_sort, NativeFriendOrder, Page, Tab};
+    use crate::bigpicture::focus::Place;
+    use egui::{pos2,vec2,Rect,RawInput,Event,PointerButton,Modifiers};
+    use model::{Persona,PersonaState,Relationship};
+
+    let revision=(1,2,3,10);
+    let member=17;
+    let other:Vec<u64>=(30..40).collect();
+    let all:Vec<u64>=std::iter::once(member).chain(other.iter().copied()).collect();
+    let mut state=client::State::default();
+    for &sid in &all {state.friends.insert(sid,Relationship::Friend);}
+    let people:Vec<_>=all.iter().map(|&sid|Persona{steam_id:sid,
+        name:if sid==member {"Alpha".into()}else{format!("Middle {sid}")},
+        state:PersonaState::Online,..Default::default()}).collect();
+    let options=NativeFriendOrder{sort_status:true,ignore_away_sort:false,group_by_game:false,nickname_parens:false};
+    let build=|stamp,revision,people:&[Persona],len:usize| {
+        let by_id:std::collections::BTreeMap<_,_>=people.iter().map(|p|(p.steam_id,p)).collect();
+        let mut members=all[..len].to_vec();
+        native_friend_category_sort(&mut members,&by_id,options);
+        let mut section=FriendSectionOrder::from_members(None,members,Vec::new(),Vec::new());
+        section.category=Some((258,"Fixture".into()));
+        section.bind_revision(revision);
+        FriendRoster{stamp,owner_login:(revision.0,revision.1),revision:Some(revision),
+            category_prefs:Default::default(),sections:vec![section],online:len,total:len,first:None}
+    };
+    let mut renamed=people.clone();
+    renamed[0].nickname=Some("Zulu".into());
+    let mut offline=people.clone();
+    offline[0].state=PersonaState::Offline;
+
+    let ctx=egui::Context::default();
+    ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(680.,300.));
+    let mut now=1.0;
+    // Same real category sort, window geometry, Focus and InputGate. The
+    // receipt constructor is actor-private; synthetic member admissibility
+    // is injected only into begin_with, never a forged client receipt.
+    for (case,after_people,len,manual_stick,old_touch,foreign,live,prior_offscreen,expected_reorder,expected_reveal) in [
+        (0,&renamed,all.len(),0.,false,false,true,false,true,true),
+        (1,&offline,all.len(),0.,false,false,true,false,true,true),
+        (2,&renamed,2,0.,false,false,true,false,true,false),
+        (3,&renamed,all.len(),45.,false,false,true,false,true,false),
+        (4,&renamed,all.len(),0.,true,false,true,false,true,false),
+        (5,&people,all.len(),0.,false,false,true,false,false,false),
+        (6,&renamed,all.len(),0.,false,true,true,false,false,false),
+        (7,&renamed,all.len(),0.,false,false,false,false,false,false),
+        (8,&renamed,all.len(),0.,false,false,true,true,true,false),
+    ] {
+        for scale in [1.0_f32,1.42,1.5] {
+            let old=build(10,revision,&people,len);
+            let live_revision=if foreign{(1,2,4,10)}else{revision};
+            let next=build(11,live_revision,after_people,len);
+            assert_eq!(old.sections[0].members[0],member);
+            if case!=5 {assert_eq!(next.sections[0].members.last(),Some(&member));}
+            let source=old.sections[0].row_id(member);
+            let destination=next.sections[0].row_id(member);
+            let mut bp=BigPicture::game_drawer(); bp.switch_tab(Tab::Friends,0.1,true);
+            bp.focus.current=Some(source);
+            if prior_offscreen {let sc=bp.scroller("page");sc.pos=200.;sc.target=200.;}
+            let scope=Id::new(("reorder-fixture",case,scale.to_bits(),revision));
+            let new_scope=if foreign{Id::new(("reorder-fixture",case,scale.to_bits(),live_revision))}else{scope};
+            let row_h=super::super::super::steam_skin_views::native_friend_row_height(scale,false);
+            let pitch=row_h+2.*scale;
+            let collapse=Collapse::default();
+            let mut draw=|bp:&mut BigPicture,roster:&FriendRoster,scope:Id,stick:f32,confirm:bool,
+                live:bool,events:Vec<Event>| {
+                now+=0.1;
+                let mut result=None;
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui| {
+                    bp.focus.begin(ui,None,confirm);
+                    let clip=screen.intersect(ui.clip_rect());
+                    let manual=manual_reorder_scroll(ui,stick,false);
+                    let mut recovery=ReorderFrame::begin_with(bp,ui,roster,&collapse,scope,true,manual,
+                        |_,sid|live&&state.friends.get(&sid)==Some(&Relationship::Friend));
+                    let retired=recovery.retired();
+                    let mut gate=super::InputGate::begin(ui,scope,true,!retired);
+                    let pos=bp.scroller("page").pos;
+                    let section=&roster.sections[0];
+                    let start=clip.top()+8.-pos;
+                    let idx=bp.focus.current.and_then(|id|section.row_by_focus.get(&id).copied());
+                    let mut permitted=None;
+                    for k in section.window(start,row_h,pitch,30.*scale,clip,true,idx) {
+                        let sid=section.members[k];
+                        let rect=Rect::from_min_size(pos2(clip.left()+10.,section.row_y(k,start,pitch,30.*scale)),vec2(220.,row_h));
+                        let id=section.row_id(sid);
+                        recovery.reveal_row(bp,ui,id,rect,clip);
+                        let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
+                        if gate.allow(id,rect,clip,&hit){permitted=Some(id);}
+                        if hit.focused {recovery.observe_row(bp,section,sid,k,rect,clip,live);}
+                    }
+                    gate.finish(ui);
+                    recovery.finish(bp,ui);
+                    bp.focus.end(&[],Id::NULL);
+                    let expected_index=section.members.iter().position(|&sid|sid==member).unwrap();
+                    let expected_y=section.row_y(expected_index,start,pitch,30.*scale);
+                    let target=bp.scroller("page").target;
+                    result=Some((retired,permitted,target,expected_y+row_h-clip.bottom()+pos,clip));
+                });
+                textures.finish(&mut out);
+                result.unwrap()
+            };
+            // Warm the actual focus/drawer gate before the silent snapshot.
+            for _ in 0..3 {let _=draw(&mut bp,&old,scope,0.,false,true,vec![]);}
+            let old_clip=screen;
+            if old_touch {
+                let p=pos2(old_clip.left()+80.,old_clip.top()+8.+row_h/2.);
+                let _=draw(&mut bp,&old,scope,0.,false,true,vec![Event::PointerMoved(p),
+                    Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);
+            }
+            let before=bp.scroller("page").target;
+            let events=if old_touch {
+                let p=pos2(old_clip.left()+80.,old_clip.top()+8.+row_h/2.);
+                vec![Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]
+            }else{vec![]};
+            // No A in the primary case; additionally test an old A during a
+            // status reorder, and old release aimed at the now-replaced visible row.
+            let (retired,action,target,needed,_)=draw(&mut bp,&next,new_scope,manual_stick,case==1,live,events);
+            assert_eq!(retired,expected_reorder,"case={case} scale={scale}");
+            assert!(action.is_none(),"old input must never dispatch");
+            if expected_reveal {
+                assert_eq!(bp.focus.current,Some(destination));
+                assert!((target-needed).abs()<0.5 && target>before,"minimum model target {target} vs {needed}");
+                assert!(!bp.focus.moved,"no generic second margin");
+                // Emulate the ROOT reaching its target before fresh readback.
+                bp.scroller("page").pos=target;
+                let (again,old_action,second,_,_)=draw(&mut bp,&next,new_scope,0.,true,live,vec![]);
+                assert!(!again&&old_action.is_none());
+                assert!((second-target).abs()<0.5);
+                let _=draw(&mut bp,&next,new_scope,0.,false,live,vec![]);
+                let (_,accepted,_,_,_)=draw(&mut bp,&next,new_scope,0.,true,live,vec![]);
+                assert_eq!(accepted,Some(destination),"fresh complete row only");
+            } else {assert_eq!(target,before,"manual/visible/unchanged/foreign must not steal scroll");}
+            assert_eq!(bp.page(),Page::Tab(Tab::Friends));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in super::super) struct Origin {
     revision: Revision,
