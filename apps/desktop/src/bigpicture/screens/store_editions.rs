@@ -2278,19 +2278,19 @@ mod tests {
         let members: Vec<_> = (440..453).map(|id| (id, format!("DLC {id}"))).collect();
         let cases = [
             (
-                i18n::Lang::SimplifiedChinese,
+                i18n::Lang::SimplifiedChinese, "豪华\n合集", "全新剧情扩展与数字设定集",
                 "豪华终极典藏合集版本含全部剧情扩展包原声音乐数字设定集季票外观礼包与多年更新内容超长发行商版本标题用于测试省略展开与滚入稳定性验证",
             ),
             (
-                i18n::Lang::French,
+                i18n::Lang::French, "Édition\nDeluxe", "chapitres bonus et extensions narratives",
                 "Édition Deluxe Ultime Complète avec toutes les extensions narratives, la bande originale, les packs cosmétiques et les chapitres bonus supplémentaires",
             ),
             (
-                i18n::Lang::Russian,
+                i18n::Lang::Russian, "Издание\nЛюкс", "сюжетные дополнения и бонусные главы",
                 "Максимальное расширенное коллекционное издание со всеми сюжетными дополнениями, официальным саундтреком, сезонным пропуском и бонусными главами",
             ),
         ];
-        for (lang, caption) in cases {
+        for (lang, short, clause, original_title) in cases {
             crate::builtin::with_language(lang, || {
                 let d = details(42, "USD");
                 let scope = Scope::current(&state, &d, 42, false, 9, 1, lang.steam_name()).unwrap();
@@ -2301,13 +2301,74 @@ mod tests {
                     comparison_amount(&format!("{}: 24.99 USD", t!("Price")), "USD", 4999, 50),
                     EditionCopy::Next.text(lang),
                 );
+                // Select a real two-line overflow using the installed face, the same quote,
+                // card width and member pages as the press/reveal frames below.
+                const WIDTH: f32 = 1120.0;
+                let pages: Vec<_> = (0..5).map(|page| build_membership(
+                    MemberCursor { row: id, offer, page }, id, &members, true, &state, lang,
+                ).expect("all five member pages")).collect();
+                let mut measure = |name: &str| {
+                    let mut geometry = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let p = ui.painter().with_clip_rect(clip);
+                        let layout = |disclose, membership: Option<&card::MembershipContent>|
+                            card::layout(&p, pos2(80.0, clip.top()), WIDTH, 1.5, 1.5,
+                                name, &amount, disclose, membership);
+                        geometry = (|| {
+                            let compact = layout(false, None)?;
+                            card::paint(&p, &compact, true, true, 1.5);
+                            let open = layout(true, None)?;
+                            let expanded = pages.iter().map(|page| {
+                                layout(true, Some(page)).map(|row| row.rect.height())
+                            }).collect::<Option<Vec<_>>>()?;
+                            Some((compact.name_elided(), open.is_disclosed(),
+                                [compact.rect.height(), open.rect.height()], expanded))
+                        })();
+                    });
+                    let galley = textures.with_frame(&mut out, |_, output| {
+                        output.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == name => Some((
+                                t.galley.elided, t.galley.rows.len(), t.galley.job.wrap.max_width,
+                                t.galley.size(),
+                            )),
+                            _ => None,
+                        })
+                    });
+                    let galley = galley.unwrap_or_else(|| panic!(
+                        "{lang:?} width={WIDTH}: compact name galley missing for {name:?}"));
+                    let (elided, disclosed, headers, expanded) = geometry.unwrap_or_else(|| panic!(
+                        "{lang:?} width={WIDTH} galley={galley:?}: incomplete card layout"));
+                    assert_eq!(galley.0, elided, "paint and layout disagree: {galley:?}");
+                    (elided, disclosed, headers, expanded, galley)
+                };
+                let (elided, disclosed, _, _, galley) = measure(short);
+                assert!(!elided && !disclosed && galley.1 == 2,
+                    "{lang:?} width={WIDTH}: two short lines need no disclosure: {galley:?}");
+
+                let mut diagnostics = Vec::new();
+                let (title, headers, first_expanded) = std::iter::once(original_title.to_owned())
+                    .chain((1..=16).map(|n| vec![clause; n].join(" · ")))
+                    .find_map(|title| {
+                        let (elided, disclosed, headers, expanded, galley) = measure(&title);
+                        let fits = expanded.iter().all(|&h| h > 0.0 && h <= clip.height());
+                        diagnostics.push((title.chars().count(), galley, expanded.clone()));
+                        (elided && disclosed && fits).then(|| (title, headers, expanded[0]))
+                    }).unwrap_or_else(|| panic!(
+                        "{lang:?} width={WIDTH} clip={clip:?}: no elided title with five fitting pages; (chars, compact galley, page heights)={diagnostics:?}"));
+                let caption = title.as_str();
                 for initial_disclosed in [false, true] {
                     let mut bp = BigPicture { active: true, ..Default::default() };
                     bp.focus.current = Some(id);
                     let mut scroller = Scroller::default();
                     let content_top = 1200.0;
-                    scroller.pos = 580.0;
-                    scroller.target = 580.0;
+                    // The header is visible, but the first page will extend past the bottom.
+                    let header = headers[usize::from(initial_disclosed)];
+                    assert!(header < first_expanded && first_expanded <= clip.height());
+                    let available = (header + first_expanded) * 0.5;
+                    scroller.pos = content_top + available - clip.height();
+                    scroller.target = scroller.pos;
                     let mut cursor: Option<MemberCursor> = None;
                     let mut disclosed = initial_disclosed.then_some(id);
                     let mut visited = Vec::new();
@@ -2315,6 +2376,7 @@ mod tests {
                         // Frame 1: A press while card sits near clip.bottom().
                         let mut toggled = None;
                         let mut shown = None;
+                        let mut press_hit = None;
                         let mut press_out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |ui| {
@@ -2322,20 +2384,22 @@ mod tests {
                                 let p = ui.painter().with_clip_rect(clip);
                                 let y = clip.top() + content_top - scroller.pos;
                                 let membership = cursor.and_then(|c| build_membership(c, id, &members, true, &state, lang));
-                                let row = card::layout(
-                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                let Some(row) = card::layout(
+                                    &p, pos2(80.0, y), WIDTH, 1.5, 1.5,
                                     caption, &amount, disclosed == Some(id), membership.as_ref(),
-                                ).unwrap();
-                                assert!(row.name_elided());
+                                ) else { return; };
                                 if row.is_disclosed() { shown = Some(id); }
                                 let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
-                                assert!(hit.focused && hit.activated && row.rect.intersect(clip).is_positive());
+                                press_hit = Some((row.name_elided(), row.rect, hit.focused, hit.activated));
                                 cursor = advance_members(cursor, id, offer, members.len());
                                 toggled = disclosure_toggle_for_activation(id, shown, cursor, true);
                                 card::paint(&p, &row, hit.focused, true, 1.5);
                             },
                         );
-                        textures.with_frame(&mut press_out, |_, _| {});
+                        textures.finish(&mut press_out);
+                        let (elided, rect, focused, activated) = press_hit.expect("press row layout");
+                        assert!(elided && focused && activated && rect.intersect(clip).is_positive());
+                        if page_idx == 0 { assert!(clip.contains_rect(rect)); }
                         disclosed = name_disclosure(shown, bp.focus.current, toggled);
                         assert_eq!(cursor.map(|c| c.page), Some(page_idx));
                         assert_eq!(disclosed, Some(id), "full name must remain stably open across page {page_idx}");
@@ -2343,30 +2407,34 @@ mod tests {
                         // Frame 2: Expanded card lays out inside unified row.rect and requests reveal if clipped.
                         let active_membership = build_membership(cursor.unwrap(), id, &members, true, &state, lang).unwrap();
                         let expected_lines = active_membership.lines.clone();
+                        let mut expanded_hit = None;
                         let mut expand_out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |ui| {
                                 bp.focus.begin(ui, None, false);
                                 let p = ui.painter().with_clip_rect(clip);
                                 let y = clip.top() + content_top - scroller.pos;
-                                let row = card::layout(
-                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                let Some(row) = card::layout(
+                                    &p, pos2(80.0, y), WIDTH, 1.5, 1.5,
                                     caption, &amount, disclosed == Some(id), Some(&active_membership),
-                                ).unwrap();
-                                assert!(row.has_membership() && row.is_disclosed());
-                                if page_idx == 0 {
-                                    assert!(row.rect.bottom() > clip.bottom(), "expanded card starts clipped past clip.bottom()");
-                                }
+                                ) else { return; };
                                 let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
-                                assert!(hit.focused);
-                                assert_eq!(bp.focus.focused(), Some((row.rect, Place::Page)));
+                                expanded_hit = Some((row.has_membership(), row.is_disclosed(),
+                                    row.rect, hit.focused, bp.focus.focused()));
                                 if !clip.contains_rect(row.rect) {
                                     bp.focus.moved = true;
                                 }
                                 card::paint(&p, &row, hit.focused, true, 1.5);
                             },
                         );
-                        textures.with_frame(&mut expand_out, |_, _| {});
+                        textures.finish(&mut expand_out);
+                        let (has_members, open, rect, focused, target) =
+                            expanded_hit.expect("expanded row layout");
+                        assert!(has_members && open && focused);
+                        assert_eq!(target, Some((rect, Place::Page)));
+                        if page_idx == 0 {
+                            assert!(rect.bottom() > clip.bottom(), "expanded card starts clipped past clip.bottom()");
+                        }
                         if bp.focus.moved {
                             let (r, place) = bp.focus.focused().unwrap();
                             assert_eq!(place, Place::Page);
@@ -2377,24 +2445,25 @@ mod tests {
                         }
 
                         // Frame 3: After scroll reveal, entire card (full name + membership page) fits in clip.
-                        let mut revealed_rect = Rect::NOTHING;
+                        let mut settled_hit = None;
                         let mut settled_out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |ui| {
                                 bp.focus.begin(ui, None, false);
                                 let p = ui.painter().with_clip_rect(clip);
                                 let y = clip.top() + content_top - scroller.pos;
-                                let row = card::layout(
-                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                let Some(row) = card::layout(
+                                    &p, pos2(80.0, y), WIDTH, 1.5, 1.5,
                                     caption, &amount, disclosed == Some(id), Some(&active_membership),
-                                ).unwrap();
-                                revealed_rect = row.rect;
+                                ) else { return; };
                                 let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
-                                assert!(hit.focused && !hit.activated);
+                                settled_hit = Some((row.rect, hit.focused, hit.activated));
                                 card::paint(&p, &row, hit.focused, true, 1.5);
                             },
                         );
                         textures.with_frame(&mut settled_out, |_, output| {
+                            let (revealed_rect, focused, activated) = settled_hit.expect("revealed row layout");
+                            assert!(focused && !activated);
                             assert!(clip.contains_rect(revealed_rect), "expanded card must scroll completely into clip");
                             let full_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
                                 egui::Shape::Text(t) if t.galley.job.text == caption && !t.galley.elided => Some(shape.clip_rect),
