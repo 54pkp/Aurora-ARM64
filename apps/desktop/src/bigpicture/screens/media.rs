@@ -4896,6 +4896,64 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, now: f64) {
 
 type PreviewImage = Option<Result<Option<egui::ColorImage>, ShotError>>;
 type AlbumReply = std::io::Result<Option<(Album, PreviewImage, bool)>>;
+
+/// A filter is a new projection, not an explicit selection. Some(origin) is
+/// the exact previously prepared version; None is an intentionally neutral
+/// selection, not permission to inspect the first or nearest visible tile.
+#[derive(Clone)]
+struct FilterVersionRebind(Option<MediaD01Origin>);
+
+impl FilterVersionRebind {
+    fn capture(album: Option<&Album>) -> Self {
+        Self(album.and_then(|album| {
+            let origin = MediaD01Origin::capture(album, album.at)?;
+            (origin.is_prepared(album) && origin.filter_index(album) == Some(album.at))
+                .then_some(origin)
+        }))
+    }
+
+    fn load(&self, album: &mut Album, tab: MediaTab, current: &impl Fn() -> bool) -> (PreviewImage, bool) {
+        if let Some(origin) = self.0.as_ref()
+            && origin.path.as_deref().is_some_and(|path| matches_media_tab(path, tab))
+            && let Some(index) = origin.filter_index(album)
+            && current()
+        {
+            // Existing decoder and anchored file identity checks, with no
+            // walking to a distinct row, new occupant or ordinal fallback.
+            album.at = index;
+            let (image, prepared) = album.load_gallery_selection_while(Some(origin), current);
+            if prepared && current() && origin.filter_index(album) == Some(album.at) {
+                return (image, false);
+            }
+        }
+        album.clear_trim_selection();
+        (Some(Err(ShotError::Missing)), false)
+    }
+
+    fn finish(&self, album: &mut Album, image: &mut PreviewImage, tab: MediaTab) -> Option<Id> {
+        let prepared = self.0.as_ref().is_some_and(|origin| {
+            if !image.as_ref().is_some_and(Result::is_ok)
+                || !origin.path.as_deref().is_some_and(|path| matches_media_tab(path, tab))
+                || !origin.is_prepared(album) || origin.filter_index(album) != Some(album.at) {
+                return false;
+            }
+            let (Some((dir, root)), Some(path), Some(stamp)) =
+                (album.entry_dir(album.at), origin.path.as_ref(), origin.stamp)
+                else { return false; };
+            // Same directory, path, source and reviewed FileStamp at the
+            // delivery boundary. The worker result cannot cure a replacement.
+            current_card_key(root, dir, &CardThumbKey { path: path.clone(), stamp })
+        });
+        if prepared {
+            Some(album.tile_focus_id(album.at))
+        } else {
+            album.clear_trim_selection();
+            *image = Some(Err(ShotError::Missing));
+            None
+        }
+    }
+}
+
 enum Reply {
     Scan(AlbumReply, Option<ViewerIndex>),
     Adjacent(ViewerItem, AdjacentPreview),
@@ -5592,6 +5650,9 @@ pub(in crate::bigpicture) struct Gallery {
     album_sort: SortOrder,
     view_mode: steam_skin_views::MediaViewMode,
     pending: Option<oneshot::Receiver<Reply>>,
+    // Carries only the exact previous version across superseded tab/sort
+    // scans in this Gallery scope, never an old album, pixels or action grant.
+    pending_filter_rebind: Option<FilterVersionRebind>,
     pending_viewer: Option<PendingViewer>,
     viewer_index: Option<ViewerIndex>,
     viewer_previous: Option<ViewerCachedTexture>,
@@ -6782,6 +6843,73 @@ impl Gallery {
         if version == ClipVersion::Current { thumb } else { CardThumb::Pending }
     }
 
+    fn begin_filter_version_rebind(&mut self) {
+        let received = if self.album.is_some() {
+            // A rejected preview does not earn a new version on another filter.
+            FilterVersionRebind::capture(self.album.as_ref().filter(|_| self.shot_error.is_none()))
+        } else {
+            // A rapid second tab/sort may supersede an unopened response.
+            // Keep its old anchor, not a new first-tile default.
+            self.pending_filter_rebind.take().unwrap_or(FilterVersionRebind(None))
+        };
+        self.pending_filter_rebind = Some(received);
+        // No prepared Options/other modal action belongs to the new filter.
+        self.forget_steam_overlay();
+        self.pending = None;
+        self.album = None;
+        self.texture = None;
+        self.page_paint = None;
+        self.steam_grid_window = None;
+        self.steam_grid_offset = 0.0;
+        self.pending_focus = None;
+        self.steam_grid_focus = None;
+    }
+
+    // Called only for a received Scan on the still-owned one-shot receiver.
+    // Any failed/incomplete/changed/ambiguous result stays a neutral browse
+    // projection; the old focus and any previous inspection are cleared.
+    fn settle_filter_version_reply(&mut self, result: &mut AlbumReply) -> bool {
+        let Some(rebind) = self.pending_filter_rebind.take() else { return false; };
+        let tile = match result {
+            Ok(Some((album, image, focus_new_clip))) => {
+                *focus_new_clip = false;
+                rebind.finish(album, image, self.tab)
+            }
+            _ => None,
+        };
+        self.reveal_trim_return(tile);
+        true
+    }
+
+    fn install_album_scan(&mut self, ctx: &egui::Context, order: SortOrder,
+        album: Album, image: PreviewImage)
+    {
+        self.failed = false;
+        self.page_paint = None;
+        // A new scan may restore access to an unchanged file. Keep real, matching textures.
+        self.card_thumbs.after_scan();
+        self.album_sort = order;
+        self.album = Some(album);
+        match image {
+            Some(Ok(Some(im))) => {
+                self.shot_error = None;
+                self.texture = Some(ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+            }
+            Some(Ok(None)) => {
+                self.shot_error = None;
+                self.texture = None;
+            }
+            Some(Err(err)) => {
+                self.shot_error = Some(err);
+                self.texture = None;
+            }
+            None => {
+                self.shot_error = None;
+                self.texture = None;
+            }
+        }
+    }
+
     fn publish_empty_scan(&mut self, failed: bool, missing_trim: bool) {
         self.failed = failed;
         self.shot_error = missing_trim.then_some(ShotError::Missing);
@@ -7220,7 +7348,8 @@ impl Gallery {
     }
 
     fn selection_ready(&self, same_scope: bool) -> bool {
-        same_scope && !self.asset_return_pending && self.pending.is_none() && !self.media_modal_open()
+        same_scope && !self.asset_return_pending && self.pending.is_none()
+            && self.pending_filter_rebind.is_none() && !self.media_modal_open()
     }
 
     // An unrelated passive scan does not retire an admitted trim. The terminal
@@ -7577,7 +7706,7 @@ impl Gallery {
 
     fn can_follow_recording_arrival(&self) -> bool {
         !self.shared && self.tab != MediaTab::Screenshots && !self.fullscreen
-            && !self.media_modal_open()
+            && !self.media_modal_open() && self.pending_filter_rebind.is_none()
             && !self.asset_return_pending && self.steam_shelf_return.is_none()
             && !self.d01_prepare && !self.trim_child_return_edge && self.trim_focus_job.is_none()
             && self.pending_focus_clip.is_none() && !self.focus_after_delete
@@ -7841,6 +7970,7 @@ impl Gallery {
         self.recording_arrival = None;
         self.revoke_explicit_replay();
         self.pending = None;
+        self.pending_filter_rebind = None;
         self.pending_passive_scan = false;
         self.pending_recording_focus = false;
         self.pending_trim_focus = false;
@@ -8050,6 +8180,11 @@ impl Gallery {
             && next_tab != self.tab
         {
             self.cancel_playback();
+            if steam {
+                // Capture the actual reviewed version before clearing the
+                // old tab's album, texture and error state.
+                self.begin_filter_version_rebind();
+            }
             self.tab = next_tab;
             self.confirm = None;
             self.trim = None;
@@ -8147,12 +8282,13 @@ impl Gallery {
                 Some((Err(std::io::ErrorKind::Interrupted.into()), None)),
             None => None,
         };
-        if let Some((result, proof)) = scan {
+        if let Some((mut result, proof)) = scan {
             // A rescan may reorder rows or replace the directory witnesses.
             // Only the ordinary scan result can earn a fresh shown texture.
             self.viewer_previous = None;
             self.pending_viewer = None;
             self.viewer_index = proof.filter(|index| Some(&index.scope) == self.viewer_scope(steam).as_ref());
+            let filter_reply = self.settle_filter_version_reply(&mut result);
             match result {
                 Ok(Some((mut album, mut image, mut focus_new_clip))) => {
                     // A real receipt can outlive its pathname. Rejoin at the
@@ -8177,7 +8313,7 @@ impl Gallery {
                         focus_new_clip = false;
                         self.refresh = true;
                     }
-                    if image.is_some() && album.current_kind() == Some(MediaKind::Screenshot)
+                    if !filter_reply && image.is_some() && album.current_kind() == Some(MediaKind::Screenshot)
                         && !album.current_screenshot_preview()
                     {
                         album.inspected = None;
@@ -8251,33 +8387,10 @@ impl Gallery {
                             });
                         }
                     }
-                    self.failed = false;
-                    self.page_paint = None;
-                    // A new scan may restore access to an unchanged file. Keep real, matching textures.
-                    self.card_thumbs.after_scan();
-                    self.album_sort = order;
-                    self.album = Some(album);
-                    match image {
-                        Some(Ok(Some(im))) => {
-                            self.shot_error = None;
-                            self.texture = Some(ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
-                        }
-                        Some(Ok(None)) => {
-                            self.shot_error = None;
-                            self.texture = None;
-                        }
-                        Some(Err(err)) => {
-                            self.shot_error = Some(err);
-                            self.texture = None;
-                        }
-                        None => {
-                            self.shot_error = None;
-                            self.texture = None;
-                        }
-                    }
+                    self.install_album_scan(ctx, order, album, image);
                 }
                 Ok(None) => {
-                    let missing_trim = self.pending_trim_focus || self.trim_selection_absent();
+                    let missing_trim = filter_reply || self.pending_trim_focus || self.trim_selection_absent();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -8294,7 +8407,7 @@ impl Gallery {
                     self.publish_empty_scan(false, missing_trim);
                 }
                 _ => {
-                    let missing_trim = self.pending_trim_focus || self.trim_selection_absent();
+                    let missing_trim = filter_reply || self.pending_trim_focus || self.trim_selection_absent();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -8441,12 +8554,13 @@ impl Gallery {
                 Some((shown, target, cached))
             })
         } else { None };
+        let filter_rebind = self.pending_filter_rebind.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
         self.pending_viewer = if front {
             viewer_scope.clone().map(|scope| PendingViewer { scope, destination: destination.clone() })
         } else { None };
-        self.pending_passive_scan = passive;
+        self.pending_passive_scan = passive && filter_rebind.is_none();
         self.pending_recording_focus = explicit.is_some() || arrival.is_some();
         self.pending_trim_focus = trim_stamp.is_some() && focus_clip.is_some();
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
@@ -8491,6 +8605,12 @@ impl Gallery {
             let (mut prev_path, prev_at, mut neighbor) = prev_sel.unwrap_or_default();
             let result = album.map(|a| {
                 a.map(|mut a| {
+                    if let Some(rebind) = filter_rebind.as_ref() {
+                        // No candidate from the path/ordinal fallback below
+                        // can become the inspected version through this edge.
+                        let (image, focus_new_clip) = rebind.load(&mut a, tab, &current);
+                        return (a, image, focus_new_clip);
+                    }
                     let locate = |wish: &mut Option<PathBuf>| take_clip_focus_index(wish, (0..a.names.len()).map(|i| a.entry_path(i)));
                     let had_previous_path = prev_path.is_some();
                     let previous_index = locate(&mut prev_path);
@@ -10459,6 +10579,25 @@ impl MediaD01Origin {
     fn requested_index(&self, album: &Album) -> Option<usize> {
         self.path.as_ref()?;
         self.find(album)
+    }
+
+    fn filter_index(&self, album: &Album) -> Option<usize> {
+        // A filtered projection must be complete and have exactly one current
+        // occupant of the anchored path. Even a second conflicting version of
+        // that path is ambiguous, not a reason to pick the matching copy.
+        let len = album.names.len();
+        if album.incomplete_game_shots
+            || [album.sources.len(), album.thumb_stamps.len(), album.modified.len(),
+                album.display_times.len(), album.sizes.len(), album.durations.len()]
+                .into_iter().any(|n| n != len)
+        {
+            return None;
+        }
+        let path = self.path.as_deref()?;
+        let mut occupants = (0..album.names.len()).filter(|&i| album.entry_path(i).as_deref() == Some(path));
+        let index = occupants.next()?;
+        if occupants.next().is_some() { return None; }
+        (self.requested_index(album) == Some(index)).then_some(index)
     }
 
     fn for_passive_preview(&self, album: &Album, previous: usize, front: bool) -> Option<Self> {
@@ -14564,6 +14703,250 @@ mod tests {
         assert!(tx.is_closed() && !gallery.selection_ready(true));
         assert_eq!(gallery.asset_return.as_ref().unwrap().resolve(gallery.album.as_ref().unwrap()), Some(0));
         assert_eq!(focus.current, Some(shot_focus_id()));
+    }
+
+    #[test]
+    fn w53_media_filter_rebind_uses_exact_worker_receipt_or_neutral_shelf() {
+        use super::*;
+        use crate::bigpicture::focus::Focus;
+        use steam_skin_views::MediaViewMode;
+
+        // Real local scanner/opened roots/decoder on only private synthetic
+        // files. The central test runner supplies its isolated TEMP/TMP.
+        fn read(root: &Path, tab: MediaTab) -> std::io::Result<Option<Album>> {
+            scan_filtered_with_recordings(root, 7, 0, false, SortOrder::Name, tab, None)
+        }
+        fn index(album: &Album, path: &Path) -> usize {
+            (0..album.names.len()).find(|&i| album.entry_path(i).as_deref() == Some(path)).unwrap()
+        }
+        fn write_png(path: &Path, color: [u8;4]) {
+            image::RgbaImage::from_pixel(3, 2, image::Rgba(color)).save(path).unwrap();
+        }
+        fn inspect(album: &mut Album, path: &Path) -> PreviewImage {
+            let at = index(album, path);
+            let origin = MediaD01Origin::capture(album, at).unwrap();
+            album.at = at;
+            let (img, prepared) = album.load_gallery_selection(Some(&origin));
+            assert!(prepared && matches!(&img, Some(Ok(Some(_)))));
+            img
+        }
+
+        for scale in [1.0_f32, 1.42, 1.5] {
+            for mode in [MediaViewMode::Grid, MediaViewMode::List] {
+                for scenario in ["unchanged", "superseded", "replaced", "withdrawn",
+                    "partial", "incomplete-rows", "duplicate", "conflicting-duplicate", "wrong-source",
+                    "late-replacement", "excluded", "wrong-tab", "empty", "read-error", "scope-reset"]
+                {
+                    let temp = tempfile::tempdir().unwrap();
+                    let root = temp.path();
+                    let a_root = location(root, 7, 42).unwrap();
+                    let b_root = location(root, 7, 43).unwrap();
+                    std::fs::create_dir_all(&a_root).unwrap();
+                    std::fs::create_dir_all(&b_root).unwrap();
+                    let a_path = a_root.join("0001.png");
+                    let b_path = b_root.join("0001.png");
+                    write_png(&a_path, [250, 10, 10, 255]);
+                    write_png(&b_path, [10, 10, 250, 255]);
+                    let mut initial = read(root, MediaTab::All).unwrap().unwrap();
+                    let _ = inspect(&mut initial, &a_path);
+                    let old_stamp = initial.inspected.unwrap();
+                    let old_focus = initial.tile_focus_id(initial.at);
+                    let old_origin = MediaD01Origin::capture(&initial, initial.at).unwrap();
+                    assert_ne!(initial.entry_path(index(&initial, &b_path)), Some(a_path.clone()));
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 540.0));
+                    let mut gallery = Gallery {
+                        album: Some(initial), tab: MediaTab::All, view_mode: mode,
+                        scope: Some((7, 0, root.to_path_buf())), scope_login_epoch: 4,
+                        preview_visit: Some(5), ..Default::default()
+                    };
+                    let mut focus = Focus::default();
+                    focus.current = Some(old_focus);
+                    gallery.d01_origin_card = Some(old_origin.clone());
+                    let (previous_tx, previous_rx) = oneshot::channel::<Reply>();
+                    gallery.pending = Some(previous_rx);
+                    gallery.begin_filter_version_rebind();
+                    gallery.tab = if matches!(scenario, "excluded" | "wrong-tab" | "superseded") {
+                        MediaTab::Clips
+                    } else { MediaTab::Screenshots };
+                    assert!(previous_tx.is_closed() && gallery.album.is_none() && !gallery.selection_ready(true));
+                    assert!(gallery.d01_origin_card.is_none());
+                    if scenario == "scope-reset" {
+                        let (tx, rx) = oneshot::channel::<Reply>();
+                        gallery.pending = Some(rx);
+                        gallery.reset_for_scope_change(&mut focus);
+                        assert!(gallery.pending_filter_rebind.is_none() && gallery.album.is_none());
+                        assert!(tx.send(Reply::Scan(Ok(None), None)).is_err());
+                        continue;
+                    }
+
+                    if scenario == "superseded" {
+                        let (obsolete_tx, obsolete_rx) = oneshot::channel::<Reply>();
+                        gallery.pending = Some(obsolete_rx);
+                        gallery.begin_filter_version_rebind();
+                        gallery.tab = MediaTab::Screenshots;
+                        assert!(obsolete_tx.is_closed());
+                        assert!(obsolete_tx.send(Reply::Scan(Ok(None), None)).is_err());
+                        assert_eq!(gallery.pending_filter_rebind.as_ref().unwrap().0.as_ref().unwrap().stamp,
+                            old_origin.stamp);
+                    }
+
+                    if matches!(scenario, "replaced" | "withdrawn") {
+                        std::fs::rename(&a_path, root.join("retired-before-worker.png")).unwrap();
+                        if scenario == "replaced" { write_png(&a_path, [20, 245, 20, 255]); }
+                    }
+                    let mut scanned = match scenario {
+                        "empty" => Ok(None),
+                        "read-error" => Err(std::io::ErrorKind::PermissionDenied.into()),
+                        // Even a malformed worker projection showing the old
+                        // screenshot cannot authorize it in the Clips tab.
+                        "wrong-tab" => read(root, MediaTab::All),
+                        _ => read(root, gallery.tab),
+                    };
+                    if let Ok(Some(album)) = &mut scanned {
+                        match scenario {
+                            "partial" => album.incomplete_game_shots = true,
+                            "incomplete-rows" => { album.thumb_stamps.pop(); }
+                            "duplicate" | "conflicting-duplicate" => {
+                                let a = index(album, &a_path);
+                                let b = index(album, &b_path);
+                                album.sources[b] = album.sources[a];
+                                album.names[b] = album.names[a].clone();
+                                album.thumb_stamps[b] = if scenario == "duplicate" {
+                                    album.thumb_stamps[a]
+                                } else {
+                                    Some(FileStamp(old_stamp.0, old_stamp.1, old_stamp.2+1,
+                                        old_stamp.3, old_stamp.4, old_stamp.5))
+                                };
+                            }
+                            "wrong-source" => {
+                                let a = index(album, &a_path);
+                                let (dir, path) = album.entry_dir_handle(a)
+                                    .map(|(dir, path)| (Arc::clone(dir), path.to_path_buf())).unwrap();
+                                album.dir = Some(dir);
+                                album.path = path;
+                                album.sources[a] = EntrySource::Primary;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Use exactly the existing worker Reply::Scan envelope,
+                    // real filter worker helper and current channel ownership.
+                    let (tx, rx) = oneshot::channel::<Reply>();
+                    gallery.pending = Some(rx);
+                    let rebind = gallery.pending_filter_rebind.clone().unwrap();
+                    let current_tab = gallery.tab;
+                    std::thread::spawn(move || {
+                        let result = scanned.map(|opt| opt.map(|mut album| {
+                            let (img, focus) = rebind.load(&mut album, current_tab, &|| !tx.is_closed());
+                            (album, img, focus)
+                        }));
+                        assert!(tx.send(Reply::Scan(result, None)).is_ok());
+                    }).join().unwrap();
+                    if scenario == "late-replacement" {
+                        std::fs::rename(&a_path, root.join("retired-after-worker.png")).unwrap();
+                        write_png(&a_path, [20, 245, 20, 255]);
+                    }
+
+                    let valid = matches!(scenario, "unchanged" | "superseded");
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        let Reply::Scan(mut receipt, _) = gallery.pending.as_mut().unwrap().try_recv().unwrap()
+                            else { panic!("filter must use the ordinary scan receiver"); };
+                        assert!(gallery.settle_filter_version_reply(&mut receipt));
+                        match receipt {
+                            Ok(Some((album, img, focus_new))) => {
+                                assert!(!focus_new);
+                                gallery.install_album_scan(ui.ctx(), SortOrder::Name, album, img);
+                            }
+                            Ok(None) => gallery.publish_empty_scan(false, true),
+                            Err(_) => gallery.publish_empty_scan(true, true),
+                        }
+                        gallery.pending = None;
+                        let rows = gallery.album.as_ref().map(|album|
+                            build_steam_media_items(album, "Synthetic", 0,
+                                page_window(0, album.names.len(), PAGE_SIZE), gallery.tab)).unwrap_or_default();
+                        let refs: Vec<_> = rows.iter().collect();
+                        let pose = gallery.steam_shelf_return.unwrap();
+                        let neutral = steam_shelf_neutral_focus(gallery.failed);
+                        let target = pose.resolve(&refs, gallery.failed).0;
+                        assert_eq!(target, if valid { old_focus } else { neutral });
+                        focus.begin(ui, None, true); // old A from the filter input batch
+                        gallery.apply_pending_focus(&mut focus);
+                        restore_focus(&mut focus, target);
+                        let header = Rect::from_min_size(pos2(16.0, 12.0), vec2(110.0 * scale, 32.0 * scale));
+                        assert!(!focus.item(ui, neutral, header, screen, Place::Bar).activated);
+                        let view = Rect::from_min_max(pos2(16.0, 80.0), screen.max);
+                        let grid = SteamGridWindow::new(view, rows.len(), scale);
+                        let row_h = steam_skin_views::MEDIA_LIST_ROW_HEIGHT_CSS * scale;
+                        for (i, row) in rows.iter().enumerate() {
+                            let rect = if mode == MediaViewMode::Grid {
+                                grid.tile(i, 0.0).unwrap().rect
+                            } else {
+                                steam_skin_views::layout_media_list_single_row(
+                                    Rect::from_min_size(pos2(view.left(), view.top()+i as f32*row_h),
+                                        vec2(view.width(), row_h)), scale).container
+                            };
+                            let hit = focus.item(ui, row.focus_id(), rect, screen, Place::Page);
+                            assert!(!hit.activated, "filter receipt cannot replay A: {scenario}");
+                        }
+                        focus.end(&[target], target);
+                        assert_eq!(focus.current, Some(target));
+                    });
+                    textures.finish(&mut out);
+                    assert!(gallery.pending_filter_rebind.is_none());
+                    assert_eq!(gallery.view_mode, mode);
+                    if valid {
+                        let album = gallery.album.as_ref().unwrap();
+                        assert_eq!(album.inspected, Some(old_stamp));
+                        assert_eq!(album.current_local_path().as_deref(), Some(a_path.as_path()));
+                        assert!(gallery.texture.is_some() && gallery.shot_error.is_none());
+                    } else {
+                        assert!(gallery.texture.is_none() && gallery.trim_selection_absent(), "{scenario}");
+                        if let Some(album) = &gallery.album {
+                            assert!(album.inspected.is_none() && album.selected_id.is_none());
+                            assert_eq!(album.at, usize::MAX);
+                            assert!(album.current_local_path().is_none() && album.current_kind().is_none());
+                        }
+                    }
+
+                    if scenario == "replaced" {
+                        // After visible neutral paint, a fresh explicit
+                        // selection of the current A-prime is still legal.
+                        gallery.steam_shelf_return = None;
+                        assert!(gallery.selection_ready(true));
+                        let mut album = read(root, MediaTab::Screenshots).unwrap().unwrap();
+                        let target = MediaD01Origin::capture(&album, index(&album, &a_path)).unwrap();
+                        assert_ne!(target.stamp, Some(old_stamp));
+                        let (tx, rx) = oneshot::channel::<Reply>();
+                        gallery.pending = Some(rx);
+                        std::thread::spawn(move || {
+                            let (img, _) = album.load_gallery_selection(Some(&target));
+                            assert!(tx.send(Reply::Scan(Ok(Some((album, img, false))), None)).is_ok());
+                        }).join().unwrap();
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            let Reply::Scan(mut receipt, _) = gallery.pending.as_mut().unwrap().try_recv().unwrap()
+                                else { panic!("explicit selection scan"); };
+                            assert!(!gallery.settle_filter_version_reply(&mut receipt));
+                            let (album, image, _) = receipt.unwrap().unwrap();
+                            assert!(album.current_screenshot_preview());
+                            gallery.install_album_scan(ui.ctx(), SortOrder::Name, album, image);
+                            gallery.pending = None;
+                        });
+                        textures.finish(&mut out);
+                        let album = gallery.album.as_ref().unwrap();
+                        assert_eq!(album.current_local_path().as_deref(), Some(a_path.as_path()));
+                        assert!(album.inspected.is_some() && album.inspected != Some(old_stamp));
+                        assert_ne!(album.tile_focus_id(album.at), old_focus);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
