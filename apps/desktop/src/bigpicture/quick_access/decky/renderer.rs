@@ -51,8 +51,19 @@ pub(super) fn live_state_update_command(theme_css: Option<String>, lock_screen_a
     }))
 }
 
+pub(super) struct PaintFrame {
+    pub(super) image: egui::ColorImage,
+    pub(super) visibility_epoch: u64,
+}
+
+impl PaintFrame {
+    pub(super) fn new(image: egui::ColorImage, visibility_epoch: u64) -> Self {
+        Self { image, visibility_epoch }
+    }
+}
+
 pub(super) enum Event {
-    Frame(egui::ColorImage),
+    Frame(PaintFrame),
     Message(Value),
 }
 
@@ -631,7 +642,7 @@ mod codec {
 
     #[derive(Default)]
     pub(super) struct FrameDeduplicator {
-        last: Option<([usize; 2], FrameSignature)>,
+        last: Option<([usize; 2], u64, FrameSignature)>,
     }
 
     impl FrameDeduplicator {
@@ -640,14 +651,14 @@ mod codec {
         }
 
         /// Returns `None` when `png` matches the last successfully decoded
-        /// frame for `size`, avoiding redundant PNG decodes and GPU uploads.
-        pub(super) fn check(&self, size: [usize; 2], png: &[u8]) -> Option<FrameSignature> {
+        /// frame in the same visible visit, avoiding redundant PNG decodes and GPU uploads.
+        pub(super) fn check(&self, size: [usize; 2], epoch: u64, png: &[u8]) -> Option<FrameSignature> {
             let sig = FrameSignature::of(png);
-            if self.last == Some((size, sig)) { None } else { Some(sig) }
+            if self.last == Some((size, epoch, sig)) { None } else { Some(sig) }
         }
 
-        pub(super) fn record(&mut self, size: [usize; 2], sig: FrameSignature) {
-            self.last = Some((size, sig));
+        pub(super) fn record(&mut self, size: [usize; 2], epoch: u64, sig: FrameSignature) {
+            self.last = Some((size, epoch, sig));
         }
     }
 
@@ -675,7 +686,7 @@ mod codec {
 
     pub(super) enum Header {
         Message(Value),
-        Frame(usize),
+        Frame(usize, u64),
     }
 
     pub(super) fn header(line: &[u8]) -> Result<Header, Error> {
@@ -703,9 +714,21 @@ mod codec {
         }
         let meta: Value = serde_json::from_slice(line).map_err(|_| Error::Protocol)?;
         match meta["type"].as_str() {
-            Some("frame") if meta.as_object().is_some_and(|m| m.len() == 2) => {
-                let count = meta["bytes"].as_u64().filter(|n| (1..=MAX_PNG as u64).contains(n));
-                Ok(Header::Frame(count.ok_or(Error::Protocol)? as usize))
+            Some("frame") => {
+                let fields = meta.as_object().ok_or(Error::Protocol)?;
+                let count = fields.get("bytes").and_then(Value::as_u64)
+                    .filter(|n| (1..=MAX_PNG as u64).contains(n))
+                    .ok_or(Error::Protocol)?;
+                // The old exact header can only witness the initial mount.
+                // A resumed visit requires the bridge's explicit show epoch.
+                let epoch = match (fields.len(), fields.get("visibilityEpoch")) {
+                    (2, None) => 0,
+                    (3, Some(epoch)) => epoch.as_u64()
+                        .filter(|n| *n > 0 && *n % 2 == 0)
+                        .ok_or(Error::Protocol)?,
+                    _ => return Err(Error::Protocol),
+                };
+                Ok(Header::Frame(count as usize, epoch))
             }
             Some(
                 "call"
@@ -799,7 +822,7 @@ mod codec {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Error, Event, Receiver, Sender, Value, codec};
+    use super::{Error, Event, PaintFrame, Receiver, Sender, Value, codec};
     use std::{path::PathBuf, process::Stdio, time::Duration};
     use tokio::{
         io::{self, AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -977,10 +1000,10 @@ mod linux {
             capped.read_until(b'\n', line).await.map_err(|_| Error::Protocol)?;
             match codec::header(line)? {
                 codec::Header::Message(value) => Ok(Some(Event::Message(value))),
-                codec::Header::Frame(n) => {
+                codec::Header::Frame(n, epoch) => {
                     buffers.png.resize(n, 0);
                     reader.read_exact(&mut buffers.png).await.map_err(|_| Error::Protocol)?;
-                    let Some(sig) = dedup.check(size, &buffers.png) else {
+                    let Some(sig) = dedup.check(size, epoch, &buffers.png) else {
                         buffers.trim();
                         return Ok(None);
                     };
@@ -996,8 +1019,8 @@ mod linux {
                     *buffers = owned;
                     buffers.trim();
                     let pixels = decoded?;
-                    dedup.record(size, sig);
-                    Ok(Some(Event::Frame(pixels)))
+                    dedup.record(size, epoch, sig);
+                    Ok(Some(Event::Frame(PaintFrame::new(pixels, epoch))))
                 }
             }
         })
@@ -1134,7 +1157,22 @@ mod tests {
         }
         assert!(matches!(
             codec::header(b"{\"type\":\"frame\",\"bytes\":6291456}\n"),
-            Ok(codec::Header::Frame(codec::MAX_PNG))
+            Ok(codec::Header::Frame(codec::MAX_PNG, 0))
+        ));
+        for bad in [
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":0}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":1}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":-2}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":2.0}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":true}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":\"2\"}\n",
+            "{\"type\":\"frame\",\"bytes\":1,\"visibilityEpoch\":2,\"other\":0}\n",
+        ] {
+            assert_eq!(codec::header(bad.as_bytes()).err(), Some(Error::Protocol));
+        }
+        assert!(matches!(
+            codec::header(b"{\"type\":\"frame\",\"bytes\":21,\"visibilityEpoch\":2}\n"),
+            Ok(codec::Header::Frame(21, 2))
         ));
         assert!(matches!(codec::header(b"{\"type\":\"call\",\"id\":5}\n"), Ok(codec::Header::Message(v)) if v["id"] == 5));
         assert_eq!(
@@ -1178,17 +1216,17 @@ mod tests {
         let mut dedup = codec::FrameDeduplicator::new();
 
         // First frame must decode; once recorded, an identical frame is skipped.
-        let sig_rgb = dedup.check(SIZE, &rgb).expect("first frame must decode");
-        assert!(dedup.check(SIZE, &rgb).is_some(), "unrecorded frame must not deduplicate");
-        dedup.record(SIZE, sig_rgb);
-        assert_eq!(dedup.check(SIZE, &rgb), None, "identical consecutive frame must be skipped");
+        let sig_rgb = dedup.check(SIZE, 0, &rgb).expect("first frame must decode");
+        assert!(dedup.check(SIZE, 0, &rgb).is_some(), "unrecorded frame must not deduplicate");
+        dedup.record(SIZE, 0, sig_rgb);
+        assert_eq!(dedup.check(SIZE, 0, &rgb), None, "identical consecutive frame must be skipped");
 
         // A changed frame decodes, and reverting to the previous frame also decodes.
-        let sig_rgba = dedup.check(SIZE, &rgba).expect("changed frame must decode");
+        let sig_rgba = dedup.check(SIZE, 0, &rgba).expect("changed frame must decode");
         assert_ne!(sig_rgb, sig_rgba);
-        dedup.record(SIZE, sig_rgba);
-        assert_eq!(dedup.check(SIZE, &rgba), None);
-        assert_eq!(dedup.check(SIZE, &rgb), Some(sig_rgb));
+        dedup.record(SIZE, 0, sig_rgba);
+        assert_eq!(dedup.check(SIZE, 0, &rgba), None);
+        assert_eq!(dedup.check(SIZE, 0, &rgb), Some(sig_rgb));
 
         // Reusable decode scratch and command buffers retain capacity across calls.
         let mut scratch = Vec::new();
@@ -1500,7 +1538,7 @@ printf '%s\n' "$line" > "$dir/end"
             fs::write(tmp.path().join("frame"), packet).unwrap();
             let key = json!({"action":"key","data":"back\n$HOME"});
             tx.send(key.clone()).await.unwrap();
-            assert!(matches!(timeout(WAIT,rx.recv()).await.unwrap(), Some(Event::Frame(image)) if image.size == SIZE));
+            assert!(matches!(timeout(WAIT,rx.recv()).await.unwrap(), Some(Event::Frame(image)) if image.image.size == SIZE));
             assert!(matches!(timeout(WAIT,rx.recv()).await.unwrap(), Some(Event::Message(v)) if v["type"] == "back"));
             drop(tx);
             completed(owner, &tmp).await.unwrap();
@@ -1614,6 +1652,30 @@ IFS= read -r line < "$dir/block"
         }
 
         #[tokio::test]
+        async fn w53_resume_packet_reissues_identical_pixels_only_for_the_new_visit() {
+            let png = png(false);
+            let mut wire = Vec::new();
+            for epoch in [0, 0, 2, 2, 4, 4] {
+                let mut header = json!({"type": "frame", "bytes": png.len()});
+                if epoch != 0 { header["visibilityEpoch"] = json!(epoch); }
+                wire.extend(codec::line(&header).unwrap());
+                wire.extend_from_slice(&png);
+            }
+            let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(wire));
+            let (tx, mut rx) = mpsc::channel(8);
+            assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Exited));
+            let mut first = None;
+            for epoch in [0, 2, 4] {
+                let Ok(Event::Frame(frame)) = rx.try_recv() else { panic!("missing receipt: {epoch}") };
+                assert_eq!(frame.visibility_epoch, epoch);
+                assert_eq!(frame.image.size, SIZE);
+                let pixel = frame.image.pixels[0];
+                assert_eq!(*first.get_or_insert(pixel), pixel);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[tokio::test]
         async fn receive_allows_120hz_and_rejects_over_160_frames_per_second() {
             let first = png(false);
             let steady = png(true);
@@ -1642,8 +1704,8 @@ IFS= read -r line < "$dir/block"
                 let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(120, false)));
                 let (tx, mut rx) = mpsc::channel(4);
                 assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Exited));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
                 assert!(rx.try_recv().is_err());
             }
 
@@ -1652,8 +1714,8 @@ IFS= read -r line < "$dir/block"
                 let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(160, false)));
                 let (tx, mut rx) = mpsc::channel(4);
                 assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Exited));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
                 assert!(rx.try_recv().is_err());
             }
 
@@ -1662,8 +1724,8 @@ IFS= read -r line < "$dir/block"
                 let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(build_stream(161, true)));
                 let (tx, mut rx) = mpsc::channel(4);
                 assert_eq!(linux::receive(&mut reader, SIZE, &tx).await, Err(Error::Protocol));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
-                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
+                assert!(matches!(rx.try_recv(), Ok(Event::Frame(img)) if img.image.size == SIZE));
                 assert!(rx.try_recv().is_err(), "blocked 161st frame must not reach host output");
             }
         }
@@ -1679,8 +1741,8 @@ IFS= read -r line < "$dir/block"
                 while let Some(event) = rx.recv().await {
                     match event {
                         Event::Frame(img) => {
-                            assert_eq!(img.size, SIZE);
-                            assert!(img.pixels.iter().any(|p| *p != img.pixels[0]));
+                            assert_eq!(img.image.size, SIZE);
+                            assert!(img.image.pixels.iter().any(|p| *p != img.image.pixels[0]));
                             if !rendered {
                                 rendered = true;
                                 tx.send(json!({"action":"key","data":"back"})).await.unwrap();

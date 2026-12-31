@@ -275,7 +275,13 @@ async def drive(reader, writer, report):
                 report["messages"] += 1
                 return item
             size = item.get("bytes")
-            need(len(item) == 2 and type(size) is int and 0 < size <= MAX_PNG, "frame-header")
+            fields = set(item)
+            epoch = item.get("visibilityEpoch")
+            shape = fields == {"type", "bytes"} or (
+                fields == {"type", "bytes", "visibilityEpoch"}
+                and type(epoch) is int and 0 < epoch < 2**64 and epoch % 2 == 0
+            )
+            need(shape and type(size) is int and 0 < size <= MAX_PNG, "frame-header")
             report["frames"] += 1
             need(report["frames"] <= 256, "excess-frames")
             check_frame(await reader.readexactly(size))
@@ -428,14 +434,17 @@ async def run_package(host, expected, report, *, tcg=False):
                   protected_fields=13, protected_requests=0)
 
 
-def snapshot():
+def snapshot(epoch=None):
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
     header = struct.pack(">IIBBBBB", *SIZE, 8, 0, 0, 0, 0)
     body = zlib.compress(bytes((SIZE[0] + 1) * SIZE[1]))
     image = PNG + chunk(b"IHDR", header) + chunk(b"IDAT", body) + chunk(b"IEND", b"")
-    return wire({"type": "frame", "bytes": len(image)}) + image
+    meta = {"type": "frame", "bytes": len(image)}
+    if epoch is not None:
+        meta["visibilityEpoch"] = epoch
+    return wire(meta) + image
 
 
 async def simulate(report):
@@ -485,7 +494,8 @@ async def simulate(report):
         return counts
 
     normal = pages[0] + snap + b"".join(pages[1:])
-    valid = [normal, snap + b"".join(pages), snap.join(pages) + snap]
+    valid = [normal, snap + b"".join(pages), snap.join(pages) + snap,
+             normal.replace(snap, snapshot(2))]
     for data in valid:
         counts = await run(data)
         need(counts["frames"] > 0, "missing-frame")
@@ -513,6 +523,7 @@ async def simulate(report):
         normal.replace(snap, snap[:-1] + b"!"),
         pages[0] + snap[:-1],
         pages[0] + wire({"type": "frame", "bytes": MAX_PNG + 1}),
+        *[normal.replace(snap, snapshot(epoch)) for epoch in (0, 1, -2, 2.0, "2", True, 2**64)],
         b"x" * (MAX_LINE + 1) + b"\n",
     ]
     for i, data in enumerate(bad):

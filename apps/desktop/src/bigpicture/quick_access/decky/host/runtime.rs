@@ -1654,7 +1654,7 @@ pub(super) struct Client {
     pub view_read_only: Arc<AtomicBool>,
     pub events: mpsc::Sender<Notice>,
     pub ctx: egui::Context,
-    pub frames: std::sync::Arc<std::sync::Mutex<Option<egui::ColorImage>>>,
+    pub frames: std::sync::Arc<std::sync::Mutex<Option<renderer::PaintFrame>>>,
 }
 
 impl Client {
@@ -4840,7 +4840,12 @@ async fn serve<'a>(
                 };
                 let mut msg=match event{
                     renderer::Event::Frame(frame)=>{
-                        *client.frames.lock().map_err(|_|Fault::Renderer)?=Some(frame);
+                        {
+                            let mut mailbox=client.frames.lock().map_err(|_|Fault::Renderer)?;
+                            if mailbox.as_ref().is_none_or(|latest| frame.visibility_epoch >= latest.visibility_epoch) {
+                                *mailbox=Some(frame);
+                            }
+                        }
                         painted=true;
                         client.ctx.request_repaint();
                         continue;
@@ -9718,10 +9723,10 @@ mod tests {
                 .await
                 .unwrap();
             recv_tx
-                .send(renderer::Event::Frame(egui::ColorImage::filled(
+                .send(renderer::Event::Frame(renderer::PaintFrame::new(egui::ColorImage::filled(
                     [2, 2],
                     egui::Color32::BLACK,
-                )))
+                ), 0)))
                 .await
                 .unwrap();
             let notice = timeout(Duration::from_secs(2), events_rx.recv())
@@ -9889,10 +9894,10 @@ mod tests {
             .await
             .unwrap();
         recv_tx
-            .send(renderer::Event::Frame(egui::ColorImage::filled(
+            .send(renderer::Event::Frame(renderer::PaintFrame::new(egui::ColorImage::filled(
                 [2, 2],
                 egui::Color32::BLACK,
-            )))
+            ), 0)))
             .await
             .unwrap();
         assert!(matches!(

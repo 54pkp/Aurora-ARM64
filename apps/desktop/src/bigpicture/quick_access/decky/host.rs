@@ -12,6 +12,7 @@ use super::{
     inventory::{Plugin, displayable},
     local_bridge::BridgeStatus,
     paint, qa_id,
+    renderer::PaintFrame,
     web_input_guard::{self, CloseReason, GestureOrigin, HostEventQueueAction, KEYBOARD_GESTURE_WINDOW},
 };
 use crate::bigpicture::web_input::WebInput;
@@ -574,7 +575,12 @@ pub(super) struct Host {
     pending_notices: VecDeque<Notice>,
     ui_actions: mpsc::Receiver<HostUiAction>,
     launch_options: LaunchOptionsInbox,
-    frames: Arc<Mutex<Option<ColorImage>>>,
+    frames: Arc<Mutex<Option<PaintFrame>>>,
+    // Accepted hide/show edges are ordered with the first-party bridge.
+    // An uploaded texture is not necessarily a presented one.
+    visibility_epoch: u64,
+    image_epoch: Option<u64>,
+    resume_painted_frame: Option<u64>,
     image: Option<TextureHandle>,
     steam_fallback: Option<SteamFallbackTextureCache>,
     reviews: VecDeque<Review>,
@@ -1142,6 +1148,9 @@ impl Host {
             ui_actions,
             launch_options,
             frames,
+            visibility_epoch: 0,
+            image_epoch: None,
+            resume_painted_frame: None,
             image: None,
             steam_fallback: None,
             reviews: VecDeque::default(),
@@ -1292,6 +1301,8 @@ impl Host {
         self.editor.cancel();
         self.keys.clear();
         self.image = None;
+        self.image_epoch = None;
+        self.resume_painted_frame = None;
         self.steam_fallback = None;
         self.ctx.data_mut(|d| {
             d.remove_temp::<Option<&'static str>>(egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY));
@@ -1331,8 +1342,38 @@ impl Host {
             if !self.paused {
                 self.paused = true;
                 self.hide_pending = true;
+                self.resume_painted_frame = None;
             }
             let _ = self.queue_pending_hide();
+        }
+    }
+
+    fn queue_visibility(&mut self, visible: bool) -> bool {
+        let Some(epoch) = self.visibility_epoch.checked_add(1) else {
+            self.fail(Fault::Renderer);
+            return false;
+        };
+        if !self.page_best_effort("visible", Value::Bool(visible)) {
+            return false;
+        }
+        self.visibility_epoch = epoch;
+        true
+    }
+
+    fn resume_presentation_fenced(&self) -> bool {
+        self.visibility_epoch != 0 && self.resume_painted_frame
+            .is_none_or(|frame| frame == self.ctx.cumulative_frame_nr())
+    }
+
+    fn note_resume_paint(&mut self, active: bool, visible: Rect) {
+        if active && !self.paused && !self.hide_pending
+            && self.visibility_epoch != 0 && self.image_epoch == Some(self.visibility_epoch)
+            && self.resume_painted_frame.is_none()
+            && visible.is_finite() && visible.is_positive()
+        {
+            self.resume_painted_frame = Some(self.ctx.cumulative_frame_nr());
+            // Do not replay the input batch which revealed this texture.
+            self.ctx.request_repaint();
         }
     }
 
@@ -1354,7 +1395,7 @@ impl Host {
                 if !self.offer_telemetry_update(Instant::now(), diff.clone()) { return false; }
                 for (key, value) in diff { self.last_telemetry[key] = value; }
             }
-            if !self.page_best_effort("visible", Value::Bool(false)) { return false; }
+            if !self.queue_visibility(false) { return false; }
         }
         self.hide_pending = false;
         true
@@ -1375,7 +1416,7 @@ impl Host {
             // The page snapshots its original focus on hide, then restores it
             // on show. Do not drop either edge or reopen native input before
             // both are ordered in the renderer queue.
-            if self.queue_pending_hide() && self.page_best_effort("visible", Value::Bool(true)) {
+            if self.queue_pending_hide() && self.queue_visibility(true) {
                 self.paused = false;
             } else if self.failure.is_none() {
                 // Only retry while an active view is trying to resume.
@@ -1535,6 +1576,7 @@ impl Host {
     // the native review instead of a draft that would immediately be revoked.
     fn keyboard_open_allowed(&self, now: Instant) -> bool {
         !self.is_terminated() && !self.read_only && !self.paused && !self.hide_pending
+            && !self.resume_presentation_fenced()
             && !self.events.is_closed()
             && self.reviews.is_empty() && self.focused_review.is_none()
             && self.loopback_view.is_none()
@@ -1578,6 +1620,7 @@ impl Host {
         self.image.is_some()
             && self.failure.is_none()
             && !self.paused
+            && !self.resume_presentation_fenced()
             && (!self.events.is_closed() || !self.pending_notices.is_empty())
             && !self.preempts_collection_input()
     }
@@ -1616,10 +1659,13 @@ impl Host {
                 LoopbackInputResult::PassThrough => false,
             };
         }
-        if self.paused || self.loopback_return_fenced() {
-            // Keep system controls outside the plugin, but don't forward
-            // its queued button actions before the visibility handoff.
+        if self.loopback_return_fenced() {
+            // The returning loopback owns this batch, including its Back.
             return key(p).is_some() || matches!(p, Press::Scroll(_));
+        }
+        if self.paused {
+            // A blocked hide/show must not trap the user in the old view.
+            return p != Press::B && (key(p).is_some() || matches!(p, Press::Scroll(_)));
         }
         // A new consent sheet or changed field can be in the inbox between
         // controller polling and this frame. Keep active WebInput presses
@@ -1657,6 +1703,11 @@ impl Host {
                 return true;
             }
             return false;
+        }
+        if self.resume_presentation_fenced() {
+            // No plugin Back on an old surface. Let native Back/QAM escape
+            // and discard the remaining page edges instead of replaying them.
+            return p != Press::B && (key(p).is_some() || matches!(p, Press::Scroll(_)));
         }
         if self.image.is_none() {
             return p != Press::B;
@@ -1933,11 +1984,14 @@ impl Host {
             }
             Err(std::sync::TryLockError::Poisoned(_)) => None,
         };
-        if let Some(frame) = next {
+        if let Some(frame) = next
+            && !self.paused && !self.hide_pending && frame.visibility_epoch == self.visibility_epoch
+        {
+            self.image_epoch = Some(frame.visibility_epoch);
             if let Some(tex) = &mut self.image {
-                tex.set(frame, TextureOptions::LINEAR)
+                tex.set(frame.image, TextureOptions::LINEAR)
             } else {
-                self.image = Some(ctx.load_texture("decky-panel", frame, TextureOptions::LINEAR))
+                self.image = Some(ctx.load_texture("decky-panel", frame.image, TextureOptions::LINEAR))
             }
             self.steam_fallback = None;
             if self.probe_changed == Some(false) {
@@ -1996,7 +2050,7 @@ impl Host {
     }
 
     fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect, cover: Option<Rect>) {
-        if !rows.active || self.paused || self.editing() {
+        if !rows.active || self.paused || self.resume_presentation_fenced() || self.editing() {
             self.cancel_touch();
             return;
         }
@@ -2229,6 +2283,7 @@ impl Host {
 
     fn launch_options_view_live(&self) -> bool {
         !self.fixture && !self.read_only && !self.paused && self.failure.is_none()
+            && !self.resume_presentation_fenced()
             && self.actions.is_some() && !self.events.is_closed() && self.loopback_view.is_none()
             && crate::bigpicture::handoff::focused(&self.ctx)
             && super::loader::standard::HostSafetyPolicy::local_surface()
@@ -2729,7 +2784,9 @@ impl Host {
                     body.y = rect.bottom();
                     let cover = overlay_notice
                         .and_then(|notice| paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s));
-                    self.finish_loopback_parent_paint(active_return, rect.intersect(body.clip).intersect(body.ui.painter().clip_rect()));
+                    let visible = rect.intersect(body.clip).intersect(body.ui.painter().clip_rect());
+                    self.finish_loopback_parent_paint(active_return, visible);
+                    self.note_resume_paint(body.active && !cover.is_some_and(|r| r.contains_rect(visible)), visible);
                     self.point(body, rect, cover);
                 } else {
                     let ctx = body.ui.ctx().clone();
@@ -2826,7 +2883,9 @@ impl Host {
             Color32::WHITE,
         );
         rows.y = rows.y.max(rect.bottom());
-        self.finish_loopback_parent_paint(active_return, rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect()));
+        let visible = rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect());
+        self.finish_loopback_parent_paint(active_return, visible);
+        self.note_resume_paint(rows.active, visible);
         self.point(rows, rect, None);
         None
     }
@@ -3046,6 +3105,9 @@ mod tests {
             ui_actions,
             launch_options: LaunchOptionsInbox::new(None).1,
             frames: Arc::default(),
+            visibility_epoch: 0,
+            image_epoch: None,
+            resume_painted_frame: None,
             image: None,
             steam_fallback: None,
             reviews: VecDeque::new(),
@@ -4063,7 +4125,7 @@ mod tests {
         assert!(host.pending_notices.is_empty());
         assert!(!Arc::ptr_eq(&host.frames, &old_frames));
         let (mut replacement, _notices, _actions) = harness();
-        *old_frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::BLACK));
+        *old_frames.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([2, 2], Color32::BLACK), 0));
         assert!(replacement.update(&ctx).is_none());
         assert!(replacement.image.is_none() && replacement.failure.is_none());
     }
@@ -4532,7 +4594,7 @@ mod tests {
 
         // 1. Notice::Back immediately tears down channels, buffered frames, reviews, and bridge state.
         let (mut h, events, input) = harness();
-        *h.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+        *h.frames.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([2, 2], Color32::WHITE), 0));
         h.bridge = Some(BridgeStatus::AuthorizedOnce);
         h.save_failed = Some(7);
         h.pointer = Some(touch::Contact::new([10, 10], Rect::EVERYTHING));
@@ -4565,7 +4627,7 @@ mod tests {
         // 2. Dropping Host cleanly tears down all channels and buffered frames without sending actions.
         let (h2, events2, input2) = harness();
         let frames2 = h2.frames.clone();
-        *frames2.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::BLACK));
+        *frames2.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([2, 2], Color32::BLACK), 0));
         drop(h2);
         assert!(events2.is_closed());
         assert!(input2.is_closed());
@@ -4638,7 +4700,7 @@ mod tests {
             h.gesture=Some(Instant::now());
             h.bridge=Some(BridgeStatus::AuthorizedOnce);
             h.focused_review=Some(11);
-            *h.frames.lock().unwrap()=Some(ColorImage::filled([2,2],Color32::WHITE));
+            *h.frames.lock().unwrap()=Some(PaintFrame::new(ColorImage::filled([2,2],Color32::WHITE), 0));
             // Queue native navigation, launch, and loopback subview requests
             // before the terminal notice; none may execute on a dead host.
             queue_memory_nav(&ui_tx,570);
@@ -4893,13 +4955,13 @@ mod tests {
         let (mut h,events,input)=harness();
         let old=h.frames.clone();
         let mut held=old.lock().unwrap();
-        *held=Some(ColorImage::filled([2,2],Color32::WHITE));
+        *held=Some(PaintFrame::new(ColorImage::filled([2,2],Color32::WHITE), 0));
         // The actor owns the old lock; terminal host teardown never waits.
         h.teardown();
         assert!(!Arc::ptr_eq(&old,&h.frames));
         assert!(h.frames.lock().unwrap().is_none());
         // A late actor write is now isolated from the detached host.
-        *held=Some(ColorImage::filled([2,2],Color32::BLACK));
+        *held=Some(PaintFrame::new(ColorImage::filled([2,2],Color32::BLACK), 0));
         drop(held);
         assert!(h.frames.lock().unwrap().is_none());
         assert!(events.is_closed()&&input.is_closed()&&input.is_empty());
@@ -4924,7 +4986,7 @@ mod tests {
 
         // Once a frame has been received, startup timeout never triggers spuriously.
         let (mut h2, events2, _input2) = harness();
-        *h2.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+        *h2.frames.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([2, 2], Color32::WHITE), 0));
         h2.startup_timeout = Duration::ZERO;
         assert!(h2.update(&ctx).is_none());
         assert!(h2.image.is_some());
@@ -4968,7 +5030,7 @@ mod tests {
         assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
         fill_telemetry_queue(&mut host);
-        assert!(host.input(Press::B));
+        assert!(!host.input(Press::B), "pending fresh frame keeps Back native");
         drain_telemetry_fixture_input(&mut actions, 8);
         events.try_send(Notice::Ask(Review::bridge(8, Instant::now() + Duration::from_secs(30), false, "", false))).ok().expect("fake review delivery");
         let ctx = host.ctx.clone();
@@ -5030,7 +5092,7 @@ mod tests {
         let (mut h, events, input) = harness();
         h.plugin_name = "PluginA".into();
         h.plugin_version = Some("1.0.0".into());
-        *h.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+        *h.frames.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([2, 2], Color32::WHITE), 0));
 
         let other_plugin = Plugin {
             name: "PluginB".into(),
@@ -5240,7 +5302,22 @@ mod tests {
         let (mut host, _events, _) = harness();
         let (tx, mut actions) = mpsc::channel(2);
         host.actions = Some(tx);
+        let plugin = Plugin {
+            name: "Fixture renderer that stays mounted — a very long control title".into(), version: Some("1".into()),
+            api_version: Some(1), root: false, status: super::super::inventory::Status::Loaded,
+            loaded_version: Some("1".into()),
+        };
+        host.plugin_name.clone_from(&plugin.name);
+        host.plugin_version.clone_from(&plugin.version);
         let ctx = host.ctx.clone();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(18.0), w::font_medium(18.0), w::font_semibold(18.0), w::font_bold(20.0)] {
+            fonts.families.insert(font.family, fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::LegacyCompatibility));
         let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
         host.image = Some(ctx.load_texture(
@@ -5260,30 +5337,43 @@ mod tests {
 
         let button = |pressed| Event::PointerButton {
             button: PointerButton::Primary,
-            pos: pos2(100., 100.),
+            pos: pos2(180., 160.),
             pressed,
             modifiers: Default::default(),
         };
-        let mut paint = |host: &mut Host, events| {
+        let mut paint = |host: &mut Host, events, active, probe| {
+            let mut results = None;
+            let mut nav = None;
+            let mut focus = Focus::default();
             let mut out = ctx.run_ui(
                 RawInput { screen_rect: Some(rect), events, ..Default::default() },
-                |ui| host.point(
-                    &DrawerRows {
-                        ui, theme: &Theme::default(), focus: &mut Focus::default(),
+                |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    ui.set_clip_rect(rect);
+                    nav = host.show(&mut DrawerRows {
+                        ui, theme: &Theme::default(), focus: &mut focus,
                         clip: rect, span: rect.x_range(), y: 0., s: 1.,
-                        active: true, place: Place::Page, open_style: true,
-                    },
-                    rect,
-                    None,
-                ),
+                        active, place: Place::Page, open_style: true,
+                    }, &plugin);
+                    if probe {
+                        results = Some([
+                            host.input(Press::A), host.input(Press::Move(Dir::Down)),
+                            host.input(Press::Scroll(1)), host.input(Press::B),
+                            host.input(Press::QuickAccess),
+                        ]);
+                    }
+                },
             );
             textures.finish(&mut out);
+            assert!(nav.is_none());
+            results
         };
         // There is now room for an action, but not permission to feed the
         // old/hidden plugin frame. Native system buttons still pass through.
-        paint(&mut host, vec![button(false)]);
-        paint(&mut host, vec![button(true)]);
+        assert!(paint(&mut host, vec![button(false)], true, false).is_none());
+        assert!(paint(&mut host, vec![button(true)], true, false).is_none());
         assert!(host.input(Press::A) && !host.input(Press::QuickAccess));
+        assert!(!host.input(Press::B), "even a backpressured visibility handoff keeps Back native");
         assert!(host.pointer.is_none() && host.gesture.is_none());
 
         host.resume();
@@ -5296,14 +5386,37 @@ mod tests {
         assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"visible","data":true})));
         assert!(actions.try_recv().is_err());
 
-        paint(&mut host, vec![button(false)]);
+        assert_eq!(host.visibility_epoch, 2);
+        let mailbox = Arc::clone(&host.frames);
+        let frame = |color, epoch| PaintFrame::new(
+            ColorImage::filled([1, 1], color), epoch,
+        );
+        *mailbox.lock().unwrap() = Some(frame(Color32::GREEN, 0));
+        assert_eq!(paint(&mut host, vec![button(false)], true, true),
+            Some([true, true, true, false, false]));
+        assert!(host.image_epoch.is_none() && host.resume_painted_frame.is_none());
         assert!(actions.try_recv().is_err());
-        assert!(host.input(Press::A));
-        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"key","data":"accept"})));
-        paint(&mut host, vec![button(true), button(false)]);
+
+        // Even a current frame in the mailbox is insufficient while the host
+        // is inactive. The same white pixels then paint in the active visit.
+        *mailbox.lock().unwrap() = Some(frame(Color32::WHITE, 2));
+        assert!(paint(&mut host, vec![], false, false).is_none());
+        assert_eq!(host.image_epoch, Some(2));
+        assert!(host.resume_painted_frame.is_none());
+        assert_eq!(paint(&mut host, vec![button(true), button(false)], true, true),
+            Some([true, true, true, false, false]));
+        assert!(host.resume_painted_frame.is_some());
+        assert!(actions.try_recv().is_err(), "no edge on the reveal frame");
+
+        assert!(paint(&mut host, vec![button(true), button(false)], true, false).is_none());
         for kind in ["down", "up"] {
             assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["data"]["kind"] == kind));
         }
+        assert!(host.input(Press::A));
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"key","data":"accept"})));
+        assert!(host.input(Press::Move(Dir::Down)) && host.input(Press::Scroll(1)));
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v == json!({"action":"key","data":"down"})));
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["action"] == "pointer" && v["data"]["kind"] == "wheel" && v["data"]["delta"] == 80));
         assert!(actions.try_recv().is_err());
     }
 
@@ -6174,7 +6287,7 @@ mod tests {
                             })).is_ok()),
                             "frame" => {
                                 let host = owner.as_mut().unwrap();
-                                *host.frames.lock().unwrap() = Some(ColorImage::filled([4, 4], Color32::BLACK));
+                                *host.frames.lock().unwrap() = Some(PaintFrame::new(ColorImage::filled([4, 4], Color32::BLACK), 0));
                             }
                             "loopback" => {
                                 let host = owner.as_mut().unwrap();
@@ -6316,6 +6429,12 @@ mod tests {
         };
 
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            let mut plugin = plugin.clone();
+            plugin.name = if lang == i18n::Lang::SimplifiedChinese {
+                "合成面板：更长的翻译标题用于检验返回时焦点、边界和滚动".into()
+            } else {
+                "Synthetic panel with a translated long label, focus and scrolling".into()
+            };
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = egui::FontDefinitions::default();
@@ -6404,10 +6523,10 @@ mod tests {
                 .await
                 .unwrap();
             recv_tx
-                .send(renderer::Event::Frame(ColorImage::filled(
+                .send(renderer::Event::Frame(renderer::PaintFrame::new(ColorImage::filled(
                     [4, 4],
                     Color32::from_rgb(20, 24, 30),
-                )))
+                ), 0)))
                 .await
                 .unwrap();
             let mount_update = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
@@ -6495,6 +6614,26 @@ mod tests {
             assert_eq!(show, json!({"action": "visible", "data": true}));
             assert!(!panel.host.as_ref().unwrap().paused);
             assert!(write_rx.try_recv().is_err());
+            assert!(panel.host.as_mut().unwrap().input(Press::A));
+            assert!(write_rx.try_recv().is_err());
+            let mailbox = Arc::clone(&panel.host.as_ref().unwrap().frames);
+            recv_tx.send(renderer::Event::Frame(renderer::PaintFrame::new(
+                ColorImage::filled([4, 4], if lang == i18n::Lang::SimplifiedChinese {
+                    Color32::from_rgb(20, 24, 30) // identical rendered pixels
+                } else {
+                    Color32::from_rgb(42, 24, 30) // changed hidden layout fixture
+                }), 2,
+            ))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if mailbox.lock().unwrap().as_ref().is_some_and(|f| f.visibility_epoch == 2) { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("current frame mailbox");
+            draw(&mut panel, &mut focus, &mut textures, 1.42);
+            assert!(panel.host.as_ref().unwrap().resume_painted_frame.is_some());
+            assert_eq!(focus.current, Some(qa_id("decky-back")));
+            // Move beyond the reveal frame before testing a fresh controller edge.
             draw(&mut panel, &mut focus, &mut textures, 1.50);
 
             // Running visual_prefs restore (100%, normal contrast, motion restored) pushes
@@ -6502,6 +6641,7 @@ mod tests {
             panel.publish_live_visual_state(&ctx, boot_prefs, false);
             let restored_css = read_live_theme_css(&ctx);
             assert_eq!(restored_css, boot_css);
+            draw(&mut panel, &mut focus, &mut textures, 1.0);
             assert!(panel.host.as_mut().unwrap().input(Press::A));
             let live_update = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
                 .await
@@ -6776,6 +6916,16 @@ mod odin_host_link_tests {
                         assert!(input.try_recv().is_err());
                         assert_eq!(focus.current, Some(origin));
                         assert_eq!(panel.host.as_ref().unwrap().image.as_ref().unwrap().id(), original_image);
+                        // Old parent paint let us order show, not forward
+                        // input. Only this current renderer frame can reopen it.
+                        let host = panel.host.as_ref().unwrap();
+                        let mut mailbox = host.frames.lock().unwrap();
+                        *mailbox = Some(PaintFrame::new(
+                            ColorImage::filled([4, 4], Color32::BLACK), 2,
+                        ));
+                        drop(mailbox);
+                        draw(&mut panel, &mut focus, &mut textures, true, vec![], true);
+                        assert!(input.try_recv().is_err(), "parent reveal frame is fenced");
                         let mut fresh = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |_| {
