@@ -10536,20 +10536,24 @@ fn restore_bt_pair_origin(bp: &mut BigPicture, id: Id) {
 }
 
 pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
-    if let Some(modal) = bp.settings.bt_forget_confirm.as_mut() {
+    if let Some(modal) = bp.settings.bt_forget_confirm.as_ref() {
         if modal.cancelled {
             // A duplicate Back before the next real ROOT paint cannot pop Settings.
             return true;
         }
-        if modal.current_parent(bp) {
+        let id = modal.current_parent(bp).then(|| {
+            if modal.device.row.matches(bp.settings.bt_cache.as_ref(), Instant::now(), BT_FORGET_TTL) {
+                modal.origin
+            } else { bt_forget_refresh_origin() }
+        });
+        if let Some(id) = id {
             // Context-free Back cannot publish the same-object focus park.
             // Keep only this cancelled review until the next real ROOT paint
             // invokes restore_closed_bt_forget before ordinary inventory refresh.
-            modal.cancelled = true;
+            if let Some(modal) = bp.settings.bt_forget_confirm.as_mut() {
+                modal.cancelled = true;
+            }
             bp.osk.reset_focus();
-            let id = if modal.device.row.matches(bp.settings.bt_cache.as_ref(), Instant::now(), BT_FORGET_TTL) {
-                modal.origin
-            } else { bt_forget_refresh_origin() };
             restore_bt_pair_origin(bp, id);
         } else {
             bp.settings.bt_forget_confirm = None;
