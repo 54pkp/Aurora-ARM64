@@ -1303,19 +1303,18 @@ pub(crate) fn draw_with_shortcut(
         right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
         let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
         let mut y = anchor - scroll_pos;
-        // Closing retires Resume and Controller together. Their old screen positions
-        // now belong to other commands; restore the live Details row before painting
-        // so the highlight and scroll follow the same ID, without spending the old A.
-        if model.running_game.as_ref().is_some_and(|game| game.closing)
-            && focus.current.is_some_and(|id| {
-                id == main_menu_item_id("resume-game") || id == main_menu_item_id("controller")
-            })
-            && let Some((details, _)) = rows.iter().find(|(row, _)| {
-                matches!(row.target, MainMenuTarget::GameDetails(_))
-            })
-        {
+        let first = rows[0].0.id;
+        // Resolve an omitted opener or retired control before registering and
+        // painting rows. End-of-frame geometry must not choose another command
+        // or lend it the press intended for the missing row.
+        if focus_pass && focus.current.is_none_or(|id| !rows.iter().any(|(row, _)| row.id == id)) {
+            let closing = model.running_game.as_ref().is_some_and(|game| game.closing);
+            let replacement = rows.iter().find(|(row, _)| {
+                (restore_recording_parent && matches!(row.target, MainMenuTarget::GameRecording(_)))
+                    || (closing && matches!(row.target, MainMenuTarget::GameDetails(_)))
+            }).map_or(first, |(row, _)| row.id);
             focus.take_press();
-            focus.redirect_direction(details.id);
+            focus.redirect_direction(replacement);
         }
         for (row,h) in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), *h));
@@ -1325,26 +1324,13 @@ pub(crate) fn draw_with_shortcut(
             }
             y += *h + row_gap;
         }
-        let first = rows[0].0.id;
-        // If a mutable replay ticket or media receipt vanished, retain the
-        // parent Recording control rather than nearest unrelated/destructive
-        // action. Only a previously focused, registered row from this exact
-        // active menu identity can authorize non-activating focus restoration.
-        let recording=main_menu_item_id("running-recording");
-        if restore_recording_parent && focus.current.is_some_and(|id|!focus.exists(id))
-            && focus.exists(recording)
-        {
-            focus.take_press();
-            focus.current=Some(recording);
-            focus.by_pointer=false;
-            focus.moved=true;
-            activated=None;
-        } else if focus.current.is_some_and(|id| !focus.exists(id)) {
-            // Other vanished rows cannot spend their queued press on a fallback.
+        if focus.current.is_some_and(|id| !focus.exists(id)) {
             focus.take_press();
             activated = None;
         }
-        focus.end(&[first], first);
+        if focus.end(&[first], first) {
+            ui.ctx().request_repaint();
+        }
         if focus_pass {
             recording_focus = focus.current.filter(|id| rows.iter().any(|(row, _)| {
                 row.id == *id && focus.exists(*id) && matches!(row.target,
@@ -2314,11 +2300,13 @@ mod tests {
     #[test]
     fn m28li_closing_paints_details_for_retired_controls_but_keeps_a_surviving_row() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
-        for s in [1.42_f32, 1.50] {
+        for s in [1.0_f32, 1.42, 1.50] {
             for (from, to, fresh_target) in [
                 ("controller", "game", MainMenuTarget::GameDetails(42)),
                 ("resume-game", "game", MainMenuTarget::GameDetails(42)),
+                ("game", "game", MainMenuTarget::GameDetails(42)),
                 ("running-achievements", "running-achievements", MainMenuTarget::Achievements(42)),
+                ("running-guides", "running-guides", MainMenuTarget::Guides(42, None)),
             ] {
                 let ctx = egui::Context::default();
                 let mut textures = FrameTextures::default();
@@ -2366,6 +2354,137 @@ mod tests {
                 assert_eq!(frame(true, false), (None, next));
                 assert_eq!(frame(true, true), (Some(fresh_target), next));
             }
+        }
+    }
+
+    fn assert_running_focus_paint(out: &egui::FullOutput, focus: &Focus, expected: Id) -> Rect {
+        assert_eq!(focus.current, Some(expected));
+        let (rect, place) = focus.focused().expect("focus must be registered this pass");
+        assert!(matches!(place, Place::Page));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(ink) if ink.rect == rect && ink.fill == SpPalette::FOCUS_BG
+                && shape.clip_rect.contains_rect(rect)
+        )), "the real focused row rectangle must be painted this pass: {expected:?}");
+        rect
+    }
+
+    #[test]
+    fn w53_closing_remaps_notes_and_recording_rows_to_details_before_paint() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let launch = (101, 42, 12);
+        let token = std::time::Instant::now();
+        let details = main_menu_item_id("game");
+        let retired = [
+            main_menu_item_id("running-notes"),
+            main_menu_item_id("running-recording"),
+            main_menu_item_id("running-save-replay").with((launch, token)),
+            #[cfg(target_os = "linux")]
+            main_menu_item_id("running-recording-media").with(launch),
+        ];
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for scale in [1.0, 1.42, 1.50] {
+                for old in retired {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                    let mut focus = Focus::default();
+                    focus.current = Some(old);
+                    let mut scroll = Scroller::default();
+                    let mut selection = MainMenuSelection::default();
+                    let mut frame = |closing, press, expected| {
+                        let model = MainMenuModel {
+                            running_game: Some(MainMenuRunningGame {
+                                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                                can_resume: !closing, closing, controls_available: !closing,
+                                guides: Ok(None), achievement_notice: None, notes_available: true,
+                                recording_available: true, recording: Some(RunningRecording {
+                                    launch, sealed_ticket: Some(token), savable_ms: Some(3000),
+                                    recent: Some(crate::app::client_lifecycle::RecentRecordingState::Saved {
+                                        duration_ms: 3000,
+                                    }),
+                                }), can_switch_windows: false,
+                            }),
+                            ..sample_idle_model(MainMenuRoute::Library)
+                        };
+                        let mut action = (None, false);
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            focus.begin_drawer(ui, None, press, |_| false, true);
+                            action = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                                ui, screen, scale, 1.0, 0.0, false, true, true, true, &model, None);
+                        });
+                        textures.finish(&mut out);
+                        assert_running_focus_paint(&out, &focus, expected);
+                        assert_eq!(focus.exists(old), !closing);
+                        assert!(!action.1);
+                        action.0
+                    };
+                    assert_eq!(frame(false, false, old), None);
+                    assert_eq!(frame(false, false, old), None);
+                    assert_eq!(frame(true, true, details), None, "retired row cannot lend old A");
+                    assert_eq!(frame(true, false, details), None);
+                    assert_eq!(frame(true, true, details), Some(MainMenuTarget::GameDetails(42)));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_running_pane_open_without_resume_paints_first_live_row_on_frame_zero() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let identity = ShortcutRunningIdentity { owner: 101, login: 7, key: Id::new("w53-local"), serial: 12 };
+        let shortcut = MainMenuRunningShortcut {
+            identity, name: "Local fixture".into(), in_game: false, details_available: true,
+        };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for scale in [1.0, 1.42, 1.50] {
+                // Launcher Steam card (Controller is first), in-game launch
+                // still settling (Details is first), and local launcher shortcut.
+                for (in_game, local, controls, expected, target) in [
+                    (false, false, true, main_menu_item_id("controller"), MainMenuTarget::ControllerSettings(42)),
+                    (true, false, false, main_menu_item_id("game"), MainMenuTarget::GameDetails(42)),
+                    (false, true, false, main_menu_item_id("shortcut-details").with(identity),
+                        MainMenuTarget::ShortcutDetails(identity)),
+                ] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                    let mut model = sample_idle_model(MainMenuRoute::Library);
+                    model.running_game = (!local).then(|| MainMenuRunningGame {
+                        app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game,
+                        can_resume: !in_game, closing: false, controls_available: controls,
+                        guides: Ok(None), achievement_notice: None, notes_available: false,
+                        recording_available: false, recording: None, can_switch_windows: false,
+                    });
+                    let old = if local { main_menu_item_id("resume-shortcut").with(identity) }
+                        else { main_menu_item_id("resume-game") };
+                    let mut focus = Focus::default();
+                    focus.current = Some(old);
+                    let mut scroll = Scroller::default();
+                    let mut selection = MainMenuSelection::default();
+                    let mut frame = |press| {
+                        let mut action = (None, false);
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            focus.begin_drawer(ui, None, press, |_| false, true);
+                            action = draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                                MainMenuScope::default(), ui, screen, scale, 1.0, 0.0, false,
+                                true, in_game, true, &model, local.then_some(&shortcut), None, None, false);
+                        });
+                        textures.finish(&mut out);
+                        assert_running_focus_paint(&out, &focus, expected);
+                        assert!(!focus.exists(old) && !action.1);
+                        action.0
+                    };
+                    assert_eq!(frame(true), None, "frame zero must paint without spending old A");
+                    assert_eq!(frame(false), None);
+                    assert_eq!(frame(true), Some(target));
+                }
+            });
         }
     }
 

@@ -1953,6 +1953,24 @@ impl Menu {
         self.running_origin.is_some_and(|scope| RunningCardScope::current(state, app) == Some(scope))
     }
 
+    fn return_from_running_recording(
+        &mut self, state: &client::State, id: AppId, status: client::GameExitStatus, route_fallback: Id,
+    ) {
+        let (view, row) = if RunningCardScope::interactive_with_status(state, id, status)
+            .is_some_and(|scope| self.running_origin == Some(scope))
+        {
+            (View::RunningGame(id), menu_id("running-recording"))
+        } else if self.running_card_current(state, id) && status == client::GameExitStatus::Closing
+        {
+            (View::RunningGame(id), menu_id("game"))
+        } else {
+            (View::Main, route_fallback)
+        };
+        self.set_view(view);
+        self.focus.redirect_direction(row);
+        self.fence_after_back(true);
+    }
+
     fn running_controls_card(&self, state: &client::State, id: AppId) -> Option<RunningCardScope> {
         self.admits_running_controls(id, RunningCardScope::interactive(state, id))
     }
@@ -3898,6 +3916,45 @@ fn w45_running_child_back_preserves_only_exact_pane_scroll_and_opener() {
 
 #[cfg(test)]
 #[test]
+fn w53_running_recording_return_fences_current_closing_and_replaced_routes() {
+    use client::GameExitStatus::{Available, Closing};
+    let mut live = client::State::default();
+    live.phase = client::state::Phase::LoggedIn;
+    live.steam_id = 101;
+    live.launch_epoch = 7;
+    live.playing = Some(42);
+    live.playing_revision = 12;
+    let origin = RunningCardScope::interactive(&live, 42).unwrap();
+    let fallback = menu_id("library");
+    for (status, replaced, launching, view, row) in [
+        (Available, false, false, View::RunningGame(42), menu_id("running-recording")),
+        (Closing, false, false, View::RunningGame(42), menu_id("game")),
+        (Closing, true, false, View::Main, fallback),
+        (Available, false, true, View::Main, fallback),
+    ] {
+        let mut state = live.clone();
+        if replaced { state.playing_revision += 1; }
+        if launching { state.launching = Some(42); }
+        let mut menu = Menu::restored_running_card(1.0, origin, menu_id("running-recording"), None);
+        menu.set_view(View::RunningRecording(42));
+        menu.cancelled = false;
+        menu.wait_pointer_up = false;
+        menu.press = true;
+        menu.dir = Some(Dir::Down);
+        // Only the opaque actor's status readout is synthetic. This is the
+        // transition called by the production recording child draw.
+        menu.return_from_running_recording(&state, 42, status, fallback);
+        assert_eq!(menu.view, view);
+        assert_eq!(menu.focus.current, Some(row));
+        assert!(menu.cancelled && menu.wait_pointer_up && menu.running_back_wait_for_draw);
+        assert!(!menu.press && menu.dir.is_none());
+        assert_eq!(menu.running_origin, (view == View::RunningGame(42)).then_some(origin));
+        assert_eq!(menu.take_navigation(true), (None, false));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w38_running_card_retires_children_on_exit_relaunch_and_same_account_relogin() {
     let mut baseline = client::State::default();
     baseline.steam_id = 101;
@@ -4338,16 +4395,9 @@ pub(super) fn show_with_picture_scale(
         if let View::RunningRecording(id) = menu.view {
             let (dir, press) = menu.take_navigation(active);
             if menu.running_recorder.draw(ui, f.app, id, dir, press, active, f.now) {
-                if menu.running_card_current(&f.app.state, id) {
-                    menu.set_view(View::RunningGame(id));
-                    menu.focus.current = Some(menu_id("running-recording"));
-                } else {
-                    menu.set_view(View::Main);
-                    menu.focus.current = Some(route_fallback);
-                    menu.focus.by_pointer = false;
-                    menu.focus.moved = true;
-                    menu.fence_after_back(true);
-                }
+                menu.return_from_running_recording(
+                    &f.app.state, id, f.app.state.game_exit_status(id), route_fallback,
+                );
                 ui.ctx().request_repaint();
             }
             None
