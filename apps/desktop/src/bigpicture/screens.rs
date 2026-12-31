@@ -19992,11 +19992,118 @@ mod m30zp_screens_anchor_tests {
 
     #[test]
     fn w53_home_recent_transfer_axis_replays_actual_home_detail_and_return() {
-        use crate::bigpicture::steam_ui::{home::{HomeAction,HomeFriendActivity,HomeSpecials,HomeTab},
-            detail::{self,PrimaryCtaKind}};
-        use crate::bigpicture::system::{accessibility::AccessibilityConfig,display_ergonomics::ViewScalePreference};
-        use model::{DownloadPhase as Phase,DownloadStatus,InstallState};
-        use std::sync::Arc;
+        use crate::bigpicture::steam_ui::{home::{HomeTab, recent_game_focus_id}, detail::{self, PrimaryCtaKind}};
+        use crate::bigpicture::steam_skin::SpPalette;
+        use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+        use model::{DownloadPhase as Phase, DownloadStatus, InstallState};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Input { Neutral, FreshA, BackWithHeldA }
+
+        struct Painted {
+            out: egui::FullOutput,
+            viewport: egui::ViewportId,
+            entry: Option<Id>,
+            live: Option<Id>,
+            card_rect: Option<Rect>,
+            rail: f32,
+            page_y: f32,
+            home: Option<HomeModelCache>,
+            face: Option<PrimaryCtaKind>,
+            play_hit: Option<Rect>,
+            source_fp: Option<u64>,
+            minute: Option<u64>,
+        }
+
+        struct Ink {
+            source: String,
+            glyphs: String,
+            bounds: Rect,
+            clip: Rect,
+        }
+
+        // Use the final shaped run (including ellipsis), not the unbounded layout job.
+        fn ink(out: &egui::FullOutput, view: Rect) -> impl Iterator<Item = Ink> + '_ {
+            out.shapes.iter().filter_map(move |paint| {
+                let egui::Shape::Text(text) = &paint.shape else { return None };
+                let bounds = text.visual_bounding_rect();
+                let clip = paint.clip_rect.intersect(view);
+                let glyphs: String = text.galley.rows.iter()
+                    .flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
+                (bounds.is_positive() && clip.contains_rect(bounds) && !glyphs.is_empty()
+                    && text.fallback_color.a() != 0).then(|| Ink {
+                        source: text.galley.job.text.clone(), glyphs, bounds, clip,
+                    })
+            })
+        }
+
+        // Both rows must be in this opener's caption gutter beneath its *live* card.
+        fn shows_home(p: &Painted, view: Rect, id: AppId, expected: &str, require_no_number: bool) -> bool {
+            let (Some(cache), Some(rect)) = (&p.home, p.card_rect) else { return false };
+            let Some(card) = cache.model.carousel.iter().find(|card| card.app_id == id) else { return false };
+            if expected.is_empty() || card.status_label != expected || card.friends_playing != 12
+                || card.focus_id != recent_game_focus_id(id) || p.entry != Some(card.focus_id)
+                || p.live != Some(card.focus_id) || !view.contains_rect(rect)
+                || cache.model.carousel.first().is_none_or(|head| head.app_id == id)
+                || p.rail <= 0.0 || p.page_y <= 0.0 { return false; }
+            let text: Vec<_> = ink(&p.out, view).collect();
+            text.iter().any(|title| title.source == card.title && title.glyphs.starts_with("Synthetic transfer")
+                && title.clip.left() < rect.right() && title.clip.right() > rect.left()
+                && title.bounds.center().y >= rect.bottom()
+                && text.iter().any(|status| status.clip == title.clip && status.bounds.center().y > title.bounds.center().y
+                    && status.glyphs.contains(expected) && (!require_no_number || !status.glyphs.contains('%'))))
+        }
+
+        // Anchor the two lines and the gauge to the same real AppID-specific CTA. The
+        // blue shape is button-sized in epaint: only its intersected clip is the fill.
+        fn shows_detail(p: &Painted, view: Rect, phase: &str, pct: Option<u8>) -> bool {
+            let command = t!("View Downloads");
+            let Some(hit) = p.play_hit else { return false };
+            let suffix = pct.map(|n| format!("{n}%"));
+            let expected = match &suffix {
+                Some(n) => format!("{command} · {phase} {n}"),
+                None => format!("{command} · {phase}"),
+            };
+            let frac = match (&p.face, pct) {
+                (Some(PrimaryCtaKind::Downloading { progress, label }), Some(_))
+                    if *label == expected && *progress > 0.0 && *progress < 1.0 => Some(*progress),
+                (Some(PrimaryCtaKind::Status { label, .. }), None) if *label == expected => None,
+                _ => return false,
+            };
+            let text: Vec<_> = ink(&p.out, view).collect();
+            text.iter().any(|upper| {
+                let face = upper.clip;
+                if upper.glyphs != command || !hit.contains(upper.bounds.center())
+                    || !face.contains(hit.center()) || !hit.contains(face.center()) || !view.contains_rect(face) {
+                    return false;
+                }
+                let lower: Vec<_> = text.iter().filter(|line| line.clip == face
+                    && line.bounds.center().y > upper.bounds.center().y).collect();
+                let lower_ok = if let Some(number) = &suffix {
+                    lower.iter().any(|line| line.glyphs == format!("{phase} {number}"))
+                        || (lower.iter().any(|line| line.glyphs == phase)
+                            && lower.iter().any(|line| &line.glyphs == number))
+                } else {
+                    lower.iter().any(|line| line.glyphs == phase)
+                        && !text.iter().any(|line| line.clip == face && line.glyphs.contains('%'))
+                };
+                if !lower_ok { return false; }
+                let mut fills = p.out.shapes.iter().filter_map(|paint| match &paint.shape {
+                    egui::Shape::Rect(r) if r.rect == face && r.fill == SpPalette::BLUE_8 =>
+                        Some(r.rect.intersect(paint.clip_rect).intersect(view)),
+                    _ => None,
+                });
+                match (frac, fills.next()) {
+                    (None, None) => true,
+                    (Some(f), Some(actual)) => actual.is_positive() && fills.next().is_none()
+                        && actual.min == face.min && actual.bottom() == face.bottom()
+                        && (actual.right() - (face.left() + face.width() * f)).abs() <= 0.005
+                        && (pct != Some(50) || (actual.right() < face.right()
+                            && (actual.width() - face.width() * 0.5).abs() <= 0.005)),
+                    _ => false,
+                }
+            })
+        }
         isolated("w53_home_recent_transfer_axis_replays_actual_home_detail_and_return", |_,app,commands| {
             let id=79011;
             let now=now_unix();
@@ -20016,11 +20123,24 @@ mod m30zp_screens_anchor_tests {
                         for narrow in [false,true] {
                             app.state=client::State::default();
                             login(&mut app.state,OWNER,9);
-                            app.state.apply(&client::Event::Apps(vec![model::OwnedApp{app_id:id,
-                                name:copy.name.clone(),kind:"game".into(),..Default::default()}]));
-                            app.state.apply(&client::Event::PlayerGames{steam_id:OWNER,result:Ok(vec![
-                                model::PlayerGame{app_id:id,name:copy.name.clone(),
-                                    last_played:copy.last_played,playtime_2weeks:60,..Default::default()}])});
+                            let head = id + 1;
+                            let head_copy = model::InstalledGame { app_id: head,
+                                name: "Synthetic newer head".into(), last_played: Some(now),
+                                install_dir: root.join("synthetic-newer-head"), ..copy.clone() };
+                            app.state.apply(&client::Event::Apps(vec![
+                                model::OwnedApp { app_id:id, name:copy.name.clone(), kind:"game".into(), ..Default::default() },
+                                model::OwnedApp { app_id:head, name:head_copy.name.clone(), kind:"game".into(), ..Default::default() },
+                            ]));
+                            let mut history = vec![
+                                model::PlayerGame { app_id:head, name:head_copy.name.clone(), last_played:Some(now), ..Default::default() },
+                                model::PlayerGame { app_id:id, name:copy.name.clone(), last_played:copy.last_played,
+                                    playtime_2weeks:60, ..Default::default() },
+                            ];
+                            // A genuinely scrollable rail, including at the widest matrix setting.
+                            history.extend((2..12).map(|n| model::PlayerGame { app_id:id+n,
+                                name:format!("Synthetic older {n}"), last_played:Some(now.saturating_sub(200_000+u64::from(n))),
+                                ..Default::default() }));
+                            app.state.apply(&client::Event::PlayerGames {steam_id:OWNER, result:Ok(history)});
                             // Real current friend-count aggregation produces the longer combined caption.
                             for friend in 100..112 {
                                 app.state.friends.insert(friend,model::Relationship::Friend);
@@ -20032,9 +20152,9 @@ mod m30zp_screens_anchor_tests {
                             app.player_games_rev=app.player_games_rev.wrapping_add(1);
                             app.local.accounts=vec![model::LocalAccount{steam_id:OWNER,most_recent:true,
                                 account_name:String::new(),persona_name:String::new(),last_login:None}];
-                            app.local.games=vec![copy.clone()];
+                            app.local.games=vec![copy.clone(),head_copy.clone()];
                             #[cfg(all(target_os="linux",target_arch="aarch64"))]
-                            {app.local.installations=vec![copy.clone()];}
+                            {app.local.installations=app.local.games.clone();}
                             app.local_rev=app.local_rev.wrapping_add(1);
                             app.registry=extensions::Registry::default();
                             app.registry.register(crate::builtin::library::Library::default());
@@ -20051,7 +20171,7 @@ mod m30zp_screens_anchor_tests {
                             let screen=Rect::from_min_size(egui::Pos2::ZERO,
                                 if narrow {vec2(1280.,720.)}else{vec2(1920.,1080.)});
                             let view=Rect::from_min_max(pos2(0.,60.),screen.max-vec2(0.,60.));
-                            let focus_id=super::super::steam_ui::home::recent_game_focus_id(id);
+                            let focus_id=recent_game_focus_id(id);
                             let mut bp=BigPicture::default();
                             bp.skin.set_skin(ActiveSkin::SteamGameMode);
                             bp.active=true;
@@ -20060,137 +20180,192 @@ mod m30zp_screens_anchor_tests {
                             bp.settings.set_accessibility_for_test(AccessibilityConfig{
                                 reduced_motion:true,ui_text_scale_pct:100,ui_view_scale:Some(mode),..Default::default()});
                             bp.focus.current=Some(focus_id);
-                            let folders=FolderCheck{
+                            // Prime the production folder-cache key with exact synthetic row identity.
+                            // Home still calls check_folders, uses its real model cache and dispatches its own action.
+                            let folders = FolderCheck {
                                 folder_observations:Default::default(),
-                                probe_stamp:FolderProbeStamp{steam_id:OWNER,local_rev:app.local_rev,
-                                    launch_epoch:9,demo:false,apps_rev:app.apps_rev,apps_len:Some(1),
-                                    rows_ptr:0,rows_len:1},
-                                fingerprint:17,ready:Default::default(),all_ready:Default::default(),
+                                probe_stamp:folder_probe_stamp(&app.state, app.demo, app.local_rev, app.apps_rev, folder_rows(app)),
+                                fingerprint:17, ready:Default::default(), all_ready:Default::default(),
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]
                                 ready_volumes:Default::default(),
-                                home_builds:Default::default(),hash_passes:1,
+                                home_builds:Default::default(), hash_passes:1,
                             };
-                            folders.ready.set(InstalledRows::from([(id,0)])).unwrap();
-                            folders.all_ready.set(std::collections::BTreeSet::from([0])).unwrap();
-                            folders.home_builds.set(std::collections::BTreeMap::from([(id,(1,"public".into()))])).unwrap();
-                            let frame=|bp:&mut BigPicture,app:&mut SteamApp,
-                                textures:&mut crate::test_textures::FrameTextures,press:bool|{
-                                let t=2.+ctx.cumulative_frame_nr() as f64/10.;
-                                let mut result=None;
-                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),
-                                    time:Some(t),focused:true,..Default::default()},|ui|{
-                                    ui.set_clip_rect(view);
-                                    bp.preferred=None;
-                                    bp.focus.begin(ui,None,press);
-                                    bp.recording_fresh_a=press;
-                                    let mut actions=Vec::new();
-                                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,
-                                        pad:24.,now:t,x:false,y:false,lb:false,rb:false,lt:false,rt:false,
-                                        start:false,stick_scroll:0.};
-                                    let hidden=std::collections::BTreeSet::new();
-                                    let recent=cached_recent_games(ui,f.app,&hidden);
-                                    let news=HomeNewsInputs{enabled:false,loading:false,posts:vec![]};
-                                    let activity=HomeFriendActivity::Inactive;
-                                    let specials=HomeSpecials::Inactive;
-                                    let store=HomeStoreRecommendations::default();
-                                    let owner=crate::offline_ui::session_owner(&f.app.state);
-                                    let fp=home_model_fingerprint(bp,f.app,&folders,&recent,&hidden,&news,
-                                        now/60,&[],&activity,&specials,&store);
-                                    let key=Id::unique(("steam-home-model-fixture",bp.in_game()));
-                                    let saved=ui.ctx().data(|d|d.get_temp::<HomeModelCache>(key));
-                                    let model=saved.and_then(|c|c.matching(fp)).unwrap_or_else(||{
-                                        let model=Arc::new(build_home_model(bp,&mut f,&news,folders.ready.get(),
-                                            folders.home_builds.get(),&recent,&hidden,owner,&[],activity,specials,store));
-                                        ui.ctx().data_mut(|d|d.insert_temp(key,HomeModelCache{fingerprint:fp,model:model.clone()}));
-                                        model
-                                    });
-                                    let (_,action)=super::super::steam_ui::home::draw(bp,ui,&mut f,view.top(),&model,Default::default());
-                                    let first:Vec<_>=bp.preferred.into_iter().collect();
-                                    bp.focus.end(&first,focus_id);
-                                    result=Some((fp,model,action));
-                                });
-                                textures.finish(&mut out);
-                                let (fp,model,action)=result.unwrap();
-                                let card=model.carousel.iter().find(|c|c.app_id==id).unwrap();
-                                assert_eq!(card.focus_id,focus_id);
-                                assert_eq!(card.friends_playing,12);
-                                // Inspect actual glyphs, not untruncated source/job strings.
-                                let visible=out.shapes.iter().filter_map(|shape|{
-                                    let egui::Shape::Text(text)=&shape.shape else{return None;};
-                                    (shape.clip_rect.expand(1.).contains_rect(text.visual_bounding_rect())).then(||
-                                        text.galley.rows.iter().flat_map(|r|r.row.glyphs.iter().map(|g|g.chr)).collect::<String>())
-                                }).any(|text|text.contains(card.status_label.as_str()));
-                                (fp,card.status_label.clone(),action,visible)
-                            };
-                            let detail_frame=|bp:&mut BigPicture,app:&mut SteamApp,
-                                textures:&mut crate::test_textures::FrameTextures|{
-                                let t=2.+ctx.cumulative_frame_nr() as f64/10.;
-                                let mut result=None;
-                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),
-                                    time:Some(t),focused:true,..Default::default()},|ui|{
-                                    ui.set_clip_rect(view);
-                                    bp.focus.begin(ui,None,false);
-                                    let mut actions=Vec::new();
-                                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,
-                                        pad:24.,now:t,x:false,y:false,lb:false,rb:false,lt:false,rt:false,
-                                        start:false,stick_scroll:0.};
-                                    // No actual install launch preview; this test owns only the transfer projection.
-                                    let model=build_game_detail_model_with(bp,ui,&mut f,id,|_,_,_,_,_,_,_|None);
-                                    let (_,action)=detail::draw(bp,ui,&mut f,view.top(),&model);
-                                    result=Some((model.primary_cta,action));
-                                });
-                                textures.finish(&mut out);
-                                let (face,action)=result.unwrap();
-                                assert!(action.is_none());
-                                match face {
-                                    PrimaryCtaKind::Downloading{progress,label}=>(label,Some(progress)),
-                                    PrimaryCtaKind::Status{label,..}=>(label,None),
-                                    _=>panic!("passive busy detail must not become a different CTA"),
+                            folders.ready.set(InstalledRows::from([(id,0),(head,1)])).unwrap();
+                            folders.all_ready.set(std::collections::BTreeSet::from([0,1])).unwrap();
+                            folders.home_builds.set(std::collections::BTreeMap::from([
+                                (id,(1,"public".into())), (head,(1,"public".into())),
+                            ])).unwrap();
+                            ctx.data_mut(|data| data.insert_temp(Id::unique("bp-lib-folders"), folders));
+                            let rail = bp.scroller("steam-home-carousel");
+                            rail.pos = 196.0 * scale;
+                            rail.target = rail.pos;
+                            let page = bp.scroller("page");
+                            page.pos = 8.0 * scale;
+                            page.target = page.pos;
+                            app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new = false;
+
+                            let mut frame = |bp: &mut BigPicture, app: &mut SteamApp, input: Input| {
+                                let time = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
+                                let minute_start=now_unix()/60;
+                                if input == Input::BackWithHeldA {
+                                    bp.back(time); // single real pop, before the very first returned paint
                                 }
+                                let page = bp.page();
+                                let epoch = bp.page_focus_epoch;
+                                let entry = bp.focus.current;
+                                let page_y = bp.scroller("page").pos;
+                                let mut live = None;
+                                let mut rect = None;
+                                let mut play_hit = None;
+                                let mut face = None;
+                                let mut actions = Vec::new();
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),
+                                    time:Some(time), focused:true, ..Default::default() }, |ui| {
+                                    ui.set_clip_rect(view);
+                                    bp.preferred = None;
+                                    bp.focus.begin(ui, None, input != Input::Neutral);
+                                    bp.recording_fresh_a = input == Input::FreshA;
+                                    let mut f = Frame { app, actions:&mut actions, t:ui::Theme::default(),
+                                        s:scale, view, pad:24., now:time, x:false, y:false, lb:false, rb:false,
+                                        lt:false, rt:false, start:false, stick_scroll:0. };
+                                    super::draw(bp, ui, &mut f, page_y);
+                                    // Keep the old typed Detail assertion in addition to the independently
+                                    // observed paint, with no installed launch preview/service in the fixture.
+                                    if page == Page::Game(id) && bp.page() == page {
+                                        face = Some(build_game_detail_model_with(bp,ui,&mut f,id,
+                                            |_,_,_,_,_,_,_| None).primary_cta);
+                                    }
+                                    if !bp.retire_stale_page_focus_frame(&page, epoch) {
+                                        let first: Vec<_> = bp.preferred.into_iter().collect();
+                                        bp.focus.end(&first, super::super::top_search_id());
+                                        live = bp.focus.reader_visible_focus(ui.ctx());
+                                        rect = bp.focus.focused().and_then(|(r,where_)| (where_ == Place::Page).then_some(r));
+                                        if page == Page::Game(id) {
+                                            play_hit = ui.ctx().read_response(detail::detail_play_id(id)).map(|r| r.rect);
+                                        }
+                                    }
+                                });
+                                textures.finish(&mut out);
+                                assert!(actions.is_empty(), "navigation must not dispatch an extension action");
+                                while let Ok(command) = commands.try_recv() {
+                                    // Ordinary first Detail reads are confined to the synthetic client.
+                                    // No Home/return dispatch, transfer mutation, launch or stale activation.
+                                    assert!(page == Page::Game(id) && matches!(command,
+                                        Command::LoadAchievements { app_id, .. }
+                                        | Command::LoadFriendsGameplayInfo { app_id }
+                                        | Command::LoadAppUserNews { app_id, .. } if app_id == id),
+                                        "unexpected command from {page:?}: {command:?}");
+                                }
+                                if input == Input::FreshA {
+                                    assert_eq!(page, Page::Tab(Tab::Home));
+                                    assert_eq!(bp.page(), Page::Game(id));
+                                    assert_eq!(bp.stack.as_slice(), &[Page::Game(id)], "exactly one production Home open");
+                                    assert_eq!(bp.page_focus_epoch, epoch.wrapping_add(1));
+                                } else {
+                                    assert_eq!(bp.page(), page, "stale action during a passive/return paint");
+                                    assert_eq!(bp.page_focus_epoch, epoch);
+                                }
+                                let home = if page == Page::Tab(Tab::Home) {
+                                    let key = Id::unique(("steam-home-model",bp.in_game()));
+                                    ctx.data(|d| d.get_temp::<HomeModelCache>(key))
+                                } else { None };
+                                let source_fp=home.as_ref().map(|_| {
+                                    let folders=ctx.data(|d| d.get_temp::<FolderCheck>(Id::unique("bp-lib-folders"))).unwrap();
+                                    steam_home_source_fingerprint(app,&folders)
+                                });
+                                let minute=(now_unix()/60 == minute_start).then_some(minute_start);
+                                Painted { out, viewport:ctx.viewport_id(), source_fp, minute, entry, live, card_rect:rect,
+                                    rail:bp.scroller("steam-home-carousel").pos, page_y, home, face, play_hit }
                             };
-                            let mut d=DownloadStatus{app_id:id,phase:Phase::Downloading,disk_done:50,disk_total:100,
-                                install_dir:Some(copy.install_dir.clone()),..Default::default()};
-                            app.state.apply(&client::Event::Download(d.clone()));
-                            let _=frame(&mut bp,app,&mut textures,false);
-                            let (old_fp,old_label,act,visible)=frame(&mut bp,app,&mut textures,false);
-                            assert!(act.is_none() && visible && !old_label.contains('%'));
-                            bp.open(Page::Game(id),2.+ctx.cumulative_frame_nr() as f64/10.);
-                            let (unknown_detail,unknown_bar)=detail_frame(&mut bp,app,&mut textures);
-                            assert!(!unknown_detail.contains('%')&&unknown_bar.is_none());
-                            bp.back(2.+ctx.cumulative_frame_nr() as f64/10.);
-                            assert_eq!(bp.page(),Page::Tab(Tab::Home));
-                            let _=frame(&mut bp,app,&mut textures,false);
-                            // Legacy shown() is 50% in both frames; the real measured axis changes.
-                            d.downloaded=50;d.download_total=100;
-                            assert_eq!(d.shown(),(50,100));
-                            app.state.apply(&client::Event::Download(d.clone()));
-                            let (new_fp,label,act,visible)=frame(&mut bp,app,&mut textures,false);
-                            assert_ne!(old_fp,new_fp);
-                            assert!(act.is_none()&&visible&&label.ends_with("50%"));
-                            for (done,total,paused,pct) in [(25,100,false,25),(25,100,true,25),
-                                (u64::MAX-1,u64::MAX,false,99)] {
-                                d.downloaded=done;d.download_total=total;d.paused=paused;
+                            let mut d = DownloadStatus { app_id:id, phase:Phase::Downloading, disk_done:50, disk_total:100,
+                                install_dir:Some(copy.install_dir.clone()), ..Default::default() };
+                            let home_key = bp.page_state_key();
+                            let mut old_fp = None;
+                            for (step,(done,total,paused,pct)) in [
+                                (0,0,false,None), (50,100,false,Some(50u8)), (25,100,false,Some(25)),
+                                (25,100,true,Some(25)), (u64::MAX-1,u64::MAX,false,Some(99)),
+                            ].into_iter().enumerate() {
+                                d.downloaded=done; d.download_total=total; d.paused=paused;
+                                if step < 2 { assert_eq!(d.shown(),(50,100)); }
                                 app.state.apply(&client::Event::Download(d.clone()));
-                                let (_,label,act,visible)=frame(&mut bp,app,&mut textures,false);
-                                assert!(act.is_none()&&visible&&label.ends_with(&format!("{pct}%")),
-                                    "real current status glyphs must survive combined caption (narrow={narrow}, scale={scale})");
+                                if step == 0 { let _warm = frame(&mut bp,app,Input::Neutral); }
+                                let before = frame(&mut bp,app,Input::Neutral);
+                                let phase = if paused { t!("Paused") } else { t!("Downloading") };
+                                let status = pct.map_or_else(|| phase.to_owned(), |p| format!("{phase} {p}%"));
+                                assert!(shows_home(&before,view,id,&status,pct.is_none()),
+                                    "Home glyphs/registration before open: {status}, narrow={narrow}, scale={scale}");
+                                let cache = before.home.as_ref().unwrap();
+                                assert_eq!(cache.model.carousel[0].app_id,head);
+                                assert_eq!(cache.model.carousel[1].app_id,id, "the opener is not the fallback");
+                                if step == 0 { old_fp=Some((cache.fingerprint,before.source_fp)); }
+                                if step == 1 {
+                                    let (old_model,old_source)=old_fp.unwrap();
+                                    assert_ne!(cache.fingerprint,old_model);
+                                    assert_ne!(before.source_fp,old_source,"wire axis itself, not a wall-clock minute rollover");
+                                }
                                 assert_eq!(bp.focus.current,Some(focus_id));
-                                assert_eq!(frame(&mut bp,app,&mut textures,true).2,Some(HomeAction::OpenGame(id)));
-                                // Actual route stack: passive Home focus does not dispatch a download action.
-                                bp.open(Page::Game(id),2.+ctx.cumulative_frame_nr() as f64/10.);
-                                let (detail,bar)=detail_frame(&mut bp,app,&mut textures);
-                                assert!(detail.ends_with(&format!("{pct}%"))&&bar.is_some_and(|f|f<1.));
-                                bp.back(2.+ctx.cumulative_frame_nr() as f64/10.);
+                                let _open = frame(&mut bp,app,Input::FreshA);
+                                let mut detail = frame(&mut bp,app,Input::Neutral);
+                                assert!(shows_detail(&detail,view,phase,pct),
+                                    "actual single CTA command, phase, measured glyphs and clipped brush: {status}, narrow={narrow}, scale={scale}");
+                                if pct == Some(50) {
+                                    // The model is unchanged; the same CTA's visible half-fill is removed.
+                                    let hit = detail.play_hit.unwrap();
+                                    for p in &mut detail.out.shapes {
+                                        if matches!(&p.shape,egui::Shape::Rect(r) if r.fill==SpPalette::BLUE_8 && hit.contains(r.rect.center())) {
+                                            p.clip_rect=Rect::NOTHING;
+                                        }
+                                    }
+                                    assert!(!shows_detail(&detail,view,phase,pct), "nonempty model must not rescue an empty paint clip");
+                                }
+                                let mut returned = frame(&mut bp,app,Input::BackWithHeldA);
                                 assert_eq!(bp.page(),Page::Tab(Tab::Home));
-                                let _=frame(&mut bp,app,&mut textures,false);
+                                assert!(bp.stack.is_empty());
                                 assert_eq!(bp.focus.current,Some(focus_id));
+                                // No download event, settle tick or second reconciliation is allowed between
+                                // Back and these checks. The registered, visible opener and caption must
+                                // already be in their old position, in exactly the original viewport.
+                                assert_eq!(returned.viewport,before.viewport);
+                                assert_eq!(returned.source_fp,before.source_fp);
+                                // The live cache also includes the wall-clock minute; it is allowed to
+                                // change between paints without changing the transfer or its identity.
+                                if before.minute.is_some() && returned.minute == before.minute {
+                                    assert_eq!(returned.home.as_ref().unwrap().fingerprint,cache.fingerprint);
+                                }
+                                assert!(shows_home(&returned,view,id,&status,pct.is_none()),
+                                    "first returned paint: {status}, narrow={narrow}, scale={scale}");
+                                let (a,b)=(before.card_rect.unwrap(),returned.card_rect.unwrap());
+                                assert!((a.min-b.min).length()<=0.005 && (a.max-b.max).length()<=0.005
+                                    && (before.rail-returned.rail).abs()<=0.005 && (before.page_y-returned.page_y).abs()<=0.005,
+                                    "first-return geometry: {a:?} -> {b:?}");
+                                if pct == Some(50) {
+                                    for p in &mut returned.out.shapes {
+                                        if matches!(&p.shape,egui::Shape::Text(t) if t.galley.job.text.starts_with(&status)) {
+                                            p.clip_rect=Rect::NOTHING;
+                                        }
+                                    }
+                                    let first_ok=shows_home(&returned,view,id,&status,false);
+                                    let next=frame(&mut bp,app,Input::Neutral);
+                                    assert!(!first_ok && shows_home(&next,view,id,&status,false),
+                                        "restoring the next frame cannot repair a missing first paint");
+                                }
                             }
-                            // Matching current AppID but another installation never lends this card a percentage.
+                            // Matching AppID but a different installation must still never donate a percent.
                             d.install_dir=Some(root.join("synthetic-other-copy"));
                             app.state.apply(&client::Event::Download(d));
-                            let (_,label,act,visible)=frame(&mut bp,app,&mut textures,false);
-                            assert!(act.is_none()&&visible&&!label.contains('%'));
-                            while commands.try_recv().is_ok(){} // isolated synthetic client only
+                            let wrong=frame(&mut bp,app,Input::Neutral);
+                            let label=&wrong.home.as_ref().unwrap().model.carousel[1].status_label;
+                            assert!(!label.is_empty() && !label.contains('%') && shows_home(&wrong,view,id,label,true));
+
+                            // A real fallback may look plausible: remove only this visit's saved opener,
+                            // then let the real Back and normal Focus::end select the live first card.
+                            let _open=frame(&mut bp,app,Input::FreshA);
+                            let _detail=frame(&mut bp,app,Input::Neutral);
+                            assert_eq!(bp.memory.remove(&home_key),Some(focus_id));
+                            let fallback=frame(&mut bp,app,Input::BackWithHeldA);
+                            assert_eq!(fallback.entry,None);
+                            assert_eq!(bp.focus.current,Some(recent_game_focus_id(head)));
+                            assert!(!shows_home(&fallback,view,id,label,true), "a fallback is not restoration");
                         }
                     }
                 });
