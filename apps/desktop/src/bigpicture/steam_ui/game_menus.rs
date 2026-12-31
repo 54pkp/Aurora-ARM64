@@ -17381,6 +17381,304 @@ mod tests {
         run_properties_frames_fixture(PropertiesFixture::CompatCatalog);
     }
 
+
+    #[test]
+    fn m38m_updates_parent_same_id_block_return() {
+        run_properties_frames_fixture(PropertiesFixture::UpdatesReturn);
+    }
+
+    // A genuine parent/page/child sequence in the existing isolated preview
+    // process, with one app, one Context and one texture consumer throughout.
+    fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context) {
+        use extensions::Extension;
+        use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
+        const APP: AppId = 900_038_381;
+        let kinds = [AutoUpdate, BackgroundDownloads];
+        let rows = kinds.map(|kind| kind.origin(APP));
+        let owner = app.state.steam_id;
+        let account = app.state.account.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.state.apps = Some([(APP, model::OwnedApp {
+            app_id: APP, name: "Synthetic update target".into(), kind: "game".into(),
+            ..Default::default()
+        })].into_iter().collect());
+        let login = client::Event::LoggedIn { steam_id: owner, account: account.clone() };
+        with_library(app, &mut Vec::new(), |lib, cx| lib.on_event(&login, cx)).unwrap();
+        app.registry.load("library", &format!(
+            r#"{{"games":{{"{APP}":{{"auto_update":1,"background":2}}}}}}"#));
+        // Setup events belong solely to the in-memory receiver, never a live
+        // client. From now on neither A nor Cancel may issue a command.
+        while rx.try_recv().is_ok() {}
+        let snapshot = |app: &mut crate::app::SteamApp| {
+            with_library(app, &mut Vec::new(), |lib, _| {
+                let snap = lib.game_manage_snapshot(APP);
+                let global = lib.global_update_default_review();
+                (snap.auto_update, snap.background, global.automatic, global.revision)
+            }).unwrap()
+        };
+        let original = snapshot(app);
+        assert_eq!((original.0, original.1), (1, 2));
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(ctx);
+        bp.open(Page::GameManage(APP), 0.0);
+        bp.manage.property_tab = GamePropertiesTab::Updates;
+        let rail = GamePropertiesTab::Updates.id();
+        bp.focus.current = Some(rail);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+        let mut textures = crate::test_textures::FrameTextures::default();
+
+        #[derive(Default)]
+        struct Painted {
+            hit: [Option<Rect>; 2],
+            registered: [bool; 2],
+            sheet: Option<PropertiesDropdownKind>,
+            review: Option<UpdatePolicyReview>,
+            labels: Vec<(String, Rect)>,
+            rects: Vec<(Rect, Rect, Color32)>,
+        }
+        impl Painted {
+            fn matching(&self, caption: &str) -> Vec<Rect> {
+                self.labels.iter().filter(|(text, _)| text == caption).map(|(_, rect)| *rect).collect()
+            }
+            fn blocked(&self) {
+                assert_eq!(self.hit, [None, None], "a passive paint must not register either real selector ID");
+                assert_eq!(self.registered, [false, false], "not even a disabled logical focus item");
+                assert!(self.sheet.is_none());
+            }
+        }
+        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Painted) {
+            match shape {
+                egui::Shape::Text(text) if !text.galley.elided => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    if clip.contains_rect(rect) {
+                        out.labels.push((text.galley.job.text.clone(), rect));
+                    }
+                }
+                egui::Shape::Rect(r) => out.rects.push((r.rect, clip, r.fill)),
+                egui::Shape::Vec(children) => {
+                    for child in children { collect(child, clip, out); }
+                }
+                _ => {}
+            }
+        }
+
+        let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                        a: bool, events: Vec<egui::Event>| {
+            let mut painted = Painted::default();
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events,
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, a);
+                let mut child = menu::clipped_child(ui, view, view);
+                let mut f = Frame { app: &mut *app, actions: &mut actions,
+                    t: ui::Theme::default(), s: 1.0, view, pad: 24.0, now,
+                    x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                    start: false, stick_scroll: 0.0 };
+                painted.review = property_update_review(&mut f, owner, APP);
+                draw_properties(bp, &mut child, &mut f, view.top(), APP);
+                // Sample *this pass*, not Context::read_response on the next frame.
+                painted.hit = rows.map(|row| updates_hit_this_pass(&child, row));
+                painted.registered = rows.map(|row| bp.focus.exists(row));
+                painted.sheet = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(
+                    properties_dropdown_key())).map(|sheet| sheet.kind);
+                bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
+            });
+            textures.finish(&mut out);
+            for shape in &out.shapes {
+                collect(&shape.shape, shape.clip_rect.intersect(view), &mut painted);
+            }
+            assert!(actions.is_empty(), "Updates navigation cannot dispatch application work");
+            assert!(rx.try_recv().is_err(), "no command may leave the fake actor");
+            assert_eq!(snapshot(app), original, "no local policy or global revision write");
+            assert!(ctx.data(|d| d.get_temp::<UpdateApplyNotice>(properties_update_apply_key())).is_none(),
+                "no rejected/accepted write receipt from an old press or Cancel");
+            assert_eq!(bp.page(), Page::GameManage(APP));
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::Updates);
+            painted
+        };
+        let pointer = |pos, pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {pos, pressed, button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE},
+        ];
+        let gate = |app: &mut crate::app::SteamApp, unavailable: bool, blocked: bool| {
+            // Keep identical app and viewer IDs, no actor replacement, no
+            // actual launch. The real review refuses the synthetic demo account
+            // name; the actual running flag separately yields Busy with a read.
+            app.state.account = if unavailable && blocked { "demo".into() } else { account.clone() };
+            app.state.playing = (!unavailable && blocked).then_some(APP);
+        };
+        let available = |p: &Painted| {
+            assert_eq!(p.review.map(UpdatePolicyReview::raw), Some((1, 2)));
+            assert_eq!(p.registered, [true, true]);
+            assert!(p.hit.iter().all(|r| r.is_some_and(|r| r.is_positive() && view.contains_rect(r))));
+            assert!(!p.hit[0].unwrap().intersects(p.hit[1].unwrap()), "two separate real wells");
+            assert!(p.sheet.is_none());
+        };
+        let blocked = |p: &Painted, unavailable: bool| {
+            p.blocked();
+            for caption in [t!("Automatic updates"), t!("Background downloads")] {
+                assert!(!p.matching(caption).is_empty(), "passive parent really paints {caption}");
+            }
+            if unavailable {
+                assert_eq!(p.review, None);
+                assert!(p.matching(t!("Unavailable")).len() >= 2, "both unavailable values remain painted");
+            } else {
+                assert_eq!(p.review.map(UpdatePolicyReview::raw), Some((1, 2)));
+                assert!(!p.matching(manage::auto_update_label(1)).is_empty());
+                assert!(!p.matching(manage::background_dl_label(2)).is_empty());
+                assert!(p.matching(t!("Busy")).len() >= 2, "both readbacks carry actual Busy ink");
+            }
+        };
+        // Warm only the original live page; afterwards no Context, app, visit,
+        // focus object, ID or texture consumer is replaced.
+        tick(app, &mut bp, false, vec![]);
+        available(&tick(app, &mut bp, false, vec![]));
+        let visit = bp.page_since.to_bits();
+        for unavailable in [false, true] {
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let row = rows[i];
+                let live = tick(app, &mut bp, false, vec![]);
+                available(&live);
+                let pos = live.hit[i].unwrap().center();
+                bp.focus.current = Some(row);
+                available(&tick(app, &mut bp, false, pointer(pos, true)));
+                gate(app, unavailable, true);
+                bp.focus.current = Some(row);
+                blocked(&tick(app, &mut bp, true, vec![]), unavailable);
+                if i == 0 {
+                    // A stale up still directed at the old well, while the
+                    // parent has real Busy/Unavailable ink but no targets.
+                    bp.focus.current = Some(row);
+                    blocked(&tick(app, &mut bp, true, pointer(pos, false)), unavailable);
+                    // Also attempt A independently of the old contact's up.
+                    // The retired logical target itself must be unavailable.
+                    bp.focus.current = Some(row);
+                    blocked(&tick(app, &mut bp, true, vec![]), unavailable);
+                    gate(app, unavailable, false);
+                    available(&tick(app, &mut bp, false, vec![]));
+                } else {
+                    // Re-enable in the middle of the old contact. A release
+                    // that arrives after re-enable must still not open a sheet.
+                    gate(app, unavailable, false);
+                    let held = tick(app, &mut bp, false, vec![]);
+                    assert!(held.sheet.is_none());
+                    let released = tick(app, &mut bp, false, pointer(pos, false));
+                    assert!(released.sheet.is_none(), "the old release cannot activate the restored selector");
+                }
+                let live = tick(app, &mut bp, false, vec![]);
+                available(&live);
+                bp.focus.current = Some(row);
+                let opened = if i == 0 {
+                    tick(app, &mut bp, true, vec![])
+                } else {
+                    let pos = live.hit[i].unwrap().center();
+                    available(&tick(app, &mut bp, false, pointer(pos, true)));
+                    tick(app, &mut bp, false, pointer(pos, false))
+                };
+                assert_eq!(opened.sheet, Some(kind), "only a new deliberate live action opens the exact sheet");
+                for _ in 0..2 {
+                    let child = tick(app, &mut bp, false, vec![]);
+                    assert_eq!(child.sheet, Some(kind));
+                    assert_eq!(child.hit, [None, None], "cached parent ink is not live hit geometry");
+                    assert_eq!(child.registered, [false, false]);
+                }
+                let child = tick(app, &mut bp, false, vec![]);
+                let cancel = child.matching(t!("Cancel"));
+                assert_eq!(cancel.len(), 1, "the real child paints Cancel");
+                let at = cancel[0].center();
+                let down = tick(app, &mut bp, false, pointer(at, true));
+                assert_eq!(down.sheet, Some(kind));
+                assert_eq!(down.hit, [None, None]);
+                let up = tick(app, &mut bp, false, pointer(at, false));
+                assert!(up.sheet.is_none(), "Cancel closes without a write");
+                assert_eq!(up.hit, [None, None], "no surrogate parent hit on the close frame");
+                if i == 1 {
+                    // The Cancel ticket is real but the opener is no longer
+                    // eligible on the returning parent frame.
+                    gate(app, unavailable, true);
+                    blocked(&tick(app, &mut bp, true, vec![]), unavailable);
+                    assert_eq!(bp.focus.current, Some(rail));
+                    gate(app, unavailable, false);
+                    available(&tick(app, &mut bp, false, vec![]));
+                } else {
+                    available(&tick(app, &mut bp, true, vec![]));
+                    assert_eq!(bp.focus.current, Some(row), "a live opener returns with no repeated A");
+                }
+                assert_eq!(bp.page_since.to_bits(), visit);
+            }
+        }
+
+        // Mutation control: actual blocked parent determines the Background
+        // card, well, clipped paint and scale. On separate test-only frames
+        // pass the same real selector and ID the same arguments, then omit
+        // only :15231's blocked argument. Do not edit the product call site.
+        gate(app, false, true);
+        let busy = tick(app, &mut bp, false, vec![]);
+        blocked(&busy, false);
+        drop(tick);
+        let value = manage::background_dl_label(2);
+        let value_rect = busy.matching(value);
+        assert_eq!(value_rect.len(), 1);
+        let (well, clip, _) = busy.rects.iter().copied().find(|(r, c, fill)|
+            *fill == Color32::from_rgb(68, 70, 77) && r.contains_rect(value_rect[0])
+                && c.contains_rect(*r)).expect("actual fully painted Busy background well");
+        let (card, _, _) = busy.rects.iter().copied().find(|(r, _, fill)|
+            *fill == SpPalette::GREYNEUTRAL_6 && r.contains_rect(well))
+            .expect("actual Background card around that well");
+        let unit = (card.width() - well.width()) / 24.0;
+        assert!(unit.is_finite() && unit > 0.0);
+        let form = WideBody { top: card.top(), unit };
+        let question = t!("Download other updates while {name} is running?", name = "Synthetic update target");
+        let mut focus = Focus::default();
+        for missing_blocked in [false, true] {
+            let mut hit = None;
+            let mut action = false;
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), focused: true,
+                time: Some(now), ..Default::default()}, |ui| {
+                focus.begin(ui, None, false);
+                let child = menu::clipped_child(ui, view, view);
+                action = background_update_selector(&child, &mut focus, rows[1], clip,
+                    card.left(), card.top(), card.width(), &question, value, None,
+                    (!missing_blocked).then_some(t!("Busy")), form).0;
+                hit = updates_hit_this_pass(&child, rows[1]);
+            });
+            textures.finish(&mut out);
+            assert!(!action);
+            let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+            if missing_blocked {
+                let extra = hit.expect("mutation must catch the extra real Background hit");
+                assert!(extra.is_positive() && clip.contains_rect(extra));
+                assert!(near(extra.left(), well.left()) && near(extra.right(), well.right())
+                    && near(extra.top(), well.top()) && extra.bottom() <= well.bottom() + 0.01,
+                    "removing only the reason cannot fabricate a different target location");
+                assert!(focus.exists(rows[1]));
+            } else {
+                assert_eq!(hit, None, "the unmutated control rejects the same ID");
+                assert!(!focus.exists(rows[1]));
+                let mut control = Painted::default();
+                for shape in &out.shapes { collect(&shape.shape, shape.clip_rect.intersect(view), &mut control); }
+                assert!(control.rects.iter().any(|(r, c, fill)|
+                    *fill == Color32::from_rgb(68, 70, 77) && c.contains_rect(*r)
+                    && near(r.left(),well.left()) && near(r.right(),well.right())
+                    && near(r.top(),well.top()) && near(r.bottom(),well.bottom())),
+                    "unmutated test-only call must reconstruct the actual Busy well");
+            }
+        }
+        gate(app, false, false);
+        assert_eq!(snapshot(app), original);
+    }
+
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PropertiesFixture {
         General,
@@ -17390,6 +17688,7 @@ mod tests {
         RailRefresh,
         BetaVisit,
         CompatCatalog,
+        UpdatesReturn,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -17407,6 +17706,7 @@ mod tests {
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
+                PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -17437,7 +17737,7 @@ mod tests {
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
         #[cfg(target_os = "linux")]
-        if !cloud_only {
+        if !cloud_only && case != PropertiesFixture::UpdatesReturn {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -17452,6 +17752,11 @@ mod tests {
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
+        if case == PropertiesFixture::UpdatesReturn {
+            crate::builtin::with_language(i18n::Lang::English, || exercise_updates_parent_return(&mut app, &ctx));
+            println!("{DONE}");
+            return;
+        }
         let move_dest = profile.path().join("fixture-move-library");
         // W20 native copy-bound cloud rows require a real current login
         // and selected installation. Keep the entire actor isolated: this
