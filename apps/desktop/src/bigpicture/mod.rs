@@ -1880,6 +1880,8 @@ pub struct BigPicture {
     local_groups: collections::Local,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     workshop: screens::workshop::History,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    workshop_management_scope: Option<(SteamId, AppId, usize)>,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
     /// Collapsed friend sections on `Tab::Friends` (`0` = In-Game, `1` = Online, `2` = Offline).
@@ -4345,6 +4347,17 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // Destination is already committed (both B and the toolbar use
+            // this route). OSK/overlays never arrive; catalog <-> its same
+            // owner/app detail retains the exact management stack entry.
+            let next = screens::workshop::management_catalog_scope(&self.stack);
+            let previous = std::mem::replace(&mut self.workshop_management_scope, next);
+            if previous != next && let Some((owner, app, _)) = previous {
+                self.workshop.retire_subscribed_management_exit(owner, app);
+            }
+        }
         if self.qam_support_return.is_some_and(|(owner, depth)| {
             self.stack.get(depth) != Some(&Page::Support(owner, None))
         }) {

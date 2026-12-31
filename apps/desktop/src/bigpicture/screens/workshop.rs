@@ -1544,6 +1544,21 @@ impl History {
         self.dependency_path.clear();
     }
 
+    /// The management route actually left the stack's current owner/app.
+    /// Keep navigation intent, not absent-page read authority. Any later
+    /// subscription mutation still settles through its existing barrier and
+    /// History; only this scoped subscribed catalog proof is retired.
+    pub(in crate::bigpicture) fn retire_subscribed_management_exit(&mut self, owner: SteamId, app: AppId) {
+        if owner == 0 || app == 0 || self.owner != owner || self.catalog_app != app {
+            return;
+        }
+        self.sub_page = self.sub_resume_page.unwrap_or(1);
+        self.sub_receipt = CatalogReceipt::default();
+        self.sub_revision = 0;
+        self.sub_total = 0;
+        self.sub_items.clear();
+    }
+
     fn clear_catalog_pages(&mut self) {
         self.forget_list_restore();
         self.clear_browse_page();
@@ -3542,6 +3557,39 @@ pub(in crate::bigpicture) fn management_row_id(owner: SteamId, app: AppId) -> Id
     Id::unique(("ws-subscribed-entry", owner, app))
 }
 
+// Actual navigation ownership comes from the management list's stack
+// entry, not from a remembered tab, title, assumed current page or response.
+// Its same-owner/app detail visit is still part of the same route.
+pub(in crate::bigpicture) fn management_catalog_scope(stack: &[Page]) -> Option<(SteamId, AppId, usize)> {
+    let Page::Workshop(owner, app, _) = *stack.last()? else { return None; };
+    if owner == 0 || app == 0 { return None; }
+    let mut root = stack.len() - 1;
+    while root > 0 && matches!(stack.get(root - 1),
+        Some(Page::Workshop(other_owner, other_app, _)) if *other_owner == owner && *other_app == app)
+    {
+        root -= 1;
+    }
+    if root == 0 || stack.get(root - 1) != Some(&Page::GameManage(app))
+        || stack.get(root) != Some(&Page::Workshop(owner, app, None))
+    {
+        return None;
+    }
+    Some((owner, app, root))
+}
+
+fn workshop_toolbar_back(bp: &mut BigPicture, owner: SteamId, app: AppId, selected: Option<u64>, now: f64) {
+    bp.workshop.search_osk_open = false;
+    bp.workshop.align_detail_visit(None);
+    bp.workshop.confirm_unsubscribe = None;
+    if selected.is_some() && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app) {
+        bp.workshop.restore_on_list = true;
+    }
+    bp.back(now);
+    if selected.is_some() && bp.page() == Page::Workshop(owner, app, None) {
+        bp.focus.by_pointer = false;
+    }
+}
+
 fn prepare_subscribed_entry(history: &mut History, app: AppId) {
     history.reset_catalog_for_app(app);
     history.discard_search_osk();
@@ -4210,18 +4258,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &toolbar) && active {
         match toolbar[idx].4 {
             QaAction::Back => {
-                bp.workshop.search_osk_open = false;
-                bp.workshop.align_detail_visit(None);
-                bp.workshop.confirm_unsubscribe = None;
-                if selected.is_some()
-                    && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
-                {
-                    bp.workshop.restore_on_list = true;
-                }
-                bp.back(f.now);
-                if selected.is_some() && bp.page() == Page::Workshop(owner, app, None) {
-                    bp.focus.by_pointer = false;
-                }
+                workshop_toolbar_back(bp, owner, app, selected, f.now);
                 ui.ctx().request_repaint();
                 return 0.0;
             }
@@ -7881,6 +7918,161 @@ mod tests {
         assert!(bp.workshop.sub_resume_page.is_none());
         assert_eq!(bp.workshop.dependency_filter, DependencyFilter::All);
         assert!(bp.workshop.sub_items.is_empty() && bp.workshop.submitted_search.is_empty());
+    }
+
+    #[test]
+    fn m36p_subscribed_management_exit_retires_gap_replies_before_reopen() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Subscribed);
+        for toolbar in [false, true] {
+            for order in [0, 1, 2] {
+                let mut bp = BigPicture::default();
+                bp.workshop.bind(owner);
+                bp.workshop.set_language("english");
+                bp.open(Page::GameManage(app), 1.0);
+                let source = management_row_id(owner, app);
+                assert!(navigate_subscribed(&mut bp, owner, app, source, 2.0));
+                assert_eq!(bp.workshop_management_scope, Some((owner, app, 1)));
+                bp.workshop.search_text = "portal".into();
+                bp.workshop.apply_catalog_search(CatalogSearchAction::Submit);
+                bp.workshop.dependency_filter = DependencyFilter::Missing;
+                bp.workshop.sub_page = 2;
+                let shown = search_test_request(&mut bp.workshop, tab, true, false, 2, "portal");
+                bp.workshop.event(&search_test_result(shown, 74));
+                assert_eq!(bp.workshop.sub_resume_page, Some(2));
+                assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(2));
+
+                bp.workshop.sub_page = 1;
+                let superseded = search_test_request(&mut bp.workshop, tab, true, true, 1, "portal");
+                bp.workshop.sub_page = 3;
+                let pending = search_test_request(&mut bp.workshop, tab, true, true, 3, "portal");
+                assert!(pending > superseded && superseded > shown);
+                let allocation = bp.workshop.next_req;
+                let floor = bp.workshop.subscription_retired_floor;
+
+                // Closing only the native search editor neither exits nor
+                // retires a current subscribed page query.
+                bp.workshop.search_osk_open = true;
+                bp.workshop.search_osk_visit = Some((owner, app, bp.page_focus_epoch));
+                bp.workshop.search_text = "unsubmitted local draft".into();
+                assert!(bp.close_workshop_search_osk(Some(17)));
+                assert_eq!(bp.page(), Page::Workshop(owner, app, None));
+                assert!(bp.workshop.sub_receipt.loading());
+                assert_eq!(bp.workshop.search_text, "portal");
+                // Same owner/app actual detail push/pop is still the same
+                // route. Only the later actual catalog departure retires.
+                bp.open(Page::Workshop(owner, app, Some(74)), 2.2);
+                assert!(bp.workshop.sub_receipt.loading());
+                if toolbar { workshop_toolbar_back(&mut bp, owner, app, Some(74), 2.3); }
+                else { bp.back(2.3); }
+                assert_eq!(bp.page(), Page::Workshop(owner, app, None));
+                assert!(bp.workshop.sub_receipt.loading());
+                assert_eq!(bp.workshop_management_scope, Some((owner, app, 1)));
+                bp.workshop.history_focus_index = Some(1);
+                if toolbar { workshop_toolbar_back(&mut bp, owner, app, None, 3.0); }
+                else { bp.back(3.0); }
+                assert_eq!(bp.page(), Page::GameManage(app));
+                assert_eq!(bp.focus.current, Some(source));
+                assert!(bp.workshop_management_scope.is_none());
+                assert_eq!(bp.workshop.history_focus_index, Some(1));
+                assert_eq!(bp.workshop.sub_page, 2);
+                assert_eq!(bp.workshop.sub_resume_page, Some(2));
+                assert_eq!(bp.workshop.submitted_search, "portal");
+                assert_eq!(bp.workshop.dependency_filter, DependencyFilter::Missing);
+                assert!(!bp.workshop.sub_receipt.loading());
+                assert!(!bp.workshop.sub_receipt.failed());
+                assert!(bp.workshop.sub_receipt.needs_initial_load());
+                assert!(bp.workshop.sub_items.is_empty());
+
+                // All variants arrive in the actual Back -> reopen gap,
+                // before a new request exists. A duplicate and a superseded
+                // page cannot change intent either. No actual dispatch.
+                let late = [
+                    search_test_result(pending, 999),
+                    Event::WorkshopQueryFailed { request_id: pending, error: "synthetic late".into() },
+                    Event::WorkshopResults { request_id: pending, total: 1, items: vec![] },
+                ];
+                for offset in 0..late.len() {
+                    bp.workshop.event(&late[(order + offset) % late.len()]);
+                }
+                bp.workshop.event(&search_test_result(superseded, 998));
+                bp.workshop.event(&search_test_result(shown, 997));
+                assert_eq!(bp.workshop.sub_page, 2);
+                assert_eq!(bp.workshop.sub_resume_page, Some(2));
+                assert_eq!(bp.workshop.sub_revision, 0);
+                assert!(bp.workshop.sub_items.is_empty());
+                assert!(bp.workshop.sub_receipt.needs_initial_load());
+                assert!(!bp.workshop.sub_receipt.failed());
+                assert_eq!(bp.workshop.next_req, allocation);
+                assert_eq!(bp.workshop.subscription_retired_floor, floor);
+
+                assert!(navigate_subscribed(&mut bp, owner, app, source, 4.0));
+                assert_eq!(bp.workshop.dependency_filter, DependencyFilter::Missing);
+                assert_eq!(bp.workshop.sub_page, 2);
+                assert_eq!(bp.workshop.submitted_search, "portal");
+                let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "portal");
+                assert!(fresh > pending);
+                assert!(bp.workshop.list_query_command(app, tab, "english", true, false).is_none());
+                bp.workshop.event(&search_test_result(pending, 996));
+                bp.workshop.event(&Event::WorkshopQueryFailed { request_id: superseded, error: "late".into() });
+                assert!(bp.workshop.sub_receipt.loading() && !bp.workshop.sub_receipt.failed());
+                bp.workshop.event(&search_test_result(fresh, 75));
+                assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(2));
+                assert_eq!(bp.workshop.sub_items[0].id, 75);
+
+                // A genuinely new accepted page's shrink still rebases to
+                // the surviving page and requests it once, not old intent.
+                bp.workshop.sub_page = 3;
+                let shrink = search_test_request(&mut bp.workshop, tab, true, true, 3, "portal");
+                bp.workshop.event(&Event::WorkshopResults { request_id: shrink, total: 1, items: vec![] });
+                assert_eq!(bp.workshop.sub_resume_page, Some(1));
+                assert_eq!(bp.workshop.sub_page, 1);
+                assert!(bp.workshop.sub_receipt.needs_initial_load());
+                let rebased = search_test_request(&mut bp.workshop, tab, true, false, 1, "portal");
+                assert!(bp.workshop.list_query_command(app, tab, "english", true, false).is_none());
+                bp.workshop.event(&search_test_result(rebased, 76));
+                assert_eq!(bp.workshop.sub_items[0].id, 76);
+            }
+        }
+    }
+
+    #[test]
+    fn m36p_subscribed_management_scope_does_not_retire_other_catalogs_or_history() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Subscribed);
+        assert_eq!(management_catalog_scope(&[Page::GameManage(app), Page::Workshop(owner, app, None),
+            Page::Workshop(owner, app, Some(74))]), Some((owner, app, 1)));
+        assert!(management_catalog_scope(&[Page::Workshop(owner, app, None)]).is_none());
+        assert!(management_catalog_scope(&[Page::GameManage(app + 1), Page::Workshop(owner, app, None)]).is_none());
+        assert!(management_catalog_scope(&[Page::GameManage(app), Page::Workshop(owner, app, None),
+            Page::Workshop(owner + 1, app, Some(74))]).is_none());
+
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.reset_catalog_for_app(app);
+        // Ordinary non-management Workshop is not this retirement route.
+        bp.open(Page::Workshop(owner, app, None), 1.0);
+        let pending = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+        bp.back(2.0);
+        assert!(bp.workshop.sub_receipt.loading());
+        bp.workshop.event(&search_test_result(pending, 81));
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(1));
+
+        bp.open(Page::GameManage(app), 3.0);
+        assert!(navigate_subscribed(&mut bp, owner, app, management_row_id(owner, app), 4.0));
+        let fresh = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+        bp.workshop.event(&search_test_result(fresh, 82));
+        bp.workshop.sub_page = 2;
+        let pending = search_test_request(&mut bp.workshop, tab, true, true, 2, "");
+        bp.workshop.active_tab = WorkshopTab::History;
+        bp.workshop.history_focus_index = Some(2);
+        let local_page = bp.workshop.local_page;
+        bp.back(5.0);
+        assert_eq!(bp.workshop.active_tab, WorkshopTab::History);
+        assert_eq!(bp.workshop.history_focus_index, Some(2));
+        assert_eq!(bp.workshop.local_page, local_page);
+        bp.workshop.event(&search_test_result(pending, 83));
+        assert_eq!(bp.workshop.sub_resume_page, Some(1));
+        assert!(bp.workshop.sub_receipt.needs_initial_load());
     }
 
     #[test]
