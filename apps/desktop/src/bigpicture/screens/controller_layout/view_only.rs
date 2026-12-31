@@ -146,9 +146,17 @@ impl DocumentGroup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthoredDevice {
+    Deck,
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocumentView {
-    kind: Option<SummaryDeviceKind>,
+    kind: Option<AuthoredDevice>,
     controller_type: String,
     groups: Vec<DocumentGroup>,
     // Machine preset names and positions, not localized titles. Synthetic
@@ -192,9 +200,15 @@ impl DocumentView {
     fn from_document(doc: &LayoutDocument) -> Self {
         let mappings = doc.mappings();
         let controller_type = binding_caption(mappings.str("controller_type").unwrap_or_default());
-        let kind = match controller_type.as_str() {
-            "controller_neptune" | "controller_steamdeck" => Some(SummaryDeviceKind::SteamDeck),
-            "controller_xboxone" | "controller_xbox360" => Some(SummaryDeviceKind::Xbox),
+        // Obj::str returns the first matching key. A second declaration,
+        // including a differently cased key or a non-string, is ambiguous.
+        // Do not classify using the sanitized display caption or a live pad.
+        let mut types = mappings.iter().filter(|(key, _)| key.eq_ignore_ascii_case("controller_type"));
+        let kind = match (types.next().and_then(|(_, value)| value.as_str()), types.next()) {
+            (Some("controller_neptune" | "controller_steamdeck"), None) => Some(AuthoredDevice::Deck),
+            (Some("controller_xboxone" | "controller_xbox360"), None) => Some(AuthoredDevice::Xbox),
+            (Some("controller_ps4" | "controller_ps5"), None) => Some(AuthoredDevice::PlayStation),
+            (Some("controller_switch_pro"), None) => Some(AuthoredDevice::Nintendo),
             _ => None,
         };
         let mut definitions = std::collections::HashMap::new();
@@ -943,6 +957,10 @@ impl DiagramFocus<'_> {
                 (lane, 0, "xbox-read-only-group")
             }
         };
+        self.summary_row(ui, lane, row, label, rect, s)
+    }
+
+    fn summary_row(&mut self, ui: &Ui, lane: usize, row: usize, label: &str, rect: Rect, s: f32) -> bool {
         if !rect.is_finite() || !rect.is_positive() { return false; }
         let id = Self::id(self.scope, self.selection, lane, row, label);
         let hit = self.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
@@ -1241,6 +1259,17 @@ fn local_button_group(rows: &[(&'static str, String)]) -> DocumentGroup {
         }).collect()}
 }
 
+fn neutral_controller_outline(p: &egui::Painter, rect: Rect, s: f32) {
+    let outline = [(0.03, 0.78), (0.09, 0.33), (0.18, 0.12), (0.31, 0.10), (0.39, 0.16),
+        (0.61, 0.16), (0.69, 0.10), (0.82, 0.12), (0.91, 0.33), (0.97, 0.78), (0.95, 0.92),
+        (0.88, 0.94), (0.74, 0.72), (0.67, 0.68), (0.33, 0.68), (0.26, 0.72), (0.12, 0.94), (0.05, 0.92)];
+    let points = outline.into_iter().map(|(x, y)| {
+        rect.min + vec2(x * rect.width(), y * rect.height())
+    }).collect();
+    let stroke = egui::Stroke::new((1.5 * s).max(1.0), SpPalette::GREYNEUTRAL_12);
+    p.add(egui::Shape::closed_line(points, stroke));
+}
+
 // Unknown chassis: a neutral logical controller schematic, not an Xbox/Deck skin.
 // Text at every position is measured at the actual viewport/scale. Only observed
 // buttons have a joystick token. This painter creates no focus or write target.
@@ -1260,11 +1289,7 @@ fn paint_local_schematic(ui: &Ui, left: f32, top: f32, width: f32, s: f32, group
     let chart_h=chart_w*0.42;
     let chart=Rect::from_min_size(pos2(left+(width-chart_w)*0.5,top+gap),vec2(chart_w,chart_h));
     let point=|x:f32,y:f32|pos2(chart.left()+x*chart.width(),chart.top()+y*chart.height());
-    let stroke=egui::Stroke::new((1.5*s).max(1.0),SpPalette::GREYNEUTRAL_12);
-    let outline=[(0.03,0.78),(0.09,0.33),(0.18,0.12),(0.31,0.10),(0.39,0.16),
-        (0.61,0.16),(0.69,0.10),(0.82,0.12),(0.91,0.33),(0.97,0.78),(0.95,0.92),
-        (0.88,0.94),(0.74,0.72),(0.67,0.68),(0.33,0.68),(0.26,0.72),(0.12,0.94),(0.05,0.92)];
-    p.add(egui::Shape::closed_line(outline.into_iter().map(|(x,y)|point(x,y)).collect(),stroke));
+    neutral_controller_outline(p, chart, s);
     let r=(chart_h*0.052).max(1.0);
     for (key,x,y) in [("leftshoulder",0.23,0.12),("rightshoulder",0.77,0.12),
         ("dpup",0.24,0.29),("dpdown",0.24,0.57),("dpleft",0.18,0.43),("dpright",0.30,0.43),
@@ -1388,6 +1413,56 @@ fn paint_document_diagram_focused(
         ui.painter(), rect, scale, device, None, family, left, right, &bottom, Some(layout),
         has_focus.then_some(&mut on_focus as &mut dyn FnMut(cfg_paint::SummaryReadOnlyTarget, Rect) -> bool),
     ).content_bottom.max(rect.bottom())
+}
+
+// Only the keycaps describe a controller family. The shared Xbox
+// wireframe depicts specific hardware, so use a neutral outline without
+// physical-position claims for these authored families.
+fn paint_approximate_document_diagram(
+    ui: &Ui, rect: Rect, s: f32, family: paint::GlyphFamily, group: &DocumentGroup,
+    mut focus: DiagramFocus<'_>,
+) -> f32 {
+    let p = ui.painter();
+    let gap = (8.0 * s).min(rect.width() * 0.05);
+    let label = t!("Generic controller outline");
+    let label_width = (rect.width() - 2.0 * gap).max(1.0);
+    let caption = cfg_paint::summary_text(p, label, label_width, 14.0 * s, SpPalette::GREYNEUTRAL_12);
+    let caption_y = rect.top() + caption.size().y * 0.5;
+    let caption_ink = paint::line_galley(p, pos2(rect.center().x, caption_y), egui::Align2::CENTER_CENTER,
+        label, caption, SpPalette::GREYNEUTRAL_12);
+    protect_view_binding_paint(ui, [caption_ink], p.clip_rect());
+    let chart_width = (rect.width() * 0.72).min(300.0 * s);
+    let chart = Rect::from_min_size(pos2(rect.center().x - chart_width * 0.5, caption_ink.bottom() + gap),
+        vec2(chart_width, chart_width * 0.42));
+    neutral_controller_outline(p, chart, s);
+
+    let two_cols = rect.width() >= 360.0 * s;
+    let col_width = if two_cols { (rect.width() - gap) * 0.5 } else { rect.width() };
+    let row_scale = s.min(col_width / 80.0);
+    let mut bottoms = [chart.bottom() + gap; 2];
+    let mut next_index = [0; 6];
+    for binding in &group.bindings {
+        // Xbox here denotes the shared standard controls, not the glyph
+        // family or chassis. Unsupported sources remain in the text list.
+        let Some((lane, glyph)) = diagram_icon(binding, SummaryDeviceKind::Xbox) else { continue };
+        let col = usize::from(two_cols && matches!(lane, 1 | 4 | 5));
+        let index = next_index[lane];
+        next_index[lane] += 1;
+        // Do not put canonical Xbox-position letters next to Nintendo caps.
+        let label = binding.label.as_str();
+        let text = cfg_paint::summary_text(p, label, (col_width - 48.0 * row_scale).max(1.0),
+            10.0 * row_scale, SpPalette::FIELD_LABEL);
+        let row = Rect::from_min_size(pos2(rect.left() + (col_width + gap) * col as f32, bottoms[col]),
+            vec2(col_width, (44.0 * row_scale).max(text.size().y + 12.0 * row_scale)));
+        let focused = focus.summary_row(ui, lane, index, label, row, s);
+        let clipped = p.with_clip_rect(p.clip_rect().intersect(row));
+        cfg_paint::paint_summary_callout_row(&clipped, row, SummaryCalloutRow {
+            glyph, label, secondary_glyph: None, focused, tall: false,
+        }, false, family, row_scale);
+        protect_view_binding_paint(ui, [row], clipped.clip_rect());
+        bottoms[col] = row.bottom() + gap;
+    }
+    bottoms[0].max(bottoms[1])
 }
 
 fn pill(
@@ -1769,12 +1844,19 @@ pub(super) fn draw_selected(
         if let Some(intent)=group_intent{return (y+h-top,Some(intent));}
         y += h+gap;
     }
-    let diagram_ratio=if doc.and_then(|d|d.kind)==Some(SummaryDeviceKind::SteamDeck){VIEW_HANDHELD_LOWER_START_RATIO}else{0.30};
+    let diagram_ratio=if doc.and_then(|d|d.kind)==Some(AuthoredDevice::Deck){VIEW_HANDHELD_LOWER_START_RATIO}else{0.30};
     let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*diagram_ratio).max(1.0)));
     if show_diagram {
-        y = match (doc.and_then(|doc|doc.kind),group) {
-            (Some(kind),Some(group)) => paint_document_diagram_focused(
-                ui,diagram,s,kind,group,Some(DiagramFocus{focus,scope,selection})),
+        let diagram_focus = DiagramFocus { focus, scope, selection };
+        y = match (doc.and_then(|doc|doc.kind),group,source_group) {
+            (Some(AuthoredDevice::Deck),Some(group),_) => paint_document_diagram_focused(
+                ui,diagram,s,SummaryDeviceKind::SteamDeck,group,Some(diagram_focus)),
+            (Some(AuthoredDevice::Xbox),Some(group),_) => paint_document_diagram_focused(
+                ui,diagram,s,SummaryDeviceKind::Xbox,group,Some(diagram_focus)),
+            (Some(AuthoredDevice::PlayStation),_,Some(source)) => paint_approximate_document_diagram(
+                ui,diagram,s,paint::GlyphFamily::PlayStation,source,diagram_focus),
+            (Some(AuthoredDevice::Nintendo),_,Some(source)) => paint_approximate_document_diagram(
+                ui,diagram,s,paint::GlyphFamily::Nintendo,source,diagram_focus),
             // Valid source commands, but no recognized physical family:
             // list the actual commands, never guess a device silhouette.
             _ => paint::wrapped(p,pos2(left,y),t!("Controller"),w::font(16.0*s),
@@ -2220,7 +2302,7 @@ mod tests {
             visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
         ).unwrap();
         let mapping = snapshot.document.as_ref().unwrap();
-        assert_eq!(mapping.kind, Some(SummaryDeviceKind::SteamDeck));
+        assert_eq!(mapping.kind, Some(AuthoredDevice::Deck));
         assert_eq!(mapping.groups.len(), 2);
         assert_eq!(mapping.groups[0].title, "First group");
         assert_eq!(mapping.groups[0].bindings.len(), 1);
@@ -3991,6 +4073,200 @@ Details"}else{"Ready"};
             });
             assert_eq!(has_focus_fill, steam_skin, "steam_skin={steam_skin}");
             assert_eq!(has_black_row_text, steam_skin, "steam_skin={steam_skin}");
+        }
+    }
+
+
+    #[test]
+    fn w53_view_layout_known_authored_pad_families_keep_readonly_callouts() {
+        const SOURCE: &str = r#""controller_mappings" {
+            "title" "Authored saved view fixture"
+            FAMILY_DECLARATION
+            "actions" {
+                "one" { "title" "SAME_VISIBLE_TITLE" }
+                "two" { "title" "SAME_VISIBLE_TITLE" }
+                "Desktop" { "title" "Desktop fixture" }
+            }
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "game_action one FIRST_ONLY" } } } }
+            } }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "game_action two SECOND_ONLY" } } } }
+            } }
+            "group" { "id" "3" "mode" "four_buttons" "inputs" {
+                "button_x" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
+            "preset" { "id" "2" "name" "Desktop" "group_source_bindings" { "3" "button_diamond active" } }
+        }"#;
+        let title = "Same name · Synthetic layout 键位 ".repeat(4);
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let cfg = ViewConfig::default();
+        let saved_cfg = cfg.clone();
+        let first = ViewSelection::default();
+        let desktop = ViewSelection { surface: ViewSurface::Desktop, group: 0 };
+        let space = Output::parse("key_press VK_20").unwrap().display_label();
+        for (declaration, kind) in [
+            (r#""controller_type" "controller_ps5""#, Some(AuthoredDevice::PlayStation)),
+            (r#""controller_type" "controller_ps4""#, Some(AuthoredDevice::PlayStation)),
+            (r#""controller_type" "controller_switch_pro""#, Some(AuthoredDevice::Nintendo)),
+            (r#""controller_type" "controller_unrecognized""#, None),
+            (r#""controller_type" "controller_ps5" "Controller_Type" "controller_switch_pro""#, None),
+            (r#""controller_type" "controller_ps4" "controller_type" "controller_ps4""#, None),
+            (r#""controller_type" { "id" "controller_ps5" }"#, None),
+            ("", None),
+        ] {
+            let source = SOURCE.replace("FAMILY_DECLARATION", declaration).replace("SAME_VISIBLE_TITLE", title.trim());
+            let original_bytes = source.as_bytes().to_vec();
+            let doc = LayoutDocument::parse(&source).unwrap();
+            let original_document = doc.write();
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    let mut snapshot = ViewLayoutSnapshot::from_resolved_snapshot(scope, "Saved fixture", &choice,
+                        Some(&doc), None, None, Some(&cfg), lang.code()).unwrap();
+                    snapshot.set_observed_device(Some("Connected Xbox Wireless Controller"));
+                    snapshot.set_pad_input(true);
+                    let snapshot_before = snapshot.clone();
+                    let selected = snapshot.displayed_document(first).unwrap();
+                    let second = snapshot.shoulder_target(first, 1);
+                    assert_eq!(selected.kind, kind);
+                    assert_eq!(snapshot.group_count(first), 2);
+                    assert_eq!(snapshot.group_count(desktop), 1);
+                    assert_eq!(selected.group(first).unwrap().title, selected.group(second).unwrap().title);
+                    assert_eq!(snapshot.shoulder_target(second, 1), first);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    for (width, scale) in [(790.0, 1.0), (635.0, 1.42), (435.0, 1.50)] {
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 20.0, 1800.0));
+                        let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        let mut focus = Focus::default();
+                        let mut stale = None;
+                        let mut current = first;
+                        let mut gamepad_group = first.group;
+                        for (view, transition, marker, cap, control) in [
+                            (first, None, "FIRST_ONLY", "B", Control::A),
+                            (second, Some((scope.group_button(true), ViewLayoutIntent::SelectGroup(1, true))),
+                                "SECOND_ONLY", "A", Control::B),
+                            (desktop, Some((scope.surface_id(ViewSurface::Desktop), ViewLayoutIntent::SelectSurface(ViewSurface::Desktop))),
+                                space.as_str(), "Y", Control::X),
+                            (second, Some((scope.surface_id(ViewSurface::Gamepad), ViewLayoutIntent::SelectSurface(ViewSurface::Gamepad))),
+                                "SECOND_ONLY", "A", Control::B),
+                            (first, Some((scope.group_button(false), ViewLayoutIntent::SelectGroup(0, false))),
+                                "FIRST_ONLY", "B", Control::A),
+                        ] {
+                            if let Some((target, expected)) = transition {
+                                let mut intent = None;
+                                let mut out = ctx.run_ui(raw(), |ui| {
+                                    focus.current = Some(target);
+                                    focus.begin(ui, None, true);
+                                    intent = draw_selected(ui, &mut focus, 10.0, 0.0, width, scale,
+                                        scope, &snapshot, &choice, current, false, true).1;
+                                });
+                                textures.finish(&mut out);
+                                assert_eq!(intent, Some(expected));
+                                current = match intent {
+                                    Some(ViewLayoutIntent::SelectSurface(surface)) => ViewSelection {
+                                        surface, group: if surface == ViewSurface::Gamepad { gamepad_group } else { 0 },
+                                    },
+                                    Some(ViewLayoutIntent::SelectGroup(group, _)) => {
+                                        gamepad_group = group;
+                                        ViewSelection { group, ..current }
+                                    }
+                                    _ => unreachable!("only the verified navigation intent can change this fixture"),
+                                };
+                            }
+                            assert_eq!(current, view);
+                            let group = selected.group(view).unwrap();
+                            assert_eq!(group.bindings.len(), 1);
+                            let binding = &group.bindings[0];
+                            assert_eq!(binding.control, Some(control));
+                            let target = DiagramFocus::id(scope, view, 5, 0, &binding.label);
+                            let mut actual = None;
+                            let mut out = ctx.run_ui(raw(), |ui| {
+                                focus.current = Some(target);
+                                focus.begin(ui, None, true);
+                                let result = draw_selected(ui, &mut focus, 10.0, 0.0, width, scale,
+                                    scope, &snapshot, &choice, view, false, true);
+                                actual = Some((result, focus.focused(), ui.clip_rect(),
+                                    stale.is_some_and(|old| focus.exists(old))));
+                            });
+                            textures.with_frame(&mut out, |_, output| {
+                                let ((height, intent), registered, clip, stale_visible) = actual.unwrap();
+                                assert!(height > 0.0 && intent.is_none(), "confirm must not edit a callout");
+                                assert!(!stale_visible, "another surface or group's focus remained active");
+                                let painted_text = |needle: &str| output.shapes.iter().any(|s| matches!(
+                                    &s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle)));
+                                for label in ["FIRST_ONLY", "SECOND_ONLY", space.as_str()] {
+                                    assert_eq!(painted_text(label), label == marker, "{view:?} leaked {label}");
+                                }
+                                let outline = output.shapes.iter().find_map(|s| match &s.shape {
+                                    egui::Shape::Path(path) if path.closed && path.points.len() == 18 =>
+                                        Some(Rect::from_points(&path.points)),
+                                    _ => None,
+                                });
+                                assert_eq!(painted_text(t!("Generic controller outline")), kind.is_some());
+                                if kind.is_none() {
+                                    assert!(outline.is_none() && registered.is_none(), "unproven type drew a diagram");
+                                    return;
+                                }
+                                let outline = outline.expect("neutral outline path was painted");
+                                let (row, place) = registered.expect("real selected binding is focusable");
+                                assert!(matches!(place, Place::Page));
+                                assert!(row.is_positive() && clip.contains_rect(row) && outline.bottom() < row.top());
+                                if view.surface == ViewSurface::Gamepad {
+                                    let title = output.shapes.iter().find_map(|s| match &s.shape {
+                                        egui::Shape::Text(t) if t.galley.text().starts_with(
+                                            if view == first { "1 / 2" } else { "2 / 2" }) =>
+                                            Some(t.visual_bounding_rect()),
+                                        _ => None,
+                                    }).expect("real wrapped group title");
+                                    assert!(title.bottom() < outline.top(), "long group title overlaps the diagram");
+                                }
+                                let badge = Rect::from_min_max(row.min, pos2(row.left() + 32.0 * scale, row.bottom()));
+                                let in_badge = |s: &egui::epaint::ClippedShape| badge.contains_rect(s.shape.visual_bounding_rect());
+                                assert!(output.shapes.iter().any(|s| in_badge(s) && matches!(&s.shape,
+                                    egui::Shape::Circle(c) if c.fill == SpPalette::HIGH_EMPHASIS)));
+                                let letter = output.shapes.iter().any(|s| in_badge(s) && matches!(
+                                    &s.shape, egui::Shape::Text(t) if t.galley.text() == cap));
+                                let ps_vector = output.shapes.iter().any(|s| in_badge(s) && match &s.shape {
+                                    egui::Shape::LineSegment { .. } => control == Control::A,
+                                    egui::Shape::Circle(c) => control == Control::B && c.stroke.width > 0.0,
+                                    egui::Shape::Rect(r) => control == Control::X && r.stroke.width > 0.0,
+                                    _ => false,
+                                });
+                                assert_eq!(letter, kind == Some(AuthoredDevice::Nintendo));
+                                assert_eq!(ps_vector, kind == Some(AuthoredDevice::PlayStation));
+                                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                                assert!(meshes.iter().any(|m| match &m.primitive {
+                                    egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v|
+                                        m.clip_rect.contains(v.pos) && badge.contains(v.pos)
+                                            && v.color == SpPalette::HIGH_EMPHASIS),
+                                    _ => false,
+                                }), "keycap path never reached a visible tessellated mesh");
+                            });
+                            stale = Some(target);
+                        }
+                        for explicit_back in [true, false] {
+                            let mut intent = None;
+                            let mut out = ctx.run_ui(raw(), |ui| {
+                                focus.current = Some(scope.back_id());
+                                focus.begin(ui, None, !explicit_back);
+                                intent = draw_selected(ui, &mut focus, 10.0, 0.0, width, scale, scope,
+                                    &snapshot, &choice, first, explicit_back, true).1;
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(intent, Some(ViewLayoutIntent::Back));
+                        }
+                    }
+                    assert_eq!(snapshot, snapshot_before);
+                });
+            }
+            assert_eq!(source.as_bytes(), original_bytes.as_slice());
+            assert_eq!(doc.write(), original_document);
+            assert_eq!(cfg, saved_cfg);
         }
     }
 
