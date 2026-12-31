@@ -446,11 +446,20 @@ struct HoldState {
 struct PadPress<T> {
     value: T,
     released: bool,
+    // Normalized sample envelope. A slide out and back between two paint
+    // passes must not look like a stationary press on its original cap.
+    trail: Option<Rect>,
 }
 
 impl<T> PadPress<T> {
     fn held(value: T) -> Self {
-        Self { value, released: false }
+        Self { value, released: false, trail: None }
+    }
+    fn observe(&mut self, finger: client::TouchpadFinger) {
+        if self.released || !trigger_click::valid_contact(finger) { return; }
+        let point = pos2(finger.x, finger.y);
+        self.trail = Some(self.trail.map_or(Rect::from_min_max(point, point),
+            |area| area.union(Rect::from_min_max(point, point))));
     }
 }
 
@@ -1363,6 +1372,7 @@ pub struct OskState {
     backspace_repeat: Option<BackspaceRepeat>,
     // Physical Backspace is independent of the painted X/cap hold. Its
     // repeat tail may only edit the domain and modifier mode of a fresh edge.
+    physical_delete: Option<bool>, // original physical Delete domain (preedit or body)
     physical_backspace: Option<(bool, bool)>, // (preedit, word)
     // A deletion pointer press already edited once: its eventual click must
     // never delete again, even after the repeat itself was retired.
@@ -1485,6 +1495,7 @@ impl Default for OskState {
             launcher_x_down: false,
             launcher_x_fresh: false,
             backspace_repeat: None,
+            physical_delete: None,
             physical_backspace: None,
             backspace_pointer_release: false,
             extended_popup: None,
@@ -1731,6 +1742,7 @@ impl OskState {
 
     fn cancel_active_preedit(&mut self) {
         self.physical_backspace = None;
+        self.physical_delete = None;
         self.reset_preedit_keys();
         if self.composing() {
             self.retire_word_focus();
@@ -2247,6 +2259,7 @@ impl OskState {
         self.candidate_undo = None;
         self.extra_spelling = None;
         self.physical_backspace = None;
+        self.physical_delete = None;
         self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
         if self.composing() {
@@ -2293,6 +2306,9 @@ impl OskState {
             return false;
         }
         let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+        // A retired write alone can still permit a local switch. An actual
+        // layout transition, however, owns every pass of this physical frame.
+        if self.layer_transition_on == Some(frame) { return false; }
         let pass = (frame.0, frame.1, ctx.cumulative_pass_nr());
         let from = self.current_language();
         let cycle = self.allowed_layout_cycle();
@@ -2308,6 +2324,7 @@ impl OskState {
         if !self.switch_layout() {
             return false;
         }
+        self.fence_layer(ctx);
         self.globe_last_frame = Some(frame);
         self.globe_switch = before.and_then(|before| {
             let to = self.current_language();
@@ -2364,13 +2381,20 @@ impl OskState {
         })
     }
 
+    fn fence_layer(&mut self, ctx: &egui::Context) {
+        self.discard_presses();
+        self.cancel_confirm();
+        self.layer_transition_on = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+    }
+
     fn compact_cap_id(&self, row: usize, col: usize) -> Id {
         let lang = self.current_language();
         if direct_layouts::matrix(lang).is_some() {
             Id::unique(("desk-osk-native-key", lang, self.native_layout_revision,
                 self.shift, self.caps, self.symbols, row, col))
         } else {
-            Id::unique(("desk-osk-key", row, col))
+            Id::unique(("desk-osk-key", self.cyrillic, self.shift, self.caps, self.symbols,
+                self.native_layout_revision, row, col))
         }
     }
 
@@ -2495,6 +2519,10 @@ impl OskState {
         if accept_clicks {
             for (index, &finger) in pads.iter().enumerate() {
                 let valid = trigger_click::valid_contact(finger);
+                if let Some((_, press)) = self.pad_clicks.iter_mut().rev().find(|(side, _)| *side == index) {
+                    press.observe(finger);
+                }
+                if let Some(press) = self.pad_holds[index].as_mut() { press.observe(finger); }
                 if !valid && (finger.down || finger.click) {
                     // A claimed but invalid contact is not a clean release.
                     // Retire only the still-held press, not already-ended taps.
@@ -3266,6 +3294,8 @@ enum PhysicalEdit {
     Candidate { slot: usize, repeat: bool, raw_space: bool },
     Backspace { word: bool, repeat: bool },
     BackspaceRelease,
+    Delete { repeat: bool },
+    DeleteRelease,
     Action(OverlayAction),
 }
 
@@ -3547,6 +3577,10 @@ fn edit_physical_with_managed_paste(
             Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
+            Event::Key { key: Key::Delete, pressed: false, .. } => {
+                edits.push(PhysicalEdit::DeleteRelease);
+                return false;
+            }
             Event::Key { key: Key::Backspace, pressed: false, .. } => {
                 edits.push(PhysicalEdit::BackspaceRelease);
                 return false;
@@ -3595,7 +3629,10 @@ fn edit_physical_with_managed_paste(
                         if !*repeat { edits.push(PhysicalEdit::UndoCandidate); }
                         return false;
                     }
-                    Key::Delete => OverlayAction::ForwardDelete,
+                    Key::Delete => {
+                        edits.push(PhysicalEdit::Delete { repeat: *repeat });
+                        return false;
+                    }
                     Key::Home => OverlayAction::Home,
                     Key::End => OverlayAction::End,
                     Key::ArrowLeft if !arrows_navigate && modifiers.is_none() => OverlayAction::CaretLeft,
@@ -3620,7 +3657,7 @@ fn edit_physical_with_managed_paste(
     // Secret/guard owners deliberately do not enter the composition path.
     // Keep their physical Enter for the owning form's existing navigation.
     // For the template draft this only owns a frame with active preedit.
-    let has_edit = edits.iter().any(|edit| !matches!(edit, PhysicalEdit::BackspaceRelease));
+    let has_edit = edits.iter().any(|edit| !matches!(edit, PhysicalEdit::BackspaceRelease | PhysicalEdit::DeleteRelease));
     let restoring_candidate = edits.iter().any(|edit| matches!(edit, PhysicalEdit::UndoCandidate));
     if composition_allowed && (copy_allowed || composing || restoring_candidate) && (has_edit || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
@@ -3632,6 +3669,16 @@ fn edit_physical_with_managed_paste(
     let mut handled = false;
     let mut edit_index = 0;
     for edit in edits {
+        let edit = match edit {
+            PhysicalEdit::DeleteRelease => { state.physical_delete = None; continue; }
+            PhysicalEdit::Delete { repeat } => {
+                let composing = state.composing();
+                if repeat && state.physical_delete != Some(composing) { continue; }
+                state.physical_delete = Some(composing);
+                PhysicalEdit::Action(OverlayAction::ForwardDelete)
+            }
+            other => other,
+        };
         if matches!(edit, PhysicalEdit::BackspaceRelease) {
             state.physical_backspace = None;
             continue;
@@ -3788,6 +3835,7 @@ fn edit_physical_with_managed_paste(
             PhysicalEdit::Backspace { word, .. } => {
                 delete_before_caret(state, text, word);
             }
+            PhysicalEdit::Delete { .. } | PhysicalEdit::DeleteRelease |
             PhysicalEdit::BackspaceRelease | PhysicalEdit::CancelChatPreedit | PhysicalEdit::UndoCandidate => continue,
             PhysicalEdit::ExtendChatSelection(action) => state.extend_chat_selection(text, action),
             PhysicalEdit::Action(OverlayAction::Cut) if !copy_allowed => {}
@@ -4231,6 +4279,11 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
     state.sync_prefs(ui.ctx());
     let steam_skin = is_steam_skin(ui.ctx());
     let osk_colors = active_osk_colors(ui.ctx(), state);
+    let stamp = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+    if ui.input(|i| !i.pointer.primary_released() && (!i.pointer.primary_down() || i.pointer.primary_pressed())) {
+        state.ignore_pointer_release = false;
+    }
+    let compact_armed = !state.ignore_pointer_release && state.layer_transition_on != Some(stamp);
     let row_w = ui.available_width();
     let gap = 6.0;
     let top_pad = 8.0;
@@ -4263,7 +4316,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
             let right = if ci + 1 == cols { panel_rect.right() } else { x + key_w };
             let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
             let label = ch.to_string();
-            if desktop_key_cap(ui, t, &osk_colors, state.compact_cap_id(ri, ci), r, &label, false, false, false, true) {
+            if desktop_key_cap(ui, t, &osk_colors, state.compact_cap_id(ri, ci), r, &label, false, false, false, true, compact_armed) {
                 play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
                 out = Some(Key::Char(ch));
             }
@@ -4295,18 +4348,20 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
         let is_modifier = *what != " ";
         let enabled = *what != "lang" || next_native != Some(state.current_language());
         if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-special", i)), r, label,
-            *accent, *active && enabled, is_modifier, enabled) {
+            *accent, *active && enabled, is_modifier, enabled, compact_armed) {
             play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
             match *what {
                 " " => out = Some(Key::Char(' ')),
                 "del" => out = Some(Key::Del),
                 "clear" => out = Some(Key::Clear),
                 "shift" => {
+                    state.fence_layer(ui.ctx());
                     state.symbols = false;
                     state.toggle_legacy_shift();
                 }
-                "sym" => state.symbols = !state.symbols,
+                "sym" => { state.fence_layer(ui.ctx()); state.symbols = !state.symbols; }
                 "lang" => {
+                    state.fence_layer(ui.ctx());
                     state.symbols = false;
                     if let Some(next) = next_native {
                         if next != state.current_language() {
@@ -4340,6 +4395,7 @@ fn desktop_key_cap(
     active: bool,
     modifier: bool,
     enabled: bool,
+    armed: bool,
 ) -> bool {
     let resp = ui.interact(r, id, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
@@ -4417,7 +4473,14 @@ fn desktop_key_cap(
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font,
             if enabled { text_color } else { text_color.gamma_multiply(0.55) });
     }
-    enabled && resp.clicked()
+    let active = armed && enabled && ui.is_visible() && ui.is_enabled()
+        && complete_cap(r, ui.clip_rect()) && !osk_pointer_scrolled(ui);
+    let primary = resp.clicked_by(egui::PointerButton::Primary);
+    let pointer = super::steam_ui::primitives::visible_selection_pointer(ui, ui.id().with(id), r,
+        ui.clip_rect(), active, primary, resp.is_pointer_button_down_on()).0;
+    // Keyboard/accessibility activation has no primary pointer capture.
+    pointer || (active && !primary && resp.clicked() && resp.has_focus()
+        && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
 }
 
 /// Paint single-line text inside `inner`, scrolling horizontally to keep `caret` visible
@@ -5410,6 +5473,7 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
     // Direct pointer candidate selection bypasses compose, including when
     // it commits only a prefix and leaves a different spelling suffix.
     state.physical_backspace = None;
+    state.physical_delete = None;
     if let Some(word) = state.pinyin.commit(index) {
         // The same slot may now show a different word for the remaining syllables.
         state.discard_presses();
@@ -5477,6 +5541,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     // A soft-key or pad action is a different edit stream. It may reopen or
     // replace the spelling without granting the old physical repeat a lease.
     state.physical_backspace = None;
+    state.physical_delete = None;
     if state.cancel_owner && matches!(action, Escape | Hide) {
         state.reset_focus();
         state.cancel_confirm();
@@ -5731,8 +5796,13 @@ fn draw_overlay_pass(
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
     state.pending_emoji_edit = None;
-    state.globe_switch = None;
+    let globe_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+    if state.globe_switch.as_ref().is_some_and(|r|
+        (r.pass.0, r.pass.1) != globe_frame || state.active_target != Some(r.target)) {
+        state.globe_switch = None;
+    }
     if !state.accepts_input(ui.ctx()) {
+        state.globe_switch = None;
         return Vec::new();
     }
     let physical_draft = state.physical_draft_frame(ui.ctx());
@@ -5948,8 +6018,7 @@ fn draw_overlay_pass(
         play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
         // Both controller modifiers change the meaning of held character
         // caps (including a held touch whose base has no alternate).
-        state.discard_presses();
-        state.cancel_confirm();
+        state.fence_layer(ui.ctx());
         if input.lt { state.toggle_legacy_shift(); }
         state.caps ^= input.l3;
     }
@@ -5963,7 +6032,10 @@ fn draw_overlay_pass(
     let block_trigger = editing || extra_page_edit
         || input.x || input.y || input.dir.is_some() || input.confirm
         || input.lt || input.l3 || input.lb || input.rb;
-    let shortcut = if input.rt && !block_trigger {
+    let shortcut = if input.lb && input.rb && state.steam_extra_page == SteamExtraPage::Keyboard {
+        state.discard_presses();
+        None
+    } else if input.rt && !block_trigger {
         Some(OverlayAction::Submit)
     } else if input.x {
         Some(OverlayAction::Backspace)
@@ -7274,6 +7346,7 @@ fn draw_panel(
         } else { &[(13, 0.117)] };
         let x0 = row(y, key_h, &w0, first_row_fixed);
         for (ci, (lo, hi)) in r0.iter().enumerate() {
+            let (lo, hi) = if steam_skin && pinyin_enabled && ci == 0 { ("·", "~") } else { (*lo, *hi) };
             let (prim, sec) = legends(lo, hi);
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
@@ -7311,7 +7384,7 @@ fn draw_panel(
         );
         for (ci, (lo, hi, _)) in r1.iter().enumerate() {
             let (lo, hi) = if steam_skin && pinyin_enabled {
-                match ci { 10 => ("「", "『"), 11 => ("」", "』"), 12 => ("、", "、"), _ => (*lo, *hi) }
+                match ci { 10 => ("「", "『"), 11 => ("」", "』"), 12 => ("、", "|"), _ => (*lo, *hi) }
             } else { (*lo, *hi) };
             let (prim, sec) = legends(lo, hi);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
@@ -7645,9 +7718,12 @@ fn draw_panel(
         pointer_down_cap = None;
         retired_hold = true;
     }
-    if state.confirm_hold.is_some_and(|h| !held_live(h.id)
-        || (matches!(h.primary, KeyOp::EmojiItem(_))
-            && (input.dir.is_some() || state.focus.current != Some(h.id)))) {
+    if state.confirm_hold.is_some_and(|h| !held_live(h.id) || input.dir.is_some()
+        || (state.focus.current != Some(h.id)
+            && (!input.confirm || matches!(h.primary, KeyOp::EmojiItem(_))))) {
+        // A fresh second A tap can arrive before a release paint; keep the
+        // ordinary character tap pair for the activation code below. A held
+        // button with direction/focus movement is not such a pair.
         state.confirm_hold = None;
         // Do not erase an unrelated current A edge when its prior hold is
         // clipped. A release with no new edge has no current authority.
@@ -7728,18 +7804,19 @@ fn draw_panel(
     // A live cursor with no highlighted cap retains the normal shortcut.
     // The late LT fallback must retire the old cap semantics just like
     // the pre-layout modifier branch; paint the new legends next frame.
-    if trigger_frame_live && deferred_triggers[0] && trigger_targets[0].is_none()
+    let trigger_targeted = trigger_targets.iter().any(Option::is_some);
+    if trigger_frame_live && deferred_triggers[0] && !trigger_targeted && !deferred_triggers[1]
         && state.steam_extra_page == SteamExtraPage::Keyboard
     {
-        state.discard_presses();
-        state.cancel_confirm();
+        state.fence_layer(ui.ctx());
         state.toggle_legacy_shift();
+        state.last_caps.clear();
+        state.last_caps.extend(caps.iter().map(|c| (c.id, c.rect)));
         play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
         state.focus.end(&[home_id], home_id);
         ui.ctx().request_repaint();
         return Vec::new();
     }
-    let trigger_targeted = trigger_targets.iter().any(Option::is_some);
     if trigger_targeted && shortcut == Some(OverlayAction::Submit) {
         shortcut = None;
     } else if trigger_frame_live && deferred_triggers[1] && trigger_targets[1].is_none()
@@ -8250,6 +8327,11 @@ fn draw_panel(
         && operations.is_empty() && shortcut.is_none()
         && state.pad_clicks.len() == 1 && state.pad_holds.iter().all(Option::is_none)
         && state.touchpads.iter().all(|finger| !finger.down && !finger.click);
+    let stayed_on_cap = |side, rect: Rect, trail: Option<Rect>| trail.is_none_or(|trail|
+        [trail.min,trail.max].iter().all(|pt| {
+            let pos = project_trackpad_pos_with_sensitivity(keys_rect,side,pt.x,pt.y,tp_sensitivity);
+            live_clip.contains(pos) && rect.contains(pos)
+        }));
     for (index, press) in state.pad_clicks.drain(..) {
         let cold_tap = !pad_frame_live && cold_completed_pad_tap && press.released;
         if (!pad_frame_live && !cold_tap) || !press.value.click {
@@ -8265,6 +8347,11 @@ fn draw_panel(
             && matches!(cap.op, KeyOp::Action(OverlayAction::Char(_)))) {
             continue;
         }
+        if !stayed_on_cap(index, cap.rect, press.trail) {
+            retired_hold = true;
+            if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+            continue;
+        }
         let held = !press.released && state.touchpads[index].click && pad_positions[index].is_some();
         if !press.released && !held {
             continue;
@@ -8275,7 +8362,12 @@ fn draw_panel(
             && let Some(prev) = state.pad_holds[index].take()
             && !prev.value.long_fired
         {
-            operations.push((prev.value.id, prev.value.primary));
+            if caps.iter().any(|c| c.id == prev.value.id && stayed_on_cap(index,c.rect,prev.trail)) {
+                operations.push((prev.value.id, prev.value.primary));
+            } else {
+                retired_hold = true;
+                if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+            }
         }
         state.focus.current = Some(cap.id);
         feedback(pad_sides[index], client::TouchpadHaptic::PressClick);
@@ -8304,9 +8396,8 @@ fn draw_panel(
     for idx in 0..2usize {
         if let Some(press) = state.pad_holds[idx].take() && pad_frame_live {
             let mut hold = press.value;
-            if !press.released && matches!(hold.primary,KeyOp::EmojiItem(_))
-                && !pad_positions[idx].is_some_and(|pos| caps.iter().any(|cap|
-                    cap.id==hold.id && cap.rect.contains(pos))) {
+            if !caps.iter().any(|cap| cap.id == hold.id && stayed_on_cap(idx, cap.rect, press.trail)
+                && (press.released || pad_positions[idx].is_some_and(|pos| cap.rect.contains(pos)))) {
                 retired_hold=true;
                 if shortcut==Some(OverlayAction::Submit){shortcut=None;}
                 continue;
@@ -8911,15 +9002,15 @@ fn draw_panel(
         return actions;
     }
     if let Some(op) = operations.iter().find_map(|&(_, op)| match op {
-        KeyOp::ToggleShift if steam_extra_pages || screen_shift_cycle => Some(op),
-        KeyOp::ToggleCaps if steam_extra_pages => Some(op),
+        KeyOp::ToggleShift | KeyOp::ToggleCaps | KeyOp::ToggleUtilityPage | KeyOp::ToggleMasterBar => Some(op),
         _ => None,
     }) {
-        state.discard_presses();
-        state.cancel_confirm();
+        state.fence_layer(ui.ctx());
         match op {
             KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
             KeyOp::ToggleCaps => state.caps = !state.caps,
+            KeyOp::ToggleUtilityPage => state.fn_keys_page = !state.fn_keys_page,
+            KeyOp::ToggleMasterBar => { state.master_bar = !state.master_bar; state.reveal_pending = true; }
             _ => unreachable!(),
         }
         ui.ctx().request_repaint();
@@ -9018,24 +9109,13 @@ fn draw_panel(
                 }
             }
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
-            KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
-            KeyOp::ToggleCaps => state.caps = !state.caps,
-            KeyOp::ToggleLang => {
-                if state.switch_layout_from_globe(ui.ctx()) {
-                    state.discard_presses();
-                    break;
-                }
-            }
+            KeyOp::ToggleShift | KeyOp::ToggleCaps | KeyOp::ToggleLang |
+            KeyOp::ToggleMasterBar | KeyOp::ToggleUtilityPage => {}
             // Page and emoji mode transitions are retired before processing edit operations.
             KeyOp::ToggleEmoji | KeyOp::SteamPage(_) => {}
             KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) | KeyOp::EmojiTint(_) | KeyOp::OwnedEmoticon(_) => {}
-            KeyOp::ToggleMasterBar => {
-                state.master_bar = !state.master_bar;
-                state.reveal_pending = true;
-            }
             KeyOp::ToggleCtrl => state.ctrl = !state.ctrl,
             KeyOp::ToggleAlt => state.alt = !state.alt,
-            KeyOp::ToggleUtilityPage => state.fn_keys_page = !state.fn_keys_page,
         }
         // The caller may change text fields immediately after applying this
         // action. Do not replay additional releases into the next field.
@@ -10309,7 +10389,7 @@ mod tests {
                     value: HoldState {
                         id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
                     },
-                    released: true,
+                    released: true, trail: None,
                 })
             });
             let mut output = None;
@@ -11645,8 +11725,8 @@ mod tests {
                     assert!(draw_desktop(ui, &mut state, &theme, "Continue").is_none());
                     let rect = |id| ctx.read_response(id).unwrap().rect;
                     for (ri, row) in state.rows().iter().enumerate() {
-                        assert_eq!(rect(Id::unique(("desk-osk-key", ri, 0usize))).left(), bounds.min);
-                        assert_eq!(rect(Id::unique(("desk-osk-key", ri, row.chars().count() - 1))).right(), bounds.max);
+                        assert_eq!(rect(state.compact_cap_id(ri, 0)).left(), bounds.min);
+                        assert_eq!(rect(state.compact_cap_id(ri, row.chars().count() - 1)).right(), bounds.max);
                     }
                     assert_eq!(rect(Id::unique(("desk-osk-special", 0usize))).left(), bounds.min);
                     assert_eq!(rect(Id::unique(("desk-osk-special", 6usize))).right(), bounds.max);
@@ -12143,6 +12223,317 @@ mod tests {
                     state.update_touchpads(Default::default(),true);
                     assert!(frame(&mut state,1.65,OskInput::default()).is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_zh_pinyin_roundtrip_row0_row1_legends_and_pipe_input() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        for (scale, pct) in [(1.0, 100), (1.42, 142), (1.5, 150)] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(true);
+            state.apply_preferences(OskPreferences { enabled_languages: vec![Zh, En],
+                current_layout: Some(Zh), scale_pct: pct, ..Default::default() });
+            state.sync_target(Id::unique("w53-legend-owner"), "");
+            let tick = |state: &mut OskState, at, events, input|
+                w41_steam_synthetic_frame(&ctx, state, scale, at, events, input);
+            let idle = OskInput::default();
+            tick(&mut state, 1.0, vec![], idle);
+            tick(&mut state, 1.2, vec![], idle);
+            let id = |r:usize,c:usize| Id::unique(("bp-osk-k",r,c));
+            let mut now = 1.4;
+            for (step, expected) in [Zh, En, Zh].into_iter().enumerate() {
+                let (actions, shapes) = tick(&mut state, now, vec![], idle);
+                assert!(actions.is_empty());
+                assert_eq!(state.current_language(), expected);
+                for (key, pair) in [(id(0,0), [if expected==Zh {"·"} else {"\u{60}"}, "~"]),
+                    (id(1,13), [if expected==Zh {"、"} else {"\\"}, "|"])] {
+                    let hit = w41_cap_rect(&state,key);
+                    for legend in pair {
+                        let count = shapes.iter().filter(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.job.text == legend
+                                && hit.contains(t.pos + t.galley.size()*0.5))).count();
+                        assert_eq!(count,1,"{legend} must be painted once on {key:?} at {scale}");
+                    }
+                }
+                if step < 2 {
+                    state.focus.current = Some(id(4,1));
+                    assert!(tick(&mut state,now+0.06,vec![],
+                        OskInput{confirm:true,..idle}).0.is_empty());
+                }
+                now += 0.2;
+            }
+            assert!(tick(&mut state,2.1,vec![], OskInput{lt:true,..idle}).0.is_empty());
+            assert!(state.shift);
+            tick(&mut state,2.2,vec![],idle);
+            let pipe = w41_cap_rect(&state,id(1,13)).center();
+            assert!(tick(&mut state,2.3,w18_osk_pointer_edge(pipe,true),idle).0.is_empty());
+            assert_eq!(tick(&mut state,2.4,w18_osk_pointer_edge(pipe,false),idle).0, [OverlayAction::Char('|')]);
+            assert!(!state.composing());
+        }
+    }
+
+    #[test]
+    fn w53_compact_mouse_slide_and_layer_releases_require_a_fresh_press() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, RuRu as Ru};
+        for lang in [En,Fr,Ru] {
+            for scale in [1.0,1.5] {
+                let ctx=egui::Context::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.0,260.0)*scale);
+                let mut state=w41_steam_fixture();
+                state.apply_preferences(OskPreferences{enabled_languages:vec![En,Fr,Ru],
+                    current_layout:Some(lang),..Default::default()});
+                let render=|s:&mut OskState, at, events, change:bool| {
+                    let mut outputs=Vec::new();
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),
+                        events,..Default::default()},|ui|{
+                        if let Some(k)=draw_desktop(ui,s,&Theme::default(),"Done"){outputs.push(k);}
+                        if change && ui.ctx().current_pass_index()==0 {
+                            // A second source can replace the visible locale/layer
+                            // while the physical primary pointer is still down.
+                            s.fence_layer(ui.ctx());
+                            s.toggle_legacy_shift();
+                            ui.ctx().request_discard("compact modifier reflow");
+                        }
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    outputs
+                };
+                render(&mut state,1.0,vec![],false);
+                render(&mut state,1.1,vec![],false);
+                let original=state.compact_cap_id(1,1);
+                let target=ctx.read_response(original).unwrap().rect.center();
+                let away=ctx.read_response(state.compact_cap_id(1,3)).unwrap().rect.center();
+                assert!(render(&mut state,1.2,w18_osk_pointer_edge(target,true),false).is_empty());
+                assert!(render(&mut state,1.3,vec![egui::Event::PointerMoved(away)],false).is_empty());
+                assert!(render(&mut state,1.4,vec![egui::Event::PointerMoved(target)],false).is_empty());
+                assert!(render(&mut state,1.5,w18_osk_pointer_edge(target,false),false).is_empty());
+                assert!(render(&mut state,1.6,w18_osk_pointer_edge(target,true),false).is_empty());
+                assert!(render(&mut state,1.7,vec![],true).is_empty());
+                assert_ne!(original,state.compact_cap_id(1,1));
+                assert!(render(&mut state,1.8,w18_osk_pointer_edge(target,false),false).is_empty());
+                let mut at=2.0;
+                for special in [0usize,1,2] {
+                    let before=state.compact_cap_id(1,1);
+                    let pos=ctx.read_response(Id::unique(("desk-osk-special",special))).unwrap().rect.center();
+                    assert!(render(&mut state,at,w18_osk_pointer_edge(pos,true),false).is_empty());
+                    assert!(render(&mut state,at+0.05,w18_osk_pointer_edge(pos,false),false).is_empty());
+                    assert_ne!(before,state.compact_cap_id(1,1), "special {special} changed identity");
+                    assert!(render(&mut state,at+0.1,vec![],false).is_empty());
+                    at+=0.2;
+                }
+                let cap=ctx.read_response(state.compact_cap_id(1,1)).unwrap().rect.center();
+                let expected=state.rows()[1].chars().nth(1).unwrap();
+                assert!(render(&mut state,3.0,w18_osk_pointer_edge(cap,true),false).is_empty());
+                assert_eq!(render(&mut state,3.1,w18_osk_pointer_edge(cap,false),false),[Key::Char(expected)]);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_pointer_held_across_shift_caps_globe_and_tools_never_types_the_new_face() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, RuRu as Ru, ZhCnPinyin as Zh};
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        for (scale,pct) in [(1.0,100),(1.5,150)] {
+            for lang in [En,Zh,Fr,Ru] {
+                // The legacy skin has the live master/Fn controls; compare it with
+                // the Steam skin's genuine cycling Shift/Globe controls.
+                for steam in [false,true] {
+                    let ctx=if steam {m5_steam_context()} else {w112_aurora_default_context()};
+                    let mut state=OskState{instant_menus:true,nav_sounds:false,..Default::default()};
+                    state.allow_pinyin(true);
+                    state.apply_preferences(OskPreferences{enabled_languages:vec![Zh,En,Fr,Ru],
+                        current_layout:Some(lang),scale_pct:pct,..Default::default()});
+                    let tick=|state:&mut OskState,at,events,input,discard:bool|{
+                        let mut ops=Vec::new();
+                        let mut passes=0usize;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),
+                            events,..Default::default()}, |ui|{
+                            ops.extend(draw_overlay(state,ui,&Theme::default(),scale,screen,at,"Done",input));
+                            passes+=1;
+                            if discard && passes==1 {ui.ctx().request_discard("layer changed");}
+                        });
+                        crate::test_textures::finish_frame(&ctx,&mut out);
+                        (ops,passes)
+                    };
+                    let idle=OskInput::default();
+                    tick(&mut state,1.0,vec![],idle,false);
+                    tick(&mut state,1.4,vec![],idle,false);
+                    let k=|r:usize,c:usize|Id::unique(("bp-osk-k",r,c));
+                    let mut targets=vec![k(3,0),k(2,0),k(4,1)];
+                    if !steam {targets.extend([k(4,0),Id::unique(("bp-osk-m",0usize,10usize))]);}
+                    let mut at=2.0;
+                    for id in targets {
+                        let cap=w41_cap_rect(&state,k(0,2)).center();
+                        assert!(tick(&mut state,at,w18_osk_pointer_edge(cap,true),idle,false).0.is_empty());
+                        assert!(state.last_caps.iter().any(|(key,_)|*key==id),"{id:?} must be live");
+                        state.focus.current=Some(id);
+                        let before=(state.shift,state.caps,state.current_language(),state.master_bar,state.fn_keys_page);
+                        let (ops,passes)=tick(&mut state,at+0.05,vec![],OskInput{confirm:true,rt:true,..idle},true);
+                        assert!(passes>=2 && ops.is_empty(),"{passes}: {ops:?}");
+                        let after=(state.shift,state.caps,state.current_language(),state.master_bar,state.fn_keys_page);
+                        assert_ne!(before,after,"the requested modifier must really have activated");
+                        assert!(tick(&mut state,at+0.1,w18_osk_pointer_edge(cap,false),idle,false).0.is_empty());
+                        tick(&mut state,at+0.2,vec![],idle,false);
+                        at+=0.4;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_delete_repeat_cannot_cross_cancelled_pinyin() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let original = "甲👩‍💻Z";
+        let mut text = original.to_owned();
+        state.sync_target(Id::unique("w53-delete-domain"), &text);
+        state.caret = 1;
+        preedit(&mut state, "shi");
+        let key = |k, pressed, repeat| Event::Key {
+            key:k, physical_key:None, pressed, repeat, modifiers:Modifiers::NONE,
+        };
+        let tick = |state: &mut OskState, text: &mut String, events, now| {
+            let mut batch = Some(events);
+            let mut changed = false;
+            let mut out = ctx.run_ui(egui::RawInput {time:Some(now), ..Default::default()}, |ui| {
+                if let Some(events)=batch.take() {
+                    ui.ctx().input_mut(|i|i.events=events);
+                    changed=edit_physical(state,text,ui.ctx(),true,false,true);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx,&mut out);
+            changed
+        };
+        assert!(!tick(&mut state,&mut text,vec![key(Key::Delete,true,false),key(Key::Delete,true,true)],1.0));
+        assert!(!state.composing());
+        assert_eq!((text.as_str(),state.caret),(original,1));
+        assert!(!tick(&mut state,&mut text,vec![key(Key::Backspace,false,false),key(Key::Delete,true,true)],1.2));
+        assert_eq!(text, original, "release of Backspace is not release of Delete");
+        assert!(tick(&mut state,&mut text,vec![key(Key::Delete,false,false), key(Key::Delete,true,false)],1.4));
+        assert_eq!((text.as_str(),state.caret),("甲Z",1));
+    }
+
+    // Derive contacts from the panel actually measured by the production overlay,
+    // not from hardcoded screenshot coordinates.
+    fn w53_pad_grid(ctx: &egui::Context, state: &OskState, scale: f32) -> Rect {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let g=SteamOskGeometry::measure(effective_steam_osk_scale(ctx,screen,scale,state),state);
+        let panel=g.panel(screen,dock_at_top(state,screen));
+        let left=panel.left()+g.scale;
+        Rect::from_min_max(pos2(left,panel.top()+g.top),
+            pos2(left+(panel.width()-4.0*g.scale).max(0.0),panel.bottom()-g.bottom))
+    }
+
+    #[test]
+    fn w53_main_shoulders_and_competing_trigger_targets() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        for (scale,pct) in [(1.0,100),(1.5,150)] {
+            for lang in [En,Zh] {
+                let ctx=m5_steam_context();
+                let mut state=w41_steam_fixture();
+                state.allow_pinyin(true);
+                state.apply_preferences(OskPreferences {enabled_languages:vec![En,Zh],current_layout:Some(lang),
+                    trigger_clicks:true, position:OskPositionMode::DockBottom, scale_pct:pct, ..Default::default()});
+                state.sync_target(Id::unique("w53-trigger-owner"),"AB");
+                let idle=OskInput::default();
+                let tick=|s:&mut OskState, time, input|w41_steam_synthetic_frame(&ctx,s,scale,time,vec![],input).0;
+                tick(&mut state,1.0,idle); tick(&mut state,1.2,idle);
+                let both=OskInput{lb:true,rb:true,..idle};
+                let caret=state.caret;
+                assert!(tick(&mut state,1.3,both).is_empty());
+                assert_eq!(state.caret,caret);
+                if lang!=Zh {continue;}
+                preedit(&mut state,"shi");
+                tick(&mut state,1.4,idle);
+                tick(&mut state,1.5,OskInput{rb:true,..idle});
+                let page=state.pinyin.page();
+                assert!(page>1);
+                assert!(tick(&mut state,1.6,both).is_empty());
+                assert_eq!(state.pinyin.page(),page);
+                let grid=w53_pad_grid(&ctx,&state,scale);
+                let gain=state.prefs.trackpad_sensitivity_factor();
+                let key=|r:usize,c:usize|Id::unique(("bp-osk-k",r,c));
+                let a=w41_cap_rect(&state,key(0,1));
+                let b=w41_cap_rect(&state,key(0,2));
+                let gap=pos2((a.right()+b.left())*0.5,a.center().y);
+                let left=w52_pad_contact_at(grid,0,gap,gain).expect("left can reach exact gap");
+                let right_id=key(1,13);
+                let right=w52_pad_contact_at(grid,1,w41_cap_rect(&state,right_id).center(),gain)
+                    .expect("right can reach punctuation");
+                state.update_touchpads([left,right],true);
+                tick(&mut state,1.7,idle);
+                assert_eq!(state.last_hovered_key,[None,Some(right_id)]);
+                let shift=state.shift;
+                let ops=tick(&mut state,1.8,OskInput{lt:true,rt:true,physical_triggers:[true;2],..idle});
+                assert!(!ops.contains(&OverlayAction::Submit));
+                assert_eq!(state.shift,shift,"off-cap left cannot preempt the right target");
+                assert_eq!(state.focus.current,Some(right_id));
+                assert!(ops.contains(&OverlayAction::Char('、')),"right target must survive: {ops:?}");
+                preedit(&mut state,"shi");
+                tick(&mut state,1.9,idle);
+                state.update_touchpads([left,Default::default()],true);
+                tick(&mut state,2.0,idle);
+                let ops=tick(&mut state,2.1,OskInput{lt:true,physical_triggers:[true,false],..idle});
+                assert!(ops.is_empty() && state.shift!=shift);
+                assert!(!state.last_caps.is_empty() && state.layer_transition_on.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_pad_slide_out_and_back_and_confirm_focus_loss_retire_ordinary_cap() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        for (scale,pct) in [(1.0,100),(1.5,150)] {
+            for lang in [En,Zh] {
+                let ctx=m5_steam_context();
+                let mut state=w41_steam_fixture();
+                state.allow_pinyin(true);
+                state.apply_preferences(OskPreferences { enabled_languages:vec![Zh,En],current_layout:Some(lang),
+                    position:OskPositionMode::DockBottom,scale_pct:pct,..Default::default()});
+                state.sync_target(Id::unique("w53-slide-owner"),"");
+                let tick=|s:&mut OskState,at,input|w41_steam_synthetic_frame(&ctx,s,scale,at,vec![],input).0;
+                let idle=OskInput::default();
+                tick(&mut state,1.0,idle); tick(&mut state,1.2,idle);
+                let key=Id::unique(("bp-osk-k",0usize,2usize));
+                let neighbor=Id::unique(("bp-osk-k",0usize,4usize));
+                let grid=w53_pad_grid(&ctx,&state,scale);
+                let gain=state.prefs.trackpad_sensitivity_factor();
+                let finger=|pos|client::TouchpadFinger {click:true,
+                    ..w52_pad_contact_at(grid,0,pos,gain).expect("left pad reaches both caps")};
+                let press=finger(w41_cap_rect(&state,key).center());
+                let away=finger(w41_cap_rect(&state,neighbor).center());
+                let up=client::TouchpadFinger::default();
+                for (i,(captured,back)) in [(true,false),(true,true),(false,true)].into_iter().enumerate() {
+                    let at=2.0+i as f64;
+                    state.update_touchpads([press,up],true);
+                    if captured {
+                        assert!(tick(&mut state,at,idle).is_empty());
+                        assert!(state.pad_holds[0].is_some());
+                    }
+                    state.update_touchpads([away,up],true);
+                    if back {state.update_touchpads([press,up],true);}
+                    state.update_touchpads([up;2],true);
+                    assert!(tick(&mut state,at+0.55,OskInput{rt:true,..idle}).is_empty());
+                    assert!(state.pad_holds[0].is_none());
+                    assert!(tick(&mut state,at+0.6,idle).is_empty());
+                }
+                state.update_touchpads([press,up],true);
+                state.update_touchpads([up;2],true);
+                assert_eq!(tick(&mut state,5.0,idle),[OverlayAction::Char('2')]);
+                state.focus.current=Some(key);
+                state.set_confirm_down(true);
+                assert!(tick(&mut state,5.1,OskInput{confirm:true,..idle}).is_empty());
+                assert!(state.confirm_hold.is_some());
+                assert!(tick(&mut state,5.2,OskInput{dir:Some(Dir::Right),rt:true,..idle}).is_empty());
+                assert!(state.confirm_hold.is_none());
+                assert!(tick(&mut state,5.8,idle).is_empty());
+                state.set_confirm_down(false);
+                assert!(tick(&mut state,5.9,idle).is_empty() && state.extended_popup.is_none());
             }
         }
     }

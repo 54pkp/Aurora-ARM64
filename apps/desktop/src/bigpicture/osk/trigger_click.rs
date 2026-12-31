@@ -100,7 +100,9 @@ impl TriggerClick {
 /// a layout/submit/navigation command with another action in that batch.
 pub(super) fn unique_targets(mut targets: [Option<(Id,KeyOp)>;2]) -> [Option<(Id,KeyOp)>;2] {
     if let [Some((left,a)), Some((right,b))] = targets {
-        if left == right { targets[1] = None; }
+        if matches!(a, KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)) { targets[1] = None; }
+        else if matches!(b, KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)) { targets[0] = None; }
+        else if left == right { targets[1] = None; }
         else if !matches!((a,b), (KeyOp::Action(OverlayAction::Char(_)), KeyOp::Action(OverlayAction::Char(_)))) {
             if matches!(a, KeyOp::Action(OverlayAction::Submit)) { targets[0] = None; }
             else { targets[1] = None; }
@@ -112,6 +114,20 @@ pub(super) fn unique_targets(mut targets: [Option<(Id,KeyOp)>;2]) -> [Option<(Id
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w53_cancel_precedes_a_character_on_either_trigger() {
+        for cancel in [OverlayAction::Hide, OverlayAction::Escape] {
+            let char_key = (Id::new("letter"), KeyOp::Action(OverlayAction::Char('a')));
+            let exit = (Id::new("exit"), KeyOp::Action(cancel));
+            for (left,right) in [(char_key,exit),(exit,char_key)] {
+                let kept = unique_targets([Some(left),Some(right)]);
+                let result: Vec<_> = kept.into_iter().flatten().collect();
+                assert_eq!(result.len(),1);
+                assert!(matches!(result[0].1,KeyOp::Action(op) if op==cancel));
+            }
+        }
+    }
+
     #[test]
     fn w50_trigger_contact_replay_and_owner_retirement_require_fresh_neutral() {
         let contact = client::TouchpadFinger { down:true, x:0.5,y:0.5,click:false };

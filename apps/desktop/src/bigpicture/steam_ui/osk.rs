@@ -327,8 +327,10 @@ pub(crate) fn paint_host_cap_with_shine(
         return;
     }
     let single = cap.label.chars().count() == 1;
-    let legend = inline_legend_gutter(rect.width(), rect.height(), s, cap.secondary_label.is_some());
-    if let Some(label) = cap.secondary_label {
+    let secondary = cap.secondary_label.filter(|label|
+        !matches!(cap.kind, SteamOskKeyKind::Character) || *label != cap.label);
+    let legend = inline_legend_gutter(rect.width(), rect.height(), s, secondary.is_some());
+    if let Some(label) = secondary {
         // Only a dual-legend character key has a shifted symbol. Auxiliary
         // captions (IME/action hints, for example) keep their own styling.
         let shifted_symbol = matches!(cap.kind, SteamOskKeyKind::Character)
