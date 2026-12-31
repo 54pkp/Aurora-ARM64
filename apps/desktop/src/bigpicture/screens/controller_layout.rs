@@ -17638,7 +17638,7 @@ mod tests {
     #[test]
     fn w53_dpad_empty_row_and_gear_leaf_share_real_unbound_readout_and_back() {
         use crate::bigpicture::{focus::Focus,system::display_ergonomics::ViewScalePreference};
-        use cfg_paint::{ConfiguratorNavTab as Tab,ControlVisualState as State};
+        use cfg_paint::{ConfiguratorIcon as Icon,ConfiguratorNavTab as Tab,ControlVisualState as State};
         use client::Output;
         fn visible_label(shape:&egui::Shape,clip:Rect,label:&str)->bool {
             match shape {

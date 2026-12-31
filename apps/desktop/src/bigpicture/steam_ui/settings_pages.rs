@@ -9936,7 +9936,8 @@ mod row_renderer {
                             let pad = steam_skin_settings::settings_field_inset(width, row_scale);
                             let inset = pad + 32.0 * row_scale;
                             let label_room = (width - inset - pad - 8.0 * row_scale).max(1.0);
-                            let title = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room,
+                            let label_ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                            let title = layout_wrapped(&q, &label, field_label_font.clone(), label_ink, label_room,
                                 settings_text_rows(steam_skin, 2));
                             let r = column.next(&mut y, field_height(title.size().y, 0.0, false), row_gap);
                             let clip = row_clip.intersect(q.clip_rect());
@@ -9955,7 +9956,7 @@ mod row_renderer {
                             }
                             steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
                             let ink = if source.is_none() { steam_skin_settings::COLOR_SETTING_SECONDARY }
-                                else if hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
+                                else if hit.focused { SpPalette::HIGH_EMPHASIS } else { label_ink };
                             let visible = r.intersect(clip);
                             if visible.is_positive() {
                                 q.with_clip_rect(visible).add(egui::Shape::galley_with_override_text_color(
