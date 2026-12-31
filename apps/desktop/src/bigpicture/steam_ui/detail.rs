@@ -1154,8 +1154,8 @@ pub(crate) fn detail_category_badges(categories: &[u32]) -> Vec<&'static str> {
 }
 
 /// Complete read-only presentation model built by `screens::build_game_detail_model`.
-/// **CRITICAL**: Contains NO `"Launch preview"` or `"Refresh launch preview"` fields —
-/// those diagnostics live exclusively in `steam_ui::game_menus` (`Properties -> Compatibility`).
+/// A verified current installed native Game Info may carry a read-only
+/// local route preview. No refresh or other launch action belongs here.
 #[derive(Clone, Debug)]
 pub(crate) struct GameDetailModel {
     pub app_id: AppId,
@@ -1179,6 +1179,8 @@ pub(crate) struct GameDetailModel {
     pub play_time: String,
     pub compat_badge: DetailCompatBadge,
     pub compat_summary: String,
+    pub install_launch_preview: Option<String>,
+    pub game_info_features: [bool; 3],
     pub achievements_unlocked: usize,
     pub achievements_total: usize,
     pub achievements: Vec<DetailAchievementItem>,
@@ -1211,11 +1213,10 @@ pub(crate) enum GameDetailAction {
     OpenGearMenu,
     ToggleFavorite,
     SelectTab(DetailTab),
-    OpenProperties,
+    OpenInfoFeature(GameInfoFeature),
     OpenCompatibilityDetails,
     OpenStorePage,
     OpenFullGameStore,
-    OpenSupport,
     OpenMedia,
     OpenStoreShot(StoreShot),
     OpenWorkshop,
@@ -1224,6 +1225,68 @@ pub(crate) enum GameDetailAction {
     OpenCommunityHub,
     OpenGuides,
     OpenDiscussions,
+}
+
+/// Game Info routes never borrow the Family/primary CTA's receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GameInfoFeature { Store, Support, Properties }
+
+impl GameInfoFeature {
+    pub(crate) const ALL: [Self;3] = [Self::Store,Self::Support,Self::Properties];
+    fn index(self) -> usize { match self { Self::Store=>0,Self::Support=>1,Self::Properties=>2 } }
+    fn focus_id(self, app: AppId) -> Id {
+        let key=match self {Self::Store=>"bp-steam-detail-info-store",
+            Self::Support=>"bp-steam-detail-info-support",Self::Properties=>"bp-steam-detail-info-properties"};
+        Id::unique((key,app))
+    }
+}
+
+pub(crate) fn game_info_feature_allowed(app:&SteamApp,id:AppId,soundtrack:bool,route:GameInfoFeature)->bool {
+    let state=&app.state;
+    if app.demo || app.exiting || id==0 || state.launch_epoch==0 || !state.online()
+        || super::super::identity::viewer(state).is_none() {return false;}
+    match route {
+        GameInfoFeature::Store | GameInfoFeature::Support => !model::art::is_shortcut_app_id(id),
+        GameInfoFeature::Properties => !soundtrack && state.has_current_catalog_license(id),
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct GameInfoRelease {
+    route:GameInfoFeature,
+    scope:Id,
+    viewport:egui::ViewportId,
+    frame:u64,
+    pass:u64,
+}
+
+fn game_info_release_id(ui:&Ui)->Id { Id::unique(("detail-game-info-release",ui.ctx().viewport_id())) }
+
+fn take_game_info_release(ui:&Ui)->Option<GameInfoRelease> {
+    let key=game_info_release_id(ui);
+    ui.ctx().data_mut(|d| { let value=d.get_temp::<GameInfoRelease>(key);d.remove::<GameInfoRelease>(key);value })
+}
+
+fn current_game_info_scope(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,route:GameInfoFeature)->Option<Id> {
+    let soundtrack=crate::builtin::is_soundtrack_app(&f.app.state,&f.app.local,id);
+    (bp.page()==Page::Game(id) && bp.steam_detail_tab==DetailTab::GameInfo
+        && detail_retry_input(bp,ui,f) && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && ui.ctx().viewport_id()==egui::ViewportId::ROOT && ui.ctx().current_pass_index()==0
+        && !ui.ctx().will_discard() && super::super::handoff::focused(ui.ctx())
+        && game_info_feature_allowed(f.app,id,soundtrack,route))
+        .then(|| detail_tab_view_key(bp,f.app,id,DetailTab::GameInfo).with((route,ui.ctx().pixels_per_point().to_bits())))
+}
+
+/// Actual dispatcher checks exactly this one-shot body ticket. No callback
+/// with a stale AppID/tab/owner/frame can substitute a hero Store receipt.
+pub(crate) fn consume_game_info_feature(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,route:GameInfoFeature)->bool {
+    let Some(receipt)=take_game_info_release(ui) else {return false;};
+    let ctx=ui.ctx();
+    receipt.route==route && receipt.viewport==ctx.viewport_id()
+        && receipt.frame==ctx.cumulative_frame_nr() && receipt.pass==ctx.cumulative_pass_nr()
+        && Some(receipt.scope)==current_game_info_scope(bp,ui,f,id,route)
 }
 
 // ---------- Pure Hero & Action Row Geometry (headlessly unit-testable) ----------
@@ -1717,6 +1780,13 @@ pub(crate) fn draw(
             || bp.steam_detail_tab != model.active_tab
             || navigation.tab_scope != Some(detail_tab_view_scope(bp, f, model)) {
             action = None;
+        }
+    }
+
+    if let Some(GameDetailAction::OpenInfoFeature(route)) = &action {
+        if !row_surface_current || current_game_info_scope(bp,ui,f,model.app_id,*route).is_none() {
+            let _=take_game_info_release(ui);
+            action=None;
         }
     }
 
@@ -3359,6 +3429,7 @@ enum DetailSecondaryAction {
     Workshop,
     Compatibility,
     Achievements,
+    GameInfoFeature(GameInfoFeature),
     Community(CommunityRoute),
     Tab { active: usize, target: usize },
 }
@@ -4232,6 +4303,7 @@ fn draw_inner_observed(
         note_family_availability_paint(ui.ctx(),paint);
     }
     let _ = take_primary_release(ui);
+    let _ = take_game_info_release(ui);
     let accepted = if fixture {
         enabled && hit.activated
     } else {
@@ -8551,6 +8623,29 @@ fn paint_game_info_summary(ui:&Ui,area:Rect,clip:Rect,model:&GameDetailModel,s:f
     (layout.height,layout.badges.is_some())
 }
 
+/// One passive local readback, separate from the official Deck seal and its
+/// Details control. Measure all text before the next section; no new target.
+fn paint_game_info_launch_preview(ui:&Ui,clip:Rect,left:f32,y:f32,width:f32,s:f32,text:&str)->f32 {
+    let p=ui.painter();
+    let pad=(14.0*s).min(width*0.10);
+    let text_width=(width-2.0*pad).max(1.0);
+    let title=detail_wrapped_galley(p,t!("Launch preview"),w::font_medium(SpTypography::FIELD_LABEL*s),
+        SpPalette::HIGH_EMPHASIS,text_width);
+    let detail=detail_wrapped_galley(p,text,w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_11,text_width);
+    let gap=6.0*s;
+    let h=2.0*pad+title.size().y+gap+detail.size().y;
+    let card=Rect::from_min_size(pos2(left,y),vec2(width,h));
+    if card.intersects(clip) {
+        let p=p.with_clip_rect(clip.intersect(ui.clip_rect()).intersect(card));
+        p.rect_filled(card,primitives::corner_radius(SpMetrics::RADIUS_SM*s),SpPalette::GREYNEUTRAL_6);
+        let origin=card.min+vec2(pad,pad);
+        let next=origin+vec2(0.0,title.size().y+gap);
+        p.galley(origin,title,SpPalette::HIGH_EMPHASIS);
+        p.galley(next,detail,SpPalette::GREYNEUTRAL_11);
+    }
+    h
+}
+
 fn draw_game_info_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -8569,6 +8664,7 @@ fn draw_game_info_tab(
     let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
+    let _ = take_game_info_release(ui);
 
     let (summary_h,summary_badges)=paint_game_info_summary(ui,area,clip,model,s);
     y+=summary_h;
@@ -8666,6 +8762,9 @@ fn draw_game_info_tab(
             action = Some(GameDetailAction::OpenCompatibilityDetails);
         }
         y += h + 14.0 * s;
+        if let Some(preview)=model.install_launch_preview.as_deref() {
+            y += paint_game_info_launch_preview(ui,clip,left,y,width,s,preview)+14.0*s;
+        }
     }
 
     // Game details, controller support (games only), and collections membership.
@@ -8727,43 +8826,35 @@ fn draw_game_info_tab(
     );
     y += header_h + header_gap;
 
-    let mut links: Vec<(Id, &'static str, GameDetailAction)> = vec![
-        (
-            Id::unique(("bp-steam-detail-info-store", model.app_id)),
-            t!("Store Page"),
-            GameDetailAction::OpenStorePage,
-        ),
-        (
-            Id::unique(("bp-steam-detail-info-support", model.app_id)),
-            t!("Support"),
-            GameDetailAction::OpenSupport,
-        ),
-    ];
-    if !model.is_soundtrack {
-        links.push((
-            Id::unique(("bp-steam-detail-info-properties", model.app_id)),
-            t!("Properties"),
-            GameDetailAction::OpenProperties,
-        ));
-    }
-
-    for (id, label, act) in links {
-        let hit = primitives::sp_row_action(
-            ui,
-            &mut bp.focus,
-            id,
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            clip,
-            label,
-            None,
-            Some(t!("Open")),
-            false,
-            s,
-        );
-        if hit.activated && action.is_none() {
-            action = Some(act);
+    for (route,label) in [(GameInfoFeature::Store,t!("Store Page")),
+        (GameInfoFeature::Support,t!("Support")),(GameInfoFeature::Properties,t!("Properties"))] {
+        if model.is_soundtrack && route==GameInfoFeature::Properties {continue;}
+        let id=route.focus_id(model.app_id);
+        let r=Rect::from_min_size(pos2(left,y),vec2(width,row_h));
+        if !model.game_info_features[route.index()] {
+            primitives::sp_row_info(&ui.painter().with_clip_rect(clip),r,label,t!("Unavailable"),s);
+            y+=row_h;
+            continue;
         }
-        y += row_h;
+        // The same native body reveal/wrap/gesture policy used by existing
+        // compatible destinations. The independent typed Feature seals the
+        // action, the current tab/visit and this row's real clip and geometry.
+        let controller=detail_secondary_controller(bp,id);
+        let navigated=bp.focus.last_dir.is_some();
+        let (rect,hit)=community_row_hit(bp,ui,id,r,clip,label,t!("Open"),s);
+        let scope=tab_scope.map(|tab|tab.with((route,ui.ctx().pixels_per_point().to_bits())));
+        if body_detail_hit(bp,ui,id,scope,DetailSecondaryAction::GameInfoFeature(route),
+            rect,clip,&hit,true,controller,navigated) && action.is_none()
+            && let Some(scope)=scope
+        {
+            let ctx=ui.ctx();
+            let receipt=GameInfoRelease{route,scope,viewport:ctx.viewport_id(),
+                frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr()};
+            let key=game_info_release_id(ui);
+            ctx.data_mut(|d|d.insert_temp(key,receipt));
+            action=Some(GameDetailAction::OpenInfoFeature(route));
+        }
+        y += rect.height();
     }
 
     (y - area.top(), action)
@@ -13560,6 +13651,8 @@ mod tests {
             play_time: "42.5 hours".into(),
             compat_badge: DetailCompatBadge::Verified,
             compat_summary: "Runs great on SteamOS".into(),
+            install_launch_preview: None,
+            game_info_features: [true;3],
             achievements_unlocked: 24,
             achievements_total: 49,
             achievements: vec![
@@ -13623,6 +13716,8 @@ mod tests {
             play_time: String::new(),
             compat_badge: DetailCompatBadge::Unknown,
             compat_summary: String::new(),
+            install_launch_preview: None,
+            game_info_features: [true,true,false],
             achievements_unlocked: 0,
             achievements_total: 0,
             achievements: Vec::new(),
@@ -15376,6 +15471,159 @@ mod tests {
         assert!(!g.observe(5, None, false, false, false, false, false, true));
         assert!(!g.observe(6, Some(binding), false, false, false, false, false, true));
         assert!(g.observe(7, Some(binding), false, false, false, false, false, true));
+    }
+
+
+    #[test]
+    fn w53_game_info_features_own_distinct_presented_route_receipts() {
+        const CHILD:&str="AURORA_M33K_FEATURES_FIXTURE";
+        const DONE:&str="M33K-FEATURES-OK";
+        if std::env::var_os(CHILD).is_none(){
+            let home=tempfile::tempdir().unwrap();
+            let thread=std::thread::current();
+            let name=thread.name().unwrap();
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact",name,"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"])
+                .env(CHILD,"1").env("AURORA_WAYLAND_PROBE","1").env("RUST_MIN_STACK","8388608");
+            for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
+                "XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"]{child.env(key,home.path());}
+            let out=child.output().unwrap();
+            assert!(out.status.success()&&String::from_utf8_lossy(&out.stdout).contains(DONE),"{out:?}");
+            return;
+        }
+
+        use super::super::super::{Frame,PictureSurface,steam_skin_switch::ActiveSkin,screens};
+        use egui::{Event,Modifiers,PointerButton};
+        let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        const APP:AppId=4_000_033;
+        let login=|state:&mut client::State,owner:u64,epoch:u64|{
+            *state=client::State::default();
+            state.apply(&client::Event::LoggedIn{steam_id:owner,account:"synthetic-feature".into()});
+            state.apply(&client::Event::Link(client::Link::Online));
+            state.apply(&client::Event::LaunchEpoch{owner,epoch});
+            state.apply(&client::Event::Apps(vec![model::OwnedApp{app_id:APP,kind:"game".into(),..Default::default()}]));
+            state.apply(&w16_detail_catalog(owner,epoch,1,None));
+            state.apply(&w16_detail_catalog(owner,epoch,1,Some(&[APP])));
+        };
+        for (route,scale,lang) in [
+            (GameInfoFeature::Store,1.0,i18n::Lang::English),
+            (GameInfoFeature::Support,1.25,i18n::Lang::SimplifiedChinese),
+            (GameInfoFeature::Properties,1.5,i18n::Lang::English)
+        ]{
+            i18n::set_language(lang);
+            let ctx=egui::Context::default();
+            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut app=crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),None);
+            assert!(app.demo);
+            app.demo=false;
+            app.registry=extensions::Registry::default();
+            let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+            app.client=client::Client::from_sender(tx);
+            login(&mut app.state,7,41);
+            assert!(app.state.has_current_catalog_license(APP));
+            let mut bp=BigPicture::default();
+            bp.active=true;bp.surface=PictureSurface::Launcher;bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open(Page::Game(APP),1.0);bp.steam_detail_tab=DetailTab::GameInfo;
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(1100.,1800.));
+            let area=Rect::from_min_size(pos2(40.,50.),vec2(820.,1.));
+            let mut model=sample_game_model(DetailTab::GameInfo);
+            model.app_id=APP;
+            model.game_info_summary=None;
+            model.collections.clear();
+            model.category_badges.clear();
+            let id=route.focus_id(APP);
+            let expected=match route {
+                GameInfoFeature::Store=>Page::StoreApp(APP),
+                GameInfoFeature::Support=>Page::Support(7,Some(APP)),
+                GameInfoFeature::Properties=>Page::GameManage(APP),
+            };
+            let mut frame=|bp:&mut BigPicture,app:&mut crate::app::SteamApp,clip:Rect,press:bool,
+                events:Vec<Event>,late_offline:bool,wrong_route:bool| {
+                let now=2.0+ctx.cumulative_frame_nr() as f64*0.1;
+                let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(now),events,..Default::default()};
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(if scale==1.25{1.42}else{1.0});
+                let mut result=(None,None,None,None);
+                let mut actions=Vec::new();
+                let mut out=ctx.run_ui(raw,|ui|{
+                    ui.set_clip_rect(clip.intersect(screen));
+                    bp.recording_fresh_a=press;
+                    bp.focus.current=Some(id);
+                    bp.focus.by_pointer=false;
+                    bp.focus.begin(ui,None,press);
+                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view:screen,pad:24.,now,
+                        x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                    model.game_info_features=GameInfoFeature::ALL.map(|r|game_info_feature_allowed(f.app,APP,false,r));
+                    let scope=(bp.steam_detail_tab==DetailTab::GameInfo).then(||detail_tab_view_scope(bp,&f,&model));
+                    let (_,action)=draw_game_info_tab(bp,ui,area,clip,&model,scale,false,scope);
+                    result.0=action.clone();
+                    result.1=ui.ctx().read_response(id).map(|r|r.rect);
+                    result.2=take_primary_release(ui);
+                    if let Some(action)=action {
+                        if late_offline {f.app.state.apply(&client::Event::Link(client::Link::Offline));}
+                        if wrong_route {
+                            let other=if route==GameInfoFeature::Store{GameInfoFeature::Support}else{GameInfoFeature::Store};
+                            screens::apply_game_detail_action(bp,ui,&mut f,APP,GameDetailAction::OpenInfoFeature(other));
+                        }
+                        screens::apply_game_detail_action(bp,ui,&mut f,APP,action.clone());
+                        result.3=Some(bp.page());
+                        screens::apply_game_detail_action(bp,ui,&mut f,APP,action);
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty());
+                assert!(commands.try_recv().is_err());
+                assert!(result.2.is_none(),"Features never mint the hero Store token");
+                if let Some(ref after)=result.3 {assert_eq!(&bp.page(),after,"ticket cannot dispatch twice");}
+                (result.0,result.1)
+            };
+            let row=frame(&mut bp,&mut app,screen,false,vec![],false,false).1.expect("fully painted feature");
+            let partial=Rect::from_min_max(pos2(screen.left(),row.center().y),screen.max);
+            assert!(frame(&mut bp,&mut app,partial,true,vec![],false,false).0.is_none());
+            assert_eq!(bp.page(),Page::Game(APP));
+            let pt=pos2(row.center().x,row.center().y+2.);
+            let touch=|pressed|vec![Event::PointerMoved(pt),
+                Event::PointerButton{pos:pt,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE},
+                Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),pos:pt,force:None,
+                    phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End}}];
+            assert!(frame(&mut bp,&mut app,partial,false,touch(true),false,false).0.is_none());
+            assert!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0.is_none());
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+            bp.steam_detail_tab=DetailTab::Activity;
+            assert!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0.is_none());
+            bp.steam_detail_tab=DetailTab::GameInfo;
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+            login(&mut app.state,8,42);
+            assert!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0.is_none());
+            assert_eq!(bp.page(),Page::Game(APP));
+            login(&mut app.state,7,43);
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+            assert_eq!(frame(&mut bp,&mut app,screen,false,touch(false),true,false).0,Some(GameDetailAction::OpenInfoFeature(route)));
+            assert_eq!(bp.page(),Page::Game(APP),"late offline invalidates real receipt");
+            assert!(frame(&mut bp,&mut app,screen,true,vec![],false,false).0.is_none());
+            login(&mut app.state,7,44);
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+            assert_eq!(frame(&mut bp,&mut app,screen,false,touch(false),false,true).0,Some(GameDetailAction::OpenInfoFeature(route)));
+            assert_eq!(bp.page(),Page::Game(APP),"another route cannot consume this receipt");
+            frame(&mut bp,&mut app,screen,false,vec![],false,false);
+            if route==GameInfoFeature::Store {
+                frame(&mut bp,&mut app,screen,false,touch(true),false,false);
+                assert_eq!(frame(&mut bp,&mut app,screen,false,touch(false),false,false).0,Some(GameDetailAction::OpenInfoFeature(route)));
+            } else {
+                assert_eq!(frame(&mut bp,&mut app,screen,true,vec![],false,false).0,Some(GameDetailAction::OpenInfoFeature(route)));
+            }
+            assert_eq!(bp.page(),expected);
+            bp.back(99.);
+            assert_eq!(bp.page(),Page::Game(APP));
+            assert_eq!(bp.focus.current,Some(id),"return to the actual independent opener");
+        }
+        println!("{DONE}");
     }
 
     #[test]
