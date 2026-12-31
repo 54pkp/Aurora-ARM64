@@ -277,9 +277,32 @@ fn rows(raw: Vec<SteamNotificationPreference>) -> Option<Vec<NotificationPrefere
     Some(rows)
 }
 
-async fn read(conn: Connection, scope: Scope) -> Result<Vec<NotificationPreference>, NotificationPreferencesError> {
+// Authenticate and serialize in the actor; the service boundary is replaceable
+// for offline tests of its actual request, first-poll and completion paths.
+trait DeliveryIo: Clone + Send + Sync + 'static {
+    fn current(&self, scope: Scope) -> bool;
+    fn get(&self, scope: Scope)
+        -> impl Future<Output = Result<Vec<NotificationPreference>, NotificationPreferencesError>> + Send;
+    fn set(&self, scope: Scope, request: CSteamNotificationSetPreferencesRequest)
+        -> impl Future<Output = Result<(), NotificationPreferencesError>> + Send;
+}
+
+impl DeliveryIo for Connection {
+    fn current(&self, scope: Scope) -> bool { scope.uses(self) }
+
+    async fn get(&self, scope: Scope) -> Result<Vec<NotificationPreference>, NotificationPreferencesError> {
+        read(self, scope).await
+    }
+
+    async fn set(&self, scope: Scope, request: CSteamNotificationSetPreferencesRequest)
+        -> Result<(), NotificationPreferencesError> {
+        write(self, scope, request).await
+    }
+}
+
+async fn read(conn: &Connection, scope: Scope) -> Result<Vec<NotificationPreference>, NotificationPreferencesError> {
     use NotificationPreferencesError::ReadUnavailable;
-    if !scope.uses(&conn) {
+    if !scope.uses(conn) {
         return Err(ReadUnavailable);
     }
     let request = CSteamNotificationGetPreferencesRequest {};
@@ -303,20 +326,10 @@ fn begin_issue(connected: bool, observing: bool, send: &AtomicBool, issued: &Ato
     Ok(())
 }
 
-async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreference>,
-    send: &AtomicBool, issued: &AtomicBool, view: &watch::Sender<NotificationPreferencesState>)
+async fn write(conn: &Connection, scope: Scope, request: CSteamNotificationSetPreferencesRequest)
     -> Result<(), NotificationPreferencesError>
 {
     use NotificationPreferencesError::WriteUnconfirmed;
-    let request = CSteamNotificationSetPreferencesRequest {
-        preferences: updated.into_iter()
-            .map(|p| SteamNotificationPreference {
-                notification_type: Some(p.notification_type),
-                notification_targets: Some(p.notification_targets),
-            })
-            .collect(),
-    };
-    begin_issue(scope.uses(&conn), !view.is_closed(), send, issued)?;
     let packet = conn.call_packet(SET, &request).await.map_err(|_| WriteUnconfirmed)?;
     if packet.header.eresult != Some(eresult::OK) || !scope.accepts_sender(&packet) || packet.body.len() > MAX_WIRE {
         return Err(WriteUnconfirmed);
@@ -372,6 +385,12 @@ pub(super) struct Gate {
     current: Option<(Arc<()>, NotificationPreferencesSnapshot)>,
     job: Option<Job>,
     write: Option<PendingWrite>,
+    // Never use a new visit as authority for the previous visit's preflight,
+    // receipt or SET. At most one mounted replacement may wait for the old GET.
+    pending_watch: Option<(Scope, watch::Sender<NotificationPreferencesState>)>,
+    // Even an ambiguous issued SET drains a separate read on its original
+    // scope. This outlives the write's reply when that reply is an error.
+    readback: bool,
     /// A push received after starting the current read supersedes that read.
     dirty: bool,
     /// A push can arrive after preflight but before the actor first polls SET.
@@ -393,6 +412,10 @@ impl Gate {
     fn retire_delivery(&mut self) {
         use NotificationPreferencesError::NotCurrent;
         self.scope = None;
+        self.readback = false;
+        if let Some((_, view)) = self.pending_watch.take() {
+            view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
+        }
         self.preview_revision = None;
         if let Some(send) = self.unsent_write.take() {
             send.store(false, Ordering::Release);
@@ -413,13 +436,16 @@ impl Gate {
         live: Option<Scope>,
         conn: &Connection,
     ) {
-        use NotificationPreferencesError::{Busy, NotCurrent, StaleSnapshot};
         let Some(intent) = request.take() else { return };
-        let intent = match intent {
-            Intent::Email(intent) => { self.email.submit(intent, live, conn); return; }
-            delivery => delivery,
-        };
-        let Some(scope) = live.filter(|scope| scope.uses(conn)) else {
+        match intent {
+            Intent::Email(intent) => self.email.submit(intent, live, conn),
+            delivery => self.submit_delivery(delivery, live, conn),
+        }
+    }
+
+    fn submit_delivery(&mut self, intent: Intent, live: Option<Scope>, conn: &impl DeliveryIo) {
+        use NotificationPreferencesError::{Busy, NotCurrent, StaleSnapshot};
+        let Some(scope) = live.filter(|scope| conn.current(*scope)) else {
             self.retire();
             reject(intent, NotCurrent);
             return;
@@ -432,13 +458,16 @@ impl Gate {
             Intent::Watch { owner, epoch, view } => {
                 if !scope.belongs(owner, epoch) || view.is_closed() {
                     view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
-                } else if self.write.is_some() {
+                } else if (self.write.is_some() || self.readback) && (self.observing()
+                    || self.pending_watch.as_ref().is_some_and(|(_, waiting)| !waiting.is_closed())) {
                     view.send_replace(NotificationPreferencesState::Unavailable(Busy));
+                } else if self.readback || self.write.as_ref().is_some_and(|w| w.issued.load(Ordering::Acquire)) {
+                    // Old visit is gone, but its issued transport call still owns
+                    // the current job. Park only this visit's GET, not a write.
+                    self.pending_watch = Some((scope, view));
                 } else {
-                    self.retire_delivery();
-                    self.scope = Some(scope);
-                    self.view = Some(view);
-                    self.start_read(scope, conn, false);
+                    // Includes a retired preflight or a SET that was never polled.
+                    self.start_watch(scope, view, conn);
                 }
             }
             Intent::Set { snapshot, edit, reply } => {
@@ -490,16 +519,16 @@ impl Gate {
     }
 
     pub(super) fn complete(&mut self, done: JobResult, live: Option<Scope>, conn: &Connection) {
+        match done {
+            JobResult::Email(next) => self.email.complete(next, live.filter(|scope| scope.uses(conn))),
+            delivery => self.complete_delivery(delivery, live, conn),
+        }
+    }
+
+    fn complete_delivery(&mut self, done: JobResult, live: Option<Scope>, conn: &impl DeliveryIo) {
         use NotificationPreferencesError::{ReadbackMismatch, WriteUnconfirmed};
-        let done = match done {
-            JobResult::Email(next) => {
-                self.email.complete(next, live.filter(|scope| scope.uses(conn)));
-                return;
-            }
-            delivery => delivery,
-        };
         self.job = None;
-        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
+        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && conn.current(*scope)) else {
             self.retire_delivery();
             return;
         };
@@ -511,38 +540,67 @@ impl Gate {
                     let send = Arc::new(AtomicBool::new(true));
                     self.unsent_write = Some(send.clone());
                     self.job = Some(Box::pin(async move {
-                        JobResult::Write(write(conn, scope, changed, &send, &issued, &view).await)
+                        let request = CSteamNotificationSetPreferencesRequest {
+                            preferences: changed.into_iter()
+                                .map(|p| SteamNotificationPreference {
+                                    notification_type: Some(p.notification_type),
+                                    notification_targets: Some(p.notification_targets),
+                                })
+                                .collect(),
+                        };
+                        let result = match begin_issue(conn.current(scope), !view.is_closed(), &send, &issued) {
+                            Ok(()) => conn.set(scope, request).await,
+                            Err(reason) => Err(reason),
+                        };
+                        JobResult::Write(result)
                     }));
                 } else if self.dirty {
                     self.refresh_if_observed(scope, conn);
                 }
             }
             JobResult::Write(result) => {
+                self.readback = self.write.as_ref().is_some_and(|w| w.issued.load(Ordering::Acquire));
                 self.complete_write(result);
                 // The SET response has no preferences. Do not echo local
                 // requested values as applied or ever resend this write.
                 self.refresh_if_observed(scope, conn);
             }
             JobResult::Read(rows) => {
+                self.readback = false;
                 if self.dirty {
                     let reason = self.write.as_ref().map_or(WriteUnconfirmed, |pending|
                         pending.retirement_error(NotificationPreferencesError::StaleSnapshot));
                     self.finish_write(Err(reason));
                     self.refresh_if_observed(scope, conn);
-                    return;
+                } else {
+                    let snapshot = self.publish(scope, rows);
+                    if let Some(pending) = self.write.as_ref() {
+                        let outcome = snapshot.ok_or(WriteUnconfirmed).and_then(|snapshot|
+                            if pending.edit.mask(&snapshot.rows) == Some(pending.expected_mask) {
+                                Ok(snapshot)
+                            } else {
+                                Err(ReadbackMismatch)
+                            });
+                        self.finish_write(outcome);
+                    }
                 }
-                let snapshot = self.publish(scope, rows);
-                if let Some(pending) = self.write.as_ref() {
-                    let outcome = snapshot.ok_or(WriteUnconfirmed).and_then(|snapshot|
-                        if pending.edit.mask(&snapshot.rows) == Some(pending.expected_mask) {
-                            Ok(snapshot)
-                        } else {
-                            Err(ReadbackMismatch)
-                        });
-                    self.finish_write(outcome);
+                if let Some((waiting_scope, view)) = self.pending_watch.take() {
+                    if waiting_scope == scope && !view.is_closed() {
+                        self.start_watch(scope, view, conn);
+                    } else {
+                        self.retire_delivery();
+                        view.send_replace(NotificationPreferencesState::Unavailable(NotificationPreferencesError::NotCurrent));
+                    }
                 }
             }
         }
+    }
+
+    fn start_watch(&mut self, scope: Scope, view: watch::Sender<NotificationPreferencesState>, conn: &impl DeliveryIo) {
+        self.retire_delivery();
+        self.scope = Some(scope);
+        self.view = Some(view);
+        self.start_read(scope, conn, false);
     }
 
     /// The authoritative preflight result determines the reply; a
@@ -672,17 +730,24 @@ impl Gate {
         }
     }
 
-    fn refresh_if_observed(&mut self, scope: Scope, conn: &Connection) {
-        if self.observing() || self.write.is_some() {
+    fn refresh_if_observed(&mut self, scope: Scope, conn: &impl DeliveryIo) {
+        if self.observing() || self.write.is_some() || self.readback {
             self.start_read(scope, conn, false);
         }
     }
 
-    fn start_read(&mut self, scope: Scope, conn: &Connection, preflight: bool) {
+    fn start_read(&mut self, scope: Scope, conn: &impl DeliveryIo, preflight: bool) {
         let conn = conn.clone();
+        let view = if self.readback { None } else { self.view.clone() };
         self.dirty = false;
         self.job = Some(Box::pin(async move {
-            let result = read(conn, scope).await;
+            // A replacement may leave after it was selected but before the
+            // read's first poll. Only the old issued write reads without a visit.
+            let result = if view.as_ref().is_some_and(|v| v.is_closed()) {
+                Err(NotificationPreferencesError::NotCurrent)
+            } else {
+                conn.get(scope).await
+            };
             if preflight { JobResult::Preflight(result) } else { JobResult::Read(result) }
         }));
     }
@@ -731,6 +796,239 @@ impl Drop for Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests replace only the Steam transport. They enter the production
+    // Watch/Set dispatcher, poll the real issue boundary and feed its actual
+    // completion handler. No sockets, timeouts, accounts or timer races.
+    mod reentry {
+        use super::*;
+        use futures_util::FutureExt;
+        use tokio::sync::mpsc;
+
+        type Error = NotificationPreferencesError;
+        type Rows = Result<Vec<NotificationPreference>, Error>;
+        type View = watch::Receiver<NotificationPreferencesState>;
+        enum Rpc {
+            Get(oneshot::Sender<Rows>),
+            Set(Vec<NotificationPreference>, oneshot::Sender<Result<(), Error>>),
+        }
+
+        #[derive(Clone)]
+        struct Wire { scope: Scope, tx: mpsc::UnboundedSender<Rpc> }
+
+        impl DeliveryIo for Wire {
+            fn current(&self, scope: Scope) -> bool { self.scope == scope }
+
+            async fn get(&self, scope: Scope) -> Rows {
+                assert!(self.current(scope));
+                let (tx, rx) = oneshot::channel();
+                assert!(self.tx.send(Rpc::Get(tx)).is_ok());
+                rx.await.expect("scripted GET")
+            }
+
+            async fn set(&self, scope: Scope, request: CSteamNotificationSetPreferencesRequest) -> Result<(), Error> {
+                assert!(self.current(scope));
+                let changed = rows(request.preferences).expect("actual serialized preference fields");
+                let (tx, rx) = oneshot::channel();
+                assert!(self.tx.send(Rpc::Set(changed, tx)).is_ok());
+                rx.await.expect("scripted SET")
+            }
+        }
+
+        fn table(mask: u32) -> Vec<NotificationPreference> {
+            rows(vec![wire(Some(2), Some(mask)), wire(Some(6), Some(0x4000_0000))]).unwrap()
+        }
+
+        struct Harness {
+            gate: Gate, wire: Wire, peer: mpsc::UnboundedReceiver<Rpc>,
+            trace: Vec<&'static str>,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                let (tx, peer) = mpsc::unbounded_channel();
+                Self { gate: Gate::default(), wire: Wire { scope: Scope::new(7, 4, 2, true).unwrap(), tx },
+                    peer, trace: Vec::new() }
+            }
+            fn submit(&mut self, request: NotificationPreferencesRequest) {
+                self.gate.submit_delivery(request.take().unwrap(), Some(self.wire.scope), &self.wire);
+            }
+            fn watch(&mut self) -> View {
+                let (req, view) = NotificationPreferencesRequest::watch(self.wire.scope.owner, self.wire.scope.epoch).unwrap();
+                self.submit(req);
+                view
+            }
+            fn rpc(&mut self) -> Rpc {
+                assert!(tokio::task::unconstrained(self.gate.next()).now_or_never().is_none());
+                let call = self.peer.try_recv().expect("one service call was actually issued");
+                self.trace.push(match &call { Rpc::Get(_) => GET, Rpc::Set(..) => SET });
+                call
+            }
+            fn get(&mut self) -> oneshot::Sender<Rows> {
+                let Rpc::Get(tx) = self.rpc() else { panic!("unexpected SET/replay") };
+                tx
+            }
+            fn set(&mut self) -> oneshot::Sender<Result<(), Error>> {
+                let Rpc::Set(changed, tx) = self.rpc() else { panic!("missing SET") };
+                assert_eq!(changed, table(9), "the other row and opaque bits must not be changed");
+                tx
+            }
+            fn finish(&mut self) {
+                let done = tokio::task::unconstrained(self.gate.next()).now_or_never().expect("completed service call");
+                self.gate.complete_delivery(done, Some(self.wire.scope), &self.wire);
+            }
+            fn read(&mut self, result: Rows) {
+                self.get().send(result).unwrap();
+                self.finish();
+            }
+            fn edit(&mut self) -> (View, NotificationPreferencesSnapshot, oneshot::Receiver<NotificationPreferenceResult>) {
+                let view = self.watch();
+                self.read(Ok(table(1)));
+                let NotificationPreferencesState::Ready(old) = view.borrow().clone() else { panic!("initial table") };
+                let (req, reply) = NotificationPreferencesRequest::set(&old, 2, 8, true).unwrap();
+                self.submit(req);
+                assert!(!old.is_current(7, 4));
+                (view, old, reply)
+            }
+            fn idle(&mut self) {
+                assert!(self.gate.job.is_none() && self.gate.write.is_none() && !self.gate.readback);
+                assert!(tokio::task::unconstrained(self.gate.next()).now_or_never().is_none());
+                assert!(matches!(self.peer.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            }
+        }
+
+        fn loading(view: &View) {
+            assert!(matches!(&*view.borrow(), NotificationPreferencesState::Loading));
+        }
+
+        #[tokio::test]
+        async fn w53_delivery_reentry_waits_for_issued_write_drain_then_reads_fresh() {
+            use NotificationPreferencesState::{Ready, Unavailable};
+            for enter_during_get in [false, true] {
+                for (set_result, old_get, old_error) in [
+                    (Ok(()), Ok(table(9)), None),
+                    (Ok(()), Ok(table(1)), Some(Error::ReadbackMismatch)),
+                    (Ok(()), Err(Error::ReadUnavailable), Some(Error::WriteUnconfirmed)),
+                    (Err(Error::WriteUnconfirmed), Ok(table(9)), Some(Error::WriteUnconfirmed)),
+                ] {
+                    let mut h = Harness::new();
+                    let (old_view, old_snapshot, mut old_reply) = h.edit();
+                    h.read(Ok(table(1))); // actual SET preflight
+                    let mut issued = Some(h.set());
+                    assert!(matches!(&*h.watch().borrow(), Unavailable(Error::Busy))); // old visit still live
+                    let mut drain = if enter_during_get {
+                        issued.take().unwrap().send(set_result).unwrap();
+                        h.finish();
+                        Some(h.get()) // old independent GET started but has not returned
+                    } else { None };
+                    drop(old_view); // B, then immediate same-scope re-entry
+                    let view = h.watch();
+                    loading(&view);
+                    assert!(matches!(&*h.watch().borrow(), Unavailable(Error::Busy))); // one pending slot only
+                    if let Some(tx) = issued {
+                        tx.send(set_result).unwrap();
+                        h.finish();
+                        drain = Some(h.get());
+                    }
+                    loading(&view);
+                    drain.unwrap().send(old_get).unwrap();
+                    h.finish();
+                    loading(&view); // old result, including errors, never becomes the new visit's state
+                    match (old_reply.try_recv().unwrap(), old_error) {
+                        (Ok(snapshot), None) => assert!(!snapshot.is_current(7, 4)),
+                        (Err(actual), Some(expected)) => assert_eq!(actual, expected),
+                        outcome => panic!("wrong old receipt: {outcome:?}"),
+                    }
+                    h.read(Ok(table(3))); // distinct new GET and fresh authority
+                    let Ready(fresh) = view.borrow().clone() else { panic!("re-entry never became editable") };
+                    assert_eq!(fresh.preferences(), &table(3)[..]);
+                    assert!(fresh.is_current(7, 4) && !old_snapshot.is_current(7, 4));
+                    assert!(NotificationPreferencesRequest::set(&fresh, 2, 8, true).is_some());
+                    assert!(NotificationPreferencesRequest::set(&fresh, 2, 1, false).is_none(), "Feed is linked to Mobile");
+                    assert_eq!(h.trace, [GET, GET, SET, GET, GET]);
+                    h.idle();
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn w53_delivery_reentry_revokes_unissued_and_dropped_visits() {
+            // B during a preflight GET, or after preflight but before polling SET.
+            for after_preflight in [false, true] {
+                let mut h = Harness::new();
+                let (old, _, mut reply) = h.edit();
+                let before = if after_preflight { h.read(Ok(table(1))); None } else { Some(h.get()) };
+                drop(old);
+                let fresh = h.watch();
+                if let Some(tx) = before { assert!(tx.send(Ok(table(1))).is_err()); }
+                assert!(matches!(reply.try_recv(), Ok(Err(Error::NotCurrent))));
+                h.read(Ok(table(3)));
+                assert!(matches!(&*fresh.borrow(), NotificationPreferencesState::Ready(s) if s.is_current(7,4)));
+                assert_eq!(h.trace, [GET, GET, GET]);
+                h.idle();
+            }
+
+            // Leave again both before selection and after selection/before first poll.
+            for after_selection in [false, true] {
+                let mut h = Harness::new();
+                let (old, _, _reply) = h.edit();
+                h.read(Ok(table(1)));
+                let issued = h.set();
+                drop(old);
+                let mut waiting = Some(h.watch());
+                if !after_selection { drop(waiting.take()); }
+                issued.send(Ok(())).unwrap(); h.finish();
+                h.read(Ok(table(9))); // always drain only the issued edit's GET
+                if after_selection {
+                    drop(waiting.take());
+                    h.finish(); // closed first-poll guard, no new service GET
+                }
+                assert_eq!(h.trace, [GET, GET, SET, GET]);
+                h.idle();
+            }
+        }
+
+        #[tokio::test]
+        async fn w53_delivery_reentry_wait_is_scoped_and_replaceable_only_after_leave() {
+            for field in 0..5 {
+                let mut h = Harness::new();
+                let (old, _, mut reply) = h.edit();
+                h.read(Ok(table(1)));
+                let issued = h.set();
+                drop(old);
+                let waiting = h.watch();
+                if field == 3 {
+                    drop(waiting);
+                    let latest = h.watch();
+                    issued.send(Ok(())).unwrap(); h.finish();
+                    h.read(Ok(table(9)));
+                    loading(&latest);
+                    h.read(Ok(table(3)));
+                    assert!(matches!(&*latest.borrow(), NotificationPreferencesState::Ready(s) if s.is_current(7,4)));
+                    assert_eq!(h.trace, [GET, GET, SET, GET, GET]);
+                } else if field == 4 {
+                    h.gate.retire(); // explicit cancellation during the issued flight
+                    assert!(issued.send(Ok(())).is_err());
+                    assert!(matches!(&*waiting.borrow(), NotificationPreferencesState::Unavailable(Error::NotCurrent)));
+                    assert!(matches!(reply.try_recv(), Ok(Err(Error::WriteUnconfirmed))));
+                    assert_eq!(h.trace, [GET, GET, SET]);
+                } else {
+                    let original = h.wire.scope;
+                    h.wire.scope = match field {
+                        0 => Scope { owner: 8, ..original },
+                        1 => Scope { epoch: 5, ..original },
+                        _ => Scope { transport: 3, ..original },
+                    };
+                    issued.send(Ok(())).unwrap();
+                    h.finish(); // late completion on changed authority cannot schedule any old GET
+                    assert!(matches!(&*waiting.borrow(), NotificationPreferencesState::Unavailable(Error::NotCurrent)));
+                    assert!(matches!(reply.try_recv(), Ok(Err(Error::WriteUnconfirmed))));
+                    assert_eq!(h.trace, [GET, GET, SET]);
+                }
+                h.idle();
+            }
+        }
+    }
 
     #[test]
     fn w52_email_envelope_one_use_is_separate_from_delivery() {
