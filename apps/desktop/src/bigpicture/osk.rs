@@ -4770,7 +4770,7 @@ impl SteamOskGeometry {
                 candidate_ink: candidate, candidate_hit, scale: k };
         }
         let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
-        let composing = state.pinyin_enabled && !state.pinyin.is_empty();
+        let composing = state.pinyin_enabled && !state.pinyin.is_empty() && !state.emoji_mode;
         let candidate_ink = if composing { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
         let candidate_hit = if composing { key } else { 0.0 };
         // Buy 16 additional hit points out of the ordinary 19 points of
@@ -4916,7 +4916,8 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
         (44.0 * eff_s).max(36.0 * scale_mul),
         (80.0 * eff_s).max(56.0 * scale_mul),
     );
-    let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
+    let extra_rows = usize::from(state.master_bar)
+        + usize::from(state.pinyin_enabled && !state.emoji_mode);
     let master_h = if extra_rows > 0 {
         (key_h * 0.78).clamp(
             paint::MIN_HIT_TARGET_PX,
@@ -5498,6 +5499,16 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
             Escape | Hide => { state.cancel_preedit(); out.push(action); }
             _ => out.push(action),
         }
+        return;
+    }
+    // Non-default/legacy emoji mode never enters Pinyin composition or keeps
+    // active preedit alongside the 4x8 emoji grid.
+    if state.emoji_mode {
+        match action {
+            Escape | Hide => state.cancel_preedit(),
+            _ => state.cancel_active_preedit(),
+        }
+        out.push(action);
         return;
     }
     // Finish or edit a pending composition before interpreting shortcuts.
@@ -6521,6 +6532,20 @@ fn m25a_preview_backspace_erases_a_whole_sample_character_after_preedit() {
     assert_eq!(local.sample(), "Ae");
 }
 
+fn osk_popup_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Tooltip, Id::unique("bp-osk-popup"))
+}
+
+fn osk_popup_painter(ui: &Ui, fallback: &Painter, clip: Rect) -> Painter {
+    if ui.is_visible() && !ui.is_sizing_pass() {
+        let mut painter = ui.ctx().layer_painter(osk_popup_layer()).with_clip_rect(clip);
+        painter.set_opacity(ui.opacity());
+        painter
+    } else {
+        fallback.with_clip_rect(clip)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
     state: &mut OskState,
@@ -6572,10 +6597,11 @@ fn draw_panel(
     let default_steam = steam_skin && !custom_palette;
     let steam_extra_pages = state.steam_extra_pages(ui.ctx())
         || (state.preview_only && state.steam_extra_page == SteamExtraPage::Emoji);
+    let emoji_mode = state.emoji_mode && !steam_extra_pages;
     let calibrated_shell_layout = steam_skin.then(|| {
         let mode = if steam_extra_pages && state.steam_extra_page == SteamExtraPage::Emoji {
             SteamOskPanelMode::Emoji
-        } else if state.pinyin_enabled && !state.pinyin.is_empty() {
+        } else if !emoji_mode && state.pinyin_enabled && !state.pinyin.is_empty() {
             SteamOskPanelMode::WithCandidateBar
         } else {
             SteamOskPanelMode::Standard
@@ -6723,7 +6749,7 @@ fn draw_panel(
     let mut steam_candidate_paint = None;
     // AuroraDefault keeps its stable hint row. Steam opens the strip only for real preedit
     // and paints it via the calibrated `osk_extra_paint` candidate bar painter.
-    if state.pinyin_enabled && steam_metrics.is_none_or(|g| g.candidate_hit > 0.0) {
+    if !emoji_mode && state.pinyin_enabled && steam_metrics.is_none_or(|g| g.candidate_hit > 0.0) {
         if let Some(g) = steam_metrics {
             let hit_h = g.candidate_hit;
             let full_band = Rect::from_min_size(pos2(grid_left, y), vec2(grid_w, hit_h));
@@ -6886,12 +6912,11 @@ fn draw_panel(
     let extra_page = state.steam_extra_page;
     let in_steam_extra = extra_page != SteamExtraPage::Keyboard;
     let extra_spelling_parked = state.extra_spelling.is_some();
-    let emoji_mode = state.emoji_mode && !steam_extra_pages;
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
     let cancel_owner = state.cancel_owner;
     let back_to_keyboard = in_steam_extra && !state.game_layer_back_cancels();
-    let composing = pinyin_enabled && !state.pinyin.is_empty();
+    let composing = !emoji_mode && pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing {
         None
     } else if state.pinyin.candidates().is_empty() {
@@ -7528,7 +7553,7 @@ fn draw_panel(
 
     // Reconcile a shorter page before drawing focus, not after the visible
     // rail has already been painted without its highlighted live target.
-    let count = state.pinyin.candidates().len();
+    let count = if emoji_mode { 0 } else { state.pinyin.candidates().len() };
     let candidate = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
     let candidate_fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
         Some(candidate(2))
@@ -8158,6 +8183,7 @@ fn draw_panel(
                     && !matches!(
                         op,
                         KeyOp::ToggleLang
+                            | KeyOp::ToggleEmoji
                             | KeyOp::SteamPage(_)
                             | KeyOp::Action(OverlayAction::Hide | OverlayAction::Escape)
                     )
@@ -8479,21 +8505,24 @@ fn draw_panel(
                 ..osk_colors
             }
         };
+        let clip = p.clip_rect().intersect(screen);
         let (popup_rect, pill_rects) = if let Some(metrics) = steam_metrics {
             // Use the visible key's current rect after a preference/viewport
             // change, not the position remembered when its hold started.
             if let Some(cap) = caps.iter().find(|cap| cap.id == popup.anchor_id
                 && complete_cap(cap.rect, panel_ui.clip_rect())) {
+                let popup_p = osk_popup_painter(ui, &p, clip);
                 steam_osk::paint_extended_row(
-                    &p, screen, cap.rect, popup.variants, popup.selected, metrics.scale,
+                    &popup_p, screen, cap.rect, popup.variants, popup.selected, metrics.scale,
                     cap.rect.top() == first_key_row_y, &popup_colors,
                 )
             } else {
                 (Rect::NOTHING, Vec::new())
             }
         } else {
+            let popup_p = osk_popup_painter(ui, &p, clip);
             steam_skin_osk::paint_extended_keys_popup(
-                &p,
+                &popup_p,
                 screen,
                 popup.anchor_rect,
                 popup.variants,
@@ -8503,7 +8532,6 @@ fn draw_panel(
                 t!("Hold A for accented characters"),
             )
         };
-        let clip = p.clip_rect().intersect(screen);
         if ui.is_visible() && !state.preview_only && !pill_rects.is_empty() {
             let visible_popup = popup_rect.intersect(clip);
             if visible_popup.is_positive() {
@@ -8631,10 +8659,17 @@ fn draw_panel(
                 tint.step(dir,layout.columns);
                 ui.ctx().request_repaint();
             }
-            steam_osk::paint_emoji_tint_popup(&p,&layout,tint.selected,s);
+            let tint_p = osk_popup_painter(ui, &p, clip);
+            steam_osk::paint_emoji_tint_popup(&tint_p,&layout,tint.selected,s);
             for (item,pill) in tint.variants.iter().zip(&layout.pills) {
                 let ink=if layout.pills.get(tint.selected)==Some(pill) {Color32::from_rgb(0x0e,0x14,0x1b)}else{Color32::WHITE};
-                steam_osk::paint_emoji_label(&p,pill.shrink2(vec2(3.0*s,5.0*s)),item.0,item.1,s,ink);
+                steam_osk::paint_emoji_label(&tint_p,pill.shrink2(vec2(3.0*s,5.0*s)),item.0,item.1,s,ink);
+            }
+            if !state.preview_only {
+                let visible_tint = layout.panel.intersect(clip);
+                if visible_tint.is_positive() {
+                    reserve_keyboard_rect(ui.ctx(), visible_tint);
+                }
             }
             let conflict=input.lt || input.rt || input.x || input.y || input.lb || input.rb || input.l3;
             let selected=layout.pills.get(tint.selected).copied();
@@ -8764,6 +8799,19 @@ fn draw_panel(
         // the old input batch and restores only on an explicit return.
         state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
         state.set_steam_extra_page(page);
+        ui.ctx().request_repaint();
+        return actions;
+    }
+    if operations.iter().any(|(_, op)| matches!(op, KeyOp::ToggleEmoji)) {
+        // Non-default/legacy emoji transitions retire preedit, old presses,
+        // and same-frame shortcuts (RT/Y/X/LB/RB) before editing operations.
+        state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
+        state.emoji_mode = !state.emoji_mode;
+        state.retire_activity_ime();
+        state.cancel_preedit();
+        state.discard_presses();
+        state.cancel_confirm();
+        state.reanchor_layout_navigation(None);
         ui.ctx().request_repaint();
         return actions;
     }
@@ -8978,14 +9026,8 @@ fn draw_panel(
                     break;
                 }
             }
-            KeyOp::ToggleEmoji => {
-                state.emoji_mode = !state.emoji_mode;
-                state.retire_activity_ime();
-                state.cancel_preedit();
-                state.focus.current = None;
-            }
-            // Steam page actions are retired before processing edit operations.
-            KeyOp::SteamPage(_) => {}
+            // Page and emoji mode transitions are retired before processing edit operations.
+            KeyOp::ToggleEmoji | KeyOp::SteamPage(_) => {}
             KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) | KeyOp::EmojiTint(_) | KeyOp::OwnedEmoticon(_) => {}
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
@@ -19128,6 +19170,305 @@ mod w53_m29s_osk_language_anchored_tests {
                     assert_eq!(after_dismiss, Some(panel_rect));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod w53_m30zd_keyboard_layers_tests {
+    use super::*;
+    use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
+    use super::tests::{m5_steam_context, preedit, w18_osk_pointer_edge, w41_cap_rect, w41_steam_fixture};
+
+    #[test]
+    fn w53_non_default_theme_emoji_toggle_fences_rt_and_blocks_mixed_candidate_bar() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let emoji_btn_id = SteamExtraPage::Emoji.entry_id();
+        let key_q = Id::unique(("bp-osk-k", 1usize, 1usize));
+        let first_emoji = Id::unique(("bp-osk-emoji", 0usize, 0usize));
+        let mut now = 1.0_f64;
+
+        let mut step = |state: &mut OskState, scale: f32, events: Vec<egui::Event>, input: OskInput, discard_once: bool| {
+            now += 0.1;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut passes = 0usize;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                let frame_actions = draw_overlay(state, ui, &theme, scale, screen, now, "Done", input);
+                if passes == 0 {
+                    actions = frame_actions;
+                    if discard_once {
+                        ui.ctx().request_discard("w53 emoji toggle replay check");
+                    }
+                } else {
+                    assert!(
+                        frame_actions.is_empty(),
+                        "replayed pass after ToggleEmoji must stay inert: {frame_actions:?}"
+                    );
+                }
+                passes += 1;
+            });
+            textures.finish(&mut out);
+            (actions, out, passes)
+        };
+
+        for (case_idx, (skin, preset)) in [
+            (ActiveSkin::SteamGameMode, OskThemePreset::NightShift),
+            (ActiveSkin::AuroraDefault, OskThemePreset::default()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for scale in [1.0_f32, 1.5_f32] {
+                publish_active_skin(&ctx, skin);
+                let prefs = OskPreferences {
+                    theme: preset,
+                    position: OskPositionMode::DockBottom,
+                    overlay_position: Some(OskPositionMode::DockBottom),
+                    scale_pct: 100,
+                    current_layout: Some(Zh),
+                    enabled_languages: vec![Zh, En],
+                    ..Default::default()
+                };
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+
+                let mut state = w41_steam_fixture();
+                state.allow_pinyin(true);
+                state.apply_preferences(prefs);
+                state.sync_target(
+                    Id::unique(("w53-emoji-pinyin-iso", case_idx, scale.to_bits())),
+                    "",
+                );
+                assert!(!state.steam_extra_layout(&ctx));
+                assert!(state.pinyin_enabled && !state.emoji_mode);
+
+                // Warm up live layout.
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
+
+                // Part 1: Compose Pinyin, hold a pointer on 'q', then toggle Emoji with same-frame A+RT
+                // and a same-frame egui re-pass. RT must not submit, old holds/releases must be fenced.
+                preedit(&mut state, "ni");
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
+                assert!(state.last_caps.iter().any(|&(id, _)| id == Id::unique(("bp-osk-pinyin", 2usize))));
+                let q_pos = w41_cap_rect(&state, key_q).center();
+                assert!(step(&mut state, scale, w18_osk_pointer_edge(q_pos, true), OskInput::default(), false).0.is_empty());
+                assert!(state.pointer_hold.is_some());
+
+                state.focus.current = Some(emoji_btn_id);
+                let (toggle_actions, _, passes) = step(
+                    &mut state,
+                    scale,
+                    vec![],
+                    OskInput { confirm: true, rt: true, ..Default::default() },
+                    true,
+                );
+                assert!(passes >= 2, "re-pass must execute to prove layer_transition_on fence");
+                assert!(toggle_actions.is_empty(), "same-frame RT+Emoji must not submit: {toggle_actions:?}");
+                assert!(state.emoji_mode && !state.composing() && state.pinyin.is_empty());
+                assert!(state.last_caps.is_empty(), "ToggleEmoji must reanchor navigation");
+                assert!(state.pointer_hold.is_none() && state.confirm_hold.is_none() && !state.confirm_down);
+                assert!(state.ignore_pointer_release, "ToggleEmoji must arm stale release fence");
+                assert!(state.layer_transition_on.is_some());
+
+                // Releasing the old held pointer over the newly opened 4x8 emoji grid must not click a cell.
+                let (stale_actions, _, _) =
+                    step(&mut state, scale, w18_osk_pointer_edge(q_pos, false), OskInput::default(), false);
+                assert!(stale_actions.is_empty(), "stale release after ToggleEmoji must not emit: {stale_actions:?}");
+                assert!(!state.ignore_pointer_release);
+
+                // Part 2: In emoji_mode with pinyin_enabled, compose() must not enter Pinyin preedit,
+                // and draw_panel/geometry must never mix candidate bar with the 4x8 EMOJI_GRID.
+                let mut composed = Vec::new();
+                compose(&mut state, OverlayAction::Char('n'), &mut composed);
+                compose(&mut state, OverlayAction::Char('i'), &mut composed);
+                assert_eq!(composed, [OverlayAction::Char('n'), OverlayAction::Char('i')]);
+                assert!(!state.composing() && state.pinyin.is_empty());
+
+                // Even if preedit were forced directly, emoji_mode isolates candidate bar geometry and paint.
+                state.pinyin.push('n');
+                state.pinyin.push('i');
+                assert_eq!(SteamOskGeometry::measure(scale, &state).candidate_hit, 0.0);
+                let (iso_actions, emoji_out, _) = step(&mut state, scale, vec![], OskInput::default(), false);
+                assert!(iso_actions.is_empty());
+                assert!(
+                    state.last_caps.iter().any(|&(id, _)| id == first_emoji),
+                    "4x8 emoji grid must remain painted in emoji_mode"
+                );
+                assert!(
+                    !(1usize..=7).any(|slot| state.last_caps.iter().any(|&(id, _)| id == Id::unique(("bp-osk-pinyin", slot)))),
+                    "candidate bar caps must not register in emoji_mode"
+                );
+                assert!(
+                    emoji_out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.job.text == ":)")),
+                    "emoji grid face must paint in emoji_mode"
+                );
+                assert!(
+                    !emoji_out.shapes.iter().any(|s| matches!(
+                        &s.shape,
+                        egui::Shape::Text(text)
+                            if text.galley.job.text == "你"
+                                || text.galley.job.text.starts_with("ni")
+                                || text.galley.job.text.contains("v = ü")
+                    )),
+                    "candidate bar must never mix with the 4x8 emoji grid"
+                );
+                composed.clear();
+                compose(&mut state, OverlayAction::Char('a'), &mut composed);
+                assert_eq!(composed, [OverlayAction::Char('a')]);
+                assert!(!state.composing() && state.pinyin.is_empty());
+
+                // Part 3: Exit emoji_mode, re-enter Pinyin composition, and test pointer-release
+                // smiley tap + simultaneous RT (where draw_overlay_pass shortcut == Submit is live).
+                state.focus.current = Some(emoji_btn_id);
+                let (exit_actions, _, _) = step(
+                    &mut state,
+                    scale,
+                    vec![],
+                    OskInput { confirm: true, rt: true, ..Default::default() },
+                    true,
+                );
+                assert!(exit_actions.is_empty() && !state.emoji_mode);
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
+
+                preedit(&mut state, "ni");
+                assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
+                assert!(!state.ignore_pointer_release);
+                let emoji_pos = w41_cap_rect(&state, emoji_btn_id).center();
+                assert!(step(&mut state, scale, w18_osk_pointer_edge(emoji_pos, true), OskInput::default(), false).0.is_empty());
+                assert!(state.composing() && !state.emoji_mode);
+
+                let (ptr_rt_actions, _, ptr_passes) = step(
+                    &mut state,
+                    scale,
+                    w18_osk_pointer_edge(emoji_pos, false),
+                    OskInput { rt: true, ..Default::default() },
+                    true,
+                );
+                assert!(ptr_passes >= 2);
+                assert!(ptr_rt_actions.is_empty(), "pointer ToggleEmoji + RT must not commit candidate: {ptr_rt_actions:?}");
+                assert!(state.emoji_mode && !state.composing() && state.pinyin.is_empty());
+                assert!(state.last_caps.is_empty());
+                assert!(state.layer_transition_on.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_emoji_tint_popup_layers_above_foreground_dialog_and_clears_on_close() {
+        let plain = EMOJI_FACES.iter().copied().find(|item| item.0 == "\u{1f44b}").unwrap();
+        let ctx = m5_steam_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let cover_fill = Color32::from_rgb(0x1b, 0x22, 0x2c);
+        let mut now = 1.0_f64;
+
+        let mut run = |state: &mut OskState, scale: f32, dt: f64, input: OskInput, cover: Option<Rect>| {
+            now += dt;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut pending = Some(input);
+            let mut actions = Vec::new();
+            let mut reserved = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                if let Some(input) = pending.take() {
+                    actions = draw_overlay(state, ui, &theme, scale, screen, now, "Done", input);
+                    reserved = painted_keyboard_rect(ui.ctx());
+                }
+                if let Some(rect) = cover {
+                    let layer = egui::LayerId::new(
+                        egui::Order::Foreground,
+                        Id::unique("w53-emoji-tint-foreground-dialog"),
+                    );
+                    ui.ctx().layer_painter(layer).rect_filled(rect, 0.0, cover_fill);
+                }
+            });
+            textures.finish(&mut out);
+            (actions, out, reserved)
+        };
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let mut state = w41_steam_fixture();
+            state.select_emoji_category(5);
+            assert!(run(&mut state, scale, 0.1, OskInput::default(), None).0.is_empty());
+            assert!(run(&mut state, scale, 0.1, OskInput::default(), None).0.is_empty());
+            assert!(state.focus.exists(plain.id()));
+
+            // Open emoji_tint_popup via controller long-press.
+            state.focus.current = Some(plain.id());
+            state.set_confirm_down(true);
+            assert!(run(&mut state, scale, 0.1, OskInput { confirm: true, ..Default::default() }, None).0.is_empty());
+            assert!(run(&mut state, scale, 0.5, OskInput::default(), None).0.is_empty());
+            assert!(state.emoji_tint_popup.is_some());
+            state.set_confirm_down(false);
+
+            let anchor_rect = state.emoji_tint_popup.as_ref().unwrap().anchor_rect;
+            let actual_scale = effective_steam_osk_scale(&ctx, screen, scale, &state);
+            let layout = steam_osk::layout_emoji_tint_popup(anchor_rect, screen, actual_scale)
+                .expect("emoji tint popup must lay out inside screen");
+
+            let (actions, open_out, reserved) = run(&mut state, scale, 0.1, OskInput::default(), Some(layout.panel));
+            assert!(actions.is_empty() && state.emoji_tint_popup.is_some());
+            assert!(
+                reserved.is_some_and(|r| r.contains_rect(layout.panel)),
+                "open emoji_tint_popup must reserve its visible bounds"
+            );
+
+            let cover_idx = open_out.shapes.iter().enumerate()
+                .filter_map(|(i, s)| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect == layout.panel && r.fill == cover_fill => Some(i),
+                    _ => None,
+                })
+                .max()
+                .expect("competing Foreground dialog must paint");
+            let tint_panel_idx = open_out.shapes.iter().enumerate()
+                .filter_map(|(i, s)| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect == layout.panel && r.fill == SpOskPalette::SHELL => Some(i),
+                    _ => None,
+                })
+                .max()
+                .expect("emoji_tint_popup panel must paint");
+            let tint_pill_idx = open_out.shapes.iter().enumerate()
+                .filter_map(|(i, s)| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect == layout.pills[0] && r.fill == Color32::WHITE => Some(i),
+                    _ => None,
+                })
+                .max()
+                .expect("emoji_tint_popup selected pill must paint");
+            assert!(
+                tint_panel_idx > cover_idx && tint_pill_idx > cover_idx,
+                "emoji_tint_popup ({tint_panel_idx}, {tint_pill_idx}) must layer above Foreground dialog ({cover_idx}) at scale={scale}"
+            );
+
+            // Dismissing emoji_tint_popup clears the Tooltip popup shapes on the next pass.
+            assert!(run(&mut state, scale, 0.1, OskInput { back: true, ..Default::default() }, None).0.is_empty());
+            assert!(state.emoji_tint_popup.is_none());
+            let (_, closed_out, _) = run(&mut state, scale, 0.1, OskInput::default(), None);
+            assert!(
+                !closed_out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Rect(r) if r.rect == layout.panel && r.fill == SpOskPalette::SHELL
+                )),
+                "closed emoji_tint_popup must not leave Tooltip shapes behind"
+            );
         }
     }
 }
