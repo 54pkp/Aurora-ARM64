@@ -333,6 +333,41 @@ pub(crate) fn qa_record_control(p: &Painter, rect: Rect, label: &str) {
         if items.len() < 512 { items.push((rect, QaPaintLabel::Semantic(safe))); }
     });
 }
+// Movie QA is deliberately separate from local accessibility: only this
+// finite status vocabulary can cross the QA boundary, never a title or URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MovieCardQaStatus {
+    Default, CachedOnly, Unavailable, Downloaded, Downloading, Failed,
+    NotDownloaded, Unknown, PlaybackFailed,
+}
+impl MovieCardQaStatus {
+    pub(super) fn label(self) -> String {
+        use i18n::t;
+        let status = match self {
+            Self::Default => return t!("Default").into(),
+            Self::CachedOnly => t!("Cached; this format isn't supported offline.").to_owned(),
+            Self::Unavailable => t!("Unavailable: no verified playable startup movie.").to_owned(),
+            Self::Downloaded => t!("Downloaded").to_owned(),
+            Self::Downloading => t!("Downloading").to_owned(),
+            Self::Failed => t!("Download failed").to_owned(),
+            Self::NotDownloaded => i18n::steam_loc_or("#Settings_Customization_StartupVideo_NotDownloaded", t!("Not downloaded")),
+            Self::Unknown => t!("Download status not confirmed").to_owned(),
+            Self::PlaybackFailed => t!("Could not play startup movie.").to_owned(),
+        };
+        format!("{} \u{b7} {}", i18n::steam_loc_or(
+            "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"), status)
+    }
+}
+pub(super) fn qa_record_movie_card_status(p: &Painter, rect: Rect, status: MovieCardQaStatus) {
+    if !QA_PAINT_ON.with(|v| v.get()) || !rect.is_positive() || !p.clip_rect().contains_rect(rect) { return; }
+    let label = status.label();
+    let safe = (label.len() <= 2048).then(|| super::qa_state::safe_title(&label)).flatten();
+    QA_PAINT.with(|v| {
+        let mut items = v.borrow_mut();
+        if items.len() < 512 { items.push((rect, QaPaintLabel::Semantic(safe))); }
+    });
+}
+
 /// Record explicit menu labels only. Geometry from a nickname, value or underlying page
 /// cannot win a left-menu lookup, even where it overlaps a focused row.
 pub(super) fn qa_record_menu_control(p: &Painter, id: egui::Id, rect: Rect, label: &str) {
@@ -1417,6 +1452,32 @@ mod tests {
 #[cfg(test)]
 mod w28_control_tests {
     use super::*;
+    #[test]
+    fn w53_movie_qa_reports_only_fixed_status_not_title_or_hidden_row() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(400., 300.));
+        let row = Rect::from_min_size(pos2(20., 20.), vec2(300., 80.));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let evil = "synthetic-private-title /private/owner/ https://example.invalid/media";
+            qa_begin_frame(true);
+            qa_record_control(p, row, evil);
+            assert_eq!(qa_lookup_label(row), None);
+            qa_record_movie_card_status(p, row, MovieCardQaStatus::Downloading);
+            assert_eq!(qa_lookup_label(row), super::super::qa_state::safe_title(&MovieCardQaStatus::Downloading.label()));
+            assert_eq!(qa_lookup_catalog(row), None);
+            qa_begin_frame(true);
+            qa_record_control(p, row, evil);
+            qa_record_movie_card_status(&p.with_clip_rect(row.shrink(5.)), row, MovieCardQaStatus::Failed);
+            assert_eq!(qa_lookup_label(row), None);
+            qa_record_movie_card_status(p, row, MovieCardQaStatus::Unknown);
+            assert_eq!(qa_lookup_label(row), super::super::qa_state::safe_title(&MovieCardQaStatus::Unknown.label()));
+            qa_begin_frame(false);
+            qa_record_movie_card_status(p, row, MovieCardQaStatus::Downloaded);
+            assert_eq!(qa_lookup_label(row), None);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+    }
     #[test]
     fn semantic_row_wins_even_when_its_child_value_is_centered() {
         let r = Rect::from_min_size(pos2(10., 10.), vec2(160., 40.));
