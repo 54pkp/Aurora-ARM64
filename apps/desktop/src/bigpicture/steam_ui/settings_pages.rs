@@ -3006,6 +3006,22 @@ impl SettingsPageLayout {
             t!("Kernel", @lang lang), t!("Mesa Driver", @lang lang)].contains(&label)
     }
 
+    // A visible read-only row may offer a public build label to the existing
+    // retained-frame arbiter. The arbiter still owns page/visit admission and
+    // actual announcement; this does not grant System a page scope.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn offer_system_device_version(
+        ctx: &egui::Context, id: Id, device_version: bool, active_focus: bool,
+        rect: Rect, clip: Rect, label: &str, value: &str,
+    ) {
+        if device_version && active_focus && rect.is_positive() && clip.contains_rect(rect)
+            && !ctx.will_discard() && !value.trim().is_empty()
+        {
+            let spoken = format!("{label} · {value}");
+            crate::bigpicture::focus::offer_reader_label(ctx, id, true, &spoken);
+        }
+    }
+
     /// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
     /// label + multi-line value) while preserving the minimum row/touch height.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4848,6 +4864,52 @@ mod row_renderer {
     }
 
     #[test]
+    fn w53_system_device_reader_offers_only_current_public_visible_focus() {
+        use crate::bigpicture::focus::reader::{self, Effect, Layer, Scope};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(280.0, 58.0));
+        let clipped = Rect::from_min_max(row.min + vec2(0.0, 1.0), row.max);
+        let id = Id::unique("w53-focused-system-kernel");
+        let zh = i18n::Lang::SimplifiedChinese;
+        let zh_kernel = t!("Kernel", @lang zh);
+        for (i, (label, value, active, clip, overlay, expected)) in [
+            ("Kernel", "6.12.1", true, row, false, true),
+            ("Kernel", "6.12.1", true, clipped, false, false),
+            ("Kernel", "6.12.1", false, row, false, false),
+            ("Device serial", "private-fixture", true, row, false, false),
+            ("Kernel", "6.12.1", true, row, true, false),
+            ("Kernel", "6.12.2", true, row, false, true),
+            ("Kernel", "", true, row, false, false),
+            (zh_kernel, "6.12.3", true, row, false, true),
+        ].into_iter().enumerate() {
+            let mut effect = Effect::None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                let page = Scope { owner: 1, login: 1, visit: i.saturating_sub(2) as u64 + 1, layer: Layer::Page };
+                reader::begin(ctx, true);
+                reader::begin_layer(ctx, Some(page));
+                let lang = if value == "6.12.3" { zh } else { i18n::Lang::English };
+                offer_system_device_version(ctx, id, system_device_version_label(label, lang),
+                    active, row, clip, label, value);
+                if overlay {
+                    reader::begin_layer(ctx, Some(Scope { layer: Layer::Qam, ..page }));
+                }
+                let visible = (active && clip.contains_rect(row)).then_some(id);
+                let entered = reader::select_public(ctx, Some(page), Some(id), visible);
+                let final_draw = reader::end(ctx, true);
+                effect = if final_draw == Effect::None { entered } else { final_draw };
+            });
+            textures.finish(&mut out);
+            if expected {
+                assert_eq!(effect, Effect::Speak(format!("{label} · {value}")));
+            } else {
+                assert!(!matches!(effect, Effect::Speak(_) | Effect::RecoverClipped(_)));
+            }
+        }
+    }
+
+    #[test]
     fn w52_store_typed_existing_native_info_wraps_all_four_scales_without_losing_text() {
         let ctx=egui::Context::default();
         ui::install_fonts(&ctx);
@@ -6667,6 +6729,11 @@ mod row_renderer {
                                 }
                                 reveal = Some(bounds);
                             }
+                            offer_system_device_version(
+                                child.ctx(), id, device_version,
+                                body_input.active && child.is_enabled() && hit.focused,
+                                r, row_clip.intersect(q.clip_rect()), &label, &value,
+                            );
                             if storage_info {
                                 // The right-hand column clipped both free-space values
                                 // at 1080p in Chinese. Keep the amount on its own line.
