@@ -1168,6 +1168,13 @@ fn processing_capture(state: &State) -> Option<Option<u64>> {
     let base = SettingsBaseline::observed(state)?;
     let rb = &state.voice_settings.readback;
     if rb.processing_pending.is_some() { return None; }
+    processing_owner(state, base)
+}
+
+// Same capture identity for the live action and for a passive pending readout.
+// Having an owner is not permission to dispatch while processing is pending.
+fn processing_owner(state: &State, base: SettingsBaseline) -> Option<Option<u64>> {
+    let rb = &state.voice_settings.readback;
     match base.call {
         None => Some(None),
         Some(call) if state.voice.call.as_ref()?.phase == CallPhase::InCall &&
@@ -4412,6 +4419,10 @@ fn processing_label(agc: bool) -> &'static str {
     }
 }
 
+fn auto_gain_row_id(surface: VoiceSurface, owner: Option<(Option<VoiceCallScope>, Option<u64>)>) -> Id {
+    voice_id((surface.view, surface.visit, surface.session, surface.room_lease, "auto-gain", owner))
+}
+
 fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mut Controls,
     state: &State, base: Option<SettingsBaseline>, enabled: bool) {
     let s = &state.voice_settings;
@@ -4424,7 +4435,14 @@ fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls
         false, ready) && let (Some(base), Some(capture)) = (base, capture) {
         controls.open_gate(ui, gate, base, s.noise_gate, capture);
     }
-    let id = voice_id((controls.session, "auto-gain"));
+    let owner = base.and_then(|base| processing_owner(state, base).map(|revision| (base.call, revision)));
+    let id = auto_gain_row_id(panel.gate.next.surface, owner);
+    let keep_pending = enabled && !controls.ptt_transition && controls.requests.device_ready(true)
+        && !controls.block_panel && !panel.input_blocked && ui.is_enabled() && ui.is_visible()
+        && matches!(owner, Some((Some(_), Some(_))))
+        && base.zip(s.readback.processing_pending).is_some_and(|(base, ticket)|
+            ticket.session == base.session && ticket.call == base.call
+                && ticket.revision <= base.revision);
     let rect = Rect::from_min_size(pos2(panel.left, panel.y), vec2(panel.width, (56.0 * panel.scale).max(paint::MIN_HIT_TARGET_PX)));
     panel.y += rect.height() + 5.0 * panel.scale;
     let usable = ready && !controls.block_panel && !panel.input_blocked && ui.is_enabled();
@@ -4437,11 +4455,16 @@ fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls
             controls.choose(Intent::Settings(press));
         }
     } else {
-        // Do not register a covered row as a selectable control in the picker.
-        let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        // Like the other voice readouts, keep only the existing logical focus,
+        // using a disabled UI and never recording a VoiceGate action witness.
+        let retain = keep_pending && bp.focus.current == Some(id)
+            && rect.width() >= paint::MIN_HIT_TARGET_PX
+            && rect.intersect(panel.clip).intersect(ui.clip_rect()).is_positive();
+        let mut disabled = ui.new_child(egui::UiBuilder::new().id_salt(("voice-readout", id)).max_rect(rect));
         disabled.disable();
         let mut inert = Focus::default();
-        let _ = sp_row_toggle(&disabled, &mut inert, id, rect, panel.clip, processing_label(true), None,
+        let focus = if retain { &mut bp.focus } else { &mut inert };
+        let _ = sp_row_toggle(&disabled, focus, id, rect, panel.clip, processing_label(true), None,
             s.auto_gain_control, panel.scale);
     }
     if s.readback.processing_pending.is_some() { panel.text(ui, t!("Pending"), false); }
@@ -7493,6 +7516,157 @@ mod tests {
         let mut revoked = VoiceGate::new(Some(touch.next), surface, 12, true, false);
         let stale = revoked.observe_operation(row, paint, &up, false, Some(&changed));
         assert!(!revoked.permit(&stale, true, false));
+    }
+
+    #[test]
+    fn w53_agc_pending_keeps_only_current_readout_focus_until_fresh_confirmation() {
+        for (target, scale) in [(CallTarget::Friend(9), 1.0), (CallTarget::Friend(9), 1.5),
+            (w36_room(), 1.0), (w36_room(), 1.5)] {
+            let (mut state, session, call, view) = w40_mic_state(target);
+            state.voice_settings.readback.capture = Some((call, 7));
+            assert!(!state.voice_settings.auto_gain_control);
+            let lease = match target {
+                CallTarget::Room { group, room } => Some(VoiceRoomTicket { session, group, room, lease: 1 }),
+                _ => None,
+            };
+            let visit = 5;
+            let surface = VoiceSurface { view, visit, session: Some(session), call: Some(call),
+                call_presentation: Some((CallPhase::InCall, false)), room_lease: lease, review: None };
+            let original = auto_gain_row_id(surface, Some((Some(call), Some(7))));
+            let fallback = voice_id(("agc-fallback", scale == 1.5));
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 450.0));
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let mut previous = None;
+            let mut render = |state: &State, surface: VoiceSurface, cover: bool, press: bool,
+                events: Vec<egui::Event>, seed: bool| {
+                let mut intent = None;
+                let mut focused = None;
+                let mut registered = false;
+                let mut witnessed = false;
+                let mut fallback_hit = false;
+                let mut center = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), events, ..Default::default()
+                }, |ui| {
+                    if seed { bp.focus.current = Some(original); }
+                    bp.focus.begin(ui, None, press);
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let first = ui.ctx().current_pass_index() == 0;
+                    let mut panel = Panel { reader_offer: None, left: 10.0, width: 460.0, y: 20.0,
+                        scale, input_blocked: cover, clip, touch_scroll: false, scroll_key: String::new(),
+                        member_manual_scroll: false, member_scroll_in_flight: false, group_member_focus: None,
+                        gate: VoiceGate::new(previous.take(), surface, frame, first, false) };
+                    let mut controls = Controls { view: surface.view, session: surface.session,
+                        room_lease: surface.room_lease, visit: surface.visit, frame, key: Id::NULL,
+                        pending: None, device_picker: None, requests: VoiceRequests::default(),
+                        ptt_transition: false, block_panel: cover, intent: None, enabled: true };
+                    processing_rows(&mut bp, ui, &mut panel, &mut controls, state,
+                        SettingsBaseline::observed(state), true);
+                    registered = bp.focus.exists(original);
+                    center = bp.focus.focused().map(|(rect, _)| rect.center());
+                    witnessed = panel.gate.next.rows.contains_key(&original);
+                    fallback_hit = bp.focus.item(ui, fallback,
+                        Rect::from_min_size(pos2(10.0, 310.0), vec2(460.0, 52.0)), clip, Place::Page).activated;
+                    bp.focus.end(&[fallback], fallback);
+                    focused = bp.focus.current;
+                    intent = controls.intent;
+                    previous = Some(panel.gate.next);
+                });
+                textures.finish(&mut output);
+                let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()), _ => None,
+                }).collect::<Vec<_>>();
+                assert!(!fallback_hit, "an old AGC edge must not move to the next action");
+                (intent, focused, registered, witnessed, center, labels)
+            };
+
+            let (intent, focus, registered, witness, point, _) =
+                render(&state, surface, false, false, vec![], true);
+            assert!(intent.is_none() && registered && witness);
+            assert_eq!(focus, Some(original));
+            let point = point.expect("original AGC row is visible");
+            let (intent, _, _, _, _, _) = render(&state, surface, false, true, vec![], false);
+            let command = route_visible(&state, view, session, intent.expect("one new confirmation"), |_| false);
+            let Some(Command::VoiceSessionScoped(seen, VoiceOp::ChangeSettings { ticket, change })) = command
+            else { panic!("production AGC row did not route the edit"); };
+            assert_eq!(seen, session);
+            assert_eq!(change, VoiceSettingsChange::AutoGain { enabled: true, capture: Some(7) });
+
+            let (intent, _, _, _, _, _) = render(&state, surface, false, false,
+                vec![w26_touch(1, egui::TouchPhase::Start, point)], false);
+            assert!(intent.is_none());
+            state.voice_settings.readback.processing_pending = Some(ticket);
+            for events in [vec![w26_touch(1, egui::TouchPhase::End, point)], vec![]] {
+                let (intent, focus, registered, witness, _, labels) =
+                    render(&state, surface, false, true, events, false);
+                assert!(intent.is_none() && registered && !witness);
+                assert_eq!(focus, Some(original));
+                assert!(labels.iter().any(|label| label == processing_label(true)));
+                assert!(labels.iter().any(|label| label == t!("Pending")));
+                assert!(!state.voice_settings.auto_gain_control);
+                // Other settings can be published while the processing ticket
+                // is still current for this exact call and capture.
+                state.voice_settings.readback.revision += 1;
+            }
+
+            // Scope changes and coverage cannot borrow that logical readout.
+            let relog = VoiceSessionScope { account: session.account + 1, epoch: session.epoch + 1 };
+            let replacement = VoiceCallScope { session: relog, generation: call.generation + 1, ..call };
+            let mut relog_state = state.clone();
+            relog_state.steam_id = relog.account;
+            relog_state.voice_session_scope = Some(relog);
+            relog_state.voice_call_scope = Some(replacement);
+            relog_state.voice_settings.readback.session = Some(relog);
+            relog_state.voice_settings.readback.capture = Some((replacement, 7));
+            for (altered, foreign, cover) in [
+                (relog_state, VoiceSurface { session: Some(relog), call: Some(replacement),
+                    room_lease: lease.map(|lease| VoiceRoomTicket { session: relog, ..lease }),
+                    ..surface }, false),
+                (state.clone(), VoiceSurface { visit: visit + 1, ..surface }, false),
+                (state.clone(), surface, true),
+                ({
+                    let mut changed = state.clone();
+                    changed.voice_settings.readback.capture = Some((call, 8));
+                    changed
+                }, surface, false),
+                ({
+                    let mut changed = state.clone();
+                    changed.voice_settings.readback.processing_pending = Some(VoiceSettingsTicket {
+                        session: VoiceSessionScope { epoch: session.epoch + 1, ..session }, ..ticket
+                    });
+                    changed
+                }, surface, false),
+            ] {
+                let (intent, focus, registered, witness, _, _) =
+                    render(&altered, foreign, cover, true, vec![], true);
+                assert!(intent.is_none() && !registered && !witness);
+                assert_eq!(focus, Some(fallback));
+            }
+            let (intent, focus, registered, witness, _, _) =
+                render(&state, surface, false, false, vec![], false);
+            assert!(intent.is_none() && !registered && !witness);
+            assert_eq!(focus, Some(fallback), "pending AGC is not a new navigation stop");
+
+            // Resume with a current readback, but a retiring confirmation edge
+            // from the disabled frame must not be treated as a second edit.
+            let (_, focus, _, _, _, _) = render(&state, surface, false, false, vec![], true);
+            assert_eq!(focus, Some(original));
+            state.voice_settings.readback.processing_pending = None;
+            state.voice_settings.readback.revision += 1;
+            state.voice_settings.auto_gain_control = true;
+            let (intent, _, _, witness, _, _) = render(&state, surface, false, true, vec![], false);
+            assert!(intent.is_none() && witness);
+            let (intent, _, _, _, _, _) = render(&state, surface, false, false, vec![], false);
+            assert!(intent.is_none());
+            let (intent, _, _, _, _, _) = render(&state, surface, false, true, vec![], false);
+            let accepted = route_visible(&state, view, session, intent.expect("independent fresh confirmation"), |_| false);
+            assert!(matches!(accepted,
+                Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings {
+                    change: VoiceSettingsChange::AutoGain { enabled: false, capture: Some(7) }, ..
+                }))));
+        }
     }
 
     #[test]
