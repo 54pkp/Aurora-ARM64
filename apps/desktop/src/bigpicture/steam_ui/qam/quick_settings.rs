@@ -1429,7 +1429,8 @@ struct PendingRowReveal {
     scope: RevealScope,
     from: Id,
     target: Id,
-    dir: Dir,
+    // None is a same-row Bluetooth reflow, not a directional command.
+    dir: Option<Dir>,
     frame: u64,
     expires: f64,
 }
@@ -1459,17 +1460,25 @@ pub(super) fn observe_reveal_rail(ui: &Ui, tab: Id, active: bool) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct BluetoothLayoutWitness {
+    scope: RevealScope,
+    expanded: bool,
+    readback: bool,
+}
+
 struct FocusReveal {
     from: Id,
     target: Id,
     ready: bool,
     delayed: bool,
+    bluetooth_reflow: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_row_reveal(
     ui: &Ui, focus: &mut Focus, layout: &QuickRowsLayout, owner: Option<QuickSettingsDragScope>,
-    place: Place, pane: Rect, viewport: Rect, clip: Rect, scale: f32,
+    place: Place, pane: Rect, viewport: Rect, clip: Rect, scale: f32, bt_readback: Option<bool>,
 ) -> Option<FocusReveal> {
     let ctx = ui.ctx();
     let viewport_pass = ctx.cumulative_pass_nr();
@@ -1496,6 +1505,20 @@ fn prepare_row_reveal(
         (i.time, moved || contact)
     });
     let dir = focus.last_dir;
+    let bt_id = row_id("system-bluetooth");
+    let bt = layout.rows[5].filter(|row| row.enabled && row.rect.is_positive() && row.rect.is_finite());
+    let bt_expanded = layout.rows[8].is_some_and(|row| row.enabled)
+        && layout.rows[9].is_some_and(|row| row.enabled);
+    // The two real expanded navigation rows are the only allowed availability
+    // difference. All account/visit/geometry/other-row identity stays exact.
+    let mut bt_scope = scope;
+    bt_scope.available &= !((1 << 8) | (1 << 9));
+    let bt_observation = (place == Place::Page && !paint.manual && !ctx.will_discard()
+        && super::super::super::handoff::focused(ctx)
+        && focus.current == Some(bt_id) && bt.is_some_and(|row| clip.contains_rect(row.rect)))
+        .then_some(bt_readback).flatten().map(|readback| BluetoothLayoutWitness { scope: bt_scope, expanded: bt_expanded, readback });
+    let bt_key = row_reveal_key(ctx, "bt-layout");
+    let prior_bt = observe_target(ctx, bt_key, frame, bt_observation).flatten();
     // Focus has already given a fresh directional command precedence over
     // the pointer. Retire a pending reveal for touch/mouse takeover only
     // when no new direction owns this frame. Manual scroll still wins.
@@ -1507,14 +1530,42 @@ fn prepare_row_reveal(
     if matches!(dir, Some(Dir::Left | Dir::Right)) { return None; }
     let previous = pending.filter(|p| p.scope == scope && p.live(frame, now));
     if pending.is_some() && previous.is_none() { return None; }
+
+    let retained_bt = previous.filter(|p| dir.is_none() && p.dir.is_none() && p.from == bt_id && p.target == bt_id);
+    if let Some(row) = bt.filter(|row| focus.current == Some(bt_id)
+        && row.rect.height() <= clip.height() && row.rect.left() >= clip.left() && row.rect.right() <= clip.right())
+        && super::super::super::handoff::focused(ctx)
+    {
+        let shifted = previous.is_none() && dir.is_none() && !clip.contains_rect(row.rect)
+            && prior_bt.is_some_and(|old| old.scope == bt_scope && old.expanded != bt_expanded && bt_readback == Some(!old.readback));
+        if shifted || retained_bt.is_some() {
+            let ready = clip.contains_rect(row.rect);
+            if !ready {
+                let rect = row.rect.translate(egui::vec2(0.0, paint.scroll_pos - viewport.top()));
+                if !rect.is_finite() || rect.top() < 0.0 { return None; }
+                paint.offer = Some((bt_id, rect));
+                ctx.data_mut(|d| {
+                    d.insert_temp(pass_key, paint);
+                    d.insert_temp(pending_key, PendingRowReveal {
+                        scope, from: bt_id, target: bt_id, dir: None, frame,
+                        expires: retained_bt.map_or(now + 1.5, |p| p.expires),
+                    });
+                });
+            }
+            return Some(FocusReveal { from: bt_id, target: bt_id, ready,
+                delayed: retained_bt.is_some(), bluetooth_reflow: true });
+        }
+    }
+    // An expired/replaced same-row reveal cannot turn into a direction.
+    if dir.is_none() && previous.is_some_and(|p| p.dir.is_none()) { return None; }
     let (from, direction) = if let Some(previous) = previous {
-        (previous.from, dir.unwrap_or(previous.dir))
+        (previous.from, dir.or(previous.dir)?)
     } else {
         let (from, Place::Page) = focus.direction_source()? else { return None; };
         (from, dir?)
     };
     let target = layout.neighbor(from, direction, clip)?;
-    let same_move = previous.filter(|p| p.dir == direction && p.target == target.id);
+    let same_move = previous.filter(|p| p.dir == Some(direction) && p.target == target.id);
     let ready = clip.contains_rect(target.rect);
     if !ready {
         // Translate only vertical terms: the scroller reads content-space y.
@@ -1524,12 +1575,12 @@ fn prepare_row_reveal(
         ctx.data_mut(|d| {
             d.insert_temp(pass_key, paint);
             d.insert_temp(pending_key, PendingRowReveal {
-                scope, from, target: target.id, dir: direction, frame,
+                scope, from, target: target.id, dir: Some(direction), frame,
                 expires: same_move.map_or(now + 1.5, |p| p.expires),
             });
         });
     }
-    Some(FocusReveal { from, target: target.id, ready, delayed: same_move.is_some() })
+    Some(FocusReveal { from, target: target.id, ready, delayed: same_move.is_some(), bluetooth_reflow: false })
 }
 
 /// Render the canonical 4-section SteamOS Quick Settings controls using the single
@@ -1614,7 +1665,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     );
     let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
     let manual_scroll = current_row_reveal_pass(ui.ctx()).is_some_and(|pass| pass.manual);
-    let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s);
+    let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s, model.bluetooth_enabled);
     if let Some(nav) = &nav {
         // Discard the rail's tentative jump to the next already-visible item.
         // An offscreen target does not enter the hit list or receive focus.
@@ -1945,7 +1996,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && (index != 6 || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99))
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
-        let painted = on.filter(|_| interactive).map(|readback| QuickToggleTarget {
+        let revealing_bt = index == 5 && nav.as_ref().is_some_and(|nav| nav.bluetooth_reflow);
+        let painted = on.filter(|_| interactive && !revealing_bt).map(|readback| QuickToggleTarget {
             scope: drag_scope, face, readback, night, adaptive,
         });
         let prior_target = observe_target(ui.ctx(), motion_id.with("qam-quick-toggle-painted"), frame, painted);
@@ -1979,7 +2031,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && contact.is_some_and(|contact| toggle_release_matches(&i.events, contact, face));
             (contact, ok)
         });
-        let hit_clip = if pointer_released && !release_matches { Rect::NOTHING }
+        let hit_clip = if revealing_bt || (pointer_released && !release_matches) { Rect::NOTHING }
             else { visible.intersect(clip) };
         let hit = interactive.then(|| focus.item(ui, id, face, hit_clip, place));
         if pointer_down && pointer_pos.is_some_and(contains)
@@ -2040,7 +2092,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && prior_target == Some(painted) && painted.is_some()
             && super::super::super::handoff::focused(ui.ctx())
             && (!pointer_batch || (!pointer_down && pointer_released && release_matches)));
-        on.filter(|_| active && !manual_scroll && night_input_live && adaptive_input_live
+        on.filter(|_| active && !revealing_bt && !manual_scroll && night_input_live && adaptive_input_live
             && prior_target.is_none_or(|previous| previous == painted)
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
@@ -2053,9 +2105,13 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let previous = take_quick_toggle_press(ui.ctx(), key.with("press"));
         let row = layout.rows[index];
         let visible = row.and_then(|row| rail::visible_whole_row(row.rect, viewport, ui_clip, allow_partial_bottom));
-        let target = row.zip(visible).filter(|(row, visible)| row.enabled && active
-            && ui.opacity() >= 0.99 && visible.contains_rect(row.rect) && clip.contains_rect(row.rect)
-            && drag_scope.is_some() && !manual_scroll
+        // Logical focus registration is independent of transient input
+        // ownership. Scrolling or a window focus loss cannot make a still
+        // enabled, fully painted navigation row disappear from Focus::end.
+        let registered = active && row.zip(visible).is_some_and(|(row, visible)|
+            row.enabled && visible.contains_rect(row.rect) && clip.contains_rect(row.rect));
+        let target = row.zip(visible).filter(|_| registered
+            && ui.opacity() >= 0.99 && drag_scope.is_some() && !manual_scroll
             && super::super::super::handoff::focused(ui.ctx()))
             .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true, night: None, adaptive: None });
         let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
@@ -2081,10 +2137,15 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             let released = pointer_released && contact.is_some_and(|c| toggle_release_matches(events, c, rect));
             (contact, released)
         });
-        if target.is_some() && landing == Some(id) { focus.redirect_direction(id); }
-        let hit_clip = if pointer_released && !release_matches { Rect::NOTHING }
+        if registered && landing == Some(id) { focus.redirect_direction(id); }
+        if registered && !stable && focus.current == Some(id) {
+            // Focus::item registers even with an empty hit clip and can
+            // otherwise consume a controller A on that logical row.
+            let _ = focus.take_press();
+        }
+        let hit_clip = if !stable || (pointer_released && !release_matches) { Rect::NOTHING }
             else { visible.intersect(clip) };
-        let hit = target.is_some().then(|| focus.item(ui, id, rect, hit_clip, place));
+        let hit = registered.then(|| focus.item(ui, id, rect, hit_clip, place));
         if stable && pointer_down && pointer_pos.is_some_and(contains)
             && let Some(contact) = contact
             && (prior.is_some() && !pointer_pressed
@@ -3359,6 +3420,86 @@ mod tests {
         assert!(!h.focus.exists(row_id("system-wifi")));
     }
 
+    #[test]
+    fn w53_qam_bt_expanded_keeps_focus_across_manual_scroll_and_toggle_reflow() {
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                for scale in [1.0,1.5,2.0] {
+                    let mut h=RevealHarness::new(true,170.,(320.0_f32*scale).min(600.));
+                    h.scale=scale;
+                    h.viewport=Rect::from_min_size(egui::pos2(300.,100.),vec2((320.0_f32*scale).min(600.),170.*scale));
+                    ui::install_fonts(&h.ctx);
+                    h.model.wifi_enabled=Some(true);
+                    h.model.bluetooth_enabled=Some(true);
+                    h.availability.bluetooth_disabled=None;
+                    h.availability.bluetooth_navigation_available=true;
+                    let guard=t!("Wi-Fi changes blocked while SSH is active");
+                    h.availability.wifi_disabled=Some(guard);
+                    h.availability.airplane_disabled=Some(guard);
+                    let bt=row_id("system-bluetooth");
+                    let view=h.viewport;
+                    let span=panel_paint::qam_content_span(view,scale);
+                    let mut on_rows=[None;11];
+                    let mut off_rows=[None;11];
+                    let mut out=h.ctx.run_ui(egui::RawInput::default(),|ui| {
+                        let on=QuickRowsLayout::measured(ui.painter(),view,span,view.top(),scale,&h.model,
+                            h.availability,quick_level_reasons(&h.model,h.availability));
+                        let mut off=h.model;
+                        off.bluetooth_enabled=Some(false);
+                        let off=QuickRowsLayout::measured(ui.painter(),view,span,view.top(),scale,&off,
+                            h.availability,quick_level_reasons(&off,h.availability));
+                        on_rows=on.rows; off_rows=off.rows;
+                    });
+                    h.textures.finish(&mut out);
+                    for (index,entry) in [(8,BluetoothSettingsEntry::AddDevice),(9,BluetoothSettingsEntry::Options)] {
+                        let id=entry.id();
+                        let row=on_rows[index].unwrap().rect;
+                        let scroll=(row.top()-view.top())/scale-20.;
+                        h.focus.current=Some(id);
+                        assert_eq!(h.frame(scroll,None,false,false).2,None);
+                        assert!(h.focus.exists(id));
+                        assert_eq!(h.frame(scroll,None,true,true).2,None);
+                        assert!(h.focus.exists(id));
+                        assert_eq!(h.focus.current,Some(id));
+                        // An actual focus loss must not leave this visible action
+                        // unregistered or let its simultaneous A navigate.
+                        assert_eq!(h.frame_with_events(scroll,None,true,false,
+                            vec![egui::Event::WindowFocused(false)]).2,None);
+                        assert!(h.focus.exists(id));
+                        assert_eq!(h.focus.current,Some(id));
+                        assert_eq!(h.frame_with_events(scroll,None,false,false,
+                            vec![egui::Event::WindowFocused(true)]).2,None);
+                    }
+                    for (was_on,old_rect) in [(false,off_rows[5].unwrap().rect),(true,on_rows[5].unwrap().rect)] {
+                        // Enabling shifts the BT switch upward near the top;
+                        // disabling shifts it downward near the bottom.
+                        let scroll=if was_on {(old_rect.bottom()-view.top())/scale-170.+8.}
+                            else {(old_rect.top()-view.top())/scale-8.};
+                        h.model.bluetooth_enabled=Some(was_on);
+                        h.focus.current=Some(bt);
+                        assert_eq!(h.frame(scroll,None,false,false).2,None);
+                        assert!(h.focus.exists(bt) && h.focus.current==Some(bt));
+                        h.model.bluetooth_enabled=Some(!was_on);
+                        let (offer,settled,intent)=h.frame(scroll,None,true,false);
+                        let (id,target)=offer.expect("same scoped Bluetooth row reflow offer");
+                        assert_eq!((id,settled,intent),(bt,false,None));
+                        assert_eq!(h.focus.current,Some(bt));
+                        let adjusted=if was_on {(target.bottom()-view.height())/scale+4.}
+                            else {target.top()/scale-4.};
+                        assert_eq!(h.frame(adjusted,None,true,false),(None,true,None));
+                        assert!(h.focus.exists(bt) && h.focus.current==Some(bt));
+                        assert!(!h.focus.exists(row_id("system-airplane")));
+                        assert!(!h.focus.exists(row_id("system-wifi")));
+                        // A distinct fresh edge eventually toggles only BT, not
+                        // any guarded radio or adjacent navigation entry.
+                        assert_eq!(h.frame(adjusted,None,false,false).2,None);
+                        assert_eq!(h.frame(adjusted,None,true,false).2,
+                            Some(QuickSettingsSectionIntent::ToggleBluetooth(was_on)));
+                    }
+                }
+            });
+        }
+    }
     #[test]
     fn m27i_qam_expanded_radio_rows_keep_guard_and_reach_auto_scale_at_uiw107_geometry() {
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
