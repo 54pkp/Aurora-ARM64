@@ -12401,9 +12401,21 @@ fn draw_properties_inner(
     };
     let language_epoch = (bp.manage.property_tab == GamePropertiesTab::General)
         .then(|| game_language::choice_epoch(bp, f, id));
+    // Preserve the same-parent login transition before early draft clearing.
+    // sync_dlc_draft can immediately create a verified new draft for the same
+    // AppID; retaining only its new scope would lose the old input boundary.
+    let dlc_session_retired = bp.manage.dlc_draft.as_ref().is_some_and(|d|
+        d.scope.app == id && d.scope.visit == bp.page_since.to_bits()
+            && (d.scope.owner != f.app.state.steam_id || d.scope.epoch != f.app.state.launch_epoch));
     if bp.manage.dlc_draft.as_ref().is_some_and(|d|d.scope.owner!=f.app.state.steam_id
         ||d.scope.epoch!=f.app.state.launch_epoch||d.scope.app!=id||d.scope.visit!=bp.page_since.to_bits()) {
         bp.manage.clear_dlc_draft();
+    }
+    if dlc_session_retired && bp.manage.property_tab == GamePropertiesTab::Dlc {
+        // The rail is painted before the DLC body. Retire the old edge and
+        // pointer now as well as the concrete review/row witnesses below.
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
     }
     let controller_handoff =
         restore_properties_destination(ui.ctx(), bp, f.app.state.steam_id, id, fresh_visit);
@@ -15257,8 +15269,8 @@ fn draw_properties_inner(
             } else {
                 bp.manage.clear_dlc_draft();
             }
-            let copy_reset = previous_scope.is_some()
-                && bp.manage.dlc_draft.as_ref().map(|d| &d.scope) != previous_scope.as_ref();
+            let copy_reset = dlc_session_retired || (previous_scope.is_some()
+                && bp.manage.dlc_draft.as_ref().map(|d| &d.scope) != previous_scope.as_ref());
             // This complete corpus remains the only input to draft/review.
             // The search/sort projection below only chooses presentation rows.
             let dlcs=catalog.unwrap_or_default();
@@ -15285,6 +15297,12 @@ fn draw_properties_inner(
                 // no Cancel button. Neither may transfer A to a new row.
                 if dlcs.is_empty() { bp.manage.clear_dlc_draft(); }
                 bp.focus.take_press();
+                if dlc_session_retired {
+                    // Do not let an old first-entry/pointer witness register
+                    // a new offscreen child as the ROOT's reveal source.
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.focus.set_first_page_entry(false);
+                }
                 bp.focus.current = Some(GamePropertiesTab::Dlc.id());
                 bp.focus.moved = true;
                 bp.focus.by_pointer = false;
@@ -18121,6 +18139,7 @@ mod tests {
                 access.set_ui_text_scale_pct(150);
                 bp.settings.set_accessibility_for_test(access);
                 let mut scroll = Scroller::default();
+                let next_direction = std::cell::Cell::new(None::<Dir>);
                 let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                                 scroll: &mut Scroller, accept, stick, events: Vec<egui::Event>| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
@@ -18132,8 +18151,9 @@ mod tests {
                     let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
                     viewport.focused = Some(true);
                     if !disk { viewport.native_pixels_per_point = Some(scale); }
+                    let direction = next_direction.take();
                     let mut out = ctx.run_ui(input, |ui| {
-                        bp.focus.begin(ui, None, accept);
+                        bp.focus.begin(ui, direction, accept);
                         let mut actions = Vec::new();
                         let pos = scroll.pos;
                         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
@@ -18355,30 +18375,123 @@ mod tests {
                 if lang == i18n::Lang::Russian {
                     // A new login may display the same synthetic catalog,
                     // but its first paint may not inherit the old ROOT reveal.
-                    scroll = Scroller::default();
-                    bp.focus.current = Some(first_key);
-                    bp.focus.by_pointer = false;
-                    let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
-                    scroll.pos = (first_row.top() - view.top() - 12.0).max(0.0);
-                    scroll.target = scroll.pos;
-                    let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
-                    assert!(view.contains_rect(first_row));
-                    let old_pos = scroll.pos;
-                    app.state.apply(&client::Event::LaunchEpoch { owner, epoch: epoch + 1 });
-                    assert_eq!(app.state.launch_epoch, epoch + 1);
-                    let new_catalog = |apps| client::Event::CurrentCatalogLicense(
-                        client::CurrentCatalogLicense { owner, epoch: epoch + 1, turn: 1, apps },
-                    );
-                    app.state.apply(&new_catalog(None));
-                    app.state.apply(&new_catalog(Some(std::sync::Arc::new(
-                        std::iter::once(id).chain(children.clone()).collect(),
-                    ))));
-                    assert!(app.state.has_current_catalog_license(first));
-                    publish_sizes(1);
-                    bp.manage.invalidate_probe_cache(Some(id));
-                    tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
-                    assert!(scroll.pos < old_pos + view.height(), "old login must not reveal moved child");
-                    assert!(bp.manage.dlc_plan.is_none());
+                    // The second transition additionally holds a real synthetic
+                    // touch across the epoch change, then releases on the new paint.
+                    let rail = GamePropertiesTab::Dlc.id();
+                    let apply = Id::unique(("bp-manage-dlc-apply", id));
+                    let cancel = Id::unique(("bp-manage-dlc-cancel", id));
+                    for (gesture, new_epoch) in [("A", epoch + 1), ("touch", epoch + 2)] {
+                        publish_sizes(900);
+                        bp.manage.invalidate_probe_cache(Some(id));
+                        // Re-arm the original DiskDesc fixture in each old
+                        // current scope, not by assuming a new login kept it.
+                        dlc_view::set_disk_sort_for_fixture(&ctx);
+                        scroll = Scroller::default();
+                        bp.focus.current = Some(first_key);
+                        bp.focus.by_pointer = false;
+                        let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        scroll.pos = (first_row.top() - view.top() - 12.0).max(0.0);
+                        scroll.target = scroll.pos;
+                        let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(view.contains_rect(first_row));
+                        assert_eq!(bp.focus.current, Some(first_key));
+                        assert_eq!(bp.manage.dlc_draft.as_ref().unwrap().scope.epoch, new_epoch - 1);
+                        let old_pos = scroll.pos;
+                        let pos = first_row.center();
+                        if gesture == "touch" {
+                            let old_draft = snapshot(&bp);
+                            tick(app, &mut bp, &mut scroll, false, 0.0, vec![
+                                egui::Event::PointerMoved(pos), touch(egui::TouchPhase::Start, pos),
+                                button(true, pos)]);
+                            assert_eq!(snapshot(&bp), old_draft);
+                        }
+                        app.state.apply(&client::Event::LaunchEpoch { owner, epoch: new_epoch });
+                        assert_eq!(app.state.launch_epoch, new_epoch);
+                        let new_catalog = |apps| client::Event::CurrentCatalogLicense(
+                            client::CurrentCatalogLicense { owner, epoch: new_epoch, turn: 1, apps },
+                        );
+                        app.state.apply(&new_catalog(None));
+                        app.state.apply(&new_catalog(Some(std::sync::Arc::new(
+                            std::iter::once(id).chain(children.clone()).collect(),
+                        ))));
+                        assert!(app.state.has_current_catalog_license(first));
+                        publish_sizes(1);
+                        bp.manage.invalidate_probe_cache(Some(id));
+                        let events = if gesture == "touch" {
+                            vec![touch(egui::TouchPhase::End, pos), button(false, pos)]
+                        } else { vec![] };
+                        let (_, root_reveal, _) = tick(app, &mut bp, &mut scroll, gesture == "A", 0.0, events);
+                        assert!(scroll.pos < old_pos + view.height(), "old login must not reveal moved child");
+                        assert!(!root_reveal, "{gesture}: old child cannot become a page reveal source");
+                        assert_eq!(bp.focus.current, Some(rail));
+                        assert_eq!(bp.manage.dlc_draft.as_ref().unwrap().scope.epoch, new_epoch);
+                        assert_eq!(snapshot(&bp), before, "{gesture}: old input must not change new draft");
+                        assert!(bp.manage.dlc_plan.is_none());
+                        let settled = (scroll.pos, scroll.target);
+                        let (_, again, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(!again && (scroll.pos - settled.0).abs() < 0.1
+                            && (scroll.target - settled.1).abs() < 0.1,
+                            "{gesture}: no queued reveal may survive the neutral frame");
+                        assert_eq!(bp.focus.current, Some(rail));
+                        assert_eq!(snapshot(&bp), before);
+                        assert!(bp.manage.dlc_plan.is_none());
+
+                        // A fresh Right from the actual rail is a new input;
+                        // then position the selected current child exactly as
+                        // the earlier real row fixtures do, without reusing
+                        // an old geometry or prior complete-row witness.
+                        next_direction.set(Some(Dir::Right));
+                        tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(bp.focus.focused().is_some_and(|(_, place)| place == Place::Page));
+                        bp.focus.current = Some(first_key);
+                        bp.focus.by_pointer = false;
+                        let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(row.is_positive());
+                        scroll.pos = (scroll.pos + row.top() - view.top() - 12.0).max(0.0);
+                        scroll.target = scroll.pos;
+                        tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(view.contains_rect(row));
+                        assert_eq!(snapshot(&bp), before);
+                        tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                        let fresh = snapshot(&bp);
+                        assert_eq!(fresh.0, before.0);
+                        assert_eq!(fresh.1.iter().copied().collect::<Vec<_>>(), vec![first],
+                            "new login, fresh navigation and fresh A may edit only this child");
+                        assert!(bp.manage.dlc_plan.is_none());
+
+                        // Open only the ordinary review; never actuate Confirm.
+                        // Test both the current visible Cancel and B arbitration.
+                        bp.focus.current = Some(apply);
+                        bp.focus.by_pointer = false;
+                        let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(row.is_positive());
+                        scroll.pos = (scroll.pos + row.top() - view.top() - 8.0).max(0.0);
+                        scroll.target = scroll.pos;
+                        tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(view.contains_rect(row));
+                        tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                        assert!(bp.manage.dlc_plan.is_some(), "new-session Apply opens a local review only");
+                        let (cancel_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert_eq!(bp.focus.current, Some(cancel));
+                        if gesture == "A" {
+                            assert!(cancel_row.is_positive());
+                            scroll.pos = (scroll.pos + cancel_row.top() - view.top() - 8.0).max(0.0);
+                            scroll.target = scroll.pos;
+                            let (cancel_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                            assert!(view.contains_rect(cancel_row));
+                            tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                        } else {
+                            assert!(consume_properties_physical_back(&mut bp, &ctx, Some(owner)),
+                                "actual B arbitration cancels the current review");
+                        }
+                        tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                        assert!(bp.manage.dlc_plan.is_none());
+                        assert_eq!(bp.page(), Page::GameManage(id));
+                        assert_eq!(bp.focus.current, Some(apply));
+                        assert_eq!(snapshot(&bp), fresh, "Cancel/Back changes no saved or draft choice");
+                    }
                 }
             });
         }
