@@ -590,9 +590,14 @@ impl RearFrame {
 pub(crate) struct RearRuntime {
     keys: [R5Runtime; 4],
     identity: Option<String>,
+    last_sample_ms: Option<u64>,
 }
 
 impl RearRuntime {
+    // Match the native command gate's observation timeout. An unobserved
+    // interval cannot prove that a rear key stayed held or was released.
+    const MAX_SAMPLE_GAP_MS: u64 = 250;
+
     /// A changed physical connection never inherits pending actions or armed keys.
     pub(crate) fn bind(&mut self, identity: &str) {
         if self.identity.as_deref() != Some(identity) {
@@ -609,6 +614,14 @@ impl RearRuntime {
         buttons: u16,
         now_ms: u64,
     ) -> RearFrame {
+        if self.last_sample_ms.is_some_and(|last| {
+            now_ms.checked_sub(last).is_none_or(|gap| gap > Self::MAX_SAMPLE_GAP_MS)
+        }) {
+            // Keep the connection identity but drop all pending gestures and
+            // commands. Each held key must see a fresh neutral before re-arming.
+            self.keys = Default::default();
+        }
+        self.last_sample_ms = Some(now_ms);
         let programs = programs.in_sdl_order();
         RearFrame { outputs: std::array::from_fn(|i| {
             self.keys[i].tick(app, set, programs[i], sampled[i], buttons, now_ms)
@@ -726,6 +739,78 @@ mod w42_independent_rear_tests {
         rt=RearRuntime::default(); // output lease/focus lost, pending helper discarded
         rt.bind("device-b");
         assert_eq!(rt.tick(1,0,cfg,up,0,75).mask(),0);
+    }
+
+    #[test]
+    fn w53_rear_clock_gap_cannot_complete_held_long_or_delayed_release() {
+        use R5Button::*;
+        let up = [false; 4];
+        let down = [false, false, true, false];
+        let cfg = |press| RearPrograms {
+            r5: Some(R5Program {
+                main: A,
+                press,
+                sub: B,
+                delay_ms: 300,
+                duration_ms: 80,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut first = RearRuntime::default();
+        let mut second = RearRuntime::default();
+        let tick = |rt: &mut RearRuntime, press, sample, ms| rt.tick(42, 1, cfg(press), sample, 0, ms).mask();
+
+        first.bind("synthetic-first");
+        second.bind("synthetic-second");
+        for bank in [&mut first, &mut second] {
+            assert_eq!(tick(bank, R5Press::Long, up, 0), 0);
+            assert_eq!(tick(bank, R5Press::Long, down, 10), 0);
+        }
+        assert_eq!(tick(&mut second, R5Press::Long, down, 260), 0);
+        assert_eq!(tick(&mut first, R5Press::Long, down, 510), 0);
+        assert_eq!(tick(&mut second, R5Press::Long, down, 510), A.mask());
+        assert_eq!(tick(&mut first, R5Press::Long, down, 511), 0);
+        assert_eq!(tick(&mut first, R5Press::Long, up, 512), 0);
+        assert_eq!(tick(&mut first, R5Press::Long, down, 520), 0);
+        assert_eq!(tick(&mut first, R5Press::Long, down, 770), 0);
+        assert_eq!(tick(&mut first, R5Press::Long, down, 1020), A.mask());
+
+        first.bind("synthetic-release");
+        assert_eq!(tick(&mut first, R5Press::Release, up, 0), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, down, 10), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, up, 310), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, down, 311), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, up, 312), A.mask());
+        assert_eq!(tick(&mut first, R5Press::Release, up, 612), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, down, 613), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, up, 614), A.mask());
+        assert_eq!(tick(&mut first, R5Press::Release, up, 864), 0);
+        assert_eq!(tick(&mut first, R5Press::Release, up, 914), B.mask());
+    }
+
+    #[test]
+    fn w53_rear_double_press_requires_two_fresh_presses_after_sample_gap() {
+        use R5Button::*;
+        let cfg = RearPrograms {
+            r5: Some(R5Program { press: R5Press::Double, ..program(A, Unbound) }),
+            ..Default::default()
+        };
+        let mut rt = RearRuntime::default();
+        let up = [false; 4];
+        let down = [false, false, true, false];
+        let mut tick = |sample, now| rt.tick(42, 0, cfg, sample, 0, now).mask();
+        assert_eq!(tick(up, 0), 0);
+        assert_eq!(tick(down, 10), 0);
+        assert_eq!(tick(up, 20), 0);
+        // Still within the double-press window, but not continuously observed.
+        assert_eq!(tick(down, 280), 0);
+        assert_eq!(tick(down, 281), 0);
+        assert_eq!(tick(up, 282), 0);
+        assert_eq!(tick(down, 290), 0);
+        assert_eq!(tick(up, 300), 0);
+        assert_eq!(tick(down, 310), A.mask());
+        assert_eq!(tick(up, 311), 0);
     }
 
     #[test]
@@ -1825,6 +1910,7 @@ mod tests {
         bank.bind("synthetic-old");
         assert_eq!(bank.tick(42, 0, programs, up, 0, 0).mask(), 0);
         assert_eq!(bank.tick(42, 0, programs, down, lb, 10).mask(), a);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 260).mask(), a);
         assert_eq!(bank.tick(42, 0, programs, down, lb, 510).mask(), a | x);
         assert_eq!(bank.tick(42, 0, programs, down, 0, 511).mask(), x);
         assert_eq!(bank.tick(42, 0, programs, [true, false, false, false], 0, 512).mask(), 0);
@@ -1835,6 +1921,7 @@ mod tests {
         assert_eq!(bank.tick(42, 0, programs, down, lb, 1000).mask(), 0);
         assert_eq!(bank.tick(42, 0, programs, up, 0, 1001).mask(), 0);
         assert_eq!(bank.tick(42, 0, programs, down, lb, 1010).mask(), a);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 1260).mask(), a);
         assert_eq!(bank.tick(42, 0, programs, down, lb, 1510).mask(), a | x);
         assert_eq!(bank.tick(42, 0, programs, [true, false, false, false], lb, 1511).mask(), a);
         assert_eq!(bank.tick(42, 0, programs, up, lb, 1512).mask(), 0);

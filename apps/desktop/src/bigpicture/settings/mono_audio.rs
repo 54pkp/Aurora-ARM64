@@ -119,8 +119,7 @@ fn description(actual: Observed, supported: bool, active_visit: bool) -> String 
             Some(MonoFailure::Activation) => Some(format!("{} · {}", t!("Failed"), t!("Try again"))),
             // An old endpoint has lost its receipt. Retry is a fresh
             // explicit request against current output, not an auto-restore.
-            Some(MonoFailure::Readback) => Some(format!("{} · {}", t!("Readback unavailable"), t!("Try again"))),
-            Some(MonoFailure::Cleanup) => Some(t!("Readback unavailable").to_owned()),
+            Some(MonoFailure::Readback | MonoFailure::Cleanup) => Some(format!("{} · {}", t!("Readback unavailable"), t!("Try again"))),
             None => None,
         } };
     status.map_or_else(|| note.to_owned(), |status| format!("{note} · {status}"))
@@ -172,6 +171,33 @@ mod tests {
     use super::*;
     fn visit() -> Visit {
         Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2, layout: [0; 5] }
+    }
+
+    #[test]
+    fn w53_mono_cleanup_retry_requires_a_fresh_admitted_edge() {
+        let pending = Observed { pending: true, input_epoch: 1, ..Default::default() };
+        let failed = Observed { failure: Some(MonoFailure::Cleanup), input_epoch: 2,
+            ..Default::default() };
+        let copy = description(failed, true, true);
+        assert!(copy.contains(t!("Readback unavailable")) && copy.contains(t!("Try again")));
+        for text in [description(pending, true, true), description(failed, false, true),
+            description(failed, true, false)] {
+            assert!(!text.contains(t!("Try again")));
+        }
+        let mut edge = EdgeFence::default();
+        let pressed = edge.present(Some(visit()), 1, pending, true, true).unwrap();
+        let released = edge.present(Some(visit()), 2, failed, false, true).unwrap();
+        assert_eq!(edge.accept(pressed, failed, true), None);
+        assert_eq!(edge.accept(released, failed, true), None);
+        edge.present(Some(visit()), 3, failed, false, false);
+        let fresh_press = edge.present(Some(visit()), 4, failed, true, true).unwrap();
+        assert!(!fresh_press.blocked);
+        let fresh = edge.present(Some(visit()), 5, failed, false, true).unwrap();
+        assert_eq!(edge.accept(fresh_press, failed, true), None);
+        assert_eq!(edge.accept(fresh, failed, false), None);
+        assert_eq!(edge.accept(fresh, pending, true), None);
+        assert_eq!(edge.accept(fresh, failed, true), Some(true));
+        assert_eq!(edge.accept(fresh, failed, true), None);
     }
 
     #[test]

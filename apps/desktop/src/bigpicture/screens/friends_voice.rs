@@ -81,6 +81,7 @@ struct Pending {
     seen_frame: u64,
     origin: Id,
     room_members: Option<RoomMembership>,
+    microphone_fault_at_open: bool,
 }
 
 impl Pending {
@@ -88,6 +89,11 @@ impl Pending {
         self.view == view && Some(self.session) == session && self.visit == visit
             && view.includes(self.action.target())
             && (frame == self.seen_frame || frame == self.seen_frame.saturating_add(1))
+    }
+
+    fn microphone_current(&self, state: &State) -> bool {
+        !matches!(self.action, Confirm::Microphone(..)) || state.voice.call.as_ref()
+            .is_some_and(|call| microphone_fault(call) == self.microphone_fault_at_open)
     }
 
     fn members_current(&self, state: &State) -> bool {
@@ -460,6 +466,7 @@ struct VoiceRequests {
     session: Option<VoiceSessionScope>,
     admission: Option<AdmissionAwait>,
     refused_room: Option<AdmissionAwait>,
+    refused_friend: Option<AdmissionAwait>,
     leaving: Option<(VoiceCallScope, f64)>,
     leave_receipt: Option<LeaveReceipt>,
     leave_rejected: Option<VoiceCallScope>,
@@ -474,7 +481,13 @@ impl VoiceRequests {
         let status = read(a);
         if a.terminal(state, status, |old| self.leave_receipt.as_ref().and_then(|r| r.status_for(old))
             == Some(LeaveStatus::ProcessedLocally)) {
-            self.refused_room = self.admission.take().filter(|a|
+            let settled = self.admission.take();
+            self.refused_friend = settled.as_ref().filter(|a| a.place.is_some()
+                && matches!(a.action, Confirm::Start(CallTarget::Friend(_)) | Confirm::Accept(_))
+                && call_slot_empty(state)
+                && voice_problem_stamp(state).is_some_and(|problem| Some(problem) != a.before_problem))
+                .cloned();
+            self.refused_room = settled.filter(|a|
                 a.place.is_some() && matches!(status, Some(RoomJoinStatus::Rejected(_))));
         } else {
             if state.voice_ended.is_none() { a.before_end = None; }
@@ -642,6 +655,16 @@ impl VoiceRequests {
             && a.target_current(state, live_room))
     }
 
+    // A legacy failure can hold its original navigation anchor during the
+    // receipt fence; it cannot authorize a retry or identify a different row.
+    fn friend_refusal_for(&self, place: FeedbackPlace, state: &State, action: Confirm)
+        -> Option<&AdmissionAwait> {
+        self.refused_friend.as_ref().filter(|a| self.admission.is_none()
+            && self.session == Some(place.session) && a.action == action
+            && a.place.is_some_and(|origin| place.same_visit(origin))
+            && place.view.includes(a.target()) && a.target_current(state, |_| false))
+    }
+
     fn declining(&self, ticket: VoiceInviteTicket) -> Option<f64> {
         self.declining.iter().find(|(old, _)| *old == ticket).map(|(_, since)| *since)
     }
@@ -674,6 +697,7 @@ impl VoiceRequests {
         if matches!(action, Confirm::Start(_) | Confirm::JoinRoom(_) | Confirm::Accept(_)) {
             self.leave_receipt = None;
             self.refused_room = None;
+            self.refused_friend = None;
             self.admission = Some(AdmissionAwait {
                 action, place, room_receipt: None, since: now, before_end: EndNotice::read(state),
                 before_problem: voice_problem_stamp(state),
@@ -880,6 +904,31 @@ fn microphone_permission_current(state: &State, scope: VoiceCallScope) -> bool {
 fn microphone_row_id(scope: VoiceCallScope, revision: Option<u64>) -> Id {
     // A just-enabled row cannot borrow the old row's input witness.
     voice_id((scope, "mic", revision))
+}
+
+type MicrophoneFocus = (FeedbackPlace, VoiceCallScope, Option<VoiceRoomTicket>, Id);
+
+fn microphone_focus_key(ctx: &egui::Context) -> Id {
+    voice_id(("microphone-focus", ctx.viewport_id()))
+}
+
+// Resolve only the displaced navigation anchor on the exact current call and
+// visit. The revision-specific operation id still requires a new input witness.
+fn microphone_focus_destination(state: &State, place: FeedbackPlace, scope: VoiceCallScope,
+    room: Option<VoiceRoomTicket>, focused: Id, previous: Option<MicrophoneFocus>,
+    retired: Option<&Pending>) -> Option<Id> {
+    if !place.view.includes(scope.target) || scope.session != place.session
+        || !call_target_live(state, scope, room) { return None; }
+    let displaced_review = retired.is_some_and(|p| p.valid(place.view, Some(place.session), place.visit, place.frame)
+        && matches!(p.action, Confirm::Microphone(old, _) if old == scope)
+        && (focused == confirmation_id(p.action, "confirm-cancel")
+            || focused == confirmation_id(p.action, "confirm-apply")));
+    let displaced_row = previous.is_some_and(|(origin, call, lease, row)|
+        place.follows(origin) && call == scope && lease == room && focused == row);
+    if !displaced_review && !displaced_row { return None; }
+    let destination = microphone_readiness(state, scope)
+        .map_or_else(|| leave_row_id(scope, place.visit), |readiness| microphone_row_id(scope, readiness.revision()));
+    (destination != focused).then_some(destination)
 }
 
 // Invoked only for one activated row. Re-read the authoritative owner, call,
@@ -1897,7 +1946,7 @@ impl RoomLeaveFocus {
 }
 
 #[derive(Clone, Copy)]
-enum VoiceReaderControl { Leave, Revoke, AllowMicrophone, Playback }
+enum VoiceReaderControl { Leave, Revoke, AllowMicrophone, MicrophonePending, Playback }
 
 struct Panel {
     reader_offer: Option<(Id, VoiceCallScope, VoiceReaderControl)>,
@@ -2059,14 +2108,14 @@ impl Panel {
         self.y += text.height + 5.0 * self.scale;
         let fits = rect.width() >= paint::MIN_HIT_TARGET_PX;
         if !enabled || !ui.is_enabled() || self.input_blocked || !fits {
-            // A passive Leave can be read, but never creates the activation witness
-            // below. A disabled child cannot be used for this one row: the final
-            // reader deliberately rejects disabled or clipped registrations.
-            let read_leave = retain_current && fits && !self.input_blocked && ui.is_enabled()
+            // Readable passive rows never create the activation witness below.
+            // The reader rejects disabled or clipped registrations.
+            let read_passive = retain_current && fits && !self.input_blocked && ui.is_enabled()
                 && ui.is_visible() && bp.focus.current == Some(id)
-                && matches!(reader, Some((scope, VoiceReaderControl::Leave))
-                    if matches!(scope.target, CallTarget::Room { .. }));
-            let focused = if read_leave {
+                && (matches!(reader, Some((scope, VoiceReaderControl::Leave))
+                        if matches!(scope.target, CallTarget::Room { .. }))
+                    || matches!(reader, Some((_, VoiceReaderControl::MicrophonePending))));
+            let focused = if read_passive {
                 bp.focus.take_press();
                 bp.focus.item(ui, id, action_hit_rect(rect), self.clip, Place::Page).focused
             } else {
@@ -2074,7 +2123,7 @@ impl Panel {
                     && keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), self.clip)
             };
             text.paint(ui, rect, self.clip, false, focused, danger);
-            if read_leave && focused && let Some((scope, control)) = reader {
+            if read_passive && focused && let Some((scope, control)) = reader {
                 self.reader_offer = Some((id, scope, control));
             }
             return false;
@@ -2571,7 +2620,7 @@ impl DismissedReview {
             // This bookmark restores navigation, never consent. A roster-only
             // change may return to the same live room; a replaced lease may not.
             Self::Confirmation(p) => p.valid(view, session, visit, frame)
-                && requests.allows_confirm(p.action) && confirm_allowed(state, p.action, live_room),
+                && p.microphone_current(state) && requests.allows_confirm(p.action) && confirm_allowed(state, p.action, live_room),
             Self::Picker(p) => p.same_visit(view, session, visit, frame)
                 && if p.gate.is_none() { p.endpoint_return_current(state) }
                     else { requests.device_ready(p.input) && call_settings_in_view(state, view) && p.current(state) },
@@ -2823,7 +2872,7 @@ impl Controls {
             && requests.allows_confirm(p.action) && confirm_allowed(&f.app.state, p.action, live_room)
             && (!matches!(p.action, Confirm::Microphone(scope, _) if !call_target_live(&f.app.state, scope, room_lease))
                 && !matches!(p.action, Confirm::Microphone(scope, _) if lease_changed && matches!(scope.target, CallTarget::Room { .. })))
-            && p.members_current(&f.app.state)).cloned();
+            && p.microphone_current(&f.app.state) && p.members_current(&f.app.state)).cloned();
         if pending.is_none() && let Some(p) = previous.as_ref()
             && p.valid(view, session, visit, frame) && let Confirm::JoinRoom(ticket) = p.action
             && (!live_room(ticket) || !p.members_current(&f.app.state))
@@ -2881,8 +2930,27 @@ impl Controls {
         // including for the independent group management entry. The fence
         // survives an egui repeat pass after Controls::finish removes it.
         let retired_confirmation = pending.is_none() && previous.is_some();
+        let returned_microphone = if pending.is_none() && old_picker.is_none() && !lease_changed
+            && ui.is_visible() && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
+            && let (Some(session), Some((_, scope)), Some(focused)) =
+                (session, call_in_view(&f.app.state, view), bp.focus.current)
+            && !requests.call_leaving(scope)
+        {
+            let place = FeedbackPlace { view, session, visit, frame };
+            let focus_key = microphone_focus_key(ui.ctx());
+            let bookmark = ui.ctx().data(|d| d.get_temp::<MicrophoneFocus>(focus_key));
+            if let Some(destination) = microphone_focus_destination(
+                &f.app.state, place, scope, room_lease, focused, bookmark, previous.as_ref())
+            {
+                bp.focus.take_press();
+                restore_dismissed_origin(bp, destination);
+                ui.ctx().request_repaint();
+                true
+            } else { false }
+        } else { false };
         let block_panel = panel_input_fence(ui.ctx(), frame, old_picker.is_some(),
-            old_picker.is_some() && device_picker.is_none(), retired_confirmation) || dismissed || request_transition;
+            old_picker.is_some() && device_picker.is_none(), retired_confirmation || returned_microphone)
+            || dismissed || request_transition;
         if let Some((at, review)) = dismissed_review {
             if at == frame {
                 // The host may reconcile away this provisional focus because
@@ -2905,7 +2973,9 @@ impl Controls {
             Some(roster)
         } else { None };
         self.pending = Some(Pending { view: self.view, session, action,
-            visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin, room_members });
+            visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin, room_members,
+            microphone_fault_at_open: matches!(action, Confirm::Microphone(..))
+                && state.voice.call.as_ref().is_some_and(microphone_fault) });
         bp.preferred = Some(confirmation_id(action, "confirm-cancel"));
         bp.focus.current = bp.preferred;
     }
@@ -2978,7 +3048,8 @@ impl Controls {
             cancel_pending(bp, ui.ctx(), p.session, p.visit);
             self.pending = None;
         } else if panel.row_requiring(bp, ui, confirmation_id(p.action, "confirm-apply"), label,
-            None, None, false, true, Some(review)) && let Some(intent) = p.accept(self.frame) {
+            None, None, false, p.microphone_current(&f.app.state), Some(review))
+            && let Some(intent) = p.accept(self.frame) {
             let origin = p.origin;
             self.pending = None;
             self.intent = Some(intent);
@@ -3003,6 +3074,7 @@ impl Controls {
         let painted_room = panel.gate.next.surface.room_lease;
         let current_room = current_call_room_ticket(&f.app.state, &f.app.client);
         let pending = self.pending.as_ref().filter(|p| p.valid(self.view, live_session, self.visit, self.frame)
+            && p.microphone_current(&f.app.state)
             && (!matches!(p.action, Confirm::Microphone(scope, _) if !call_target_live(&f.app.state, scope, current_room))
                 && !matches!(p.action, Confirm::Microphone(scope, _) if matches!(scope.target, CallTarget::Room { .. }) && painted_room != current_room)));
         let picker = self.device_picker.filter(|p| {
@@ -3230,7 +3302,8 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, state: &State, now: f64,
     // A receipt transition still fences every activation for the current
     // frame. Keep the current Leave position through waiting and that fence;
     // another visit or call generation cannot adopt it.
-    let retain_current = enabled && controls.device_picker.is_none() && (leaving.is_some() || rejected);
+    let retain_current = enabled && controls.device_picker.is_none()
+        && (leaving.is_some() || rejected || controls.block_panel);
     if panel.card_with_voice_reader(bp, ui, leave_id, leave, None, leave_label,
         true, enabled && leaving.is_none(), retain_current, Some((scope, VoiceReaderControl::Leave))) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
@@ -3423,6 +3496,8 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
         VoiceReaderControl::AllowMicrophone if current_media
             && microphone_readiness(state, scope).and_then(MicrophoneReadiness::revision).is_some() =>
             t!("Allow microphone"),
+        VoiceReaderControl::MicrophonePending if current_media && call_device_change_pending(state, scope, true) =>
+            t!("Microphone"),
         VoiceReaderControl::Playback if current_media =>
             if call.deaf { t!("Turn sound back on") } else { t!("Deafen") },
         _ => return None,
@@ -3434,7 +3509,9 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
             result.push_str(t!("Microphone off"));
             result.push('.');
         }
-        if call.mic_problem.is_some() {
+        if call_device_change_pending(state, scope, true) {
+            result.push_str(&format!(" {}: {}.", t!("Microphone"), t!("Pending")));
+        } else if microphone_fault(call) {
             result.push(' ');
             result.push_str(t!("Microphone unavailable"));
             result.push('.');
@@ -3676,6 +3753,50 @@ fn group_member_origin(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
     member_controls_id(scope, visit, who).with("readout")
 }
 
+fn render_microphone_details(bp: &mut BigPicture, ui: &mut Ui, state: &State, panel: &mut Panel,
+    controls: &mut Controls, call: &Call, scope: VoiceCallScope, enabled: bool) {
+    let switching = call_device_change_pending(state, scope, true);
+    if let Some(readiness) = microphone_readiness(state, scope) {
+        let revision = readiness.revision();
+        let mic_id = microphone_row_id(scope, revision);
+        let fault = (!switching && microphone_fault(call)).then(|| t!("Microphone unavailable"));
+        let value = if switching { Some(t!("Pending")) } else { revision.map(|_| t!("Allow microphone")) };
+        let reader = if switching { VoiceReaderControl::MicrophonePending } else { VoiceReaderControl::AllowMicrophone };
+        if panel.card_with_voice_reader(bp, ui, mic_id, t!("Microphone off"), fault, value, false,
+            enabled && controls.requests.ptt_ready() && !controls.ptt_transition && revision.is_some(),
+            controls.session == Some(scope.session) && controls.device_picker.is_none(), Some((scope, reader)))
+            && let Some(revision) = revision
+        {
+            controls.activate(bp, state, mic_id, Confirm::Microphone(scope, revision));
+        }
+        if bp.focus.current == Some(mic_id) && ui.is_visible() && let Some(place) = controls.feedback_place() {
+            let key = microphone_focus_key(ui.ctx());
+            ui.ctx().data_mut(|d| d.insert_temp(key, (place, scope, controls.room_lease, mic_id)));
+        }
+        if !switching && let Some(notice) = readiness.notice() {
+            panel.text(ui, notice, false);
+        }
+    } else if switching {
+        panel.text(ui, t!("Pending"), false);
+    } else if call.muted {
+        panel.text(ui, t!("Microphone off"), false);
+    } else if microphone_fault(call) {
+        // State, provider faults and Settings can reach the page in
+        // different passes. Never present an old grant as current.
+        panel.text(ui, t!("Microphone unavailable"), false);
+    } else if microphone_permission_current(state, scope) {
+        // A grant is not an open microphone (e.g. PTT released). Keep the
+        // permission wording but distinguish missing current physical route.
+        panel.text(ui, t!("Microphone allowed for this call"), false);
+        if !activity_route_current(state, scope, true) {
+            panel.text(ui, t!("Selected, not yet verified"), false);
+        }
+    } else {
+        // Do not claim the previous room's permission (revoke remains above).
+        panel.text(ui, t!("Selected, not yet verified"), false);
+    }
+}
+
 fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
@@ -3692,37 +3813,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
     let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
         && controls.intent.is_none() && controls.requests.ordinary_ready();
     if live {
-        if let Some(readiness) = microphone_readiness(state, scope) {
-            let revision = readiness.revision();
-            let mic_id = microphone_row_id(scope, revision);
-            let fault = microphone_fault(call).then(|| t!("Microphone unavailable"));
-            if panel.card_with_voice_reader(bp, ui, mic_id, t!("Microphone off"),
-                fault, revision.map(|_| t!("Allow microphone")), false,
-                enabled && controls.requests.ptt_ready() && !controls.ptt_transition && revision.is_some(),
-                false, Some((scope, VoiceReaderControl::AllowMicrophone))) && let Some(revision) = revision {
-                controls.activate(bp, state, mic_id, Confirm::Microphone(scope, revision));
-            }
-            if let Some(notice) = readiness.notice() {
-                panel.text(ui, notice, false);
-            }
-        } else if call.muted {
-            panel.text(ui, t!("Microphone off"), false);
-        } else if microphone_fault(call) {
-            // State, provider faults and Settings can reach the page in
-            // different passes. Never present an old grant as current.
-            panel.text(ui, t!("Microphone unavailable"), false);
-        } else if microphone_permission_current(state, scope) {
-            // A grant is not an open microphone (e.g. PTT released). Keep the
-            // permission wording but distinguish missing current physical route.
-            panel.text(ui, t!("Microphone allowed for this call"), false);
-            if call.mic_problem.is_none() && !activity_route_current(state, scope, true) {
-                panel.text(ui, t!("Selected, not yet verified"), false);
-            }
-        } else {
-            // A raw unmuted flag can arrive before the matching capture Scope.
-            // Do not claim the previous room's permission (revoke remains above).
-            panel.text(ui, t!("Selected, not yet verified"), false);
-        }
+        render_microphone_details(bp, ui, state, panel, controls, call, scope, enabled);
     }
     if let Some(pending) = controls.requests.ptt {
         panel.text(ui, request_label(f.now, pending.since), false);
@@ -4003,6 +4094,7 @@ fn endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
         .filter(|scope| target_allowed(state, scope.target))
 }
 
+#[cfg(test)]
 fn direct_endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
     endpoint_scope(state, view).filter(|scope| matches!(scope.target, CallTarget::Friend(_)))
 }
@@ -4966,9 +5058,12 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     && controls.pending.is_none() && controls.device_picker.is_none();
                 // A real in-flight decision may keep the already focused
                 // row, but the readout registers no activation witness.
+                let refused = controls.feedback_place().filter(|_| controls.block_panel).and_then(|place|
+                    controls.requests.friend_refusal_for(place, state, Confirm::Accept(ticket)));
+                let waiting = keep_waiting_focus && keep_admission_origin(bp, &controls, answer_id, answering.or(refused));
                 if panel.card_with_readout_focus(bp, ui, answer_id, answer, None, None, false,
                     armed && call_slot_empty(state) && controls.requests.allows_confirm(Confirm::Accept(ticket)),
-                    keep_waiting_focus && answering.is_some()) {
+                    waiting) {
                     controls.activate(bp, state, answer_id, Confirm::Accept(ticket));
                 }
                 let decline_id = voice_id((ticket, "decline"));
@@ -5002,7 +5097,9 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     let request = visible_admission.as_ref().filter(|a| a.action == Confirm::Start(CallTarget::Friend(id)));
                     let action = request.map_or(t!("Start a voice call"), |a| request_label(f.now, a.since));
                     let returning = keep_voice_return(bp, ui, key, return_focus);
-                    let waiting = !returning && keep_admission_origin(bp, &controls, key, request);
+                    let refused = controls.feedback_place().filter(|_| controls.block_panel).and_then(|place|
+                        controls.requests.friend_refusal_for(place, state, Confirm::Start(CallTarget::Friend(id))));
+                    let waiting = !returning && keep_admission_origin(bp, &controls, key, request.or(refused));
                     if panel.card_with_readout_focus(bp, ui, key, &name, friend_presence(state, id),
                         Some(action), false, !returning && controls.requests.ordinary_ready(), returning || waiting) {
                         controls.activate(bp, state, key, Confirm::Start(CallTarget::Friend(id)));
@@ -6861,7 +6958,7 @@ mod tests {
         let original = scope(7, 1, 1);
         let pending = Pending { view: View::Friend(Some(9)), session: original.session,
             action: Confirm::Microphone(original, 1), visit: 5, armed_frame: 10, seen_frame: 10, origin: Id::NULL,
-            room_members: None };
+            room_members: None, microphone_fault_at_open: false };
         assert!(pending.valid(View::Friend(Some(9)), Some(original.session), 5, 11));
         assert!(pending.accept(10).is_none());
         assert!(Pending { seen_frame: 11, ..pending.clone() }.accept(11).is_some());
@@ -6877,7 +6974,7 @@ mod tests {
         let session = VoiceSessionScope { account: 7, epoch: 1 };
         let ticket = VoiceRoomTicket { session, group: 9, room: 8, lease: 10 };
         let pending = Pending { view: View::Group(9), session, action: Confirm::JoinRoom(ticket),
-            visit: 4, armed_frame: 10, seen_frame: 10, origin: Id::NULL, room_members: None };
+            visit: 4, armed_frame: 10, seen_frame: 10, origin: Id::NULL, room_members: None, microphone_fault_at_open: false };
         let fresh = VoiceRoomTicket { lease: 11, ..ticket };
         assert!(pending.valid(View::Group(9), Some(session), 4, 11));
         assert!(pending.accept(10).is_none());
@@ -6963,7 +7060,7 @@ mod tests {
         let view = View::Friend(Some(9));
         let origin = voice_id((a, "accept"));
         let dismissed = DismissedReview::Confirmation(Pending { view, session,
-            action: Confirm::Accept(a), visit: 5, armed_frame: 10, seen_frame: 11, origin, room_members: None });
+            action: Confirm::Accept(a), visit: 5, armed_frame: 10, seen_frame: 11, origin, room_members: None, microphone_fault_at_open: false });
         let mut state = State::default();
         state.link = client::Link::Online;
         state.steam_id = session.account;
@@ -7167,7 +7264,7 @@ mod tests {
         assert!(!up.permit(&fresh, true, false));
         // This is only the opening gesture. The next action is a separate review.
         let review = Pending { view, session, action: Confirm::Microphone(scope, 7), visit: 5,
-            armed_frame: 13, seen_frame: 13, origin: microphone_row_id(scope, revision), room_members: None };
+            armed_frame: 13, seen_frame: 13, origin: microphone_row_id(scope, revision), room_members: None, microphone_fault_at_open: false };
         assert!(review.accept(13).is_none());
         assert!(Pending { seen_frame: 14, ..review.clone() }.accept(14).is_some());
 
@@ -8890,7 +8987,7 @@ mod tests {
         let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
         let action = Confirm::JoinRoom(ticket);
         let pending = Pending { view, session, action, visit: 8, armed_frame: 9, seen_frame: 10,
-            origin: voice_id((ticket, "room")), room_members: None };
+            origin: voice_id((ticket, "room")), room_members: None, microphone_fault_at_open: false };
         let page = Page::Voice(session, VoiceRoute::Group(22));
         assert_eq!(View::from_voice_page(page, session), Some(view));
         assert_eq!(View::from_voice_page(Page::Voice(session, VoiceRoute::Friends(Some(9))),
@@ -8929,7 +9026,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let frame = ui.ctx().cumulative_frame_nr();
             let pending = Pending { view, session, action, visit, armed_frame: frame, seen_frame: frame,
-                origin, room_members: None };
+                origin, room_members: None, microphone_fault_at_open: false };
             ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), pending));
             bp.focus.current = Some(confirmation_id(action, "confirm-cancel"));
             assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
@@ -9039,6 +9136,136 @@ mod tests {
                     assert!(!microphone_permission_current(&state, scope));
                 }
             });
+        }
+    }
+
+    #[test]
+    fn w53_microphone_switch_retires_review_and_keeps_passive_readout_without_old_fault() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.42, 1.5] {
+                    let (mut state, session, scope, view) = w40_mic_state(CallTarget::Friend(9));
+                    state.phase = client::state::Phase::LoggedIn;
+                    state.account = "synthetic".into();
+                    state.voice_settings.readback.capture = Some((scope, 7));
+                    let action = Confirm::Microphone(scope, 7);
+                    let place = FeedbackPlace { view, session, visit: 1, frame: 10 };
+                    let old_row = microphone_row_id(scope, Some(7));
+                    let pending_row = microphone_row_id(scope, None);
+                    let review = Pending { view, session, action, visit: place.visit, origin: old_row,
+                        armed_frame: 9, seen_frame: 9, room_members: None, microphone_fault_at_open: false };
+                    let apply = confirmation_id(action, "confirm-apply");
+                    assert!(review.microphone_current(&state));
+                    state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic fault".into());
+                    assert!(!review.microphone_current(&state), "fault can arrive before a capture revision update");
+                    let ticket = VoiceSettingsTicket { session, call: Some(scope), request: 2, revision: 5 };
+                    state.voice_settings.readback.input_device.pending = Some((ticket, Some("b".into())));
+                    let bookmark = Some((FeedbackPlace { frame: 9, ..place }, scope, None, old_row));
+                    assert_eq!(microphone_focus_destination(&state, place, scope, None, apply, None, Some(&review)), Some(pending_row));
+                    assert_eq!(microphone_focus_destination(&state, place, scope, None, old_row, bookmark, None), Some(pending_row));
+                    assert_eq!(microphone_focus_destination(&state, FeedbackPlace { visit: 2, ..place }, scope,
+                        None, apply, bookmark, Some(&review)), None);
+                    assert!(route_visible(&state, view, session, Intent::Confirmed(action), |_| false).is_none());
+
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    let mut observed = (false, false, false, false);
+                    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 620.0));
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                        bp.focus.current = Some(pending_row);
+                        bp.focus.begin(ui, None, true);
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let mut controls = Controls { view, session: Some(session), room_lease: None, frame,
+                            visit: place.visit, key: Id::NULL, pending: None, device_picker: None,
+                            requests: VoiceRequests::default(), ptt_transition: false, block_panel: false,
+                            intent: None, enabled: true };
+                        let surface = VoiceSurface { view, visit: place.visit, session: Some(session), call: Some(scope),
+                            call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None };
+                        let mut panel = Panel { reader_offer: None, left: 10.0, width: 370.0, y: 20.0,
+                            scale, input_blocked: false, clip, gate: VoiceGate::new(None, surface, frame, true, false),
+                            touch_scroll: false, scroll_key: String::new(), member_manual_scroll: false,
+                            member_scroll_in_flight: false, group_member_focus: None };
+                        if let Some(call) = state.voice.call.as_ref() {
+                            render_microphone_details(&mut bp, ui, &state, &mut panel, &mut controls, call, scope, true);
+                        }
+                        observed = (bp.focus.focused().is_some(), panel.gate.next.rows.is_empty(),
+                            controls.pending.is_none() && controls.intent.is_none(),
+                            matches!(panel.reader_offer, Some((id, call, VoiceReaderControl::MicrophonePending))
+                                if id == pending_row && call == scope));
+                    });
+                    textures.finish(&mut output);
+                    assert_eq!(observed, (true, true, true, true));
+                    let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.job.text.as_str()), _ => None,
+                    }).collect::<Vec<_>>();
+                    assert!(labels.contains(&t!("Pending")));
+                    assert!(!labels.contains(&t!("Microphone unavailable")));
+                    let spoken = voice_reader_label(&state, view, scope, VoiceReaderControl::MicrophonePending).unwrap();
+                    assert!(spoken.contains(t!("Pending")) && !spoken.contains(t!("Microphone unavailable")));
+
+                    state.voice.call.as_mut().unwrap().muted = false;
+                    assert_eq!(microphone_focus_destination(&state, place, scope, None, apply, None, Some(&review)),
+                        Some(leave_row_id(scope, place.visit)));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_friend_refusal_holds_exact_fenced_row_without_new_admission() {
+        for accept in [false, true] {
+            let (mut state, session, _) = w17_state(CallTarget::Friend(9));
+            state.voice.call = None;
+            state.voice_call_scope = None;
+            state.friends.insert(9, Relationship::Friend);
+            let view = View::Friend(Some(9));
+            let place = FeedbackPlace { view, session, visit: 1, frame: 10 };
+            let ticket = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+            if accept {
+                state.voice.incoming = vec![9];
+                state.voice.incoming_tickets = vec![ticket];
+            }
+            let action = if accept { Confirm::Accept(ticket) } else { Confirm::Start(CallTarget::Friend(9)) };
+            let row = if accept { voice_id((ticket, "accept")) } else { friend_start_row_id(Some(session), 9) };
+            let mut requests = VoiceRequests { session: Some(session), ..Default::default() };
+            state.voice_problem = Some("existing diagnostic".into());
+            requests.note_admission(action, Some(place), &state, 0.0);
+            assert!(!requests.reconcile(&state), "prior problem cannot settle the attempt");
+            state.voice_problem = Some("new synthetic rejection".into());
+            assert!(requests.reconcile(&state));
+            let next = FeedbackPlace { frame: 11, ..place };
+            assert!(requests.friend_refusal_for(FeedbackPlace { visit: 2, ..next }, &state, action).is_none());
+            assert!(requests.friend_refusal_for(next, &state, Confirm::Start(CallTarget::Friend(10))).is_none());
+
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(850.0, 600.0));
+            let mut observed = (false, false, false);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.current = Some(row);
+                bp.focus.begin(ui, None, true);
+                let controls = Controls { view, session: Some(session), room_lease: None, frame: next.frame,
+                    visit: next.visit, key: Id::NULL, pending: None, device_picker: None, requests: requests.clone(),
+                    ptt_transition: false, block_panel: true, intent: None, enabled: true };
+                let surface = VoiceSurface { view, visit: next.visit, session: Some(session), call: None,
+                    call_presentation: None, room_lease: None, review: None };
+                let mut panel = Panel { reader_offer: None, left: 10.0, width: 410.0, y: 20.0, scale: 1.42,
+                    input_blocked: true, clip, gate: VoiceGate::new(None, surface, next.frame, true, false),
+                    touch_scroll: false, scroll_key: String::new(), member_manual_scroll: false,
+                    member_scroll_in_flight: false, group_member_focus: None };
+                let refusal = controls.requests.friend_refusal_for(next, &state, action);
+                let retained = keep_admission_origin(&mut bp, &controls, row, refusal);
+                let activated = panel.card_with_readout_focus(&mut bp, ui, row, "Synthetic", None, None, false, true, retained);
+                observed = (bp.focus.focused().is_some(), !activated, panel.gate.next.rows.is_empty());
+            });
+            textures.finish(&mut output);
+            assert_eq!(observed, (true, true, true));
+            if accept {
+                state.voice.incoming_tickets.clear();
+                assert!(requests.friend_refusal_for(next, &state, action).is_none(), "retired invite cannot retain another peer row");
+            }
         }
     }
 
@@ -9246,7 +9473,7 @@ mod tests {
         roster(&mut state, vec![55, 44, 0, 44]);
         let pending = Pending { view: place.view, session, visit: place.visit, action: Confirm::JoinRoom(ticket),
             origin: room_row_id(Some(session), 22, 8, Some(ticket)), armed_frame: place.frame - 1,
-            seen_frame: place.frame, room_members: RoomMembership::read(&state, ticket) };
+            seen_frame: place.frame, room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false };
         let intent = || pending.accept(place.frame).unwrap();
         let submit = |state: &State, intent: Intent| route_visible(state, place.view, session, intent, |t| t == ticket);
         roster(&mut state, vec![44, 55]);
@@ -9353,7 +9580,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 let pending = Pending { session, view, visit, action, origin, armed_frame: frame, seen_frame: frame,
-                    room_members: RoomMembership::read(&state, ticket) };
+                    room_members: RoomMembership::read(&state, ticket), microphone_fault_at_open: false };
                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("confirmation"), pending));
                 assert!(cancel_pending(&mut bp, ui.ctx(), session, visit));
                 assert!(!cancel_pending(&mut bp, ui.ctx(), session, visit));

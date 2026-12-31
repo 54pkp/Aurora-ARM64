@@ -2054,8 +2054,10 @@ impl Gate {
     }
 
     pub(super) fn retire_steam_launch(&mut self) {
+        if self.has_displayed() || self.focus_hold.0.is_some() || !self.fenced_group_tracks.is_empty() {
+            self.fresh_direction_after_gap = true;
+        }
         self.steam_launch_readback.clear();
-        self.fresh_direction_after_gap = false;
         self.reset();
     }
 
@@ -2383,6 +2385,13 @@ impl Gate {
         latest:Option<Publication<'_>>,now:Instant){
         hold.prepare(rows.focus.current,now);
         self.remember_focus(&mut hold,rows.focus.current,now);
+        if self.group_rows.is_empty()
+            && hold.0.as_ref().is_some_and(|old|
+                self.displayed.as_ref().is_some_and(|b| b.row_id() != old.id))
+        {
+            hold.0 = None;
+            self.fresh_direction_after_gap = true;
+        }
         if hold.show_missing(rows,latest,now,super::t!("Unavailable")) {
             self.fresh_direction_after_gap = true;
         }
@@ -3600,11 +3609,13 @@ impl Mixer {
     }
 
     pub(super) fn reset(&mut self) {
+        if !self.rows.is_empty() || self.focus_hold.0.is_some() || !self.fresh_direction_tracks.is_empty() {
+            self.fresh_direction_all = true;
+        }
         self.rows.clear();
         self.focus_hold = Default::default();
         self.probe_targets.clear();
         self.readonly_focus = None;
-        self.fresh_direction_all = false;
         self.fresh_direction_tracks.clear();
     }
 
@@ -4416,7 +4427,16 @@ use crate::test_textures::FrameTextures;
         // belongs to the retired A visit, not a newly presented slider.
         assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
         focus.current = Some(binding.row_id());
-        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, vec![])
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, vec![]).is_none(),
+            "held repeat after ambiguous bounce must not write without a fresh direction edge");
+        let fresh_right = vec![Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), latest, 1, fresh_right)
             .expect("new directed gesture on the uniquely running game");
         assert_eq!(fresh.authorize(latest), Some(("41", TrackChange::Volume(31))));
         assert!(pressed.authorize(latest).is_none(), "new visit cannot revive prior intent");
@@ -7838,11 +7858,14 @@ use crate::test_textures::FrameTextures;
                     focus.current = Some(a_id);
                     let mut mixer = Mixer::default();
 
-                    let mut draw_step = |mixer: &mut Mixer, latest: Publication<'_>, delta: i32| {
+                    let mut draw_step = |mixer: &mut Mixer, latest: Publication<'_>, delta: i32, fresh: bool| {
                         let mut intent = None;
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |ui| {
+                                if fresh {
+                                    stamp_gain_direction(ui.ctx(), delta.signum());
+                                }
                                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
                                 child.set_clip_rect(pane);
                                 let prev = focus.current;
@@ -7864,8 +7887,8 @@ use crate::test_textures::FrameTextures;
                     };
 
                     // Paint [A, B], submit fresh gesture on A.
-                    assert!(draw_step(&mut mixer, pub_ab, 0).is_none());
-                    let keep = draw_step(&mut mixer, pub_ab, 1).expect("fresh step on A");
+                    assert!(draw_step(&mut mixer, pub_ab, 0, false).is_none());
+                    let keep = draw_step(&mut mixer, pub_ab, 1, false).expect("fresh step on A");
                     assert_eq!(keep.authorize(pub_ab), Some(("41", TrackChange::Volume(43))));
                     assert!(mixer.owns_receipt(&keep));
 
@@ -7875,7 +7898,7 @@ use crate::test_textures::FrameTextures;
                     }
                     assert!(mixer.owns_receipt(&keep) && keep.active(),
                         "unrelated tail exit must not wipe untouched A's receipt");
-                    let next = draw_step(&mut mixer, pub_a, 1)
+                    let next = draw_step(&mut mixer, pub_a, 1, false)
                         .expect("untouched A keeps exact position and accepts step after tail B exits");
                     assert_eq!(next.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
                     assert!(mixer.owns_receipt(&keep));
@@ -7883,19 +7906,21 @@ use crate::test_textures::FrameTextures;
                     // Real global Mono / Sink cutover retires ALL rows and receipts.
                     mixer.retire_route_gestures();
                     assert!(!mixer.owns_receipt(&keep) && !keep.active());
-                    assert!(draw_step(&mut mixer, pub_a, 1).is_none(), "post-cutover first paint cannot inherit input");
+                    assert!(draw_step(&mut mixer, pub_a, 1, false).is_none(), "post-cutover first paint cannot inherit input");
 
                     // Head row ABOVE A disappearing moves A upward: moved row must NOT inherit input.
                     mixer.reset();
-                    assert!(draw_step(&mut mixer, pub_head_a, 0).is_none());
-                    let moved_old = draw_step(&mut mixer, pub_head_a, 1).expect("settled A below Head");
+                    assert!(draw_step(&mut mixer, pub_head_a, 0, false).is_none());
+                    assert!(draw_step(&mut mixer, pub_head_a, 1, false).is_none(),
+                        "held repeat after mixer reset must not write without fresh direction edge");
+                    let moved_old = draw_step(&mut mixer, pub_head_a, 1, true).expect("settled A below Head");
                     for lost_id in &head_loss.lost_ids {
                         mixer.retire_track_route(*lost_id);
                     }
-                    assert!(draw_step(&mut mixer, pub_a, 1).is_none(),
+                    assert!(draw_step(&mut mixer, pub_a, 1, false).is_none(),
                         "moved row A (after Head above exited) must never inherit input on the shift frame");
                     assert!(!moved_old.active());
-                    let after_shift = draw_step(&mut mixer, pub_a, 1).expect("fresh step after A settles at new position");
+                    let after_shift = draw_step(&mut mixer, pub_a, 1, false).expect("fresh step after A settles at new position");
                     assert_eq!(after_shift.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
 
                     // Back/reopen and account switch retire everything immediately.
@@ -8995,6 +9020,507 @@ use crate::test_textures::FrameTextures;
                     let t_tap = run(&mut mixer, true, touch_end(14, mute_in))
                         .expect("valid touch tap on mute button writes");
                     assert_eq!(t_tap.authorize(latest), Some(("41", TrackChange::Mute { was: false, set: true })));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m31u_restart_and_ambiguous_bounce_fence_held_gamepad_repeats() {
+        let scope_rev1 = AudioScope { account: 17, login: 5, playing: Some(42), playing_revision: 1 };
+        let scope_rev2 = AudioScope { playing_revision: 2, ..scope_rev1 };
+        let tracks_rev1 = w33_observed(&w37_secure_game_track(41, 74, 19, 38));
+        let tracks_rev2 = w33_observed(&w37_secure_game_track(41, 88, 20, 44));
+        let pub_rev1 = Publication {
+            owner: Some(scope_rev1),
+            backend: StreamBackend::ObservedPulseSinkInput,
+            streams: &tracks_rev1,
+        };
+        let pub_rev2 = Publication {
+            owner: Some(scope_rev2),
+            backend: StreamBackend::ObservedPulseSinkInput,
+            streams: &tracks_rev2,
+        };
+        let launch_rev1 = SteamLaunch { scope: scope_rev1, app: 42, process: (19, 732) };
+        let launch_rev2 = SteamLaunch { scope: scope_rev2, app: 42, process: (20, 733) };
+        let id_rev1 = select(Some(42), pub_rev1).unwrap().row_id();
+        let id_rev2 = select(Some(42), pub_rev2).unwrap().row_id();
+        assert_ne!(id_rev1, id_rev2);
+
+        let sc_tracks_7 = w33_observed(&w33_track(41, Some(74), 19, Some(19), 38));
+        let sc_tracks_8 = w33_observed(&w33_track(41, Some(88), 20, Some(20), 52));
+        let pub_sc_7 = w33_publication(&sc_tracks_7);
+        let pub_sc_8 = w33_publication(&sc_tracks_8);
+
+        let mix_id_1 = select_stream(None, pub_rev1, &tracks_rev1[0]).unwrap().row_id();
+        let mix_id_2 = select_stream(None, pub_rev2, &tracks_rev2[0]).unwrap().row_id();
+        assert_ne!(mix_id_1, mix_id_2);
+
+        let key_edge = |key: egui::Key, repeat: bool| vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }];
+        let unused_fallback = Id::new("w53-m31u-unused-fallback");
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+
+                    // --- Part 1: Steam same-game restart (playing_revision 1 -> 2) & Steam->Ambiguous->Steam ---
+                    let mut launch_guard = Some(SyntheticLaunch::new(launch_rev1));
+                    let mut focus = Focus::default();
+                    focus.current = Some(id_rev1);
+                    let mut gate = Gate::default();
+                    // Idle pre-display retire must not arm the gap fence on first launch.
+                    gate.retire_steam_launch();
+                    assert!(!gate.fresh_direction_after_gap);
+
+                    let step_game = |textures: &mut FrameTextures,
+                                     gate: &mut Gate,
+                                     focus: &mut Focus,
+                                     latest: Option<Publication<'_>>,
+                                     delta: i32,
+                                     fresh: bool,
+                                     events: Vec<Event>| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_game(&mut rows, Step { item: prev, delta }, 42, latest, true, false);
+                            rows.focus.end(&[], unused_fallback);
+                        });
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, screen)
+                        });
+                        (intent, texts)
+                    };
+
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev1), 0, false, vec![]).0.is_none());
+                    let rev1_intent = step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev1), 1, false, vec![]).0
+                        .expect("initial Steam launch accepts unstamped first step");
+                    assert_eq!(rev1_intent.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
+
+                    // Steam same-name restart (playing_revision 1 -> 2): Panel::sync_audio_scope +
+                    // Panel::set_game_volume_view call retire_steam_launch() (possibly multiple times).
+                    gate.retire_steam_launch();
+                    gate.retire_steam_launch();
+                    assert!(gate.fresh_direction_after_gap, "retire_steam_launch must latch fence after displayed track");
+                    assert!(!rev1_intent.active());
+                    drop(launch_guard.take());
+                    launch_guard = Some(SyntheticLaunch::new(launch_rev2));
+
+                    // T+1: Focus::end falls back to new restarted row id_rev2; consecutive=false blocks T+1.
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), 1, false, vec![]).0.is_none());
+                    assert_eq!(focus.current, Some(id_rev2));
+                    // T+2..Tn: held repeats (delta=±1, neutral 0, repeat=true key) must NOT write to new process.
+                    for delta in [1, -1, 0, 1] {
+                        assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), delta, false, vec![]).0.is_none(),
+                            "held repeat delta={delta} after Steam restart must be rejected ({lang:?}, {scale})");
+                        assert_eq!(focus.current, Some(id_rev2));
+                    }
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), 1, false, key_edge(egui::Key::ArrowRight, true)).0.is_none(),
+                        "keyboard auto-repeat after Steam restart must be rejected");
+                    // Fresh direction edge writes to restarted process and clears fence.
+                    let rev2_intent = step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), 1, true, vec![]).0
+                        .expect("fresh stamped edge after Steam restart succeeds");
+                    assert_eq!(rev2_intent.authorize(pub_rev2), Some(("41", TrackChange::Volume(49))));
+                    assert!(rev2_intent.authorize(pub_rev1).is_none());
+                    assert!(!gate.fresh_direction_after_gap);
+
+                    // Steam -> Ambiguous -> Steam bounce: set_game_volume_view + draw_ambiguous_game call retire_steam_launch.
+                    gate.retire_steam_launch();
+                    let mut raw_amb = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw_amb.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    let mut amb_out = ctx.run_ui(raw_amb, |ui| {
+                        let prev = focus.current;
+                        focus.begin(ui, None, false);
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus: &mut focus, clip: screen,
+                            span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                            active: true, place: Place::Page, open_style: true,
+                        };
+                        gate.draw_ambiguous_game(&mut rows, Step { item: prev, delta: 1 });
+                        rows.focus.end(&[], unused_fallback);
+                    });
+                    let amb_texts = textures.with_frame(&mut amb_out, |frame, output| {
+                        assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        w53_frame_texts(output, screen)
+                    });
+                    assert!(amb_texts.iter().any(|s| s == super::super::t!("No single running game is confirmed. Use the mixer.")));
+                    // Returning from Ambiguous -> Steam calls retire_steam_launch() again in set_game_volume_view.
+                    gate.retire_steam_launch();
+                    assert!(gate.fresh_direction_after_gap && !rev2_intent.active());
+
+                    // T+1 back on Steam: Focus::end returns focus to id_rev2; T+2..Tn held repeats rejected.
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), 1, false, vec![]).0.is_none());
+                    assert_eq!(focus.current, Some(id_rev2));
+                    for delta in [1, -1, 0, 1] {
+                        assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), delta, false, vec![]).0.is_none(),
+                            "held repeat delta={delta} after Steam->Ambiguous->Steam must be rejected ({lang:?}, {scale})");
+                    }
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), -1, false, key_edge(egui::Key::ArrowLeft, true)).0.is_none());
+                    let after_amb = step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev2), -1, false, key_edge(egui::Key::ArrowLeft, false)).0
+                        .expect("fresh repeat=false key edge after Ambiguous bounce succeeds");
+                    assert_eq!(after_amb.authorize(pub_rev2), Some(("41", TrackChange::Volume(39))));
+                    drop(launch_guard);
+
+                    // --- Part 2: Shortcut same-name restart (serial 7 -> 8) ---
+                    let live_7 = Arc::new(AtomicBool::new(true));
+                    let live_8 = Arc::new(AtomicBool::new(true));
+                    let lease_7 = w33_lease(7, &live_7);
+                    let lease_8 = ShortcutAuthority {
+                        identity: ShortcutIdentity { serial: 8, pid: 20, start_ticks: 733, ..lease_7.identity },
+                        proof: ShortcutProof::Fixture(Arc::clone(&live_8)),
+                    };
+                    let sc_id_7 = select_shortcut(&lease_7, pub_sc_7).unwrap().row_id();
+                    let sc_id_8 = select_shortcut(&lease_8, pub_sc_8).unwrap().row_id();
+                    assert_ne!(sc_id_7, sc_id_8);
+
+                    let mut sc_focus = Focus::default();
+                    sc_focus.current = Some(sc_id_7);
+                    let mut sc_gate = Gate::default();
+
+                    let step_shortcut = |textures: &mut FrameTextures,
+                                         gate: &mut Gate,
+                                         focus: &mut Focus,
+                                         lease: &ShortcutAuthority,
+                                         latest: Option<Publication<'_>>,
+                                         delta: i32,
+                                         fresh: bool,
+                                         events: Vec<Event>| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_shortcut(&mut rows, Step { item: prev, delta }, Some(lease), latest, true, false);
+                            rows.focus.end(&[], unused_fallback);
+                        });
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_7, Some(pub_sc_7), 0, false, vec![]).is_none());
+                    let sc7_intent = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_7, Some(pub_sc_7), 1, false, vec![])
+                        .expect("initial shortcut step succeeds");
+                    assert_eq!(sc7_intent.authorize(pub_sc_7), Some(("41", TrackChange::Volume(43))));
+
+                    // Shortcut restarts (serial 7 -> 8): set_game_volume_view calls retire_steam_launch.
+                    live_7.store(false, Ordering::Release);
+                    sc_gate.retire_steam_launch();
+                    assert!(sc_gate.fresh_direction_after_gap && !sc7_intent.active());
+
+                    // T+1 falls back to sc_id_8; T+2..Tn held repeats must NOT write to new shortcut process.
+                    assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_8, Some(pub_sc_8), 1, false, vec![]).is_none());
+                    assert_eq!(sc_focus.current, Some(sc_id_8));
+                    for delta in [1, -1, 0, 1] {
+                        assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_8, Some(pub_sc_8), delta, false, vec![]).is_none(),
+                            "held repeat delta={delta} after Shortcut serial 7->8 restart must be rejected ({lang:?}, {scale})");
+                        assert_eq!(sc_focus.current, Some(sc_id_8));
+                    }
+                    assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_8, Some(pub_sc_8), 1, false, key_edge(egui::Key::ArrowRight, true)).is_none());
+                    let sc8_intent = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_8, Some(pub_sc_8), 1, true, vec![])
+                        .expect("fresh edge after Shortcut restart succeeds");
+                    assert_eq!(sc8_intent.authorize(pub_sc_8), Some(("41", TrackChange::Volume(57))));
+                    assert!(sc8_intent.authorize(pub_sc_7).is_none());
+
+                    // --- Part 3: Mixer::reset() after active rows fences held repeats until fresh edge ---
+                    let mut mix_focus = Focus::default();
+                    mix_focus.current = Some(mix_id_1);
+                    let mut mixer = Mixer::default();
+                    // Idle pre-display reset must not arm fresh_direction_all.
+                    mixer.reset();
+                    assert!(!mixer.fresh_direction_all);
+
+                    let step_mixer = |textures: &mut FrameTextures,
+                                      mixer: &mut Mixer,
+                                      focus: &mut Focus,
+                                      latest: Option<Publication<'_>>,
+                                      delta: i32,
+                                      fresh: bool,
+                                      events: Vec<Event>| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 20.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = mixer.draw(&mut rows, Step { item: prev, delta }, latest, true, false);
+                            rows.focus.end(&[], unused_fallback);
+                        });
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    assert!(step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev1), 0, false, vec![]).is_none());
+                    let mix1_intent = step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev1), 1, false, vec![])
+                        .expect("initial mixer step succeeds");
+                    assert_eq!(mix1_intent.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
+
+                    // Repeated Mixer::reset() (e.g. scope rev1 -> None -> rev2) latches and preserves fence.
+                    mixer.reset();
+                    mixer.reset();
+                    assert!(mixer.fresh_direction_all && !mix1_intent.active());
+
+                    // T+1 falls back to mix_id_2; T+2..Tn held repeats rejected; fresh edge writes.
+                    assert!(step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev2), 1, false, vec![]).is_none());
+                    assert_eq!(mix_focus.current, Some(mix_id_2));
+                    for delta in [1, -1, 0, 1] {
+                        assert!(step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev2), delta, false, vec![]).is_none(),
+                            "held repeat delta={delta} after Mixer::reset must be rejected ({lang:?}, {scale})");
+                        assert_eq!(mix_focus.current, Some(mix_id_2));
+                    }
+                    assert!(step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev2), 1, false, key_edge(egui::Key::ArrowRight, true)).is_none());
+                    let mix2_intent = step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev2), 1, true, vec![])
+                        .expect("fresh edge after Mixer::reset succeeds");
+                    assert_eq!(mix2_intent.authorize(pub_rev2), Some(("41", TrackChange::Volume(49))));
+                    assert!(!mixer.fresh_direction_all);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m31u_single_track_replacement_drops_stale_hold_and_fences_repeats() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let t41 = w33_observed(&w37_secure_game_track(41, 74, 19, 38));
+        let t42 = w33_observed(&w37_secure_game_track(42, 75, 19, 60));
+        let pub_41 = w37_live_game(&t41);
+        let pub_42 = w37_live_game(&t42);
+        let id_41 = select(Some(42), pub_41).unwrap().row_id();
+        let id_42 = select(Some(42), pub_42).unwrap().row_id();
+        assert_ne!(id_41, id_42);
+
+        let live = Arc::new(AtomicBool::new(true));
+        let lease = w33_lease(7, &live);
+        let sc41 = w33_observed(&w33_track(41, Some(74), 19, Some(19), 38));
+        let sc42 = w33_observed(&w33_track(42, Some(75), 19, Some(19), 50));
+        let pub_sc41 = w33_publication(&sc41);
+        let pub_sc42 = w33_publication(&sc42);
+        let sc_id_41 = select_shortcut(&lease, pub_sc41).unwrap().row_id();
+        let sc_id_42 = select_shortcut(&lease, pub_sc42).unwrap().row_id();
+        assert_ne!(sc_id_41, sc_id_42);
+
+        let sibling_id = Id::new("w53-m31u-sibling-row");
+        let key_edge = |repeat: bool| vec![Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }];
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+
+                    // --- Part 1: Steam single-track #41 -> #42 replacement vs true disconnect ---
+                    let mut focus = Focus::default();
+                    focus.current = Some(id_41);
+                    let mut gate = Gate::default();
+
+                    let step_game = |textures: &mut FrameTextures,
+                                     gate: &mut Gate,
+                                     focus: &mut Focus,
+                                     latest: Option<Publication<'_>>,
+                                     delta: i32,
+                                     fresh: bool,
+                                     events: Vec<Event>,
+                                     fallback: &[Id]| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut has_41 = false;
+                        let mut has_42 = false;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_game(&mut rows, Step { item: prev, delta }, 42, latest, true, false);
+                            has_41 = rows.focus.exists(id_41);
+                            has_42 = rows.focus.exists(id_42);
+                            let sib_rect = rows.next_rect(48.0);
+                            let _ = rows.focus.item(rows.ui, sibling_id, sib_rect, screen, Place::Page);
+                            rows.focus.end(fallback, sibling_id);
+                        });
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, screen)
+                        });
+                        (intent, texts, has_41, has_42)
+                    };
+
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_41), 0, false, vec![], &[id_41]).0.is_none());
+                    let old = step_game(&mut textures, &mut gate, &mut focus, Some(pub_41), 1, false, vec![], &[id_41]).0
+                        .expect("initial track #41 writes");
+                    assert_eq!(old.authorize(pub_41), Some(("41", TrackChange::Volume(43))));
+                    assert_eq!(gate.focus_hold.0.as_ref().map(|h| h.id), Some(id_41));
+
+                    // Track switches #41 -> #42 (same game, same PID): healthy #42 renders without
+                    // stale Unavailable anchor below it, focus falls onto #42, and fence arms.
+                    let (sw, sw_texts, has_41, has_42) =
+                        step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), 1, false, vec![], &[id_42]);
+                    assert!(sw.is_none() && !old.active());
+                    assert!(!has_41 && has_42, "dead #41 anchor must not coexist with healthy replacement #42");
+                    assert!(!sw_texts.iter().any(|s| s == super::super::t!("Unavailable")),
+                        "healthy single-track replacement #42 must not render bogus Unavailable note ({lang:?}, {scale})");
+                    assert!(gate.focus_hold.0.is_none());
+                    assert!(gate.fresh_direction_after_gap);
+                    assert_eq!(focus.current, Some(id_42), "focus must move to healthy #42 instead of locking on dead #41");
+
+                    // Held repeats on #42 must be rejected until a fresh direction edge arrives.
+                    for delta in [1, -1, 0, 1] {
+                        let (intent, texts, _, _) =
+                            step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), delta, false, vec![], &[id_42]);
+                        assert!(intent.is_none(), "held repeat delta={delta} on replacement #42 must be rejected");
+                        assert!(!texts.iter().any(|s| s == super::super::t!("Unavailable")));
+                        assert_eq!(focus.current, Some(id_42));
+                    }
+                    assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), 1, false, key_edge(true), &[id_42]).0.is_none());
+                    let new_42 = step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), 1, true, vec![], &[id_42]).0
+                        .expect("fresh edge on replacement #42 succeeds");
+                    assert_eq!(new_42.authorize(pub_42), Some(("42", TrackChange::Volume(65))));
+                    assert_eq!(gate.focus_hold.0.as_ref().map(|h| h.id), Some(id_42));
+
+                    // True disconnect (self.displayed == None) STILL preserves the 8-second hotplug focus anchor.
+                    let (gap, gap_texts, _, gap_has_42) =
+                        step_game(&mut textures, &mut gate, &mut focus, None, 1, false, vec![], &[sibling_id]);
+                    assert!(gap.is_none() && gate.displayed.is_none() && gap_has_42);
+                    assert_eq!(focus.current, Some(id_42), "true disconnect must retain TrackFocusHold anchor");
+                    assert!(gap_texts.iter().any(|s| s == super::super::t!("Unavailable")));
+                    assert!(gate.focus_hold.0.is_some() && gate.fresh_direction_after_gap);
+
+                    // Returning after true disconnect fences held repeats across T+1 and T+2, then accepts a fresh edge.
+                    for delta in [1, 1, 0, -1] {
+                        assert!(step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), delta, false, vec![], &[sibling_id]).0.is_none());
+                        assert_eq!(focus.current, Some(id_42));
+                    }
+                    let rec = step_game(&mut textures, &mut gate, &mut focus, Some(pub_42), 1, false, key_edge(false), &[sibling_id]).0
+                        .expect("fresh key edge after true disconnect succeeds");
+                    assert_eq!(rec.authorize(pub_42), Some(("42", TrackChange::Volume(65))));
+
+                    // --- Part 2: Shortcut single-track #41 -> #42 replacement vs true disconnect ---
+                    let mut sc_focus = Focus::default();
+                    sc_focus.current = Some(sc_id_41);
+                    let mut sc_gate = Gate::default();
+
+                    let step_shortcut = |textures: &mut FrameTextures,
+                                         gate: &mut Gate,
+                                         focus: &mut Focus,
+                                         latest: Option<Publication<'_>>,
+                                         delta: i32,
+                                         fresh: bool,
+                                         events: Vec<Event>,
+                                         fallback: &[Id]| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut has_41 = false;
+                        let mut has_42 = false;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_shortcut(&mut rows, Step { item: prev, delta }, Some(&lease), latest, true, false);
+                            has_41 = rows.focus.exists(sc_id_41);
+                            has_42 = rows.focus.exists(sc_id_42);
+                            let sib_rect = rows.next_rect(48.0);
+                            let _ = rows.focus.item(rows.ui, sibling_id, sib_rect, screen, Place::Page);
+                            rows.focus.end(fallback, sibling_id);
+                        });
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, screen)
+                        });
+                        (intent, texts, has_41, has_42)
+                    };
+
+                    assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, Some(pub_sc41), 0, false, vec![], &[sc_id_41]).0.is_none());
+                    let sc_old = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, Some(pub_sc41), 1, false, vec![], &[sc_id_41]).0
+                        .expect("initial shortcut track #41 writes");
+                    assert_eq!(sc_old.authorize(pub_sc41), Some(("41", TrackChange::Volume(43))));
+                    assert_eq!(sc_gate.focus_hold.0.as_ref().map(|h| h.id), Some(sc_id_41));
+
+                    let (sc_sw, sc_texts, sc_has_41, sc_has_42) =
+                        step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, Some(pub_sc42), 1, false, vec![], &[sc_id_42]);
+                    assert!(sc_sw.is_none() && !sc_old.active());
+                    assert!(!sc_has_41 && sc_has_42);
+                    assert!(!sc_texts.iter().any(|s| s == super::super::t!("Unavailable")),
+                        "shortcut single-track replacement #42 must not render bogus Unavailable note ({lang:?}, {scale})");
+                    assert!(sc_gate.focus_hold.0.is_none() && sc_gate.fresh_direction_after_gap);
+                    assert_eq!(sc_focus.current, Some(sc_id_42));
+
+                    for delta in [1, -1, 0, 1] {
+                        assert!(step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, Some(pub_sc42), delta, false, vec![], &[sc_id_42]).0.is_none());
+                        assert_eq!(sc_focus.current, Some(sc_id_42));
+                    }
+                    let sc_new = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, Some(pub_sc42), 1, true, vec![], &[sc_id_42]).0
+                        .expect("fresh edge on shortcut replacement #42 succeeds");
+                    assert_eq!(sc_new.authorize(pub_sc42), Some(("42", TrackChange::Volume(55))));
+
+                    // True disconnect on shortcut still retains TrackFocusHold anchor.
+                    let (sc_gap, sc_gap_texts, _, sc_gap_has_42) =
+                        step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, None, 1, false, vec![], &[sibling_id]);
+                    assert!(sc_gap.is_none() && sc_gate.displayed.is_none() && sc_gap_has_42);
+                    assert_eq!(sc_focus.current, Some(sc_id_42));
+                    assert!(sc_gap_texts.iter().any(|s| s == super::super::t!("Unavailable")));
                 }
             });
         }

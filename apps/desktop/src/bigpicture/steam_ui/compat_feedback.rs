@@ -708,17 +708,50 @@ fn retire_feedback_press(bp: &mut BigPicture, target: Option<Id>) {
     bp.preferred = target;
 }
 
-/// Properties asks the service once on actual page entry. The reply is only a
-/// rail capability, not permission to submit. A leave/return obtains a fresh
-/// inbox, never reusing a previously selected option or confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialDiscovery {
+    Pending,
+    Interrupted,
+    Finished,
+}
+
+/// Properties discovers a rail capability, not permission to submit.
+/// Only an interrupted initial discovery can be repeated automatically.
 pub(crate) struct PropertiesVisit {
     flow: DetailVisit,
     eligible: bool,
     selected: bool,
     blocked: bool,
     surface_clear: bool,
+    initial_discovery: InitialDiscovery,
 }
 impl PropertiesVisit {
+    fn observe_initial_discovery(&mut self, ctx: &egui::Context) {
+        if self.initial_discovery != InitialDiscovery::Pending { return; }
+        self.initial_discovery = match self.flow.event {
+            Event::Loading => return,
+            Event::Failed(Error::Unavailable | Error::Busy | Error::Expired) | Event::Cancelled
+                if !self.flow.offered && !self.flow.unverified => {
+                    ctx.request_repaint();
+                    InitialDiscovery::Interrupted
+                }
+            _ => InitialDiscovery::Finished,
+        };
+    }
+    fn recover_initial_discovery(
+        &mut self, state: &client::State, live: Option<Scope>,
+    ) -> Option<client::Command> {
+        if self.initial_discovery != InitialDiscovery::Interrupted
+            || self.eligible || self.selected || self.flow.offered || self.flow.unverified
+            || self.flow.view.is_some() || self.flow.stage != Stage::Hidden
+            || live != Some(self.flow.scope)
+        {
+            return None;
+        }
+        let command = self.reopen(state, live)?;
+        self.initial_discovery = InitialDiscovery::Finished;
+        Some(command)
+    }
     fn withdraw(&mut self) { self.flow.withdraw(); }
     fn block(&mut self, bp: &mut BigPicture) { self.suspend(bp, false); }
     fn suspend(&mut self, bp: &mut BigPicture, offline_same_tab: bool) {
@@ -736,7 +769,12 @@ impl PropertiesVisit {
             }
         } else { None };
         let focus = self.flow.owns_focus(bp.focus.current);
+        let initial_loading = self.initial_discovery == InitialDiscovery::Pending
+            && self.flow.event == Event::Loading;
         self.withdraw();
+        if initial_loading && !self.flow.unverified {
+            self.initial_discovery = InitialDiscovery::Interrupted;
+        }
         if !self.flow.unverified { self.flow.draft = draft; }
         self.blocked = true;
         if focus || self.selected { retire_feedback_press(bp, None); }
@@ -786,6 +824,7 @@ impl PropertiesVisit {
                 (bp.focus.current == Some(self.flow.action_row_id(index, *action))).then_some(*action))
         } else { None };
         self.flow.poll(state, ctx);
+        self.observe_initial_discovery(ctx);
         if self.flow.unverified {
             self.eligible = false;
         } else if let Some(seen) = observed(self.flow.event) {
@@ -845,6 +884,7 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
         bp.properties_compat_feedback = Some(PropertiesVisit {
             flow: DetailVisit::for_host(scope, view, Host::Properties),
             eligible: false, selected: false, blocked: false, surface_clear: true,
+            initial_discovery: InitialDiscovery::Pending,
         });
         f.app.client.send(command); // read-only discovery, no choice or write
     }
@@ -853,6 +893,14 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
     let eligible = visit.eligible;
     visit.surface_clear = allowed && feedback_ui_clear(ui);
+    // An interrupted first read never created a visible tab from which to retry.
+    // Reopen only the current clear, online, non-Feedback surface, at most once.
+    if visit.surface_clear && !active && scope == Some(visit.flow.scope)
+        && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)
+        && let Some(command) = visit.recover_initial_discovery(&f.app.state, scope)
+    {
+        f.app.client.send(command); // fresh READ only; old View and input were revoked
+    }
     if visit.surface_clear && active && visit.selected && visit.flow.unverified
         && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)
     {
@@ -1013,7 +1061,8 @@ mod tests {
         let (view, opening) = state.open_compatibility_feedback(42).unwrap();
         drop(opening); // All tests discard the real read command; no network.
         let flow = DetailVisit::for_host(scope, view, Host::Properties);
-        (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, surface_clear: true })
+        (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false,
+            surface_clear: true, initial_discovery: InitialDiscovery::Finished })
     }
 
     #[inline(never)]
@@ -1501,6 +1550,135 @@ mod tests {
             properties_status(true, false, Event::Ready(denied)));
         assert_eq!(properties_status(false, true, Event::Cancelled), [offline[0], unknown[0]]);
         assert_ne!(unknown, properties_status(true, false, Event::Failed(Error::NotEligible)));
+    }
+
+    #[test]
+    fn w53_properties_feedback_discovery_resumes_after_interrupted_initial_read() {
+        const CHILD: &str = "AURORA_M31V_FEEDBACK_DISCOVERY_CHILD";
+        const DONE: &str = "M31V_REAL_PROPERTIES_DISCOVERY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_properties_feedback_discovery_resumes_after_interrupted_initial_read");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("run isolated Properties discovery fixture");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "isolated fixture exited {}: {}\n{}", out.status, String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("must never construct a live client");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx); // no actor; commands stay synthetic and local
+        app.demo = false;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = 1;
+        app.state.launch_epoch = 7;
+        app.state.account = "properties-discovery-fixture".into();
+        app.state.link = client::Link::Online;
+        app.state.apps = Some([42, 43, 44, 45].map(|id| (id, model::OwnedApp {
+            app_id: id, name: format!("Synthetic {id}"), kind: "game".into(), ..Default::default()
+        })).into_iter().collect());
+        let mut bp = boxed_bigpicture();
+        bp.active = true;
+        let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+        bp.sync_skin_with_ctx(&ctx);
+        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, id, focused, width, scale| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 540.0));
+            let view = Rect::from_min_max(pos2(0.0, 38.0), pos2(width, 504.0));
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused,
+                time: Some(now), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                    view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                super::super::game_menus::draw_properties(bp, ui, &mut f, view.top(), id);
+                let tab = bp.manage.property_tab.id();
+                bp.focus.end(&[bp.preferred.unwrap_or(tab)], tab);
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty());
+            assert!(bp.manage.property_tab == GamePropertiesTab::General);
+            if let Some(visit) = &bp.properties_compat_feedback {
+                assert!(!visit.offered(false) && !visit.selected);
+                assert!(visit.flow.review.is_none() && visit.flow.intent.is_none());
+                assert!(visit.flow.stage == Stage::Hidden);
+            }
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|command| matches!(command, client::Command::CompatibilityFeedback(_)))
+                .collect::<Vec<_>>()
+        };
+
+        // Normal first READ; focus/coverage and offline frames never dispatch.
+        bp.open(Page::GameManage(42), 0.0);
+        let old = frame(&mut bp, &mut app, 42, true, 960.0, 1.42);
+        assert_eq!(old.len(), 1);
+        let first_scope = bp.properties_compat_feedback.as_ref().unwrap().flow.scope;
+        assert!(frame(&mut bp, &mut app, 42, false, 960.0, 1.42).is_empty());
+        app.state.link = client::Link::Offline;
+        assert!(frame(&mut bp, &mut app, 42, true, 960.0, 1.42).is_empty());
+        assert!(bp.properties_compat_feedback.as_ref().unwrap().flow.view.is_none());
+        app.state.link = client::Link::Online;
+        assert_eq!(frame(&mut bp, &mut app, 42, true, 720.0, 1.0).len(), 1);
+        let retry = bp.properties_compat_feedback.as_ref().unwrap();
+        assert!(retry.flow.scope == first_scope && retry.flow.view.is_some());
+        assert_eq!(retry.initial_discovery, InitialDiscovery::Finished);
+        assert!(frame(&mut bp, &mut app, 42, false, 720.0, 1.0).is_empty());
+        assert!(frame(&mut bp, &mut app, 42, true, 720.0, 1.0).is_empty(),
+            "a second interruption must not mint another automatic READ");
+
+        // A different game gets its own first READ, not a revival of the old ticket.
+        bp.open(Page::GameManage(43), 0.1);
+        assert_eq!(frame(&mut bp, &mut app, 43, true, 960.0, 1.42).len(), 1);
+        let first = bp.properties_compat_feedback.as_mut().unwrap();
+        assert!(first.flow.scope != first_scope && first.flow.scope.app == 43);
+        drop(old);
+        // Inject the same typed result the production View projects; no RPC.
+        first.flow.project_event(Event::Failed(Error::Unavailable), &ctx);
+        first.observe_initial_discovery(&ctx);
+        assert_eq!(frame(&mut bp, &mut app, 43, true, 960.0, 1.42).len(), 1);
+        assert!(frame(&mut bp, &mut app, 43, true, 960.0, 1.42).is_empty());
+
+        // A definitive negative result is not an interrupted discovery.
+        bp.open(Page::GameManage(44), 0.2);
+        assert_eq!(frame(&mut bp, &mut app, 44, true, 960.0, 1.42).len(), 1);
+        let denied = bp.properties_compat_feedback.as_mut().unwrap();
+        denied.flow.project_event(Event::Ready(State { prompt: Some(false),
+            eligible: Some(false), existing: None }), &ctx);
+        denied.observe_initial_discovery(&ctx);
+        assert!(frame(&mut bp, &mut app, 44, true, 960.0, 1.42).is_empty());
+        assert_eq!(bp.properties_compat_feedback.as_ref().unwrap().initial_discovery,
+            InitialDiscovery::Finished);
+
+        // An interrupted A cannot recover after a route/visit switch, even if A's
+        // app id is supplied to the scope check by a retired renderer.
+        bp.open(Page::GameManage(45), 0.3);
+        assert_eq!(frame(&mut bp, &mut app, 45, true, 960.0, 1.42).len(), 1);
+        assert!(frame(&mut bp, &mut app, 45, false, 960.0, 1.42).is_empty());
+        let mut retiring = bp.properties_compat_feedback.take().unwrap();
+        let stale = Scope { visit: retiring.flow.scope.visit.wrapping_add(1), ..retiring.flow.scope };
+        assert!(retiring.recover_initial_discovery(&app.state, Some(stale)).is_none());
+        assert!(retiring.flow.view.is_none());
+        println!("{DONE}");
     }
 
     #[test]

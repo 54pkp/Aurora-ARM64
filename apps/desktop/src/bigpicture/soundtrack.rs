@@ -429,6 +429,81 @@ impl Active {
     }
 
     #[cfg(any(target_os = "linux", test))]
+    fn take_unstarted_plan_change_for_eof(
+        &mut self,
+        token: u64,
+        grant: &Grant,
+        generation: u64,
+        now: ClockStamp,
+    ) -> Option<SettingChange> {
+        if self.token != token
+            || &self.grant != grant
+            || self.latest_generation != Some(generation)
+            || self.closed_generation == Some(generation)
+            || !now.fresh_since(self.grant_seen_at)
+        {
+            return None;
+        }
+        let pending = self.pending?;
+        let Transport::Player(change) = pending.action else {
+            return None;
+        };
+        if !matches!(change, SettingChange::Repeat { .. } | SettingChange::Shuffle { .. })
+            || pending.generation != generation
+            || pending.started_at.is_some()
+        {
+            return None;
+        }
+        if !now.fresh_since(pending.queued_at)
+            || !self.admits_seek(generation, pending.action, now)
+            || !self.view.as_ref().is_some_and(|(v, seen)| {
+                now.fresh_since(*seen) && admitted(v, generation, pending.action)
+            })
+        {
+            return None;
+        }
+        self.retire_pending();
+        Some(change)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn note_output_unknown(
+        &mut self,
+        token: u64,
+        grant: &Grant,
+        generation: u64,
+        seen: ClockStamp,
+    ) -> bool {
+        if self.token != token
+            || &self.grant != grant
+            || self.latest_generation != Some(generation)
+            || self.closed_generation == Some(generation)
+        {
+            return false;
+        }
+        self.output_unknown = Some((generation, seen));
+        true
+    }
+
+    fn output_unconfirmed_at(&self, now: ClockStamp) -> bool {
+        self.view.is_none()
+            && self.output_unknown.is_some_and(|(g, at)| {
+                self.latest_generation == Some(g) && now.fresh_since(at)
+            })
+    }
+
+    fn admits_stop_while_output_unknown(&self, generation: u64, now: ClockStamp) -> bool {
+        generation != 0
+            && self.latest_generation == Some(generation)
+            && self.output_unconfirmed_at(now)
+    }
+
+    fn admits_transport(&mut self, generation: u64, action: Transport, stamp: ClockStamp) -> bool {
+        self.published_view_at(stamp).is_some_and(|read| admitted(read, generation, action))
+            || (action == Transport::Stop && self.admits_stop_while_output_unknown(generation, stamp))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     fn claim_paused_seek_reload(
         &mut self,
         token: u64,
@@ -577,6 +652,7 @@ impl Active {
     fn detail_view(
         &mut self,
         app_id: u32,
+        root: &Path,
         contains: impl Fn(&TrackClockView) -> bool,
         now: ClockStamp,
     ) -> Option<DetailReadback> {
@@ -584,19 +660,40 @@ impl Active {
             return None;
         }
         let snapshot = self.published_view_at(now).cloned();
-        let clock = self.clock.as_ref().filter(|clock| now.fresh_since(clock.seen) && contains(clock))?;
-        if let Some(snapshot) = snapshot {
-            let settings = self.settings.and_then(|(g, settings, seen)| {
-                (g == clock.generation && seen == clock.seen && now.fresh_since(seen))
-                    .then_some(settings)
-            });
-            return (snapshot.generation == clock.generation)
-                .then(|| DetailReadback::Ready(snapshot, clock.clone(), settings));
+        if let Some(clock) = self.clock.as_ref() {
+            if !now.fresh_since(clock.seen) || !contains(clock) {
+                return None;
+            }
+            if let Some(snapshot) = snapshot {
+                let settings = self.settings.and_then(|(g, settings, seen)| {
+                    (g == clock.generation && seen == clock.seen && now.fresh_since(seen))
+                        .then_some(settings)
+                });
+                return (snapshot.generation == clock.generation)
+                    .then(|| DetailReadback::Ready(snapshot, clock.clone(), settings));
+            }
+            let pending = self.pending?;
+            return (pending.generation == clock.generation
+                && matches!(pending.action, Transport::Previous | Transport::Pause | Transport::Resume
+                    | Transport::Next | Transport::Seek(_) | Transport::Player(_)))
+                .then_some(DetailReadback::Awaiting(pending.action));
+        }
+        if snapshot.is_some()
+            || self.grant.root.as_path() != root
+            || !now.fresh_since(self.grant_seen_at)
+        {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", test))]
+        if self.rejected_skip.is_some() {
+            return None;
         }
         let pending = self.pending?;
-        (pending.generation == clock.generation
-            && matches!(pending.action, Transport::Previous | Transport::Pause | Transport::Resume
-                | Transport::Next | Transport::Seek(_) | Transport::Player(_)))
+        let started = pending.started_at?;
+        (pending.generation != 0
+            && self.latest_generation.is_some_and(|g| g >= pending.generation)
+            && matches!(pending.action, Transport::Next | Transport::Previous)
+            && now.within(started, Duration::from_secs(4)))
             .then_some(DetailReadback::Awaiting(pending.action))
     }
 
@@ -1042,8 +1139,7 @@ pub(crate) fn qam_output_unconfirmed(app: &SteamApp) -> bool {
     let Some(s) = SERVICE.get().and_then(Option::as_ref) else {return false;};
     let Ok(mut slot) = s.state.lock() else {return false;};
     retain_grant(&mut slot, |g| grant(app, g.app_id, &g.root));
-    slot.as_ref().is_some_and(|a| a.pending.is_none() && a.view.is_none() &&
-        a.output_unknown.is_some_and(|(g, at)| a.latest_generation == Some(g) && ClockStamp::now().fresh_since(at)))
+    slot.as_ref().is_some_and(|a| a.output_unconfirmed_at(ClockStamp::now()))
 }
 
 pub(super) fn detail_readback(
@@ -1056,6 +1152,7 @@ pub(super) fn detail_readback(
     retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
     active.as_mut()?.detail_view(
         app_id,
+        &album.root_dir,
         |clock| detail_album_contains(album, clock),
         ClockStamp::now(),
     )
@@ -1139,7 +1236,7 @@ fn enqueue_transport(a: &mut Active, generation: u64, action: Transport, stamp: 
 
 pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> bool {
     transport_checked(app, generation, action, |active, stamp| {
-        active.published_view_at(stamp).is_some_and(|read| admitted(read, generation, action))
+        active.admits_transport(generation, action, stamp)
     })
 }
 
@@ -1150,7 +1247,7 @@ pub(super) fn transport_detail_control(
     // Match the exact visible album and full receipt under the same lock as
     // queue admission, so a changed live capability cannot race the click.
     transport_checked(app, shown.generation, action, |active, stamp| {
-        active.detail_view(app_id, |clock| detail_album_contains(album, clock), stamp)
+        active.detail_view(app_id, &album.root_dir, |clock| detail_album_contains(album, clock), stamp)
             .is_some_and(|read| read.confirms_detail_control(shown, action))
     })
 }
@@ -1288,24 +1385,24 @@ pub(super) fn assert_detail_view_player_settings_awaiting() {
     assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(clock_vals), stamp(1)));
     // Without matching settings, Ready carries None.
     assert!(matches!(
-        active.detail_view(4, in_album, stamp(2)),
+        active.detail_view(4, &grant.root, in_album, stamp(2)),
         Some(DetailReadback::Ready(_, _, None))
     ));
     // Mismatched timestamp or generation must not be exposed.
     active.settings = Some((6, base_settings, stamp(0)));
     assert!(matches!(
-        active.detail_view(4, in_album, stamp(2)),
+        active.detail_view(4, &grant.root, in_album, stamp(2)),
         Some(DetailReadback::Ready(_, _, None))
     ));
     active.settings = Some((7, base_settings, stamp(1)));
     assert!(matches!(
-        active.detail_view(4, in_album, stamp(2)),
+        active.detail_view(4, &grant.root, in_album, stamp(2)),
         Some(DetailReadback::Ready(_, _, None))
     ));
     // Same-generation, same-stamp fresh settings are exposed on Ready.
     active.settings = Some((6, base_settings, stamp(1)));
     assert!(matches!(
-        active.detail_view(4, in_album, stamp(2)),
+        active.detail_view(4, &grant.root, in_album, stamp(2)),
         Some(DetailReadback::Ready(ref s, _, Some(got))) if s.generation == 6 && got == base_settings
     ));
 
@@ -1343,7 +1440,7 @@ pub(super) fn assert_detail_view_player_settings_awaiting() {
         // While awaiting player setting readback, detail_view returns Awaiting instead of None.
         assert!(active.published_view_at(stamp(t)).is_none());
         assert!(matches!(
-            active.detail_view(4, in_album, stamp(t)),
+            active.detail_view(4, &grant.root, in_album, stamp(t)),
             Some(DetailReadback::Awaiting(Transport::Player(c))) if c == change
         ));
         // Once fresh readback confirms the new setting, detail_view returns Ready with updated settings.
@@ -1351,7 +1448,7 @@ pub(super) fn assert_detail_view_player_settings_awaiting() {
         assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(clock_vals), stamp(t)));
         active.settings = Some((6, reached, stamp(t)));
         assert!(matches!(
-            active.detail_view(4, in_album, stamp(t + 1)),
+            active.detail_view(4, &grant.root, in_album, stamp(t + 1)),
             Some(DetailReadback::Ready(_, _, Some(got))) if got == reached && change.reached(got)
         ));
         t += 5;
@@ -1668,10 +1765,10 @@ mod tests {
                 active.note_seek_accepted(5, &grant, ticket, from);
                 assert!(sample(&mut active, 5, from)); // Same position is not progress.
                 let inside = |_: &TrackClockView| true;
-                assert!(matches!(active.detail_view(4, inside, at(5)),
+                assert!(matches!(active.detail_view(4, &grant.root, inside, at(5)),
                     Some(DetailReadback::Awaiting(Transport::Seek(q))) if q == target));
                 assert!(sample(&mut active, 6, target));
-                assert!(matches!(active.detail_view(4, inside, at(6)),
+                assert!(matches!(active.detail_view(4, &grant.root, inside, at(6)),
                     Some(DetailReadback::Ready(view, clock, _))
                         if view.paused == paused && clock.position_ms == Some(target)));
             }
@@ -1751,19 +1848,19 @@ mod tests {
         let in_album = |clock: &TrackClockView| [a, b].iter().any(|path|
             clock.matches_track(&grant.root, &grant.root.join(path)));
         assert!(active.clock_view(stamp(2)).is_none()); // Queue is not pause proof.
-        assert!(matches!(active.detail_view(4, in_album, stamp(2)),
+        assert!(matches!(active.detail_view(4, &grant.root, in_album, stamp(2)),
             Some(DetailReadback::Awaiting(Transport::Pause))));
-        assert!(active.detail_view(4, |_| false, stamp(2)).is_none()); // Empty/other album.
+        assert!(active.detail_view(4, &grant.root, |_| false, stamp(2)).is_none()); // Empty/other album.
         assert!(sample(&mut active, 6, a, true, 22_000, 3));
         assert!(active.published_view_at(stamp(90)).unwrap().paused);
         assert_eq!(active.clock_view(stamp(90)).unwrap().position_ms, Some(22_000));
-        assert!(matches!(active.detail_view(4, in_album, stamp(90)),
+        assert!(matches!(active.detail_view(4, &grant.root, in_album, stamp(90)),
             Some(DetailReadback::Ready(snapshot, clock, _))
                 if snapshot.paused && clock.position_ms == Some(22_000)));
-        assert!(active.detail_view(99, in_album, stamp(90)).is_none());
-        assert!(active.detail_view(4, |_| false, stamp(90)).is_none());
+        assert!(active.detail_view(99, &grant.root, in_album, stamp(90)).is_none());
+        assert!(active.detail_view(4, &grant.root, |_| false, stamp(90)).is_none());
         // Returning to the same album can only read the current confirmed pair.
-        assert!(matches!(active.detail_view(4, in_album, stamp(91)),
+        assert!(matches!(active.detail_view(4, &grant.root, in_album, stamp(91)),
             Some(DetailReadback::Ready(snapshot, clock, _))
                 if snapshot.paused && snapshot.generation == clock.generation));
         assert!(admit(&mut active, 6, Transport::Resume, 91));
@@ -2219,8 +2316,7 @@ mod tests {
             root: root.clone(), installed: (1, None, None),
         };
         let mut active = Active::new(grant.clone(), 5);
-        let start = Instant::now();
-        let stamp = ClockStamp::from(start);
+        let stamp = active.grant_seen_at;
         let first = Snapshot {
             app_id: 2, title: "Synthetic A".into(), paused: false,
             can_next: true, can_previous: false, generation: 6,
@@ -2229,27 +2325,32 @@ mod tests {
         assert!(active.worker_clock_readback(5, &grant, first.generation,
             Some(first.clone()), &relative, Some(values), stamp));
         let contains = |view: &TrackClockView| view.matches_track(&root, &root.join(&relative));
-        let before = active.detail_view(2, contains, stamp).unwrap();
+        let before = active.detail_view(2, &root, contains, stamp).unwrap();
         assert!(before.confirms_detail_control(&first, Transport::Next));
         assert!(before.confirms_detail_control(&first, Transport::Pause));
         assert!(!before.confirms_detail_control(&first, Transport::Previous));
         assert!(!before.confirms_detail_control(&first, Transport::Seek(33)));
-        assert!(active.detail_view(9, contains, stamp).is_none());
-        assert!(active.detail_view(2, |_| false, stamp).is_none());
+        assert!(active.detail_view(9, &root, contains, stamp).is_none());
+        assert!(active.detail_view(2, &root, |_| false, stamp).is_none());
 
         active.pending = Some(PendingTransport {
-            generation: first.generation, action: Transport::Next, queued_at: start.into(), started_at: None,
+            generation: first.generation, action: Transport::Next, queued_at: stamp, started_at: None,
         });
-        let waiting = active.detail_view(2, contains, stamp).unwrap();
+        let waiting = active.detail_view(2, &root, contains, stamp).unwrap();
         assert!(matches!(waiting, DetailReadback::Awaiting(Transport::Next)));
         assert!(!waiting.confirms_detail_control(&first, Transport::Next));
-        assert!(active.begin_pending(first.generation, Transport::Next, start));
-        assert!(!active.begin_pending(first.generation, Transport::Next, start));
+        assert!(active.begin_pending_at(first.generation, Transport::Next, stamp));
+        assert!(!active.begin_pending_at(first.generation, Transport::Next, stamp));
         assert!(active.close_readback(first.generation));
-        assert!(active.detail_view(2, contains, stamp).is_none());
+        // During started Next cold start, same app_id + grant.root keeps Awaiting (focus-only),
+        // while different album root/app_id stays isolated.
+        let cold = active.detail_view(2, &root, contains, stamp).unwrap();
+        assert!(matches!(cold, DetailReadback::Awaiting(Transport::Next)));
+        assert!(!cold.confirms_detail_control(&first, Transport::Next));
+        assert!(active.detail_view(2, Path::new("other"), contains, stamp).is_none());
+        assert!(active.detail_view(9, &root, contains, stamp).is_none());
 
-        let later = start + Duration::from_millis(20);
-        let new_stamp = ClockStamp::from(later);
+        let new_stamp = stamp.plus(Duration::from_millis(20));
         let last = Snapshot {
             generation: 7, title: "Synthetic B".into(), can_next: false, can_previous: true, ..first.clone()
         };
@@ -2259,7 +2360,7 @@ mod tests {
         assert!(active.worker_clock_readback(5, &grant, last.generation,
             Some(last.clone()), &last_path, Some(values), new_stamp));
         assert!(active.pending.is_none());
-        let after = active.detail_view(2, |view| view.matches_track(&root, &root.join(&last_path)), new_stamp).unwrap();
+        let after = active.detail_view(2, &root, |view| view.matches_track(&root, &root.join(&last_path)), new_stamp).unwrap();
         assert!(!after.confirms_detail_control(&first, Transport::Next));
         assert!(!after.confirms_detail_control(&last, Transport::Next));
         assert!(after.confirms_detail_control(&last, Transport::Previous));
@@ -2544,5 +2645,267 @@ mod tests {
         let seek_ticket = active.pending.unwrap();
         assert!(!active.claim_paused_seek_reload(5, &grant, 6, Some(seek_ticket), after_suspend));
         assert!(active.claim_paused_seek_reload(5, &grant, 6, Some(seek_ticket), at(10, 1_010)));
+    }
+
+    #[test]
+    fn m31x_output_unknown_reports_with_pending_and_allows_exact_generation_stop() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let path = Path::new("disc-1/track.flac");
+        let snap = Snapshot {
+            app_id: 4, title: "Fixture".into(), paused: false,
+            can_next: true, can_previous: true, generation: 6,
+        };
+        let vals = ClockValues::new(Some(10_000), Some(60_000), true);
+        let mut active = Active::new(grant.clone(), 5);
+        let start = active.grant_seen_at.mono;
+        let at = |mono_ms, boot_ms| ClockStamp {
+            mono: start + Duration::from_millis(mono_ms),
+            boot: Some(Duration::from_millis(boot_ms)),
+        };
+        active.grant_seen_at = at(0, 1_000);
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(snap), path, Some(vals), at(1, 1_001)));
+        assert!(!active.output_unconfirmed_at(at(2, 1_002)));
+
+        // Output drops while a Pause/Resume command is pending: output_unknown is still recorded
+        // and reported, and Stop for the exact latest generation is admitted while other actions are rejected.
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Pause, queued_at: at(2, 1_002), started_at: Some(at(2, 1_002)),
+        });
+        assert!(active.worker_clock_readback(5, &grant, 6, None, path, None, at(3, 1_003)));
+        assert!(!active.note_output_unknown(9, &grant, 6, at(3, 1_003)));
+        assert!(!active.note_output_unknown(5, &Grant { epoch: 9, ..grant.clone() }, 6, at(3, 1_003)));
+        assert!(!active.note_output_unknown(5, &grant, 7, at(3, 1_003)));
+        assert!(active.note_output_unknown(5, &grant, 6, at(3, 1_003)));
+
+        assert!(active.output_unconfirmed_at(at(10, 1_010)));
+        assert!(active.admits_transport(6, Transport::Stop, at(10, 1_010)));
+        assert!(!active.admits_transport(0, Transport::Stop, at(10, 1_010)));
+        assert!(!active.admits_transport(5, Transport::Stop, at(10, 1_010)));
+        assert!(!active.admits_transport(7, Transport::Stop, at(10, 1_010)));
+        for denied_action in [
+            Transport::Pause,
+            Transport::Resume,
+            Transport::Next,
+            Transport::Previous,
+            Transport::Seek(20_000),
+            Transport::Player(SettingChange::Mute { from: false }),
+        ] {
+            assert!(!active.admits_transport(6, denied_action, at(10, 1_010)));
+        }
+
+        // Across CLOCK_BOOTTIME suspend jump, stale output_unknown expires and no longer admits Stop.
+        assert!(!active.output_unconfirmed_at(at(15, 5_000)));
+        assert!(!active.admits_transport(6, Transport::Stop, at(15, 5_000)));
+
+        // Without pending, output_unknown also reports and admits Stop for exact generation.
+        active.retire_pending();
+        assert!(active.worker_clock_readback(5, &grant, 6, None, path, None, at(20, 5_005)));
+        assert!(active.note_output_unknown(5, &grant, 6, at(20, 5_005)));
+        assert!(active.output_unconfirmed_at(at(25, 5_010)));
+        assert!(active.admits_transport(6, Transport::Stop, at(25, 5_010)));
+    }
+
+    #[test]
+    fn m31x_eof_settles_unstarted_repeat_and_shuffle_plan_changes() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let path = Path::new("disc-2/last.flac");
+        let snap = Snapshot {
+            app_id: 4, title: "Last Track".into(), paused: false,
+            can_next: false, can_previous: true, generation: 6,
+        };
+        let vals = ClockValues::new(Some(59_900), Some(60_000), true);
+        let base_settings = PlayerSettings {
+            mix: PlayerMix { volume: Some(50), muted: Some(false) },
+            repeat: RepeatMode::Off,
+            shuffle: false,
+            album: true,
+            can_shuffle: true,
+        };
+
+        let setup = |repeat: RepeatMode, shuffle: bool, album: bool| {
+            let mut active = Active::new(grant.clone(), 5);
+            let start = active.grant_seen_at.mono;
+            let at = move |mono_ms, boot_ms| ClockStamp {
+                mono: start + Duration::from_millis(mono_ms),
+                boot: Some(Duration::from_millis(boot_ms)),
+            };
+            active.grant_seen_at = at(0, 1_000);
+            assert!(active.worker_clock_readback(5, &grant, 6, Some(snap.clone()), path, Some(vals), at(1, 1_001)));
+            let settings = PlayerSettings {
+                repeat,
+                shuffle,
+                album,
+                can_shuffle: album,
+                ..base_settings
+            };
+            assert!(active.worker_settings_readback(5, &grant, 6, settings, at(1, 1_001)));
+            (active, at)
+        };
+
+        // 1. Unstarted Repeat Off -> All on album last track settles and lets claim_album_end wrap.
+        let (mut active, at) = setup(RepeatMode::Off, false, true);
+        let change = SettingChange::Repeat { from: RepeatMode::Off };
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Player(change), queued_at: at(2, 1_002), started_at: None,
+        });
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 6, at(3, 1_003)), Some(change));
+        assert!(active.pending.is_none());
+        assert!(!active.defer_album_end_for_skip(5, &grant, 6, at(3, 1_003)));
+        assert!(active.claim_album_end(5, &grant, at(4, 1_004)));
+
+        // 2. Unstarted Shuffle false -> true settles and lets claim_album_end advance.
+        let (mut active, at) = setup(RepeatMode::Off, false, true);
+        let shuffle = SettingChange::Shuffle { from: false };
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Player(shuffle), queued_at: at(2, 1_002), started_at: None,
+        });
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 6, at(3, 1_003)), Some(shuffle));
+        assert!(active.pending.is_none());
+        assert!(active.claim_album_end(5, &grant, at(4, 1_004)));
+
+        // 3. Rejects non-plan actions, started tickets, wrong token/grant/gen, and CLOCK_BOOTTIME suspend.
+        for (action, started) in [
+            (Transport::Player(SettingChange::Volume { from: 50, to: 60 }), false),
+            (Transport::Player(SettingChange::Mute { from: false }), false),
+            (Transport::Next, false),
+            (Transport::Pause, false),
+            (Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }), true),
+        ] {
+            let (mut active, at) = setup(RepeatMode::Off, false, true);
+            active.pending = Some(PendingTransport {
+                generation: 6,
+                action,
+                queued_at: at(2, 1_002),
+                started_at: started.then(|| at(2, 1_002)),
+            });
+            assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 6, at(3, 1_003)), None);
+            assert!(active.pending.is_some());
+        }
+
+        let (mut active, at) = setup(RepeatMode::Off, false, true);
+        active.pending = Some(PendingTransport {
+            generation: 6,
+            action: Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }),
+            queued_at: at(2, 1_002),
+            started_at: None,
+        });
+        assert_eq!(active.take_unstarted_plan_change_for_eof(9, &grant, 6, at(3, 1_003)), None);
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &Grant { epoch: 9, ..grant.clone() }, 6, at(3, 1_003)), None);
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 7, at(3, 1_003)), None);
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 6, at(5, 5_000)), None);
+        assert!(active.close_readback(6));
+        assert_eq!(active.take_unstarted_plan_change_for_eof(5, &grant, 6, at(4, 1_004)), None);
+    }
+
+    #[test]
+    fn m31x_detail_view_keeps_awaiting_across_skip_cold_start_and_isolates_albums() {
+        let root = PathBuf::from("synthetic/album-a");
+        let other_root = PathBuf::from("synthetic/album-b");
+        let disc1 = Path::new("Disc 1/01.flac");
+        let disc2 = Path::new("Disc 2/01.flac");
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: root.clone(), installed: (1, None, None),
+        };
+        let vals = ClockValues::new(Some(5_000), Some(180_000), true);
+        let contains_album = |clock: &TrackClockView| {
+            [disc1, disc2].iter().any(|p| clock.matches_track(&root, &root.join(p)))
+        };
+
+        for action in [Transport::Next, Transport::Previous] {
+            let mut active = Active::new(grant.clone(), 5);
+            let start = active.grant_seen_at.mono;
+            let at = |mono_ms, boot_ms| ClockStamp {
+                mono: start + Duration::from_millis(mono_ms),
+                boot: Some(Duration::from_millis(boot_ms)),
+            };
+            active.grant_seen_at = at(0, 1_000);
+            let snap1 = Snapshot {
+                app_id: 4, title: "Disc 1 Track".into(), paused: false,
+                can_next: true, can_previous: true, generation: 6,
+            };
+            assert!(active.worker_clock_readback(5, &grant, 6, Some(snap1.clone()), disc1, Some(vals), at(1, 1_001)));
+
+            // Enqueue and start skip (simulating Playing::cmd clearing view & clock immediately).
+            active.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: at(2, 1_002), started_at: None,
+            });
+            assert!(active.begin_pending_at(6, action, at(2, 1_002)));
+            active.view = None;
+            active.clock = None;
+
+            // Even with clock=None right after cmd and after close_readback, same album keeps Awaiting.
+            assert!(matches!(
+                active.detail_view(4, &root, contains_album, at(50, 1_050)),
+                Some(DetailReadback::Awaiting(a)) if a == action
+            ));
+            assert!(active.close_readback(6));
+            assert!(matches!(
+                active.detail_view(4, &root, contains_album, at(100, 1_100)),
+                Some(DetailReadback::Awaiting(a)) if a == action
+            ));
+
+            // New child starts (generation 7) and polls unconfirmed output before PipeWire is ready:
+            // latest_generation advances to 7 while pending is still generation 6; detail_view stays Awaiting.
+            active.grant_seen_at = at(2_000, 3_000);
+            assert!(active.worker_clock_readback(5, &grant, 7, None, disc2, None, at(2_000, 3_000)));
+            assert!(matches!(
+                active.detail_view(4, &root, contains_album, at(2_500, 3_500)),
+                Some(DetailReadback::Awaiting(a)) if a == action
+            ));
+
+            // Different app_id or different album root is strictly isolated.
+            assert!(active.detail_view(99, &root, contains_album, at(2_500, 3_500)).is_none());
+            assert!(active.detail_view(4, &other_root, contains_album, at(2_500, 3_500)).is_none());
+
+            // Within 4s budget (inclusive) stays Awaiting; past 4s (or CLOCK_BOOTTIME jump) returns None.
+            active.grant_seen_at = at(4_002, 5_002);
+            assert!(matches!(
+                active.detail_view(4, &root, contains_album, at(4_002, 5_002)),
+                Some(DetailReadback::Awaiting(a)) if a == action
+            ));
+            assert!(active.detail_view(4, &root, contains_album, at(4_003, 5_003)).is_none());
+            assert!(active.detail_view(4, &root, contains_album, at(2_500, 6_000)).is_none());
+
+            // Expired grant_seen_at rejects Awaiting even within 4s skip budget.
+            active.grant_seen_at = at(0, 1_000);
+            assert!(active.detail_view(4, &root, contains_album, at(2_500, 3_500)).is_none());
+
+            // Once generation 7 publishes confirmed cross-disc readback, detail_view returns Ready.
+            active.grant_seen_at = at(3_000, 4_000);
+            let snap2 = Snapshot {
+                app_id: 4, title: "Disc 2 Track".into(), paused: false,
+                can_next: true, can_previous: true, generation: 7,
+            };
+            assert!(active.worker_clock_readback(5, &grant, 7, Some(snap2), disc2, Some(vals), at(3_000, 4_000)));
+            assert!(matches!(
+                active.detail_view(4, &root, contains_album, at(3_010, 4_010)),
+                Some(DetailReadback::Ready(s, c, _)) if s.generation == 7 && c.matches_track(&root, &root.join(disc2))
+            ));
+        }
+
+        // Unstarted skip or non-skip pending with clock=None must not return Awaiting.
+        for (action, started) in [
+            (Transport::Next, false),
+            (Transport::Pause, true),
+            (Transport::Seek(10_000), true),
+        ] {
+            let mut active = Active::new(grant.clone(), 5);
+            let now = active.grant_seen_at;
+            active.latest_generation = Some(6);
+            active.pending = Some(PendingTransport {
+                generation: 6,
+                action,
+                queued_at: now,
+                started_at: started.then_some(now),
+            });
+            assert!(active.detail_view(4, &root, contains_album, now).is_none());
+        }
     }
 }
