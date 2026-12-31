@@ -122,10 +122,12 @@ impl MovieCard {
     }
 }
 
-fn row_suffix(key: &str) -> Option<&str> {
+fn key_parts(key: &str) -> Option<(&str, &str)> {
     let (stamp, suffix) = key.strip_prefix("startup-movie-")?.split_once('-')?;
-    (stamp.len() == 16 && stamp.bytes().all(|b| b.is_ascii_hexdigit())).then_some(suffix)
+    (stamp.len() == 16 && stamp.bytes().all(|b| b.is_ascii_hexdigit())).then_some((stamp, suffix))
 }
+
+fn row_suffix(key: &str) -> Option<&str> { key_parts(key).map(|(_, suffix)| suffix) }
 
 /// The existing explicit preview is not a movie-selection card. It retains
 /// its C06 action and focus ID; only its right-side button face is changed.
@@ -140,6 +142,23 @@ pub(super) fn preview_key(key: &str) -> bool {
 pub(super) fn paired_preview_key(select: &str, preview: &str) -> bool {
     let Some(raw) = row_suffix(select).and_then(|s| s.strip_prefix("select-")) else { return false; };
     preview_key(preview) && row_suffix(preview).and_then(|s| s.strip_prefix("preview-")) == Some(raw)
+}
+
+/// This is layout only. The existing selection and cache rows share the
+/// owner/login/visit + exact movie/art witness; Preview deliberately does not.
+pub(super) fn paired_cache_caption(select: &str, cache: &str) -> Option<&'static str> {
+    let (stamp, select) = key_parts(select)?;
+    let movie = select.strip_prefix("select-")?;
+    let id: u64 = movie.parse().ok()?;
+    let (other, suffix) = key_parts(cache)?;
+    let (verb, item) = suffix.rsplit_once('-')?;
+    if stamp != other || item != movie || id == 0 || movie != id.to_string() { return None; }
+    match verb {
+        "cache-download" => Some(t!("Download")),
+        "cache-cancel" => Some(t!("Cancel")),
+        "cache-retry" => Some(t!("Retry")),
+        _ => None,
+    }
 }
 
 pub(super) fn not_downloaded_heading(label: &str, value: &str) -> bool {
@@ -241,8 +260,8 @@ fn card_text_job(text: &str, font: FontId, width: f32, rows: usize) -> egui::tex
     job
 }
 
-/// A single card consumes one scroll extent. Two non-overlapping target
-/// rectangles give Down/Up and touch independent select and Preview actions.
+/// One scroll extent; each original logical row gets its own hit target.
+/// Preview and an optional cache face are stacked for vertical navigation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InlinePreview {
     pub(super) height: f32,
@@ -250,6 +269,7 @@ pub(super) struct InlinePreview {
     left: f32,
     button_width: f32,
     button_height: f32,
+    cache_height: Option<f32>,
     gap: f32,
 }
 
@@ -261,6 +281,12 @@ impl InlinePreview {
     pub(super) fn button(self, row: Rect) -> Rect {
         Rect::from_min_size(pos2(row.left()+self.left, row.top()+self.primary_height+self.gap),
             vec2(self.button_width, self.button_height))
+    }
+
+    pub(super) fn cache_button(self, row: Rect) -> Option<Rect> {
+        let preview = self.button(row);
+        Some(Rect::from_min_size(pos2(preview.left(), preview.bottom() + self.gap),
+            vec2(self.button_width, self.cache_height?)))
     }
 }
 
@@ -306,10 +332,7 @@ impl Layout {
         let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
         let button_width = g.text_width.min(160.0*g.scale);
         if button_width < min { return None; } // preserve the ordinary accessible action at extreme widths
-        let mut job = card_text_job(t!("Preview"), font, (button_width-12.0*g.scale).max(1.0), 2);
-        job.wrap.break_anywhere = true;
-        let caption = p.layout_job(job);
-        let button_height = min.max(30.0*g.scale).max(caption.size().y+8.0*g.scale);
+        let button_height = self.face_height(p, button_width, font, t!("Preview"));
         let primary_height = min.max(self.text_height+2.0*g.inset);
         let gap = 3.0*g.scale;
         let height = self.height.max(primary_height+gap+button_height+g.inset);
@@ -317,7 +340,26 @@ impl Layout {
         // controller traversal, keeping its entire face out of the art lane.
         let left = (width*0.5-button_width*0.5)
             .clamp(g.text_left, (g.text_left+g.text_width-button_width).max(g.text_left));
-        Some(InlinePreview { height, primary_height, left, button_width, button_height, gap })
+        Some(InlinePreview { height, primary_height, left, button_width, button_height, cache_height: None, gap })
+    }
+
+    fn face_height(&self, p: &Painter, width: f32, font: FontId, caption: &str) -> f32 {
+        let u = self.geo.scale;
+        let mut job = card_text_job(caption, font, (width - 12.0*u).max(1.0), 2);
+        job.wrap.break_anywhere = true;
+        crate::bigpicture::paint::MIN_HIT_TARGET_PX.max(30.0*u).max(p.layout_job(job).size().y + 8.0*u)
+    }
+
+    pub(super) fn inline_actions(&self, p: &Painter, width: f32, font: FontId,
+        cache: Option<&str>) -> Option<InlinePreview> {
+        // If even Preview cannot fit, leave both original ordinary rows intact.
+        let mut g = self.inline_preview(p, width, font.clone())?;
+        if let Some(caption) = cache {
+            let h = self.face_height(p, g.button_width, font, caption);
+            g.cache_height = Some(h);
+            g.height = g.height.max(g.primary_height + g.gap + g.button_height + g.gap + h + self.geo.inset);
+        }
+        Some(g)
     }
 
     pub(super) fn paint(self, child: &Ui, p: &Painter, row: Rect, card: MovieCard,
@@ -482,6 +524,54 @@ mod tests {
                 assert!(preview.center().y > primary.bottom());
                 assert!(preview.height() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
                 assert!(preview.width() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+            }
+        }
+    }
+
+    #[test]
+    fn m36h_cache_faces_match_exact_receipts_and_fit_the_painted_card() {
+        let select = "startup-movie-0123456789abcdef-select-7";
+        let cache = |stamp: &str, verb: &str, movie: &str| format!("startup-movie-{stamp}-{verb}-{movie}");
+        let stamp = "0123456789abcdef";
+        for (verb, caption) in [("cache-download", t!("Download")), ("cache-cancel", t!("Cancel")),
+                                ("cache-retry", t!("Retry"))] {
+            assert_eq!(paired_cache_caption(select, &cache(stamp, verb, "7")), Some(caption));
+            for wrong in [cache("1234567890abcdef", verb, "7"), cache(stamp, verb, "8"),
+                          cache(stamp, verb, "07"), cache("bad", verb, "7")] {
+                assert_eq!(paired_cache_caption(select, &wrong), None);
+            }
+            assert_eq!(paired_cache_caption("startup-movie-0123456789abcdef-unavailable-7",
+                &cache(stamp, verb, "7")), None);
+        }
+        assert_eq!(paired_cache_caption(select, &cache(stamp, "preview", "7")), None);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        for scale in [1.0, 1.42, 1.5] {
+            for width in [32.0, 300.0, 600.0] {
+                for cache in [None, Some(t!("Download")), Some(t!("Cancel")), Some(t!("Retry"))] {
+                    let mut actual = None;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let font = FontId::proportional(16.0*scale);
+                        let layout = Layout::new(ui.painter(), width, scale, "Synthetic movie — 影片",
+                            "A long localized status ".repeat(12), font.clone(), FontId::proportional(12.0*scale));
+                        if let Some(g) = layout.inline_actions(ui.painter(), width, font, cache) {
+                            let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, g.height));
+                            actual = Some((row, layout.geo.art(row), g.primary(row), g.button(row), g.cache_button(row)));
+                        }
+                    });
+                    textures.finish(&mut out);
+                    if width == 32.0 { assert!(actual.is_none()); continue; }
+                    let (row, art, radio, preview, button) = actual.expect("regular card fits");
+                    assert!(row.contains_rect(preview) && !radio.intersects(preview));
+                    assert_eq!(button.is_some(), cache.is_some());
+                    if let Some(button) = button {
+                        let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+                        assert!(row.contains_rect(button) && button.width() >= min && button.height() >= min);
+                        assert!(!radio.intersects(button) && !art.intersects(button));
+                        assert!(button.top() > preview.bottom() && button.center().x == preview.center().x);
+                    }
+                }
             }
         }
     }
