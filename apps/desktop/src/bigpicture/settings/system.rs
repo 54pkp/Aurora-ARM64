@@ -60,6 +60,25 @@ struct AudioGraph {
 }
 
 impl AudioGraph {
+    // Per-write readback boundary: Ok(false) may converge on a later sample;
+    // Err permanently retires this receipt without issuing or undoing a command.
+    #[cfg(any(test, target_os = "linux"))]
+    fn observe_device_receipt(&self, after: &Self, request: &SettingsAudioRequest,
+        fence: &mut audio_mixer::SettingsDeviceReceiptFence) -> Result<bool, ()> {
+        let stable = self.routes.server == after.routes.server && match
+            (SettingsRoutePolicy::index(request.target.kind), &request.edit) {
+            (Some(_), SettingsAudioEdit::Gain { .. } | SettingsAudioEdit::Mute { .. }) =>
+                self.routes == after.routes,
+            (Some(i), SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. }
+                | SettingsAudioEdit::FollowDefault { .. }) =>
+                self.routes.defaults[1-i] == after.routes.defaults[1-i]
+                    && self.routes.names[1-i] == after.routes.names[1-i],
+            _ => true, // Stream and card/profile retain their own confirmation contracts.
+        };
+        if !fence.observe(request, &self.verified, &after.verified, stable) { return Err(()); }
+        Ok(request.confirmed(&after.verified) && self.routes.confirms(&after.routes, request))
+    }
+
     fn output_port(&self, target:&SettingsAudioTarget)->Option<&Option<String>> {
         let mut matches=self.output_ports.iter().filter(|(id,_)|id==target);
         let (_,port)=matches.next()?;
@@ -3776,11 +3795,11 @@ mod w50_audio_node_and_mixer_readback {
             req.command_if_fresh(&missing_default),
             Some(vec!["set-default-sink".to_owned(), "fixture-out".to_owned()])
         );
-        let mut fence = audio_mixer::SettingsOutputReceiptFence::default();
-        assert!(fence.observe(&req, &missing_default, &missing_default));
+        let mut fence = audio_mixer::SettingsDeviceReceiptFence::default();
+        assert!(fence.observe(&req, &missing_default, &missing_default, true));
         let mut after = missing_default.clone();
         after.nodes[0].is_default = true;
-        assert!(fence.observe(&req, &missing_default, &after));
+        assert!(fence.observe(&req, &missing_default, &after, true));
         assert!(req.confirmed(&after));
 
         // Busy or empty choices must still gate the selector.
@@ -10246,8 +10265,8 @@ async fn settings_audio_execute(
     if !live() { return Err(()); }
     let before = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
     if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
-    let mut output_receipt = audio_mixer::SettingsOutputReceiptFence::default();
-    if !output_receipt.observe(request, &before.graph.verified, &before.graph.verified) { return Err(()); }
+    let mut receipt = audio_mixer::SettingsDeviceReceiptFence::default();
+    if !receipt.observe(request, &before.graph.verified, &before.graph.verified, true) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
     let clear_args = if clear { Some(request.clear_default_if_fresh(&before.graph.verified).ok_or(())?) } else { None };
     let args = if clear { None } else { Some(request.command_if_fresh(&before.graph.verified).ok_or(())?) };
@@ -10324,10 +10343,8 @@ async fn settings_audio_execute(
     for attempt in 0..5 {
         if !live() { return Err(()); }
         let after = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
-        if after.graph.routes.server != expected.server || !live()
-            || !output_receipt.observe(request, &before.graph.verified, &after.graph.verified)
-            || output_gain && !expected.confirms(&after.graph.routes, request) { return Err(()); }
-        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
+        if !live() { return Err(()); }
+        if before.graph.observe_device_receipt(&after.graph, request, &mut receipt)?
             && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
             return Ok(after);
         }
@@ -10775,6 +10792,93 @@ mod w19_audio_freshness_tests {
         assert!(state.accept(arrival, stale).is_none());
         assert!(state.fresh(arrival).is_none());
         assert!(state.needs_probe(arrival));
+    }
+
+    #[test]
+    fn w53_settings_device_receipt_never_revives_after_observed_cutover() {
+        use SettingsAudioKind::{Input, Output};
+        let svc = server(1);
+        let node = |kind, id, name: &str, selected| SettingsAudioNode {
+            target: SettingsAudioTarget { server: svc, kind, index: id, serial: id as u64 + 100,
+                name: name.into() },
+            label: name.into(), volume: Some(50), mute: Some(false), is_default: selected,
+            active_profile: None, profiles: vec![],
+        };
+        let base_nodes = vec![node(Output, 1, "out-a", true), node(Output, 2, "out-b", false),
+            node(Input, 3, "mic-x", true), node(Input, 4, "mic-y", false)];
+        let graph = |nodes| {
+            let verified = SettingsAudioSnapshot { server: svc, nodes, captures_idle: Some(true), policy: None };
+            let defaults = [Output, Input].map(|k| verified.current(k).map(|n| n.target.clone()));
+            let names = defaults.each_ref().map(|d| d.as_ref().map(|n| n.name.clone()));
+            AudioGraph { verified, routes: AudioRouteIdentity { server: svc, names, defaults },
+                bt_cards: vec![], output_ports: vec![], output_epoch: None }
+        };
+        let origin = graph(base_nodes.clone());
+        let selected = |a: usize, b: usize| {
+            let mut nodes = base_nodes.clone();
+            nodes[a].is_default = false;
+            nodes[b].is_default = true;
+            nodes
+        };
+        let b = selected(0, 1);
+        let applied = graph(b.clone());
+        let route = SettingsAudioRequest { target: b[1].target.clone(),
+            edit: SettingsAudioEdit::Route { previous: Some(b[0].target.clone()) } };
+        assert_eq!(route.command_if_fresh(&origin.verified).unwrap(), ["set-default-sink", "out-b"]);
+        let mut interim = b.clone();
+        interim[2].is_default = false;
+        interim[3].is_default = true;
+        let mut replaced = b.clone();
+        replaced[2].target.serial += 80; // same native name and index, different object
+        for cutover in [graph(interim), graph(replaced)] {
+            let mut ticket = audio_mixer::SettingsDeviceReceiptFence::default();
+            assert_eq!(origin.observe_device_receipt(&origin, &route, &mut ticket), Ok(false));
+            assert_eq!(origin.observe_device_receipt(&cutover, &route, &mut ticket), Err(()));
+            assert_eq!(origin.observe_device_receipt(&applied, &route, &mut ticket), Err(()));
+        }
+        // Only a new action gets a new fence. Stable old route can wait through
+        // multiple samples; reaching the requested endpoint is still success.
+        let mut fresh = audio_mixer::SettingsDeviceReceiptFence::default();
+        for _ in 0..2 {
+            assert_eq!(origin.observe_device_receipt(&origin, &route, &mut fresh), Ok(false));
+        }
+        assert_eq!(origin.observe_device_receipt(&applied, &route, &mut fresh), Ok(true));
+        assert_eq!(origin.observe_device_receipt(&origin, &route, &mut fresh), Err(()));
+        assert_eq!(origin.observe_device_receipt(&applied, &route, &mut fresh), Err(()));
+
+        let x = &base_nodes[2].target;
+        let mut replaced = base_nodes.clone();
+        replaced[2].target.serial += 80;
+        let mut missing = base_nodes.clone();
+        missing.remove(2);
+        let mut ambiguous = base_nodes.clone();
+        ambiguous[3].is_default = true;
+        let mut aliased = base_nodes.clone();
+        let mut conflicting = aliased[2].clone();
+        conflicting.is_default = false;
+        conflicting.target.serial += 99; // no uniquely matched current object at this index
+        aliased.push(conflicting);
+        for edit in [SettingsAudioEdit::Gain { was: 50, to: 60, muted: false },
+            SettingsAudioEdit::Mute { was: false, to: true }] {
+            let mut done = base_nodes.clone();
+            let argv = match &edit {
+                SettingsAudioEdit::Gain { .. } => { done[2].volume = Some(60); ["set-source-volume", "3", "60%"] }
+                _ => { done[2].mute = Some(true); ["set-source-mute", "3", "1"] }
+            };
+            let request = SettingsAudioRequest { target: x.clone(), edit };
+            assert_eq!(request.command_if_fresh(&origin.verified).unwrap(), argv);
+            let confirmed = graph(done);
+            for cut in [selected(2, 3), replaced.clone(), missing.clone(), ambiguous.clone(),
+                aliased.clone(), selected(0, 1)] {
+                let mut ticket = audio_mixer::SettingsDeviceReceiptFence::default();
+                assert_eq!(origin.observe_device_receipt(&origin, &request, &mut ticket), Ok(false));
+                assert_eq!(origin.observe_device_receipt(&graph(cut), &request, &mut ticket), Err(()));
+                assert_eq!(origin.observe_device_receipt(&confirmed, &request, &mut ticket), Err(()));
+            }
+            let mut fresh = audio_mixer::SettingsDeviceReceiptFence::default();
+            assert_eq!(origin.observe_device_receipt(&origin, &request, &mut fresh), Ok(false));
+            assert_eq!(origin.observe_device_receipt(&confirmed, &request, &mut fresh), Ok(true));
+        }
     }
 
     #[test]
