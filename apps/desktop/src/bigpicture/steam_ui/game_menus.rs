@@ -22226,7 +22226,13 @@ mod tests {
         let english=index("english");
         let german=index("german");
         let finnish=index("finnish");
+        assert_eq!(client::game_language::PLATFORM.len(),31);
+        assert_eq!(codes.len(),32,"all 31 platform tokens plus Keep");
+        assert!(codes[0].is_empty());
+        assert!(client::game_language::PLATFORM.iter().all(|token| codes.iter().any(|c| c.as_str() == *token)));
         assert_eq!(codes[selected],"schinese");
+        assert_eq!(selected,index("schinese"));
+        assert_eq!(traditional,selected+1,"canonical adjacent option, independent of locale");
         let states:Vec<_>=codes.iter().map(|code|(
             if code.is_empty(){Keep}else if code=="finnish"{Unavailable}else{Available},None
         )).collect();
@@ -22262,7 +22268,7 @@ mod tests {
             let screen=Rect::from_min_size(Pos2::ZERO,vec2(480.0,340.0));
             let mut focus=Focus::default();
             let mut input=PropertiesDropdownInput::default();
-            let mut draw=|lang,press,events|crate::builtin::with_language(lang,|| {
+            let mut draw=|lang,dir,press,events|crate::builtin::with_language(lang,|| {
                 let labels=property_language_picker_labels(&codes,&states);
                 let options:Vec<_>=labels.iter().map(String::as_str).collect();
                 let title=t!("Language");
@@ -22272,32 +22278,89 @@ mod tests {
                 let mut outcome=SpDropdownOutcome::Open;
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
                     ui.set_clip_rect(screen);
-                    focus.begin(ui,None,press);
+                    focus.begin(ui,dir,press);
                     outcome=show_properties_adaptive_picker(
                         ui,&mut focus,screen,id,Menu::Language,&options,Some(selected),scale,title,&mut input);
                 });
                 textures.finish(&mut out);
-                (outcome,id,focus.current)
+                // The real painter clips each option's label to the visible row,
+                // so an initially partial adjacent option can be observed without
+                // inventing hit geometry from generic layout constants.
+                let visible=out.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text()==labels[traditional] => Some(item.clip_rect),
+                    _=>None,
+                });
+                (outcome,id,focus.current,visible,focus.focused())
             });
-            assert_eq!(draw(SimplifiedChinese,false,vec![]).0,SpDropdownOutcome::Open);
-            let (outcome,old,focused)=draw(SimplifiedChinese,false,vec![]);
+            let initial_partial=|parent:Id, visible:Option<Rect>, lang:i18n::Lang| {
+                if scale==1.5 {
+                    let visible=visible.expect("150% adjacent option must have a clipped paint sliver");
+                    assert_eq!(paint::MIN_HIT_TARGET_PX,44.0);
+                    assert!(visible.is_positive() && screen.contains_rect(visible));
+                    assert!(visible.height()+0.01<paint::MIN_HIT_TARGET_PX,
+                        "{lang:?} at 150% initial adjacent paint must be below its real 44pt hit threshold: {visible:?}");
+                    assert!(ctx.read_response(parent.with(traditional)).is_none(),
+                        "{lang:?} at 150% must not register a clickable adjacent row before reveal");
+                }
+            };
+            let full_response=|parent:Id, focused:Option<Id>, visible:Option<Rect>, geometry:Option<(Rect,Place)>| {
+                let target=parent.with(traditional);
+                assert_eq!(focused,Some(target));
+                let (rect,place)=geometry.expect("actual focused adjacent row geometry");
+                assert_eq!(place,Place::Page);
+                assert!(rect.is_positive() && screen.contains_rect(rect));
+                assert!(rect.height()>=paint::MIN_HIT_TARGET_PX);
+                let visible=visible.expect("actual revealed adjacent paint");
+                // Match the existing picker fully_revealed check's 0.01pt
+                // subpixel arithmetic margin, not a new visibility threshold.
+                assert!(visible.is_positive() && screen.contains_rect(visible));
+                assert_eq!((visible.left(),visible.right()),(rect.left(),rect.right()));
+                assert!(rect.top()+0.01>=visible.top() && rect.bottom()-0.01<=visible.bottom(),
+                    "actual paint clip must expose the whole row: {visible:?} vs {rect:?}");
+                assert!(visible.height()+0.01>=paint::MIN_HIT_TARGET_PX);
+                let response=ctx.read_response(target).expect("revealed real adjacent Response");
+                assert_eq!(response.id,target);
+                assert_eq!(response.interact_rect,visible,"whole current painted row must be hittable");
+                response.interact_rect
+            };
+            assert_eq!(draw(SimplifiedChinese,None,false,vec![]).0,SpDropdownOutcome::Open);
+            let (outcome,old,focused,visible,_)=draw(SimplifiedChinese,None,false,vec![]);
             assert_eq!(outcome,SpDropdownOutcome::Open);
             assert_eq!(focused,Some(old.with(selected)));
-            let before=ctx.read_response(old.with(traditional)).expect("adjacent option").interact_rect;
+            initial_partial(old,visible,SimplifiedChinese);
+            // The logical neighbor exists even when it is not an initial pointer
+            // target. Use the same actual Focus::begin navigation as the product.
+            let (outcome,parent,focused,_,_)=draw(SimplifiedChinese,Some(Dir::Down),false,vec![]);
+            assert_eq!((outcome,parent,focused),(SpDropdownOutcome::Open,old,Some(old.with(traditional))));
+            let (outcome,parent,focused,visible,geometry)=draw(SimplifiedChinese,None,false,vec![]);
+            assert_eq!((outcome,parent),(SpDropdownOutcome::Open,old));
+            let before=full_response(old,focused,visible,geometry);
+            let (outcome,parent,focused,visible,geometry)=draw(SimplifiedChinese,None,false,vec![]);
+            assert_eq!((outcome,parent),(SpDropdownOutcome::Open,old));
+            assert_eq!(full_response(old,focused,visible,geometry),before,"same adjacent ID and hit after reveal settles");
             assert!(before.is_positive() && screen.contains_rect(before));
             let edge=|pos,pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
                 pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
-            assert_eq!(draw(SimplifiedChinese,false,edge(before.center(),true)).0,SpDropdownOutcome::Open);
-            let (outcome,new,focused)=draw(English,true,edge(before.center(),false));
+            assert_eq!(draw(SimplifiedChinese,None,false,edge(before.center(),true)).0,SpDropdownOutcome::Open);
+            let (outcome,new,focused,_,_)=draw(English,None,true,edge(before.center(),false));
             assert_ne!(new,old);
             assert_eq!(outcome,SpDropdownOutcome::Open,"old locale release and confirm cannot select");
             assert_eq!(focused,Some(new.with(selected)));
-            assert_eq!(draw(English,false,vec![]).0,SpDropdownOutcome::Open);
-            assert_eq!(draw(English,false,vec![]).0,SpDropdownOutcome::Open);
-            let after=ctx.read_response(new.with(traditional)).expect("same canonical option after relabel").interact_rect;
+            assert_eq!(draw(English,None,false,vec![]).0,SpDropdownOutcome::Open);
+            let (outcome,parent,focused,visible,_)=draw(English,None,false,vec![]);
+            assert_eq!((outcome,parent,focused),(SpDropdownOutcome::Open,new,Some(new.with(selected))));
+            initial_partial(new,visible,English);
+            let (outcome,parent,focused,_,_)=draw(English,Some(Dir::Down),false,vec![]);
+            assert_eq!((outcome,parent,focused),(SpDropdownOutcome::Open,new,Some(new.with(traditional))));
+            let (outcome,parent,focused,visible,geometry)=draw(English,None,false,vec![]);
+            assert_eq!((outcome,parent),(SpDropdownOutcome::Open,new));
+            let after=full_response(new,focused,visible,geometry);
+            let (outcome,parent,focused,visible,geometry)=draw(English,None,false,vec![]);
+            assert_eq!((outcome,parent),(SpDropdownOutcome::Open,new));
+            assert_eq!(full_response(new,focused,visible,geometry),after,"same canonical option after relabel and stable reveal");
             assert!(after.is_positive()&&screen.contains_rect(after));
-            assert_eq!(draw(English,false,edge(after.center(),true)).0,SpDropdownOutcome::Open);
-            assert_eq!(draw(English,false,edge(after.center(),false)).0,SpDropdownOutcome::Selected(traditional));
+            assert_eq!(draw(English,None,false,edge(after.center(),true)).0,SpDropdownOutcome::Open);
+            assert_eq!(draw(English,None,false,edge(after.center(),false)).0,SpDropdownOutcome::Selected(traditional));
             assert_eq!(property_language_writable_choice(&codes,&states,traditional,selected),Some(("tchinese",Available)));
         }
     }
