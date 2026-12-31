@@ -11568,6 +11568,22 @@ mod tests {
         }
     }
 
+    // The hit and the circles must describe the same completed pass. Preserve
+    // all three original dot colors and center-in-cell semantics, but do
+    // not treat a clipped-out circle as visible.
+    fn news_dot_in_hit(shapes: &[egui::epaint::ClippedShape], hit: Rect) -> bool {
+        fn visible_dot(shape: &Shape, hit: Rect, clip: Rect) -> bool {
+            match shape {
+                Shape::Circle(c) => hit.contains(c.center) && clip.contains(c.center)
+                    && [SpPalette::BLUE_8, Color32::from_rgb(26,159,255),
+                        Color32::from_rgb(22,124,198)].contains(&c.fill),
+                Shape::Vec(children) => children.iter().any(|child| visible_dot(child, hit, clip)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|clipped| visible_dot(&clipped.shape, hit, clipped.clip_rect))
+    }
+
     #[test]
     fn w53_home_whats_new_dot_respects_hidden_projection_and_scaled_active_pane() {
         use i18n::Lang::{English, French, SimplifiedChinese};
@@ -11624,16 +11640,105 @@ mod tests {
                                 None, None, css, None, false, None, false, false, FavoriteRailView::default(), HomeRecsNotice::default());
                         });
                         textures.finish(&mut out);
-                        let cell = ctx.read_response(HomeTab::WhatsNew.id()).expect("actual news tab").rect;
-                        let dot = flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
-                            Shape::Circle(c) if cell.contains(c.center)
-                                && [SpPalette::BLUE_8, Color32::from_rgb(26,159,255), Color32::from_rgb(22,124,198)].contains(&c.fill)));
+                        let cell = crate::test_textures::last_pass_widget(&ctx, HomeTab::WhatsNew.id())
+                            .expect("actual news tab in the completed paint").interact_rect;
+                        let dot = news_dot_in_hit(&out.shapes, cell);
                         assert_eq!(dot, matches!(step, 1 | 2 | 8 | 9), "{scale}/{text_pct}/{contrast} step {step}");
                         assert!(action.is_none());
                     });
                 }
             }
         }
+    }
+
+    #[test]
+    fn m38o_home_news_dot_current_hit_rejects_stale_rect() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+            let css = 1.0; // deterministic, calibrated non-overflow branch
+            let tab_top = 120.0;
+            let tab = HomeTab::WhatsNew.id();
+            let mut bp = BigPicture::default();
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            model.news[0].gid = "fixture-current-news-hit".into();
+            bp.steam_home_tab = model.active_tab;
+            let live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+                exhausted: false, owner: 42, login_epoch: 9, country: "us".into(),
+                language: i18n::Lang::English.steam_name(),
+                articles: model.news.iter().map(|c|(c.app_id,c.post_index,c.gid.clone())).collect(),
+                missing_return_origin: None };
+            let mut paint = |entered: bool, now: f64| {
+                let mut action = None;
+                let mut observed = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(now), focused: true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(screen);
+                    ui.ctx().data_mut(|data| data.insert_temp(home_news_live_id(),live.clone()));
+                    bp.focus.begin(ui, None, false);
+                    let focus = if entered { news_card_id(Some(&live), &model.news[0]) }
+                        else { model.carousel[0].focus_id };
+                    bp.focus.current = Some(focus);
+                    observed = model.news_feed_focus(focus) || observed_news_focus(ui.ctx(), &model, focus);
+                    let input = HomeDrawInput { view: screen, top: 0.0, scale: 1.0, now,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: true };
+                    (_, action) = draw_lower_tabs(&mut bp, ui, &input, &model, tab_top, 1450.0,
+                        None, None, Some(css), None, false, None, false, false,
+                        FavoriteRailView::default(), HomeRecsNotice::default());
+                });
+                textures.finish(&mut out);
+                let hit = crate::test_textures::last_pass_widget(&ctx,tab)
+                    .expect("actual same News id in this completed frame");
+                assert_eq!(observed,entered,"real retained news focus selects the lower pane");
+                assert!(action.is_none(),"paint-only transition never activates a tab");
+                assert!(hit.interact_rect.is_positive() && screen.contains_rect(hit.interact_rect));
+                (hit, out.shapes)
+            };
+
+            // Exactly two adjacent actual draws of draw_lower_tabs. No
+            // extra stabilization frame, different id or substitute widget.
+            let (quiet,quiet_shapes) = paint(false,0.0);
+            assert!(news_dot_in_hit(&quiet_shapes,quiet.interact_rect),
+                "resting News feed with a retained article shows the real dot");
+            let (entered,mut entered_shapes) = paint(true,1.0);
+            assert!(!news_dot_in_hit(&entered_shapes,entered.interact_rect),
+                "entered News pane has no current dot");
+            assert_ne!(quiet.rect,entered.rect,"calibrated layouts must really differ");
+            assert_ne!(quiet.interact_rect,entered.interact_rect);
+            // Verify the chosen actual calibrated branches (not a collapsed
+            // overflow/legacy case), using the row centers from draw_lower_tabs.
+            assert!((quiet.rect.center().y - (tab_top+19.5*css)).abs()<0.1);
+            assert!((entered.rect.center().y - (tab_top+58.0*css*0.5)).abs()<0.1);
+            let exclusive = Rect::from_min_max(
+                pos2(entered.interact_rect.left(),entered.interact_rect.top().max(quiet.rect.bottom())),
+                entered.interact_rect.max);
+            let radius = 2.0;
+            assert!(exclusive.width()>2.0*radius && exclusive.height()>2.0*radius,
+                "real current hit must have room for a marker below the old whole rect: {quiet:?} {entered:?}");
+            let center = exclusive.center();
+            let marker_bounds = Rect::from_center_size(center,vec2(2.0*radius,2.0*radius));
+            assert!(exclusive.contains_rect(marker_bounds) && entered.interact_rect.contains_rect(marker_bounds)
+                && !quiet.rect.intersects(marker_bounds) && !quiet.interact_rect.intersects(marker_bounds));
+
+            // The marker exists ONLY in the test's detached current shapes;
+            // product rendering/input and texture output are unchanged. First
+            // test the clip matters, then move only the marker's clip back to
+            // the current hit and contrast the old and correct hit predicates.
+            entered_shapes.push(egui::epaint::ClippedShape {
+                clip_rect: quiet.rect,
+                shape: Shape::circle_filled(center,radius,SpPalette::BLUE_8),
+            });
+            assert!(!news_dot_in_hit(&entered_shapes,entered.interact_rect),
+                "a circle clipped out of the current hit is not a painted dot");
+            entered_shapes.last_mut().unwrap().clip_rect=entered.interact_rect;
+            assert!(news_dot_in_hit(&entered_shapes,entered.interact_rect),
+                "same-frame hit detects the forbidden current-region marker");
+            assert!(!news_dot_in_hit(&entered_shapes,quiet.rect),
+                "negative control: the preceding whole rect misses that same marker");
+        });
     }
 
     #[test]
