@@ -4,6 +4,68 @@ use super::super::system::power as native_power;
 
 use super::super::system::power::IdlePowerSource;
 
+const BATTERY_ROW: &str = "power-show-battery-percentage";
+const ACTIVITY_ROW: &str = "power-inhibit-activity";
+const CHARGE_ENABLE_ROW: &str = "power-charge-limit-enable";
+const CHARGE_RECOVERY_ROW: &str = "power-charge-limit-retry";
+
+pub(super) fn ordinary_power_key(row: Id) -> Option<&'static str> {
+    [BATTERY_ROW, ACTIVITY_ROW, CHARGE_ENABLE_ROW, CHARGE_RECOVERY_ROW].into_iter()
+        .find(|key| Id::unique(("bp-set-row", POWER, *key)) == row)
+}
+
+pub(super) fn ordinary_power_readout(key: &str) -> bool {
+    matches!(key, BATTERY_ROW | CHARGE_ENABLE_ROW)
+}
+
+// Keep the exact already-read values; in particular the battery snapshot is
+// opaque and its PartialEq includes the publication stamp, not just On/Off.
+#[derive(Clone, PartialEq)]
+enum OrdinaryPowerValue {
+    Battery(native_power::BatteryPercentageSnapshot),
+    Activity(u64, PowerSleepPolicy),
+    Charge {
+        revision: u64,
+        policy: armada_power::ChargeLimitPolicy,
+        capability: armada_power::ChargeCapability,
+        probe: (u64, Instant, Instant),
+        mode: ChargeEditMode,
+    },
+}
+
+#[derive(Clone)]
+struct OrdinaryPowerSample {
+    read: Option<(ChargeScope, u64, u64, OrdinaryPowerValue)>,
+    generation: u64,
+    frame: u64,
+    pass: u64,
+}
+
+fn publish_ordinary_power_sample(ctx: &egui::Context, key: &str, scope: ChargeScope,
+    io: &PowerPreferenceIo, value: Option<OrdinaryPowerValue>) {
+    let id = Id::new(("power-ordinary-sample", ctx.viewport_id(), key));
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    // next_id also covers an operation which began and ended between paints.
+    let read = value.map(|value| (scope, io.view, io.next_id, value));
+    ctx.data_mut(|d| {
+        let old = d.get_temp::<OrdinaryPowerSample>(id);
+        let generation = old.as_ref().map_or(1, |old| old.generation.wrapping_add(u64::from(
+            old.read != read || frame.wrapping_sub(old.frame) > 1)));
+        d.insert_temp(id, OrdinaryPowerSample { read, generation, frame, pass });
+    });
+}
+
+// Only the pass which built these actual rows may lend its receipt to their
+// painter. Neither a stale closure nor a cached row is evidence of a new edit.
+pub(super) fn ordinary_power_sample(ctx: &egui::Context, key: &str) -> Option<Id> {
+    let id = Id::new(("power-ordinary-sample", ctx.viewport_id(), key));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<OrdinaryPowerSample>(id))
+        .filter(|stamp| stamp.pass == pass && stamp.read.is_some())
+        .map(|stamp| id.with(stamp.generation))
+}
+
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 pub(super) const CHARGE_THRESHOLD_ROW_KEY: &str = "power-charge-limit-pct";
 const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
@@ -956,7 +1018,7 @@ fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
     current_charge_snapshot(ctx, gate, power_now(ctx)).0
 }
 
-fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
+fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> (ChargeView, Option<ChargeProbeMemo>) {
     #[cfg(any(test, target_os = "linux"))]
     if (cfg!(target_os = "linux") || synthetic_charge_frames(ctx))
         && charge_settings_active(f, ctx) && !charge_pending(ctx) && gate.live(ctx)
@@ -996,7 +1058,7 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
         ctx.request_repaint_after(Duration::from_secs(1));
     }
     let _ = f;
-    current_charge_view(ctx, gate)
+    current_charge_snapshot(ctx, gate, power_now(ctx))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1240,7 +1302,7 @@ fn charge_recovery_mode(
 }
 
 fn charge_enabled_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, change: Act) -> Row {
-    let key = "power-charge-limit-enable";
+    let key = CHARGE_ENABLE_ROW;
     let label = t!("Battery charge limit");
     if let Some(policy) = saved {
         toggle_enabled(key, label, note, policy.enabled, enabled, change)
@@ -1604,7 +1666,6 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let battery_source = append_idle_policy_readback(&mut idle_readback_rows, prefs.sleep, f, ctx, &mut charge_gate);
     let idle_scope = charge_gate.scope;
     let sleep_known = prefs.sleep.is_some();
-    let sleep_enabled = sleep_known && !f.app.demo && !io_busy;
     let (battery_wake, battery_now) = system::poll_hardware_probe(&mut bp.settings, f, ctx);
     let locale = hardware_info::DisplayLocale::current();
     let mut out = Vec::new();
@@ -1617,21 +1678,29 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(settings_battery_summary(battery));
     }
     let battery_text = native_power::cached_battery_percentage();
-    out.push(toggle_enabled(
-        "power-show-battery-percentage",
-        t!("Show battery percentage"),
-        t!("Show the measured battery level in the top bar."),
-        battery_text.is_some_and(|snapshot| snapshot.value),
-        !f.app.demo && battery_text.is_some() && !io_busy,
-        act(move |bp, f, ctx| {
-            let Some(before) = battery_text else { return; };
-            if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
-                || native_power::cached_battery_percentage() != Some(before)
-                || !claim_power_edit_frame(ctx) { return; }
-            let gate = ChargeGate::capture(ctx, visit);
-            queue_power_edit(f, ctx, gate, PowerPreferenceWork::Battery { before });
-        }),
-    ));
+    // observe_power_preferences admitted this visit/wake/focus. Keep the
+    // display valid on sizing passes too; only the actual input path is first-pass-only.
+    let confirmed_owner = io.boundary == Some(idle_scope.boundary()) && charge_edit_uncovered(bp, f, ctx);
+    let battery_enabled = confirmed_owner && !io_busy;
+    let battery_saving = confirmed_owner && io.pending.as_ref().is_some_and(|ticket|
+        matches!(&ticket.work, PowerPreferenceWork::Battery { before } if Some(*before) == battery_text)
+            && io.accepts(ticket, now, ctx.cumulative_frame_nr()));
+    let battery_note = if battery_saving { t!("Saving…") }
+        else { t!("Show the measured battery level in the top bar.") };
+    publish_ordinary_power_sample(ctx, BATTERY_ROW, idle_scope, &io,
+        battery_text.filter(|_| battery_enabled).map(OrdinaryPowerValue::Battery));
+    out.push(if let Some(before) = battery_text {
+        toggle_enabled(BATTERY_ROW, t!("Show battery percentage"), battery_note, before.value,
+            battery_enabled, act(move |bp, f, ctx| {
+                if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
+                    || native_power::cached_battery_percentage() != Some(before)
+                    || !claim_power_edit_frame(ctx) { return; }
+                queue_power_edit(f, ctx, ChargeGate::capture(ctx, visit), PowerPreferenceWork::Battery { before });
+            }))
+    } else {
+        choice(BATTERY_ROW, t!("Show battery percentage"), battery_note, t!("Unknown").into(),
+            true, true, step_act(|_, _, _, _| {}))
+    });
     if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) {
         out.push(Row::Info {
             label: t!("Show battery percentage").into(),
@@ -1742,8 +1811,11 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: t!("Unavailable: no verified Wayland screen blanking").into(),
         });
     }
+    let sleep_enabled = sleep_known && confirmed_owner && !io_busy;
+    publish_ordinary_power_sample(ctx, ACTIVITY_ROW, idle_scope, &io,
+        sleep_enabled.then_some(OrdinaryPowerValue::Activity(prefs.sleep_revision, sp)));
     out.push(toggle_enabled(
-        "power-inhibit-activity",
+        ACTIVITY_ROW,
         t!("Keep awake during downloads & games"),
         if sleep_known { t!("Prevent automatic sleep while downloads or games are active.") }
         else { t!("Sleep preference could not be read") },
@@ -1773,7 +1845,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let charge_scope = charge_gate.scope;
     let (following_saved, follow_retired) =
         advance_saved_charge_apply(bp, f, ctx, &charge_gate, prefs, power_now(ctx));
-    let charge = refresh_charge_probe(f, ctx, &charge_gate);
+    let (charge, probe_memo) = refresh_charge_probe(f, ctx, &charge_gate);
     let journal = charge_journal(ctx);
     let scope_live = charge_settings_active(f, ctx) && charge_gate.live(ctx);
     let pending = ChargePendingView::project(
@@ -1796,6 +1868,15 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // Check `actual` from the live Settings probe so passive-worker lag after
     // resume, replug or vendor rejection never hides a real configured/effective mismatch.
     let note = charge_control_note(pending, saved, actual, &charge, enabled);
+    let contact_probe = probe_memo.as_ref().and_then(|m| m.observed.as_ref()
+        .map(|(sampled, _)| (m.ticket, m.request, *sampled)));
+    let contact_charge = |mode| -> Option<OrdinaryPowerValue> {
+        if !enabled || !confirmed_owner { return None; }
+        Some(OrdinaryPowerValue::Charge { revision: prefs.charge_revision, policy: saved?,
+            capability: cap.clone()?, probe: contact_probe?, mode })
+    };
+    publish_ordinary_power_sample(ctx, CHARGE_ENABLE_ROW, charge_scope, &io,
+        contact_charge(ChargeEditMode::Change { apply: true }));
     let toggle_cap = cap.clone();
     out.push(charge_enabled_row(saved, enabled, &note, act(move |bp, f, ctx| {
         let Some(pol) = saved else { return; };
@@ -1866,9 +1947,12 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             retry_ticket = Some(j.request.ticket);
         }
     }
+    let recovery = charge_recovery_mode(saved, actual, retry_ticket);
+    publish_ordinary_power_sample(ctx, CHARGE_RECOVERY_ROW, charge_scope, &io,
+        recovery.and_then(contact_charge));
     if let Some(cap) = cap.filter(|_| enabled)
         && let Some(pol) = saved
-        && let Some(mode) = charge_recovery_mode(saved, actual, retry_ticket)
+        && let Some(mode) = recovery
     {
         // Leaving the page or changing AC retires the old receipt. Offer a
         // new explicit request based on the current observation, never replay it.
@@ -1876,7 +1960,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             ChargeEditMode::Retry(_) => t!("Retry"),
             _ => t!("Apply configured charge limit"),
         };
-        out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:label.into(),danger:false,checked:false,
+        out.push(Row::Button{key:CHARGE_RECOVERY_ROW.into(),icon:icons::POWER,label:label.into(),danger:false,checked:false,
             act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(cap),pol,pol,mode))});
     }
     let save_error = ctx.data(|d| d.get_temp::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)));
@@ -1963,7 +2047,7 @@ fn restore_charge_focus(focus: &mut Focus, settings: &mut SettingsState, rows: &
 /// optional charge threshold nor a later battery readout starts a section.
 pub(super) fn power_group_heading(row: &Row) -> Option<&'static str> {
     match row {
-        Row::Toggle { key, .. } if key == "power-show-battery-percentage" => Some(t!("Battery")),
+        Row::Toggle { key, .. } | Row::Choice { key, .. } if key == BATTERY_ROW => Some(t!("Battery")),
         Row::Choice { key, .. } if key == "power-battery-dim" => Some(t!("When on battery and idle")),
         Row::Choice { key, .. } if key == "power-ac-dim" => Some(t!("When plugged in and idle")),
         _ => None,
@@ -2239,6 +2323,7 @@ mod a04_idle_preference_tests {
         let mut io = PowerPreferenceIo::default();
         assert!(io.present(Some(boundary), 1));
         let ticket = io.start(PowerPreferenceWork::Sleep { before, after }, at).unwrap();
+        let original_view = ticket.view;
         ctx.data_mut(|d| d.insert_temp(power_io_key(), io));
         let (release, blocked) = mpsc::sync_channel(0);
         let (finished, done) = mpsc::channel();
@@ -2261,6 +2346,8 @@ mod a04_idle_preference_tests {
                 assert!(io.start(PowerPreferenceWork::Sleep { before, after }, at).is_none());
                 assert!(io.present(None, 3));
                 assert!(io.present(Some(boundary), 4));
+                assert!(!io.view_live(original_view, 4), "old pending work has no presentation in this visit");
+                assert!(io.pending.as_ref().is_some_and(|old| !io.accepts(old, at, 4)));
                 assert!(io.start(PowerPreferenceWork::Read, at).is_none());
                 d.insert_temp(power_io_key(), io);
             });
@@ -2502,6 +2589,326 @@ mod a04_idle_preference_tests {
                     assert!(!bp.settings.listed_dropdown.is_open(), "{lang:?} {key} {case}");
                     assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(row), Some(row)));
                     assert!(pending().is_none_or(|ticket| matches!(ticket.work, PowerPreferenceWork::Read)));
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
+    // Offline only. The production row effects enter launch_power_preference's
+    // test mailbox, never a worker, device, real account, or real config file.
+    #[derive(Default)]
+    struct PowerPaint {
+        button: String,
+        note: String,
+        on: Option<bool>,
+        editable: bool,
+        unknown: bool,
+        battery_failure: bool,
+        picked: bool,
+        point: Option<egui::Pos2>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_power_control(ctx: &egui::Context, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+        key: &'static str, scale: f32, clip_inset: f32, events: Vec<egui::Event>, confirm: bool) -> PowerPaint {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let area = screen.shrink(16.0);
+        let id = Id::unique(("bp-set-row", POWER, key));
+        let mut paint = PowerPaint::default();
+        let mut confirm = confirm;
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen),
+            events, ..Default::default() }, |ui| {
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, std::mem::take(&mut confirm));
+            let mut actions = Vec::new();
+            let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                view: screen, pad: 24.0, now: 1.0, x: false, y: false, lt: false, rt: false,
+                lb: false, rb: false, start: false, stick_scroll: 0.0 };
+            let mut rows = power_rows(bp, &mut f, ctx);
+            paint.battery_failure = rows.iter().any(|r| matches!(r, Row::Info { label, value }
+                if label == t!("Show battery percentage") && value == t!("Preference was not saved")));
+            let is_battery = |r: &Row| matches!(r, Row::Choice { key, .. } | Row::Toggle { key, .. }
+                if key == BATTERY_ROW);
+            assert!(rows.first().is_some_and(|r| is_battery(r) && power_group_heading(r) == Some(t!("Battery"))));
+            assert_eq!(rows.iter().filter(|r| is_battery(r)).count(), 1, "one stable battery slot");
+            // Feed the actual row and its original closure to its actual painter.
+            // Isolate it from unrelated dynamic hardware readout heights.
+            rows.retain(|r| matches!(r, Row::Choice { key: k, .. } | Row::Toggle { key: k, .. }
+                | Row::Button { key: k, .. } if k == key));
+            match rows.first() {
+                Some(Row::Toggle { on, enabled, note, .. }) => {
+                    paint.on = Some(*on); paint.editable = *enabled; paint.note = note.clone();
+                }
+                Some(Row::Choice { value, at_start: true, at_end: true, step, .. }) => {
+                    paint.unknown = value == t!("Unknown") && step.menu.is_none();
+                }
+                Some(Row::Button { label, .. }) => { paint.button = label.clone(); paint.editable = true; }
+                _ => {}
+            }
+            let pass = SettingsRowPass { area, rows_top: 36.0, x: 40.0, width: 840.0,
+                header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                launcher_page_scale: Some(scale), reference: None, gap_style: None, gap_group: None,
+                gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                skin_overlay: false, dir: None };
+            let body = dropdowns::W21BodyInput { native: true, active: true, direction: None, scrolling: false,
+                clip: area.shrink(clip_inset), reveal: std::cell::Cell::new(None) };
+            let rendered = pass.render(bp, ui, &mut f, rows, &body);
+            paint.point = rendered.rendered_rows.iter().find(|(row, _, _)| *row == id)
+                .map(|(_, top, bottom)| pos2(460.0, 36.0 + (top + bottom) * 0.5));
+            assert!(rendered.picked_step.is_none(), "ordinary or Unknown row is never an adjustable choice");
+            if let Some(act) = rendered.picked {
+                let Act::Effect(invoke) = act else { panic!("not the original power effect") };
+                assert!(!paint.picked, "same input was dispatched twice");
+                paint.picked = true;
+                invoke(bp, &mut f, ctx);
+            }
+            assert!(actions.is_empty(), "retired touch must not become a locked-row toast");
+            bp.focus.end(&[], nav_id(POWER));
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+        paint
+    }
+
+    fn seed_power_contacts(ctx: &egui::Context, bp: &BigPicture, at: Instant, retry: bool) {
+        let boundary = ChargeGate::capture(ctx, bp.page_focus_epoch).scope.boundary();
+        ctx.data_mut(|d| d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
+            boundary, requested: Instant::now(),
+            stamp: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+            battery: BatterySourceFence::default(),
+        }));
+        let scope = ChargeGate::capture(ctx, bp.page_focus_epoch).scope;
+        let frame = ctx.cumulative_frame_nr();
+        let epoch = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
+        let cap = armada_power::ChargeCapability::for_test(1, 85);
+        let policy = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 };
+        let prefs = PowerPreferenceReadback { visit: scope.visit, wake: scope.wake, sampled: at,
+            charge_revision: 1, sleep_revision: 1, charge: Some(policy), sleep: Some(Default::default()) };
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("w53-charge-follow-test-clock"), at);
+            let mut io = PowerPreferenceIo::default();
+            io.present(Some(scope.boundary()), frame);
+            io.last_read = Some(at);
+            d.insert_temp(power_io_key(), io);
+            d.insert_temp(preference_key(), prefs);
+            d.insert_temp(cap_key(), ChargeProbeMemo { scope, ticket: epoch, request: at, running: false,
+                observed: Some((at, armada_power::ChargeSettingsProbe::without_status(
+                    armada_power::ChargeProbe::Writable(cap.clone())))) });
+            d.remove::<ChargeJournal>(journal_key());
+            if retry {
+                d.insert_temp(journal_key(), ChargeJournal { scope, saved: prefs,
+                    request: armada_power::ChargeRequest { ticket: epoch, before: cap, policy },
+                    result: Some(armada_power::ChargeResult::Unconfirmed(Some(85))),
+                    evidence: Default::default() });
+            }
+        });
+    }
+
+    #[test]
+    fn w53_power_ordinary_contacts_and_unknown_battery_use_real_rows() {
+        const CHILD: &str = "AURORA_POWER_ORDINARY_CONTACT_FIXTURE";
+        const DONE: &str = "w53-power-ordinary-contact-offline-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named test");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview");
+        assert_eq!(client::store::config_dir(), profile.path());
+        store::disable_for_preview().unwrap();
+        let file = profile.path().join(native_power::BATTERY_TEXT_PREFERENCE);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        let at = Instant::now();
+        let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).and_then(|io| io.pending);
+        let fresh_bp = || {
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(POWER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            let (keep, rx) = std::sync::mpsc::channel();
+            bp.settings.hw_rx = Some(rx);
+            (bp, keep)
+        };
+        let publish = |raw: &[u8]| {
+            std::fs::write(&file, raw).unwrap();
+            native_power::refresh_battery_percentage()
+        };
+        let edge = |pos, pressed| egui::Event::PointerButton { pos, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for s in [1.0_f32, 1.5] {
+                let (mut bp, _keep) = fresh_bp();
+                seed_power_contacts(&ctx, &bp, at, false);
+                if !file.exists() {
+                    // Newly launched child: absence of any read is not the
+                    // known factory Off established by a successful missing-file read.
+                    assert!(paint_power_control(&ctx, &mut app, &mut bp, BATTERY_ROW, s, 0., vec![], false).unknown);
+                } else { std::fs::remove_file(&file).unwrap(); }
+                assert!(native_power::refresh_battery_percentage());
+                let mut battery = |bp: &mut BigPicture, events, a| paint_power_control(
+                    &ctx, &mut app, bp, BATTERY_ROW, s, 0., events, a);
+                let known = battery(&mut bp, vec![], false);
+                assert_eq!((known.on, known.editable), (Some(false), true));
+                assert!(!publish(b"corrupt"));
+                let unknown = battery(&mut bp, vec![], true);
+                assert!(unknown.unknown && !unknown.picked && unknown.point.is_some());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let denied = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+                    assert!(!native_power::refresh_battery_percentage(), "open denied by fixture share lock");
+                    assert!(battery(&mut bp, vec![], false).unknown);
+                    drop(denied);
+                }
+                assert!(publish(b"true"));
+                let on = battery(&mut bp, vec![], false);
+                assert_eq!((on.on, on.editable), (Some(true), true));
+                let point = on.point.unwrap();
+                battery(&mut bp, vec![egui::Event::PointerMoved(point)], false);
+                battery(&mut bp, vec![edge(point, true)], false);
+                assert!(publish(b"false") && publish(b"true"));
+                let stale = battery(&mut bp, vec![edge(point, false)], false);
+                assert_eq!(stale.point, Some(point));
+                assert!(!stale.picked && pending().is_none(), "stamp ABA at the same rectangle");
+                battery(&mut bp, vec![], false);
+                assert!(battery(&mut bp, vec![], true).picked);
+                let ticket = pending().expect("one fresh battery A");
+                let saving = battery(&mut bp, vec![], false);
+                assert_eq!((saving.on, saving.editable, saving.note.as_str()), (Some(true), false, t!("Saving…")));
+                complete_power_preference(&ctx, ticket.id, PowerPreferenceResult::Battery(false));
+                let failure = battery(&mut bp, vec![], false);
+                assert!(failure.on == Some(true) && failure.battery_failure && pending().is_none());
+
+                // A new accepted touch queues the same real action once.
+                battery(&mut bp, vec![], false);
+                battery(&mut bp, vec![edge(point, true)], false);
+                assert!(battery(&mut bp, vec![edge(point, false)], false).picked);
+                let success = pending().expect("one fresh battery touch");
+                assert!(success.id != ticket.id && publish(b"false"));
+                complete_power_preference(&ctx, success.id, PowerPreferenceResult::Battery(true));
+                let confirmed = battery(&mut bp, vec![], false);
+                assert!(confirmed.on == Some(false) && confirmed.editable && pending().is_none());
+                battery(&mut bp, vec![], false);
+                assert!(battery(&mut bp, vec![], true).picked);
+                let previous = pending().expect("old visit owns this pending save");
+                bp.back(2.0);
+                bp.open_settings_at(POWER, 3.0);
+                let reopened = battery(&mut bp, vec![], false);
+                assert_eq!(reopened.on, Some(false));
+                assert!(!reopened.editable && reopened.note != t!("Saving…"));
+                complete_power_preference(&ctx, previous.id, PowerPreferenceResult::Battery(false));
+                assert!(!battery(&mut bp, vec![], false).battery_failure, "old failure is not this visit's receipt");
+                drop(battery);
+
+                for (key, change) in [(ACTIVITY_ROW, "revision"), (CHARGE_ENABLE_ROW, "capability"),
+                    (CHARGE_ENABLE_ROW, "locked"), (CHARGE_ENABLE_ROW, "release-locked"), (CHARGE_ENABLE_ROW, "clip"),
+                    (ACTIVITY_ROW, "reentry"), (ACTIVITY_ROW, "scale"), (CHARGE_ENABLE_ROW, "wake"),
+                    (CHARGE_ENABLE_ROW, "source"), (CHARGE_RECOVERY_ROW, "mode"),
+                    (CHARGE_RECOVERY_ROW, "new-retry")] {
+                    let (mut bp, _keep) = fresh_bp();
+                    let (input, transition) = crate::odin_resume::Input::test_pair();
+                    ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+                    seed_power_contacts(&ctx, &bp, at, matches!(change, "mode" | "new-retry"));
+                    let mut draw = |bp: &mut BigPicture, scale, inset, events| paint_power_control(
+                        &ctx, &mut app, bp, key, scale, inset, events, false);
+                    let first = draw(&mut bp, s, 0., vec![]);
+                    assert!(first.editable, "{key} {change}");
+                    if matches!(change, "mode" | "new-retry") { assert_eq!(first.button, t!("Retry")); }
+                    let pos = first.point.unwrap();
+                    draw(&mut bp, s, 0., vec![egui::Event::PointerMoved(pos)]);
+                    draw(&mut bp, s, 0., vec![edge(pos, true)]);
+                    let mut release_scale = s;
+                    let mut release_clip = 0.;
+                    match change {
+                        "revision" => ctx.data_mut(|d| {
+                            let mut prefs = d.get_temp::<PowerPreferenceReadback>(preference_key()).unwrap();
+                            prefs.sleep_revision += 1;
+                            d.insert_temp(preference_key(), prefs);
+                        }),
+                        "capability" => ctx.data_mut(|d| {
+                            let mut m = d.get_temp::<ChargeProbeMemo>(cap_key()).unwrap();
+                            m.observed = Some((at, armada_power::ChargeSettingsProbe::without_status(
+                                armada_power::ChargeProbe::Writable(armada_power::ChargeCapability::for_test(2, 85)))));
+                            d.insert_temp(cap_key(), m);
+                        }),
+                        "locked" | "release-locked" => {
+                            let id = ctx.data_mut(|d| {
+                                let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap();
+                                io.last_read = None;
+                                let ticket = io.start(PowerPreferenceWork::Read, at).unwrap();
+                                d.insert_temp(power_io_key(), io);
+                                ticket.id
+                            });
+                            let locked_events = if change == "release-locked" { vec![edge(pos, false)] } else { vec![] };
+                            let locked = draw(&mut bp, s, 0., locked_events);
+                            assert!(!locked.editable && !locked.picked);
+                            let prefs = preference_readback(&ctx).unwrap();
+                            complete_power_preference(&ctx, id, PowerPreferenceResult::Read {
+                                charge: prefs.charge, sleep: prefs.sleep, battery_known: true,
+                            });
+                        }
+                        "clip" => release_clip = 4.,
+                        "scale" => release_scale = if s == 1.0 { 1.5 } else { 1.0 },
+                        "reentry" => {
+                            let old = bp.page_focus_epoch;
+                            bp.back(2.0);
+                            bp.open_settings_at(POWER, 3.0);
+                            assert_ne!(bp.page_focus_epoch, old);
+                            seed_power_contacts(&ctx, &bp, at, false);
+                        }
+                        "wake" => {
+                            transition(crate::odin_resume::Action::PrepareForSleep);
+                            transition(crate::odin_resume::Action::Resume);
+                            seed_power_contacts(&ctx, &bp, at, false);
+                        }
+                        "source" => ctx.data_mut(|d| {
+                            let mut source = d.get_temp::<ChargePowerObservation>(ChargePowerObservation::key()).unwrap();
+                            source.stamp = ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) };
+                            d.insert_temp(ChargePowerObservation::key(), source);
+                            let mut memo = d.get_temp::<ChargeProbeMemo>(cap_key()).unwrap();
+                            memo.scope.power = source.stamp;
+                            d.insert_temp(cap_key(), memo);
+                        }),
+                        "new-retry" => release_clip = 3.,
+                        "mode" => ctx.data_mut(|d| { d.remove::<ChargeJournal>(journal_key()); }),
+                        _ => unreachable!(),
+                    }
+                    let release = if change == "release-locked" { vec![] } else { vec![edge(pos, false)] };
+                    let no = draw(&mut bp, release_scale, release_clip, release);
+                    assert!(!no.picked && pending().is_none(), "{lang:?} {s} {key} {change}");
+                    if matches!(change, "revision" | "capability" | "locked" | "clip" | "mode") {
+                        assert_eq!(no.point, Some(pos), "real hit did not move");
+                    }
+                    if change == "mode" { assert_eq!(no.button, t!("Apply configured charge limit")); }
+                    let fresh = no.point.unwrap();
+                    draw(&mut bp, release_scale, release_clip, vec![egui::Event::PointerMoved(fresh)]);
+                    draw(&mut bp, release_scale, release_clip, vec![edge(fresh, true)]);
+                    assert!(draw(&mut bp, release_scale, release_clip, vec![edge(fresh, false)]).picked,
+                        "new touch on stable {key} {change}");
+                    match pending().unwrap().work {
+                        PowerPreferenceWork::Sleep { before, after } => assert_ne!(before.inhibit_during_activity, after.inhibit_during_activity),
+                        PowerPreferenceWork::Charge { before, after, apply: Some(_), .. } => {
+                            assert_eq!(before == after, key == CHARGE_RECOVERY_ROW);
+                            if before == after {
+                                persist_charge_policy_with(before, after, || Ok(Some(before)),
+                                    || panic!("fresh Retry/Apply must not rewrite the policy")).unwrap();
+                            }
+                        }
+                        _ => panic!("wrong original action"),
+                    }
                 }
             }
         }

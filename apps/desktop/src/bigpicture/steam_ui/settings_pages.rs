@@ -5270,6 +5270,47 @@ mod row_renderer {
         (inset, icon, layout_wrapped(p, label, font, ink, room, usize::MAX))
     }
 
+    // The original Power effect owns the backend CAS. The W21 pointer lease
+    // owns the physical contact. Join them using the exact sample that built
+    // this row, not the newest sample available on the release frame.
+    #[allow(clippy::too_many_arguments)]
+    fn ordinary_power_activation(
+        ui: &Ui, body: &dropdowns::W21BodyInput, key: &str, id: Id, hit: &Hit,
+        row: Rect, primary: Option<Rect>, clip: Rect, scales: (f32, f32), enabled: bool,
+    ) -> dropdowns::W21BodyActivation {
+        use dropdowns::W21BodyActivation as Activation;
+        let ctx = ui.ctx();
+        let clip = clip.intersect(body.clip).intersect(ui.clip_rect()).intersect(ctx.content_rect());
+        let frame = ctx.cumulative_frame_nr();
+        let painted = id.with(("power-ordinary-paint", ctx.viewport_id()));
+        let rect_bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+        let current = power::ordinary_power_sample(ctx, key).filter(|_| enabled && body.active
+            && !body.scrolling && body.direction.is_none() && ui.is_enabled() && ui.is_visible()
+            && crate::bigpicture::handoff::focused(ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard())
+            .map(|sample| sample.with((rect_bits(row), primary.map(rect_bits), rect_bits(clip),
+                scales.0.to_bits(), scales.1.to_bits(), ctx.pixels_per_point().to_bits(),
+                i18n::language().steam_name())));
+        let prior = ctx.data(|d| d.get_temp::<(u64, Id, bool)>(painted));
+        let stable = current.is_some_and(|now| prior.is_some_and(|(seen, old, _)|
+            seen.checked_add(1) == Some(frame) && old == now));
+        ctx.data_mut(|d| if let Some(scope) = current { d.insert_temp(painted, (frame, scope, hit.focused)); }
+            else { d.remove::<(u64, Id, bool)>(painted); });
+        if current.is_some() && !stable { ctx.request_repaint(); }
+
+        // Visit the same lease even when locked or covered: a press cannot
+        // revive after a disabled/unchanged/ready ABA. Never route a lock toast
+        // through a retired press. Other Settings controls use their old path.
+        let scoped = dropdowns::W21BodyInput { native: true, active: stable,
+            scrolling: body.scrolling, direction: body.direction, clip, reveal: std::cell::Cell::new(None) };
+        let picked = scoped.activate_scoped(ui, id, hit, row, primary, clip, current);
+        if let Some(target) = scoped.reveal.get() { body.reveal.set(Some(target)); }
+        match picked {
+            Activation::Confirm if !prior.is_some_and(|(_, _, focused)| focused) => Activation::None,
+            other => other,
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct ControllerMixedPresentation {
         domain: Id,
@@ -5654,6 +5695,16 @@ mod row_renderer {
             // preview row needs a mutable borrow of the same Ui between rows.
             let dispatch_body = |child: &Ui, picked: &mut Option<Act>, actions: &mut Vec<Action>, id: Id,
                 hit: &Hit, row: Rect, primary: Option<Rect>, allowed: bool, note: Option<&str>, act: Act| {
+                if section == POWER && let Some(key) = power::ordinary_power_key(id) {
+                    let activation = ordinary_power_activation(child, body_input, key, id, hit,
+                        row, primary, row_clip.intersect(q.clip_rect()), (row_scale, text),
+                        allowed && note.is_none() && !skin_overlay);
+                    if activation != Activation::None {
+                        route_settings_action(picked, actions, true, None, act);
+                        body_input.confirm(child.ctx(), activation);
+                    }
+                    return;
+                }
                 let activation = body_input.activate(child, id, hit, row, primary);
                 if allowed && activation != Activation::None {
                     route_settings_action(picked, actions, true, note, act);
@@ -7461,6 +7512,9 @@ mod row_renderer {
                         let mut keyboard_footer=None;
                         let mut reader_footer=None;
                         let mut scale_footer = None;
+                        let power_readout = (section == POWER && at_start && at_end
+                            && power::ordinary_power_readout(&key))
+                            .then(|| Id::unique(("bp-set-row", POWER, key.as_str())));
                         let entry = dropdowns::ChoiceEntry {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
@@ -7535,6 +7589,12 @@ mod row_renderer {
                                 }
                                 row
                             });
+                        let next_step = if let Some(id) = power_readout {
+                            // Unknown is a focusable observation, not a two-state setting.
+                            bp.settings.choice_ids.remove(&id);
+                            bp.settings.choice_can_step_left.remove(&id);
+                            None
+                        } else { next_step };
                         if let Some((id,control,clip,steps))=keyboard_footer {
                             // No stale endpoint prompt after a directed edit
                             // that still owes the exact save/readback.
