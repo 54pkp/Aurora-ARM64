@@ -17409,6 +17409,15 @@ mod tests {
             }
             app.local.games.clear();
             app.local.libraries.clear();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                // The next isolated case must not inherit the preceding
+                // fixture's paired identity with an empty inventory.
+                app.local.installations.clear();
+                app.local.incomplete_scans.clear();
+                app.local.scanned_volumes.clear();
+                app.local.scanned_volume_gen = 0;
+            }
             if case == PropertiesFixture::BetaVisit {
                 exercise_beta_private_presentation(&mut app, id);
                 break;
@@ -17453,18 +17462,48 @@ mod tests {
                             "native source identity must be scanned");
                         assert!(local::odin_storage::scanned_library(&move_dest).is_ok(),
                             "native destination identity must be scanned");
+                        assert_eq!(scanned.libraries.len(), 2, "only the isolated source and target roots");
+                        assert!(scanned.incomplete_scans.is_empty());
+                        assert_eq!(scanned.games.len(), 1);
+                        assert_eq!(scanned.installations.len(), 1, "one actual isolated ACF copy");
+                        for row in [&scanned.games[0], &scanned.installations[0]] {
+                            assert_eq!(row.app_id, id);
+                            assert_eq!(row.library, library);
+                            assert_eq!(row.install_dir, install_dir);
+                            assert_eq!(row.size_on_disk, 64);
+                            assert_eq!(row.state, model::InstallState::Installed);
+                        }
+                        assert_ne!(scanned.scanned_volume_gen, 0);
+                        assert_eq!(scanned.scanned_volumes.len(), 2);
+                        let source_proof = scanned.scanned_library(&library).expect("this scan's paired source proof");
+                        let target_proof = scanned.scanned_library(&move_dest).expect("this scan's paired target proof");
+                        let batch = scanned.scanned_volume_gen;
+                        // Publish exactly the same scanner result together. The
+                        // global cache alone does not authorize the Installed
+                        // Files move entry, and no test may manufacture its copy.
+                        // Keep the isolated demo's steam_root/non-inventory fields.
+                        app.local.games = scanned.games;
+                        app.local.installations = scanned.installations;
+                        app.local.libraries = scanned.libraries;
                         app.local.incomplete_scans = scanned.incomplete_scans;
+                        app.local.scanned_volumes = scanned.scanned_volumes;
+                        app.local.scanned_volume_gen = batch;
+                        app.local_rev = app.local_rev.checked_add(1).expect("fixture inventory publication revision");
+                        assert_eq!(app.local.steam_root, profile.path());
+                        assert_eq!(app.local.scanned_library(&library), Ok(source_proof));
+                        assert_eq!(app.local.scanned_library(&move_dest), Ok(target_proof));
+                        assert_eq!(app.local.scanned_volume_gen, batch);
                     }
-                    app.local.libraries = scanned.libraries;
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { app.local.libraries = scanned.libraries; }
                 }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 app.local.games.push(model::InstalledGame {
                     app_id: id, name: name.into(), install_dir, library,
                     size_on_disk: 64, last_updated: None, last_update_bytes: None,
                     last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
                 });
             }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { app.local.installations = app.local.games.clone(); }
             if case == PropertiesFixture::DlcReflow && installed {
                 exercise_dlc_oversize_and_passive_reflow(&mut app, id);
                 println!("{DONE}");
@@ -18495,10 +18534,54 @@ mod tests {
                 // keep the synthetic session online while opening/cancelling inline reviews (zero I/O).
                 let saved_link = app.state.link;
                 app.state.link = client::Link::Online;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let (source_library, paired, batch) = {
+                    let mut copies = app.local.installations.iter().filter(|copy| copy.app_id == id);
+                    let source = copies.next().expect("actual isolated ACF row").library.clone();
+                    assert!(copies.next().is_none());
+                    assert!(app.local.scanned_library(&source).is_ok());
+                    assert!(app.local.scanned_library(move_dest).is_ok());
+                    (source, app.local.scanned_volumes.clone(), app.local.scanned_volume_gen)
+                };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let omit_pair = std::cell::Cell::new(false);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut omitted = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let last_labels = std::cell::RefCell::new(Vec::<String>::new());
                 let mut tick = |bp: &mut BigPicture, accept| {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if omit_pair.get() != omitted {
+                        // Actual synthetic inventory publication changes: the
+                        // negative has the same rows and a valid global cache
+                        // but no app-local paired proof/generation. Restoring
+                        // the captured exact batch is a new delivered snapshot,
+                        // not a new probe, scan generation, or forged witness.
+                        omitted = omit_pair.get();
+                        if omitted {
+                            app.local.scanned_volumes.clear();
+                            app.local.scanned_volume_gen = 0;
+                        } else {
+                            app.local.scanned_volumes = paired.clone();
+                            app.local.scanned_volume_gen = batch;
+                        }
+                        app.local_rev = app.local_rev.checked_add(1).expect("fixture inventory delivery revision");
+                        assert!(local::odin_storage::scanned_library(&source_library).is_ok());
+                        assert!(local::odin_storage::scanned_library(move_dest).is_ok());
+                        if omitted {
+                            assert_eq!(app.local.scanned_library(&source_library),
+                                Err(local::odin_storage::StorageError::IdentityUnknown));
+                            assert_eq!(app.local.scanned_library(move_dest),
+                                Err(local::odin_storage::StorageError::IdentityUnknown));
+                        } else {
+                            assert_eq!(app.local.scanned_volume_gen, batch);
+                            assert!(app.local.scanned_library(&source_library).is_ok());
+                            assert!(app.local.scanned_library(move_dest).is_ok());
+                        }
+                    }
                     let mut result = (0.0, None);
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
-                    textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                         focused: true, ..Default::default() }, |ui| {
                         bp.focus.begin(ui, None, accept);
                         let mut actions = Vec::new();
@@ -18511,7 +18594,10 @@ mod tests {
                         bp.focus.end(&[preferred], preferred);
                         result = (height, bp.focus.focused().map(|(rect, _)| rect));
                         assert!(actions.is_empty(), "cancellation must not enqueue a library action");
-                    }));
+                    });
+                    textures.finish(&mut output);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if omitted { last_labels.replace(collect_text_strings(&output.shapes)); }
                     result
                 };
                 tick(&mut bp, false);
@@ -18549,9 +18635,50 @@ mod tests {
                 if steam {
                     let move_picker = Id::unique(("bp-installed-move-picker", id));
                     let move_back = move_picker.with("back");
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        omit_pair.set(true);
+                        tick(&mut bp, false);
+                        assert_eq!(bp.manage.property_tab, GamePropertiesTab::InstalledFiles);
+                        assert!(last_labels.borrow().iter().any(|label| label.contains(t!("Unknown"))),
+                            "same rows with no app-local paired proof must paint Unknown in the actual Installed Files body");
+                        assert!(!bp.focus.exists(move_picker));
+                        assert!(!bp.focus.exists(move_back) && !bp.focus.exists(move_id));
+                        // Attempt an old selection while the actual root is
+                        // unproved. Registered navigation/hits cannot reappear.
+                        bp.focus.current = Some(move_picker);
+                        tick(&mut bp, true);
+                        assert!(!bp.focus.exists(move_picker));
+                        assert!(!bp.focus.exists(move_back) && !bp.focus.exists(move_id));
+                        assert_eq!(bp.manage.property_tab, GamePropertiesTab::InstalledFiles);
+                        assert!(last_labels.borrow().iter().any(|label| label.contains(t!("Unknown"))));
+                        omit_pair.set(false);
+                        // Restore the same complete scanner batch; release the
+                        // rejected edge before the real row can be revealed.
+                        tick(&mut bp, false);
+                        assert!(!bp.focus.exists(move_id) && !bp.focus.exists(move_back));
+                    }
                     reveal_fixture_row!(move_picker, "Steam Move picker entry");
+                    for _ in 0..2 {
+                        let (_, revealed) = tick(&mut bp, false);
+                        assert!(bp.focus.exists(move_picker));
+                        assert_eq!(bp.focus.current, Some(move_picker));
+                        assert!(view.contains_rect(revealed.expect("settled complete real Move opener")));
+                    }
+                    let (target, place) = bp.focus.focused().expect("actual Steam Move target");
+                    assert_eq!(place, Place::Page);
+                    assert!(target.width() + 0.01 >= paint::MIN_HIT_TARGET_PX
+                        && target.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                    let response = ctx.read_response(move_picker).expect("actual registered current Move opener");
+                    assert_eq!(response.id, move_picker);
+                    assert_eq!(response.interact_rect, target);
+                    let gate_key = move_picker.with("complete-row-input");
+                    assert!(ctx.data(|d| d.get_temp::<CompleteRowInput>(gate_key))
+                        .is_some_and(|gate| gate.shown.is_some_and(|shown| shown.ready && !shown.wait_pointer_up)),
+                        "complete neutral opener witness before the new A");
                     assert!(!bp.focus.exists(move_id), "destination must not precede its owner");
                     tick(&mut bp, true);
+                    assert!(!bp.focus.exists(move_id), "destination must not register in opener activation frame");
                     tick(&mut bp, false);
                     assert!(bp.focus.exists(move_back), "real Move picker opened");
                     assert!(!bp.focus.exists(move_picker), "parent cannot be a second action owner");
