@@ -88,7 +88,15 @@ impl fmt::Debug for SaveReceipt {
 #[derive(Debug)]
 pub(crate) enum SaveOutcome { Confirmed, Pending(SaveReceipt), NotPublished, Conflict }
 
-enum WorkerRequest { Load(u64,u64), Confirm(SaveReceipt) }
+// One consumer witness for a visible Settings visit. The identity stays
+// private to the cache; an older visit cannot re-offer its request.
+#[derive(Clone, Default)]
+pub(crate) struct VisitRead(Arc<AtomicBool>);
+
+enum WorkerRequest {
+    Load { owner: u64, epoch: u64, generation: u64 },
+    Confirm(SaveReceipt),
+}
 enum Phase {
     Idle,
     Loading,
@@ -102,6 +110,8 @@ struct Cache {
     owner: u64,
     epoch: u64,
     phase: Phase,
+    load_generation: u64,
+    visit_read: Option<VisitRead>,
     pending: Option<WorkerRequest>,
     confirm_in_flight: bool,
     completed_receipt: Option<(SaveReceipt,SaveOutcome)>,
@@ -110,7 +120,8 @@ struct Cache {
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { owner: 0, epoch: 0, phase: Phase::Idle, pending: None, confirm_in_flight:false,
+        Self { owner: 0, epoch: 0, phase: Phase::Idle, load_generation: 0, visit_read: None,
+            pending: None, confirm_in_flight:false,
             completed_receipt:None, worker_started: false }
     }
 }
@@ -121,6 +132,7 @@ impl Cache {
             self.owner = owner;
             self.epoch = self.epoch.wrapping_add(1);
             self.phase = Phase::Idle;
+            self.visit_read = None;
             self.pending = None;
             self.confirm_in_flight=false;
             self.completed_receipt=None;
@@ -131,6 +143,26 @@ impl Cache {
         owner != 0 && self.owner == owner && self.epoch == epoch
     }
 
+    fn begin_visit_read(&mut self, visit: &VisitRead) -> bool {
+        if self.visit_read.as_ref().is_some_and(|active| Arc::ptr_eq(&active.0, &visit.0)) {
+            return true;
+        }
+        // A fresh view is not entitled to cancel another view's unsettled
+        // durable save. Wait without taking its receipt or worker slot.
+        if self.owner == 0 || matches!(self.phase, Phase::Saving | Phase::AwaitingPublication(_))
+            || visit.0.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.visit_read = Some(visit.clone());
+        if matches!(self.phase, Phase::Ready(_) | Phase::Loading) {
+            // The next queue replaces either a warm cache or a read started
+            // for a preceding visit. No previous result arms this view.
+            self.phase = Phase::Idle;
+        }
+        true
+    }
+
     fn queue(&mut self, now: Instant) -> bool {
         if self.owner == 0 {
             return false;
@@ -139,14 +171,21 @@ impl Cache {
             || matches!(&self.phase, Phase::Failed(at) if now >= *at)
         {
             self.phase = Phase::Loading;
-            self.pending = Some(WorkerRequest::Load(self.owner,self.epoch));
+            self.load_generation = self.load_generation.wrapping_add(1);
+            self.pending = Some(WorkerRequest::Load {
+                owner: self.owner, epoch: self.epoch, generation: self.load_generation,
+            });
             return true;
         }
         false
     }
 
-    fn finish_load(&mut self, owner: u64, epoch: u64, result: io::Result<store::Record>, now: Instant) {
-        if self.matches(owner, epoch) && matches!(&self.phase, Phase::Loading) {
+    fn finish_load(&mut self, owner: u64, epoch: u64, generation: u64,
+        result: io::Result<store::Record>, now: Instant)
+    {
+        if self.matches(owner, epoch) && self.load_generation == generation
+            && matches!(&self.phase, Phase::Loading)
+        {
             self.phase = match result {
                 Ok(record) if record.owner == owner => Phase::Ready(record),
                 _ => Phase::Failed(now + RETRY),
@@ -212,10 +251,10 @@ fn worker(engine: &'static Engine) {
             }
         };
         match request {
-            WorkerRequest::Load(owner,epoch)=>{
+            WorkerRequest::Load { owner, epoch, generation } => {
                 let result=store::load(owner);
                 let Ok(mut cache)=engine.cache.lock() else{return;};
-                cache.finish_load(owner,epoch,result,Instant::now());
+                cache.finish_load(owner,epoch,generation,result,Instant::now());
             }
             WorkerRequest::Confirm(receipt)=>{
                 // Cancel an already retired request before directory IO.
@@ -234,12 +273,21 @@ fn worker(engine: &'static Engine) {
 /// and one replacement request; an A→B→A account switch invalidates old A.
 /// On logout callers may pass zero to drop the previous owner's snapshot.
 pub(crate) fn snapshot(owner: u64) -> Option<QuickSet> {
+    snapshot_inner(owner, None)
+}
+
+/// Fresh per-visit readback. This shares the existing nonblocking polling
+/// and single worker; neither the view nor the worker writes preferences.
+pub(crate) fn visit_snapshot(owner: u64, visit: &VisitRead) -> Option<QuickSet> {
+    snapshot_inner(owner, Some(visit))
+}
+
+fn snapshot_inner(owner: u64, visit: Option<&VisitRead>) -> Option<QuickSet> {
     #[cfg(test)]
     {
         // All tests use pure synthetic Cache/Record fixtures, never actual
         // host configuration even when UI paths exercise this API.
-        let _ = owner;
-        None
+        visit_fixture::snapshot(owner, visit)
     }
     #[cfg(not(test))]
     {
@@ -254,7 +302,7 @@ pub(crate) fn snapshot(owner: u64) -> Option<QuickSet> {
                 cache.phase = Phase::Failed(Instant::now() + RETRY);
             }
         }
-        if owner == 0 { return None; }
+        if owner == 0 || visit.is_some_and(|visit| !cache.begin_visit_read(visit)) { return None; }
         if let Some(ready) = cache.ready(i18n::language()) {
             return Some(ready);
         }
@@ -402,6 +450,76 @@ pub(crate) fn abandon(receipt:&SaveReceipt) {
     }
 }
 
+// The ROOT regression drives the real admission and load-completion
+// methods without spawning a worker or reading anyone's preference file.
+#[cfg(test)]
+pub(in crate::bigpicture) mod visit_fixture {
+    use super::*;
+
+    struct State { cache: Cache, disk: store::Record }
+    std::thread_local! {
+        static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) struct Fixture;
+    impl Fixture {
+        pub(crate) fn warm(owner: u64) -> Self {
+            STATE.with(|slot| {
+                let mut cache = Cache::default();
+                cache.select(owner);
+                let disk = store::Record::blank(owner);
+                cache.phase = Phase::Ready(disk.clone());
+                assert!(slot.borrow_mut().replace(State { cache, disk }).is_none());
+            });
+            Self
+        }
+
+        pub(crate) fn external_edit(&self, owner: u64, value: &str) {
+            STATE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let state = slot.as_mut().unwrap();
+                if state.disk.owner != owner { state.disk = store::Record::blank(owner); }
+                let before = state.disk.snapshot(0, i18n::language());
+                let mut after = before.clone();
+                after.slots[0] = value.into();
+                state.disk = state.disk.edited(&before, &after).unwrap().unwrap();
+            });
+        }
+
+        pub(crate) fn take_load(&self) -> Option<impl FnOnce()> {
+            STATE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let state = slot.as_mut().unwrap();
+                let request = state.cache.pending.take()?;
+                let WorkerRequest::Load { owner, epoch, generation } = request else {
+                    panic!("settings read must not queue a write or confirmation");
+                };
+                assert_eq!(owner, state.disk.owner);
+                let observed = state.disk.clone();
+                Some(move || STATE.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    slot.as_mut().unwrap().cache.finish_load(owner, epoch, generation, Ok(observed), Instant::now());
+                }))
+            })
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { STATE.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+
+    pub(super) fn snapshot(owner: u64, visit: Option<&VisitRead>) -> Option<QuickSet> {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let cache = &mut slot.as_mut()?.cache;
+            cache.select(owner);
+            if owner == 0 || visit.is_some_and(|visit| !cache.begin_visit_read(visit)) { return None; }
+            cache.queue(Instant::now());
+            cache.ready(i18n::language())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +558,37 @@ mod tests {
     }
 
     #[test]
+    fn w53_quick_chat_visit_read_waits_for_another_save_receipt() {
+        let mut cache = Cache::default();
+        cache.select(17);
+        let before = store::Record::blank(17);
+        let snapshot = before.snapshot(cache.epoch, i18n::Lang::English);
+        let mut desired = snapshot.clone();
+        desired.slots[0] = "synthetic saved revision".into();
+        let expected = before.edited(&snapshot, &desired).unwrap().unwrap();
+        let receipt = SaveReceipt(Arc::new(PublicationWitness {
+            owner: 17, epoch: cache.epoch, before, expected: expected.clone(),
+        }));
+        cache.phase = Phase::AwaitingPublication(receipt.clone());
+        cache.pending = Some(WorkerRequest::Confirm(receipt.clone()));
+        cache.confirm_in_flight = true;
+
+        let visit = VisitRead::default();
+        assert!(!cache.begin_visit_read(&visit));
+        assert!(cache.receipt_matches(&receipt));
+        let Some(WorkerRequest::Confirm(queued)) = cache.pending.take() else { panic!("receipt displaced") };
+        assert!(Arc::ptr_eq(&queued.0, &receipt.0));
+        cache.finish_confirmation(&receipt, Ok(expected));
+        assert!(cache.begin_visit_read(&visit));
+        assert!(cache.queue(Instant::now()));
+        assert!(cache.begin_visit_read(&visit));
+        assert!(!cache.queue(Instant::now()));
+        let (saved, outcome) = cache.completed_receipt.take().expect("save outcome remains consumable");
+        assert!(Arc::ptr_eq(&saved.0, &receipt.0));
+        assert!(matches!(outcome, SaveOutcome::Confirmed));
+    }
+
+    #[test]
     fn w50_quick_chat_owner_epoch_fences_old_load_and_redacts_debug() {
         let now = Instant::now();
         let mut cache = Cache::default();
@@ -451,11 +600,11 @@ mod tests {
         let other = cache.epoch;
         cache.select(17);
         assert!(cache.queue(now));
-        cache.finish_load(17, old, Ok(store::Record::blank(17)), now);
-        cache.finish_load(29, other, Ok(store::Record::blank(29)), now);
+        cache.finish_load(17, old, cache.load_generation, Ok(store::Record::blank(17)), now);
+        cache.finish_load(29, other, cache.load_generation, Ok(store::Record::blank(29)), now);
         assert!(cache.ready(i18n::Lang::English).is_none());
         let current = cache.epoch;
-        cache.finish_load(17, current, Ok(store::Record::blank(17)), now);
+        cache.finish_load(17, current, cache.load_generation, Ok(store::Record::blank(17)), now);
         let mut snapshot = cache.ready(i18n::Lang::English).unwrap();
         snapshot.slots[0] = "synthetic private fixture".into();
         assert!(!format!("{snapshot:?}").contains("fixture"));
@@ -465,7 +614,7 @@ mod tests {
         cache.select(29);
         cache.queue(now);
         let epoch = cache.epoch;
-        cache.finish_load(29, epoch, Err(denied(io::ErrorKind::InvalidData)), now);
+        cache.finish_load(29, epoch, cache.load_generation, Err(denied(io::ErrorKind::InvalidData)), now);
         assert!(!cache.queue(now));
         assert!(cache.queue(now + RETRY));
     }
