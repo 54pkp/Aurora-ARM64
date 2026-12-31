@@ -4895,6 +4895,154 @@ mod row_renderer {
         crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
+    /// Preserve the ordinary rail face for known-live audio. Mute is observed
+    /// separately from permission, level, and the reason for a read-only rail.
+    struct AudioRailReadout { detail: String, accessible: String }
+
+    impl AudioRailReadout {
+        fn new(audio: &system::AudioSliderView, label: &str, note: &str, lang: i18n::Lang) -> Self {
+            let state = match audio.mute {
+                Some(true) => i18n::tr_for_language(lang, "Muted"),
+                None => i18n::tr_for_language(lang, "Mute status unavailable"),
+                Some(false) => match lang {
+                    i18n::Lang::English => "Not muted", i18n::Lang::French => "Son non coupé",
+                    i18n::Lang::Spanish => "Sin silenciar", i18n::Lang::Russian => "Звук не отключён",
+                    i18n::Lang::SimplifiedChinese => "未静音",
+                },
+            };
+            let reason = (!audio.enabled && !note.is_empty() && note != state).then_some(note);
+            let detail = [(!matches!(audio.mute, Some(false))).then_some(state), reason]
+                .into_iter().flatten().collect::<Vec<_>>().join("\n");
+            let level = audio.percent.map(|v| format!("{v}%"))
+                .unwrap_or_else(|| i18n::tr_for_language(lang, "Audio level unavailable").to_owned());
+            let mut accessible = format!("{label}: {level} · {state}");
+            if let Some(reason) = reason { accessible.push_str(" · "); accessible.push_str(reason); }
+            Self { detail, accessible }
+        }
+
+        fn measure(&self, p: &Painter, font: egui::FontId, ink: Color32, width: f32)
+            -> Option<std::sync::Arc<egui::Galley>>
+        {
+            (!self.detail.is_empty()).then(|| layout_wrapped(p, &self.detail, font, ink, width, usize::MAX))
+        }
+    }
+
+    fn paint_audio_rail_state(p: &Painter, icon: egui::Pos2, u: f32, ink: Color32,
+        is_mic: bool, mute: Option<bool>, detail: Option<std::sync::Arc<egui::Galley>>, detail_rect: Rect)
+    {
+        if is_mic { paint_audio_mic(p, icon, u, ink); } else { paint_audio_speaker(p, icon, u, ink); }
+        if mute == Some(true) {
+            let slash = [icon + vec2(-8.0*u, 8.0*u), icon + vec2(8.0*u, -8.0*u)];
+            p.line_segment(slash, egui::Stroke::new(4.5*u, Color32::from_rgb(35, 38, 46)));
+            p.line_segment(slash, egui::Stroke::new(2.0*u, ink));
+        }
+        if let Some(detail) = detail {
+            p.with_clip_rect(p.clip_rect().intersect(detail_rect)).galley(detail_rect.min, detail, ink);
+        }
+    }
+
+    #[test]
+    fn settings_audio_native_rail_displays_observed_mute_without_pointer_hover() {
+        use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for lang in [English, SimplifiedChinese, French, Russian, Spanish] {
+            for scale in [1.0, 1.5] {
+                for mic in [false, true] {
+                    for (mute, ready) in [(Some(true), true), (Some(false), true), (None, true), (Some(true), false)] {
+                        let key = if mic { "audio-mic-gain" } else { "audio-master-volume" };
+                        let _row = system::rail_fixture(&ctx, mic, Some(60), mute, ready);
+                        let audio = system::audio_slider_view(&ctx, key).unwrap();
+                        let reason = if !ready { i18n::tr_for_language(lang, "Checking audio devices…") } else { "" };
+                        let title = if mic { "Mic" } else { "Output" };
+                        let copy = AudioRailReadout::new(&audio, title, reason, lang);
+                        let muted = i18n::tr_for_language(lang, "Muted");
+                        let unknown = i18n::tr_for_language(lang, "Mute status unavailable");
+                        assert_eq!(audio.mute, mute);
+                        assert!(copy.accessible.contains("60%") && copy.accessible.contains(title));
+                        assert_eq!(copy.detail.starts_with(muted), mute == Some(true));
+                        assert_eq!(copy.detail.starts_with(unknown), mute.is_none());
+                        if !ready { assert!(copy.detail.contains(reason) && copy.accessible.contains(reason)); }
+                        for clipped in [false, true] {
+                            let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(420.0,480.0));
+                            let mut clip = screen;
+                            if clipped { clip.max.x = 138.0; }
+                            let mut geometry = None;
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                                let p = ui.painter().with_clip_rect(clip);
+                                let origin = pos2(20.0, 20.0);
+                                let (_, _, _, room) = audio_slider_layout(origin, 155.0, scale, 0.0);
+                                let detail = copy.measure(&p, w::font(14.0*scale), Color32::WHITE, room.width());
+                                let (card, track, icon, rect) = audio_slider_layout(origin, 155.0, scale,
+                                    detail.as_ref().map_or(0.0, |g| g.size().y));
+                                assert!(rect.top() >= track.bottom() && card.contains_rect(rect));
+                                assert!(detail.as_ref().is_none_or(|g| !g.elided));
+                                paint_audio_rail_state(&p, icon, scale, Color32::WHITE, mic, audio.mute, detail, rect);
+                                geometry = Some((icon, rect));
+                            });
+                            textures.finish(&mut out);
+                            let (icon, rect) = geometry.unwrap();
+                            let slash = [icon + vec2(-8.0*scale, 8.0*scale), icon + vec2(8.0*scale,-8.0*scale)];
+                            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                                egui::Shape::LineSegment { points, .. } if *points == slash)), mute == Some(true));
+                            let visible = out.shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.text() == copy.detail =>
+                                    Some((shape.clip_rect, t.pos)),
+                                _ => None,
+                            });
+                            if copy.detail.is_empty() { assert!(visible.is_none()); }
+                            else {
+                                let (draw_clip, pos) = visible.expect("localized readout was actually painted without hover");
+                                assert_eq!(pos, rect.min);
+                                assert!(clip.contains_rect(draw_clip) && rect.contains_rect(draw_clip));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_audio_native_rail_mute_refresh_does_not_optimistically_unmute() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let key = "audio-master-volume";
+        let id = Id::unique(("bp-set-row", AUDIO, key));
+        let rect = Rect::from_min_size(pos2(2.0,2.0), vec2(210.0,44.0));
+        let mut slot = None;
+        let witness = |mute| {
+            let _ = system::rail_fixture(&ctx, false, Some(60), mute, true);
+            system::audio_slider_view(&ctx, key).unwrap()
+        };
+        let before = witness(Some(false));
+        let muted = witness(Some(true));
+        assert_eq!(before.target, muted.target);
+        assert_eq!(before.percent, muted.percent);
+        assert!(muted.enabled);
+        assert!(!audio_pointer_release(&mut slot, id, &before, rect, 1, true, true, true, true, false));
+        assert!(!audio_pointer_release(&mut slot, id, &muted, rect, 2, true, true, false, true, false));
+        assert!(!audio_pointer_release(&mut slot, id, &before, rect, 3, true, true, false, false, true));
+        let _ = witness(Some(true));
+        for key_edge in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let body = dropdowns::W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                    clip: rect, reveal: std::cell::Cell::new(None) };
+                let hit = Hit { focused: true, activated: false, glow: 1.0, response: None };
+                assert_eq!(body.step(ui, id, &hit, rect, Some(rect), key_edge.then_some(1)), key_edge.then_some(1));
+            });
+            textures.finish(&mut out);
+            assert_eq!(system::audio_slider_view(&ctx, key).unwrap(), muted, "focus/step is not a readback");
+        }
+        // A subsequent same-target gain observation must not infer an unmute.
+        let _ = system::rail_fixture(&ctx, false, Some(65), Some(true), true);
+        let refreshed = system::audio_slider_view(&ctx, key).unwrap();
+        assert_eq!((refreshed.percent, refreshed.mute), (Some(65), Some(true)));
+        let unknown = witness(None);
+        assert!(!unknown.enabled && unknown.mute.is_none());
+    }
+
     fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
         let stroke = egui::Stroke::new(1.5 * u, ink);
         p.rect_filled(Rect::from_center_size(c - vec2(0., 3.*u), vec2(6.*u, 12.*u)), paint::radius(3.*u), ink);
@@ -6039,8 +6187,12 @@ mod row_renderer {
                             };
                             let update_status = section == SYSTEM && steam_skin && steam_launcher
                                 && in_system_updates;
-                            let update_text = update_status.then_some(text);
-                            let system_status = if update_status {
+                            // Cache failure plus prior observation needs as many wrapped lines as
+                            // its actual text, independently of the OS Updates group or scale.
+                            let cache_status = section == SYSTEM && steam_skin && steam_launcher
+                                && label == system::cache_status_label();
+                            let update_text = (update_status || cache_status).then_some(text);
+                            let system_status = if update_text.is_some() {
                                 Some(SettingsPageLayout::layout_steam_system_status_fields(
                                     &q, &label, &value, width, control_scale, false, update_text))
                             } else {
@@ -6813,19 +6965,20 @@ mod row_renderer {
                             let u = control_scale;
                             let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
                             let (_, _, _, reason_room) = audio_slider_layout(pos2(x, y), width, u, 0.0);
-                            let reason = (!audio.enabled && !note.is_empty()).then(|| layout_wrapped(
-                                &q, &note, field_note_font.clone(), ink, reason_room.width(), usize::MAX));
+                            let readout = AudioRailReadout::new(&audio, &label, &note, i18n::language());
+                            let reason = readout.measure(&q, field_note_font.clone(), ink, reason_room.width());
                             let (card, track, icon, reason_rect) = audio_slider_layout(pos2(x, y), width, u,
                                 reason.as_ref().map_or(0.0, |g| g.size().y));
                             y = card.bottom() + row_gap;
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, card, paint::qa_choice_label(&label).unwrap_or(""));
                             let p = q.with_clip_rect(shown.intersect(row_clip));
-                            if key == "audio-mic-gain" {
-                                paint_audio_mic(&p, icon, u, ink);
-                            } else {
-                                paint_audio_speaker(&p, icon, u, ink);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider,
+                                    audio.enabled && !skin_overlay && child.is_enabled(), &readout.accessible));
                             }
+                            paint_audio_rail_state(&p, icon, u, ink, key == "audio-mic-gain",
+                                audio.mute, reason, reason_rect);
                             let visible = shown.intersect(row_clip);
                             let touch = track.intersect(visible);
                             let allowed = audio.enabled && !skin_overlay && child.is_enabled() && touch.is_positive()
@@ -6866,9 +7019,6 @@ mod row_renderer {
                             );
                             super::publish_audio_footer(child.ctx(), id, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), track, actual_clip, steps);
-                            if let Some(reason) = reason {
-                                p.galley(reason_rect.min, reason, ink);
-                            }
                             let (pos, pressed, down, released) = child.input(|i| (
                                 i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
                             ));
@@ -6878,7 +7028,7 @@ mod row_renderer {
                             let in_track = pos.is_some_and(|pos| touch.contains(pos))
                                 && (!pressed || response.as_ref().is_some_and(|r| r.contains_pointer()));
                             if let Some(response) = response {
-                                response.on_hover_text(if audio.enabled { value } else { note });
+                                response.on_hover_text(readout.accessible);
                             }
                             let drag_id = Id::new("w13-settings-audio-pointer");
                             let frame = child.ctx().cumulative_frame_nr();
@@ -9156,6 +9306,130 @@ mod columns {
         for section in [REMOTE_READOUT, VOICE_READOUT, usize::MAX] {
             assert!(!settings_uses_view_layout(section, Some(View::Manual(1.5)), Some(2.07)));
         }
+    }
+
+    #[test]
+    fn w53_os_review_close_restores_native_primary_row() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        const CHILD: &str = "AURORA_W53_OS_REVIEW_CLOSE_FIXTURE";
+        const DONE: &str = "w53-os-review-close-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                    "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.prefs.bigpicture_instant_menus = true;
+        let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(1353.0,900.0));
+        let area = Rect::from_min_max(pos2(200.0,40.0), pos2(1320.0,860.0));
+        let primary = Id::unique(("bp-set-row", SYSTEM, system::OS_CHECK_ROW));
+        let close = Id::unique(("bp-set-row", SYSTEM, "sys-update-preview-cancel"));
+        let neighbor = Id::unique(("bp-set-row", SYSTEM, "fixture-neighbor"));
+        let mut now = 1.0;
+        for (lang, s) in [(i18n::Lang::SimplifiedChinese, 1.42), (i18n::Lang::English, 1.0)] {
+            i18n::set_language(lang);
+            for input in ["enter", "pad", "touch"] {
+                let rows_for = system::os_review_render_fixture();
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(SYSTEM, now);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.focus.current = Some(primary);
+                let mut center = area.center();
+                for phase in 0..9 {
+                    now += 1.0 / 30.0;
+                    if phase == 1 { bp.focus.current = Some(close); }
+                    let touch = |pressed| Event::PointerButton { pos: center, button: PointerButton::Primary,
+                        pressed, modifiers: Modifiers::NONE };
+                    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
+                        pressed, repeat: false, modifiers: Modifiers::NONE };
+                    let events = match (input, phase) {
+                        ("touch", 3) => vec![Event::PointerMoved(center)],
+                        ("touch", 4) => vec![touch(true)], ("touch", 5) => vec![touch(false)],
+                        ("touch", 6) => vec![Event::PointerGone],
+                        ("enter", 5) => vec![enter(true)], ("enter", 6) => vec![enter(false)],
+                        (_, 7) => vec![enter(true)], (_, 8) => vec![enter(false)],
+                        _ => vec![],
+                    };
+                    let mut consumed = false;
+                    let mut cache_expected = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(now), events, ..Default::default() }, |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(), s,
+                            view: screen, pad: 24.0, now, x:false,y:false,lt:false,rt:false,lb:false,rb:false,
+                            start:false,stick_scroll:0.0 };
+                        let edge = ui.input(|i| i.key_pressed(Key::Enter)) || (input == "pad" && phase == 5);
+                        bp.focus.begin(ui, None, edge && !consumed);
+                        let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                            header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                            launcher_page_scale:Some(s),reference:None,gap_style:None,gap_group:None,gap2:false,
+                            gap2_system:false,gap7_screen:false,gap8_downloads:false,gap1b_cards:false,gap19_security:false,
+                            download_unit:None,controller_inventory:false,visible_controller_cards:0,gap18_inventory:false,
+                            gap18_advanced:false,security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                            skin_overlay:false,dir:None };
+                        let body = dropdowns::W21BodyInput { native:true,active:true,scrolling:false,direction:None,
+                            clip:area.intersect(ui.clip_rect()),reveal:std::cell::Cell::new(None) };
+                        let failure = match phase { 0 => Some(false), 6 => Some(true), _ => None };
+                        let mut rows = if phase < 8 { rows_for(phase == 1, phase == 7, failure) } else { Vec::new() };
+                        if failure.is_some() {
+                            cache_expected = rows.iter().find_map(|row| match row {
+                                Row::Info { value, .. } if value.contains("fixture-prior-1") && value.lines().count() == 2 => Some(value.clone()),
+                                _ => None,
+                            });
+                            assert!(cache_expected.is_some(), "failure and prior comparison remain independently identifiable");
+                        }
+                        rows.push(action_row("fixture-neighbor", "", "Neighbor", act(|_,_,_| panic!("neighbor activated"))));
+                        let painted = pass.render(&mut bp, ui, &mut f, rows, &body);
+                        let ids: Vec<_> = painted.rendered_rows.iter().map(|r| r.0).collect();
+                        if phase < 8 { assert!(ids.contains(&primary)); }
+                        if (1..=5).contains(&phase) && !consumed {
+                            let &(_, top, bottom) = painted.rendered_rows.iter().find(|r| r.0 == close).expect("real Close");
+                            center = pos2(area.center().x, area.top() + (top + bottom) * 0.5);
+                        }
+                        if phase == 5 && !consumed {
+                            assert!(painted.picked.is_some(), "{input} must choose the real Close");
+                            // Only the already selected local Close can execute; no provider, check or preview-opening
+                            // action is ever dispatched, and the profile stays disposable throughout the test.
+                            f.app.demo = false;
+                            SettingsPageLayout::dispatch_row_action(painted.picked, painted.picked_step, &mut bp, &mut f, ui.ctx().clone());
+                            f.app.demo = true;
+                            assert_eq!((bp.focus.current, bp.preferred, bp.settings.last_focus), (Some(primary),Some(primary),Some(primary)));
+                            assert!(bp.settings.pending_step.is_none());
+                            consumed = true;
+                        } else {
+                            assert!(painted.picked.is_none() && painted.picked_step.is_none());
+                            if (6..=7).contains(&phase) {
+                                assert!(!ids.contains(&close));
+                                assert_eq!(SettingsPageLayout::resolve_row_focus(bp.focus.current,&ids,Some(0)),Some(primary));
+                            } else if phase == 8 {
+                                assert_eq!(SettingsPageLayout::resolve_row_focus(Some(primary),&ids,Some(0)),Some(neighbor));
+                            }
+                        }
+                        bp.focus.end(&[], nav_id(SYSTEM));
+                        assert!(actions.is_empty());
+                    });
+                    textures.finish(&mut out);
+                    if let Some(expected) = cache_expected {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                            if t.galley.text().contains(&expected) && !t.galley.elided && s.clip_rect.is_positive())),
+                            "native System status did not paint the complete latest failure and prior observation");
+                    }
+                }
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]
