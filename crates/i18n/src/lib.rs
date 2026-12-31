@@ -414,6 +414,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m35i_trackpad_and_update_reasons_have_distinct_localized_readouts() {
+        let keys = [
+            "No trackpads",
+            "Trackpads unverified",
+            "Trackpad input unavailable",
+            "Global fallback while playing: allow background downloads",
+            "Global fallback while playing: pause background downloads",
+            "Global fallback while playing: unknown",
+            "Follows the schedule; does not start a download.",
+            "Prioritizes eligible updates; does not start a download.",
+        ];
+        for lang in Lang::ALL {
+            let mut seen = std::collections::HashSet::new();
+            for key in keys {
+                let text = tr_for_language(lang, key);
+                assert!(!text.trim().is_empty(), "{lang:?}: {key}");
+                assert!(seen.insert(text), "{lang:?}: duplicate reason for {key}");
+                if lang == Lang::English {
+                    assert_eq!(text, key);
+                } else {
+                    assert_ne!(text, key, "{lang:?}: missing translation for {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn m29d_count_messages_use_integer_cardinals_in_all_five_languages() {
         use counts::*;
         use PluralCategory::{Few, Many, One, Other};
