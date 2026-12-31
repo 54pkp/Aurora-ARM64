@@ -16961,7 +16961,7 @@ mod uiw06_system_controls {
 
     #[test]
     fn w53_m35p_clock_visit_refreshes_both_rows_and_retires_old_select() {
-        use crate::bigpicture::Press;
+        use crate::bigpicture::{Press, focus::Dir};
         use std::cell::Cell;
         for (before, after) in [(i18n::Lang::English, i18n::Lang::SimplifiedChinese),
             (i18n::Lang::SimplifiedChinese, i18n::Lang::English)] {
@@ -16986,7 +16986,7 @@ mod uiw06_system_controls {
                 let reads = Cell::new(0);
                 let time = Instant::now();
                 let mut drive = |bp: &mut BigPicture, lang, system: bool, open: bool,
-                    press: Option<Press>, aim: bool| {
+                    press: Option<Press>| {
                     bp.settings.section = if system { SYSTEM } else { AUDIO };
                     let mut shown = None;
                     let mut picked = None;
@@ -17015,10 +17015,6 @@ mod uiw06_system_controls {
                                 route_listed_setting_row(bp, &ctx, owner, &label, &value, true, open, step);
                             }
                         }
-                        if aim && let Some((origin, frame)) = &bp.settings.listed_dropdown.opened {
-                            bp.settings.listed_dropdown.focus.current = Some(origin.row
-                                .with(("listed-options", SYSTEM, *frame)).with(4_usize));
-                        }
                         if let Some((section, row, choice)) = bp.settings.listed_dropdown.draw(ui, screen, scale, &input, None) {
                             restore_listed_choice(bp, section, row);
                             picked = choice.map(|(step, i)| (i, step.menu.unwrap().entries[i].0.clone()));
@@ -17029,30 +17025,37 @@ mod uiw06_system_controls {
                 };
                 let expected = |p: SteamClockPreference, lang| crate::builtin::with_language(lang, ||
                     Some((Some(p.use_24h), i18n::tr(GAP2_CLOCK_ZONES[p.zone].0).to_owned(), Some(p.zone))));
-                assert_eq!(drive(&mut bp, before, true, true, None, false).0, expected(beijing, before));
+                assert_eq!(drive(&mut bp, before, true, true, None).0, expected(beijing, before));
                 assert!(bp.settings.listed_dropdown.is_open());
                 // An intervening redraw is not a new visit and has no persistence side effect.
-                assert_eq!(drive(&mut bp, before, true, false, None, false).0, expected(beijing, before));
+                assert_eq!(drive(&mut bp, before, true, false, None).0, expected(beijing, before));
+                assert!(bp.settings.listed_dropdown.focus.current.is_some(), "the retiring picker had a live focus");
                 assert_eq!(reads.get(), 1);
-                drive(&mut bp, before, false, false, None, false);
+                drive(&mut bp, before, false, false, None);
                 assert!(save_steam_clock_at(&path, beijing, singapore));
-                let changed = drive(&mut bp, after, true, false, Some(Press::A), true);
+                let changed = drive(&mut bp, after, true, false, Some(Press::A));
                 assert_eq!(changed, (expected(singapore, after), None));
                 assert_eq!(reads.get(), 2);
                 assert!(!bp.settings.listed_dropdown.is_open());
                 assert_eq!(bp.settings.last_focus, Some(owner));
                 assert!(!save_steam_clock_at(&path, beijing, beijing));
                 assert_eq!(load_steam_clock(&path).unwrap(), singapore);
-                drive(&mut bp, after, true, true, None, false);
-                drive(&mut bp, after, true, false, None, true);
-                assert!(drive(&mut bp, after, true, false, Some(Press::B), true).1.is_none());
+                drive(&mut bp, after, true, true, None);
+                drive(&mut bp, after, true, false, None);
+                // Navigate the live picker, whose option IDs belong to this opening.
+                assert!(drive(&mut bp, after, true, false, Some(Press::Move(Dir::Up))).1.is_none());
+                assert!(drive(&mut bp, after, true, false, Some(Press::B)).1.is_none());
                 assert_eq!(bp.settings.last_focus, Some(owner));
                 assert!(!bp.settings.listed_dropdown.is_open());
-                drive(&mut bp, after, true, true, None, false);
-                drive(&mut bp, after, true, false, None, true);
+                drive(&mut bp, after, true, true, None);
+                drive(&mut bp, after, true, false, None);
                 assert_eq!(load_steam_clock(&path).unwrap(), singapore, "Back made no change");
-                let (index, key) = drive(&mut bp, after, true, false, Some(Press::A), true).1.unwrap();
+                // A fresh Select must follow navigation as a distinct input, not a fabricated ID.
+                assert!(drive(&mut bp, after, true, false, Some(Press::Move(Dir::Up))).1.is_none());
+                let (index, key) = drive(&mut bp, after, true, false, Some(Press::A)).1
+                    .expect("fresh native Select after moving from Singapore to Beijing");
                 assert_eq!((index, key.as_str()), (4, "4"));
+                assert!(!bp.settings.listed_dropdown.is_open());
                 assert_eq!(bp.settings.last_focus, Some(owner));
                 assert_eq!(reads.get(), 2);
                 // Only an actual native Select reaches the synthetic file's production CAS.
