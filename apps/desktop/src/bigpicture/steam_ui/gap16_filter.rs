@@ -489,6 +489,31 @@ fn ready_filter_label(lang: i18n::Lang) -> &'static str {
     library_filter_catalog_or(t!("Ready to launch|library-filter", @lang lang), EN, fallback)
 }
 
+// Exactly the canonical public catalogue keys emitted by steam_genre_name.
+// A translation is a display label only, never a filter key, sort key, action
+// payload or focus ID. Historical and unknown spellings remain verbatim.
+fn genre_display_label(tag: &str, lang: i18n::Lang) -> &str {
+    match tag {
+        "Action" => t!("Action", @lang lang),
+        "Strategy" => t!("Strategy", @lang lang),
+        "RPG" => t!("RPG", @lang lang),
+        "Casual" => t!("Casual", @lang lang),
+        "Racing" => t!("Racing", @lang lang),
+        "Sports" => t!("Sports", @lang lang),
+        "Indie" => t!("Indie", @lang lang),
+        "Adventure" => t!("Adventure", @lang lang),
+        "Simulation" => t!("Simulation", @lang lang),
+        "Massively Multiplayer" => t!("Massively Multiplayer", @lang lang),
+        "Free to Play" => t!("Free to Play", @lang lang),
+        "Animation & Modeling" => t!("Animation & Modeling", @lang lang),
+        "Utilities" => t!("Utilities", @lang lang),
+        "Video Production" => t!("Video Production", @lang lang),
+        "Game Development" => t!("Game Development", @lang lang),
+        "Early Access" => t!("Early Access", @lang lang),
+        _ => tag,
+    }
+}
+
 fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>) -> Vec<(&'a str, bool)> {
     use crate::bigpicture::search_rank::cmp_normalized;
     let mut rows = Vec::<(&str, bool)>::with_capacity(MAX_VISIBLE_DRAWER_TAGS);
@@ -509,6 +534,12 @@ fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>)
 }
 
 fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
+    choices_for_language(group, m, selection, i18n::language())
+}
+
+fn choices_for_language(group: Group, m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
+    -> Vec<Choice>
+{
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
         rows.push(Choice {
@@ -594,7 +625,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             );
         }
         Group::Language => {
-            rows.extend(language_names::choices(m,selection,i18n::language()));
+            rows.extend(language_names::choices(m,selection,lang));
         }
         Group::Genre => {
             // As in the grid predicate, whitespace is not an active tag and
@@ -602,7 +633,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             let active = selection.tag.as_deref().filter(|tag| !tag.trim().is_empty());
             add(
                 Id::unique("gap16-all-genres"),
-                t!("All"),
+                t!("All", @lang lang),
                 active.is_none(),
                 LibraryAction::ToggleTag(None),
             );
@@ -610,7 +641,12 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
                 // An equivalent refreshed label must keep the selected row's
                 // focus identity. Its action is still only "remove this tag".
                 let key = if on { active.unwrap_or(tag) } else { tag };
-                add(drawer_tag_id(key), tag, on, LibraryAction::ToggleTag((!on).then(|| tag.to_owned())));
+                // A retained-only draft is not evidence that this historical
+                // spelling is a current catalogue option. Preserve it verbatim.
+                let label = if m.available_tags.iter().any(|candidate| candidate.as_str() == tag) {
+                    genre_display_label(tag, lang)
+                } else { tag };
+                add(drawer_tag_id(key), label, on, LibraryAction::ToggleTag((!on).then(|| tag.to_owned())));
             }
         }
     }
@@ -1519,8 +1555,7 @@ fn centered_groups(m: &LibraryModel, selection: &FilterValues, lang: i18n::Lang)
     -> Vec<(Group, Vec<Choice>)>
 {
     Group::ALL.into_iter().map(|group| {
-        let options = if group == Group::Language { language_names::choices(m, selection, lang) }
-            else { choices(group, m, selection) };
+        let options = choices_for_language(group, m, selection, lang);
         let mut rows = options.into_iter().filter(|row|
             !matches!(&row.action, Some(LibraryAction::ToggleCategory(44))) || row.checked
         ).collect::<Vec<_>>();
@@ -2335,6 +2370,217 @@ mod w40_library_filter_tests {
         assert!(SteamOsFilter::CompatibleOrUntested.includes(Some(2)));
         assert!(!SteamOsFilter::CompatibleOrUntested.includes(Some(1)));
         assert!(!SteamOsFilter::Compatible.includes(Some(0)));
+    }
+
+    #[test]
+    fn m34v_genre_display_locale_keeps_canonical_keys_and_wrapped_measurement() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        let keys = ["Action", "Strategy", "RPG", "Casual", "Racing", "Sports", "Indie",
+            "Adventure", "Simulation", "Massively Multiplayer", "Free to Play", "Animation & Modeling",
+            "Utilities", "Video Production", "Game Development", "Early Access"];
+        let long = "An unknown historical genre with several very long words ".repeat(5);
+        let mut m = model(LibraryTab::AllGames, "");
+        // Keep within the real 12-row drawer budget while testing the
+        // display table itself for all sixteen known catalogue keys.
+        m.available_tags = keys[..10].iter().map(|key| (*key).to_owned()).collect();
+        m.available_tags.push(long.clone());
+        m.selected_tag = Some("RPG".into());
+        m.sort_mode = LibrarySortMode::Size;
+        let selection = FilterValues::from_model(&m, None);
+        let en = centered_groups(&m, &selection, English).into_iter()
+            .find(|(group, _)| *group == Group::Genre).unwrap().1;
+        let zh = centered_groups(&m, &selection, SimplifiedChinese).into_iter()
+            .find(|(group, _)| *group == Group::Genre).unwrap().1;
+        assert_eq!(en[1].label, "Action");
+        assert_eq!(zh[1].label, "\u{52a8}\u{4f5c}");
+        assert_eq!(en[3].label, "RPG");
+        assert_eq!(zh[3].label, "\u{89d2}\u{8272}\u{626e}\u{6f14}");
+        for lang in i18n::Lang::ALL {
+            let rows = choices_for_language(Group::Genre, &m, &selection, lang);
+            assert_eq!(rows.len(), en.len());
+            for (row, original) in rows.iter().zip(&en) {
+                assert_eq!((row.id, row.checked, &row.action), (original.id, original.checked, &original.action));
+                assert!(!row.label.is_empty());
+            }
+            for key in keys {
+                let label = genre_display_label(key, lang);
+                assert!(!label.is_empty());
+                if lang == English { assert_eq!(label, key); }
+                if lang == SimplifiedChinese { assert_ne!(label, key); }
+            }
+            for (index, key) in keys[..10].iter().enumerate() {
+                assert_eq!(en[index+1].label, *key);
+                assert_eq!(rows[index+1].id, drawer_tag_id(key));
+                assert_eq!(rows[index+1].action,
+                    Some(LibraryAction::ToggleTag((*key != "RPG").then(|| (*key).to_owned()))));
+                if lang == SimplifiedChinese {
+                    assert_ne!(rows[index+1].label, *key, "existing Chinese catalogue label {key}");
+                }
+            }
+            assert_eq!(rows.last().unwrap().label, long);
+            assert_eq!(pending_facet_count(&FilterDraft::from_model(&m), m.sort_mode), 1);
+        }
+        let filter = filter_for_draft(&FilterDraft::from_model(&m), m.sort_mode);
+        use crate::bigpicture::screens::library_search::LibraryFacetEntry;
+        assert!(filter.matches(&LibraryFacetEntry { genres_and_tags: &["RPG"], ..Default::default() }));
+        assert!(!filter.matches(&LibraryFacetEntry { genres_and_tags: &["\u{89d2}\u{8272}\u{626e}\u{6f14}"], ..Default::default() }));
+        assert_eq!(filter.sort_mode, LibrarySortMode::Size);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut checks = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for lang in i18n::Lang::ALL {
+                let rows = choices_for_language(Group::Genre, &m, &selection, lang);
+                for scale in [1.0, 1.42, 1.5] {
+                    for width in [188.0, 300.0, 581.5] {
+                        let view = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0));
+                        let minimum = (29.0_f32 * scale).max(paint::MIN_HIT_TARGET_PX);
+                        for row in &rows[1..] {
+                            let h = checkbox_height(ui.painter(), view, minimum, scale, row);
+                            let layout = FacetCheckboxLayout::new(view, 0.0, h, scale);
+                            let text_h = row_text_height(ui.painter(), layout.label.width(), &row.label, 14.0 * scale, 0.0);
+                            checks.push(h >= minimum && text_h > 0.0 && text_h <= layout.label.height()+0.1
+                                && layout.row.contains_rect(layout.label));
+                        }
+                    }
+                }
+            }
+        });
+        textures.finish(&mut out);
+        assert!(!checks.is_empty() && checks.into_iter().all(|fits| fits));
+
+        m.available_tags.clear();
+        let retained = choices_for_language(Group::Genre, &m, &selection, SimplifiedChinese);
+        let retained = retained.iter().find(|row| row.id == drawer_tag_id("RPG")).unwrap();
+        assert_eq!(retained.label, "RPG", "retained-only historical value remains verbatim");
+        assert!(retained.checked);
+        assert_eq!(retained.action, Some(LibraryAction::ToggleTag(None)));
+    }
+
+    #[test]
+    fn m34v_genre_locale_real_painter_reader_and_retired_input() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        let id = drawer_tag_id("RPG");
+        let english = "RPG";
+        let chinese = "\u{89d2}\u{8272}\u{626e}\u{6f14}";
+        for (tab, scale) in [(LibraryTab::AllGames, 1.0), (LibraryTab::AllGames, 1.42), (LibraryTab::Installed, 1.5)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 600.0));
+            let mut m = model(tab, "");
+            m.available_tags = ["Action", "RPG", "Massively Multiplayer", "Animation & Modeling", "Early Access"]
+                .map(str::to_owned).to_vec();
+            m.selected_tag = Some("RPG".into());
+            m.sort_mode = LibrarySortMode::Size;
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let time = std::cell::Cell::new(1.0);
+            let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel, lang, events| {
+                time.set(time.get()+0.1);
+                let mut result = (None, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time.get()), focused: true, events,
+                    ..Default::default()
+                }, |ui| result=draw_centered_live_for_language(drawer,ui,screen,scale,m,lang));
+                textures.finish(&mut out);
+                let label = out.platform_output.accesskit_update.as_ref().and_then(|tree|
+                    tree.nodes.iter().find(|(node_id,_)| *node_id == id.accesskit_id()))
+                    .and_then(|(_,node)| node.label().map(str::to_owned));
+                let painted: Vec<String> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()), _ => None,
+                }).collect();
+                (result,label,painted)
+            };
+            assert_eq!(frame(&mut drawer,&m,English,vec![]).0,(None,false));
+            drawer.focus.current=Some(Group::Genre.id());
+            for _ in 0..4 {
+                drawer.scroll.pos=drawer.scroll.target;
+                assert_eq!(frame(&mut drawer,&m,English,vec![]).0,(None,false));
+            }
+            assert!(!drawer.handle_press(Press::A,time.get()+0.05));
+            assert_eq!(frame(&mut drawer,&m,English,vec![]).0,(None,false));
+            assert_eq!(drawer.focus.current,Some(id));
+            let mut en_seen=false;
+            for _ in 0..4 {
+                drawer.scroll.pos=drawer.scroll.target;
+                let (result,label,painted)=frame(&mut drawer,&m,English,vec![]);
+                assert_eq!(result,(None,false));
+                en_seen |= label.as_deref()==Some(english) && painted.iter().any(|s| s==english);
+            }
+            assert!(en_seen, "the visible row and readout use the same English label");
+            let before = drawer.draft_for_live(&m,None).unwrap();
+
+            // A contact armed on the old row, then a locale-change A+release:
+            // both belong to the previous paint, even at an identical row ID.
+            let rect=drawer.gap16.live_input.painted.get(&id).unwrap().0.rect;
+            let pos=rect.center();
+            let edge=|pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed {egui::TouchPhase::Start} else {egui::TouchPhase::End},
+                    pos, force:None },
+            ];
+            assert_eq!(frame(&mut drawer,&m,English,edge(true)).0,(None,false));
+            assert!(!drawer.handle_press(Press::A,time.get()+0.05));
+            let (result,label,painted)=frame(&mut drawer,&m,SimplifiedChinese,edge(false));
+            assert_eq!(result,(None,false));
+            assert_eq!(drawer.draft_for_live(&m,None),Some(before.clone()));
+            assert_eq!(drawer.focus.current,Some(id));
+            let mut zh_seen=label.as_deref()==Some(chinese) && painted.iter().any(|s|s==chinese);
+            for _ in 0..4 {
+                drawer.scroll.pos=drawer.scroll.target;
+                let (result,label,painted)=frame(&mut drawer,&m,SimplifiedChinese,vec![]);
+                assert_eq!(result,(None,false));
+                zh_seen |= label.as_deref()==Some(chinese) && painted.iter().any(|s|s==chinese);
+            }
+            assert!(zh_seen, "the real Chinese paint/readout share one label");
+            // Same canonical key and removal action survive a reordered and
+            // then empty source catalogue; a fresh A is required.
+            m.available_tags.reverse();
+            assert!(!drawer.handle_press(Press::A,time.get()+0.05));
+            assert_eq!(frame(&mut drawer,&m,SimplifiedChinese,vec![]).0,(None,false));
+            assert_eq!(drawer.draft_for_live(&m,None),Some(before.clone()));
+            m.available_tags.clear();
+            assert_eq!(frame(&mut drawer,&m,SimplifiedChinese,vec![]).0,(None,false));
+            assert_eq!(drawer.focus.current,Some(id));
+            for _ in 0..4 {
+                drawer.scroll.pos=drawer.scroll.target;
+                assert_eq!(frame(&mut drawer,&m,SimplifiedChinese,vec![]).0,(None,false));
+            }
+            assert!(drawer.gap16.live_input.painted.contains_key(&id));
+            assert!(!drawer.handle_press(Press::A,time.get()+0.05));
+            assert_eq!(frame(&mut drawer,&m,SimplifiedChinese,vec![]).0,(None,false));
+            assert_eq!(drawer.draft_for_live(&m,None).unwrap().selected_tag,None);
+            assert_eq!(drawer.finish_filter(false),(None,true));
+            assert_eq!(m.selected_tag.as_deref(),Some("RPG"));
+            assert_eq!(m.sort_mode,LibrarySortMode::Size);
+
+            // Existing real draft transaction, with localized choices never
+            // persisted. Clear+Cancel restores original; Clear+Apply supplies
+            // one canonical empty draft and does not carry a sort change.
+            for apply in [false,true] {
+                let mut fresh=LibraryFilterDrawerState::new(1.0);
+                fresh.bind_scope(m.filter_scope.unwrap());
+                fresh.draft_for_live(&m,None).unwrap();
+                fresh.stage_filter(LibraryAction::ClearFilters);
+                let cleared=fresh.draft_for_live(&m,None).unwrap();
+                assert_eq!(cleared.selected_tag,None);
+                if apply {
+                    assert_eq!(fresh.finish_filter(true),(Some(LibraryAction::ApplyFilters(cleared)),true));
+                    assert_eq!(fresh.finish_filter(true),(None,true));
+                } else {
+                    assert_eq!(fresh.finish_filter(false),(None,true));
+                }
+                assert_eq!(m.selected_tag.as_deref(),Some("RPG"));
+                assert_eq!(m.sort_mode,LibrarySortMode::Size);
+            }
+        }
     }
 
     #[test]
