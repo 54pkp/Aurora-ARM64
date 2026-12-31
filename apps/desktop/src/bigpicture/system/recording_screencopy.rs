@@ -504,25 +504,35 @@ fn wait_probe_child(child: &mut Child, gate: &ProbeGate<'_>, deadline: Instant) 
 }
 
 fn probe_report(cmd: &mut std::process::Command, gate: &ProbeGate<'_>) -> Result<Option<String>> {
+    probe_report_with_stderr(cmd, gate, Stdio::null()).map(|(out, _)| out)
+}
+
+fn probe_report_with_stderr(
+    cmd: &mut std::process::Command,
+    gate: &ProbeGate<'_>,
+    stderr: Stdio,
+) -> Result<(Option<String>, Option<std::process::ExitStatus>)> {
     gate.check()?;
     let report = tempfile::tempfile()?;
     let deadline = gate.stage_deadline();
-    let Ok(mut child) = cmd.stdin(Stdio::null()).stderr(Stdio::null())
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stderr(stderr)
         .stdout(report.try_clone()?).spawn() else {
         gate.check()?;
-        return Ok(None);
+        return Ok((None, None));
     };
-    if !wait_probe_child(&mut child, gate, deadline)? {
-        return Ok(None);
+    let ok = wait_probe_child(&mut child, gate, deadline)?;
+    let status = child.try_wait().ok().flatten();
+    if !ok {
+        return Ok((None, status));
     }
     let size = report.metadata()?.len();
     if size == 0 || size > MAX_PROBE_REPORT {
-        return Ok(None);
+        return Ok((None, status));
     }
     let mut bytes = vec![0; size as usize];
     report.read_exact_at(&mut bytes, 0)?;
     gate.check()?;
-    Ok(String::from_utf8(bytes).ok())
+    Ok((String::from_utf8(bytes).ok(), status))
 }
 
 fn probe_encode_command(path: &Path, plan: VideoPlan, encoder: VideoEncoder,
@@ -955,10 +965,17 @@ fn iris_ring_command(path: &Path, output: &Path, audio: bool) -> std::process::C
 struct MuxProgress {
     line: Vec<u8>,
     video_written: bool,
+    #[cfg(test)]
+    observed: Vec<u8>,
 }
 
 impl MuxProgress {
     fn consume(&mut self, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if self.observed.len() < 1024 {
+            let take = (1024 - self.observed.len()).min(bytes.len());
+            self.observed.extend_from_slice(&bytes[..take]);
+        }
         if self.video_written { return Ok(()); }
         for &byte in bytes {
             if byte == b'\n' {
@@ -1017,6 +1034,17 @@ impl EncodeChildren {
             video,
             Some(iris_mkv_command(path, output, audio)),
             OutputEvidence::Progress,
+            remux_stderr,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_ring_with_remux_stderr(video: std::process::Command, path: &Path,
+        output: &Path, audio: bool, remux_stderr: Stdio) -> Result<Self> {
+        Self::spawn_managed_with_mux_stderr(
+            video,
+            Some(iris_ring_command(path, output, audio)),
+            OutputEvidence::SegmentReceipts,
             remux_stderr,
         )
     }
@@ -2121,6 +2149,22 @@ mod tests{
 
     fn native(quality: RecordingQuality) -> VideoPlan {
         VideoPlan { quality, resize: None }
+    }
+
+    fn read_bounded_stderr(file: &File) -> String {
+        let len = file.metadata().ok().map_or(0, |m| m.len().min(4096) as usize);
+        let mut buf = vec![0u8; len];
+        let _ = file.read_exact_at(&mut buf, 0);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn probe_report_diag(
+        cmd: &mut std::process::Command,
+        gate: &ProbeGate<'_>,
+    ) -> Result<(Option<String>, Option<std::process::ExitStatus>, String)> {
+        let err = tempfile::tempfile()?;
+        let (out, status) = probe_report_with_stderr(cmd, gate, Stdio::from(err.try_clone()?))?;
+        Ok((out, status, read_bounded_stderr(&err)))
     }
 
     fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
@@ -3474,17 +3518,13 @@ mod tests{
             encoder.args(iris_ts_output_args(with_audio)).stdin(Stdio::null()).stderr(stderr);
             encoder
         };
-        let spawn = |src: &Path, dst: &Path, with_audio: bool, expect_audio: bool,
-                     iris_header_fix: bool| -> Result<EncodeChildren> {
-            let encoder = build_encoder(src, with_audio, iris_header_fix, Stdio::null());
-            EncodeChildren::spawn(encoder, &ffmpeg, Some((dst, expect_audio)))
-        };
 
         // Combined libx264 access units have no duplicate header packet. The
         // Iris filter must not disturb their pictures, timestamps or AAC phase.
         for with_audio in [false, true] {
             let mut unfiltered = None;
             for iris_header_fix in [false, true] {
+                let combo = format!("with_audio={with_audio}, iris_header_fix={iris_header_fix}");
                 let output = dir.path().join(match (with_audio, iris_header_fix) {
                     (false, false) => "video-only.part",
                     (false, true) => "video-only-with-bsf.part",
@@ -3505,54 +3545,97 @@ mod tests{
                     (&output, with_audio),
                     Stdio::from(remux_err.try_clone()?),
                 )?;
-                let finished = pair.finish(Instant::now() + TIMEOUT, || Ok(()))?;
-                if !finished {
-                    let read_err = |file: &File| -> String {
-                        let len = file.metadata().ok().map_or(0, |m| m.len().min(4096) as usize);
-                        let mut buf = vec![0u8; len];
-                        let _ = file.read_exact_at(&mut buf, 0);
-                        String::from_utf8_lossy(&buf).into_owned()
-                    };
+                let finish_result = pair.finish(Instant::now() + TIMEOUT, || Ok(()));
+                if !matches!(finish_result, Ok(true)) {
                     let video_status = pair.video.try_wait().ok().flatten();
                     let remux_status = pair.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
                     let output_len = std::fs::metadata(&output).ok().map(|m| m.len());
+                    let progress = String::from_utf8_lossy(&pair.report.observed);
                     panic!(
-                        "iris synthetic bridge failed (with_audio={with_audio}, \
-                         iris_header_fix={iris_header_fix}, video={video_status:?}, \
-                         remux={remux_status:?}, video_written={}, output_len={output_len:?}, \
-                         encoder_stderr={:?}, remux_stderr={:?})",
+                        "stage=bridge_finish ({combo}) failed: result={finish_result:?}, \
+                         video={video_status:?}, remux={remux_status:?}, video_written={}, \
+                         output_len={output_len:?}, progress={progress:?}, \
+                         encoder_stderr={:?}, remux_stderr={:?}",
                         pair.report.video_written,
-                        read_err(&enc_err),
-                        read_err(&remux_err),
+                        read_bounded_stderr(&enc_err),
+                        read_bounded_stderr(&remux_err),
                     );
                 }
-                assert!(pair.video.try_wait()?.unwrap().success());
-                assert!(pair.remux.as_mut().unwrap().try_wait()?.unwrap().success());
+                assert!(
+                    pair.video.try_wait()?.unwrap().success(),
+                    "stage=bridge_video_status ({combo}) encoder_stderr={:?}",
+                    read_bounded_stderr(&enc_err),
+                );
+                assert!(
+                    pair.remux.as_mut().unwrap().try_wait()?.unwrap().success(),
+                    "stage=bridge_remux_status ({combo}) remux_stderr={:?}",
+                    read_bounded_stderr(&remux_err),
+                );
                 let stop = AtomicBool::new(false);
                 let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + STARTUP };
-                let report = probe_report(&mut iris_probe_inspection(&probe, &output), &gate)?.unwrap();
-                assert!(probe_mux_evidence(&report, 64, 48) && iris_h264_header(&report), "{report}");
+                let (report, inspect_status, inspect_err) =
+                    probe_report_diag(&mut iris_probe_inspection(&probe, &output), &gate)?;
+                let report = report.unwrap_or_else(|| panic!(
+                    "stage=probe_inspection ({combo}) returned None: status={inspect_status:?}, \
+                     stderr={inspect_err:?}, encoder_stderr={:?}, remux_stderr={:?}",
+                    read_bounded_stderr(&enc_err),
+                    read_bounded_stderr(&remux_err),
+                ));
+                assert!(
+                    probe_mux_evidence(&report, 64, 48) && iris_h264_header(&report),
+                    "stage=probe_inspection ({combo}, stderr={inspect_err:?}): {report}",
+                );
                 let mut decode = probe_decode_command(&ffmpeg, &output, VideoEncoder::V4l2, ProbeDecoder::Software);
-                let decode = probe_report(&mut decode, &gate)?.unwrap();
-                assert!(probe_decode_evidence(&decode, 64, 48), "{decode}");
+                let (decode, decode_status, decode_err) = probe_report_diag(&mut decode, &gate)?;
+                let decode = decode.unwrap_or_else(|| panic!(
+                    "stage=software_decode ({combo}) returned None: status={decode_status:?}, \
+                     stderr={decode_err:?}",
+                ));
+                assert!(
+                    probe_decode_evidence(&decode, 64, 48),
+                    "stage=software_decode ({combo}, stderr={decode_err:?}): {decode}",
+                );
                 let hashes: std::collections::HashSet<_> = decode.lines().filter(|row| !row.starts_with('#'))
                     .filter_map(|row| row.rsplit(',').next()).map(str::trim).collect();
-                assert_eq!(hashes.len(), PROBE_PTS_MS.len(), "{decode}");
+                assert_eq!(
+                    hashes.len(),
+                    PROBE_PTS_MS.len(),
+                    "stage=software_decode_hashes ({combo}): {decode}",
+                );
                 let mut audio = media_command(&probe);
                 audio.args(["-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
                     "-select_streams", "a:0", "-show_entries", "packet=pts", "-of", "csv=p=0"])
                     .arg(&output);
-                let report = probe_report(&mut audio, &gate)?;
+                let (report, audio_status, audio_err) = probe_report_diag(&mut audio, &gate)?;
                 if with_audio {
-                    let report = report.unwrap();
+                    let report = report.unwrap_or_else(|| panic!(
+                        "stage=audio_probe ({combo}) returned None: status={audio_status:?}, \
+                         stderr={audio_err:?}",
+                    ));
                     let pts: Vec<i64> = report.lines().map(|line| line.parse().unwrap()).collect();
                     // AAC priming is ~21 ms before the synthetic 37 ms first PCM
                     // timestamp, not a second independently zeroed audio clock.
-                    assert!(pts.len() >= 2 && (14..=18).contains(&pts[0]), "{report}");
-                    assert!(pts.windows(2).all(|p| (21..=22).contains(&(p[1] - p[0]))), "{report}");
-                } else { assert!(report.is_none()); }
+                    assert!(
+                        pts.len() >= 2 && (14..=18).contains(&pts[0]),
+                        "stage=audio_probe_origin ({combo}, stderr={audio_err:?}): {report}",
+                    );
+                    assert!(
+                        pts.windows(2).all(|p| (21..=22).contains(&(p[1] - p[0]))),
+                        "stage=audio_probe_cadence ({combo}, stderr={audio_err:?}): {report}",
+                    );
+                } else {
+                    assert!(
+                        report.is_none(),
+                        "stage=audio_probe_absent ({combo}, status={audio_status:?}, \
+                         stderr={audio_err:?}): {report:?}",
+                    );
+                }
                 if iris_header_fix {
-                    assert_eq!(unfiltered.as_deref(), Some(decode.as_str()));
+                    assert_eq!(
+                        unfiltered.as_deref(),
+                        Some(decode.as_str()),
+                        "stage=setts_parity ({combo})",
+                    );
                 } else {
                     unfiltered = Some(decode);
                 }
@@ -3564,16 +3647,49 @@ mod tests{
             (&video, true, false, "missing-required-audio.part"),
             (&video, false, true, "cancelled.part"),
         ] {
+            let combo = format!("peer={name}, expected_audio={expected_audio}, cancel={cancel}");
             let output = dir.path().join(name);
-            let mut pair = spawn(src, &output, false, expected_audio, true)?;
+            let enc_err = tempfile::tempfile()?;
+            let remux_err = tempfile::tempfile()?;
+            let encoder = build_encoder(src, false, true, Stdio::from(enc_err.try_clone()?));
+            let mut pair = EncodeChildren::spawn_with_remux_stderr(
+                encoder,
+                &ffmpeg,
+                (&output, expected_audio),
+                Stdio::from(remux_err.try_clone()?),
+            )?;
             let result = pair.finish(Instant::now() + TIMEOUT, || {
                 if cancel { Err(cancelled()) } else { Ok(()) }
             });
-            if cancel { assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted); }
-            else { assert!(!result?); }
-            assert!(pair.video.try_wait()?.is_some());
-            assert!(pair.remux.as_mut().unwrap().try_wait()?.is_some());
-            assert!(capture_end(Ok(()), false, pair.report.video_written, false).is_err());
+            let diag = |pair: &mut EncodeChildren| -> String {
+                format!(
+                    "stage=failed_peer ({combo}), video={:?}, remux={:?}, video_written={}, \
+                     progress={:?}, encoder_stderr={:?}, remux_stderr={:?}",
+                    pair.video.try_wait().ok().flatten(),
+                    pair.remux.as_mut().and_then(|c| c.try_wait().ok().flatten()),
+                    pair.report.video_written,
+                    String::from_utf8_lossy(&pair.report.observed),
+                    read_bounded_stderr(&enc_err),
+                    read_bounded_stderr(&remux_err),
+                )
+            };
+            if cancel {
+                match result {
+                    Err(err) => assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{}", diag(&mut pair)),
+                    Ok(ok) => panic!("expected Interrupted, got Ok({ok}); {}", diag(&mut pair)),
+                }
+            } else {
+                match result {
+                    Ok(ok) => assert!(!ok, "{}", diag(&mut pair)),
+                    Err(err) => panic!("unexpected err {err:?}; {}", diag(&mut pair)),
+                }
+            }
+            assert!(pair.video.try_wait()?.is_some(), "stage=failed_peer_reap_video ({combo})");
+            assert!(pair.remux.as_mut().unwrap().try_wait()?.is_some(), "stage=failed_peer_reap_remux ({combo})");
+            assert!(
+                capture_end(Ok(()), false, pair.report.video_written, false).is_err(),
+                "stage=failed_peer_capture_end ({combo})",
+            );
         }
         Ok(())
     }
@@ -3795,9 +3911,17 @@ cat >/dev/null
         let mut sw=video_encoding_args(VideoEncoder::X264,native(RecordingQuality::Medium));
         sw.extend(["-bsf:v",IRIS_FIRST_HEADER_SETTS].into_iter().map(std::ffi::OsString::from));
         args.splice(at..at+hw.len(),sw); // only replace encoder, never output route
+        let enc_err = tempfile::tempfile()?;
+        let remux_err = tempfile::tempfile()?;
         let mut command=media_command(&ffmpeg);
-        command.args(args).stdin(Stdio::piped()).stderr(Stdio::null());
-        let mut children=EncodeChildren::spawn_ring(command,&ffmpeg,&output,false)?;
+        command.args(args).stdin(Stdio::piped()).stderr(Stdio::from(enc_err.try_clone()?));
+        let mut children=EncodeChildren::spawn_ring_with_remux_stderr(
+            command,
+            &ffmpeg,
+            &output,
+            false,
+            Stdio::from(remux_err.try_clone()?),
+        )?;
         let stdout=children.take_receipt_pipe()?;
         assert!(children.take_receipt_pipe().is_err());
         let copy=ledger.clone();
@@ -3811,7 +3935,7 @@ cat >/dev/null
         for index in 0u64..216 {
             let ms=index*1000/u64::from(FPS);
             pixels[0]=(index%251) as u8;
-            {
+            let write_res: Result<()> = (|| {
                 let input=encoder.children.video.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
                 let fd=input.as_raw_fd();
                 set_nonblock(fd)?;
@@ -3831,12 +3955,68 @@ cat >/dev/null
                 if index==0{send(&header)?;}
                 send(&packet_prefix(ms,pixels.len()))?;
                 send(&pixels)?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let video_status = encoder.children.video.try_wait().ok().flatten();
+                let remux_status = encoder.children.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                panic!(
+                    "stage=ring_stdin_write (prefix={PREFIX}, index={index}, ms={ms}) \
+                     failed: err={err:?}, video={video_status:?}, remux={remux_status:?}, \
+                     encoder_stderr={:?}, remux_stderr={:?}",
+                    read_bounded_stderr(&enc_err),
+                    read_bounded_stderr(&remux_err),
+                );
             }
-            ledger.note_source_frame(Instant::now(),1_000_000_000+ms*1_000_000).map_err(io::Error::other)?;
+            if let Err(err) = ledger.note_source_frame(Instant::now(),1_000_000_000+ms*1_000_000) {
+                let (ledger_err, ended, next_seq) = {
+                    let s = ledger.state.lock().unwrap();
+                    (s.error, s.ended, s.next_seq)
+                };
+                let video_status = encoder.children.video.try_wait().ok().flatten();
+                let remux_status = encoder.children.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                panic!(
+                    "stage=ring_note_source_frame (prefix={PREFIX}, index={index}, ms={ms}) \
+                     failed: err={err}, video={video_status:?}, remux={remux_status:?}, \
+                     ledger_error={ledger_err:?}, ended={ended}, next_seq={next_seq}, \
+                     encoder_stderr={:?}, remux_stderr={:?}",
+                    read_bounded_stderr(&enc_err),
+                    read_bounded_stderr(&remux_err),
+                );
+            }
             // Hold stdin open at nearly 4s. A broken segment-at-EOF-only
             // pipeline cannot satisfy this gate.
             if index==119 {
-                while !encoder.live_ready()? {check(&stop,until)?;thread::sleep(TICK);}
+                loop {
+                    match encoder.live_ready() {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            if let Err(err) = check(&stop, until) {
+                                let video_status = encoder.children.video.try_wait().ok().flatten();
+                                let remux_status = encoder.children.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                                panic!(
+                                    "stage=ring_live_ready_timeout (prefix={PREFIX}, index={index}) \
+                                     failed: err={err:?}, video={video_status:?}, remux={remux_status:?}, \
+                                     encoder_stderr={:?}, remux_stderr={:?}",
+                                    read_bounded_stderr(&enc_err),
+                                    read_bounded_stderr(&remux_err),
+                                );
+                            }
+                            thread::sleep(TICK);
+                        }
+                        Err(err) => {
+                            let video_status = encoder.children.video.try_wait().ok().flatten();
+                            let remux_status = encoder.children.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                            panic!(
+                                "stage=ring_live_ready (prefix={PREFIX}, index={index}) \
+                                 failed: err={err:?}, video={video_status:?}, remux={remux_status:?}, \
+                                 encoder_stderr={:?}, remux_stderr={:?}",
+                                read_bounded_stderr(&enc_err),
+                                read_bounded_stderr(&remux_err),
+                            );
+                        }
+                    }
+                }
                 assert!(encoder.children.video.stdin.is_some());
                 assert!(ledger.state.lock().unwrap().next_seq>0);
             }
@@ -3844,7 +4024,21 @@ cat >/dev/null
         // Match the production stop fence: no new ledger credit after stop;
         // the mux still closes its final permitted fragment and drains CSV.
         ledger.stop_source();
-        assert!(encoder.finish(|| Ok(()))); // synthetic transport, no live WakeFence
+        if !encoder.finish(|| Ok(())) {
+            let (ledger_err, ended, next_seq, last_end) = {
+                let s = ledger.state.lock().unwrap();
+                (s.error, s.ended, s.next_seq, s.last_end)
+            };
+            let video_status = encoder.children.video.try_wait().ok().flatten();
+            let remux_status = encoder.children.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+            panic!(
+                "stage=ring_finish (prefix={PREFIX}) failed: video={video_status:?}, \
+                 remux={remux_status:?}, ledger_error={ledger_err:?}, ended={ended}, \
+                 next_seq={next_seq}, last_end={last_end:?}, encoder_stderr={:?}, remux_stderr={:?}",
+                read_bounded_stderr(&enc_err),
+                read_bounded_stderr(&remux_err),
+            );
+        }
         for (index,expected) in [60usize,60,60,36].into_iter().enumerate(){
             let segment=dir.path().join(format!("{PREFIX}{index:06}.ts"));
             let stop=AtomicBool::new(false);
@@ -3854,9 +4048,13 @@ cat >/dev/null
                 "-f","mpegts","-hwaccel","none","-c:v","h264","-i"]).arg(&segment)
                 .args(["-map","0:v:0","-an","-pix_fmt","yuv420p","-fps_mode","passthrough",
                     "-f","framehash","-hash","sha256","pipe:1"]);
-            let report=probe_report(&mut decode,&gate)?.ok_or_else(||io::Error::other("missing segment decode"))?;
+            let (report, decode_status, decode_err) = probe_report_diag(&mut decode, &gate)?;
+            let report = report.unwrap_or_else(|| panic!(
+                "stage=ring_segment_decode (prefix={PREFIX}, segment={index}) returned None: \
+                 status={decode_status:?}, stderr={decode_err:?}",
+            ));
             let rows:Vec<_>=report.lines().filter(|line|!line.starts_with('#')&&!line.is_empty()).collect();
-            assert_eq!(rows.len(),expected,"segment {index}: {report}");
+            assert_eq!(rows.len(),expected,"stage=ring_segment_decode (prefix={PREFIX}, segment={index}, stderr={decode_err:?}): {report}");
             assert!(report.lines().any(|line|line=="#dimensions 0: 64x48"));
         }
         assert!(!dir.path().join(format!("{PREFIX}000004.ts")).exists());
