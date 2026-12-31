@@ -854,10 +854,15 @@ mod tests {
     use super::*;
     use client::chat_policy::ChatPolicyValues;
     fn origin()->Origin{Origin{owner:7,login:9,account_generation:1,connection:Some(13),online:true,page:17,since:3,viewport:egui::ViewportId::ROOT}}
-    fn state(o:Origin)->client::State{
-        let mut s=client::State::default();s.steam_id=o.owner;s.launch_epoch=o.login;
+    fn fill_synthetic_state(s: &mut client::State, o: Origin) {
+        s.steam_id=o.owner;s.launch_epoch=o.login;
         s.connection_attempt=o.connection;s.phase=client::state::Phase::LoggedIn;s.link=client::Link::Online;
-        s.account="synthetic".into();s
+        s.account="synthetic".into();
+    }
+    fn state(o:Origin)->client::State{
+        let mut s=client::State::default();
+        fill_synthetic_state(&mut s, o);
+        s
     }
     fn review(o:Origin,id:u64)->Review{
         Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,attempt:None,read_generation:0,read_return:None}
@@ -1237,6 +1242,81 @@ mod tests {
         assert!(!own_choice(&bp));
     }
 
+    // Allocate an unpolled stage separately, before calling a large constructor.
+    // Holding the value across the ready await gives it a slot in the pinned
+    // frame. The replay only borrows it. No executor or substitute test thread.
+    #[inline(never)]
+    fn filter_fixture_storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    #[inline(never)]
+    fn with_filter_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut storage = filter_fixture_storage(make, visit);
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+    }
+
+    #[test]
+    fn w53_m39s_filter_fixture_borrows_storage_and_drops_nested_stages() {
+        use std::{cell::Cell, future::Future, task::{Context, Waker}};
+
+        struct Probe<'a, const N: usize>([u8; N], u8, &'a Cell<u16>);
+        impl<const N: usize> Drop for Probe<'_, N> {
+            fn drop(&mut self) {
+                self.2.set(self.2.get() * 10 + u16::from(self.1));
+            }
+        }
+
+        let thread = std::thread::current().id();
+        let address = Cell::new(0usize);
+        for fail in [false, true] {
+            let drops = Cell::new(0);
+            let make_host = || (Probe([0; 64 * 1024], 1, &drops), Probe([0; 16 * 1024], 3, &drops));
+            let mut storage = filter_fixture_storage(make_host, |(host, host_state)| {
+                assert_eq!(std::thread::current().id(), thread);
+                address.set(host.0.as_ptr() as usize);
+                with_filter_fixture(|| Probe([0; 32 * 1024], 2, &drops), |page| {
+                    with_filter_fixture(|| Probe([0; 16 * 1024], 4, &drops), |seed| {
+                        assert_eq!(std::thread::current().id(), thread);
+                        seed.0[3] = 71;
+                        std::mem::swap(host_state, seed);
+                    });
+                    assert_eq!(drops.get(), 3); // old host state retired before replay
+                    page.0[2] = host_state.0[3];
+                    host.0[1] = page.0[2];
+                    if fail {
+                        std::panic::panic_any(71_u8);
+                    }
+                });
+                assert_eq!(host.0[1], 71);
+                assert_eq!(drops.get(), 32);
+            });
+            let frame = storage.as_ref().get_ref();
+            let start = std::ptr::from_ref(frame) as usize;
+            let end = start + std::mem::size_of_val(frame);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+            }));
+            drop(storage);
+            assert!(start <= address.get() && address.get() + 64 * 1024 <= end);
+            assert_eq!(drops.get(), 3214); // old state, page, host, replacement state
+            if fail {
+                assert_eq!(result.unwrap_err().downcast_ref::<u8>(), Some(&71));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn w53_chat_filter_review_mode_effect_and_discard_survive_readback_refresh() {
         // 1. Offline 5-language mode effect, friend exception, and review-scope copy
@@ -1273,12 +1353,25 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        app.client = client::Client::from_sender(tx);
-        app.demo = false;
-        app.exiting = false;
-        let mut bp = BigPicture::default();
+        with_filter_fixture(|| crate::app::SteamApp::new(&cc, None), |app| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.demo = false;
+            app.exiting = false;
+            with_filter_fixture(BigPicture::default, |bp| {
+                replay_filter_review(&ctx, &mut textures, app, bp, &mut rx);
+            });
+        });
+    }
+
+    #[inline(never)]
+    fn replay_filter_review(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp,
+        bp: &mut BigPicture,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+    ) {
         bp.active = true;
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.open(Page::Settings, 1.0);
@@ -1288,7 +1381,12 @@ mod tests {
         o.page = bp.page_focus_epoch;
         o.since = bp.page_since.to_bits();
         o.account_generation = crate::bigpicture::settings::security::personal_action_generation();
-        app.state = state(o);
+        // Replace the whole state, as before. Fill a fresh pinned default by
+        // reference; swap out and drop the old host state before the first frame.
+        with_filter_fixture(client::State::default, |fresh| {
+            fill_synthetic_state(fresh, o);
+            std::mem::swap(&mut app.state, fresh);
+        });
 
         // Measure 100%/150% narrow-width wrapping for all 5 languages so copy never clips/occludes.
         let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0));
@@ -1371,7 +1469,7 @@ mod tests {
         let neutral_raw = || egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
 
         // Frame A (neutral): RefreshRequired shows separate desired_row, review-scope row, and CANCEL.
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        let rows = run_rows(ctx, textures, bp, app, neutral_raw(), false);
         assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
             if label.contains(t!("Not confirmed")) && *value == mode_label(ChatFilterSetting::Disabled))));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
@@ -1381,7 +1479,7 @@ mod tests {
 
         // Frame B (armed press): Cancel clears RefreshRequired intent, keeps same visit, zero writes, reachable focus.
         let gen_before = bp.settings.chat_filter.generation;
-        run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), true);
+        run_rows(ctx, textures, bp, app, neutral_raw(), true);
         let cur = bp.settings.chat_filter.current.as_ref().expect("same visit must stay open");
         assert_eq!(cur.visit.scope(), scope_before);
         assert!(cur.attempt.is_none() && cur.draft.is_none());
@@ -1394,7 +1492,7 @@ mod tests {
         held_raw.events.push(egui::Event::Key {
             key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         });
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, held_raw, false);
+        let rows = run_rows(ctx, textures, bp, app, held_raw, false);
         assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
         assert!(!rows.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Not confirmed")))));
 
@@ -1407,16 +1505,16 @@ mod tests {
         release_raw.events.push(egui::Event::Key {
             key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE,
         });
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, release_raw, false);
+        let rows = run_rows(ctx, textures, bp, app, release_raw, false);
         assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
         // First neutral frame after release arms the turn; next frame's Cancel succeeds.
-        let _ = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
-        run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), true);
+        let _ = run_rows(ctx, textures, bp, app, neutral_raw(), false);
+        run_rows(ctx, textures, bp, app, neutral_raw(), true);
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
         assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().visit.scope(), scope_before);
         assert!(rx.try_recv().is_err(), "cancel during Refreshing must emit zero writes");
         // Subsequent frame after late readback: still no restaged draft or attempt.
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        let rows = run_rows(ctx, textures, bp, app, neutral_raw(), false);
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
         assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CONFIRM || key == CANCEL)));
@@ -1436,25 +1534,25 @@ mod tests {
         assert!(!pending_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
         assert!(!pending_rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == READ)));
         let mut arm_frame = ctx.run_ui(neutral_raw(), |ui| {
-            assert_eq!(arm(&bp, ui.ctx(), o), saving_turn);
+            assert_eq!(arm(bp, ui.ctx(), o), saving_turn);
         });
         textures.finish(&mut arm_frame);
         let mut full = ctx.run_ui(neutral_raw(), |ui| {
-            assert_eq!(arm(&bp, ui.ctx(), o), saving_turn);
+            assert_eq!(arm(bp, ui.ctx(), o), saving_turn);
             let mut actions = Vec::new();
             let f = Frame {
-                app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
                 view, pad: 16.0, now: 1.0, x: false, y: false, lt: false, rt: false,
                 lb: false, rb: false, start: false, stick_scroll: 0.0,
             };
-            discard_intent(&mut bp, &f, ui.ctx(), saving_turn);
+            discard_intent(bp, &f, ui.ctx(), saving_turn);
             assert!(!consume(ui.ctx(), saving_turn), "armed gesture was consumed before hitting Saving guard");
         });
         textures.finish(&mut full);
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt
             .is_some_and(|a| a.phase == AttemptPhase::Saving));
         assert!(rx.try_recv().is_err(), "Saving must not be fake-undone");
-        let downgraded = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        let downgraded = run_rows(ctx, textures, bp, app, neutral_raw(), false);
         assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt
             .is_some_and(|a| a.phase == AttemptPhase::RefreshRequired));
         assert!(downgraded.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Not confirmed")))));
@@ -1462,7 +1560,7 @@ mod tests {
 
         // Frame E: Account switch retires visit cleanly and returns parent Friends & Chat rows.
         app.state.steam_id = o.owner + 1;
-        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        let rows = run_rows(ctx, textures, bp, app, neutral_raw(), false);
         assert!(bp.settings.chat_filter.current.is_none());
         assert_eq!(bp.focus.current, Some(row_id(MANAGE)));
         assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == MANAGE)));
