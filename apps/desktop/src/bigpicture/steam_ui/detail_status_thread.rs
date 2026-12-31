@@ -1442,8 +1442,13 @@ mod tests {
     // Inlining the Box::new at each caller can also keep the constructor's
     // temporary in that caller's frame. Follow compat_feedback's boxed helpers.
     #[inline(never)]
-    fn boxed_reader_app(ctx: &Context) -> Box<SteamApp> {
-        Box::new(SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
+    fn boxed_reader_app<const TRACE_RETIRE: bool>(ctx: &Context) -> Box<SteamApp> {
+        if TRACE_RETIRE { retire_phase(b"m39b host/enter\n"); }
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        if TRACE_RETIRE { retire_phase(b"m39b kittest/ready\n"); }
+        let app = Box::new(SteamApp::new(&cc, None));
+        if TRACE_RETIRE { retire_phase(b"m39b host/boxed\n"); }
+        app
     }
 
     #[inline(never)]
@@ -1510,23 +1515,53 @@ mod tests {
         let _ = std::io::stderr().write_all(line);
     }
 
+    // Save only locale metadata across construction. SteamApp::new changes
+    // these preferences before the synthetic source/read ticket is created.
+    struct ReaderHostLocale {
+        locale: i18n::Lang,
+        preferred: Option<&'static str>,
+        lang: &'static str,
+    }
+
+    impl ReaderHostLocale {
+        fn capture() -> Self {
+            Self {
+                locale: i18n::language(),
+                preferred: client::ipc::preferred_steam_ui_language(),
+                lang: detail_language(),
+            }
+        }
+    }
+
+    // Expand just this small boundary at the caller. The app's by-value
+    // return stays in boxed_reader_app; the sizable seed/page/origin frame is
+    // entered only after that non-inlined constructor has already returned.
+    #[inline(always)]
+    fn fresh_reader_host<const TRACE_RETIRE: bool>(ctx: &Context) -> (Box<SteamApp>, ReaderHostLocale) {
+        let saved = ReaderHostLocale::capture();
+        if TRACE_RETIRE { retire_phase(b"m38g app/new\n"); }
+        let app = boxed_reader_app::<TRACE_RETIRE>(ctx);
+        if TRACE_RETIRE { retire_phase(b"m38g app/ready\n"); }
+        (app, saved)
+    }
+
     #[inline(never)]
     fn synthetic_detail_reader_env<const TRACE_RETIRE: bool>(
         ctx: &Context,
         app_id: u32,
         _scale: f32,
     ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
-        // SteamApp construction initializes language preferences. Preserve the
-        // caller's synthetic locale before making any source/read ticket so the
-        // English/Chinese test matrix also exercises the exact visible locale.
-        let locale = i18n::language();
-        let preferred = client::ipc::preferred_steam_ui_language();
-        let lang = detail_language();
+        let (app, saved) = fresh_reader_host::<TRACE_RETIRE>(ctx);
+        seed_reader_env::<TRACE_RETIRE>(app, saved, app_id)
+    }
+
+    #[inline(never)]
+    fn seed_reader_env<const TRACE_RETIRE: bool>(
+        mut app: Box<SteamApp>, saved: ReaderHostLocale, app_id: u32,
+    ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
+        let ReaderHostLocale { locale, preferred, lang } = saved;
         let viewer = model::account_to_steam_id(21);
         let actor = model::account_to_steam_id(22);
-        if TRACE_RETIRE { retire_phase(b"m38g app/new\n"); }
-        let mut app = boxed_reader_app(ctx);
-        if TRACE_RETIRE { retire_phase(b"m38g app/ready\n"); }
         i18n::set_language(locale);
         client::ipc::set_preferred_steam_ui_language(preferred);
         assert_eq!(detail_language(), lang);
@@ -1938,7 +1973,10 @@ mod tests {
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             retire_phase(b"m38g env/enter\n");
-            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env::<true>(&ctx, 42, scale);
+            // Sibling calls, not the complete fixture builder under SteamApp::new:
+            // its page, target and three Origin values are not live during boot.
+            let (app, saved) = fresh_reader_host::<true>(&ctx);
+            let (mut app, mut bp, origin, family) = seed_reader_env::<true>(app, saved, 42);
             retire_phase(b"m38g replay/enter\n");
             replay(&ctx, &mut textures, &mut bp, &mut app, origin, family, scale, view, draft);
             // The next scale marker (or done) follows the original implicit drops.
