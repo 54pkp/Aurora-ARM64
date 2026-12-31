@@ -46,6 +46,23 @@ pub(super) struct CalPad {
 }
 
 impl CalPad {
+    /// Shared calibration-only projection of the same detected report.
+    /// Ordinary game input and device identity remain untouched.
+    pub(super) fn from_pad(p: &client::DetectedController) -> Option<Self> {
+        let device = CalDevice::from_pad(p)?;
+        let mut axes = [p.live.raw_lx, p.live.raw_ly, p.live.raw_rx, p.live.raw_ry];
+        // SDL publishes mapping presence with the same locked, instance-
+        // fenced GetAxis report. Absent or unproved axes may contain numeric
+        // zero placeholders. Never turn either one into a calibration point;
+        // the existing finite/range check also rejects invalid proved values.
+        // Other backends retain their previous policy; right is independent.
+        if device.backend == "SDL3" && (p.live.pad_test.axes[0] != Some(true) || p.live.pad_test.axes[1] != Some(true)) {
+            axes[0] = f32::NAN;
+            axes[1] = f32::NAN;
+        }
+        Some(Self { device, axes })
+    }
+
     pub(super) fn stick(&self, side: cal_paint::StickCalibrationSide) -> Option<(f32, f32)> {
         let i = (side == cal_paint::StickCalibrationSide::Right) as usize * 2;
         let (x, y) = (self.axes[i], self.axes[i + 1]);
@@ -168,12 +185,13 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
             };
             pad
         };
-        let Some(device) = CalDevice::from_pad(pad) else {
+        let Some(cal_pad) = CalPad::from_pad(pad) else {
             if self.bound.is_some() {
                 self.revoke();
             }
             return;
         };
+        let device = &cal_pad.device;
         let Some(instance) = generation(&device.id).filter(|&g| g != 0) else {
             return;
         };
@@ -193,17 +211,8 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
         if self.target.is_some() {
             self.selected_pad = Some(pad.clone());
         }
-        let pad = CalPad {
-            device,
-            axes: [
-                pad.live.raw_lx,
-                pad.live.raw_ly,
-                pad.live.raw_rx,
-                pad.live.raw_ry,
-            ],
-        };
-        let left = pad.stick(cal_paint::StickCalibrationSide::Left);
-        let right = pad.stick(cal_paint::StickCalibrationSide::Right);
+        let left = cal_pad.stick(cal_paint::StickCalibrationSide::Left);
+        let right = cal_pad.stick(cal_paint::StickCalibrationSide::Right);
         if left.is_none() && right.is_none() {
             return;
         }
