@@ -330,6 +330,256 @@ impl VerifiedOutputDensity {
     }
 }
 
+// This is the static part of two observations from the authenticated Sway
+// worker. Keep the full transform for the join, even when a flip shares
+// the same orientation and visible size. A connector label alone is not proof.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DensityOutputTarget {
+    pub(crate) connector: String,
+    node: u64,
+    mode: (u32, u32, u32),
+    transform: &'static str,
+    rotation: OutputRotation,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn drm_connector_number(name: &str) -> Option<(u32, u32)> {
+    let (kind, suffix) = name.rsplit_once('-')?;
+    let kind = match kind {
+        "VGA" => 1,
+        "DVI-I" => 2,
+        "DVI-D" => 3,
+        "DVI-A" => 4,
+        "DP" => 10,
+        "HDMI-A" => 11,
+        "HDMI-B" => 12,
+        "eDP" => 14,
+        "DSI" => 16,
+        _ => return None,
+    };
+    if suffix.is_empty() || suffix.len() > 9 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((kind, suffix.parse::<u32>().ok().filter(|&id| id > 0)?))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DensityOutputTarget {
+    pub(crate) fn from_outputs(
+        outputs: &serde_json::Value,
+    ) -> Result<Self, OutputDensityUnavailableReason> {
+        use OutputDensityUnavailableReason::{AmbiguousTopology, IdentityOrViewportMismatch};
+        let rows = outputs.as_array().ok_or(AmbiguousTopology)?;
+        let mut active = rows.iter().filter(|row| row["active"] != false);
+        let row = active.next().ok_or(AmbiguousTopology)?;
+        if active.next().is_some() || row["active"] != true || row["power"] != true {
+            return Err(AmbiguousTopology);
+        }
+        let name = row["name"].as_str().ok_or(IdentityOrViewportMismatch)?;
+        if row["non_desktop"] == true || drm_connector_number(name).is_none() {
+            return Err(AmbiguousTopology);
+        }
+        let node = row["id"].as_u64().filter(|&id| id != 0).ok_or(IdentityOrViewportMismatch)?;
+        if rows.iter().filter(|r| r["name"].as_str() == Some(name) || r["id"].as_u64() == Some(node)).count() != 1 {
+            return Err(AmbiguousTopology);
+        }
+        let mode = &row["current_mode"];
+        let field = |key: &str, min: u32, max: u32| {
+            mode[key].as_u64().and_then(|v| u32::try_from(v).ok())
+                .filter(|v| (min..=max).contains(v)).ok_or(IdentityOrViewportMismatch)
+        };
+        let mode = (field("width", 320, 16_384)?, field("height", 240, 16_384)?, field("refresh", 1, 1_000_000)?);
+        let (transform, rotation) = match row["transform"].as_str() {
+            Some("normal") => ("normal", OutputRotation::Normal),
+            Some("90") => ("90", OutputRotation::Rotate90),
+            Some("180") => ("180", OutputRotation::Rotate180),
+            Some("270") => ("270", OutputRotation::Rotate270),
+            Some("flipped") => ("flipped", OutputRotation::Normal),
+            Some("flipped-90") => ("flipped-90", OutputRotation::Rotate90),
+            Some("flipped-180") => ("flipped-180", OutputRotation::Rotate180),
+            Some("flipped-270") => ("flipped-270", OutputRotation::Rotate270),
+            _ => return Err(IdentityOrViewportMismatch),
+        };
+        Ok(Self { connector: name.to_owned(), node, mode, transform, rotation })
+    }
+
+    pub(crate) fn readback(
+        &self,
+        current: &Self,
+        sampled: Option<DrmDensityRead>,
+        generation: u64,
+    ) -> CurrentOutputDensityReadback {
+        use CurrentOutputDensityReadback::{Unavailable, Verified};
+        use OutputDensityUnavailableReason::{IdentityOrViewportMismatch, NoVerifiedEdid};
+        if self != current || generation == 0 {
+            return Unavailable(IdentityOrViewportMismatch);
+        }
+        let Some(drm) = sampled else { return Unavailable(NoVerifiedEdid); };
+        // Kernel and wlroots derive refresh from the same dot clock; allow a
+        // few milli-Hz of division/rounding, never a nominal integer rate.
+        if (drm.mode.0, drm.mode.1) != (self.mode.0, self.mode.1)
+            || drm.mode.2.abs_diff(self.mode.2) > 5
+        {
+            return Unavailable(IdentityOrViewportMismatch);
+        }
+        let (mm_w, mm_h) = drm.millimeters;
+        if !(40..=4096).contains(&mm_w) || !(40..=4096).contains(&mm_h) {
+            return Unavailable(NoVerifiedEdid);
+        }
+        let ppi_x = 25.4 * self.mode.0 as f32 / mm_w as f32;
+        let ppi_y = 25.4 * self.mode.1 as f32 / mm_h as f32;
+        if ![ppi_x, ppi_y].iter().all(|p| (45.0..=500.0).contains(p))
+            || ppi_x.max(ppi_y) > 1.10 * ppi_x.min(ppi_y)
+        {
+            return Unavailable(NoVerifiedEdid);
+        }
+        Verified(VerifiedOutputDensity {
+            output: VerifiedOutputIdentity {
+                generation, connector: self.connector.clone(), output_node: Some(self.node),
+                mode_px: (self.mode.0, self.mode.1), rotation: self.rotation,
+            },
+            ppi: (ppi_x + ppi_y) * 0.5,
+        })
+    }
+}
+
+/// Live cached DRM display_info on the exact active KMS connector. The
+/// driver's panel dimensions (when provided) work without an EDID on DSI.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrmDensityRead {
+    pub(crate) mode: (u32, u32, u32),
+    pub(crate) millimeters: (u32, u32),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn read_current_drm_density(target: &DensityOutputTarget) -> Option<DrmDensityRead> {
+    use std::{fs, os::fd::{AsRawFd, RawFd}, os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt}, path::Path};
+
+    // Linux DRM UAPI; all three ioctls are read-only. GETCONNECTOR's mode
+    // count is deliberately nonzero (drmModeGetConnectorCurrent semantics):
+    // requesting zero modes could synchronously force-probe a connection.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct Mode {
+        clock_khz: u32,
+        hdisplay: u16, hsync_start: u16, hsync_end: u16, htotal: u16, hskew: u16,
+        vdisplay: u16, vsync_start: u16, vsync_end: u16, vtotal: u16, vscan: u16,
+        vrefresh: u32, flags: u32, kind: u32, name: [u8; 32],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Connector {
+        encoders_ptr: u64, modes_ptr: u64, props_ptr: u64, prop_values_ptr: u64,
+        count_modes: u32, count_props: u32, count_encoders: u32, encoder_id: u32,
+        id: u32, kind: u32, kind_id: u32, connection: u32,
+        width_mm: u32, height_mm: u32, subpixel: u32, pad: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Encoder { id: u32, kind: u32, crtc: u32, possible_crtcs: u32, possible_clones: u32 }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Crtc {
+        connectors_ptr: u64, connector_count: u32, id: u32, fb_id: u32,
+        x: u32, y: u32, gamma_size: u32, mode_valid: u32, mode: Mode,
+    }
+    const _: () = {
+        assert!(std::mem::size_of::<Mode>() == 68);
+        assert!(std::mem::size_of::<Connector>() == 80);
+        assert!(std::mem::size_of::<Encoder>() == 20);
+        assert!(std::mem::size_of::<Crtc>() == 104);
+    };
+    fn get<T>(fd: RawFd, nr: u32, data: &mut T) -> Option<()> {
+        let request = (3 << 30) | ((std::mem::size_of::<T>() as u32) << 16) | (u32::from(b'd') << 8) | nr;
+        // SAFETY: each caller supplies the matching writable repr(C) DRM UAPI
+        // struct for a live read-only DRM fd; its only nested pointer is below.
+        (unsafe { libc::ioctl(fd, request as libc::Ioctl, std::ptr::from_mut(data)) } == 0).then_some(())
+    }
+    fn connector(fd: RawFd, id: u32) -> Option<Connector> {
+        let mut mode = Mode::default();
+        // The kernel is given space for at most this one mode.
+        let mut out = Connector {
+            id, count_modes: 1, modes_ptr: std::ptr::from_mut(&mut mode) as usize as u64,
+            ..Default::default()
+        };
+        get(fd, 0xa7, &mut out)?;
+        (out.id == id && out.connection == 1 && out.encoder_id != 0).then_some(out)
+    }
+    fn connected_connector(
+        sys: &Path,
+        name: &str,
+    ) -> Option<(String, std::path::PathBuf, u32, (u64, u64))> {
+        let mut found = None;
+        for entry in fs::read_dir(sys).ok()? {
+            let entry = entry.ok()?;
+            let leaf = entry.file_name();
+            let Some((card, suffix)) = leaf.to_str().and_then(|s| s.split_once('-')) else { continue; };
+            let Some(slot) = card.strip_prefix("card") else { continue; };
+            if slot.is_empty() || slot.len() > 8 || !slot.bytes().all(|b| b.is_ascii_digit()) || suffix != name {
+                continue;
+            }
+            let path = entry.path();
+            let status = read_small_text(&path.join("status"), 64)?;
+            if status.trim() == "disconnected" { continue; }
+            if status.trim() != "connected" || found.is_some() { return None; }
+            let id = read_small_text(&path.join("connector_id"), 32)?.trim().parse::<u32>().ok()?;
+            if id == 0 || read_small_text(&path.join("enabled"), 64)?.trim() != "enabled" {
+                return None;
+            }
+            let meta = fs::metadata(&path).ok()?;
+            found = Some((card.to_owned(), path, id, (meta.dev(), meta.ino())));
+        }
+        found
+    }
+    let sys = Path::new("/sys/class/drm");
+    let endpoint = connected_connector(sys, &target.connector)?;
+    let (card, _, id, _) = &endpoint;
+    let dev = read_small_text(&sys.join(card).join("dev"), 32)?;
+    let (major, minor) = dev.trim().split_once(':')?;
+    let rdev = libc::makedev(major.parse().ok()?, minor.parse().ok()?);
+    let drm_file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(Path::new("/dev/dri").join(card)).ok()?;
+    let stat = drm_file.metadata().ok()?;
+    if !stat.file_type().is_char_device() || stat.rdev() != rdev { return None; }
+    let fd = drm_file.as_raw_fd();
+    let first = connector(fd, *id)?;
+    if drm_connector_number(&target.connector) != Some((first.kind, first.kind_id)) { return None; }
+    let mut encoder = Encoder { id: first.encoder_id, ..Default::default() };
+    get(fd, 0xa6, &mut encoder)?;
+    if encoder.id != first.encoder_id || encoder.crtc == 0 { return None; }
+    let mut crtc = Crtc { id: encoder.crtc, ..Default::default() };
+    get(fd, 0xa1, &mut crtc)?;
+    if crtc.id != encoder.crtc || crtc.mode_valid != 1 { return None; }
+    let mode = crtc.mode;
+    if mode.htotal < mode.hdisplay || mode.vtotal < mode.vdisplay { return None; }
+    let mut clock = u64::from(mode.clock_khz) * 1_000_000;
+    let mut ticks = u64::from(mode.htotal) * u64::from(mode.vtotal) * u64::from(mode.vscan.max(1));
+    if mode.flags & (1 << 4) != 0 { clock *= 2; } // DRM_MODE_FLAG_INTERLACE
+    if mode.flags & (1 << 5) != 0 { ticks *= 2; } // DRM_MODE_FLAG_DBLSCAN
+    let hz = u32::try_from((clock + ticks / 2).checked_div(ticks)?).ok()?;
+    // Recheck association and full timings; a reused connector/encoder ID
+    // alone cannot make a concurrent CRTC switch look current.
+    let mut after_encoder = Encoder { id: first.encoder_id, ..Default::default() };
+    get(fd, 0xa6, &mut after_encoder)?;
+    if (after_encoder.id, after_encoder.crtc) != (encoder.id, encoder.crtc) { return None; }
+    let mut after_crtc = Crtc { id: after_encoder.crtc, ..Default::default() };
+    get(fd, 0xa1, &mut after_crtc)?;
+    if (after_crtc.id, after_crtc.mode_valid, after_crtc.mode) != (crtc.id, 1, mode) { return None; }
+    let after = connector(fd, *id)?;
+    if (after.kind, after.kind_id, after.encoder_id, after.width_mm, after.height_mm)
+        != (first.kind, first.kind_id, first.encoder_id, first.width_mm, first.height_mm)
+        || connected_connector(sys, &target.connector)? != endpoint
+    {
+        return None;
+    }
+    Some(DrmDensityRead {
+        mode: (u32::from(mode.hdisplay), u32::from(mode.vdisplay), hz),
+        millimeters: (first.width_mm, first.height_mm),
+    })
+}
+
 /// Why no verified current-output physical density is available for Auto root scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -342,7 +592,7 @@ pub enum OutputDensityUnavailableReason {
     AmbiguousTopology,
     /// Output identity, generation, rotation, or viewport geometry changed.
     IdentityOrViewportMismatch,
-    /// Current output is known, but has no verified EDID physical size / PPI.
+    /// The current output did not provide a verified EDID or panel physical size.
     NoVerifiedEdid,
 }
 
@@ -1960,6 +2210,94 @@ pub(crate) fn friendly_audio_sink_name(desc: Option<&str>, node_name: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn density_output_fixture() -> serde_json::Value {
+        serde_json::json!([{
+            "id": 15, "name": "DSI-1", "active": true, "power": true,
+            "transform": "90",
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 120000}
+        }])
+    }
+
+    fn density_drm_fixture() -> DrmDensityRead {
+        DrmDensityRead { mode: (1080, 1920, 120001), millimeters: (87, 154) }
+    }
+
+    #[test]
+    fn m33j_current_dsi_density_proves_no_edid_panel_and_preserves_rotation() {
+        let before = DensityOutputTarget::from_outputs(&density_output_fixture()).unwrap();
+        let after = DensityOutputTarget::from_outputs(&density_output_fixture()).unwrap();
+        let CurrentOutputDensityReadback::Verified(read) =
+            before.readback(&after, Some(density_drm_fixture()), 8) else {
+                panic!("matching live DSI connector, panel dimensions and mode should prove density");
+            };
+        assert_eq!(read.output, VerifiedOutputIdentity {
+            generation: 8, connector: "DSI-1".into(), output_node: Some(15),
+            mode_px: (1080, 1920), rotation: OutputRotation::Rotate90,
+        });
+        assert_eq!(read.output.oriented_mode_px(), (1920, 1080));
+        assert!((315.0..316.5).contains(&read.ppi));
+    }
+
+    #[test]
+    fn m33j_density_rejects_missing_or_implausible_physical_sizes() {
+        use CurrentOutputDensityReadback::Unavailable;
+        use OutputDensityUnavailableReason::NoVerifiedEdid;
+        let output = DensityOutputTarget::from_outputs(&density_output_fixture()).unwrap();
+        assert_eq!(output.readback(&output, None, 1), Unavailable(NoVerifiedEdid));
+        for millimeters in [(0, 154), (87, 0), (160, 62), (1000, 1778), (41, 72)] {
+            let sample = DrmDensityRead { millimeters, ..density_drm_fixture() };
+            assert_eq!(output.readback(&output, Some(sample), 1), Unavailable(NoVerifiedEdid));
+        }
+    }
+
+    #[test]
+    fn m33j_density_rejects_replug_transform_and_native_mode_mismatch() {
+        use CurrentOutputDensityReadback::Unavailable;
+        use OutputDensityUnavailableReason::{AmbiguousTopology, IdentityOrViewportMismatch};
+        let original = density_output_fixture();
+        let before = DensityOutputTarget::from_outputs(&original).unwrap();
+        for (key, value) in [
+            ("id", serde_json::json!(16)),
+            ("name", serde_json::json!("DSI-2")),
+            ("transform", serde_json::json!("flipped-90")),
+            ("current_mode", serde_json::json!({"width": 1080, "height": 1920, "refresh": 60000})),
+        ] {
+            let mut changed = original.clone();
+            changed[0][key] = value;
+            let after = DensityOutputTarget::from_outputs(&changed).unwrap();
+            assert_eq!(before.readback(&after, Some(density_drm_fixture()), 9),
+                Unavailable(IdentityOrViewportMismatch), "{key}");
+        }
+        let no_identity = serde_json::json!([{
+            "name": "DSI-1", "active": true, "power": true,
+            "transform": "90", "current_mode": {"width": 1080, "height": 1920, "refresh": 120000}
+        }]);
+        assert_eq!(DensityOutputTarget::from_outputs(&no_identity), Err(IdentityOrViewportMismatch));
+        let mut duplicate = original.clone();
+        let mut other = original[0].clone();
+        other["active"] = false.into();
+        duplicate.as_array_mut().unwrap().push(other);
+        assert_eq!(DensityOutputTarget::from_outputs(&duplicate), Err(AmbiguousTopology));
+        let multicard = serde_json::json!([original[0], {
+            "id": 20, "name": "HDMI-A-1", "active": true, "power": true,
+            "transform": "normal", "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}
+        }]);
+        assert_eq!(DensityOutputTarget::from_outputs(&multicard), Err(AmbiguousTopology));
+        let off = serde_json::json!([{
+            "id": 15, "name": "DSI-1", "active": true, "power": false,
+            "transform": "90", "current_mode": {"width": 1080, "height": 1920, "refresh": 120000}
+        }]);
+        assert_eq!(DensityOutputTarget::from_outputs(&off), Err(AmbiguousTopology));
+        for mode in [(1920, 1080, 120000), (1080, 1920, 119984), (1080, 1920, 60000)] {
+            let mismatched = DrmDensityRead { mode, ..density_drm_fixture() };
+            assert_eq!(before.readback(&before, Some(mismatched), 9),
+                Unavailable(IdentityOrViewportMismatch));
+        }
+        assert_eq!(before.readback(&before, Some(density_drm_fixture()), 0),
+            Unavailable(IdentityOrViewportMismatch));
+    }
+
 
     #[test]
     fn parses_wpctl_and_pactl_volumes() {
