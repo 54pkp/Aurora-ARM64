@@ -11,15 +11,31 @@ pub(super) struct Visit {
     pub game_instance: u64, pub wake: u64, pub viewport: ViewportId,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchTicket {
+    Live(client::StopReviewTicket),
+    #[cfg(test)]
+    Test(u64),
+}
+impl LaunchTicket {
+    fn current(self, state: &State, app: AppId) -> bool {
+        match self {
+            Self::Live(ticket) => state.stop_review_ticket(app) == Some(ticket),
+            #[cfg(test)]
+            Self::Test(id) => id != 0 && state.playing == Some(app),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
     visit: Visit, owner: SteamId, epoch: u64, connection: u64, revision: u64,
-    app: AppId, lobby: u64, launch: client::StopReviewTicket,
+    app: AppId, lobby: u64, launch: LaunchTicket,
 }
 impl Scope {
     pub(super) fn from_state(state: &State, app: AppId, visit: Visit) -> Option<Self> {
         let scope = Self { visit, owner: state.steam_id, epoch: state.launch_epoch,
             connection: state.connection_attempt_floor, revision: state.playing_revision, app, lobby: state.game_lobby.filter(|&id| id != 0)?,
-            launch: state.stop_review_ticket(app)? };
+            launch: LaunchTicket::Live(state.stop_review_ticket(app)?) };
         scope.current(state).then_some(scope)
     }
     fn current(self, state: &State) -> bool {
@@ -31,7 +47,7 @@ impl Scope {
             && state.connection_attempt_floor == self.connection
             && state.playing_revision == self.revision && state.playing == Some(self.app)
             && state.game_lobby == Some(self.lobby)
-            && state.stop_review_ticket(self.app) == Some(self.launch)
+            && self.launch.current(state, self.app)
     }
 
     // A stale scope is never authority. Only a still-visible identical local
@@ -102,11 +118,39 @@ impl Presented {
         action
     }
 }
+enum PendingInvite {
+    Live(LobbyInvitePending),
+    #[cfg(test)]
+    Test(test_support::TestPending),
+}
+impl PendingInvite {
+    fn cancel_before_submission(&mut self) -> bool {
+        match self {
+            Self::Live(pending) => pending.cancel_before_submission(),
+            #[cfg(test)]
+            Self::Test(pending) => pending.cancel_before_submission(),
+        }
+    }
+    fn poll_current(&mut self, state: &State) -> Option<LobbyInviteResult> {
+        match self {
+            Self::Live(pending) => pending.poll_current(state),
+            #[cfg(test)]
+            Self::Test(pending) => pending.poll_current(state),
+        }
+    }
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Live(pending) => pending.is_finished(),
+            #[cfg(test)]
+            Self::Test(pending) => pending.is_finished(),
+        }
+    }
+}
 #[derive(Default)]
 enum Stage {
     #[default] Closed, Choose,
-    Preparing(SteamId, LobbyInvitePending), Review(SteamId, LobbyInviteOffer),
-    Submitting(SteamId, LobbyInvitePending), Result(SteamId, LobbyInviteStatus),
+    Preparing(SteamId, PendingInvite), Review(SteamId, LobbyInviteOffer),
+    Submitting(SteamId, PendingInvite), Result(SteamId, LobbyInviteStatus),
 }
 impl Stage {
     fn recipient(&self) -> Option<SteamId> {
@@ -117,7 +161,7 @@ impl Stage {
     }
 }
 enum ReturnedSubmission {
-    Awaiting(LobbyInvitePending),
+    Awaiting(PendingInvite),
     Finished(LobbyInviteStatus),
 }
 #[derive(Clone, Copy)]
@@ -165,6 +209,12 @@ impl Picker {
         self.change();
         was
     }
+    fn filter_action(&self) -> Action {
+        if self.filter == Filter::Online { Action::Online } else { Action::Favorites }
+    }
+    fn awaiting_returned_submission(&self) -> bool {
+        matches!(self.returned_submission, Some((_, ReturnedSubmission::Awaiting(_))))
+    }
     pub(super) fn back(&mut self) -> Option<Navigation> {
         if !self.is_open() { return None; }
         let nav=if let Some(id)=self.stage.recipient() {
@@ -182,7 +232,11 @@ impl Picker {
                 }
                 _ => {}
             }
-            Navigation { focus: activity::lobby_action_id(Action::Choose(id)), scroll:self.list_scroll }
+            if self.awaiting_returned_submission() {
+                Navigation { focus: activity::lobby_action_id(self.filter_action()), scroll: 0.0 }
+            } else {
+                Navigation { focus: activity::lobby_action_id(Action::Choose(id)), scroll:self.list_scroll }
+            }
         } else {
             self.stage=Stage::Closed;
             Navigation { focus:activity::lobby_action_id(Action::Open), scroll:self.root_scroll }
@@ -248,8 +302,18 @@ impl Picker {
             // flight. Discard the ticket and identity text, keep a truthful
             // readable result rather than silently jumping to the list top.
             // A submitted request may already have crossed the actor boundary.
-            let status=if matches!(self.stage,Stage::Submitting(..)){LobbyInviteStatus::Unknown}
-                else{LobbyInviteStatus::Expired};
+            let status = match std::mem::take(&mut self.stage) {
+                Stage::Submitting(_, mut pending) => {
+                    if pending.cancel_before_submission() {
+                        LobbyInviteStatus::Expired
+                    } else if let Some(LobbyInviteResult::Finished(status)) = pending.poll_current(state) {
+                        status
+                    } else {
+                        LobbyInviteStatus::Unknown
+                    }
+                }
+                _ => LobbyInviteStatus::Expired,
+            };
             self.stage=Stage::Result(id,status);
             self.change();
             return Some(Navigation{focus:activity::lobby_action_id(Action::Back),scroll:0.0});
@@ -297,14 +361,14 @@ impl Picker {
                 Navigation{focus:activity::lobby_action_id(action),scroll:0.0}
             }
             Action::Choose(id) if matches!(self.stage,Stage::Choose)
-                && !matches!(self.returned_submission.as_ref(), Some((_, ReturnedSubmission::Awaiting(_))))
+                && !self.awaiting_returned_submission()
                 && self.recipient(state,candidates,id).is_some()=>{
                 self.returned_submission = None;
                 self.list_scroll=safe_scroll(scroll);
                 let wake=ctx.clone();
                 // Read-only actor proof, never send.
                 self.stage=match client.try_prepare_lobby_invite(state,id,move||wake.request_repaint()){
-                    Ok(pending)=>Stage::Preparing(id,pending),Err(result)=>Stage::Result(id,prepare_failure(result)),
+                    Ok(pending)=>Stage::Preparing(id,PendingInvite::Live(pending)),Err(result)=>Stage::Result(id,prepare_failure(result)),
                 };
                 Navigation{focus:back,scroll:0.0}
             }
@@ -315,7 +379,7 @@ impl Picker {
                 // The sole send-capable path consumes the original move-only
                 // offer after the second explicit stable visible gesture.
                 self.stage=match client.try_confirm_lobby_invite(state,offer,move||wake.request_repaint()){
-                    Ok(pending)=>Stage::Submitting(id,pending),
+                    Ok(pending)=>Stage::Submitting(id,PendingInvite::Live(pending)),
                     Err(result)=>Stage::Result(id,prepare_failure(result)),
                 };
                 Navigation{focus:back,scroll:0.0}
@@ -353,12 +417,19 @@ impl Picker {
                     *names.entry((&r.name,&r.presence)).or_insert(0usize)+=1;
                     *ids.entry(r.id).or_insert(0usize)+=1;
                 }
+                let awaiting = self.awaiting_returned_submission();
                 let mut count=0;let mut ambiguous=false;
                 for r in candidates.iter().filter(|r|self.filter.includes(r)&&allowed_friend(state,r.id)){
                     if names.get(&(&r.name,&r.presence))!=Some(&1) || ids.get(&r.id)!=Some(&1){
                         ambiguous=true;continue;
                     }
-                    count+=1;rows.push(LobbyRow::action(Action::Choose(r.id),format!("{}\n{}",r.name,r.presence)));
+                    count+=1;
+                    let text=format!("{}\n{}",r.name,r.presence);
+                    rows.push(if awaiting {
+                        LobbyRow::note(text)
+                    } else {
+                        LobbyRow::action(Action::Choose(r.id), text)
+                    });
                 }
                 if ambiguous{rows.push(LobbyRow::note(t!("Identical friend names: use Friends to identify the recipient.")));}
                 if count==0&&!ambiguous{rows.push(LobbyRow::note(t!("No eligible friends")));}
@@ -449,12 +520,11 @@ impl Picker {
             == Some(activity::lobby_action_id(Action::Choose(prior.candidate))));
         if real && rows.active && nav.is_none() && matches!(self.stage, Stage::Choose)
             && let Some(old) = old_choice
-            && self.recipient(state, candidates, old.candidate).is_none()
+            && (self.awaiting_returned_submission() || self.recipient(state, candidates, old.candidate).is_none())
         {
             self.change();
             activity::retire_lobby_contact(rows.ui);
-            nav = Some(Navigation { focus: activity::lobby_action_id(
-                if self.filter == Filter::Online { Action::Online } else { Action::Favorites }),
+            nav = Some(Navigation { focus: activity::lobby_action_id(self.filter_action()),
                 scroll: 0.0 });
         }
         let before=self.is_open();
@@ -469,7 +539,7 @@ impl Picker {
                 // Same exact recipient if it still exists; a vanished
                 // recipient falls back to its filter, not a different friend.
                 let fallback=if matches!(self.stage,Stage::Choose) {
-                    if self.filter==Filter::Online {Action::Online}else{Action::Favorites}
+                    self.filter_action()
                 }else{Action::Back};
                 target.focus=activity::lobby_action_id(fallback);target.scroll=0.0;
             }
@@ -704,5 +774,356 @@ mod tests{
         picker.retire();
         assert!(picker.returned_submission.is_none());
         assert_eq!(safe_scroll(f32::NAN),0.0);
+    }
+
+    #[test]
+    fn w53_lobby_invite_awaiting_disables_choose_and_submitting_cancel_is_truthful() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let visit = Visit {
+            drawer: 1, visit: 2, page: 3, login: 4,
+            game_instance: 5, wake: 6, viewport: ViewportId::ROOT,
+        };
+        let mut state = State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 9;
+        state.connection_attempt_floor = 11;
+        state.playing = Some(42);
+        state.playing_revision = 3;
+        state.game_lobby = Some(55);
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "synthetic".into();
+        state.link = client::Link::Online;
+        for id in [20, 21] {
+            state.friends.insert(id, model::Relationship::Friend);
+            state.personas.insert(id, model::Persona { steam_id: id, ..Default::default() });
+        }
+        let scope = Scope {
+            visit, owner: 7, epoch: 9, connection: 11, revision: 3,
+            app: 42, lobby: 55, launch: LaunchTicket::Test(1),
+        };
+        assert!(scope.current(&state));
+
+        let candidates = vec![
+            Candidate { id: 20, name: "Alice".into(), presence: "Online".into(), online: true, favorite: true },
+            Candidate { id: 21, name: "Bob".into(), presence: "Online".into(), online: true, favorite: false },
+        ];
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let theme = Theme::daylight();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut now = 1.0;
+
+        let choose_20 = activity::lobby_action_id(Action::Choose(20));
+        let choose_21 = activity::lobby_action_id(Action::Choose(21));
+        let online_id = activity::lobby_action_id(Action::Online);
+        let favorites_id = activity::lobby_action_id(Action::Favorites);
+        let back_id = activity::lobby_action_id(Action::Back);
+
+        let mut step = |picker: &mut Picker, focus: &mut Focus, state: &State,
+                        rows_in: &[Candidate], pressed: bool, admit: bool, neutral: bool| {
+            now += 0.02;
+            let mut info = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    focused: true,
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, pressed);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: rect,
+                        span: rect.x_range(), y: 30.0, s: 1.0,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    let (owns, nav) = picker.show(
+                        &mut rows, state, &client, visit, Some(scope),
+                        rows_in, "FixtureGame", 0.0, admit, neutral,
+                    );
+                    info = Some((
+                        owns,
+                        nav.map(|n| (n.focus, n.scroll)),
+                        rows.focus.exists(choose_20),
+                        rows.focus.exists(choose_21),
+                        rows.focus.exists(online_id),
+                        rows.focus.exists(favorites_id),
+                        rows.focus.exists(back_id),
+                    ));
+                },
+            );
+            textures.finish(&mut out);
+            let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let (owns, nav, c20, c21, online, fav, back) = info.unwrap();
+            (owns, nav, (c20, c21, online, fav, back), texts)
+        };
+
+        // Pre-handoff Back from Submitting cancels locally into Finished(Expired)
+        // and keeps Action::Choose(id) focusable at list_scroll.
+        let (pre_pending, pre_handle) = test_support::TestPending::pair(scope, 20);
+        let mut picker = Picker::default();
+        picker.scope = Some(scope);
+        picker.filter = Filter::Online;
+        picker.list_scroll = 96.0;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(pre_pending));
+        let pre_nav = picker.back().unwrap();
+        assert!(pre_handle.was_retired_before_handoff());
+        assert_eq!(pre_nav.focus, choose_20);
+        assert_eq!(pre_nav.scroll, 96.0);
+        assert!(matches!(
+            picker.returned_submission,
+            Some((20, ReturnedSubmission::Finished(LobbyInviteStatus::Expired)))
+        ));
+
+        // Post-handoff Back from Submitting enters Awaiting: safe focus lands on
+        // the active filter at scroll 0, and friend rows render as non-actionable notes.
+        let (online_await_pending, online_await_handle) = test_support::TestPending::pair(scope, 20);
+        assert!(online_await_handle.handoff());
+        picker.filter = Filter::Online;
+        picker.list_scroll = 110.0;
+        picker.returned_submission = None;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(online_await_pending));
+        let online_nav = picker.back().unwrap();
+        assert_eq!(online_nav.focus, online_id);
+        assert_eq!(online_nav.scroll, 0.0);
+        assert!(matches!(picker.returned_submission, Some((20, ReturnedSubmission::Awaiting(_)))));
+
+        let (await_pending, await_handle) = test_support::TestPending::pair(scope, 20);
+        assert!(await_handle.handoff());
+        picker.filter = Filter::Favorites;
+        picker.list_scroll = 140.0;
+        picker.returned_submission = None;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(await_pending));
+        let nav = picker.back().unwrap();
+        assert_eq!(nav.focus, favorites_id);
+        assert_eq!(nav.scroll, 0.0);
+        assert!(matches!(picker.stage, Stage::Choose));
+        assert!(matches!(picker.returned_submission, Some((20, ReturnedSubmission::Awaiting(_)))));
+
+        let mut focus = Focus::default();
+        focus.current = Some(nav.focus);
+        let (owns, shown_nav, (c20, c21, online, fav, back), texts) =
+            step(&mut picker, &mut focus, &state, &candidates, false, true, true);
+        assert!(owns);
+        assert_eq!(shown_nav, Some((favorites_id, 0.0)));
+        assert!(!c20 && !c21, "friend rows must not register Choose buttons while Awaiting");
+        assert!(online && fav && back);
+        assert!(texts.iter().any(|text| text.contains(t!("Submitting invitation"))));
+        assert!(texts.iter().any(|text| text.contains("Alice")));
+        assert!(picker.apply(&state, &client, &ctx, &candidates, Action::Choose(20), 0.0).is_none());
+
+        // Switching to Online filter while Awaiting keeps both friends non-actionable.
+        focus.current = Some(online_id);
+        let _ = step(&mut picker, &mut focus, &state, &candidates, false, true, true);
+        let (_, switch_nav, (c20, c21, _, _, _), _) =
+            step(&mut picker, &mut focus, &state, &candidates, true, true, false);
+        assert_eq!(switch_nav, Some((online_id, 0.0)));
+        assert_eq!(picker.filter, Filter::Online);
+        assert!(!c20 && !c21);
+        let (_, _, (c20, c21, _, _, _), texts) =
+            step(&mut picker, &mut focus, &state, &candidates, false, true, true);
+        assert!(!c20 && !c21);
+        assert!(texts.iter().any(|text| text.contains("Alice")));
+        assert!(texts.iter().any(|text| text.contains("Bob")));
+
+        // Once the actor delivers Finished(TransportSubmitted), Choose buttons
+        // reappear, but an immediate or non-neutral press cannot replay without
+        // a fresh neutral frame first.
+        await_handle.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        focus.current = Some(choose_20);
+        let (_, nav_after_finish, (c20, c21, _, _, _), texts) =
+            step(&mut picker, &mut focus, &state, &candidates, true, true, false);
+        assert!(c20 && c21, "Choose buttons re-enable once Awaiting finishes");
+        assert!(nav_after_finish.is_none());
+        assert!(matches!(picker.stage, Stage::Choose));
+        assert!(matches!(
+            picker.returned_submission,
+            Some((20, ReturnedSubmission::Finished(LobbyInviteStatus::TransportSubmitted)))
+        ));
+        assert!(texts.iter().any(|text| text.contains(status_label(LobbyInviteStatus::TransportSubmitted))));
+
+        // Non-neutral frame cannot arm; subsequent press still rejected.
+        let _ = step(&mut picker, &mut focus, &state, &candidates, false, true, false);
+        let (_, nav_unarmed, _, _) =
+            step(&mut picker, &mut focus, &state, &candidates, true, true, false);
+        assert!(nav_unarmed.is_none());
+        assert!(matches!(picker.stage, Stage::Choose));
+
+        // Fresh neutral frame re-arms, then explicit confirm activates Action::Choose(20).
+        let _ = step(&mut picker, &mut focus, &state, &candidates, false, true, true);
+        let (_, nav_chosen, _, _) =
+            step(&mut picker, &mut focus, &state, &candidates, true, true, false);
+        assert_eq!(nav_chosen, Some((back_id, 0.0)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
+        assert!(picker.returned_submission.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Stage::Submitting eligibility loss:
+        // (a) Pre-handoff local cancel -> Expired.
+        let (pending_a, handle_a) = test_support::TestPending::pair(scope, 20);
+        picker.pending_nav = None;
+        picker.filter = Filter::Online;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(pending_a));
+        let offline_alice = vec![
+            Candidate { id: 20, name: "Alice".into(), presence: "Offline".into(), online: false, favorite: true },
+            Candidate { id: 21, name: "Bob".into(), presence: "Online".into(), online: true, favorite: false },
+        ];
+        let (_, nav_a, _, texts_a) =
+            step(&mut picker, &mut focus, &state, &offline_alice, false, true, true);
+        assert!(handle_a.was_retired_before_handoff());
+        assert_eq!(nav_a, Some((back_id, 0.0)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Expired)));
+        assert!(texts_a.iter().any(|text| text.as_str() == status_label(LobbyInviteStatus::Expired)));
+        assert!(!texts_a.iter().any(|text| text.contains("Alice")));
+
+        // (b) Post-handoff with already-delivered receipt -> truthful Finished(status).
+        let ambiguous = vec![
+            Candidate { id: 20, name: "Twin".into(), presence: "Online".into(), online: true, favorite: true },
+            Candidate { id: 21, name: "Twin".into(), presence: "Online".into(), online: true, favorite: false },
+        ];
+        for delivered in [LobbyInviteStatus::TransportSubmitted, LobbyInviteStatus::TransportFailed] {
+            let (pending_b, handle_b) = test_support::TestPending::pair(scope, 20);
+            assert!(handle_b.handoff());
+            handle_b.finish(LobbyInviteResult::Finished(delivered));
+            picker.pending_nav = None;
+            picker.stage = Stage::Submitting(20, PendingInvite::Test(pending_b));
+            let (_, nav_b, _, texts_b) =
+                step(&mut picker, &mut focus, &state, &ambiguous, false, true, true);
+            assert_eq!(nav_b, Some((back_id, 0.0)));
+            assert!(matches!(picker.stage, Stage::Result(20, status) if status == delivered));
+            assert!(texts_b.iter().any(|text| text.as_str() == status_label(delivered)));
+            assert!(!texts_b.iter().any(|text| text.contains("Twin")));
+        }
+
+        // (c) Post-handoff with no delivered receipt -> Unknown.
+        let (pending_c, handle_c) = test_support::TestPending::pair(scope, 20);
+        assert!(handle_c.handoff());
+        picker.pending_nav = None;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(pending_c));
+        let (_, nav_c, _, texts_c) =
+            step(&mut picker, &mut focus, &state, &offline_alice, false, true, true);
+        assert_eq!(nav_c, Some((back_id, 0.0)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Unknown)));
+        assert!(texts_c.iter().any(|text| text.as_str() == status_label(LobbyInviteStatus::Unknown)));
+        assert!(!texts_c.iter().any(|text| text.contains("Alice")));
+
+        // (d) Post-handoff after friend relationship loss -> poll_current rejects -> Unknown.
+        let (pending_d, handle_d) = test_support::TestPending::pair(scope, 20);
+        assert!(handle_d.handoff());
+        handle_d.finish(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted));
+        picker.pending_nav = None;
+        picker.stage = Stage::Submitting(20, PendingInvite::Test(pending_d));
+        state.friends.insert(20, model::Relationship::Blocked);
+        let (_, nav_d, _, _) =
+            step(&mut picker, &mut focus, &state, &candidates, false, true, true);
+        assert_eq!(nav_d, Some((back_id, 0.0)));
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Unknown)));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    const QUEUED: u8 = 0;
+    const RETIRED: u8 = 1;
+    const HANDED_OFF: u8 = 2;
+
+    pub(super) struct TestPending {
+        scope: Scope,
+        recipient: SteamId,
+        admission: Arc<AtomicU8>,
+        reply: Arc<Mutex<Option<LobbyInviteResult>>>,
+        finished: bool,
+    }
+
+    pub(super) struct TestPendingHandle {
+        admission: Arc<AtomicU8>,
+        reply: Arc<Mutex<Option<LobbyInviteResult>>>,
+    }
+
+    impl TestPending {
+        pub(super) fn pair(scope: Scope, recipient: SteamId) -> (Self, TestPendingHandle) {
+            let admission = Arc::new(AtomicU8::new(QUEUED));
+            let reply = Arc::new(Mutex::new(None));
+            (
+                Self {
+                    scope,
+                    recipient,
+                    admission: admission.clone(),
+                    reply: reply.clone(),
+                    finished: false,
+                },
+                TestPendingHandle { admission, reply },
+            )
+        }
+
+        fn retire(&mut self) {
+            let _ = self.admission.compare_exchange(QUEUED, RETIRED, Ordering::AcqRel, Ordering::Acquire);
+            self.finished = true;
+        }
+
+        pub(super) fn cancel_before_submission(&mut self) -> bool {
+            if matches!(
+                self.admission.compare_exchange(QUEUED, RETIRED, Ordering::AcqRel, Ordering::Acquire),
+                Err(HANDED_OFF),
+            ) {
+                return false;
+            }
+            self.retire();
+            true
+        }
+
+        pub(super) fn is_finished(&self) -> bool {
+            self.finished
+        }
+
+        pub(super) fn poll_current(&mut self, state: &State) -> Option<LobbyInviteResult> {
+            if self.finished {
+                return None;
+            }
+            if !self.scope.current(state) || !allowed_friend(state, self.recipient) {
+                self.retire();
+                return None;
+            }
+            let result = self.reply.lock().ok()?.take()?;
+            self.retire();
+            Some(result)
+        }
+    }
+
+    impl Drop for TestPending {
+        fn drop(&mut self) {
+            self.retire();
+        }
+    }
+
+    impl TestPendingHandle {
+        pub(super) fn handoff(&self) -> bool {
+            self.admission.compare_exchange(QUEUED, HANDED_OFF, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        }
+
+        pub(super) fn was_retired_before_handoff(&self) -> bool {
+            self.admission.load(Ordering::Acquire) == RETIRED
+        }
+
+        pub(super) fn finish(&self, result: LobbyInviteResult) {
+            if let Ok(mut slot) = self.reply.lock() {
+                *slot = Some(result);
+            }
+        }
     }
 }
