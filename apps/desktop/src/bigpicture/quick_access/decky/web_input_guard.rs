@@ -106,23 +106,24 @@ impl WebInputKeyShield {
             self.phase = WebInputPhase::Active;
             return;
         }
-        if has_pending_keyboard_notice {
-            self.phase = WebInputPhase::OpeningPending;
-            return;
-        }
         match self.phase {
-            WebInputPhase::Active | WebInputPhase::OpeningPending => {
-                // WebInput transitioned from open/pending to closed outside an
-                // explicit `on_closed` call (e.g. remote WebKit `cancel: true`,
-                // idle timeout, or focus loss). Arm the revoke burst shield.
+            WebInputPhase::Active => {
+                // Only an actually active draft can produce trailing edit
+                // input. Preserve its real close fence even if another open
+                // is queued but has not yet become Active.
                 self.on_closed(frame_nr, now, CloseReason::Revoked);
             }
-            WebInputPhase::PostCloseShield { armed_frame, until, .. } => {
-                if frame_nr > armed_frame.saturating_add(1) && now >= until {
-                    self.phase = WebInputPhase::Idle;
-                }
+            WebInputPhase::PostCloseShield { armed_frame, until, .. }
+                if frame_nr <= armed_frame.saturating_add(1) || now < until => {}
+            _ => {
+                // A proposed open rejected before activation never owned a
+                // visible editor. No fake close burst may eat native input.
+                self.phase = if has_pending_keyboard_notice {
+                    WebInputPhase::OpeningPending
+                } else {
+                    WebInputPhase::Idle
+                };
             }
-            WebInputPhase::Idle => {}
         }
     }
 
@@ -558,6 +559,49 @@ mod tests {
             KeyboardRouteMode::WebDraftExclusive
         );
         assert!(shield.blocks_menu_hijack(3, t0 + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn w53_rejected_open_returns_idle_but_active_close_keeps_its_shield() {
+        let mut shield = WebInputKeyShield::default();
+        let t = Instant::now();
+        shield.begin_frame(1, t, false, true);
+        assert_eq!(shield.phase(), WebInputPhase::OpeningPending);
+        let first = t + Duration::from_millis(16);
+        shield.begin_frame(2, first, false, false);
+        assert_eq!(shield.phase(), WebInputPhase::Idle);
+        assert_eq!(shield.route_mode(2, first), KeyboardRouteMode::Normal);
+        assert!(!shield.blocks_menu_hijack(2, first));
+        for kind in [ShieldPressKind::Confirm, ShieldPressKind::Back,
+            ShieldPressKind::MenuHijack, ShieldPressKind::LetterNavOrShortcut,
+            ShieldPressKind::RightTriggerFallback] {
+            for keyboard in [false, true] {
+                assert!(!shield.absorb_post_close_press(2, first, kind, keyboard));
+            }
+        }
+
+        shield.begin_frame(3, first, false, true);
+        shield.begin_frame(4, first, true, false);
+        assert_eq!(shield.phase(), WebInputPhase::Active);
+        // A separately proposed open must not erase an actually active
+        // editor's close burst; it can take ownership once truly Active.
+        shield.begin_frame(5, first, false, true);
+        assert!(matches!(shield.phase(), WebInputPhase::PostCloseShield {
+            armed_frame: 5, reason: CloseReason::Revoked, ..
+        }));
+        let next = first + Duration::from_millis(16);
+        shield.begin_frame(6, next, false, false);
+        assert_eq!(shield.route_mode(6, next), KeyboardRouteMode::PostCloseDrain);
+        assert!(shield.absorb_post_close_press(6, next, ShieldPressKind::Confirm, false));
+        assert!(shield.absorb_post_close_press(6, next, ShieldPressKind::Back, true));
+        assert!(!shield.absorb_post_close_press(6, next, ShieldPressKind::QuickAccess, true));
+        let before = first + POST_REVOKE_SHIELD_WINDOW - Duration::from_millis(1);
+        shield.begin_frame(7, before, false, false);
+        assert_eq!(shield.route_mode(7, before), KeyboardRouteMode::PostCloseDrain);
+        let expired = first + POST_REVOKE_SHIELD_WINDOW;
+        shield.begin_frame(8, expired, false, false);
+        assert_eq!(shield.phase(), WebInputPhase::Idle);
+        assert_eq!(shield.route_mode(8, expired), KeyboardRouteMode::Normal);
     }
 
     #[test]
