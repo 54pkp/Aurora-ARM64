@@ -389,7 +389,33 @@ fn assemble_download_rows(
     out
 }
 
-fn native_region_catalog(regions: Vec<(String, String)>) -> Vec<(String, String)> {
+pub(super) fn native_region_badge(id:&str,caption:&str)->String {
+    let discriminator=id.strip_prefix("host:").unwrap_or(id);
+    format!("[{discriminator}] {caption}")
+}
+
+pub(super) type RegionBadges=std::collections::BTreeMap<String,String>;
+
+struct RegionBadgeWitness {
+    options:ChoiceOptions,
+    locale:String,
+    badges:RegionBadges,
+}
+
+thread_local! {
+    // The actual region row builder publishes its exact current presentation,
+    // consumed once by that row's dropdown route. No preference, backend
+    // state, or input identity is added. Empty/revoked rows clear it.
+    static REGION_BADGE_WITNESS:std::cell::RefCell<Option<RegionBadgeWitness>>=const{std::cell::RefCell::new(None)};
+}
+
+pub(super) fn take_native_region_badges(options:&ChoiceOptions)->Option<RegionBadges> {
+    let locale=i18n::language().steam_name().to_owned();
+    REGION_BADGE_WITNESS.with(|w|w.borrow_mut().take())
+        .filter(|w|w.options==*options && w.locale==locale).map(|w|w.badges)
+}
+
+fn native_region_catalog_projection(regions: Vec<(String, String)>) -> (Vec<(String, String)>,RegionBadges) {
     let mut seen = std::collections::BTreeSet::new();
     seen.insert("auto".to_string());
     let catalog: Vec<_> = std::iter::once(("auto".to_string(), t!("Automatic (recommended)").to_string()))
@@ -403,21 +429,29 @@ fn native_region_catalog(regions: Vec<(String, String)>) -> Vec<(String, String)
     for (_, caption) in &catalog {
         *counts.entry(caption.clone()).or_insert(0usize) += 1;
     }
-    catalog.into_iter().map(|(id, mut caption)| {
+    let mut badges=RegionBadges::new();
+    let catalog=catalog.into_iter().map(|(id, mut caption)| {
         if id != "auto" && counts.get(&caption).copied().unwrap_or(0) > 1 {
             // Same-name entries must remain distinguishable even if their
             // titles are clipped. Use the actual stable identity, not the
             // transient measurement rank; keep the command key unchanged.
-            let discriminator = id.strip_prefix("host:").unwrap_or(&id);
-            caption = format!("[{discriminator}] {caption}");
+            badges.insert(id.clone(),caption.clone());
+            caption = native_region_badge(&id,&caption);
         }
         (id, caption)
-    }).collect()
+    }).collect();
+    (catalog,badges)
+}
+
+#[cfg(test)]
+fn native_region_catalog(regions:Vec<(String,String)>)->Vec<(String,String)>{
+    native_region_catalog_projection(regions).0
 }
 
 // The shared choice renderer needs a listed model to keep the selector
 // shape. An empty entry list cannot commit, including stale modal callbacks.
 fn unavailable_download_choice(key: &str, label: &str, note: &str, value: String) -> Row {
+    if key=="dl-region" {REGION_BADGE_WITNESS.with(|w|w.borrow_mut().take());}
     choice(key, label, note, value, true, true, StepAct {
         menu: Some(ChoiceOptions { entries: Vec::new(), selected: None, denied: None }),
         run: Box::new(|_, _, _, _| {}),
@@ -425,7 +459,8 @@ fn unavailable_download_choice(key: &str, label: &str, note: &str, value: String
 }
 
 fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: DownloadScope, status: RegionProbeStatus, catalog_request: Option<u64>) -> Row {
-    let catalog = native_region_catalog(regions);
+    REGION_BADGE_WITNESS.with(|w|w.borrow_mut().take());
+    let (catalog,badged_ids)=native_region_catalog_projection(regions);
     let selected = catalog.iter().position(|(id, _)| *id == saved);
     let label = t!("Download region");
     let value = selected.map_or_else(|| t!("Not verified").to_owned(), |index| catalog[index].1.clone());
@@ -437,6 +472,15 @@ fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: Downl
         let key = catalog_request.map_or_else(|| scope.key(id), |request| scope.key(&format!("region-request:{request}:{id}")));
         (key, name.clone())
     }).collect::<Vec<_>>();
+    if catalog_request.is_some() && !badged_ids.is_empty() {
+        let badges=catalog.iter().zip(&entries).filter_map(|((id,_),(key,_))|
+            badged_ids.get(id).map(|base|(key.clone(),base.clone()))).collect();
+        let witness=RegionBadgeWitness{
+            options:ChoiceOptions{entries:entries.clone(),selected,denied:None},
+            locale:i18n::language().steam_name().to_owned(),badges,
+        };
+        REGION_BADGE_WITNESS.with(|w|*w.borrow_mut()=Some(witness));
+    }
     choice(
         "dl-region", label, status.label(),
         value, selected == Some(0), selected == Some(catalog.len() - 1),
@@ -1990,12 +2034,144 @@ mod extension_availability_tests {
         assert_eq!(drive(&mut bp, true, &early, 93, 1.0, vec![]), None);
         assert_eq!(drive(&mut bp, false, &early, 93, 1.0, vec![]), None);
         assert_eq!(drive(&mut bp, false, &rows, 93, 1.0, vec![(Press::A, false)]), None);
+        assert!(bp.settings.listed_dropdown.is_open(),"verified homonym revision preserves the actual picker");
+        // The new homonym caption on the still-selected cell is visible,
+        // but the old press did not act. Back still returns without writing.
+        let (origin,opened)=bp.settings.listed_dropdown.opened.as_ref().unwrap();
+        let selected=origin.options.selected.unwrap();
+        assert_eq!(origin.options.entries[selected].0,scope.key("region-request:93:41"));
+        assert_eq!(bp.settings.listed_dropdown.focus.current,
+            Some(source.with(("listed-options",DOWNLOADS,*opened)).with(selected)));
+        assert_eq!(drive(&mut bp,false,&rows,93,1.0,vec![(Press::B,false),(Press::A,false)]),None);
         assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current,Some(source));
         let final_catalog = native_region_catalog(make_rows(&sorted));
         assert_eq!(final_catalog[1].0, "42");
         assert!(final_catalog[1].1.starts_with("[42] "));
         assert_eq!(final_catalog[2].0, "41");
         assert!(final_catalog[2].1.starts_with("[41] "));
+    }
+
+    #[test]
+    fn m35g_region_badge_witness_is_actual_builder_output_not_literal_caption() {
+        let scope=DownloadScope::next(None,17,true,1);
+        let build=|a:&str,b:&str,request:u64|{
+            let row=native_region_row("41".into(),vec![("42".into(),b.into()),("41".into(),a.into())],
+                scope,RegionProbeStatus::Measured,Some(request));
+            let Row::Choice{step,..}=row else{panic!("synthetic native region choice")};
+            step.menu.unwrap()
+        };
+        let actual=build("Same","Same",91);
+        let badge=take_native_region_badges(&actual).unwrap();
+        assert_eq!(badge.get(&scope.key("region-request:91:41")).map(String::as_str),Some("Same"));
+        assert_eq!(badge.get(&scope.key("region-request:91:42")).map(String::as_str),Some("Same"));
+        assert!(take_native_region_badges(&actual).is_none(),"witness is one-shot");
+        let literal=build("[41] Same","[42] Same",91);
+        assert_eq!(actual,literal,"identical displayed strings can have different provenance");
+        assert!(take_native_region_badges(&literal).is_none(),"real raw labels are not generated badges");
+        let new=build("Same","Same",92);
+        assert!(take_native_region_badges(&actual).is_none(),"different request cannot use current witness");
+        assert!(take_native_region_badges(&new).is_none(),"mismatched consumer retires witness");
+        let regenerated=build("Same","Same",92);
+        assert!(take_native_region_badges(&regenerated).is_some());
+    }
+
+    #[test]
+    fn m35g_native_region_late_homonym_keeps_exact_focus_and_retires_old_input() {
+        use crate::bigpicture::Press;
+        use crate::builtin::downloads::native_download_region_entry;
+        use i18n::Lang::{English,SimplifiedChinese};
+        let data=[41,42].map(|id|model::DownloadRegion{
+            cell_id:id,code:"hgh".into(),name:"Hangzhou (HGH)".into(),..Default::default()
+        });
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(720.0,480.0));
+        let source=Id::unique(("bp-set-row",DOWNLOADS,"dl-region"));
+        let scope=DownloadScope::next(None,17,true,1);
+        let exact=scope.key("region-request:91:41");
+        for lang in [English,SimplifiedChinese] {
+            for scale in [1.0,1.5] {
+                crate::builtin::with_language(lang,||{
+                    let ctx=egui::Context::default();
+                    let mut textures=crate::test_textures::FrameTextures::default();
+                    ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    let mut bp=BigPicture::default();
+                    bp.open_settings_at(DOWNLOADS,0.0);
+                    apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+                    bp.sync_skin_with_ctx(&ctx);
+                    let focus_key=|bp:&BigPicture|->Option<String>{
+                        let (origin,opened)=bp.settings.listed_dropdown.opened.as_ref()?;
+                        let sheet=source.with(("listed-options",DOWNLOADS,*opened));
+                        origin.options.entries.iter().enumerate().find_map(|(i,(key,_))|
+                            (bp.settings.listed_dropdown.focus.current==Some(sheet.with(i))).then(||key.clone()))
+                    };
+                    let mut time=1.0;
+                    let mut drive=|bp:&mut BigPicture,open:bool,final_read:bool,request:u64,
+                        mut presses:Vec<(Press,bool)>,events:Vec<egui::Event>|{
+                        time+=0.2;
+                        let mut picked=None;
+                        let mut returned=None;
+                        let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                            time:Some(time),events,..Default::default()},|ui|{
+                            let frame=capture_settings_dropdown(bp,&ctx,&mut presses,true,true);
+                            let order=if final_read{vec![&data[1],&data[0]]}else{vec![&data[0]]};
+                            let entries=order.into_iter().filter_map(|r|native_download_region_entry(r,lang)).collect();
+                            let status=if final_read{RegionProbeStatus::Measured}else{RegionProbeStatus::CatalogAvailable};
+                            if let Row::Choice{label,value,step,..}=native_region_row("auto".into(),entries,scope,status,Some(request)){
+                                route_listed_setting_row(bp,&ctx,source,&label,&value,true,open,step);
+                            }
+                            if let Some((section,row,result))=bp.settings.listed_dropdown.draw(ui,screen,scale,&frame,None){
+                                returned=Some((section,row));
+                                restore_listed_choice(bp,section,row);
+                                // Observe the exact real choice only, never invoke its writer.
+                                picked=result.and_then(|(step,index)|step.menu.and_then(|menu|menu.entries.get(index).cloned()));
+                            }
+                        });
+                        textures.finish(&mut out);
+                        if let Some(pair)=returned{assert_eq!(pair,(DOWNLOADS,source));}
+                        picked
+                    };
+                    assert_eq!(drive(&mut bp,true,false,91,vec![],vec![]),None);
+                    assert_eq!(drive(&mut bp,false,false,91,vec![],vec![]),None);
+                    assert_eq!(drive(&mut bp,false,false,91,vec![(Press::Move(Dir::Down),false)],vec![]),None);
+                    assert_eq!(focus_key(&bp).as_deref(),Some(exact.as_str()));
+                    // Same request final comes with an old A and reversed
+                    // physical order. No pick; new true captions and focus.
+                    assert_eq!(drive(&mut bp,false,true,91,vec![(Press::A,false)],vec![]),None);
+                    assert!(bp.settings.listed_dropdown.is_open());
+                    assert_eq!(focus_key(&bp).as_deref(),Some(exact.as_str()));
+                    let origin=&bp.settings.listed_dropdown.opened.as_ref().unwrap().0;
+                    assert_eq!(origin.options.entries[2].0,exact);
+                    assert!(origin.options.entries[2].1.starts_with("[41] "));
+                    assert!(origin.options.entries[1].1.starts_with("[42] "));
+                    assert_eq!(drive(&mut bp,false,true,91,vec![],vec![]),None);
+                    let picked=drive(&mut bp,false,true,91,vec![(Press::A,false)],vec![]).expect("new explicit A after paint");
+                    assert_eq!(picked.0,exact);
+                    assert!(picked.1.starts_with("[41] "));
+                    assert_eq!(bp.focus.current,Some(source));
+
+                    // An older held contact is retired through release when
+                    // the same-request verified catalogue changes. A later
+                    // B plus A returns without producing any writer.
+                    assert_eq!(drive(&mut bp,true,false,91,vec![],vec![]),None);
+                    assert_eq!(drive(&mut bp,false,false,91,vec![],vec![]),None);
+                    assert_eq!(drive(&mut bp,false,false,91,vec![(Press::Move(Dir::Down),false)],vec![]),None);
+                    let pos=screen.center();
+                    let button=|pressed|egui::Event::PointerButton{pos,pressed,
+                        button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+                    assert_eq!(drive(&mut bp,false,false,91,vec![],vec![egui::Event::PointerMoved(pos),button(true)]),None);
+                    assert!(bp.settings.listed_dropdown.is_open());
+                    let before=focus_key(&bp).expect("actual cell focus before final");
+                    assert_eq!(drive(&mut bp,false,true,91,vec![(Press::A,false)],vec![button(false)]),None);
+                    assert!(bp.settings.listed_dropdown.is_open());
+                    assert_eq!(focus_key(&bp),Some(before));
+                    assert_eq!(drive(&mut bp,false,true,91,vec![],vec![]),None);
+                    assert_eq!(drive(&mut bp,false,true,91,vec![(Press::B,false),(Press::A,false)],vec![]),None);
+                    assert!(!bp.settings.listed_dropdown.is_open());
+                    assert_eq!(bp.focus.current,Some(source));
+                });
+            }
+        }
     }
 
     #[test]
