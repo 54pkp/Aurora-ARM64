@@ -986,7 +986,7 @@ impl ManageForm {
 #[derive(Default, Clone)]
 struct ManageState {
     form: Option<ManageForm>, frame: Option<u64>, open: bool,
-    entry_scope: Option<(GroupInviteLogin, GroupManagePlace, u64)>,
+    entry_scope: Option<(GroupInviteLogin, bool, GroupManagePlace, u64)>,
     entry_paint: Option<(Id, Rect, u64)>,
     entry_tap: super::chat_emoticons::VisibleTap,
 }
@@ -1072,9 +1072,15 @@ pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>)
     }
     if let Some(mut state) = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())) {
         if state.open && let Some(form) = state.form.as_mut() {
-            if login != Some(form.login) || !place_on_page(form.place,&page) || form.visit != bp.page_focus_epoch {
+            let identity = GroupInviteLogin::identity(f);
+            let session_ok = if matches!(form.phase, ManagePhase::Result(..)) {
+                identity == Some(form.login)
+            } else {
+                login == Some(form.login)
+            };
+            if !session_ok || !place_on_page(form.place,&page) || form.visit != bp.page_focus_epoch {
                 let keep = matches!(form.phase, ManagePhase::Pending(..) | ManagePhase::Result(..))
-                    && GroupInviteLogin::identity(f) == Some(form.login);
+                    && identity == Some(form.login);
                 form.retire();
                 if !keep { state.form = None; }
                 state.open = false;
@@ -1198,6 +1204,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     place: GroupManagePlace, left: f32, mut y: f32, width: f32, s: f32, active: bool) -> (f32,bool)
 {
     let login = GroupInviteLogin::from_frame(f);
+    let identity = GroupInviteLogin::identity(f);
     let frame = ui.ctx().cumulative_frame_nr();
     let scrolling = ui.input(|i| group_manage_wheel_active(i.smooth_scroll_delta, &i.raw.events)
         || i.events.iter().any(|e| matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Move | egui::TouchPhase::Cancel,..})))
@@ -1205,17 +1212,25 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     let active = active && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
         && !scrolling && ui.opacity() >= 0.99 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let mut state = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())).unwrap_or_default();
-    let entry_scope = login.filter(|_| active).map(|login| (login, place, bp.page_focus_epoch));
+    if let Some(form) = state.form.as_mut() {
+        let session_ok = if matches!(form.phase, ManagePhase::Result(..)) {
+            identity == Some(form.login)
+        } else {
+            login == Some(form.login)
+        };
+        if !session_ok || form.place != place || form.visit != bp.page_focus_epoch {
+            form.retire();
+            if identity != Some(form.login) || !matches!(form.phase,ManagePhase::Result(..)) {state.form=None;}
+            state.open=false;
+        }
+    }
+    let entry_login = login.or_else(|| identity.filter(|id| state.form.as_ref().is_some_and(|form|
+        form.login == *id && form.place == place && matches!(form.phase, ManagePhase::Result(..)))));
+    let entry_scope = entry_login.filter(|_| active)
+        .map(|scope_login| (scope_login, login.is_some(), place, bp.page_focus_epoch));
     if state.entry_scope != entry_scope || entry_scope.is_none() {
         state.reset_entry();
         state.entry_scope = entry_scope;
-    }
-    if let Some(form) = state.form.as_mut() {
-        if login != Some(form.login) || form.place != place || form.visit != bp.page_focus_epoch {
-            form.retire();
-            if GroupInviteLogin::identity(f) != Some(form.login) || !matches!(form.phase,ManagePhase::Result(..)) {state.form=None;}
-            state.open=false;
-        }
     }
     if state.open && !state.frame.is_some_and(|prev|prev==frame || prev.checked_add(1)==Some(frame)) {
         if let Some(form)=state.form.as_mut() {form.retire();}
@@ -1258,7 +1273,8 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
             let waiting_roster = matches!(kind, ManageKind::Invite(_))
                 && !f.app.state.friend_request_roster_ready();
             let permitted = group_permitted && !waiting_roster;
-            let existing=state.form.as_ref().is_some_and(|form|form.place==place && form.kind==kind
+            let existing=state.form.as_ref().is_some_and(|form|
+                identity == Some(form.login) && form.place==place && form.kind==kind
                 && matches!(form.phase,ManagePhase::Result(..)));
             let entry=manage_entry(place,kind);
             let hit=manage_row(bp,ui,f,entry,left,&mut y,width,s,
@@ -1270,15 +1286,19 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 } else { t!("Unavailable: current group permission or login required") };
                 manage_note(ui,f,left,&mut y,width,s,reason);
             }
-            if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission && let Some(login)=login {
+            if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission {
                 if existing {
-                    if let Some(form)=state.form.as_mut() {form.visit=bp.page_focus_epoch;form.reset(frame);}
-                } else if permitted {
+                    if let Some(form)=state.form.as_mut() {
+                        form.visit=bp.page_focus_epoch;
+                        form.reset(frame);
+                        state.open=true;
+                    }
+                } else if permitted && let Some(login)=login {
                     state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
                         selected:vec![],picker: Default::default(), keyboard: None,phase:ManagePhase::Edit,first:frame,armed:None,
                         armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
+                    state.open=true;
                 }
-                state.open=state.form.is_some();
                 if state.open {
                     state.reset_entry();
                     if let Some(form)=state.form.as_ref() {bp.preferred=Some(form.key("cancel",0));}
@@ -4773,5 +4793,331 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[test]
+    fn w53_group_manage_offline_result_review_opens_and_closes_without_network() {
+        const CHILD: &str = "AURORA_W53_M32G_GROUP_OFFLINE_RESULT_CHILD";
+        const DONE: &str = "W53_M32G_GROUP_OFFLINE_RESULT_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_group_manage_offline_result_review_opens_and_closes_without_network");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    &test,
+                    "--nocapture",
+                    "--skip",
+                    "--demo",
+                    "--skip",
+                    "--no-local",
+                    "--skip",
+                    "--no-auto-login",
+                ])
+                .env(CHILD, "1")
+                .env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "STEAM_ROOT",
+            ] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("run isolated offline group management receipt test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "isolated offline group management receipt test exited {}: {stdout}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap()
+            .expect("isolated demo preview profile");
+        store::disable_for_preview().unwrap();
+
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            visit(child, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                visit(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.demo = false;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(cmd_tx);
+        app.state = client::State::default();
+
+        let owner: SteamId = 76_561_000_000_000_042;
+        let created_gid: u64 = 777;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.steam_id = owner;
+        app.state.launch_epoch = 9;
+        app.state.account = "synthetic".into();
+        app.state.chat_groups.insert(created_gid, model::ChatGroup {
+            id: created_gid,
+            name: "Fixture Group".into(),
+            my_rank: 50,
+            ..Default::default()
+        });
+
+        let login = GroupInviteLogin::from_app(&app).expect("authenticated online session");
+        let place = GroupManagePlace::Roster;
+        let kind = ManageKind::Create;
+        let entry = manage_entry(place, kind);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 900.0));
+        let view = screen;
+
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.tab = super::super::Tab::Friends;
+        bp.stack.clear();
+        bp.page_focus_epoch = 5;
+
+        let make_result_form = |visit: u64, outcome: ManageOutcome| ManageForm {
+            kind,
+            login,
+            place,
+            visit,
+            name: "Fixture Group".into(),
+            selected: vec![],
+            picker: Default::default(),
+            keyboard: None,
+            phase: ManagePhase::Result(
+                ManageIntent::Create { name: Some("Fixture Group".into()), friends: vec![] },
+                outcome,
+            ),
+            first: 0,
+            armed: None,
+            armed_rect: None,
+            tap: Default::default(),
+            voice_layout: None,
+            return_focus: entry,
+            status: None,
+            refreshed_unknown: false,
+        };
+
+        let sample_form = make_result_form(bp.page_focus_epoch, ManageOutcome::Created(created_gid, true));
+        let refresh_id = sample_form.key("refresh", 0);
+        let open_id = sample_form.key("open", created_gid);
+        let cancel_id = sample_form.key("cancel", 0);
+
+        // Seed a closed Result from an earlier visit (visit 4 -> current visit 5)
+        // and go offline on the same account/epoch identity.
+        let seeded = ManageState {
+            form: Some(make_result_form(4, ManageOutcome::Created(created_gid, true))),
+            open: false,
+            ..Default::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(manage_key(), seeded));
+        app.state.link = client::Link::Offline;
+        assert_eq!(GroupInviteLogin::identity_from_app(&app), Some(login));
+        assert!(GroupInviteLogin::from_app(&app).is_none());
+
+        let mut now = 1.0;
+        let mut run_frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, pressed: bool, reconcile: bool| {
+            now += 0.02;
+            let mut actions = Vec::new();
+            let mut info = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    let frame_nr = ui.ctx().cumulative_frame_nr();
+                    bp.preferred = None;
+                    bp.focus.begin(ui, None, pressed);
+                    let mut f = Frame {
+                        app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: 1.0,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lt: false,
+                        rt: false,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    retire_group_surfaces(bp, ui, &f);
+                    let (_, expanded) = group_management(bp, ui, &mut f, place, 24.0, 24.0, 560.0, 1.0, true);
+                    let entry_enabled = bp.focus.exists(entry);
+                    let refresh_enabled = bp.focus.exists(refresh_id);
+                    let open_enabled = bp.focus.exists(open_id);
+                    let cancel_enabled = bp.focus.exists(cancel_id);
+                    let focus_after = bp.focus.current;
+                    let preferred_after = bp.preferred;
+                    if reconcile {
+                        let first: Vec<Id> = bp.preferred.into_iter().collect();
+                        bp.focus.end(&first, entry);
+                    }
+                    info = Some((
+                        frame_nr,
+                        expanded,
+                        (entry_enabled, refresh_enabled, open_enabled, cancel_enabled),
+                        focus_after,
+                        preferred_after,
+                    ));
+                },
+            );
+            textures.finish(&mut out);
+            let texts = collect_texts(&out.shapes);
+            let state = ctx.data(|d| d.get_temp::<ManageState>(manage_key())).unwrap_or_default();
+            let (frame_nr, expanded, flags, focus_after, preferred_after) = info.unwrap();
+            (frame_nr, expanded, flags, focus_after, preferred_after, state, texts)
+        };
+
+        // 1. Offline same-identity 'Review previous group request' arms on neutral frame
+        //    and opens ManagePhase::Result on explicit confirm.
+        bp.focus.current = Some(entry);
+        let (_, expanded, (entry_en, _, _, _), _, _, state, texts) =
+            run_frame(&mut bp, &mut app, false, true);
+        assert!(!expanded);
+        assert!(entry_en, "Review previous group request must be enabled offline");
+        assert!(!state.open && state.form.is_some());
+        assert!(texts.iter().any(|text| text.as_str() == t!("Review previous group request")));
+
+        let (_, expanded, (_, refresh_en, open_en, cancel_en), _, preferred_after, state, _) =
+            run_frame(&mut bp, &mut app, true, true);
+        assert!(expanded);
+        assert!(state.open && state.form.is_some());
+        assert!(!refresh_en && !open_en && cancel_en);
+        assert_eq!(preferred_after, Some(cancel_id));
+
+        // 2. Open Result persists offline across retire_group_surfaces + group_management,
+        //    Refresh groups and Open group stay disabled, and Focus::end lands on Close.
+        let (_, expanded, (entry_en, refresh_en, open_en, cancel_en), _, _, state, texts) =
+            run_frame(&mut bp, &mut app, false, true);
+        assert!(expanded && state.open);
+        assert!(!entry_en && !refresh_en && !open_en && cancel_en);
+        assert_eq!(bp.focus.current, Some(cancel_id));
+        assert!(texts.iter().any(|text| text.as_str() == t!("Group created")));
+        assert!(texts.iter().any(|text| text.as_str() == t!("Refresh groups")));
+        assert!(texts.iter().any(|text| text.as_str() == t!("Open group")));
+        assert!(texts.iter().any(|text| text.as_str() == t!("Close")));
+
+        // Pressing Refresh groups or Open group offline does nothing and sends no commands.
+        for blocked in [refresh_id, open_id] {
+            bp.focus.current = Some(blocked);
+            let _ = run_frame(&mut bp, &mut app, false, false);
+            bp.focus.current = Some(blocked);
+            let (_, expanded, (_, refresh_en, open_en, _), _, _, state, _) =
+                run_frame(&mut bp, &mut app, true, false);
+            assert!(expanded && state.open);
+            assert!(!refresh_en && !open_en);
+            assert_eq!(bp.page(), Page::Tab(super::super::Tab::Friends));
+            assert!(cmd_rx.try_recv().is_err());
+        }
+
+        // 3. Local Close works offline, clears definitive Created form, and returns focus to return_focus.
+        bp.focus.current = Some(cancel_id);
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, false, false);
+        assert!(expanded && state.open);
+        let (closed_frame, expanded, _, focus_after, preferred_after, state, _) =
+            run_frame(&mut bp, &mut app, true, false);
+        assert!(expanded);
+        assert!(!state.open && state.form.is_none());
+        assert_eq!(focus_after, Some(entry));
+        assert_eq!(preferred_after, Some(entry));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 4. Without an existing Result, offline Create group stays disabled and cannot open a new draft.
+        bp.focus.current = Some(entry);
+        let (_, expanded, (entry_en, _, _, _), _, _, state, _) =
+            run_frame(&mut bp, &mut app, false, false);
+        assert!(!expanded && !entry_en && !state.open && state.form.is_none());
+        let (last_frame, expanded, (entry_en, _, _, _), _, _, state, _) =
+            run_frame(&mut bp, &mut app, true, false);
+        assert!(!expanded && !entry_en && !state.open && state.form.is_none());
+
+        // 5. Open Unknown Result persists across online -> offline disconnect; local Close keeps
+        //    the Unknown receipt for later review; identity change clears state.form.
+        assert!(last_frame >= closed_frame);
+        let open_unknown = ManageState {
+            form: Some(make_result_form(bp.page_focus_epoch, ManageOutcome::Unknown)),
+            frame: Some(last_frame),
+            open: true,
+            ..Default::default()
+        };
+        app.state.link = client::Link::Online;
+        ctx.data_mut(|d| d.insert_temp(manage_key(), open_unknown));
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, false, false);
+        assert!(expanded && state.open);
+
+        // Disconnect while Result is open on the same page/visit -> stays open offline.
+        app.state.link = client::Link::Offline;
+        bp.focus.current = Some(cancel_id);
+        let (_, expanded, (_, refresh_en, open_en, cancel_en), _, _, state, _) =
+            run_frame(&mut bp, &mut app, false, false);
+        assert!(expanded && state.open);
+        assert!(!refresh_en && !open_en && cancel_en);
+
+        // Local Close on Unknown returns focus to form.return_focus and preserves state.form.
+        let (_, _, _, focus_after, preferred_after, state, _) =
+            run_frame(&mut bp, &mut app, true, false);
+        assert!(!state.open && state.form.is_some());
+        assert_eq!(focus_after, Some(entry));
+        assert_eq!(preferred_after, Some(entry));
+
+        // Identity mismatch (launch_epoch bump) clears closed state.form offline.
+        app.state.launch_epoch += 1;
+        let (epoch_frame, expanded, (entry_en, _, _, _), _, _, state, texts) =
+            run_frame(&mut bp, &mut app, false, false);
+        assert!(!expanded && !entry_en && !state.open && state.form.is_none());
+        assert!(!texts.iter().any(|text| text.as_str() == t!("Review previous group request")));
+
+        // Identity mismatch (account switch) clears open Result via retire_group_surfaces.
+        app.state.launch_epoch = login.epoch;
+        let open_for_switch = ManageState {
+            form: Some(make_result_form(bp.page_focus_epoch, ManageOutcome::Unknown)),
+            frame: Some(epoch_frame),
+            open: true,
+            ..Default::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(manage_key(), open_for_switch));
+        app.state.steam_id = owner + 1;
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, false, false);
+        assert!(!expanded && !state.open && state.form.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+
+        println!("{DONE}");
     }
 }
