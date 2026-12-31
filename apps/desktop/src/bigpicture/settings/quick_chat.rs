@@ -1082,6 +1082,11 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
     schedule_pending_readback(ctx, &view);
     write(ctx,view);
 }
+fn draft_input_limit_message(chinese_ui: bool) -> &'static str {
+    if chinese_ui { "快捷回复限单行，最多 256 个字符。" }
+    else { "Use a single line of up to 256 characters." }
+}
+
 /// Host calls with the exclusive OSK input, after row content paint and
 /// before dispatching any underlying row/rail/chrome input. Never send text.
 pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
@@ -1148,7 +1153,8 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         return;
     }
     let prior = draft.text.clone();
-    state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
+    let chinese_ui = i18n::language() == i18n::Lang::SimplifiedChinese;
+    state.configure_private_field_pinyin(true, chinese_ui);
     state.sync_target(field_id(draft.slot), &draft.text);
     let prior_cursor = (state.caret, state.selected_all);
     let can_input = !input_draining && !preedit_back_draining && view.pass.frame > draft.opened_frame
@@ -1162,24 +1168,21 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // System IME and local Pinyin are distinct streams. The platform
     // requires the previous visible, same-draft painted caret offer.
-    let mut rejected_native=false;
+    // Rejected input is frame-local, not a failed preference publication.
+    let mut input_rejected = false;
     let native_accept=can_input && draft.ime_offered.is_some_and(|at|at==view.pass.frame || at.checked_add(1)==Some(view.pass.frame));
     if !ctx.will_discard() && ctx.current_pass_index()==0 {
         let (commit,blocked)=draft.native_ime.take_native_ime(ctx,native_accept);
         if blocked {
             state.reserve_physical_draft_frame(ctx);state.cancel_confirm();state.discard_presses();
         }
-        if native_accept && !native_literal(&mut state,&mut draft.text,&commit) { draft.failed=true;rejected_native=true; }
+        if native_accept && !native_literal(&mut state, &mut draft.text, &commit) {
+            input_rejected = true;
+        }
     }
     // Ordinary physical Text retains the pre-existing local Pinyin path.
-    if can_input && !draft.native_ime.composing() && !rejected_native {
-        let chinese = i18n::language() == i18n::Lang::SimplifiedChinese;
-        if edit_physical_draft(&mut state, &mut draft.text, ctx, chinese) {
-            // Do not include the rejected private phrase in feedback.
-            let message = if chinese { "快捷回复限单行，最多 256 个字符。" }
-                else { "Use a single line of up to 256 characters." };
-            f.actions.push(Action::Toast(message.into()));
-        }
+    if can_input && !draft.native_ime.composing() && !input_rejected {
+        input_rejected = edit_physical_draft(&mut state, &mut draft.text, ctx, chinese_ui);
     }
     // Reserve the same live context geometry the actual OSK will use,
     // including custom top docking and Pinyin candidates. Captured paint
@@ -1223,9 +1226,14 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     // Entire attempted edit is rejected rather than truncating a Unicode
     // sequence or accepting a prefix. Do not submit it in the same frame.
     if reject_invalid_edit(&mut state, &mut draft.text, &prior, prior_cursor) {
-        draft.failed = true;
+        input_rejected |= can_input;
         submit = false;
         state.reserve_physical_draft_frame(ctx);
+    }
+    if input_rejected {
+        // No phrase, and no Save attempt, for any rejected edit stream.
+        submit = false;
+        f.actions.push(Action::Toast(draft_input_limit_message(chinese_ui).into()));
     }
     let (caret, selected_all) = (state.caret, state.selected_all);
     let offer_ime = cfg!(any(test,target_os="linux")) && can_input && !state.has_extended_popup();
@@ -1302,7 +1310,7 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange, PhysicalLiteral }
+    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange, PhysicalLiteral, RejectedInput }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuickChatStep { Open, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
@@ -1452,10 +1460,19 @@ mod tests {
         store::disable_for_preview().unwrap();
         let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut app=crate::app::SteamApp::new(&cc,None);app.demo=false;
-        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(
+            if case == QuickChatCase::RejectedInput { 960.0 } else { 1280.0 }, 720.0));
         let enter=||Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
         let preedit=|s:&str|Event::Ime(ImeEvent::Preedit{text:s.into(),active_range_chars:None});
-        for scale in [1.0,1.5] {
+        let scenarios: &[(f32, Option<i18n::Lang>)] = if case == QuickChatCase::RejectedInput {
+            &[(1.0, Some(i18n::Lang::English)), (1.5, Some(i18n::Lang::English)),
+              (1.0, Some(i18n::Lang::SimplifiedChinese)), (1.5, Some(i18n::Lang::SimplifiedChinese))]
+        } else {
+            &[(1.0, None), (1.5, None)]
+        };
+        // Each named fixture re-enters in its own offline child process.
+        for &(scale, language) in scenarios {
+            if let Some(lang) = language { i18n::set_language(lang); }
             app.state = quick_chat_login(17, 3);
             let ctx=egui::Context::default();
             let mut textures=FrameTextures::default();
@@ -1466,6 +1483,10 @@ mod tests {
             if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral) {
                 bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
                 bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
+            } else if case == QuickChatCase::RejectedInput {
+                // Exercise the literal character path regardless of UI language.
+                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty];
+                bp.settings.osk_prefs.current_layout = Some(EnUsQwerty);
             }
             let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
             let before=prefs::synthetic_snapshot(scope.owner,41,"");
@@ -1551,6 +1572,83 @@ mod tests {
             for _ in 0..4 {offered|=render(&mut bp,vec![],Step::Paint,idle).0;}
             assert!(offered,"real visible field must offer native caret geometry");
             let attempts = prefs::denied_save_attempts();
+
+            if case == QuickChatCase::RejectedInput {
+                let expected_limit = if language == Some(i18n::Lang::SimplifiedChinese) {
+                    "\u{5feb}\u{6377}\u{56de}\u{590d}\u{9650}\u{5355}\u{884c}\u{ff0c}\u{6700}\u{591a} 256 \u{4e2a}\u{5b57}\u{7b26}\u{3002}"
+                } else {
+                    "Use a single line of up to 256 characters."
+                };
+                let expect_limit = |actions: Vec<Action>| {
+                    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+                        if message.as_str() == expected_limit));
+                    assert_eq!(prefs::denied_save_attempts(), attempts);
+                };
+                let drafts = || read(&ctx).unwrap().draft.unwrap();
+                let full = "\u{7532}\u{1f642}".repeat(128);
+                let (_, actions) = render(&mut bp, vec![Event::Text(full.clone())], Step::Paint, idle);
+                assert!(actions.is_empty());
+                assert_eq!(drafts().text, full);
+                let keyboard = drafts().keyboard;
+                render(&mut bp, vec![], Step::Paint, idle);
+                {
+                    let mut state = keyboard.lock().unwrap();
+                    state.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+                    state.caret = 5;
+                }
+                // An actual focused QWERTY character at the exact limit.
+                expect_limit(render(&mut bp, vec![], Step::Paint,
+                    osk::OskInput { confirm: true, ..idle }).1);
+                assert_eq!(drafts().text, full);
+                {
+                    let state = keyboard.lock().unwrap();
+                    assert_eq!((state.caret, state.selected_all), (5, false));
+                }
+                assert!(render(&mut bp, vec![], Step::Paint, idle).1.is_empty());
+                {
+                    let mut state = keyboard.lock().unwrap();
+                    state.caret = 7;
+                    state.selected_all = true;
+                }
+                assert!(render(&mut bp, vec![preedit("invalid")], Step::Paint, idle).1.is_empty());
+                let invalid = "first\u{2028}second";
+                // The terminal frame may carry an echoed Text and Save edge.
+                // There is exactly one input advisory, never a save failure.
+                expect_limit(render(&mut bp, vec![
+                    Event::Ime(ImeEvent::Commit(invalid.into())),
+                    Event::Text(invalid.into()),
+                ], Step::Paint, osk::OskInput { rt: true, ..idle }).1);
+                assert_eq!(drafts().text, full);
+                {
+                    let state = keyboard.lock().unwrap();
+                    assert_eq!((state.caret, state.selected_all), (7, true));
+                }
+                assert!(render(&mut bp, vec![], Step::Paint, idle).1.is_empty());
+                expect_limit(render(&mut bp, vec![Event::Text(invalid.into())], Step::Paint, idle).1);
+                assert_eq!(drafts().text, full);
+                let lawful = Event::Text(full.clone());
+                assert!(render(&mut bp, vec![lawful], Step::Paint, idle).1.is_empty());
+                assert_eq!(drafts().text, full);
+                assert_eq!(prefs::denied_save_attempts(), attempts);
+                render(&mut bp, vec![], Step::Paint, idle);
+                let (_, actions) = render(&mut bp, vec![enter()], Step::Paint, idle);
+                assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+                    if message.as_str() == t!("Quick chat option was not saved. Try again.")));
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1);
+                assert_eq!(drafts().text, full);
+                assert!(render(&mut bp, vec![preedit("retired")], Step::Paint, idle).1.is_empty());
+                assert!(render(&mut bp, vec![], Step::ForceCancel, idle).1.is_empty());
+                assert_eq!(bp.focus.current, Some(field_id(7)));
+                assert!(render(&mut bp, vec![], Step::Open, idle).1.is_empty());
+                assert!(render(&mut bp, vec![], Step::Paint, idle).0);
+                let (_, actions) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit(invalid.into()))],
+                    Step::Paint, idle);
+                assert!(actions.is_empty(), "a retired IME packet must not report a new rejection");
+                assert!(drafts().text.is_empty());
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1);
+                retire(&ctx);
+                continue;
+            }
             if case == QuickChatCase::PhysicalLiteral {
                 let key = read(&ctx).unwrap().draft.unwrap().keyboard;
                 render(&mut bp, vec![Event::Text("草稿".into())], Step::Paint, idle);
@@ -1717,6 +1815,11 @@ mod tests {
     #[test]
     fn w53_quick_chat_physical_multiline_is_rejected_before_sanitization() {
         w53_private_native_quick_chat(QuickChatCase::PhysicalLiteral);
+    }
+
+    #[test]
+    fn m34p_quick_chat_rejected_osk_ime_and_physical_inputs_never_report_save_failure() {
+        w53_private_native_quick_chat(QuickChatCase::RejectedInput);
     }
 
     #[test]
