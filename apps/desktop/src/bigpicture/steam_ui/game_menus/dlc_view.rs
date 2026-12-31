@@ -374,18 +374,16 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             };
             let mut overlay=ui.new_child(egui::UiBuilder::new().id_salt(field.with("osk")).max_rect(bounds));
             overlay.set_clip_rect(bounds);
-            let actions=osk::draw_overlay(&mut ed.keyboard,&overlay,frame_theme,s,bounds,now,
-                search_label,draw_input);
+            let actions=osk::draw_bounded_overlay(&mut ed.keyboard,&ed.draft,96,
+                &overlay,frame_theme,s,bounds,now,search_label,draw_input);
             if !armed{ed.keyboard.discard_presses();}
             if armed{
                 if enter&&!was_composing&&!composing&&!had_popup&&!editing&&!has_pad_input{
                     submit=Some(ed.draft.clone());
                 }
-                for op in actions{
-                    let out=osk::apply_overlay_action(&mut ed.keyboard,&mut ed.draft,op,Some(96),false);
-                    if out.hide{cancel=true;break;}
-                    if out.submitted{submit=Some(ed.draft.clone());break;}
-                }
+                let out=actions.apply(&mut ed.keyboard,&mut ed.draft,true);
+                if out.hide{cancel=true;}
+                if out.submitted && !out.rejected_word{submit=Some(ed.draft.clone());}
             }
         }
         if cancel||submit.is_some(){
@@ -1110,6 +1108,128 @@ mod tests{
                     assert_eq!(bp.page(),Page::GameManage(42));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w53_dlc_filter_and_thread_reply_keep_pinyin_candidate_atomic_at_limit_dlc() {
+        use crate::bigpicture::{input::Press, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+
+        for scale in [1.0_f32, 1.5] {
+            crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                let app = 42;
+                bp.open(Page::GameManage(app), 0.0);
+                bp.manage.property_tab = GamePropertiesTab::Dlc;
+                let h = handle(&ctx);
+                let field = field_id(binding(&bp, Some(7), 1).unwrap());
+                bp.focus.current = Some(field);
+                let rows = [(101, "DLC".to_owned())];
+                let sizes = [Some(1024)];
+                let mut step = |bp: &mut BigPicture, press: Option<Press>, events: Vec<Event>, open: bool| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 * 0.15;
+                    let mut raw = RawInput { screen_rect: Some(screen), time: Some(now),
+                        focused: true, events, ..Default::default() };
+                    let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+                    viewport.focused = Some(true);
+                    viewport.native_pixels_per_point = Some(scale);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let editing = prepare_private_beta_input(bp, &ctx, Some(7), 1, true);
+                        if editing {
+                            let presses = press.into_iter().map(|p| (p, false)).collect::<Vec<_>>();
+                            let routed = crate::bigpicture::private_beta_input_batch_for(
+                                &presses, private_beta_editor_consumes_back(bp, &ctx, Some(7), 1));
+                            route_private_beta_osk(&ctx, routed.osk);
+                        }
+                        bp.focus.begin(ui, None, open && !editing);
+                        let mut y = 80.0;
+                        let _ = draw_inner(bp, ui, 1, &ui::Theme::default(), now,
+                            i18n::Lang::SimplifiedChinese, app, Some(7), true, &rows, &sizes,
+                            false, true, true, false, screen, 24.0, &mut y, 860.0, scale);
+                        let preferred = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
+                        bp.focus.end(&[preferred], preferred);
+                    });
+                    textures.finish(&mut out);
+                };
+                step(&mut bp, None, vec![], false);
+                step(&mut bp, None, vec![], false);
+                step(&mut bp, None, vec![], true);
+                step(&mut bp, None, vec![], false);
+                let draft = "x".repeat(95);
+                let caret = 3;
+                {
+                    let mut state = h.lock().unwrap();
+                    let ed = state.editor.as_mut().expect("opened visible DLC search");
+                    ed.draft = draft.clone();
+                    ed.keyboard.caret = caret;
+                }
+                let set_spelling = |raw| {
+                    h.lock().unwrap().editor.as_mut().unwrap().keyboard.seed_bounded_pinyin_fixture(raw);
+                };
+                let retained = |raw, page| {
+                    let state = h.lock().unwrap();
+                    let ed = state.editor.as_ref().expect("rejected candidate must not submit");
+                    assert_eq!((ed.draft.as_str(), ed.keyboard.caret), (draft.as_str(), caret));
+                    let (actual, actual_page, words) = ed.keyboard.bounded_pinyin_fixture();
+                    assert_eq!((actual, actual_page), (raw,page));
+                    assert!(state.query.is_empty());
+                    words.first().copied()
+                };
+
+                set_spelling("nihao");
+                step(&mut bp, None, vec![], false);
+                assert_eq!(retained("nihao", 1), Some("你好"));
+                {
+                    let mut state = h.lock().unwrap();
+                    let k = &mut state.editor.as_mut().unwrap().keyboard;
+                    assert!(k.painted_bounded_candidate_fixture(0).is_some());
+                    k.focus.current = Some(Id::unique(("bp-osk-pinyin", 2usize)));
+                }
+                step(&mut bp, Some(Press::A), vec![], false);
+                retained("nihao", 1);
+
+                set_spelling("shijie");
+                step(&mut bp, None, vec![], false);
+                step(&mut bp, Some(Press::Rb), vec![], false);
+                step(&mut bp, None, vec![], false);
+                assert!(retained("shijie", 2).unwrap().chars().count() > 1);
+                let pos = h.lock().unwrap().editor.as_ref().unwrap().keyboard
+                    .painted_bounded_candidate_fixture(0).unwrap().center();
+                let edge = |pressed| vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+                step(&mut bp, None, edge(true), false);
+                step(&mut bp, None, edge(false), false);
+                retained("shijie", 2);
+
+                set_spelling("fps");
+                step(&mut bp, None, vec![], false);
+                assert_eq!(retained("fps", 0), None);
+                step(&mut bp, Some(Press::Y), vec![], false);
+                retained("fps", 0);
+                step(&mut bp, Some(Press::X), vec![], false);
+                assert!(retained("fp", 1).is_some());
+
+                set_spelling("shi");
+                step(&mut bp, None, vec![], false);
+                let word = retained("shi", 1).unwrap();
+                assert_eq!(word.chars().count(), 1);
+                step(&mut bp, Some(Press::Y), vec![], false);
+                let state = h.lock().unwrap();
+                let ed = state.editor.as_ref().expect("word selection must not submit");
+                assert_eq!(ed.draft, format!("{}{word}{}", &draft[..caret], &draft[caret..]));
+                assert_eq!(ed.keyboard.caret, caret + 1);
+                assert!(!ed.keyboard.composing());
+            });
         }
     }
 
