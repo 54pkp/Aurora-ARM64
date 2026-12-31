@@ -301,7 +301,7 @@ impl StickField {
                 n.left_stick.mode=NativeStickMode::OtherStick;n.right_stick.mode=NativeStickMode::OtherStick;
                 push(t!("Swap sticks").into(),n);
                 let mut n=t;n.left_stick.mode=NativeStickMode::Inherit;n.right_stick.mode=NativeStickMode::Inherit;
-                push(t!("Restore both sticks").into(),n);
+                push(t!("Restore default modes for both sticks").into(),n);
             }
             Self::Deadzone(_) => {
                 let mut n=t;n.stick_mut(side).deadzone_pct=None;push(t!("Inherit").into(),n);
@@ -395,6 +395,142 @@ mod tests {
             let controls=cfg_paint::BindingRowControlLayout::compute(card,scale);
             assert!(card.contains_rect(controls.primary_btn) && card.contains_rect(controls.gear_btn));
             assert!(controls.primary_btn.right() < controls.gear_btn.left());
+        }
+    }
+
+    #[test]
+    fn m34u_restore_both_stick_modes_keeps_all_other_axis_tuning() {
+        use NativeStickSide::{Left, Right};
+
+        let mut saved = ScopedAxisTuning::default();
+        saved.left_stick.mode = NativeStickMode::OtherStick;
+        saved.right_stick.mode = NativeStickMode::OtherStick;
+        saved.left_stick.deadzone_pct = Some(12);
+        saved.right_stick.deadzone_pct = Some(28);
+        saved.left_stick.curve = Some(StickResponseCurve::Relaxed);
+        saved.right_stick.curve = Some(StickResponseCurve::Aggressive);
+        saved.set_stick_gain(Left, 75);
+        saved.set_stick_gain(Right, 150);
+        saved.left_stick.invert_x = true;
+        saved.set_stick_invert_y(Right, true);
+        saved.left_trigger.start_pct = Some(10);
+        saved.right_pad_gain_pct = 125;
+
+        let mut expected = saved;
+        expected.left_stick.mode = NativeStickMode::Inherit;
+        expected.right_stick.mode = NativeStickMode::Inherit;
+        for side in [Left, Right] {
+            let field = StickField::Mode(side);
+            let (labels, selected) = field.options(saved);
+            assert_eq!(field.next(saved, selected), Some(saved));
+            let restore = labels.len() - 1;
+            assert_eq!(labels[restore - 1], t!("Swap sticks"));
+            assert_eq!(labels[restore], t!("Restore default modes for both sticks"));
+            assert_eq!(field.next(saved, restore), Some(expected));
+        }
+    }
+
+    #[test]
+    fn m34u_restore_both_stick_modes_label_fits_owned_picker() {
+        use crate::bigpicture::{
+            focus::{Dir, Focus},
+            steam_ui::{
+                primitives::{sp_dropdown_overlay_owned, SpDropdownOutcome},
+                settings_paint::publish_native_text_scale,
+            },
+        };
+        use egui::{Context, Event, Id, Key, Modifiers, Pos2, RawInput, vec2};
+
+        for (lang, expected_caption) in [
+            (i18n::Lang::English, "Restore default modes for both sticks"),
+            (i18n::Lang::SimplifiedChinese, "将双摇杆行为恢复为默认"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let field = StickField::Mode(NativeStickSide::Left);
+                let mut saved = ScopedAxisTuning::default();
+                saved.left_stick.mode = NativeStickMode::OtherStick;
+                saved.right_stick.mode = NativeStickMode::OtherStick;
+                let (labels, selected) = field.options(saved);
+                let restore = labels.len() - 1;
+                assert_eq!(labels[restore], expected_caption);
+                let refs: Vec<_> = labels.iter().map(String::as_str).collect();
+                let title = field.choice_title();
+
+                for width in [480.0, 1007.0] {
+                    for pct in [100, 150] {
+                        let ctx = Context::default();
+                        ui::install_fonts(&ctx);
+                        paint::set_reduced_motion_ctx(&ctx, true);
+                        publish_native_text_scale(&ctx, pct);
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 720.0));
+                        let mut focus = Focus::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let owner = Id::unique("m34u-stick-modes");
+                        let opener = Id::unique("m34u-stick-row");
+                        let mut now = 1.0;
+                        let mut frame = |dir, confirm, events| {
+                            now += 0.05;
+                            let mut result = (SpDropdownOutcome::Open, None);
+                            let mut output = ctx.run_ui(RawInput {
+                                screen_rect: Some(screen),
+                                time: Some(now),
+                                events,
+                                focused: true,
+                                ..Default::default()
+                            }, |ui| {
+                                focus.begin(ui, dir, confirm);
+                                let outcome = sp_dropdown_overlay_owned(
+                                    ui, &mut focus, screen, &title, &refs,
+                                    selected, 1.0, owner, opener, false,
+                                );
+                                result = (outcome, focus.current);
+                            });
+                            let caption_painted = textures.with_frame(&mut output, |_, painted| {
+                                painted.shapes.iter().any(|clipped| match &clipped.shape {
+                                    egui::Shape::Text(text) => {
+                                        text.galley.job.text == expected_caption
+                                            && !text.galley.elided
+                                            && clipped.clip_rect.expand(0.5).contains_rect(
+                                                Rect::from_min_size(text.pos, text.galley.size()),
+                                            )
+                                    }
+                                    _ => false,
+                                })
+                            });
+                            (result, caption_painted)
+                        };
+                        assert_eq!(frame(None, true, vec![]).0.0, SpDropdownOutcome::Open);
+                        for _ in selected..restore {
+                            assert_eq!(
+                                frame(Some(Dir::Down), false, vec![]).0.0,
+                                SpDropdownOutcome::Open,
+                            );
+                        }
+                        let (open, painted) = frame(None, false, vec![]);
+                        assert_eq!(open.0, SpDropdownOutcome::Open);
+                        assert!(painted, "{lang:?} {width}px at {pct}%");
+                        let escape = Event::Key {
+                            key: Key::Escape, physical_key: None, pressed: true,
+                            repeat: false, modifiers: Modifiers::NONE,
+                        };
+                        assert_eq!(frame(None, false, vec![escape]).0,
+                            (SpDropdownOutcome::Cancelled, Some(opener)));
+
+                        assert_eq!(frame(None, false, vec![]).0.0, SpDropdownOutcome::Open);
+                        for _ in selected..restore {
+                            assert_eq!(
+                                frame(Some(Dir::Down), false, vec![]).0.0,
+                                SpDropdownOutcome::Open,
+                            );
+                        }
+                        assert_eq!(frame(None, false, vec![]).0.0, SpDropdownOutcome::Open);
+                        assert_eq!(
+                            frame(None, true, vec![]).0,
+                            (SpDropdownOutcome::Selected(restore), Some(opener)),
+                        );
+                    }
+                }
+            });
         }
     }
 
