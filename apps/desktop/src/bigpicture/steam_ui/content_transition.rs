@@ -636,6 +636,16 @@ fn transformable(s: &Shape) -> bool {
     }
 }
 
+// Both axes need a usable destination span. UVs are allowed to flip, extend
+// outside [0,1] (e.g. clamped fade ramps), or sample a constant coordinate.
+// Just keep the finite mapping and original texture identifier unchanged.
+fn brush_mapping_is_valid(rect: Rect, uv: Rect) -> bool {
+    rect.is_finite()
+        && rect.is_positive()
+        && rect.size().is_finite()
+        && uv.is_finite()
+        && uv.size().is_finite()
+}
 fn replayable(ctx: &Context, shapes: &[ClippedShape]) -> bool {
     let manager = ctx.tex_manager();
     let textures = manager.read();
@@ -646,7 +656,9 @@ fn replayable(ctx: &Context, shapes: &[ClippedShape]) -> bool {
             Shape::Vec(v) => v.iter().all(|s| shape_live(s, live)),
             Shape::Mesh(m) => live(m.texture_id),
             Shape::Text(_) => live(TextureId::Managed(0)),
-            Shape::Rect(r) if r.brush.is_some() => false,
+            Shape::Rect(r) => r.brush.as_ref().is_none_or(|brush| {
+                brush_mapping_is_valid(r.rect, brush.uv) && live(brush.fill_texture_id)
+            }),
             _ => true,
         }
     }
@@ -734,6 +746,157 @@ mod tests {
         });
         assert!(!first);
         (active, blocked, ink)
+    }
+
+    #[test]
+    fn m32p_mt14_live_managed_brush_replays_and_retired_brush_snaps() {
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let clip = view.shrink(20.0);
+        let card = Rect::from_min_size(egui::pos2(390.0, 200.0), vec2(106.0, 146.0));
+        let uv = Rect::from_min_max(egui::pos2(0.1, 0.0), egui::pos2(0.9, 1.0));
+        let options = egui::TextureOptions::NEAREST;
+        for ppp in [1.0, 1.42, 1.5] {
+            for hz in [60.0, 120.0] {
+                let dt = 1.0 / hz;
+                let ctx = Context::default();
+                let mut textures = FrameTextures::default();
+                let key = Id::new("mt14-live-cover");
+                let scope = Some(Id::new("synthetic-library-visit"));
+                let image = egui::ColorImage::new([2, 2], vec![
+                    egui::Color32::RED, egui::Color32::BLUE,
+                    egui::Color32::GREEN, egui::Color32::WHITE,
+                ]);
+                let mut handle = Some(ctx.load_texture("synthetic-cropped-cover", image.clone(), options));
+                let id = handle.as_ref().unwrap().id();
+                let mut frame = |time, current, switch, draw_cover, watch: Option<(f32, f32)>, events| {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(view), time: Some(time), events, ..Default::default()
+                    };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                        .native_pixels_per_point = Some(ppp);
+                    let mut first = true;
+                    let mut output = ctx.run_ui(input, |ui| {
+                        if !std::mem::take(&mut first) { return; }
+                        ui.set_clip_rect(clip);
+                        let (motion, _) = BodyPaint::begin(
+                            ui, key, scope, None, view, view, time, current, switch,
+                            pointer_or_key(&ctx),
+                        );
+                        if draw_cover {
+                            egui::Image::from_texture(egui::load::SizedTexture::new(id, vec2(2.0, 2.0)))
+                                .uv(uv).paint_at(ui, card);
+                        } else {
+                            ui.painter().rect_filled(card, 0.0, egui::Color32::YELLOW);
+                        }
+                        if let Some(motion) = motion {
+                            motion.finish(ui, false);
+                        }
+                    });
+                    textures.with_frame(&mut output, |frame, out| {
+                        let mut rects = out.shapes.iter().filter_map(|c| match &c.shape {
+                            Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id) => {
+                                Some((r, c.clip_rect))
+                            }
+                            _ => None,
+                        });
+                        let primitives = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                        let mut meshes = primitives.iter().filter_map(|p| match &p.primitive {
+                            egui::epaint::Primitive::Mesh(m) if m.texture_id == id => Some((m, p.clip_rect)),
+                            _ => None,
+                        });
+                        if let Some((offset, alpha)) = watch {
+                            let (rect, painted_clip) = rects.next().expect("real retained cover brush");
+                            let expected_color = egui::Color32::WHITE.gamma_multiply(alpha);
+                            assert!((rect.rect.left() - (card.left() + view.width() * offset)).abs() < 0.02);
+                            assert_eq!(rect.fill, expected_color);
+                            assert_eq!(rect.brush.as_ref().unwrap().uv, uv);
+                            assert!(clip.contains_rect(painted_clip));
+                            let (mesh, mesh_clip) = meshes.next().expect("cover reached tessellated output");
+                            assert_eq!(mesh_clip, painted_clip);
+                            assert!(mesh.vertices.iter().any(|v| v.color == expected_color));
+                            assert!(mesh.vertices.iter().all(|v| v.uv.is_finite()));
+                            assert_eq!(frame.image(id), Some(&image));
+                            assert_eq!(frame.options(id), Some(options));
+                        } else {
+                            assert!(out.shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r)
+                                if r.brush.is_none() && r.rect == card && r.fill == egui::Color32::YELLOW
+                            )), "retired brush must leave the unchanged live body");
+                        }
+                        assert!(rects.next().is_none());
+                        assert!(meshes.next().is_none());
+                    });
+                };
+                frame(1.0, 0, Some((1, 1.0)), true, Some((0.0, 1.0)), vec![]);
+                let Phase::Exit(off, alpha) = phase(dt, 1.0) else { panic!("exit sample") };
+                frame(1.0 + dt, 1, None, false, Some((off, alpha)), vec![]);
+                let Phase::Exit(off, alpha) = phase(2.0 * dt, 1.0) else { panic!("reverse sample") };
+                frame(1.0 + 2.0 * dt, 1, Some((0, -1.0)), false, Some((off, alpha)), vec![]);
+                frame(1.5, 0, None, true, Some((0.0, 1.0)), vec![]);
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+
+                frame(2.0, 0, Some((1, 1.0)), true, Some((0.0, 1.0)), vec![]);
+                drop(handle.take()); // Manager and renderer must both retire the old id.
+                frame(2.0 + dt, 1, None, false, None, vec![]);
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+
+                // New navigation still starts normally after a stale source.
+                frame(2.0 + 2.0 * dt, 1, Some((0, -1.0)), false, None, vec![]);
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_some()));
+                // The real key edge interrupts motion rather than being consumed.
+                let back = egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                };
+                frame(2.0 + 3.0 * dt, 0, None, false, None, vec![back]);
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+                assert!(textures.image(id).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m33i_tab_brush_mapping_keeps_cropped_flipped_and_clamped_uv() {
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(30.0, 40.0));
+        let uv = |a, b, c, d| Rect::from_min_max(egui::pos2(a, b), egui::pos2(c, d));
+        assert!(brush_mapping_is_valid(rect, uv(0.1, 0.0, 0.9, 1.0)));
+        assert!(brush_mapping_is_valid(rect, uv(0.0, 2.0, 1.0, 0.0)));
+        assert!(brush_mapping_is_valid(rect, uv(0.5, 0.5, 0.5, 0.5)));
+        assert!(!brush_mapping_is_valid(rect, uv(f32::NAN, 0.0, 1.0, 1.0)));
+        assert!(!brush_mapping_is_valid(rect, uv(-f32::MAX, 0.0, f32::MAX, 1.0)));
+        assert!(!brush_mapping_is_valid(uv(1.0, 0.0, 1.0, 1.0), rect));
+        assert!(!brush_mapping_is_valid(uv(-f32::MAX, 0.0, f32::MAX, 1.0), rect));
+        assert!(!brush_mapping_is_valid(uv(f32::NEG_INFINITY, 0.0, 1.0, 1.0), rect));
+    }
+
+    #[test]
+    fn m33i_tab_brush_nested_replay_requires_live_managed_and_finite_mapping() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let handle = ctx.load_texture(
+            "synthetic-brush-map", egui::ColorImage::filled([2, 2], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(30.0, 40.0));
+        let uv = Rect::from_min_max(egui::pos2(0.0, 2.0), egui::pos2(1.0, 0.0));
+        let nested = |id, uv| [ClippedShape {
+            clip_rect: rect,
+            shape: Shape::Vec(vec![Shape::Vec(vec![
+                egui::epaint::RectShape::filled(rect, 0.0, egui::Color32::WHITE)
+                    .with_texture(id, uv).into(),
+            ])]),
+        }];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
+        assert!(replayable(&ctx, &nested(id, uv)), "flipped clamp UV is valid");
+        assert!(!replayable(&ctx, &nested(TextureId::User(42), uv)));
+        let invalid = Rect::from_min_max(egui::pos2(f32::NAN, 0.0), egui::pos2(1.0, 1.0));
+        assert!(!replayable(&ctx, &nested(id, invalid)));
+        drop(handle);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
+        assert!(!replayable(&ctx, &nested(id, uv)));
+        assert!(textures.image(id).is_none());
     }
 
     fn assert_sampled_ink(

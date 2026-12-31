@@ -15356,6 +15356,112 @@ mod tests {
         }
     }
 
+    // Bridge the existing offline Library card fixture into the production
+    // snapshot handoff. The same egui Context and renderer own every frame.
+    #[test]
+    fn m33i_library_loaded_cover_survives_tab_exit_until_retired() {
+        for (lang, title) in [
+            (i18n::Lang::English, "Offline synthetic Library title"),
+            (i18n::Lang::SimplifiedChinese, "离线合成库卡片标题"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for dpr in [1.0, 1.42, 1.5] {
+                    for hz in [60.0, 120.0] {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let theme = Theme::default();
+                        let mut model = sample_model(LibraryTab::Installed);
+                        model.games.truncate(1);
+                        model.games[0].title = title.into();
+                        let (handle, _) = install_fixture_covers(&ctx, &[
+                            (model.games[0].app_id, FixtureArt::Ready, FixtureArt::Missing),
+                        ]);
+                        let cover = handle.id();
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                        let screen = Rect::from_min_size(pos2(13.25, 27.5), vec2(1280.0, 720.0));
+                        let scale = bp.compute_scale(&ctx, screen, 1.0);
+                        let view = screen.shrink2(vec2(0.0, chrome::header_height(screen, scale)));
+                        let body = Rect::from_min_max(
+                            pos2(view.left(), view.bottom() - gallery_body_height(view, scale)), view.max,
+                        );
+                        let metrics = shelf_metrics(view, scale);
+                        let scope = Some(Id::new("synthetic-native-library"));
+                        let key = Id::new("m33i-native-card-tab-motion");
+                        let mut source_rect = None;
+                        let mut source_uv = None;
+                        let mut handle = Some(handle);
+                        for (tick, draw_cover, retire) in [(-2, true, false), (-1, true, false), (0, true, false), (1, false, false), (2, false, true)] {
+                            if retire { drop(handle.take()); }
+                            let time = 1.0 + f64::from(tick) / hz;
+                            let mut input = egui::RawInput {
+                                screen_rect: Some(screen), time: Some(time), ..Default::default()
+                            };
+                            input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                                .native_pixels_per_point = Some(dpr);
+                            let mut first = true;
+                            let mut output = ctx.run_ui(input, |ui| {
+                                if !std::mem::take(&mut first) { return; }
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                                child.set_clip_rect(body);
+                                let tab = u32::from(!draw_cover);
+                                let (motion, _) = BodyPaint::begin(
+                                    &child, key, scope, None, view, body, time, tab,
+                                    (tick == 0).then_some((1, 1.0)), false,
+                                );
+                                if draw_cover {
+                                    bp.focus.current = Some(model.games[0].focus_id);
+                                    bp.focus.begin(&child, None, false);
+                                    let input = base_draw_input(view, &theme);
+                                    draw_capsule_grid(
+                                        &mut bp, &child, view.left() + metrics.gutter,
+                                        body.top() + 0.02 * metrics.card_h, view.width() - 2.0 * metrics.gutter,
+                                        body, &input, &metrics, &model, scale,
+                                    );
+                                } else {
+                                    child.painter().rect_filled(body.shrink(10.0), 0.0, Color32::YELLOW);
+                                }
+                                if let Some(motion) = motion { motion.finish(&child, false); }
+                            });
+                            textures.with_frame(&mut output, |frame, out| {
+                                let art = out.shapes.iter().find_map(|c| match &c.shape {
+                                    Shape::Rect(r) => r.brush.as_ref()
+                                        .filter(|b| b.fill_texture_id == cover)
+                                        .map(|b| (r, b.uv, c.clip_rect)),
+                                    _ => None,
+                                });
+                                let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                                let cover_meshes = meshes.iter().filter(|p| matches!(&p.primitive,
+                                    egui::epaint::Primitive::Mesh(m) if m.texture_id == cover));
+                                if tick <= 0 {
+                                    let (r, uv, _) = art.expect("actual capsule grid emitted a loaded Rect brush");
+                                    source_rect = Some(r.rect);
+                                    source_uv = Some(uv);
+                                    assert!(cover_meshes.count() > 0);
+                                } else if !retire {
+                                    let (r, uv, clip) = art.expect("loaded native capsule was retained");
+                                    assert!(r.rect.left() < source_rect.unwrap().left());
+                                    assert_eq!(uv, source_uv.unwrap());
+                                    // Recorded destination clip never grows into the tab chrome.
+                                    assert!(body.contains_rect(clip));
+                                    assert!(r.fill.a() > 0 && r.fill.a() < 255);
+                                    assert!(cover_meshes.count() > 0);
+                                    assert!(frame.image(cover).is_some());
+                                } else {
+                                    assert!(art.is_none());
+                                    assert_eq!(cover_meshes.count(), 0);
+                                    assert!(out.shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r)
+                                        if r.fill == Color32::YELLOW && r.rect == body.shrink(10.0))));
+                                }
+                            });
+                        }
+                        assert!(textures.image(cover).is_none());
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn dock_first_focus_rim_matches_the_actual_textured_cover_not_its_date_hit_box() {
         let theme = Theme::default();
