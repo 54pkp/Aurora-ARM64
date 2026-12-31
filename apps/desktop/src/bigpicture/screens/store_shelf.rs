@@ -370,32 +370,43 @@ impl ShelfGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ButtonBounds {
+    slot: Rect,
+    // Stable face before transient hover/press effects. Keep the layout
+    // padding out of Steam route admission, not out of spacing.
+    face: Rect,
+}
+
+fn steam_button_face(slot: Rect, s: f32) -> Rect {
+    let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
+    Rect::from_center_size(slot.center(), vec2(slot.width(), h))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clamped_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
-    at: egui::Pos2, icon: Option<&str>, label: &str, kind: Kind, max_width: f32) -> (Rect, Hit)
+    at: egui::Pos2, icon: Option<&str>, label: &str, kind: Kind, max_width: f32) -> (ButtonBounds, Hit)
 {
     let wdt = paint::pill_width(ui, icon.is_some(), label, s).min(max_width.max(1.0));
+    let slot = Rect::from_min_size(at, vec2(wdt, 72.0 * s));
     if is_steam_skin(ui.ctx()) {
         use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
-        let slot_h = 72.0 * s;
-        let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot_h);
-        let r = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(wdt, h));
+        let face = steam_button_face(slot, s);
         let sp_kind = match kind {
             Kind::Play => SpButtonKind::PlayGreen,
             Kind::Primary => SpButtonKind::InstallBlue,
             Kind::Danger => SpButtonKind::Danger,
             Kind::Secondary | Kind::Muted => SpButtonKind::Neutral,
         };
-        let hit = sp_button(ui, &mut bp.focus, id, r, ui.clip_rect(), icon, label, sp_kind, None, s);
-        return (Rect::from_min_size(at, vec2(wdt, slot_h)), hit);
+        let hit = sp_button(ui, &mut bp.focus, id, face, ui.clip_rect(), icon, label, sp_kind, None, s);
+        return (ButtonBounds { slot, face }, hit);
     }
-    let slot = Rect::from_min_size(at, vec2(wdt, 72.0 * s));
     let hit = bp.focus.item(ui, id, slot, ui.clip_rect(), Place::Page);
     let shown = paint::pill(ui, theme, slot, icon, label, kind, &hit, s, None);
     if hit.focused {
         bp.focus.ring_around(shown, shown.height() / 2.0);
     }
-    (slot, hit)
+    (ButtonBounds { slot, face: slot }, hit)
 }
 
 fn shelf_text_scale(bp: &mut BigPicture, s: f32) -> f32 {
@@ -407,10 +418,10 @@ pub(super) fn opener(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,y:&mut f32,
     let key=Id::unique(("bp-store-shelf-see-all",kind,scope));
     let left=f.view.left()+f.pad;
     let right=f.view.right()-f.pad;
-    let (rect,hit)=clamped_button(bp,ui,&f.t,f.s,key,pos2(left,*y),
+    let (bounds,hit)=clamped_button(bp,ui,&f.t,f.s,key,pos2(left,*y),
         Some(icons::CARET_RIGHT),t!("See all"),Kind::Secondary,(right-left).max(1.0));
-    *y=rect.bottom()+16.0*f.s;
-    if !visible_hit(&hit,rect,ui,f) || bp.page()!=Page::Tab(Tab::Store) || !bp.active
+    *y=bounds.slot.bottom()+16.0*f.s;
+    if !visible_hit(&hit,bounds.face,ui,f) || bp.page()!=Page::Tab(Tab::Store) || !bp.active
         || bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some() || bp.pin_modal_open()
         || bp.is_lock_screen_active() || f.app.demo || f.app.exiting || !f.app.state.online()
         || !ui.is_enabled() || ui.ctx().will_discard() || ui.ctx().current_pass_index()!=0
@@ -451,7 +462,7 @@ fn control_id(stamp: &NativeShelfStamp, key: &str) -> Id {
 // participates in focus navigation and emits a confirmation on pointer up.
 #[allow(clippy::too_many_arguments)]
 fn navigation_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
-    at: egui::Pos2, label: &str, selected: bool, enabled: bool, max_width: f32) -> (Rect, Option<Hit>)
+    at: egui::Pos2, label: &str, selected: bool, enabled: bool, max_width: f32) -> (ButtonBounds, Option<Hit>)
 {
     let max_w = max_width.max(1.0);
     if enabled {
@@ -460,35 +471,59 @@ fn navigation_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id
         return (r, Some(hit));
     }
     let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, false, label, s).min(max_w), 72.0*s));
-    if is_steam_skin(ui.ctx()) {
+    let face = if is_steam_skin(ui.ctx()) {
         use crate::bigpicture::steam_skin::{SpMetrics, SpPalette, SpTypography};
-        let height = (50.0*s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
-        let face = Rect::from_center_size(slot.center(), vec2(slot.width(), height));
+        let face = steam_button_face(slot, s);
         let radius = paint::radius(SpMetrics::RADIUS_SM * s);
         let p = ui.painter();
         p.rect_filled(face, radius, SpPalette::GREYNEUTRAL_5);
         p.rect_stroke(face, radius, egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
         paint::line(p, face.center(), Align2::CENTER_CENTER, label, w::font_bold(SpTypography::FIELD_LABEL * s),
             SpPalette::GREYNEUTRAL_10, (face.width() - 20.0*s).max(1.0));
+        face
     } else {
         let inert = Hit { focused: false, activated: false, glow: 0.0, response: None };
         paint::pill(ui, theme, slot, None, label, Kind::Muted, &inert, s, None);
-    }
-    (slot, None)
+        slot
+    };
+    (ButtonBounds { slot, face }, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn control(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,
-    x:&mut f32,y:&mut f32,key:&str,label:&str,selected:bool,enabled:bool)->bool {
+fn draw_control(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,
+    x:&mut f32,y:&mut f32,key:&str,label:&str,selected:bool,enabled:bool)->(ButtonBounds,Option<Hit>) {
     let left=f.view.left()+f.pad;
     let right=f.view.right()-f.pad;
     let max_w=(right-left).max(1.0);
     let predicted=paint::pill_width(ui,false,label,f.s).min(max_w);
     if *x>left && *x+predicted>right { *x=left;*y+=76.0*f.s; }
-    let (rect,hit)=navigation_button(bp,ui,&f.t,f.s,control_id(&snap.stamp,key),
+    let (bounds,hit)=navigation_button(bp,ui,&f.t,f.s,control_id(&snap.stamp,key),
         pos2(*x,*y),label,selected,enabled,max_w);
-    *x=rect.right()+16.0*f.s;
-    hit.is_some_and(|hit|visible_hit(&hit,rect,ui,f))
+    *x=bounds.slot.right()+16.0*f.s;
+    (bounds,hit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,
+    x:&mut f32,y:&mut f32,key:&str,label:&str,selected:bool,enabled:bool)->bool {
+    let (bounds,hit)=draw_control(bp,ui,f,snap,x,y,key,label,selected,enabled);
+    hit.is_some_and(|hit|visible_hit(&hit,bounds.slot,ui,f))
+}
+
+fn pager(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,x:&mut f32,y:&mut f32)
+    -> Option<NativeShelfAction>
+{
+    let mut action = None;
+    for (key,label,enabled,route) in [
+        ("previous",t!("Previous"),snap.previous,NativeShelfAction::Previous),
+        ("next",t!("Next"),snap.next,NativeShelfAction::Next),
+    ] {
+        let (bounds,hit)=draw_control(bp,ui,f,snap,x,y,key,label,false,enabled);
+        if hit.is_some_and(|hit|visible_hit(&hit,bounds.face,ui,f)) {
+            action=Some(route);
+        }
+    }
+    action
 }
 
 fn applied(bp:&mut BigPicture,f:&mut Frame,ui:&Ui,kind:NativeShelf,visit:u64,
@@ -571,12 +606,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
             w::font(18.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+12.0*s;
     }
     x=left;
-    if control(bp,ui,f,&snap,&mut x,&mut y,"previous",t!("Previous"),false,snap.previous) {
-        action=Some(NativeShelfAction::Previous);
-    }
-    if control(bp,ui,f,&snap,&mut x,&mut y,"next",t!("Next"),false,snap.next) {
-        action=Some(NativeShelfAction::Next);
-    }
+    action=pager(bp,ui,f,&snap,&mut x,&mut y).or(action);
     y+=76.0*s;
     let label=t!("Page {page}",page=snap.page.saturating_add(1));
     y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(18.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+14.0*s;
@@ -727,11 +757,12 @@ mod family_store_nav_tests {
             bp.focus.current = Some(old);
             bp.focus.begin(ui, None, true);
             let (slot, hit) = navigation_button(&mut bp, ui, &t, 1.0, old, pos2(8.0,8.0), "Previous", false, false, 600.0);
+            let slot = slot.slot;
             assert!(slot.is_positive() && hit.is_none());
             assert!(bp.focus.controller_press_on(old));
             bp.focus.take_press();
             let (next, hit) = navigation_button(&mut bp, ui, &t, 1.0, live, pos2(slot.right()+8.0,8.0), "Next", false, true, 600.0);
-            assert!(next.is_positive() && hit.is_some());
+            assert!(next.slot.is_positive() && hit.is_some());
             bp.focus.end_drawer_entry(&[old, live], Id::new("fixture rail"));
             assert_eq!(bp.focus.current, Some(live));
         });
@@ -768,6 +799,7 @@ mod family_store_nav_tests {
                         bp.focus.current = Some(id);
                         bp.focus.begin(ui, None, true);
                         let (rect, hit) = navigation_button(&mut bp, ui, &t, s, id, pos2(pad, 20.0), label, false, true, max_w);
+                        let rect = rect.slot;
                         let hit = hit.expect("enabled shelf control must register hit");
                         assert!(rect.is_positive() && rect.width() <= max_w + 0.01);
                         assert!(clip.contains_rect(rect), "clamped control {tag} ({width}px @ {s}x) must stay in clip");
@@ -776,6 +808,7 @@ mod family_store_nav_tests {
                         assert!(!contained_hit(&hit, rect, occluded), "whole-control occlusion fence must remain intact");
 
                         let (dis_rect, dis_hit) = navigation_button(&mut bp, ui, &t, s, disabled_id, pos2(pad, rect.bottom() + 12.0), label, false, false, max_w);
+                        let dis_rect = dis_rect.slot;
                         assert!(dis_rect.is_positive() && dis_rect.width() <= max_w + 0.01 && clip.contains_rect(dis_rect));
                         assert!(dis_hit.is_none());
                     });
@@ -786,6 +819,7 @@ mod family_store_nav_tests {
                         bp.focus.current = Some(opener_id);
                         bp.focus.begin(ui, None, true);
                         let (open_rect, open_hit) = clamped_button(&mut bp, ui, &t, s, opener_id, pos2(pad, 20.0), Some(icons::CARET_RIGHT), label, Kind::Secondary, max_w);
+                        let open_rect = open_rect.slot;
                         assert!(open_rect.is_positive() && open_rect.width() <= max_w + 0.01 && clip.contains_rect(open_rect));
                         assert!(contained_hit(&open_hit, open_rect, clip), "clean A on clamped See all ({tag}) must activate");
                         let occluded = Rect::from_min_max(clip.min, pos2(clip.max.x, open_rect.center().y));
@@ -814,6 +848,7 @@ mod family_store_nav_tests {
                 ui.set_clip_rect(narrow);
                 bp.focus.begin(ui, None, false);
                 let (rect, hit) = navigation_button(&mut bp, ui, &t, 2.0, ptr_id, pos2(pad, 20.0), "Повторить попытку", false, true, max_w);
+                let rect = rect.slot;
                 assert!(narrow.contains_rect(rect));
                 let hit = hit.expect("enabled pointer target");
                 assert_eq!(contained_hit(&hit, rect, narrow), expect_activate);
@@ -1087,6 +1122,237 @@ mod tests {
             });
             textures.finish(&mut out);
         }
+    }
+
+    #[test]
+    fn w53_native_shelf_pager_uses_painted_face_at_scroll_edge() {
+        // Reuse the headless app isolation pattern: the real page and Store
+        // run, but the client is demo-only and all replies are seeded in memory.
+        const CHILD: &str = "AURORA_W53_NATIVE_PAGER_CHILD";
+        const DONE: &str = "W53_NATIVE_PAGER_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_native_shelf_pager_uses_painted_face_at_scroll_edge");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        );
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        app.registry = extensions::Registry::default();
+        app.registry.register(crate::builtin::store::Store::new(rt.handle().clone(), ctx.clone()));
+        // The native page deliberately rejects the demo marker. Keep the demo
+        // client transport and give only the Store scope synthetic identity.
+        app.demo = false;
+        app.state = client::State::default();
+        app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic pager".into() });
+        app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+        app.state.apply(&client::Event::Link(client::Link::Online));
+        app.state.country = "US".into();
+        app.state.apply(&client::Event::Wallet { balance: 0, currency: 1, pending: 0 });
+
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 1000.0));
+        let kind = NativeShelf::Specials;
+        let mut tick = 0u32;
+        let mut frame = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+            scope: Option<&NativeShelfScope>, visit, s, top, bottom, focus: Id,
+            press, events: Vec<Event>| {
+            tick += 1;
+            let now = 1.0 + f64::from(tick) * 0.1;
+            let clip = Rect::from_min_max(screen.min, pos2(166.0, bottom));
+            let mut actions = Vec::new();
+            let mut focus_rect = None;
+            let mut unused_press = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(clip);
+                bp.focus.current = Some(focus);
+                bp.focus.begin(ui, None, press);
+                let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                    s, view: clip, pad: 8.0 * s, now, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                if let Some(scope) = scope {
+                    let mut slot_y = top;
+                    opener(bp, ui, &mut f, &mut slot_y, kind, scope);
+                } else {
+                    page(bp, ui, &mut f, top, kind, visit);
+                }
+                focus_rect = bp.focus.focused().map(|(rect, _)| rect);
+                unused_press = bp.focus.controller_press_on(focus);
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty(), "no client action leaves the isolated harness");
+            let painted = focus_rect.is_some_and(|face| out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.rect.min.distance(face.min) < 0.02 && r.rect.max.distance(face.max) < 0.02)
+                    && shape.clip_rect == clip
+            }));
+            (focus_rect, painted, unused_press)
+        };
+        let cursor = |app: &mut crate::app::SteamApp| {
+            with_store(app, &mut Vec::new(), |store, _| store.fixture_native_shelf_cursor_state())
+                .flatten().unwrap()
+        };
+        let seed = |app: &mut crate::app::SteamApp, visit, next| {
+            with_store(app, &mut Vec::new(), |store, cx|
+                store.fixture_seed_native_shelf_cursor(cx, kind, visit, next))
+                .flatten().unwrap()
+        };
+        let touch = |id, point, down| {
+            let mut events = vec![Event::Touch { device_id: egui::TouchDeviceId(9),
+                id: egui::TouchId(id), phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                pos: point, force: None }];
+            if down { events.push(Event::PointerMoved(point)); }
+            events.push(Event::PointerButton { pos: point, button: PointerButton::Primary,
+                pressed: down, modifiers: Modifiers::NONE });
+            events
+        };
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::English] {
+            i18n::set_language(lang); // This test is alone in the child process.
+            for (pct, s) in [(142, 1.42_f32), (150, 1.50_f32)] {
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.settings.set_accessibility_for_test(crate::bigpicture::system::accessibility::AccessibilityConfig {
+                    ui_text_scale_pct: pct, ..Default::default()
+                });
+                bp.switch_tab(Tab::Store, 0.0, true);
+                let scope = with_store(&mut app, &mut Vec::new(), |store, cx| store.native_shelf_scope(cx))
+                    .flatten().unwrap();
+                let opener_id = Id::unique(("bp-store-shelf-see-all", kind, &scope));
+                let visit = bp.page_focus_epoch.wrapping_add(1);
+                // Cut only the opener's allocation padding, then enter via its
+                // real controller route, not by pushing a Page in the test.
+                let top = 16.0;
+                let opener_clip = top + 66.0 * s;
+                frame(&mut app, &mut bp, Some(&scope), visit, s, top, opener_clip, opener_id,
+                    false, vec![Event::PointerGone]);
+                frame(&mut app, &mut bp, Some(&scope), visit, s, top, opener_clip, opener_id,
+                    true, vec![]);
+                assert_eq!(bp.page(), Page::StoreShelf(kind, visit));
+
+                let first = seed(&mut app, visit, Some(48));
+                assert_eq!(with_store(&mut app, &mut Vec::new(), |store, cx|
+                    store.native_shelf_action(cx, &first, NativeShelfAction::Next)), Some(true));
+                let second = seed(&mut app, visit, Some(113));
+                let next = control_id(&second, "next");
+                let prev = control_id(&second, "previous");
+                let stable = cursor(&mut app);
+                assert_eq!((stable.0, stable.1), (1, 48));
+
+                frame(&mut app, &mut bp, None, visit, s, top, 970.0, prev, false, vec![]);
+                let (prev_rect, prev_painted, _) =
+                    frame(&mut app, &mut bp, None, visit, s, top, 970.0, prev, false, vec![]);
+                let (next_rect, next_painted, _) =
+                    frame(&mut app, &mut bp, None, visit, s, top, 970.0, next, false, vec![]);
+                let prev_face = prev_rect.unwrap();
+                let next_face = next_rect.unwrap();
+                assert!(prev_painted && next_painted, "native painter and focus must agree");
+                assert!((next_face.height() - 50.0 * s).abs() < 0.02);
+                assert!((next_face.top() - prev_face.top() - 76.0 * s).abs() < 0.02,
+                    "{lang:?} at {pct}% must wrap without changing row stride");
+                assert!((next_face.left() - prev_face.left()).abs() < 0.02);
+                let point = next_face.center();
+                let cropped = next_face.bottom() - 3.0 * s;
+                let padding_only = next_face.bottom() + 4.0 * s;
+                assert!(next_face.bottom() < padding_only && padding_only < next_face.bottom() + 11.0 * s);
+                // Focus stays on the cropped face, but neither A nor a fresh
+                // touch in its still-visible center may spend the cursor.
+                frame(&mut app, &mut bp, None, visit, s, top, cropped, next, false, vec![]);
+                let (focused, painted, _) = frame(&mut app, &mut bp, None, visit, s,
+                    top, cropped, next, true, vec![]);
+                assert_eq!(focused, Some(next_face));
+                assert!(painted && bp.focus.current == Some(next));
+                for down in [true, false] {
+                    frame(&mut app, &mut bp, None, visit, s, top, cropped, next, false,
+                        touch(1, point, down));
+                }
+                assert_eq!(cursor(&mut app), stable);
+
+                // Keep the face visible across a small scroll, but retire the
+                // contact that began against the prior geometry.
+                frame(&mut app, &mut bp, None, visit, s, top, padding_only, next, false, vec![]);
+                frame(&mut app, &mut bp, None, visit, s, top, padding_only, next, false,
+                    touch(2, point, true));
+                let scrolled = top - 4.0 * s;
+                frame(&mut app, &mut bp, None, visit, s, scrolled, padding_only, next, false,
+                    touch(2, point, false));
+                assert_eq!(cursor(&mut app), stable);
+
+                frame(&mut app, &mut bp, None, visit, s, scrolled, padding_only, next, false, vec![]);
+                frame(&mut app, &mut bp, None, visit, s, scrolled, padding_only, next, false,
+                    touch(3, point, true));
+                let refreshed = seed(&mut app, visit, Some(113));
+                let refreshed_next = control_id(&refreshed, "next");
+                let new_request = cursor(&mut app);
+                assert_ne!(next, refreshed_next);
+                assert_eq!(with_store(&mut app, &mut Vec::new(), |store, cx|
+                    store.native_shelf_action(cx, &second, NativeShelfAction::Next)), Some(false));
+                assert_eq!((new_request.0, new_request.1, new_request.3),
+                    (stable.0, stable.1, stable.3 + 1));
+                frame(&mut app, &mut bp, None, visit, s, scrolled, padding_only, refreshed_next,
+                    false, touch(3, point, false));
+                assert_eq!(cursor(&mut app), new_request);
+
+                frame(&mut app, &mut bp, None, visit, s, top, padding_only, refreshed_next,
+                    false, vec![]);
+                frame(&mut app, &mut bp, None, visit, s, top, padding_only, refreshed_next,
+                    true, vec![]);
+                assert_eq!(cursor(&mut app), (2, 113, 0, new_request.3));
+                assert_eq!(bp.focus.current, None);
+
+                let last = seed(&mut app, visit, None);
+                let no_next = control_id(&last, "next");
+                let last_prev = control_id(&last, "previous");
+                let end = cursor(&mut app);
+                assert_eq!(end, (2, 113, new_request.3 + 1, new_request.3 + 1));
+                // End the transition's focus reveal against a real control
+                // before testing what the absent control does with A.
+                frame(&mut app, &mut bp, None, visit, s, top, 970.0, last_prev, false, vec![]);
+                let (focused, _, unclaimed) =
+                    frame(&mut app, &mut bp, None, visit, s, top, 970.0, no_next, true, vec![]);
+                assert!(focused.is_none() && unclaimed, "last-page Next is not a focus target");
+                for down in [true, false] {
+                    frame(&mut app, &mut bp, None, visit, s, top, 970.0, no_next, false,
+                        touch(4, point, down));
+                }
+                assert_eq!(with_store(&mut app, &mut Vec::new(), |store, cx|
+                    store.native_shelf_action(cx, &last, NativeShelfAction::Next)), Some(false));
+                assert_eq!(cursor(&mut app), end);
+
+                let (_, painted, _) = frame(&mut app, &mut bp, None, visit, s, top,
+                    prev_face.bottom() + 4.0 * s, last_prev, false, vec![]);
+                assert!(painted);
+                for down in [true, false] {
+                    frame(&mut app, &mut bp, None, visit, s, top, prev_face.bottom() + 4.0 * s,
+                        last_prev, false, touch(5, prev_face.center(), down));
+                }
+                assert_eq!(cursor(&mut app), (1, 48, 0, end.3),
+                    "a fresh touch with only padding hidden returns to the proven previous cursor");
+                assert_eq!(bp.focus.current, None);
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]
