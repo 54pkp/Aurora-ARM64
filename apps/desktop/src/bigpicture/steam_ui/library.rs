@@ -4379,6 +4379,60 @@ fn library_grid_focus_scope(input: &LibraryDrawInput<'_>, model: &LibraryModel) 
         .then_some(LibraryGridFocusScope { parent, login: state.launch_epoch })
 }
 
+// A bounded, presentation-only witness for the previous exact direction
+// source. No old catalog, card action, user preference or contact is retained.
+#[derive(Clone, Copy, Debug)]
+struct LibraryGridReflowGeometry {
+    frame: u64,
+    viewport: egui::ViewportId,
+    metrics: LibraryGridMetrics,
+    left: f32,
+    clip: Rect,
+}
+
+impl LibraryGridReflowGeometry {
+    fn changed_from(self, old: Self) -> bool {
+        let changed = |a: f32, b: f32| a.is_finite() && b.is_finite() && (a - b).abs() > 0.5;
+        // Vertical scroller position is deliberately NOT in this witness.
+        // Actual packing columns, card footprint and body aperture are.
+        self.viewport == old.viewport && self.frame.checked_sub(1) == Some(old.frame)
+            && (self.metrics.cols != old.metrics.cols
+                || changed(self.metrics.card_w, old.metrics.card_w)
+                || changed(self.metrics.card_h, old.metrics.card_h)
+                || changed(self.metrics.gap, old.metrics.gap)
+                || changed(self.metrics.row_gap, old.metrics.row_gap)
+                || changed(self.left, old.left)
+                || self.clip.min.distance(old.clip.min) > 0.5
+                || self.clip.max.distance(old.clip.max) > 0.5)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LibraryGridReflowWitness {
+    geometry: LibraryGridReflowGeometry,
+    source: Id,
+    source_app: AppId,
+    ordinal: usize,
+}
+
+impl LibraryGridReflowWitness {
+    fn restore_source(self, geometry: LibraryGridReflowGeometry, plan: &LibraryGridPlan,
+        proposed: Option<Id>, moved: bool, pointer_owned: bool) -> Option<(Id, usize)>
+    {
+        // Focus::begin can already have selected a still-existing neighbour
+        // in the previous geometry. It is not a new contact or an action.
+        // On this one reflow boundary keep the exact old source; the next
+        // direction is resolved normally against the newly registered graph.
+        let proposed = proposed.filter(|id| *id != self.source)?;
+        if !moved || pointer_owned || !geometry.changed_from(self.geometry)
+            || plan.index_of(proposed).is_none()
+            || plan.index_of(self.source) != Some(self.ordinal)
+            || plan.app_ids.get(self.ordinal) != Some(&self.source_app)
+        { return None; }
+        Some((self.source, self.ordinal))
+    }
+}
+
 #[derive(Clone)]
 struct LibraryGridFocusObservation {
     scope: Option<LibraryGridFocusScope>,
@@ -4388,6 +4442,7 @@ struct LibraryGridFocusObservation {
     // The last presented tile and its actual body clip, not the outer page
     // viewport. A resize can clip the same row without changing its ordinal.
     geometry: Option<(Rect, Rect)>,
+    reflow: Option<LibraryGridReflowWitness>,
     anchor: Option<super::super::screens::library_search::GridAnchor<Id>>,
     revealing: Option<Id>,
     opened_detail: bool,
@@ -4489,6 +4544,7 @@ fn observe_empty_grid(
     old.scope = scope;
     old.empty = true;
     old.geometry = None;
+    old.reflow = None;
     old.opened_detail = false;
     old.revealing = None;
     old.manual_owner = None;
@@ -5129,6 +5185,41 @@ fn draw_capsule_grid(
         || (pointer_in_view && (i.smooth_scroll_delta.y != 0.0
             || i.raw.events.iter().any(|event| matches!(event,
                 egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, .. } if delta.y != 0.0)))));
+    let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let paint_clip = clip.intersect(input.view).intersect(ui.clip_rect());
+    let reflow_geometry = (interactive && scope.is_some() && bp.is_steam_skin() && bp.active
+        && !bp.in_game() && bp.page() == super::super::Page::Tab(super::super::Tab::Library)
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && model.active_tab == LibraryTab::AllGames && !shelf_recent
+        && model.current_sort() != LibrarySortMode::Recent && model.search_query.is_empty()
+        && collection.is_none() && input.returned_collection.is_none()
+        && !model.loading_library && !model.offline_library_empty
+        && paint_clip.is_positive() && paint_clip.is_finite())
+        .then(|| LibraryGridReflowGeometry {
+            frame: ui.ctx().cumulative_frame_nr(), viewport: ui.ctx().viewport_id(),
+            metrics: *metrics, left, clip: paint_clip,
+        });
+    let reflow_source = if !returning && !pointer_gesture
+        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
+    {
+        reflow_geometry.and_then(|geometry| {
+            let old = old.as_ref().filter(|old| !old.empty && !old.opened_detail
+                && old.matches(scope, model.active_tab, collection))?;
+            let witness = old.reflow?;
+            if old.focused.map(|(id, _)| id) != Some(witness.source) { return None; }
+            witness.restore_source(geometry, &plan, bp.focus.current, bp.focus.moved, bp.focus.by_pointer)
+        })
+    } else { None };
+    if let Some((source, _)) = reflow_source {
+        // Do not substitute a different card or authorize A from the old
+        // layout. Preserve wheel/stick ownership below after retiring the move.
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.redirect_direction(source);
+        bp.focus.moved = false;
+        bp.focus.by_pointer = false;
+        ui.ctx().request_repaint();
+    }
     let manual_tail = !bp.focus.moved && old.as_ref().is_some_and(|old| old.manual_owner.is_some())
         && {
             let sc = bp.scroller("page");
@@ -5136,7 +5227,6 @@ fn draw_capsule_grid(
         };
     let manual_scroll = reported_scroll || manual_tail;
     let mut focused = bp.focus.current.and_then(|id| plan.index_of(id).map(|index| (id, index)));
-    let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     // The host can still hold the original ID when an empty body has no
     // controls. Treat that case as a return too: the empty frame may have
     // reset the page scroller, even if the ID and row have not moved.
@@ -5145,7 +5235,7 @@ fn draw_capsule_grid(
     } else {
         None
     };
-    let mut replaced = resumed.is_some();
+    let mut replaced = resumed.is_some() || reflow_source.is_some();
     if let Some((id, _)) = resumed {
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
@@ -5199,7 +5289,6 @@ fn draw_capsule_grid(
 
     // A parent painter can narrow the gallery body. A partially painted tile
     // may still be navigated, but it cannot certify a complete keyboard target.
-    let paint_clip = clip.intersect(input.view).intersect(ui.clip_rect());
     let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "capsules", jump.is_some());
     // Registration pass (register visible rows + 1 neighbor row + row 0 + jump target for D-pad).
     let mut visible_cells: Vec<(usize, Rect, Hit)> = Vec::new();
@@ -5281,10 +5370,14 @@ fn draw_capsule_grid(
         let index = paint_focus_index;
         let anchor = index.and_then(|index| super::super::screens::library_search::GridAnchor::at(
             index, ids.len(), |i| ids[i]));
+        let reflow = reflow_geometry.zip(index).map(|(geometry, ordinal)| LibraryGridReflowWitness {
+            geometry, ordinal, source: ids[ordinal], source_app: plan.app_ids[ordinal],
+        });
         ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
             scope, tab: model.active_tab, collection: collection.cloned(),
             focused: paint_focus.zip(index.map(|i| tile(i).top() - top)),
             geometry: index.map(|i| (tile(i), clip.intersect(input.view))),
+            reflow,
             anchor,
             revealing: recovering.filter(|id| Some(*id) == paint_focus),
             manual_owner: manual_owner.filter(|id| Some(*id) == paint_focus),
@@ -9298,6 +9391,7 @@ mod tests {
             collection: Some(key.clone()),
             focused: Some((card, 2.0)),
             geometry: None,
+            reflow: None,
             anchor: None,
             revealing: None,
             opened_detail: false,
@@ -9369,6 +9463,183 @@ mod tests {
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 4 });
         assert_eq!(state.launch_epoch, 4);
         state
+    }
+
+    #[test]
+    fn m35g_grid_reflow_witness_rejects_stale_pointer_and_reordered_source() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 964.0));
+        let (mut model, _, _) = multirow_fixture(view);
+        let old_metrics = compute_library_grid_metrics(view, 1.5);
+        let new_metrics = compute_library_grid_metrics(view, 1.15);
+        assert_eq!((old_metrics.cols, new_metrics.cols), (6, 8));
+        let old = LibraryGridReflowGeometry { frame: 5, viewport: egui::ViewportId::ROOT,
+            metrics: old_metrics, left: old_metrics.gutter, clip: view };
+        let new = LibraryGridReflowGeometry { frame: 6, metrics: new_metrics,
+            left: new_metrics.gutter, ..old };
+        let source = model.games[0].focus_id;
+        let wrong = model.games[6].focus_id;
+        let witness = LibraryGridReflowWitness { geometry: old, source,
+            source_app: model.games[0].app_id, ordinal: 0 };
+        let build = |m: &LibraryModel| LibraryGridPlan::build(m, new_metrics.cols,
+            new_metrics.card_h + new_metrics.row_gap, None, false, None, None);
+        let plan = build(&model);
+        assert_eq!(witness.restore_source(new, &plan, Some(wrong), true, false), Some((source, 0)));
+        assert_eq!(witness.restore_source(new, &plan, Some(wrong), false, false), None);
+        assert_eq!(witness.restore_source(new, &plan, Some(wrong), true, true), None);
+        assert_eq!(witness.restore_source(new, &plan, Some(source), true, false), None);
+        assert_eq!(witness.restore_source(new, &plan, Some(Id::new("foreign row")), true, false), None);
+        assert_eq!(witness.restore_source(LibraryGridReflowGeometry { frame: 8, ..new },
+            &plan, Some(wrong), true, false), None);
+        assert_eq!(witness.restore_source(LibraryGridReflowGeometry { frame: 6, ..old },
+            &plan, Some(wrong), true, false), None);
+        model.games.swap(0, 1);
+        assert_eq!(witness.restore_source(new, &build(&model), Some(wrong), true, false), None);
+        model.games.swap(0, 1);
+        model.games[0].app_id += 1;
+        assert_eq!(witness.restore_source(new, &build(&model), Some(wrong), true, false), None);
+    }
+
+    #[test]
+    fn m35g_grid_reflow_real_capsule_frames_retire_old_direction_and_contact() {
+        use super::super::super::Tab;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.0), pos2(1920.0, 1020.0));
+        let state = w41_fixture_identity();
+        let theme = Theme::default();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (from, to) in [(0, 2), (2, 0), (1, 2), (2, 1)] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let (mut model, _, _) = multirow_fixture(view);
+                    // Two full rows plus a clipped short tail. All identities and
+                    // localized long labels are synthetic; no real catalog or art.
+                    model.games.truncate(17);
+                    model.counts.all_games = model.games.len();
+                    for game in &mut model.games {
+                        game.title = if lang == i18n::Lang::English { "Anonymous lengthy title ".repeat(12) }
+                            else { "合成超长匿名游戏标题".repeat(12) };
+                    }
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.tab = Tab::Library;
+                    bp.stack.clear();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    model.filter_scope = Some(FilterScope { owner: 7, visit: bp.page_since.to_bits(),
+                        epoch: bp.page_focus_epoch });
+                    let cards: Vec<_> = model.games.iter().enumerate().map(|(i,item)| {
+                        let kind = match i % 3 {
+                            0 => FixtureArt::Ready, 1 => FixtureArt::PendingThenReady, _ => FixtureArt::Missing,
+                        };
+                        (item.app_id, kind, FixtureArt::Missing)
+                    }).collect();
+                    let (texture, _waiting) = install_fixture_covers(&ctx, &cards);
+                    let modes = [(1.38, true, 6), (1.50, false, 6), (1.15, false, 8)];
+                    let metrics = |mode: usize| {
+                        let (scale, auto, cols) = modes[mode];
+                        let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+                        let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
+                        assert_eq!(metrics.cols, cols);
+                        (scale, auto_grid, metrics)
+                    };
+                    let ids: Vec<_> = model.games.iter().map(|g| g.focus_id).collect();
+                    bp.focus.current = Some(ids[0]);
+                    let (_, _, previous) = metrics(from);
+                    let (_, _, current) = metrics(to);
+                    let mut frame = |bp: &mut BigPicture, mode: usize, clip: Rect, direction: Option<Dir>,
+                        confirm: bool, events: Vec<Event>, stick: f32| {
+                        let (scale, auto_grid, m) = metrics(mode);
+                        let top = view.top() + 12.0 - bp.scroller("page").pos;
+                        let mut before = None;
+                        let mut action = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                            events, ..Default::default() }, |ui| {
+                            ui.set_clip_rect(clip);
+                            bp.preferred = None;
+                            // Same production focus graph boundary: direction really
+                            // resolves against preceding registrations before paint.
+                            bp.focus.begin(ui, direction, confirm);
+                            before = bp.focus.current;
+                            let mut input = base_draw_input(view, &theme);
+                            input.scale = scale;
+                            input.standard_auto_grid = auto_grid;
+                            input.family_state = Some(&state);
+                            input.stick_scroll = stick;
+                            input.gallery_contrast = Some(false);
+                            action = draw_capsule_grid(bp, ui, view.left() + m.gutter, top,
+                                view.width() - 2.0 * m.gutter, clip, &input, &m, &model, scale).1;
+                            let prefer: Vec<_> = bp.preferred.into_iter().collect();
+                            bp.focus.end(&prefer, model.active_tab.id());
+                        });
+                        textures.with_frame(&mut out, |frame, out| {
+                            assert!(frame.image(texture.id()).is_some(), "real fixture atlas upload");
+                            let shapes = flatten_clipped_shapes(&out.shapes);
+                            let card = |i: usize| Rect::from_min_size(pos2(
+                                view.left() + m.gutter + (i % m.cols) as f32 * (m.card_w + m.gap),
+                                top + (i / m.cols) as f32 * (m.card_h + m.row_gap)), vec2(m.card_w,m.card_h));
+                            let first = card(0);
+                            if clip.contains_rect(first) {
+                                assert!(shapes.iter().any(|shape| shape.texture_id() == texture.id()
+                                    && shape.visual_bounding_rect().intersects(first)));
+                                // Missing portrait, unlike Loading, has a bounded
+                                // title; preserved earlier test checks no flash.
+                                let missing = card(2);
+                                assert!(shapes.iter().any(|shape| matches!(shape, Shape::Text(t)
+                                    if missing.contains(t.pos) && t.galley.elided && t.galley.rows.len() <= 2)));
+                            }
+                        });
+                        (before, action)
+                    };
+                    assert_eq!(frame(&mut bp, from, view, None, false, vec![], 0.0).1, None);
+                    assert_eq!(frame(&mut bp, from, view, None, false, vec![], 0.0).1, None);
+                    let (picked_using_old_graph, action) =
+                        frame(&mut bp, to, view, Some(Dir::Down), false, vec![], 0.0);
+                    assert_eq!(picked_using_old_graph, Some(ids[previous.cols]));
+                    assert_eq!(action, None);
+                    assert_eq!(bp.focus.current, Some(ids[0]), "never paint an old-column jump as a same-row move");
+                    assert_eq!(frame(&mut bp, to, view, None, false, vec![], 0.0).1, None);
+                    assert_eq!(bp.focus.current, Some(ids[0]));
+                    assert_eq!(frame(&mut bp, to, view, Some(Dir::Down), false, vec![], 0.0).1, None);
+                    assert_eq!(bp.focus.current, Some(ids[current.cols]), "fresh direction uses the new graph");
+                    // Old manual-scroll ownership and the offset remain in control
+                    // when a concurrent geometry change retires a direction.
+                    bp.scroller("page").pos = 42.0;
+                    bp.scroller("page").target = 82.0;
+                    assert_eq!(frame(&mut bp, from, view, Some(Dir::Up), false, vec![], 1.0).1, None);
+                    assert_eq!(bp.focus.current, Some(ids[current.cols]));
+                    assert_eq!(bp.scroller("page").target, 82.0);
+                    // Reset only synthetic fixture offsets for the contact replay.
+                    bp.scroller("page").pos = 0.0;
+                    bp.scroller("page").target = 0.0;
+                    assert_eq!(frame(&mut bp, from, view, None, false, vec![], 0.0).1, None);
+                    assert_eq!(frame(&mut bp, from, view, None, false, vec![], 0.0).1, None);
+                    let contact = ctx.read_response(ids[previous.cols]).unwrap().interact_rect.center();
+                    let pointer = |pos, pressed| Event::PointerButton {
+                        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    };
+                    assert_eq!(frame(&mut bp, from, view, None, false,
+                        vec![Event::PointerMoved(contact), pointer(contact, true)], 0.0).1, None);
+                    assert_eq!(frame(&mut bp, to, view, None, false,
+                        vec![pointer(contact, false)], 0.0).1, None, "old release cannot open the reflowed row");
+                    assert_eq!(frame(&mut bp, to, view, None, false, vec![], 0.0).1, None);
+                    // A real current registered tile plus a new press/release
+                    // may now select exactly its own synthetic AppID.
+                    let fresh = ctx.read_response(ids[current.cols]).unwrap().interact_rect.center();
+                    assert_eq!(frame(&mut bp, to, view, None, false,
+                        vec![Event::PointerMoved(fresh), pointer(fresh, true)], 0.0).1, None);
+                    assert_eq!(frame(&mut bp, to, view, None, false,
+                        vec![pointer(fresh, false)], 0.0).1, Some(LibraryAction::OpenGame(model.games[current.cols].app_id)));
+                    let tight = Rect::from_min_max(view.min, view.right_bottom() - vec2(0.0, 280.0));
+                    assert_eq!(frame(&mut bp, to, tight, None, false, vec![], 0.0).1, None);
+                    drop(frame);
+                    drop(texture);
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+                    textures.finish(&mut out);
+                }
+            });
+        }
     }
 
     #[test]
@@ -9747,7 +10018,7 @@ mod tests {
         let observation = LibraryGridFocusObservation {
             scope: Some(LibraryGridFocusScope { parent: model.filter_scope.unwrap(), login: 4 }),
             tab: model.active_tab, collection: None, focused: Some((original, 3.0 * stride)),
-            geometry: None, anchor: super::super::super::screens::library_search::GridAnchor::at(at, ids.len(), |i| ids[i]),
+            geometry: None, reflow: None, anchor: super::super::super::screens::library_search::GridAnchor::at(at, ids.len(), |i| ids[i]),
             revealing: None, opened_detail: false, manual_owner: None, empty: true,
         };
         model.games.remove(at);
@@ -12545,7 +12816,7 @@ mod tests {
         model.loading_library=true;
         model.active_filter_count=1;
         let old=LibraryGridFocusObservation {scope:Some(scope),tab:LibraryTab::Collections,
-            collection:Some(key.clone()),focused:Some((id,0.0)),geometry:None,anchor:None,
+            collection:Some(key.clone()),focused:Some((id,0.0)),geometry:None,reflow:None,anchor:None,
             revealing:None,opened_detail:false,manual_owner:None,empty:false};
         assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
         assert!(EmptyClearSelection::from_model(&model).is_none(),"loading cannot dispatch stale clear");
