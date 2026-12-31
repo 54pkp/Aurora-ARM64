@@ -61,7 +61,7 @@ fn inventory_tab_label(ui: &Ui, title: &str, count: &str, width: f32) -> String 
 }
 
 pub(crate) fn inventory_tabs(state: &client::State, owner: SteamId) -> Vec<InventoryTab> {
-    if owner == 0 { return Vec::new(); }
+    if owner == 0 || (!state.online() && owner != state.steam_id) { return Vec::new(); }
     if let Some(Ok(apps)) = state.inventory_apps.get(&owner) {
         return apps
             .iter()
@@ -231,8 +231,22 @@ fn draft_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// A local transport interruption is not a new navigation. Retain only the
+// numeric read intent, never a painted row, operation, or private snapshot.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReadVisit {
+    #[default]
+    Active,
+    WaitingLogin,
+    Unverified,
+    // The old Embedded route may still exist but belongs to no current viewer.
+    Retired,
+}
+
 #[derive(Default)]
 pub struct Inventory {
+    read_visit: ReadVisit,
+    input_epoch: u64,
     owner: Option<SteamId>,
     active_account: SteamId,
     access: Option<std::sync::Arc<()>>,
@@ -429,6 +443,17 @@ impl Extension for Inventory {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        let waiting_login = self.read_visit == ReadVisit::WaitingLogin;
+        if self.read_visit != ReadVisit::Active {
+            // A real route change (including Back or an ordinary own-inventory
+            // open) supersedes the interrupted foreign visit in its entirety.
+            self.read_visit = ReadVisit::Active;
+            self.owner = None;
+            self.app = None;
+            self.want_app = None;
+            self.selected = None;
+            self.rendered_owner = 0;
+        }
         self.clear_drafts();
         self.want_asset = None;
         if arg == Some("listings") {
@@ -484,14 +509,36 @@ impl Extension for Inventory {
             }
             self.want_asset = asset;
         }
+        if waiting_login && self.foreign_items(self.active_account) {
+            self.read_visit = ReadVisit::WaitingLogin;
+        }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
-        let t = ctx.theme.clone();
         // An extension can miss broadcasts while disabled. Also compare the
         // exact connection on first paint, including a same-account relogin.
         self.sync_access(ctx.state.inventory_access.as_ref(), ctx.state.steam_id);
         self.sync_account(ctx.state.steam_id);
+        if !ctx.state.online() && self.foreign_items(ctx.state.steam_id) && self.read_visit != ReadVisit::WaitingLogin {
+            self.interrupt_read(ctx.state.steam_id, ReadVisit::WaitingLogin);
+        }
+        if self.input_epoch == 0 {
+            self.draw_inventory(ui, ctx);
+        } else {
+            // A release from a now-retired transport cannot hit a row (or a
+            // tab) in the next interactive view, even when all numeric IDs match.
+            ui.push_id(("inventory-read-visit", self.input_epoch), |ui| self.draw_inventory(ui, ctx));
+        }
+    }
+
+    fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        self.handle_event(event, ctx);
+    }
+}
+
+impl Inventory {
+    fn draw_inventory(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
+        let t = ctx.theme.clone();
         self.expire_stale_in_flight(Instant::now());
         if self.receipt_unknown {
             ui.horizontal_wrapped(|ui| {
@@ -503,6 +550,17 @@ impl Extension for Inventory {
             });
         } else if self.pending_write() && self.sell.is_none() && self.trade.is_none() {
             ui.label(w::text(t!("Waiting for Steam to report the result. Do not submit again."), 13.0, t.text_dim));
+        }
+        if self.read_visit != ReadVisit::Active {
+            let reason = if !ctx.state.online() {
+                t!("Offline")
+            } else if self.read_visit == ReadVisit::Unverified && self.want_asset.is_some() {
+                t!("The loaded inventory does not yet confirm the linked item.")
+            } else {
+                t!("Inventory unavailable")
+            };
+            w::empty(ui, &t, icons::BACKPACK, t!("Inventory"), reason);
+            return;
         }
         let owner = self.resolved_owner(ctx.state.steam_id);
         let mine = owner == ctx.state.steam_id && ctx.state.steam_id != 0;
@@ -520,11 +578,11 @@ impl Extension for Inventory {
             ui.label(w::text(t!("Wallet currency unavailable. Prices and selling are disabled."), 13.0, t.away));
         }
         let lang = i18n::language().steam_name().to_string();
-        if !mine && self.games_requested.insert(owner) {
+        if !mine && ctx.state.online() && self.games_requested.insert(owner) {
             ctx.send(Command::LoadPlayerGames { steam_id: owner, language: lang.clone() });
         }
 
-        if self.apps_requested.insert(owner) {
+        if ctx.state.online() && self.apps_requested.insert(owner) {
             ctx.send(Command::LoadInventoryApps { steam_id: owner });
         }
         // One tab per inventory section, from Steam's own list of games with
@@ -858,12 +916,25 @@ impl Extension for Inventory {
         self.external_handoff_dialog(ui, &t, owner, ctx);
     }
 
-    fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+    fn handle_event(&mut self, event: &Event, ctx: &mut Ctx) {
         match event {
-            Event::LoggedIn { steam_id, .. } => self.reset_connection(*steam_id),
+            Event::LoggedIn { steam_id, .. } => {
+                if matches!(self.read_visit, ReadVisit::WaitingLogin | ReadVisit::Unverified) && self.foreign_items(*steam_id)
+                    && ctx.state.steam_id == *steam_id && ctx.state.online() {
+                    // Inventory events carry no transport/request ticket. A
+                    // same-key cache or later untagged event is not proof of
+                    // this read. Leave selection unconfirmed; explicit new
+                    // navigation works through the ordinary read path.
+                    self.read_visit = ReadVisit::Unverified;
+                } else {
+                    self.end_read_session(*steam_id);
+                }
+            }
             Event::LoginCancelled | Event::LoginFailed(_) | Event::LoggedOut { .. }
-            | Event::ConnectionError { .. } => *self = Self::default(),
-            Event::Link(link) if *link != client::Link::Online => self.reset_connection(ctx.state.steam_id),
+            | Event::ConnectionError { .. } => self.end_read_session(0),
+            Event::Link(link) if *link != client::Link::Online => {
+                self.interrupt_read(ctx.state.steam_id, ReadVisit::WaitingLogin);
+            }
             Event::Link(client::Link::Online) => self.on_reconnect(ctx.state.steam_id),
             Event::InventoryAccess { .. } => {
                 self.on_access_event(ctx.state.steam_id, ctx.state.inventory_access.as_ref());
@@ -932,6 +1003,38 @@ impl Inventory {
     fn unknown_result(&mut self) {
         self.clear_drafts();
         self.receipt_unknown = true;
+    }
+
+    fn foreign_items(&self, viewer: SteamId) -> bool {
+        viewer != 0 && self.active_account == viewer && self.view == View::Items
+            && self.owner.is_some_and(|owner| owner != 0 && owner != viewer)
+    }
+
+    fn end_read_session(&mut self, viewer: SteamId) {
+        let retired = self.read_visit != ReadVisit::Active || self.owner.is_some_and(|id| id != 0 && id != self.active_account);
+        self.reset_connection(viewer);
+        self.active_account = viewer;
+        if retired {
+            self.read_visit = ReadVisit::Retired;
+            self.input_epoch = draft_id();
+        }
+    }
+
+    fn interrupt_read(&mut self, viewer: SteamId, phase: ReadVisit) {
+        if !self.foreign_items(viewer) {
+            self.end_read_session(viewer);
+            return;
+        }
+        if self.read_visit == phase { return; }
+        let (owner, tab, app, asset) = (self.owner, self.app, self.want_app, self.want_asset.or(self.selected));
+        self.reset_connection(viewer); // includes uncertain write receipts and all drafts
+        self.active_account = viewer;
+        self.owner = owner;
+        self.app = tab;
+        self.want_app = app;
+        self.want_asset = asset;
+        self.read_visit = phase;
+        self.input_epoch = draft_id();
     }
 
     fn reset_connection(&mut self, owner: SteamId) {
@@ -1004,6 +1107,9 @@ impl Inventory {
 
     pub(crate) fn strip_tiles<'a>(&self, state: &'a client::State, owner: SteamId,
         app: AppId, cx: u64) -> Vec<(&'a InventoryItem, u64)> {
+        if self.read_visit != ReadVisit::Active || (!state.online() && owner != state.steam_id) {
+            return Vec::new();
+        }
         let Some(inv) = scoped_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
         if self.want_asset.is_some() && self.app != Some((app, cx)) {
             // Do not emit a page of items from the strip's guessed category
@@ -1018,7 +1124,7 @@ impl Inventory {
     }
 
     pub(crate) fn strip_select_tab(&mut self, state: &client::State, owner: SteamId, app: AppId, cx: u64) {
-        if owner != 0 && self.resolved_owner(state.steam_id) == owner
+        if self.read_visit == ReadVisit::Active && owner != 0 && self.resolved_owner(state.steam_id) == owner
             && inventory_tabs(state, owner).iter().any(|(a, c, _, _)| (*a, *c) == (app, cx)) {
             self.select_tab(app, cx);
         }
@@ -1030,7 +1136,7 @@ impl Inventory {
     }
 
     pub(crate) fn strip_selection(&self, viewer: SteamId, owner: SteamId) -> Option<((AppId, u64), Option<u64>)> {
-        if viewer == 0 || self.active_account != viewer || self.view != View::Items
+        if self.read_visit != ReadVisit::Active || viewer == 0 || self.active_account != viewer || self.view != View::Items
             || self.resolved_owner(viewer) != owner || self.rendered_owner != owner {
             return None;
         }
@@ -1049,6 +1155,7 @@ impl Inventory {
     }
 
     fn resolved_owner(&self, me: SteamId) -> SteamId {
+        if self.read_visit == ReadVisit::Retired { return 0; }
         self.owner.filter(|o| *o != 0).unwrap_or(me)
     }
 
@@ -1080,13 +1187,25 @@ impl Inventory {
             }
             (None, None) => false,
         };
-        if changed {
-            self.reset_connection(steam_id);
+        if changed && self.read_visit == ReadVisit::Active {
+            self.interrupt_read(steam_id, ReadVisit::Unverified);
         }
         self.access = access.cloned();
     }
 
     fn on_reconnect(&mut self, steam_id: SteamId) {
+        if self.read_visit != ReadVisit::Active {
+            self.sync_account(steam_id);
+            return;
+        }
+        if self.foreign_items(steam_id) {
+            // If a Link(Online) arrives without a preceding loss, don't
+            // reinterpret an explicit read-only visit as this viewer's own.
+            if self.pending_write() { self.interrupt_read(steam_id, ReadVisit::Unverified); }
+            self.clear_drafts();
+            self.invalidate_quotes();
+            return;
+        }
         if self.want_asset.take().is_some() { self.select_item(None); }
         if self.pending_write() {
             self.reset_connection(steam_id);
@@ -1098,6 +1217,16 @@ impl Inventory {
     }
 
     fn on_access_event(&mut self, steam_id: SteamId, access: Option<&std::sync::Arc<()>>) {
+        if self.read_visit != ReadVisit::Active {
+            self.sync_account(steam_id);
+            self.access = access.cloned();
+            return;
+        }
+        if self.foreign_items(steam_id) && self.pending_write() {
+            self.interrupt_read(steam_id, ReadVisit::Unverified);
+            self.access = access.cloned();
+            return;
+        }
         if self.access.as_ref().is_some_and(|old| access.is_none_or(|cur| !std::sync::Arc::ptr_eq(old, cur)))
             && self.want_asset.take().is_some() {
             self.select_item(None);
@@ -1164,6 +1293,11 @@ impl Inventory {
             return;
         }
         let prev = self.active_account;
+        if prev != 0 && self.foreign_items(prev) {
+            self.owner = None;
+            self.read_visit = ReadVisit::Retired;
+            self.input_epoch = draft_id();
+        }
         self.active_account = me;
         self.receipt_unknown = false;
         if prev == 0 {
@@ -1680,6 +1814,151 @@ mod inventory_write_tests {
         assert!(linked_inventory_item(&inv, 90, 730, 2, id).is_none());
         ui.select_tab(730, 2);
         assert_eq!(ui.want_asset, None);
+    }
+
+    #[test]
+    fn m38x_foreign_inventory_reconnect_never_rebinds_to_viewer_or_replays_old_hit() {
+        const A: SteamId = 90;
+        const B: SteamId = 91;
+        let theme = Theme::default();
+        let local = Default::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        registry.register(Inventory::default());
+        let mut state = client::State::default();
+        let gui = egui::Context::default();
+        ui::theme::install_fonts(&gui);
+        theme.apply(&gui);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        macro_rules! env {
+            () => { extensions::Env { state: &state, local: &local, theme: &theme,
+                zoom: 1.0, client: &client, actions: &mut Vec::new() } };
+        }
+        macro_rules! event {
+            ($e:expr) => {{
+                let event = $e;
+                state.apply(&event);
+                registry.broadcast(&event, env!());
+            }};
+        }
+        let mut last_group_center: Option<egui::Pos2> = None;
+        macro_rules! frame {
+            () => { frame!(Vec::new()) };
+            ($events:expr) => {{
+                let mut out = gui.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+                    events: $events, ..Default::default()
+                }, |ui| { registry.show_page("inventory", ui, env!()); });
+                textures.finish(&mut out);
+                let mut text = Vec::new();
+                let mut shapes: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            if t.galley.job.text == t!("Group duplicates") {
+                                last_group_center = Some(t.pos + 0.5 * t.galley.size());
+                            }
+                            text.push(t.galley.job.text.clone());
+                        }
+                        egui::Shape::Vec(v) => shapes.extend(v),
+                        _ => {}
+                    }
+                }
+                text
+            }};
+        }
+        macro_rules! snapshot {
+            () => { registry.with_ext::<Inventory, _>("inventory", env!(), |page, c| (
+                page.resolved_owner(c.state.steam_id), page.app, page.want_asset,
+                page.strip_selected_tile(c.state, B).map(|(_, _, item)| (item.asset_id, item.name.clone())),
+                page.strip_tiles(c.state, B, 730, 2).len(), page.group,
+            )).unwrap() };
+        }
+        let dir = |owner, title: &str| Event::InventoryApps { steam_id: owner,
+            result: Ok(vec![model::InventoryApp { app_id: 730, name: title.into(),
+                contexts: vec![(2, "Fixture category".into(), 2)], icon: None }]) };
+        let items = |owner, label: &str| Event::Inventory(model::Inventory {
+            steam_id: owner, app_id: 730, context_id: 2, total: 2,
+            items: [42, 43].into_iter().map(|asset_id| InventoryItem {
+                name: format!("{label} {asset_id}"), tradable: false, marketable: false,
+                market_hash_name: String::new(), ..sample_item(asset_id)
+            }).collect(), ..Default::default()
+        });
+        let login = |viewer| Event::LoggedIn { steam_id: viewer, account: "fixture".into() };
+        event!(login(A));
+        event!(dir(A, "Viewer directory"));
+        event!(dir(B, "Subject directory"));
+        event!(items(A, "Viewer")); event!(items(B, "Subject"));
+        registry.navigate("inventory", Some("91/730/@2/42"));
+        let labels = frame!();
+        assert!(labels.iter().any(|t| t == "Subject 42"));
+        assert!(!labels.iter().any(|t| t == "Viewer 42"));
+        let (_, _, _, selected, _, initial_group) = snapshot!();
+        assert_eq!(selected, Some((42, "Subject 42".into())));
+        let hit = last_group_center.expect("group chip is on screen");
+        let click = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = frame!(click(hit, true)); // Retire this down before its eventual release.
+        assert_eq!(snapshot!().5, initial_group);
+        let mut directories = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::LoadInventoryApps { steam_id } = cmd { directories.push(steam_id); }
+        }
+        assert_eq!(directories, vec![B]);
+
+        event!(Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        macro_rules! parked {
+            () => {{
+                let labels = frame!();
+                let (owner, tab, intent, selection, rows, _) = snapshot!();
+                assert_eq!((owner, tab, intent, selection, rows), (B, Some((730, 2)), Some(42), None, 0));
+                assert!(!labels.iter().any(|t| t.starts_with("Viewer ") || t.starts_with("Subject ")));
+                assert!(rx.try_recv().is_err(), "a suspended visit must not dispatch any command");
+            }};
+        }
+        parked!();
+        assert!(inventory_tabs(&state, B).is_empty());
+        event!(Event::Link(client::Link::Online)); parked!();
+        event!(login(A)); parked!();
+        event!(login(A)); parked!();
+        // Same numeric IDs, wrong-owner and same-owner untagged late answers
+        // cannot prove this transport's exact read or resurrect a tab click.
+        event!(dir(B, "Subject late dir")); event!(items(A, "Viewer late"));
+        event!(items(B, "Subject late"));
+        registry.with_ext::<Inventory, _>("inventory", env!(), |p, c|
+            p.strip_select_tab(c.state, B, 730, 2)).unwrap();
+        parked!();
+
+        // Now a separate explicit visit selects a different item, not a
+        // rebind of 42. No snapshot reauthenticates the interrupted visit.
+        registry.navigate("inventory", Some("91/730/@2/43"));
+        event!(items(B, "New selection"));
+        assert!(frame!().iter().any(|s| s == "New selection 43"));
+        assert!(last_group_center.unwrap().distance(hit) <= 1.0);
+        let _ = frame!(click(hit, false));
+        assert_eq!(snapshot!().5, initial_group, "an old press must not toggle the new visit");
+        let _ = frame!(click(hit, true)); let _ = frame!(click(hit, false));
+        assert_ne!(snapshot!().5, initial_group, "a fresh click at that same position still works");
+        assert_eq!(snapshot!().3, Some((43, "New selection 43".into())));
+        event!(items(B, "Subject fresh"));
+        let _ = frame!();
+        assert_eq!(snapshot!().3, Some((43, "Subject fresh 43".into())));
+        // New physical navigation supersedes the suspended intent. A true
+        // sign-out/account replacement must not leave an embedded fallback to A.
+        event!(Event::Link(client::Link::Offline)); event!(Event::LoggedOut { reason: "test".into() });
+        event!(Event::Link(client::Link::Online)); event!(login(92));
+        event!(items(92, "New viewer")); let _ = frame!();
+        assert_eq!((snapshot!().0, snapshot!().2, snapshot!().3), (0, None, None));
+        registry.navigate("inventory", None); let _ = frame!();
+        assert_eq!((snapshot!().0, snapshot!().2), (92, None));
+        registry.navigate("inventory", Some("91/730/@2/43"));
+        event!(items(B, "Explicit subject")); let _ = frame!();
+        assert_eq!(snapshot!().3, Some((43, "Explicit subject 43".into())));
+        event!(login(93)); // direct replacement, without a prior LoggedOut
+        let _ = frame!();
+        assert_eq!((snapshot!().0, snapshot!().2, snapshot!().3), (0, None, None));
     }
 
     fn sample_item(asset_id: u64) -> InventoryItem {
