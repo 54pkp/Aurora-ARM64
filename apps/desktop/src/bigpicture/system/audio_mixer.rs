@@ -1519,6 +1519,15 @@ pub(in crate::bigpicture::system) fn hotplug_volume(pct: u16, user_ceiling: u8) 
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture::system) const USB_WITNESS_MARKER: &str = "\x1fusb-witness:";
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture::system) fn usb_physical_witness(key: &str) -> Option<&str> {
+    let (_, witness) = key.split_once(USB_WITNESS_MARKER)?;
+    (!witness.is_empty() && !witness.chars().any(char::is_control)).then_some(witness)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(in crate::bigpicture::system) fn same_returned_output(
     previous: &AudioOutputDevice,
     new: &AudioOutputDevice,
@@ -1535,15 +1544,19 @@ pub(in crate::bigpicture::system) fn same_returned_output(
     if old_key == new_key {
         return true;
     }
-    // Pulse can allocate a new index on physical reconnect. Only the stable
-    // device-specific Pulse name can bridge that change, never a friendly
-    // label, WirePlumber numeric id, or the name of a shared analog device.
+    // Pulse can allocate a new index on physical reconnect. Bluetooth uses a
+    // device-specific sink name, whereas USB/Wired sinks can reuse the same
+    // Pulse name across different units of the same model and therefore
+    // require matching, verified physical hardware witness tokens.
     match new.device_kind {
         AudioDeviceKind::BluetoothA2dp | AudioDeviceKind::BluetoothHandsfree => {
             new.id.starts_with("bluez_output.") || new.id.starts_with("bluez_sink.")
         }
         AudioDeviceKind::UsbAudio | AudioDeviceKind::WiredHeadphones => {
             new.id.starts_with("alsa_output.usb-")
+                && usb_physical_witness(old_key)
+                    .zip(usb_physical_witness(new_key))
+                    .is_some_and(|(a, b)| a == b)
         }
         _ => false,
     }
@@ -1769,6 +1782,37 @@ impl HeadphoneUnplugGuard {
         None
     }
 
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    pub(in crate::bigpicture::system) fn test_observe_with_witness(
+        &mut self,
+        output: &AudioOutputDevice,
+        key: &str,
+        epoch: u64,
+        auto_mute_on_unplug: bool,
+        return_presence: Option<bool>,
+    ) -> (bool, Option<ReplugPlan>, bool) {
+        let action = self.transition(output, key, epoch, auto_mute_on_unplug);
+        let mut wants_return = false;
+        if let Some(old) = self.fallback.as_mut()
+            && output.device_kind == AudioDeviceKind::BuiltInSpeakers
+        {
+            let permitted = auto_mute_on_unplug
+                && old.requested_mute
+                && output.muted
+                && old.speaker_key == key
+                && epoch == old.epoch.wrapping_add(1);
+            if old.edge.observe(return_presence, permitted) {
+                old.edge.submitted = true;
+                wants_return = true;
+            }
+        }
+        match action {
+            Some(HotplugAction::Mute(_)) => (true, None, wants_return),
+            Some(HotplugAction::Restore(plan)) => (false, Some(plan), wants_return),
+            None => (false, None, wants_return),
+        }
+    }
+
     /// Reset tracked output history (e.g. after system resume or session reset).
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -1978,34 +2022,74 @@ Clients
             is_default: true,
             bluetooth_codec: None,
         };
+        let usb_key = |base: &str, witness: &str| format!("{base}{USB_WITNESS_MARKER}{witness}");
         let sp = dev(AudioDeviceKind::BuiltInSpeakers, "alsa_output.platform");
-        for (kind, id, may_renumber) in [
+        for (kind, id, before_key, after_key, may_renumber) in [
             (
                 AudioDeviceKind::WiredHeadphones,
                 "alsa_output.platform",
+                "before".to_owned(),
+                "after".to_owned(),
                 false,
             ),
-            (AudioDeviceKind::BluetoothA2dp, "bluez_output.AA_BB.1", true),
+            (
+                AudioDeviceKind::BluetoothA2dp,
+                "bluez_output.AA_BB.1",
+                "before".to_owned(),
+                "after".to_owned(),
+                true,
+            ),
             (
                 AudioDeviceKind::UsbAudio,
                 "alsa_output.usb-safe-DAC.analog-stereo",
+                usb_key("before", "vid=1234:pid=5678:sn=DAC-A-001"),
+                usb_key("after", "vid=1234:pid=5678:sn=DAC-A-001"),
+                true,
+            ),
+            (
+                AudioDeviceKind::UsbAudio,
+                "alsa_output.usb-safe-DAC.analog-stereo",
+                "before".to_owned(),
+                "after".to_owned(),
+                false,
+            ),
+            (
+                AudioDeviceKind::UsbAudio,
+                "alsa_output.usb-safe-DAC.analog-stereo",
+                usb_key("before", "vid=1234:pid=5678:sn=DAC-A-001"),
+                usb_key("after", "vid=1234:pid=5678:sn=DAC-B-002"),
+                false,
+            ),
+            (
+                AudioDeviceKind::WiredHeadphones,
+                "alsa_output.usb-headset.analog-stereo",
+                usb_key("before", "vid=1234:pid=9999:sn=HS-A-001"),
+                usb_key("after", "vid=1234:pid=9999:sn=HS-A-001"),
                 true,
             ),
             (
                 AudioDeviceKind::WiredHeadphones,
                 "alsa_output.usb-headset.analog-stereo",
-                true,
+                "before".to_owned(),
+                "after".to_owned(),
+                false,
             ),
-            (AudioDeviceKind::BluetoothA2dp, "53", false),
+            (
+                AudioDeviceKind::BluetoothA2dp,
+                "53",
+                "before".to_owned(),
+                "after".to_owned(),
+                false,
+            ),
         ] {
             let a = dev(kind, id);
             let mut g = HeadphoneUnplugGuard::default();
-            g.transition(&a, "before", 2, true);
+            g.transition(&a, &before_key, 2, true);
             assert!(matches!(
                 g.transition(&sp, "built-in", 2, true),
                 Some(HotplugAction::Mute(_))
             ));
-            let plan = g.transition(&a, "after", 3, true);
+            let plan = g.transition(&a, &after_key, 3, true);
             assert_eq!(plan.is_some(), may_renumber);
             if let Some(HotplugAction::Restore(plan)) = plan {
                 assert_eq!(
@@ -2015,7 +2099,7 @@ Clients
                 assert_eq!(plan.levels(65, false, true), (Some(65), false));
             }
             let other = dev(kind, "different-name");
-            assert!(!same_returned_output(&a, &other, "before", "after"));
+            assert!(!same_returned_output(&a, &other, &before_key, &after_key));
         }
     }
 
