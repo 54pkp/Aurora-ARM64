@@ -12354,7 +12354,10 @@ fn draw_properties_inner(
                 if fam_act {
                     fam_open = !fam_open;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    bp.set_family_copy_panel(ui.ctx(), &f.app.state, fam_key, fam_open);
+                    {
+                        bp.set_family_copy_panel(ui.ctx(), &f.app.state, fam_key, fam_open);
+                        fam_open = bp.family_copy_panel_key() == Some(fam_key);
+                    }
                     ui.ctx().data_mut(|d| {
                         if fam_open { d.insert_temp(family_panel_key(), scope.clone()); }
                         else { d.remove::<FamilyPanelScope>(family_panel_key()); }
@@ -22394,14 +22397,16 @@ mod tests {
         let fam_key = (owner, app_id);
         let fam_row = Id::unique(("family-source", fam_key));
 
+        let next_time = || 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
         let run_page = |app: &mut crate::app::SteamApp,
                         bp: &mut BigPicture,
-                        textures: &mut crate::test_textures::FrameTextures| -> Vec<String> {
-            let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                        textures: &mut crate::test_textures::FrameTextures,
+                        press: bool| -> Vec<String> {
+            let now = next_time();
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() },
                 |ui| {
-                    bp.focus.begin(ui, None, false);
+                    bp.focus.begin(ui, None, press);
                     let mut actions = Vec::new();
                     let mut f = Frame {
                         app: &mut *app,
@@ -22431,17 +22436,56 @@ mod tests {
             collect_text_strings(&out.shapes)
         };
 
-        // 1. Open Steam Properties General with Family panel expanded and no copy_occupancy yet.
+        // 1a. Plain Properties General arrival initializes `manage.app_id` via `refresh_if_needed`
+        //     and must retire stale pre-visit family panel state instead of auto-expanding.
         bp.open(Page::GameManage(app_id), 1.0);
         bp.manage.property_tab = GamePropertiesTab::General;
         let scope = family_panel_scope(&bp, &app.state, app_id).expect("valid family panel scope");
-        ctx.data_mut(|d| d.insert_temp(family_panel_key(), scope));
+        let stale_scope = FamilyPanelScope { visit: scope.visit.wrapping_add(1), ..scope.clone() };
+        ctx.data_mut(|d| d.insert_temp(family_panel_key(), stale_scope));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.set_family_copy_panel(&ctx, &app.state, fam_key, true);
 
-        let texts = run_page(&mut app, &mut bp, &mut textures);
+        let arrival_texts = run_page(&mut app, &mut bp, &mut textures, false);
+        assert_eq!(bp.manage.app_id, Some(app_id));
+        assert!(
+            ctx.data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key())).is_none(),
+            "plain Properties arrival must retire stale family_panel_key() temp data"
+        );
+        assert!(
+            arrival_texts.iter().any(|s| s.contains(t!("Steam Family"))),
+            "Steam Properties General arrival must render Steam Family row: {arrival_texts:?}"
+        );
+        assert!(
+            arrival_texts.iter().all(|s| !s.contains(t!("Copy use not verified")) && !s.contains("OldLenderAlice")),
+            "collapsed plain Properties arrival must not render family copy summary or stale lender: {arrival_texts:?}"
+        );
+        assert!(bp.focus.exists(fam_row), "Steam Family row must register on General arrival");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(
+            bp.family_copy_panel_key().is_none(),
+            "plain Properties arrival must clear pre-visit family_details during refresh_if_needed"
+        );
+
+        // 1b. Expanding Steam Family on the initialized General page (without copy_occupancy yet)
+        //     must render manage::family_copy_summary on activation, steady frames, and all locales.
+        bp.focus.current = Some(fam_row);
+        let texts = run_page(&mut app, &mut bp, &mut textures, true);
+        let steady_texts = run_page(&mut app, &mut bp, &mut textures, false);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key())).as_ref(),
+            Some(&scope),
+            "activating Steam Family row must bind family_panel_key() to the current visit scope"
+        );
+        assert!(
+            steady_texts.iter().any(|s| s.contains(t!("Steam Family")))
+                && steady_texts.iter().any(|s| s.contains(t!("Close"))),
+            "expanded Steam Family row must remain open across frames: {steady_texts:?}"
+        );
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            assert_eq!(bp.family_copy_panel_key(), Some(fam_key));
+            assert!(!manage::family_block_sheet_open(&bp));
             let summary = manage::family_copy_summary(&bp, &app.state, app_id);
             assert!(
                 summary.contains(t!("Copy use not verified")),
@@ -22451,29 +22495,109 @@ mod tests {
                 texts.iter().any(|s| s.contains(t!("Copy use not verified"))),
                 "Steam Properties General must render manage::family_copy_summary: {texts:?}"
             );
+            assert!(
+                steady_texts.iter().any(|s| s.contains(t!("Copy use not verified"))),
+                "Steam Properties General must keep rendering manage::family_copy_summary: {steady_texts:?}"
+            );
+            assert!(
+                texts.iter().all(|s| !s.contains("OldLenderAlice"))
+                    && steady_texts.iter().all(|s| !s.contains("OldLenderAlice")),
+                "unverified occupancy summary must not leak stale lender name: {texts:?}"
+            );
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let expected_note = identity::family_note(&app.state, app_id);
+            assert!(
+                texts.iter().any(|s| s.contains(t!("Steam Family")))
+                    && texts.iter().any(|s| s.as_str() == expected_note.as_str()),
+                "Steam Properties General must render Steam Family row and note on non-aarch64: {texts:?}"
+            );
+        }
 
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let localized_texts = run_page(&mut app, &mut bp, &mut textures, false);
+                assert!(
+                    localized_texts.iter().all(|s| !s.contains("OldLenderAlice")),
+                    "localized unverified family summary ({lang:?}) must not leak lender: {localized_texts:?}"
+                );
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let localized_summary = manage::family_copy_summary(&bp, &app.state, app_id);
+                    assert!(
+                        localized_summary.contains(t!("Copy use not verified")),
+                        "localized summary ({lang:?}) must report Copy use not verified: {localized_summary}"
+                    );
+                    assert!(
+                        localized_texts.iter().any(|s| s.contains(t!("Copy use not verified"))),
+                        "Steam Properties General ({lang:?}) must render localized manage::family_copy_summary: {localized_texts:?}"
+                    );
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    let expected_note = identity::family_note(&app.state, app_id);
+                    assert!(
+                        localized_texts.iter().any(|s| s.contains(t!("Steam Family")))
+                            && localized_texts.iter().any(|s| s.as_str() == expected_note.as_str()),
+                        "Steam Properties General ({lang:?}) must render localized family note: {localized_texts:?}"
+                    );
+                }
+            });
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
             // Trigger FamilyAction reload -> !panel.fresh(fam_key); stale lender name must not leak.
             let reload = client::Event::FamilyAction(Ok(model::FamilyActionDone::Renamed));
             bp.manage.family_event(&reload, owner);
             let stale_summary = manage::family_copy_summary(&bp, &app.state, app_id);
             assert!(
-                !stale_summary.contains("OldLenderAlice"),
+                !stale_summary.contains("OldLenderAlice")
+                    && !stale_summary.contains(t!("Copy use not verified")),
                 "stale lender must not leak while !panel.fresh: {stale_summary}"
             );
-            let reload_texts = run_page(&mut app, &mut bp, &mut textures);
+            let reload_texts = run_page(&mut app, &mut bp, &mut textures, false);
+            assert!(
+                reload_texts.iter().any(|s| s.contains(t!("Updating Steam Family…"))),
+                "expanded family panel must show reload status while !panel.fresh: {reload_texts:?}"
+            );
             assert!(
                 reload_texts.iter().all(|s| !s.contains("OldLenderAlice")),
                 "Steam Properties must not leak stale lender text above reload status: {reload_texts:?}"
             );
 
-            // Restore fresh family catalogue before testing BlockSheet handoff.
+            // Restore fresh family catalogue before testing Detail View handoffs.
             bp.manage.family_event(&init_events[2], owner);
+        }
+
+        // 1c. Detail View copies handoff without copy_occupancy yet must open the inline panel
+        //     after refresh_if_needed and render manage::family_copy_summary on Frame 1.
+        bp.open(Page::Game(app_id), 1.5);
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(next_time()), focused: true, ..Default::default() },
+            |ui| {
+                open_family_copy_review(&mut bp, ui, &app.state, app_id, 1.8);
+            },
+        );
+        textures.finish(&mut out);
+        assert_eq!(bp.page(), Page::GameManage(app_id));
+        let handoff_texts = run_page(&mut app, &mut bp, &mut textures, false);
+        assert_eq!(bp.focus.current, Some(fam_row));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert!(!manage::family_block_sheet_open(&bp));
+            assert_eq!(bp.family_copy_panel_key(), Some(fam_key));
+            assert!(
+                handoff_texts.iter().any(|s| s.contains(t!("Copy use not verified"))),
+                "Detail View handoff without copy_occupancy must render manage::family_copy_summary on Frame 1: {handoff_texts:?}"
+            );
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
             assert!(
-                texts.iter().any(|s| s.contains(t!("Steam Family"))),
-                "Steam Properties General must render Steam Family row on non-aarch64: {texts:?}"
+                handoff_texts.iter().any(|s| s.contains(t!("Steam Family"))),
+                "Detail View handoff without copy_occupancy must render Steam Family row: {handoff_texts:?}"
             );
         }
 
@@ -22489,7 +22613,7 @@ mod tests {
 
         bp.open(Page::Game(app_id), 2.0);
         let mut out = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), time: Some(2.5), focused: true, ..Default::default() },
+            egui::RawInput { screen_rect: Some(screen), time: Some(next_time()), focused: true, ..Default::default() },
             |ui| {
                 open_family_copy_review(&mut bp, ui, &app.state, app_id, 2.5);
             },
@@ -22500,7 +22624,7 @@ mod tests {
 
         // Frame 1: on aarch64, set_family_copy_panel opens BlockSheet -> bail out immediately
         // without painting General rows or calling redirect_direction(fam_row).
-        let frame1_texts = run_page(&mut app, &mut bp, &mut textures);
+        let frame1_texts = run_page(&mut app, &mut bp, &mut textures, false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             assert!(
@@ -22517,7 +22641,7 @@ mod tests {
             );
 
             // Frame 2: BlockSheet renders cleanly without General rows behind it.
-            let frame2_texts = run_page(&mut app, &mut bp, &mut textures);
+            let frame2_texts = run_page(&mut app, &mut bp, &mut textures, false);
             assert!(
                 frame2_texts.iter().any(|s| s.contains(t!("Borrowed copy in use")) || s.contains(t!("All family copies in use"))),
                 "Frame 2 must paint BlockSheet modal: {frame2_texts:?}"
@@ -22526,12 +22650,12 @@ mod tests {
 
             // Frame 3: dismiss BlockSheet via Back -> dismiss_family() + review_return.
             assert!(bp.cancel_family_review());
-            let _frame3_texts = run_page(&mut app, &mut bp, &mut textures);
+            let _frame3_texts = run_page(&mut app, &mut bp, &mut textures, false);
             assert!(!manage::family_block_sheet_open(&bp));
             assert!(bp.family_copy_panel_key().is_none());
 
             // Frame 4: return frame cleans family_panel_key() and sets focus.moved=true when fam_row is off-screen.
-            let _frame4_texts = run_page(&mut app, &mut bp, &mut textures);
+            let _frame4_texts = run_page(&mut app, &mut bp, &mut textures, false);
             assert!(
                 ctx.data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key())).is_none(),
                 "family_panel_key() temp data must be cleaned when family_copy_panel_key() is None"

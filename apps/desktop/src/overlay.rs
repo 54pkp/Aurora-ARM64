@@ -7111,8 +7111,7 @@ fn confirm_stop_frame(
         if let Some(command) = app.overlay.confirm_stop.take().and_then(|prompt| prompt.route.cancel_command()) {
             app.client.send(command);
         }
-        let id = confirm_stop_dismiss_id(ctx);
-        ctx.data_mut(|d| d.insert_temp(id, frame));
+        mark_confirm_stop_dismissed(ctx, frame);
         ctx.request_repaint();
         return false;
     }
@@ -7146,8 +7145,7 @@ fn confirm_stop_frame(
             || (ready && (clicked || matches!(key, Some(ConfirmStopInput::Accept)))) {
             // The same original Exit row owns the return focus; this is
             // only Back, never another stop attempt.
-            let _ = app.overlay.handle_confirm_stop(ConfirmStopInput::Back, stamp, &app.state);
-            ctx.data_mut(|d| d.insert_temp(confirm_stop_dismiss_id(ctx), frame));
+            dismiss_exit_readback(&mut app.overlay, ctx, stamp, &app.state, frame);
         }
         ctx.request_repaint();
         return false;
@@ -7193,8 +7191,7 @@ fn confirm_stop_frame(
     if let Some(input) = input {
         let command = app.overlay.handle_confirm_stop(input, stamp, &app.state);
         if app.overlay.confirm_stop.is_none() {
-            let id = confirm_stop_dismiss_id(ctx);
-            ctx.data_mut(|d| d.insert_temp(id, frame));
+            mark_confirm_stop_dismissed(ctx, frame);
         }
         if let Some(command) = command {
             let native = matches!(&command, Command::StopGameReviewed { .. } | Command::ForceExitReviewed { .. }
@@ -7210,6 +7207,25 @@ fn confirm_stop_frame(
 
 fn confirm_stop_dismiss_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("overlay-confirm-stop-dismiss", ctx.viewport_id()))
+}
+
+fn mark_confirm_stop_dismissed(ctx: &egui::Context, frame: u64) {
+    // viewport_id reads Context. Snapshot it before taking the data lock.
+    let id = confirm_stop_dismiss_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(id, frame));
+}
+
+fn confirm_stop_dismissed_in_frame(ctx: &egui::Context, frame: u64) -> bool {
+    let id = confirm_stop_dismiss_id(ctx);
+    ctx.data(|data| data.get_temp::<u64>(id) == Some(frame))
+}
+
+fn dismiss_exit_readback(
+    overlay: &mut Overlay, ctx: &egui::Context, stamp: OverlayStopStamp,
+    state: &client::State, frame: u64,
+) {
+    let _ = overlay.handle_confirm_stop(ConfirmStopInput::Back, stamp, state);
+    mark_confirm_stop_dismissed(ctx, frame);
 }
 
 fn content(
@@ -7256,8 +7272,7 @@ fn content(
     if guide_key_owned && !nested && !confirming {
         ctx.input_mut(|i| discard_guide_action_keys(&mut i.events));
     }
-    let dismiss_id = confirm_stop_dismiss_id(&ctx);
-    if active && ctx.data(|d| d.get_temp::<u64>(dismiss_id) == Some(frame)) {
+    if active && confirm_stop_dismissed_in_frame(&ctx, frame) {
         return false;
     }
     let mut drawer_resume = false;
@@ -10133,6 +10148,66 @@ mod overlay_return_tests {
         assert!(!exit_readback_back_ready(&mut presented, 16, 10, true, true, true, false));
         assert!(!exit_readback_back_ready(&mut presented, 17, 10, true, true, true, true));
         assert!(exit_readback_back_ready(&mut presented, 18, 10, true, true, true, false));
+    }
+
+    #[test]
+    fn w53_overlay_exit_readback_dismissal_owns_only_its_frame_and_viewport() {
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|opts| opts.max_passes = 2.try_into().unwrap());
+        let state = fixture_stop_state();
+        let stamp = OverlayStopStamp::current(&state, (1, 1));
+        let mut overlay = running_stop_overlay();
+        // The informational UI does not carry a stop ticket. On platforms
+        // without this native route, still exercise its real Back/marker entry.
+        overlay.open_stop_review(570, stamp, GameStopReview::Informational {
+            submitted: false,
+            receipt: None,
+        });
+        let exit = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
+        overlay.steam_drawer_focus = exit;
+        assert!(overlay.confirm_stop.is_some());
+
+        let mut passes = 0;
+        let mut dismissed_frame = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            passes += 1;
+            if ctx.current_pass_index() == 0 {
+                assert!(!confirm_stop_dismissed_in_frame(ctx, frame));
+                dismiss_exit_readback(&mut overlay, ctx, stamp, &state, frame);
+                dismissed_frame = Some(frame);
+                ctx.request_discard("replay after the Exit readback Back edge");
+            }
+            assert_eq!(dismissed_frame, Some(frame));
+            assert!(confirm_stop_dismissed_in_frame(ctx, frame));
+            assert!(overlay.confirm_stop.is_none());
+            assert!(overlay.open);
+            assert_eq!(overlay.steam_drawer_focus, exit);
+        });
+        textures.finish(&mut out);
+        assert_eq!(passes, 2, "the dismiss marker must survive a same-frame layout rerun");
+
+        let other_viewport = egui::ViewportId::from_hash_of("w53-other-exit-readback");
+        let mut raw = egui::RawInput { viewport_id: other_viewport, ..Default::default() };
+        raw.viewports.entry(other_viewport).or_default();
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert_eq!(ui.ctx().viewport_id(), other_viewport);
+            assert!(!confirm_stop_dismissed_in_frame(ui.ctx(), dismissed_frame.unwrap()));
+        });
+        textures.finish(&mut out);
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            assert!(frame > dismissed_frame.unwrap());
+            assert!(!confirm_stop_dismissed_in_frame(ctx, frame));
+            assert!(overlay.open);
+        });
+        textures.finish(&mut out);
     }
 
     #[test]

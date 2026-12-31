@@ -1790,7 +1790,8 @@ mod extension_availability_tests {
             assert!(matches!(&rows[0], Row::Toggle { key, enabled: true, on, .. } if key == "dl-auto-updates" && *on == auto));
             assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, on: true, .. } if key == "dl-while-playing"));
             assert!(matches!(&rows[2], Row::Choice { key, value, step, .. } if key == "dl-region"
-                && value == "41" && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
+                && value == t!("Not verified") && value != saved.region.as_str()
+                && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
             assert!(matches!(rows.last(), Some(Row::Toggle { key, enabled: true, .. }) if key == "independent-platform-pref"));
 
             let first = assemble_download_rows(auto, None, None, None, None, false, |_, _| {});
@@ -1811,7 +1812,8 @@ mod extension_availability_tests {
                     if saved == "auto" {
                         value == t!("Automatic (recommended)") && menu.entries.is_empty()
                     } else {
-                        value == saved && menu.entries.len() == 1 && menu.selected.is_none()
+                        value == t!("Not verified") && value != saved
+                            && menu.entries.len() == 1 && menu.selected.is_none()
                             && menu.entries[0].0 == current.key("auto")
                     }
                 }))));
@@ -8149,6 +8151,7 @@ mod volume_snapshot_tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.0);
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp.settings.storage_cache = Some((now, roots.iter().map(|r| entry(r)).collect(), 0));
@@ -8259,6 +8262,7 @@ mod volume_snapshot_tests {
             });
         };
 
+        bp.skin.set_skin(ActiveSkin::AuroraDefault);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::AuroraDefault, None);
         bp.sync_skin_with_ctx(&ctx);
         assert!(!bp.is_steam_skin());
@@ -8338,6 +8342,7 @@ mod volume_snapshot_tests {
         // Scanning holds neutral focus -> unique new same-mount receipt recovers new
         // row & scroll without auto-opening or passing stale A -> same-path replacement
         // refuses recovery and resets to neutral Storage rail.
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         let t0 = now;

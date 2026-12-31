@@ -1260,15 +1260,33 @@ pub(super) mod odin_game {
         assert!(matches!(revoked.rows(false, BiasCard::Disarmed)[0], Row::Toggle { enabled: false, on: false, .. }));
         for other in [
             Scope { generation: 9, ..scope }, Scope { game: (1, 2, 3, 10), ..scope },
-            Scope { game: (11, 2, 3, 4), ..scope }, Scope { epochs: (6, 12), ..scope },
+            Scope { game: (11, 2, 3, 4), ..scope }, Scope { game: (1, 11, 3, 4), ..scope },
+            Scope { game: (1, 2, 11, 4), ..scope }, Scope { epochs: (12, 7), ..scope },
+            Scope { epochs: (6, 12), ..scope },
             Scope { wake: 13, ..scope },
         ] {
             let next = Editor::read(&ctx, other, None, || defaults);
             assert_eq!(next.config, editor.config);
+            assert!(!next.armed);
+            assert!(matches!(next.rows(true, BiasCard::Disarmed)[0],
+                Row::Toggle { enabled: false, on: false, .. }));
             assert_ne!(next.key("activation"), live.key("activation"));
         }
         let rows = live.rows(true, BiasCard::Current(BiasState::Idle));
-        for (row, count) in rows[1..].iter().zip([4, 7, 12, 12]) {
+        // The managed reader supports Released only with a bound physical
+        // button, in addition to the original four modes. Assert the offered
+        // identities and selection, not just a count.
+        let expected = [
+            GyroActivation::AlwaysOn, GyroActivation::LeftTriggerPull,
+            GyroActivation::RightTriggerPull, GyroActivation::ButtonHold,
+            GyroActivation::ButtonNotHeld,
+        ];
+        let Row::Choice { step, .. } = &rows[1] else { panic!("activation selector") };
+        let menu = step.menu.as_ref().unwrap();
+        let actual: Vec<_> = menu.entries.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(actual, expected.map(gyro_activation_name));
+        assert_eq!(menu.selected, Some(3)); // this live configuration is ButtonHold
+        for (row, count) in rows[1..].iter().zip([expected.len(), 7, 12, 12]) {
             let Row::Choice { step, .. } = row else { panic!("expected a selector") };
             let menu = step.menu.as_ref().unwrap();
             assert_eq!(menu.entries.len(), count);
@@ -1277,8 +1295,13 @@ pub(super) mod odin_game {
         assert_eq!(rows.len(), 5);
         let gain = numeric_options(&SENSITIVITY, edited.sensitivity, "×");
         assert_eq!([gain[4].0, gain[5].0, gain[6].0], [1.0, 1.1, 1.25]);
-        for mask in [0, 1, 0x10, 0x40, 0x300, 0xffff] {
-            assert!(!valid(GyroConfig { activation_button_mask: mask, ..edited }));
+        for mode in [GyroActivation::ButtonHold, GyroActivation::ButtonNotHeld] {
+            let button_mode = GyroConfig { activation: mode, ..edited };
+            assert!(valid(button_mode));
+            assert_eq!(revoked.intent(Some(button_mode)), Intent::StoreDraft);
+            for mask in [0, 1, 0x10, 0x40, 0x300, 0xffff] {
+                assert!(!valid(GyroConfig { activation_button_mask: mask, ..button_mode }));
+            }
         }
         assert!(!valid(GyroConfig { activation: GyroActivation::BackPaddle, ..edited }));
     }

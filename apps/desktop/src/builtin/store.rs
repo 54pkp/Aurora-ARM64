@@ -4143,6 +4143,7 @@ impl Store {
     }
 
     fn app_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
+        self.drawn_frame = self.frames;
         let max = 1200.0;
         let pad = pad_margin(ui, max);
         let d = match self.details_result(id) {
@@ -4468,6 +4469,7 @@ impl Store {
                             self.step_shot(1, total);
                         }
                         if still_owned && (!ended || self.shot < n_tr) {
+                            self.drawn_frame = self.frames;
                             self.trailer_drawn = true;
                         } else {
                             self.stop_trailer();

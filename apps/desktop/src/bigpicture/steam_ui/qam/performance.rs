@@ -2640,6 +2640,72 @@ mod tests {
         }
     }
 
+    fn assert_neutral_performance_rail(
+        out: &egui::FullOutput,
+        row: Rect,
+        scale: f32,
+        passive: bool,
+        label: &str,
+    ) -> Rect {
+        // Identify the real track rectangle by geometry first; an active or
+        // unfaded rail of the same size must not satisfy the color contract.
+        let left = row.left() + 16.0 * scale;
+        let right = row.right() - 13.0 * scale;
+        let height = SpMetrics::SLIDER_TRACK_HEIGHT * scale;
+        let rails: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|draw| match &draw.shape {
+                Shape::Rect(r)
+                    if row.contains_rect(r.rect)
+                        && (r.rect.left() - left).abs() < 0.01
+                        && (r.rect.right() - right).abs() < 0.01
+                        && (r.rect.height() - height).abs() < 0.01 =>
+                {
+                    Some((r, draw.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rails.len(), 1, "{label}: expected one neutral rail");
+        let (rail, clip) = rails[0];
+        let neutral = SpPalette::SLIDER_TRACK_UNFILLED;
+        // egui's painter applies set_opacity to Color32 before queuing the
+        // shape. Disabled paint is dimmed; the Off track isn't.
+        let expected = if passive { neutral.gamma_multiply(0.55) } else { neutral };
+        assert_eq!(rail.fill, expected, "{label}: neutral rail color/opacity");
+        assert!(rail.fill.a() > 0 && rail.rect.is_positive(), "{label}: real rail ink");
+        assert!(clip.contains_rect(rail.rect), "{label}: fully visible in the painter clip");
+        assert_eq!(rail.stroke, egui::Stroke::NONE, "{label}: no rail outline");
+        rail.rect
+    }
+
+    fn performance_test_press(at: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn performance_test_input_state(ui: &egui::Ui) -> (bool, bool, Option<Id>, Rect) {
+        let (press, right) = ui.input(|input| {
+            (input.pointer.primary_pressed(), input.key_pressed(egui::Key::ArrowRight))
+        });
+        (press, right, ui.memory(|memory| memory.focused()), ui.cursor())
+    }
+
     #[test]
     fn m28c_disabled_and_off_performance_sliders_paint_unfilled_rail_without_thumb_or_focus() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
@@ -2656,23 +2722,26 @@ mod tests {
                     let ctx = egui::Context::default();
                     ui::install_fonts(&ctx);
                     let mut row = Rect::NOTHING;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: performance_test_press(pos2(80.0, 86.0)),
+                        ..Default::default()
+                    }, |ui| {
                         let has_stops = (2..=8).contains(&stops.len());
                         let h = disabled_performance_slider_height(
                             ui.painter(), width * s, s, title, reason, has_stops,
                         );
                         assert!(h >= if has_stops { 76.0 } else { 64.0 });
                         row = Rect::from_min_size(pos2(36.0, 40.0), vec2(width * s, h * s));
+                        let input = performance_test_input_state(ui);
+                        assert!(row.contains(pos2(80.0, 86.0)) && input.0 && input.1);
                         paint_disabled_performance_slider(ui.painter(), row, title, reason, stops, s, 1.0);
+                        assert_eq!(performance_test_input_state(ui), input, "passive rail changes no input, focus or layout");
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
-                    let rails: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
-                        Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
-                            && row.contains_rect(r.rect)
-                            && (r.rect.height() - SpMetrics::SLIDER_TRACK_HEIGHT * s).abs() < 0.01 => Some(r.rect),
-                        _ => None,
-                    }).collect();
-                    assert_eq!(rails.len(), 1, "{title} @ w={width} s={s}: expected one neutral rail");
+                    let rail = assert_neutral_performance_rail(
+                        &out, row, s, true, &format!("{title} @ w={width} s={s}"),
+                    );
                     for draw in &out.shapes {
                         match &draw.shape {
                             Shape::Circle(c) => panic!(
@@ -2680,11 +2749,14 @@ mod tests {
                                 c.center
                             ),
                             Shape::Rect(r) => {
-                                assert_ne!(r.fill, SpPalette::BLUE_8, "{title}: no active blue fill");
-                                assert_ne!(r.fill, SpPalette::GREYNEUTRAL_8, "{title}: no focus highlight");
+                                for dim in [1.0, 0.55] {
+                                    assert_ne!(r.fill, SpPalette::BLUE_8.gamma_multiply(dim), "{title}: no active blue fill");
+                                    assert_ne!(r.fill, SpPalette::GREYNEUTRAL_8.gamma_multiply(dim), "{title}: no focus highlight");
+                                }
                             }
                             Shape::LineSegment { points, stroke } => {
                                 assert_ne!(stroke.color, SpPalette::BLUE_8, "{title}: no active blue tick");
+                                assert_ne!(stroke.color, SpPalette::BLUE_8.gamma_multiply(0.55), "{title}: no dimmed active tick");
                                 assert!((points[0].x - points[1].x).abs() > 0.01,
                                     "{title}: no upright tick line");
                             }
@@ -2704,8 +2776,8 @@ mod tests {
                     assert!(!title_elided && !reason_elided);
                     assert!(title_clip.expand(0.5).contains_rect(title_box));
                     assert!(reason_clip.expand(0.5).contains_rect(reason_box));
-                    assert!(title_box.bottom() < rails[0].top() + 0.01);
-                    assert!(reason_box.bottom() < rails[0].top() + 0.01);
+                    assert!(title_box.bottom() < rail.top() + 0.01);
+                    assert!(reason_box.bottom() < rail.top() + 0.01);
                 }
             }
 
@@ -2714,17 +2786,31 @@ mod tests {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             for invalid in [None, Some(f32::NAN), Some(-0.25), Some(1.25)] {
+                let events = if invalid.is_none() {
+                    performance_test_press(pos2(80.0, 86.0))
+                } else {
+                    Vec::new()
+                };
                 let mut bar = Rect::NOTHING;
-                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut row = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
                     let h = paired_performance_row_height(ui.painter(), 299.0 * s, s, "FPS limit", "Off (120 Hz)");
-                    let row = Rect::from_min_size(pos2(36.0, 40.0), vec2(299.0 * s, h * s));
+                    row = Rect::from_min_size(pos2(36.0, 40.0), vec2(299.0 * s, h * s));
+                    let input = performance_test_input_state(ui);
+                    if invalid.is_none() {
+                        assert!(row.contains(pos2(80.0, 86.0)) && input.0 && input.1);
+                    }
                     bar = paint_performance_slider(
                         ui.painter(), row, "FPS limit", "Off (120 Hz)", invalid,
                         &["24", "120"], true, s, None,
                     );
+                    assert_eq!(performance_test_input_state(ui), input, "off/invalid rail changes no input, focus or layout");
                 });
                 crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(bar, Rect::NOTHING);
+                assert_neutral_performance_rail(&out, row, s, false, "off/invalid FPS limit");
                 for draw in &out.shapes {
                     match &draw.shape {
                         Shape::Circle(_) => panic!("off/invalid slider must not paint a thumb"),

@@ -1920,8 +1920,18 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(input, "hi!");
 
-        // 3. Stale image Send fails validation: clears ImageDrafts immediately, and switching chats
-        //    clears chat-image-review-error so returning has neither stale draft nor stale error.
+        // 3. Stale image Send fails validation: clears ImageDrafts immediately, never sends an
+        //    attachment command, and switching chats clears chat-image-review-error so returning
+        //    has neither stale draft nor stale error.
+        struct RejectAttachmentSend(std::cell::Cell<usize>);
+        impl Sender for RejectAttachmentSend {
+            fn send(&self, cmd: Command) {
+                if matches!(cmd, Command::SendChatAttachment { .. }) {
+                    self.0.set(self.0.get() + 1);
+                }
+            }
+        }
+        let sender = RejectAttachmentSend(std::cell::Cell::new(0));
         let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
             let id = direct_attachment_id(ui, &state, peer);
             let frame = ui.ctx().cumulative_frame_nr();
@@ -1930,7 +1940,18 @@ mod tests {
                 data.insert_temp(id, ChatAttachment::Image(stale_path.clone()));
                 data.insert_temp(id.with("selected-frame"), frame.saturating_sub(1));
             });
-            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            let _ = chat_body_visible(ui, &t, &state, &sender, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // egui::Modal uses an anchored Area whose first pass is an invisible sizing pass;
+        // paint the scheduled next frame so the modal and its Send button are visible and hit-testable.
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let _ = chat_body_visible(ui, &t, &state, &sender, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
         let send_label = format!("{}  {}", icons::SEND, t!("Send"));
@@ -1946,7 +1967,7 @@ mod tests {
             },
         ];
         let mut out = ctx.run_ui(raw(press), |ui| {
-            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            let _ = chat_body_visible(ui, &t, &state, &sender, 2, &mut input, 300.0, false);
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
 
@@ -1961,23 +1982,27 @@ mod tests {
         ];
         let mut out = ctx.run_ui(raw(release), |ui| {
             let id = direct_attachment_id(ui, &state, peer);
-            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            let _ = chat_body_visible(ui, &t, &state, &sender, 2, &mut input, 300.0, false);
             assert!(direct_attachment_open(ui, id));
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(sender.0.get(), 0);
         assert!(image_draft(&ctx, 1, 4, peer).is_none());
-        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_some()));
+        let error_id = review_error_id(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(error_id).is_some()));
 
         for friend in [3, 2] {
             let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
                 let id = direct_attachment_id(ui, &state, peer);
-                let _ = chat_body_visible(ui, &t, &state, &NoSend, friend, &mut input, 300.0, false);
+                let _ = chat_body_visible(ui, &t, &state, &sender, friend, &mut input, 300.0, false);
                 assert!(!direct_attachment_open(ui, id));
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
         }
+        assert_eq!(sender.0.get(), 0);
+        assert_eq!(input, "hi!");
         assert!(image_draft(&ctx, 1, 4, peer).is_none());
-        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_none()));
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(error_id).is_none()));
     }
 
     #[test]

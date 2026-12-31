@@ -864,6 +864,7 @@ mod tests {
 
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
+            assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
             let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 720.));
             let theme = super::super::Theme::default();
             let mut gestures = Gestures::default();
@@ -888,7 +889,9 @@ mod tests {
                     egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
                     _ => None,
                 }).collect::<Vec<_>>();
-                assert!(text.iter().any(|s| s.contains("Studio")), "room identity remains visible");
+                // Steam Game Mode qa_caption paints section headers in uppercase.
+                let room_upper = "Studio".to_uppercase();
+                assert!(text.iter().any(|s| s.contains(room_upper.as_str())), "room identity remains visible");
                 assert!(text.iter().any(|s| s.contains(t!("Leave voice chat"))), "the safety action stays available");
                 assert!(!text.iter().any(|s| s.contains(t!("Incoming voice call"))));
                 text
@@ -1261,8 +1264,11 @@ mod tests {
             }).collect::<Vec<_>>();
             assert!(text.iter().any(|label| label.contains(t!("Microphone mute"))));
             assert!(text.iter().any(|label| label.contains(t!("Leave voice chat"))));
-            assert!(!text.iter().any(|label| label.contains("Synthetic member") || label.contains("Studio")
-                || label.starts_with(t!("Talking")) || label.contains(t!("People in voice chat"))),
+            assert!(!text.iter().any(|label| {
+                let upper = label.to_uppercase();
+                label.contains("Synthetic member") || upper.contains("STUDIO") || upper.contains("TEST PARTY")
+                    || label.starts_with(t!("Talking")) || label.contains(t!("People in voice chat"))
+            }),
                 "retired admission keeps safety controls, not cached identity, activity or roster navigation");
             assert_eq!(s.voice, before, "navigation and B never dial, leave, mute or join");
         }
@@ -1362,27 +1368,40 @@ mod tests {
                 _ => None,
             }).collect()
         };
+        // Steam Game Mode qa_caption renders section headers via sp_section_header (uppercase).
+        let caption = |label: &str| label.to_uppercase();
         let assert_suppressed = |text: &[String], expected_feedback: &str| {
-            assert!(text.iter().any(|s| s == t!("Not confirmed")), "pending leave must not claim active phase");
+            let not_confirmed = caption(t!("Not confirmed"));
+            let feedback_upper = caption(expected_feedback);
+            let in_voice_upper = caption(t!("In voice chat"));
+            let talking_upper = caption(t!("Talking"));
+            let open_party_upper = caption(t!("People in voice chat"));
+            let speakers_upper = caption(t!("Speakers or headphones"));
+            assert!(text.iter().any(|s| s == &not_confirmed), "pending leave must not claim active phase");
             assert!(text.iter().any(|s| s.contains(t!("Microphone mute"))), "one-way mute remains visible");
             assert!(text.iter().any(|s| s.contains(t!("Leave voice chat"))), "leave row remains visible");
-            assert!(text.iter().any(|s| s == expected_feedback), "honest leave feedback must be painted");
-            assert!(!text.iter().any(|s| s == t!("In voice chat")), "late InCall must not paint In voice chat");
-            assert!(!text.iter().any(|s| s.contains("Studio") || s.contains("Test party")),
-                "pending leave must not paint old room identity");
-            assert!(!text.iter().any(|s| s.starts_with(t!("Talking"))),
+            assert!(text.iter().any(|s| s == expected_feedback) && text.iter().any(|s| s == &feedback_upper),
+                "honest leave feedback must be painted");
+            assert!(!text.iter().any(|s| s == t!("In voice chat") || s == &in_voice_upper),
+                "late InCall must not paint In voice chat");
+            assert!(!text.iter().any(|s| {
+                let upper = s.to_uppercase();
+                upper.contains("STUDIO") || upper.contains("TEST PARTY")
+            }), "pending leave must not paint old room identity");
+            assert!(!text.iter().any(|s| s.starts_with(t!("Talking")) || s.to_uppercase().starts_with(talking_upper.as_str())),
                 "pending leave must not paint local or remote talking");
-            assert!(!text.iter().any(|s| s.contains("Synthetic member")),
+            assert!(!text.iter().any(|s| s.contains("Synthetic member") || s.to_uppercase().contains("SYNTHETIC MEMBER")),
                 "pending leave must not paint old party roster");
-            assert!(!text.iter().any(|s| s.contains(t!("People in voice chat"))),
+            assert!(!text.iter().any(|s| s.contains(t!("People in voice chat")) || s.to_uppercase().contains(open_party_upper.as_str())),
                 "pending leave must not allow opening the old room");
-            assert!(!text.iter().any(|s| s.contains(t!("On"))),
+            assert!(!text.iter().any(|s| s.contains(t!("On")) || s.to_uppercase().contains(speakers_upper.as_str())),
                 "pending leave must not paint active playback");
         };
 
         // 1. Same-frame QAM submission -> old Connecting snapshot and late InCall snapshot.
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
         let mut focus = crate::bigpicture::focus::Focus::default();
         let mut gestures = Gestures::default();
 
@@ -1433,6 +1452,7 @@ mod tests {
         // 2. Cross-page submission (shared leave receipt from full voice page) -> late InCall.
         let cross_ctx = egui::Context::default();
         ui::install_fonts(&cross_ctx);
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&cross_ctx));
         let shared_receipt = client.try_leave_voice_call(scope).expect("synthetic queued leave receipt");
         let mut cross_focus = crate::bigpicture::focus::Focus::default();
         let mut cross_gestures = Gestures::default();
@@ -1483,11 +1503,18 @@ mod tests {
         });
         crate::test_textures::finish_frame(&ctx, &mut retired_after_reject);
         let retired_text = collect_text(&retired_after_reject);
-        assert!(retired_text.iter().any(|s| s == rejected_label));
-        assert!(retired_text.iter().any(|s| s == t!("Not confirmed")));
-        assert!(!retired_text.iter().any(|s| s == t!("In voice chat") || s.contains("Studio")
-            || s.contains("Synthetic member") || s.starts_with(t!("Talking"))
-            || s.contains(t!("People in voice chat"))),
+        let rejected_upper = caption(rejected_label);
+        let not_confirmed_upper = caption(t!("Not confirmed"));
+        let in_voice_upper = caption(t!("In voice chat"));
+        assert!(retired_text.iter().any(|s| s == rejected_label)
+            && retired_text.iter().any(|s| s == &rejected_upper));
+        assert!(retired_text.iter().any(|s| s == &not_confirmed_upper));
+        assert!(!retired_text.iter().any(|s| {
+            let upper = s.to_uppercase();
+            s == t!("In voice chat") || upper == in_voice_upper || upper.contains("STUDIO")
+                || s.contains("Synthetic member") || s.starts_with(t!("Talking"))
+                || s.contains(t!("People in voice chat"))
+        }),
             "rejection without live room lease must not fabricate call media or navigation");
 
         // With live room lease and current verified media, rejection restores current call evidence
@@ -1506,9 +1533,10 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut restored_out);
         assert_eq!(retry_first, None, "rejected Leave needs a fresh frame before retry");
         let restored_text = collect_text(&restored_out);
-        assert!(restored_text.iter().any(|s| s == rejected_label));
-        assert!(restored_text.iter().any(|s| s == t!("In voice chat")));
-        assert!(restored_text.iter().any(|s| s.contains("Studio")));
+        assert!(restored_text.iter().any(|s| s == rejected_label)
+            && restored_text.iter().any(|s| s == &rejected_upper));
+        assert!(restored_text.iter().any(|s| s == &in_voice_upper));
+        assert!(restored_text.iter().any(|s| s.contains("STUDIO")));
         assert!(restored_text.iter().any(|s| s.contains("Synthetic member")));
         assert!(restored_text.iter().any(|s| s.starts_with(t!("Talking"))));
         assert!(restored_text.iter().any(|s| s.contains(t!("People in voice chat"))));
@@ -1544,11 +1572,15 @@ mod tests {
         });
         crate::test_textures::finish_frame(&ctx, &mut next_out);
         let next_text = collect_text(&next_out);
-        assert!(!next_text.iter().any(|s| s == rejected_label || s == t!("Waiting for confirmation")),
+        let waiting_upper = caption(t!("Waiting for confirmation"));
+        assert!(!next_text.iter().any(|s| {
+            s == rejected_label || s == &rejected_upper
+                || s == t!("Waiting for confirmation") || s == &waiting_upper
+        }),
             "new generation must not inherit old call leave feedback");
         assert!(!next_text.iter().any(|s| s.starts_with(t!("Talking"))),
             "new generation must not inherit old verified routes to light Talking");
-        assert!(next_text.iter().any(|s| s.contains("Studio")));
+        assert!(next_text.iter().any(|s| s.contains("STUDIO")));
         assert!(next_text.iter().any(|s| s.contains(t!("People in voice chat"))));
     }
 }

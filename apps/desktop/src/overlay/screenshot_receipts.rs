@@ -756,26 +756,102 @@ impl TargetError {
     }
 }
 
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_host_path(s: &str) -> bool {
+    let is_unix_path = s.starts_with('/') && s.len() > 1 && s[1..].contains('/');
+    let is_home_path = s.starts_with("~/") || s.starts_with("~\\");
+    let is_win_drive_path = s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && matches!(s.as_bytes()[2], b'\\' | b'/');
+    let is_unc_path = s.starts_with("\\\\") && s.len() > 2 && s[2..].contains(['\\', '/']);
+    is_unix_path || is_home_path || is_win_drive_path || is_unc_path
+}
+
+fn cross_platform_basename_from_parts<'a>(parts: &[&'a str], is_unix_abs: bool) -> Option<&'a str> {
+    let last = *parts.last()?;
+    if last.is_empty()
+        || last == "."
+        || last == ".."
+        || last == "~"
+        || is_windows_drive_prefix(last)
+    {
+        return None;
+    }
+    // Never surface a bare home directory (`C:\Users\alice`, `/home/alice`, `/Users/alice`) as a filename.
+    if parts.len() == 3
+        && is_windows_drive_prefix(parts[0])
+        && parts[1].eq_ignore_ascii_case("users")
+    {
+        return None;
+    }
+    if is_unix_abs
+        && parts.len() == 2
+        && (parts[0] == "home" || parts[0].eq_ignore_ascii_case("users"))
+    {
+        return None;
+    }
+    Some(last)
+}
+
+fn cross_platform_basename(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.ends_with('/') || raw.ends_with('\\') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        let parts: Vec<&str> = rest.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            return None;
+        }
+        return cross_platform_basename_from_parts(&parts, false);
+    }
+    if let Some(rest) = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("\\\\.\\"))
+    {
+        return cross_platform_basename(rest);
+    }
+    if let Some(unc_rest) = raw.strip_prefix("\\\\") {
+        let parts: Vec<&str> = unc_rest.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 2 {
+            return None;
+        }
+        return cross_platform_basename_from_parts(&parts, false);
+    }
+    let is_unix_abs = raw.starts_with('/');
+    let parts: Vec<&str> = raw.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    cross_platform_basename_from_parts(&parts, is_unix_abs)
+}
+
 /// Remove absolute Unix/Windows host filesystem paths from user-facing receipt
 /// text so error messages and saved receipts never leak host directory trees.
 pub(super) fn redact_host_paths(raw: &str) -> String {
     let mut out = Vec::new();
     for token in raw.split_whitespace() {
         let stripped = token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':'));
-        let is_unix_path = stripped.starts_with('/') && stripped.len() > 1 && stripped[1..].contains('/');
-        let is_home_path = stripped.starts_with("~/");
-        let is_win_path = stripped.len() >= 3
-            && stripped.as_bytes()[0].is_ascii_alphabetic()
-            && stripped.as_bytes()[1] == b':'
-            && matches!(stripped.as_bytes()[2], b'\\' | b'/');
-        if is_unix_path || is_home_path || is_win_path {
-            if let Some(name) = Path::new(stripped).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) {
-                out.push(name.to_string());
+        let (prefix, candidate) = if is_host_path(stripped) {
+            ("", stripped)
+        } else if let Some((key, val)) = stripped.split_once('=') {
+            let trimmed_val = val.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'));
+            if is_host_path(trimmed_val) {
+                (key, trimmed_val)
             } else {
-                out.push("[path]".to_string());
+                out.push(token.to_string());
+                continue;
             }
         } else {
             out.push(token.to_string());
+            continue;
+        };
+        let replacement = cross_platform_basename(candidate).unwrap_or("[path]");
+        if prefix.is_empty() {
+            out.push(replacement.to_string());
+        } else {
+            out.push(format!("{prefix}={replacement}"));
         }
     }
     out.join(" ")
@@ -800,9 +876,15 @@ pub(super) fn format_receipt_summary(receipt: &ScreenshotReceipt) -> Option<(Str
                 return None;
             }
             // Unknown-path acknowledgement is not a saved receipt.
-            let name = path.as_deref()?
-                .file_name()
-                .and_then(|n| n.to_str())
+            let saved_path = path.as_deref()?;
+            let raw_name = match saved_path.to_str() {
+                Some(s) => cross_platform_basename(s),
+                None => saved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(cross_platform_basename),
+            };
+            let name = raw_name
                 .map(|n| super::achievement_notifications::clean_toast_text(n, 64))
                 .filter(|n| !n.is_empty());
             let text = match name {
@@ -2134,6 +2216,73 @@ mod tests {
 
         let win_redacted = redact_host_paths("failed at C:\\Users\\alice\\Shots\\img.png");
         assert!(!win_redacted.contains("C:\\Users\\alice"));
+        assert!(!win_redacted.contains("C:"));
+        assert!(!win_redacted.contains("alice"));
+        assert!(win_redacted.contains("img.png"));
+
+        let win_slash = redact_host_paths("write error D:/Users/bob/Shots/shot_03.png");
+        assert!(win_slash.contains("shot_03.png"));
+        assert!(!win_slash.contains("D:"));
+        assert!(!win_slash.contains("bob"));
+
+        let win_ext = redact_host_paths("denied \\\\?\\C:\\Users\\alice\\Shots\\shot_04.png");
+        assert!(win_ext.contains("shot_04.png"));
+        assert!(!win_ext.contains("C:"));
+        assert!(!win_ext.contains("alice"));
+
+        let unc_file = redact_host_paths("denied \\\\filesrv\\share\\alice\\shot_05.png");
+        assert!(unc_file.contains("shot_05.png"));
+        assert!(!unc_file.contains("filesrv"));
+        assert!(!unc_file.contains("alice"));
+
+        let home_file = redact_host_paths("denied ~/Pictures/shot_06.png");
+        assert!(home_file.contains("shot_06.png"));
+        assert!(!home_file.contains("~/"));
+        assert!(!home_file.contains("Pictures"));
+
+        let kv_path = redact_host_paths("failed path=C:\\Users\\alice\\Shots\\shot_07.png");
+        assert_eq!(kv_path, "failed path=shot_07.png");
+
+        for bare in [
+            "denied C:\\Users\\alice",
+            "denied C:\\Users\\alice\\",
+            "denied C:\\",
+            "denied /home/alice",
+            "denied /Users/alice",
+            "denied \\\\filesrv\\share",
+            "denied ~/",
+        ] {
+            let redacted = redact_host_paths(bare);
+            assert_eq!(redacted, "denied [path]", "unexpected redaction for {bare}");
+        }
+
+        let win_saved = ScreenshotReceipt {
+            app_id: 440,
+            account_id: 1001,
+            outcome: ReceiptOutcome::Saved {
+                path: Some(PathBuf::from("C:\\Users\\alice\\Shots\\win_shot.png")),
+            },
+            upload: UploadDisposition::LocalOnly,
+        };
+        let (win_saved_text, is_err) = format_receipt_summary(&win_saved).unwrap();
+        assert!(!is_err);
+        assert!(win_saved_text.contains("win_shot.png"));
+        assert!(!win_saved_text.contains("C:"));
+        assert!(!win_saved_text.contains("alice"));
+        assert!(!win_saved_text.contains("Shots"));
+
+        let err_detail = TargetError::WriteFailed(
+            "cannot open C:\\Users\\alice\\Shots\\err_shot.png".into(),
+        )
+        .detail();
+        assert!(err_detail.contains("err_shot.png"));
+        assert!(!err_detail.contains("C:"));
+        assert!(!err_detail.contains("alice"));
+
+        assert_eq!(
+            redact_host_paths("permission denied (code 13): retry 2/3"),
+            "permission denied (code 13): retry 2/3"
+        );
     }
 
     #[test]

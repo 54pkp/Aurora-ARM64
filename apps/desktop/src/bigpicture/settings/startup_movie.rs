@@ -1908,7 +1908,9 @@ mod tests {
         login(&mut state, 11, 2);
         let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
         let mut gate = LoadGate::default();
+        assert_eq!(MovieReply::observe(&state), MovieReply::None);
         let (send, cat) = observe_visit(&state, &mut gate, scope, 10, 1.0);
+        assert!(!gate.may_retry(1.0));
         assert!(send && !cat.available);
         assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 1.0), Some(t!("Loading…")));
         assert!(!observe_visit(&state, &mut gate, scope, 10, 1.0).0);
@@ -1919,32 +1921,50 @@ mod tests {
         assert!(wait.as_secs_f64() > 10.0 && wait.as_secs_f64() < 11.0);
         let returned = Scope { visit: 6, ..scope };
         assert!(!observe_visit(&state, &mut gate, returned, 15, 5.8).0);
+        assert_eq!(MovieReply::observe(&state), MovieReply::Pending(a));
+        // A second settings view adopts the running request, without reissuing it.
+        let mut joining = LoadGate::default();
+        assert!(!observe_visit(&state, &mut joining, returned, 15, 5.8).0);
+        assert!(joining.remaining_wait(false, cat.stamp(), 5.8).is_some());
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 5.8), Some(t!("Loading…")));
         // Unrelated profile changes do not resolve the actual CM operation.
         state.apply(&client::Event::ProfileEdit(Err("synthetic web unavailable".into())));
         assert!(!observe_visit(&state, &mut gate, returned, 16, 5.9).0);
         assert!(gate.waiting && !gate.failed);
         fail(&mut state, a);
+        assert_eq!(MovieReply::observe(&state), MovieReply::Failed(a));
         let (send, cat) = observe_visit(&state, &mut gate, returned, 17, 6.0);
         assert!(!send && !cat.available && gate.may_retry(6.0));
         assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 6.0), Some(t!("Startup movie list is unavailable.")));
         assert!(gate.remaining_wait(false, cat.stamp(), 6.0).is_none());
         assert!(gate.request_with_reply(returned.login(), false, 6.5, true, MovieReply::observe(&state)));
         assert!(!gate.request_with_reply(returned.login(), false, 6.6, true, MovieReply::observe(&state)));
+        assert!(!observe_visit(&state, &mut gate, returned, 17, 6.7).0);
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 6.7), Some(t!("Loading…")));
+        assert!(!gate.may_retry(6.7));
         let b = ticket(11, 2, 2);
         start(&mut state, b);
+        assert_eq!(MovieReply::observe(&state), MovieReply::Pending(b));
         // Same error is a new accepted terminal, not an unchanged hash.
         fail(&mut state, a);
-        assert!(!observe_visit(&state, &mut gate, returned, 18, 6.7).0);
+        assert_eq!(MovieReply::observe(&state), MovieReply::Pending(b), "late old ticket must not settle retry");
+        assert!(!observe_visit(&state, &mut gate, returned, 18, 6.9).0);
+        assert!(!gate.may_retry(6.9));
         assert!(gate.waiting);
         fail(&mut state, b);
         assert!(!observe_visit(&state, &mut gate, returned, 19, 7.0).0);
         assert!(gate.may_retry(7.0));
+        assert_eq!(MovieReply::observe(&state), MovieReply::Failed(b));
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 7.0), Some(t!("Startup movie list is unavailable.")));
         let revisit = Scope { visit: 7, ..scope };
         assert!(observe_visit(&state, &mut gate, revisit, 25, 8.0).0);
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 8.0), Some(t!("Loading…")));
+        assert!(!observe_visit(&state, &mut gate, revisit, 26, 8.1).0);
         let c = ticket(11, 2, 3);
         start(&mut state, c);
         ready(&mut state, c, vec![]);
-        let (_, empty) = observe_visit(&state, &mut gate, revisit, 26, 9.0);
+        let (send, empty) = observe_visit(&state, &mut gate, revisit, 27, 9.0);
+        assert!(!send && gate.remaining_wait(empty.available, empty.stamp(), 9.0).is_none());
         assert!(empty.available && empty.rows.is_empty() && !gate.waiting);
         assert_eq!(catalog_intro_status(&empty, empty.stamp(), gate, 9.0), Some(t!("You don't own any yet. They're in the Points Shop.")));
         let cached_return = Scope { visit: 8, ..scope };
@@ -1957,7 +1977,8 @@ mod tests {
         let d = ticket(11, 2, 4);
         start(&mut state, d);
         ready(&mut state, d, rows.clone());
-        let (_, mixed) = observe_visit(&state, &mut gate, cached_return, 41, 31.0);
+        let (send, mixed) = observe_visit(&state, &mut gate, cached_return, 41, 31.0);
+        assert!(!send && mixed.available);
         assert_eq!(mixed.rows.iter().map(|r| (r.id, r.playable.is_some())).collect::<Vec<_>>(),
             vec![(5,true),(9,true),(1,false),(3,false)]);
         assert_eq!(catalog_intro_status(&mixed, mixed.stamp(), gate, 31.0), None);

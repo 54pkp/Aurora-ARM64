@@ -21036,9 +21036,11 @@ fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discuss
                     (out_row.unwrap(), out_target, out_allow)
                 };
 
-                // Measure copy row, align at top of clip (fully visible), then shift up 8px (half-clipped).
+                // Measure copy row, align 1px inside the top of clip (within draw_action's
+                // 2px subpixel-rounding fit headroom so f32 accumulation never lands 1 ULP
+                // above clip.top()), then shift up 8px (half-clipped).
                 let (measured, _, _) = paint_report_footer(&mut drawer, 0.0, copy_id);
-                let align_top = (measured.top() - clip.top()).max(0.0);
+                let align_top = (measured.top() - clip.top() - 1.0).max(0.0);
                 let (original, target_full, allow_full) = paint_report_footer(&mut drawer, align_top, copy_id);
                 assert!(clip.contains_rect(original));
                 assert_eq!(target_full, Some(original));

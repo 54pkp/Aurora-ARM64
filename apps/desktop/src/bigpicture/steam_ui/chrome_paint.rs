@@ -727,8 +727,22 @@ fn re5_header_layout_with_text(
             _ => 12.0,
         })
     });
+    let bell_need = if flags.bell {
+        (RE5_BELL_ENTRY_MIN * nominal - floors[RE5_BELL_LANE])
+            .clamp(0.0, (desired[RE5_BELL_LANE] - floors[RE5_BELL_LANE]).max(0.0))
+    } else { 0.0 };
+    let avatar_need = if flags.avatar {
+        (desired[RE5_AVATAR_LANE] - floors[RE5_AVATAR_LANE]).max(0.0)
+    } else { 0.0 };
+    let square_need = ((RE5_AVATAR_SIDE + RE5_AVATAR_LEADING_GAP) * nominal
+        - floors[RE5_AVATAR_LANE]).clamp(0.0, avatar_need);
     let minimum = floors.iter().sum::<f32>() + reason_floor;
-    let left_reserve = left_preferred.min((space - minimum).max(left_preferred.min(40.0)));
+    // Yield extra left-field padding before squeezing the protected bell and
+    // account-square+gap budgets at scaled narrow widths, while keeping at
+    // least 44px so an expanded search field retains ink (> 50 * status_unit
+    // when cells sit at their 32px floor).
+    let left_reserve = left_preferred
+        .min((space - (minimum + bell_need + square_need)).max(left_preferred.min(44.0)));
     let allocation_space = (space - left_reserve).max(0.0);
     // Tight widths give up reason and decorative padding before the clock
     // or a control. If even the reduced floors cannot fit, scale them as a
@@ -771,21 +785,12 @@ fn re5_header_layout_with_text(
     // clock's reading floor.
     let surplus = (status_space - status_minimum).max(0.0);
     let clock_need = (desired[RE5_CLOCK_LANE].min(128.0 * nominal) - floors[RE5_CLOCK_LANE]).max(0.0);
-    let bell_need = if flags.bell {
-        (RE5_BELL_ENTRY_MIN * nominal - floors[RE5_BELL_LANE])
-            .clamp(0.0, (desired[RE5_BELL_LANE] - floors[RE5_BELL_LANE]).max(0.0))
-    } else { 0.0 };
-    let avatar_need = if flags.avatar {
-        (desired[RE5_AVATAR_LANE] - floors[RE5_AVATAR_LANE]).max(0.0)
-    } else { 0.0 };
     let trailing_need = clock_need + bell_need + avatar_need;
     let trailing_fit = (surplus / trailing_need.max(0.001)).min(1.0);
     let trailing_budget = trailing_need * trailing_fit;
     let mut clock_priority = clock_need * trailing_fit;
     let mut bell_priority = bell_need * trailing_fit;
     let mut avatar_priority = avatar_need * trailing_fit;
-    let square_need = ((RE5_AVATAR_SIDE + RE5_AVATAR_LEADING_GAP) * nominal
-        - floors[RE5_AVATAR_LANE]).clamp(0.0, avatar_need);
     // Transfer only from the clock's surplus, not its floor, and only
     // enough to keep the account square+gap and bell entry reachable.
     let square_shortfall = (square_need - avatar_priority).max(0.0).min(clock_priority);

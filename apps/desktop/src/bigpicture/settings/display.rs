@@ -785,7 +785,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 color_known && !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx,
                 launcher_scope, dock_visible);
             insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
-                color_known && !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
+                color_known && !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting,
+                || supports_night_tint(ctx));
             let lens_at = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW));
             let lens_scope = lens_at.and_then(|_| DisplayScaleAnchorScope::live(bp, f, ctx));
             let lens_pending = poll_magnifier_row(bp, f, ctx, lens_scope);
@@ -2236,7 +2237,7 @@ fn night_tint_status(ctx: &egui::Context, cfg: display_ergonomics::NightModeConf
 }
 
 fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
-    painted: ColorEditWitness, wake: u64, editable: bool) {
+    painted: ColorEditWitness, wake: u64, editable: bool, tint_available: impl FnOnce() -> bool) {
     let Some(index) = rows.iter().rposition(|row| matches!(row,
         Row::Toggle { key, .. } | Row::Choice { key, .. } if key.starts_with("disp-night-"))) else { return };
     let open = advanced_open(ctx, visit);
@@ -2269,7 +2270,8 @@ fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
                         |_, night| night.color_temp_kelvin = next);
                 }
             })));
-    let available = supports_night_tint(ctx);
+    // Read the live capability only when building an editable, open detail.
+    let available = tint_available();
     let cfg = painted.night_mode;
     let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten();
     let preview = night_preview_state(cfg, time, |tint, strength|
@@ -2588,32 +2590,53 @@ mod w06_display_controls_tests {
         });
     }
 
+    fn synthetic_night_witness(night_mode: display_ergonomics::NightModeConfig) -> ColorEditWitness {
+        ColorEditWitness { settings: Default::default(), night_mode, profile: None, revision: 0 }
+    }
+
     #[test]
     fn w52_saved_tint_is_read_only_without_output_and_hidden_when_folded() {
         let ctx = egui::Context::default();
-        let mut painted = SettingsState::default().color_edit_witness();
-        painted.night_mode = display_ergonomics::NightModeConfig {
+        let painted = synthetic_night_witness(display_ergonomics::NightModeConfig {
+            enabled: false,
             advanced: Some(NightTint { hue_deg: 4, peak_pct: 93, shadow_pct: -75 }),
             ..Default::default()
-        };
+        });
         let rows = |editable| {
             let mut rows = vec![fixture_choice("disp-night-temp")];
-            insert_night_advanced(&mut rows, 11, &ctx, painted, 8, editable);
+            insert_night_advanced(&mut rows, 11, &ctx, painted, 8, editable, || false);
             rows
         };
-        assert_eq!(rows(true).len(), 2);
+        let assert_folded = |rows: &[Row]| {
+            assert!(matches!(rows, [Row::Choice { key: warmth, .. }, Row::Button { key, label, .. }]
+                if warmth == "disp-night-temp" && key == ADVANCED_VIEW && label == t!("Advanced View")));
+        };
+        assert_folded(&rows(true));
         set_advanced_open(&ctx, 11, true);
         let expanded = rows(true);
-        for (at, caption, count) in [(2, "4°", 61), (3, "93%", 51), (4, "-75%", 201)] {
-            let Row::Choice { value, wide_slider: Some(slider), .. } = &expanded[at] else { panic!() };
+        assert_eq!(expanded.len(), 9);
+        assert!(matches!(&expanded[2], Row::Info { label, value }
+            if label == t!("Night Mode Tint") && value == night_preview_label(NightPreview::Modelled)));
+        for (at, axis, caption, count) in [
+            (3, "disp-night-hue", "4°", 61),
+            (4, "disp-night-peak", "93%", 51),
+            (5, "disp-night-shadow", "-75%", 201),
+        ] {
+            let Row::Choice { key, value, at_start, at_end, wide_slider: Some(slider), .. } = &expanded[at]
+                else { panic!("missing saved {axis} slider") };
+            assert_eq!(key, axis);
             assert_eq!(value, caption);
             assert_eq!(slider.steps, count);
-            assert!(!slider.enabled);
+            assert!(!slider.enabled && *at_start && *at_end);
         }
-        assert!(matches!(&expanded[6], Row::Button { key, .. } if key == NIGHT_RESET));
+        assert!(matches!(&expanded[6], Row::Info { label, value }
+            if label == t!("Launcher night tint") && value == t!("Unavailable")));
+        assert!(matches!(&expanded[7], Row::Button { key, .. } if key == NIGHT_RESET));
+        assert!(matches!(&expanded[8], Row::Button { key, label, .. }
+            if key == ADVANCED_VIEW && label == t!("Basic View")));
         assert!(!rows(false).iter().any(|row| matches!(row, Row::Button { key, .. } if key == NIGHT_RESET)));
         set_advanced_open(&ctx, 11, false);
-        assert_eq!(rows(true).len(), 2);
+        assert_folded(&rows(true));
     }
 
     #[test]
@@ -2638,12 +2661,12 @@ mod w06_display_controls_tests {
     #[test]
     fn w52_night_detail_is_visit_local_and_keeps_the_ordinary_display_rows() {
         let ctx = egui::Context::default();
-        let mut painted = SettingsState::default().color_edit_witness();
-        painted.night_mode.color_temp_kelvin = 3625;
-        painted.night_mode.advanced = None;
+        let painted = synthetic_night_witness(display_ergonomics::NightModeConfig {
+            enabled: false, color_temp_kelvin: 3625, advanced: None, ..Default::default()
+        });
         let rows = |visit, editable| {
             let mut rows = vec![fixture_choice("disp-night-temp"), fixture_choice("disp-refresh-rate")];
-            insert_night_advanced(&mut rows, visit, &ctx, painted, 9, editable);
+            insert_night_advanced(&mut rows, visit, &ctx, painted, 9, editable, || false);
             rows
         };
         assert!(matches!(&rows(7, true)[1], Row::Button { key, label, .. }
@@ -2657,10 +2680,14 @@ mod w06_display_controls_tests {
         assert_eq!(options.entries[options.selected.unwrap()].1, "3625K");
         assert_eq!(options.entries.first().unwrap().1, "2700K");
         assert_eq!(options.entries.last().unwrap().1, "6500K");
-        assert!(matches!(&expanded[2], Row::Button { key, .. } if key == NIGHT_RESET));
-        assert!(matches!(&expanded[3], Row::Button { key, label, .. }
+        assert_eq!(expanded.len(), 6);
+        assert!(matches!(&expanded[0], Row::Choice { key, .. } if key == "disp-night-temp"));
+        assert!(matches!(&expanded[2], Row::Info { label, value }
+            if label == t!("Night Mode Tint") && value == night_preview_label(NightPreview::Modelled)));
+        assert!(matches!(&expanded[3], Row::Button { key, .. } if key == NIGHT_RESET));
+        assert!(matches!(&expanded[4], Row::Button { key, label, .. }
             if key == ADVANCED_VIEW && label == t!("Basic View")));
-        assert!(matches!(&expanded[4], Row::Choice { key, .. } if key == "disp-refresh-rate"));
+        assert!(matches!(&expanded[5], Row::Choice { key, .. } if key == "disp-refresh-rate"));
         assert!(matches!(rows(7, false).as_slice(), [Row::Choice { .. }, Row::Info { .. },
             Row::Button { key, .. }, Row::Choice { .. }] if key == ADVANCED_VIEW));
         assert_eq!(rows(8, true).len(), 3);
@@ -2736,8 +2763,9 @@ mod w06_display_controls_tests {
             fixture_choice("disp-night-temp"),
             hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, RuntimeOutputFeedback { hdr: Some(true), ..Default::default() }),
         ];
-        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7,
-            LauncherOutputScope::External, true);
+        let painted = synthetic_night_witness(Default::default());
+        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false,
+            painted, current_wake_epoch(), 5, 7, LauncherOutputScope::External, true);
         assert!(matches!(&rows[0], Row::Choice {
             key, label, value, note, at_start: true, at_end: true, slider_fraction: None,
             wide_slider: Some(WideSlider { kind: WideSliderKind::Brightness, enabled: false, .. }), ..
@@ -2754,8 +2782,12 @@ mod w06_display_controls_tests {
             if key == "disp-auto-image-scale" && label == t!("Automatically Scale Image (external display)")
                 && note == t!("External display scale not confirmed")));
         assert!(matches!(&rows[7], Row::Choice { key, .. } if key == "disp-acc-text-scale"));
+        assert!(matches!(&rows[8], Row::Toggle { key, enabled: false, .. } if key == "disp-night-mode"));
         assert!(matches!(&rows[9], Row::Choice { key, wide_slider: Some(WideSlider { kind: WideSliderKind::NightWarmth, enabled: false, .. }), .. } if key == "disp-night-temp"));
-        assert!(matches!(&rows[10], Row::Choice { key, .. } if key == "disp-refresh-rate"));
+        let locked = night_window_note(false, painted.night_mode).unwrap();
+        assert!(matches!(&rows[10], Row::Info { label, value }
+            if label == t!("Night Mode Schedule") && value == locked));
+        assert!(matches!(&rows[11], Row::Choice { key, .. } if key == "disp-refresh-rate"));
         assert!(!rows.iter().any(display_color_group_member));
     }
 

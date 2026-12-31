@@ -1231,18 +1231,31 @@ mod tests {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
                     "--skip", "--no-auto-login"])
-                .env(CHILD, "1").output().expect("launch offline keyboard first-page fixture");
+                .env(CHILD, "1")
+                // Keep the real SteamApp + Settings frame on the same test
+                // stack as the other native Settings fixtures on ARM debug.
+                .env("RUST_MIN_STACK", "8388608")
+                .output().expect("launch offline keyboard first-page fixture");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains(DONE),
                 "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
             return;
         }
+        run_keyboard_first_page_fixture();
+        println!("{DONE}");
+    }
+
+    // Keep the subprocess launcher itself off the renderer's large stack
+    // frame; only the isolated child needs to construct the real host.
+    #[inline(never)]
+    fn run_keyboard_first_page_fixture() {
         let _profile = client::store::begin_demo_preview(std::env::args_os())
             .unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
         let host_ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(host_ctx);
         let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo, "host must start in its private, offline preview profile");
         app.demo = false;
         app.prefs.bigpicture_instant_menus = true;
         app.state = client::State::default();
@@ -1252,6 +1265,8 @@ mod tests {
             client::Event::LaunchEpoch { owner: 17, epoch: 3 },
             client::Event::Link(client::Link::Online),
         ] { app.state.apply(&event); }
+        assert_eq!(crate::builtin::store::Store::native_theme_points_session(&app.state), Some((17, 3, 9)),
+            "the in-memory fixture must qualify for the real shop row without issuing any action");
 
         for (scale, density) in [(1.42_f32, 1.42_f32), (1.0, 1.0), (1.5, 1.0)] {
             let ctx = egui::Context::default();
@@ -1331,50 +1346,60 @@ mod tests {
             // At the official 1920x1080 @ 1.42x viewport, theme+preview share
             // one full-width card and Active Keyboards + layouts fit on page 1.
             if (density - 1.42).abs() < 0.01 {
-                let cards: Vec<Rect> = shapes.iter().filter_map(|s| match &s.shape {
-                    egui::Shape::Rect(r)
-                        if (r.fill == crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
-                            || r.fill == crate::bigpicture::steam_skin::SpPalette::SETTINGS_FOCUS_END)
-                            && r.rect.width() > screen.width() * 0.60
-                            && r.rect.height() >= 36.0
-                            && r.rect.height() < 160.0 => Some(r.rect),
+                // Read the real painted ink and clip. A discarded, elided or
+                // partially clipped galley is not proof that a layout fits.
+                let visible_ink = |label: &str| shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided => {
+                        let ink = text.visual_bounding_rect();
+                        (ink.is_positive() && screen.contains_rect(ink) && shape.clip_rect.contains_rect(ink)
+                            && ink.bottom() <= screen.bottom() - 40.0).then_some(ink)
+                    }
                     _ => None,
-                }).collect();
-                let mut distinct_cards: Vec<Rect> = Vec::new();
-                for rect in cards {
-                    if let Some(seen) = distinct_cards.iter_mut().find(|seen| (seen.top() - rect.top()).abs() < 2.0) {
-                        if rect.width() > seen.width() { *seen = rect; }
-                    } else {
-                        distinct_cards.push(rect);
+                });
+                let mut cards = Vec::new();
+                for shape in &shapes {
+                    let egui::Shape::Rect(card) = &shape.shape else { continue; };
+                    if (card.fill == crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6
+                        || card.fill == crate::bigpicture::steam_skin::SpPalette::SETTINGS_FOCUS_END)
+                        && card.rect.width() > screen.width() * 0.60
+                        && shape.clip_rect.intersect(card.rect).is_positive()
+                        && !cards.contains(&card.rect)
+                    {
+                        cards.push(card.rect);
                     }
                 }
-                distinct_cards.sort_by(|a, b| a.top().total_cmp(&b.top()));
-                assert!(distinct_cards.len() >= 7, "expected >=7 full-width cards on page 1, got {}", distinct_cards.len());
-                let theme_card = distinct_cards[0];
-                let shop_card = distinct_cards[1];
-                assert!((theme_card.width() - shop_card.width()).abs() < 1.0,
-                    "theme dropdown and preview button must share the same full-width card as adjacent rows");
-                let haptic_card = distinct_cards[2];
-                let desktop_card = distinct_cards[3];
-                let overlay_card = distinct_cards[4];
+                let card_with = |label: &str| {
+                    let ink = visible_ink(label).unwrap_or_else(|| panic!("missing visible {label} ink"));
+                    cards.iter().copied().find(|card| card.contains_rect(ink))
+                        .unwrap_or_else(|| panic!("no full-width painted card contains {label}"))
+                };
+                let theme_card = card_with(t!("Current Keyboard Theme"));
+                let shop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_PointsShop", "Find More Keyboard Themes"));
+                let haptic_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Haptics", t!("Haptics")));
+                let desktop_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")));
+                let overlay_card = card_with(&i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")));
+                let (_, preview_button, preview_clip, _, _) = bp.settings.keyboard_preview.opener
+                    .expect("visible preview must publish its real focus geometry");
+                assert!(theme_card.contains_rect(preview_button) && preview_clip.contains_rect(preview_button)
+                    && (theme_card.left() - shop_card.left()).abs() < 1.0
+                    && (theme_card.width() - shop_card.width()).abs() < 1.0,
+                    "the real preview button must share the full-width theme selector card");
+                assert!([theme_card, shop_card, haptic_card, desktop_card, overlay_card].windows(2)
+                    .all(|pair| pair[0].bottom() <= pair[1].top()), "painted keyboard cards in first-page order");
                 assert!((desktop_card.height() - haptic_card.height()).abs() < 1.0
                     && (overlay_card.height() - haptic_card.height()).abs() < 1.0,
                     "desktop and overlay initial location rows must match single-line haptics height");
+                let page_cards = cards.iter().filter(|card| (card.left() - theme_card.left()).abs() < 1.0
+                    && (card.width() - theme_card.width()).abs() < 1.0
+                    && card.top() >= theme_card.top()).count();
+                assert!(page_cards >= 7, "expected >=7 full-width cards on page 1, got {page_cards}");
 
                 let lang = i18n::language();
                 let qwerty = OskInputLanguage::EnUsQwerty.display_name(lang);
                 let pinyin = OskInputLanguage::ZhCnPinyin.display_name(lang);
-                let has_visible_text = |needle: &str| shapes.iter().any(|s| match &s.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == needle => {
-                        let bounds = text.galley.rect.translate(text.pos.to_vec2());
-                        bounds.top() >= 0.0 && bounds.bottom() <= screen.bottom() - 40.0
-                            && s.clip_rect.intersects(bounds)
-                    }
-                    _ => false,
-                });
-                assert!(has_visible_text(qwerty), "first enabled keyboard layout must be visible on page 1");
-                assert!(has_visible_text(pinyin), "second enabled keyboard layout must be visible on page 1");
-                assert!(has_visible_text(t!("Automatic (language and input field)")),
+                assert!(visible_ink(qwerty).is_some(), "first enabled keyboard layout must be visible on page 1");
+                assert!(visible_ink(pinyin).is_some(), "second enabled keyboard layout must be visible on page 1");
+                assert!(visible_ink(t!("Automatic (language and input field)")).is_some(),
                     "real automatic keyboard status must be visible on page 1");
             }
 
@@ -1390,7 +1415,6 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(expected));
             }
         }
-        println!("{DONE}");
     }
 
 }

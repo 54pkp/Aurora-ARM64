@@ -1897,25 +1897,54 @@ pub struct SoundtrackControlVisual {
 
 fn soundtrack_label_layout(
     p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
-) -> Option<(Rect, std::sync::Arc<egui::Galley>)> {
+) -> Option<(Rect, Pos2, std::sync::Arc<egui::Galley>)> {
     let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
     let inner = rect.shrink2(vec2(pad, 0.0));
-    if !rect_is_finite(inner) || !inner.is_positive() { return None; }
-    // Font metrics vary with language, font and scale. Prefer the
-    // requested wrap; if it cannot fit vertically, use a measured single
-    // line with ellipsis rather than clipping part of either line.
-    for max_rows in (1..=lines).rev() {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = inner.width();
-        job.wrap.max_rows = max_rows;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
-        job.append(label, 0.0, egui::text::TextFormat {
-            font_id: font_regular(size * scale), color: ink, ..Default::default()
-        });
-        let text = p.layout_job(job);
-        if text.size().y <= inner.height() && text.size().x <= inner.width() + 0.001 {
-            return Some((inner, text));
+    if !rect_is_finite(inner) || !inner.is_positive() || label.is_empty() {
+        return None;
+    }
+
+    let ppp = p.ctx().pixels_per_point();
+    if !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
+    let font_size = size * scale;
+    // The lane is fixed, not a width negotiation with a UI layout pass.
+    // Do not let epaint's GUI rounding add its normal half-point wrap slack.
+    // Measure physical glyph ink as well as the galley's logical rectangle:
+    // side bearings, overflow glyphs and pixel snapping can otherwise turn
+    // an apparently fitting run into clipped or entirely omitted metadata.
+    for font_size in [font_size, font_size * 0.875, font_size * 0.75] {
+        for max_rows in (1..=lines).rev() {
+            for reserve_px in [0.0, 2.0] {
+                let wrap_width = inner.width() - reserve_px / ppp;
+                if wrap_width <= 0.0 {
+                    continue;
+                }
+                let mut job = egui::text::LayoutJob::default();
+                job.round_output_to_gui = false;
+                job.wrap.max_width = wrap_width;
+                job.wrap.max_rows = max_rows;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('\u{2026}');
+                job.append(label, 0.0, egui::text::TextFormat {
+                    font_id: font_regular(font_size), color: ink, ..Default::default()
+                });
+                let text = p.layout_job(job);
+                if !text.mesh_bounds.is_positive() {
+                    continue;
+                }
+                let bounds = Rect::from_min_size(Pos2::ZERO, text.size()).union(text.mesh_bounds);
+                let min_x = ((inner.left() - bounds.left()) * ppp).ceil();
+                let max_x = ((inner.right() - bounds.right()) * ppp).floor();
+                let min_y = ((inner.top() - bounds.top()) * ppp).ceil();
+                let max_y = ((inner.bottom() - bounds.bottom()) * ppp).floor();
+                if min_x <= max_x && min_y <= max_y {
+                    let centered_y = ((inner.center().y - text.size().y * 0.5) * ppp).round();
+                    let origin = pos2(min_x / ppp, centered_y.clamp(min_y, max_y) / ppp);
+                    return Some((inner, origin, text));
+                }
+            }
         }
     }
     None
@@ -1924,12 +1953,13 @@ fn soundtrack_label_layout(
 fn paint_soundtrack_label(
     p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
 ) {
-    let Some((inner, text)) = soundtrack_label_layout(p, rect, label, scale, size, lines, ink)
+    let Some((inner, origin, text)) = soundtrack_label_layout(p, rect, label, scale, size, lines, ink)
         else { return; };
-    let height = text.size().y;
-    p.with_clip_rect(p.clip_rect().intersect(inner)).galley(
-        pos2(inner.left(), inner.center().y - height * 0.5), text, ink,
-    );
+    let visible = p.clip_rect().intersect(inner);
+    // Ancestor clipping does not change the chosen wrap, order or anchor.
+    if visible.is_positive() && visible.intersect(text.mesh_bounds.translate(origin.to_vec2())).is_positive() {
+        p.with_clip_rect(visible).galley(origin, text, ink);
+    }
 }
 
 /// No session, audio, input or app dependencies: the host supplies only the
@@ -2056,11 +2086,28 @@ fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
                                     assert!(shape.clip_rect.expand(0.01).contains_rect(bounds),
                                         "painted metadata galley must fit, width={width} scale={scale}");
                                     assert!(text.galley.size().y <= shape.clip_rect.height() + 0.01);
+                                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                                    assert!(ink.is_positive() && shape.clip_rect.expand(0.01).contains_rect(ink));
+                                    assert!((1..=2).contains(&text.galley.rows.len()));
+                                    assert!(text.galley.rows.iter().flat_map(|row| &row.glyphs)
+                                        .any(|glyph| !glyph.chr.is_whitespace() && glyph.chr != '\u{2026}'),
+                                        "metadata retains readable text, not just an overflow marker");
+                                    let primitives = ctx.tessellate(vec![shape.clone()], output.pixels_per_point);
+                                    assert!(!primitives.is_empty(), "painted metadata produces glyph geometry");
+                                    for primitive in primitives {
+                                        let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive
+                                            else { panic!("metadata must tessellate into glyph meshes"); };
+                                        assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
+                                        assert!(cache.image(mesh.texture_id).is_some(), "glyph atlas was uploaded");
+                                        assert!(mesh.vertices.iter().all(|v| primitive.clip_rect.expand(0.01).contains(v.pos)),
+                                            "tessellated metadata must fit its clip, width={width} scale={scale}");
+                                    }
                                     positions.push((label, bounds));
                                 }
                             }
                         }
-                        assert_eq!(positions.len(), 2);
+                        assert_eq!(positions.len(), 2,
+                            "both metadata lanes required, width={width} scale={scale} cover={}", cover.is_some());
                         assert_eq!(positions[0].0, album);
                         assert_eq!(positions[1].0, title);
                         assert!(positions[0].1.bottom() <= subtitle.top()+0.01
@@ -2070,6 +2117,42 @@ fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
                 }
             }
         }
+    }
+    // An ancestor scissor may hide a whole metadata lane. It must not move
+    // the surviving label or squeeze its layout into the exposed sliver.
+    let card = Rect::from_min_size(pos2(20.25, 20.75), vec2(157.0, 207.0));
+    let layout = SoundtrackCardLayout::new(card, 1.5, true).unwrap();
+    let subtitle = layout.subtitle.unwrap();
+    let album = "Synthetic longer album caption";
+    let title = "Synthetic longer track caption";
+    let mut reference = None;
+    for ancestor in [screen, Rect::from_min_max(
+        screen.min, pos2(layout.title.center().x, subtitle.top()),
+    )] {
+        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+        let mut out = ctx.run_ui(input, |ui| {
+            paint_soundtrack_card(&ui.painter().with_clip_rect(ancestor), card, layout, title,
+                Some(album), None, false,
+                [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], 1.5);
+        });
+        textures.with_frame(&mut out, |_, output| {
+            let metadata: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if [album, title].contains(&t.galley.text()) => Some((t, s.clip_rect)),
+                _ => None,
+            }).collect();
+            if ancestor == screen {
+                assert_eq!(metadata.len(), 2);
+                reference = Some((metadata[0].0.pos, metadata[0].0.galley.size(), metadata[0].1));
+            } else {
+                assert_eq!(metadata.len(), 1, "fully occluded track must not paint");
+                let (text, clip) = metadata[0];
+                let (pos, size, full_clip) = reference.expect("reference album was painted");
+                assert_eq!(text.galley.text(), album);
+                assert_eq!((text.pos, text.galley.size()), (pos, size), "clipping must not reflow");
+                assert_eq!(clip, full_clip.intersect(ancestor));
+            }
+        });
     }
 }
 

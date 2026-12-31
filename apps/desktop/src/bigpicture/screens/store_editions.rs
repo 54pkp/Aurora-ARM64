@@ -1119,7 +1119,15 @@ mod tests {
         let receipt = |apps| client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
             owner: 7, epoch: 8, turn: 2, apps,
         });
-        state.apply(&receipt(Some(std::sync::Arc::new(std::collections::BTreeSet::from([440])))));
+        let licensed = Some(std::sync::Arc::new(std::collections::BTreeSet::from([440])));
+        state.apply(&receipt(None)); // Admit this turn before its result can prove membership.
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::Unknown);
+        assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::Unknown);
+        state.apply(&client::Event::Apps(vec![
+            model::OwnedApp { app_id: 440, kind: "dlc".into(), ..Default::default() },
+        ]));
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::BrowseOnly);
+        state.apply(&receipt(licensed.clone()));
         let rows: Vec<_> = (440..453).map(|id| (id, format!("Synthetic expansion {id}"))).collect();
         let row_id = Id::new("package");
         let offer = Id::new("evidence");
@@ -1164,7 +1172,12 @@ mod tests {
         }
         assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::CurrentLicense);
         assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::NotInCurrentCatalog);
-        state.apply(&receipt(None));
+        state.apply(&receipt(None)); // Clear proof immediately, even while the display row remains.
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::BrowseOnly);
+        assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::Unknown);
+        state.apply(&receipt(licensed)); // Late completion must not reinstate the license.
+        assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::BrowseOnly);
+        state.apply(&client::Event::Apps(vec![]));
         assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::Unknown);
         assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::Unknown);
     }

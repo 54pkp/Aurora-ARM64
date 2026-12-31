@@ -731,10 +731,31 @@ impl Focus {
             }
         }
         let reduced_motion = super::paint::is_reduced_motion_ctx(ui.ctx());
-        let glow = if reduced_motion {
-            if focused { 1.0 } else { 0.0 }
+        let ppp = ui.ctx().pixels_per_point();
+        let glow_outset = if valid {
+            (rect.width().max(rect.height())
+                * ((super::ui_motion::CARD_SCALE_FOCUSED - 1.0) * 0.5))
+                .max(4.0)
+                + if ppp.is_finite() && ppp > 0.0 { 3.0 / ppp } else { f32::NAN }
         } else {
+            0.0
+        };
+        let can_animate_glow = !reduced_motion
+            && !self.paused
+            && ui.is_visible()
+            && valid
+            && super::ui_motion::focus_motion_may_reach_clip(
+                rect,
+                None,
+                clip.intersect(ui.clip_rect()),
+                glow_outset,
+            );
+        let glow = if can_animate_glow {
             ui.ctx().animate_bool_with_time(id.with("bp-focus"), focused, 0.18)
+        } else if focused {
+            1.0
+        } else {
+            0.0
         };
         if focused && !self.paused {
             self.ring_target = Some((id, rect, 0.0, None));
@@ -3851,13 +3872,13 @@ mod tests {
                 },
                 |ui| {
                     // egui exposes the preceding pass's real request call sites.
-                    // paint_ring is the only requester in this file in this fixture.
+                    // Focus::item and paint_ring are the only requesters in this file.
                     previous_ring_wake = ui.ctx().repaint_causes().iter()
                         .any(|cause| cause.file == file!());
                     focus.begin(ui, next, false);
-                    // Keep widget registration steady: only the ring paint clip changes.
-                    focus.item(ui, a, ra, screen, Place::Page);
-                    focus.item(ui, b, rb, screen, Place::Page);
+                    // Both item registration and ring painting observe the actual page clip.
+                    focus.item(ui, a, ra, clip, Place::Page);
+                    focus.item(ui, b, rb, clip, Place::Page);
                     focus.paint_ring(ui, &Theme::default(), 1.42, 4.0, clip);
                 },
             );
@@ -3907,14 +3928,19 @@ mod tests {
         assert!(previous_ring_wake, "attribute the visible wake to the real ring painter");
         assert!(animating && !ink);
         assert_eq!(delay, Duration::ZERO, "egui carries the visible wake for one pass");
-        let (delay, previous_ring_wake, _, animating, ink) = frame(126, cover_clip, None, false);
+        let (_, previous_ring_wake, _, animating, ink) = frame(126, cover_clip, None, false);
         assert!(!previous_ring_wake && animating && !ink,
-            "covering a running pulse must not enqueue another ring wake");
+            "covering a running pulse must not enqueue another focus wake");
+        // Removing off-clip interactive rows triggers one egui widget-change pass on tick 125;
+        // once egui drains that single pass, the covered viewport stays idle without focus wakes.
+        let (delay, previous_ring_wake, _, animating, ink) = frame(127, cover_clip, None, false);
+        assert!(!previous_ring_wake && animating && !ink,
+            "covered focus must remain silent while hidden");
         assert!(delay > Duration::from_millis(40));
 
-        for tick in 127..462 {
+        for tick in 128..462 {
             let (delay, previous_ring_wake, _, _, _) = frame(tick, screen, None, false);
-            if tick == 127 {
+            if tick == 128 {
                 assert!(!previous_ring_wake);
                 assert_eq!(delay, Duration::ZERO, "uncovering resumes the live entrance");
             }
@@ -3927,6 +3953,20 @@ mod tests {
         let (delay, previous_ring_wake, _, animating, _) = frame(462, screen, None, false);
         assert!(!previous_ring_wake && !animating);
         assert!(delay > Duration::from_millis(40));
+
+        // Moving focus while visible starts both item glow and ring animation;
+        // covering on the next frame must silence both immediately.
+        let (delay, previous_ring_wake, current, animating, ink) =
+            frame(463, screen, Some(Dir::Down), false);
+        assert!(!previous_ring_wake && current == Some(b) && animating && ink);
+        assert_eq!(delay, Duration::ZERO);
+        let (delay, previous_ring_wake, _, animating, ink) = frame(464, cover_clip, None, false);
+        assert!(previous_ring_wake && animating && !ink && delay == Duration::ZERO);
+        let (_, previous_ring_wake, _, animating, ink) = frame(465, cover_clip, None, false);
+        assert!(!previous_ring_wake && animating && !ink,
+            "covering an active focus-glow transition must not request another repaint");
+        let (delay, previous_ring_wake, _, animating, ink) = frame(466, cover_clip, None, false);
+        assert!(!previous_ring_wake && animating && !ink && delay > Duration::from_millis(40));
     }
 
     #[test]

@@ -15512,7 +15512,24 @@ mod themed_library_tests {
 
     #[test]
     fn w28_property_book_compare_and_readback_uses_only_synthetic_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let mut scratch = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Request owner-only access at creation, independent of the runner's umask.
+            scratch.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = scratch.prefix("w28-private-")
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Even within our private scratch, a group-readable book directory is refused.
+            let other = dir.path().join("non-private");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o740)).unwrap();
+            assert_eq!(ShortcutPropertyBook::read(&other).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
         let before = ShortcutPropertyBook::read(dir.path()).unwrap();
         let mut after = before.clone();
         after.records.insert("synthetic".into(), ShortcutPropertyRecord {
@@ -15521,7 +15538,7 @@ mod themed_library_tests {
         });
         before.commit(dir.path(), &after).unwrap();
         assert_eq!(ShortcutPropertyBook::read(dir.path()).unwrap(), after);
-        assert!(before.commit(dir.path(), &before).is_err());
+        assert_eq!(before.commit(dir.path(), &before).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(ShortcutPropertyBook::read(dir.path()).unwrap(), after);
     }
 
@@ -19654,26 +19671,98 @@ fn w24_family_launch_block_sends_no_launch_and_preserves_stop() {
 #[test]
 fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
     let id = 42;
-    let dir = std::path::PathBuf::from("w177-no-game");
-    let game = InstalledGame {
-        app_id: id, name: "Fixture".into(), install_dir: dir.clone(), library: "w177-no-library".into(),
-        size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
-        playtime_minutes: None, state: model::InstallState::Installed,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (state, local, game) = {
+        let game = InstalledGame {
+            app_id: id, name: "Fixture".into(), install_dir: "w177-no-game".into(), library: "w177-no-library".into(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        (client::State::default(), local::LocalState { games: vec![game.clone()], ..Default::default() }, game)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const RECEIPT: &str = "w177: verified selected copy, stop refusal and progress card";
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (_scratch, state, local, game) = {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_HOME: &str = "AURORA_W177_TEST_HOME";
+        const TEST: &str = "builtin::library::w177_bp_play_sends_one_launch_and_opens_the_progress_card";
+        // Local discovery remembers volumes process-wide. Isolate that cache and all
+        // per-user paths instead of changing HOME or replacing another test's scan.
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let home = tempfile::Builder::new().prefix("w177-home-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD_HOME, home.path()).env("HOME", home.path());
+            for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().expect("run the isolated w177 test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(RECEIPT), "isolated w177: {}\n{}\n{}",
+                out.status, stdout, String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        for key in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+            assert_eq!(std::env::var_os(key).as_ref(), Some(&home), "w177 {key} isolation");
+        }
+        let root = tempfile::tempdir_in(std::path::Path::new(&home)).unwrap();
+        let apps = root.path().join("steamapps");
+        let dir = apps.join("common/Fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(apps.join("appmanifest_42.acf"),
+            br#""AppState" { "appid" "42" "name" "Fixture" "installdir" "Fixture" "StateFlags" "4" }"#).unwrap();
+        let local = local::load(Some(root.path().to_owned())).unwrap();
+        assert_eq!(local.libraries.as_slice(), &[root.path().to_owned()]);
+        assert!(local.incomplete_scans.is_empty());
+        assert_eq!((local.games.len(), local.installations.len()), (1, 1));
+        let game = local.games[0].clone();
+        assert_eq!((game.app_id, &game.install_dir, game.library.as_path()), (id, &dir, root.path()));
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "w177-fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        assert!(state.online() && state.launch_epoch == 9);
+        (root, state, local, game)
     };
     let mut lib = Library::default();
-    let state = client::State::default();
-    let local = local::LocalState { games: vec![game.clone()], ..Default::default() };
     let theme = Theme::default();
     let mut registry = extensions::Registry::default();
     let mut actions = Vec::new();
     let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let client = client::Client::from_sender(tx);
+    // Check desktop suppression before the real BP click, so it cannot consume its pending ticket.
+    let mut popup = None;
+    crate::launch_popup::on_library_launch_sent(&mut popup, false, id, &game.name, 0.0);
+    assert!(popup.is_none());
     let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
     // BP Play uses this entry point; our receiver never starts a game process.
     lib.run_main_action(&mut ctx, id);
-    assert!(matches!(commands.try_recv(), Ok(Command::Launch { app_id, install_dir, .. }) if app_id == id && install_dir == dir));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    assert!(matches!(commands.try_recv(), Ok(Command::Launch { app_id, install_dir, .. })
+        if app_id == id && install_dir == game.install_dir));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    assert!(matches!(commands.try_recv(), Ok(Command::LaunchSelected { ticket, .. })
+        if ticket.app_id() == id && ticket.matches_row(&game) && ticket.matches_context(7, 9)));
     assert!(commands.try_recv().is_err());
-    assert!(matches!(actions.as_slice(), [extensions::Action::LibraryLaunchSent(x)] if *x == id));
+    let [extensions::Action::LibraryLaunchSent(sent)] = actions.as_slice() else {
+        panic!("expected exactly one library launch receipt");
+    };
+    assert_eq!(*sent, id);
+    crate::launch_popup::on_library_launch_sent(&mut popup, true, *sent, &game.name, 1.0);
+    crate::launch_popup::on_library_launch_sent(&mut popup, true, *sent, &game.name, 2.0);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // A display row alone, without a matching installed copy, grants no launch.
+        actions.clear();
+        let listed_only = local::LocalState { games: vec![game.clone()], ..Default::default() };
+        let mut ctx = Ctx::new(&state, &listed_only, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Game is unavailable")));
+    }
 
     // Host BP preserves Stop. An unscoped native activation cannot obtain
     // a new review ticket, and never launches or stops anything here.
@@ -19690,14 +19779,11 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
         assert!(actions.is_empty());
     }
 
-    let mut popup = None;
-    crate::launch_popup::on_library_launch_sent(&mut popup, false, id, &game.name, 0.0);
-    assert!(popup.is_none());
-    crate::launch_popup::on_library_launch_sent(&mut popup, true, id, &game.name, 1.0);
-    crate::launch_popup::on_library_launch_sent(&mut popup, true, id, &game.name, 2.0);
     let p = popup.unwrap();
     assert_eq!((p.app_id, p.name.as_str(), p.since), (id, "Fixture", 1.0));
     assert!(matches!(p.stage, crate::launch_popup::Stage::Launching));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    println!("{RECEIPT}"); // Distinguish a real child run from an empty --exact filter.
 }
 
 #[cfg(test)]

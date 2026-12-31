@@ -152,7 +152,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
     if wishlist_groups_scope(bp, ui, f).is_none() {
-        ui.ctx().data_mut(|d| d.remove::<WishlistGroupsHandle>(wishlist_groups_key(ui)));
+        retire_wishlist_groups(ui);
     }
     retire_friend_category_return_elsewhere(bp, ui.ctx());
     recent_players::retire_return_elsewhere(bp, ui.ctx());
@@ -13107,13 +13107,19 @@ fn open_detail_downloads(
             initial: true,
             auto_selected: None,
         };
-        ui.data_mut(|d| d.insert_temp(detail_download_entry_key(bp, ui), entry));
+        store_detail_download_entry(bp, ui, entry);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let _ = (ui, id, copy, visit);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn store_detail_download_entry(bp: &BigPicture, ui: &Ui, entry: DetailDownloadsEntry) {
+    let key = detail_download_entry_key(bp, ui);
+    ui.data_mut(|d| d.insert_temp(key, entry));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn detail_download_entry_key(bp: &BigPicture, ui: &Ui) -> Id {
     Id::new(("bp-detail-download-entry", ui.ctx().viewport_id(), bp.in_game()))
 }
@@ -18085,6 +18091,11 @@ struct WishlistGroups {
 
 fn wishlist_groups_key(ui: &Ui) -> Id {
     Id::unique(("bp-wish-category-groups",ui.ctx().viewport_id()))
+}
+
+fn retire_wishlist_groups(ui: &Ui) {
+    let key = wishlist_groups_key(ui);
+    ui.ctx().data_mut(|d| d.remove::<WishlistGroupsHandle>(key));
 }
 
 fn wishlist_groups_scope(bp: &BigPicture, ui: &Ui, f: &Frame) -> Option<WishlistGroupsScope> {
@@ -24168,7 +24179,8 @@ fn re5_download_action_stamp(ui: &Ui, row: &Re5DownloadRow, action_rect: Rect,
     browse: bool) -> Option<Re5DownloadActionStamp> {
     let frame = ui.ctx().cumulative_frame_nr();
     let ctx = ui.ctx();
-    let scope = ctx.data(|d| d.get_temp::<Re5DownloadActionFrame>(re5_action_frame_key(ui)))
+    let key = re5_action_frame_key(ui);
+    let scope = ctx.data(|d| d.get_temp::<Re5DownloadActionFrame>(key))
         .filter(|s| s.frame == frame && s.settled && browse && ui.is_enabled())
         .filter(|_| row.primary.is_some() || !row.options.is_empty())?;
     Some(Re5DownloadActionStamp { scope: scope.scope, row: row.key, app: row.app,
@@ -24182,7 +24194,8 @@ fn re5_download_contact_key(ui: &Ui, row: Id) -> Id {
 
 fn re5_download_hero_action_continuous(ui: &Ui, row: &Re5DownloadRow, action_rect: Rect, browse: bool) -> bool {
     let frame = ui.ctx().cumulative_frame_nr();
-    let previous = ui.ctx().data(|d| d.get_temp::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+    let key = re5_download_contact_key(ui, row.key);
+    let previous = ui.ctx().data(|d| d.get_temp::<Re5DownloadActionContact>(key));
     previous.as_ref().zip(re5_download_action_stamp(ui, row, action_rect, browse).as_ref())
         .is_some_and(|(prior, stamp)| prior.continues(stamp, frame))
 }
@@ -25041,13 +25054,18 @@ fn re5_download_pending_row(f: &Frame, id: AppId, n: usize, queue_len: usize, ne
     row
 }
 
+fn retire_re5_download_contact(ui: &Ui, row: Id) {
+    let key = re5_download_contact_key(ui, row);
+    ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(key));
+}
+
 fn re5_download_top_input(
     bp: &mut BigPicture, ui: &Ui, rect: Rect, row: &Re5DownloadRow,
     action_rect: Option<Rect>, browse: bool, request_options: bool, frame: u64,
     menu: &mut Option<Re5DownloadMenu>, chosen: &mut Option<Re5DownloadAction>,
 ) -> bool {
     if !browse || !rect.is_positive() {
-        ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+        retire_re5_download_contact(ui, row.key);
         return false;
     }
     let controller_before = bp.focus.controller_press_on(row.key);
@@ -25073,7 +25091,7 @@ fn re5_download_top_input(
         enabled && download_queue::transfer_activation(stable, controller_before,
             download_queue::fresh_transfer_press(bp,ui), pointer_busy, hit.activated, pointer)
     } else {
-        ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+        retire_re5_download_contact(ui, row.key);
         false
     };
     let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
@@ -26683,6 +26701,49 @@ mod re5_download_tests {
         assert!(!prev.continues(&changed,2));
         assert!(!super::super::recording_contact_edges(&[contact(body.center(),false)],rect,prev.down,true).1);
         assert!(!super::super::recording_contact_edges(&[contact(rect.center(),false)],rect,prev.down,false).1);
+    }
+
+    #[test]
+    fn w53_screen_lock_download_hero_retires_only_the_obscured_contact() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+        let rect = Rect::from_min_size(pos2(40.0, 80.0), vec2(400.0, 80.0));
+        let action = Rect::from_min_size(pos2(350.0, 90.0), vec2(44.0, 44.0));
+        let mut row = Re5DownloadRow::new(Id::new(17), Some(17), "Worker".to_owned(), String::new());
+        row.primary = Some((Re5DownloadAction::Move(1, 0), "Move".to_owned()));
+        let mut bp = BigPicture::default();
+        for (step, browse) in [true, false, true].into_iter().enumerate() {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let scope_key = re5_action_frame_key(ui);
+                let scope = Id::new("download-visit");
+                let key = re5_download_contact_key(ui, row.key);
+                let other = re5_download_contact_key(ui, Id::new(18));
+                ui.data_mut(|d| d.insert_temp(scope_key, Re5DownloadActionFrame { frame, settled: true, scope }));
+                let stamp = re5_download_action_stamp(ui, &row, action, true).expect("admitted real row");
+                assert_eq!((stamp.row, stamp.app), (row.key, Some(17)));
+                if step == 0 {
+                    assert!(!re5_download_pointer_action(ui, &row, action, true, false, false));
+                    let contact = ui.data(|d| d.get_temp::<Re5DownloadActionContact>(key)).unwrap();
+                    ui.data_mut(|d| d.insert_temp(other, contact));
+                    return;
+                }
+                if step == 1 {
+                    assert!(re5_download_hero_action_continuous(ui, &row, action, true));
+                } else {
+                    assert!(!re5_download_hero_action_continuous(ui, &row, action, true));
+                    assert!(!re5_download_pointer_action(ui, &row, action, true, false, false));
+                }
+                let (mut menu, mut chosen) = (None, None);
+                bp.focus.begin(ui, None, false);
+                re5_download_top_input(&mut bp, ui, rect, &row, None, browse, false, frame, &mut menu, &mut chosen);
+                bp.focus.end(&[], Id::NULL);
+                assert!(menu.is_none() && chosen.is_none());
+                assert!(ui.data(|d| d.get_temp::<Re5DownloadActionContact>(key)).is_none());
+                assert!(ui.data(|d| d.get_temp::<Re5DownloadActionContact>(other)).is_some());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+        }
     }
 
     #[test]
@@ -35309,6 +35370,28 @@ mod steam_skin_screens_tests {
     }
 
     #[test]
+    fn w53_screen_lock_detail_download_entry_preserves_visit_and_mode() {
+        let ctx = egui::Context::default();
+        let bp = BigPicture::default();
+        assert!(!bp.in_game());
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let key = detail_download_entry_key(&bp, ui);
+            let ingame_key = Id::new(("bp-detail-download-entry", ui.ctx().viewport_id(), true));
+            let seed = |visit| DetailDownloadsEntry { visit, target: None, initial: true, auto_selected: None };
+            assert_ne!(key, ingame_key);
+            ui.data_mut(|d| d.insert_temp(ingame_key, seed(5)));
+            store_detail_download_entry(&bp, ui, seed(8));
+            store_detail_download_entry(&bp, ui, seed(9));
+            let stored = ui.data(|d| d.get_temp::<DetailDownloadsEntry>(key)).unwrap();
+            assert_eq!(stored.visit, 9, "reentry supersedes the stale visit");
+            assert!(stored.initial && stored.target.is_none() && stored.auto_selected.is_none());
+            let other = ui.data(|d| d.get_temp::<DetailDownloadsEntry>(ingame_key)).unwrap();
+            assert_eq!(other.visit, 5, "other mode keeps its own entry");
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+
+    #[test]
     fn w38_detail_queue_focus_never_sends_confirm_to_a_replacement_row() {
         use super::super::focus::Focus;
         let ctx = egui::Context::default();
@@ -35802,6 +35885,30 @@ mod steam_skin_screens_tests {
         assert_eq!(wishlist_next_group(&[5,6,9],Some(9),false),Some(5));
         assert_eq!(wishlist_next_group(&[9,5,6],Some(9),true),Some(6));
         assert_eq!(wishlist_next_group(&[],Some(9),false),None);
+    }
+
+    #[test]
+    fn w53_screen_lock_wishlist_retirement_clears_only_its_handle() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let key = wishlist_groups_key(ui);
+            let other = key.with("neighbor");
+            let scope = WishlistGroupsScope {
+                owner: 7, epoch: 1, login: 2, connection: 3, entered_at: 4, page_epoch: 5,
+            };
+            let handle = std::sync::Arc::new(std::sync::Mutex::new(WishlistGroups {
+                scope, last_frame: 0, painted: None, watch: None, selected: Some(42), refused: false,
+            }));
+            ui.data_mut(|d| {
+                d.insert_temp(key, handle.clone());
+                d.insert_temp(other, handle.clone());
+            });
+            retire_wishlist_groups(ui);
+            assert!(ui.data(|d| d.get_temp::<WishlistGroupsHandle>(key)).is_none());
+            let neighbor = ui.data(|d| d.get_temp::<WishlistGroupsHandle>(other)).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&handle, &neighbor));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
     }
 
     #[test]

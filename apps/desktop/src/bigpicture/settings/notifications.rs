@@ -5437,6 +5437,19 @@ mod w53_m29k_notify_policy_tests {
                     .expect("notif-game choice row")
             };
 
+            // The disposable child starts with a demo client and profile; keep
+            // both isolated, but exercise the live UI gate with synthetic state.
+            let preview = client::store::preview_root().expect("isolated preview root");
+            assert_eq!(client::store::config_dir_for_read().as_path(), preview);
+            assert_eq!(client::store::config_dir().as_path(), preview);
+            assert!(app.demo);
+            assert_eq!(app.notification_app_owner(), None, "demo never grants a per-game write");
+            assert!(inspect_rows(&bp, app, now).iter().all(|row| !matches!(
+                row, Row::Choice { key, .. } if key == "notif-game"
+            )));
+            app.demo = false;
+            assert_eq!(app.notification_app_owner(), Some(OWNER));
+
             // Verify stable sort, duplicate-only disambiguation, and license/kind filtering.
             let (value_a, step_a) = take_game_row(inspect_rows(&bp, app, now));
             assert_eq!(value_a, t!("Choose a game"));
@@ -5722,6 +5735,7 @@ mod w53_m29k_notify_policy_tests {
             let (retired_val, retired_step) = take_game_row(retired_rows);
             assert_eq!(retired_val, t!("Choose a game"));
             assert_eq!(retired_step.menu.unwrap().selected, Some(0));
+            app.demo = true;
         });
     }
 

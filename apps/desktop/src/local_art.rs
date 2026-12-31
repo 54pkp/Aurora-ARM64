@@ -1594,6 +1594,9 @@ mod tests {
 
         let valid_png = encoded(image::ImageFormat::Png);
         let valid_jpg = encoded(image::ImageFormat::Jpeg);
+        let decoded_jpg = image::load_from_memory_with_format(&valid_jpg, image::ImageFormat::Jpeg)
+            .expect("synthetic JPEG fixture must decode before it is truncated or corrupted");
+        assert_eq!((decoded_jpg.width(), decoded_jpg.height()), (2, 3));
         let valid_webp = encoded(image::ImageFormat::WebP);
 
         // Valid samples across all supported extensions register with exact bytes and dimensions.
@@ -1621,8 +1624,16 @@ mod tests {
         corrupt_png[idat + 4..idat + 7].fill(0);
 
         let sos = valid_jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
-        let mut corrupt_jpg = valid_jpg[..sos].to_vec();
+        let scan_header_len =
+            u16::from_be_bytes([valid_jpg[sos + 2], valid_jpg[sos + 3]]) as usize;
+        let scan_start = sos + 2 + scan_header_len;
+        assert!(scan_start < valid_jpg.len() - 2);
+        let mut corrupt_jpg = valid_jpg[..scan_start].to_vec();
+        // Keep the full SOS header and EOI, but make the first Huffman code invalid.
+        // JPEG forbids an all-ones code; 0xff data bytes need a stuffed 0x00.
+        corrupt_jpg.extend([0xff, 0x00].repeat(4));
         corrupt_jpg.extend_from_slice(&[0xff, 0xd9]);
+        assert!(image::load_from_memory_with_format(&corrupt_jpg, image::ImageFormat::Jpeg).is_err());
 
         let mut corrupt_webp = valid_webp.clone();
         assert!(corrupt_webp.len() > 25);
