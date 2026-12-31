@@ -629,8 +629,8 @@ pub(crate) fn next_keyboard_char(chars: &mut std::iter::Peekable<std::str::Chars
 
 
 /// The filter, ranking and title tie-break share this stream. Keep ordinary
-/// scalar input and simple adjacent Latin pairs allocation-free. Only a
-/// multi-mark Latin segment needs scratch space for canonical ordering.
+/// scalar input and simple adjacent pairs allocation-free. Compound Latin
+/// and Cyrillic segments share one stable combining-mark ordering.
 pub(crate) struct KeyboardChars<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     pending: std::vec::IntoIter<char>,
@@ -650,20 +650,23 @@ impl Iterator for KeyboardChars<'_> {
             return Some(mark);
         }
         let mut base = next_keyboard_char(&mut self.chars)?;
-        if !is_latin_keyboard_starter(base)
-            || !self.chars.peek().is_some_and(|&mark| latin_combining_class(mark) != 0)
+        let cyrillic = matches!(base, '\u{0400}'..='\u{052f}') && base.is_alphabetic();
+        let combining_class = |mark| keyboard_combining_class(mark, cyrillic);
+        if (!cyrillic && !is_latin_keyboard_starter(base))
+            || !self.chars.peek().is_some_and(|&mark| combining_class(mark) != 0)
         {
             return Some(base);
         }
-        if base.is_ascii() {
+        let pairs = if cyrillic { CYRILLIC_MARK_PAIRS } else { LATIN_MARK_PAIRS };
+        if base.is_ascii() || cyrillic {
             let mut look = self.chars.clone();
             if let Some(mark) = look.next()
                 && !matches!(mark, '\u{0340}' | '\u{0341}' | '\u{0343}' | '\u{0344}')
-                && !look.peek().is_some_and(|&next| latin_combining_class(next) != 0)
+                && !look.peek().is_some_and(|&next| combining_class(next) != 0)
             {
                 // If no canonical mapping exists, leave the mark for the next
                 // iteration rather than strip or fold it into the plain letter.
-                if let Some(composed) = compose_latin_pair(base, mark) {
+                if let Some(composed) = compose_keyboard_pair(pairs, base, mark) {
                     self.chars = look;
                     return Some(composed);
                 }
@@ -674,12 +677,12 @@ impl Iterator for KeyboardChars<'_> {
         // A precomposed starter can itself contain a mark which must be
         // ordered against incoming marks, e.g. â + dot-below equals ậ.
         let mut marks = Vec::new();
-        while let Some((starter, mark)) = decompose_latin_pair(base) {
+        while let Some((starter, mark)) = decompose_keyboard_pair(pairs, base) {
             marks.push(mark);
             base = starter;
         }
         marks.reverse();
-        while let Some(mark) = self.chars.next_if(|&mark| latin_combining_class(mark) != 0) {
+        while let Some(mark) = self.chars.next_if(|&mark| combining_class(mark) != 0) {
             match mark {
                 '\u{0340}' => marks.push('\u{0300}'),
                 '\u{0341}' => marks.push('\u{0301}'),
@@ -690,11 +693,11 @@ impl Iterator for KeyboardChars<'_> {
         }
         // Stable sort preserves distinctions between marks of equal class. A
         // mark that did not compose blocks another of the same class.
-        marks.sort_by_key(|&mark| latin_combining_class(mark));
+        marks.sort_by_key(|&mark| combining_class(mark));
         let mut blocking_class = 0;
         marks.retain(|&mark| {
-            let class = latin_combining_class(mark);
-            if blocking_class < class && let Some(composed) = compose_latin_pair(base, mark) {
+            let class = combining_class(mark);
+            if blocking_class < class && let Some(composed) = compose_keyboard_pair(pairs, base, mark) {
                 base = composed;
                 false
             } else {
@@ -712,6 +715,19 @@ fn is_latin_keyboard_starter(ch: char) -> bool {
         || matches!(ch, '\u{00c0}'..='\u{02af}' | '\u{1d00}'..='\u{1eff}'
             | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}')
             && ch.is_alphabetic()
+}
+
+fn keyboard_combining_class(mark: char, cyrillic: bool) -> u8 {
+    if cyrillic && matches!(
+        mark,
+        '\u{0483}'..='\u{0487}' | '\u{2de0}'..='\u{2dff}' | '\u{a66f}'
+            | '\u{a674}'..='\u{a67d}' | '\u{a69e}'..='\u{a69f}'
+    ) {
+        // These Cyrillic combining letters can block a later composition.
+        // They are retained verbatim, not treated as equivalent to an accent.
+        return 230;
+    }
+    latin_combining_class(mark)
 }
 
 fn latin_combining_class(mark: char) -> u8 {
@@ -781,9 +797,27 @@ const LATIN_MARK_PAIRS: &[(char, &str)] = &[
     ('\u{0331}', "BḆDḎKḴLḺNṈRṞTṮZẔbḇdḏhẖkḵlḻnṉrṟtṯzẕ"),
 ];
 
-fn compose_latin_pair(base: char, mark: char) -> Option<char> {
-    let i = LATIN_MARK_PAIRS.binary_search_by_key(&mark, |&(mark, _)| mark).ok()?;
-    let mut pairs = LATIN_MARK_PAIRS[i].1.chars();
+// Unicode canonical NFC pairs for Cyrillic letters in U+0400..U+052F.
+// Plain letters and all marks without a canonical composition remain distinct.
+const CYRILLIC_MARK_PAIRS: &[(char, &str)] = &[
+    ('\u{0300}', "\u{0415}\u{0400}\u{0418}\u{040d}\u{0435}\u{0450}\u{0438}\u{045d}"),
+    ('\u{0301}', "\u{0413}\u{0403}\u{041a}\u{040c}\u{0433}\u{0453}\u{043a}\u{045c}"),
+    ('\u{0304}', "\u{0418}\u{04e2}\u{0438}\u{04e3}\u{0423}\u{04ee}\u{0443}\u{04ef}"),
+    ('\u{0306}', "\u{0423}\u{040e}\u{0418}\u{0419}\u{0438}\u{0439}\u{0443}\u{045e}\u{0416}\u{04c1}\
+        \u{0436}\u{04c2}\u{0410}\u{04d0}\u{0430}\u{04d1}\u{0415}\u{04d6}\u{0435}\u{04d7}"),
+    ('\u{0308}', "\u{0415}\u{0401}\u{0406}\u{0407}\u{0435}\u{0451}\u{0456}\u{0457}\u{0410}\u{04d2}\
+        \u{0430}\u{04d3}\u{04d8}\u{04da}\u{04d9}\u{04db}\u{0416}\u{04dc}\u{0436}\u{04dd}\
+        \u{0417}\u{04de}\u{0437}\u{04df}\u{0418}\u{04e4}\u{0438}\u{04e5}\u{041e}\u{04e6}\
+        \u{043e}\u{04e7}\u{04e8}\u{04ea}\u{04e9}\u{04eb}\u{042d}\u{04ec}\u{044d}\u{04ed}\
+        \u{0423}\u{04f0}\u{0443}\u{04f1}\u{0427}\u{04f4}\u{0447}\u{04f5}\u{042b}\u{04f8}\
+        \u{044b}\u{04f9}"),
+    ('\u{030b}', "\u{0423}\u{04f2}\u{0443}\u{04f3}"),
+    ('\u{030f}', "\u{0474}\u{0476}\u{0475}\u{0477}"),
+];
+
+fn compose_keyboard_pair(table: &[(char, &str)], base: char, mark: char) -> Option<char> {
+    let i = table.binary_search_by_key(&mark, |&(mark, _)| mark).ok()?;
+    let mut pairs = table[i].1.chars();
     while let (Some(starter), Some(composed)) = (pairs.next(), pairs.next()) {
         if starter == base {
             return Some(composed);
@@ -792,9 +826,9 @@ fn compose_latin_pair(base: char, mark: char) -> Option<char> {
     None
 }
 
-fn decompose_latin_pair(ch: char) -> Option<(char, char)> {
+fn decompose_keyboard_pair(table: &[(char, &str)], ch: char) -> Option<(char, char)> {
     if !ch.is_ascii() {
-        for &(mark, pairs) in LATIN_MARK_PAIRS {
+        for &(mark, pairs) in table {
             let mut pairs = pairs.chars();
             while let (Some(starter), Some(composed)) = (pairs.next(), pairs.next()) {
                 if composed == ch {
@@ -1458,5 +1492,69 @@ mod canonical_hangul_search {
         assert_eq!(chars("\u{1112} \u{1161}\u{11ab}\u{314e}"), "\u{1112} \u{1161}\u{11ab}\u{314e}");
         assert_eq!(chars("\u{d55c}\u{11ab}"), "\u{d55c}\u{11ab}");
         assert_eq!(chars("\u{1100}\u{1161}\u{1100}\u{1161}"), "\u{ac00}\u{ac00}");
+    }
+}
+
+#[cfg(test)]
+mod canonical_cyrillic_search {
+    use super::*;
+    use crate::bigpicture::screens::library_search::Query;
+
+    #[test]
+    fn w53_cyrillic_canonical_search_queries_keep_exact_prefix_and_distinct_plain() {
+        const NFC: &str = "\u{0419}\u{043e}\u{0434} \u{0401}\u{043b}\u{043a}\u{0430}";
+        const NFD: &str = "\u{0438}\u{0306}\u{043e}\u{0434} \u{0435}\u{0308}\u{043b}\u{043a}\u{0430}";
+        const SHORT_NFD: &str = "\u{0418}\u{0306}\u{041e}\u{0414}";
+        const PLAIN: &str = "\u{0418}\u{043e}\u{0434} \u{0415}\u{043b}\u{043a}\u{0430}";
+
+        let mut scratch = SearchScratch::default();
+        for (query, title) in [(NFC, NFD), (NFD, NFC)] {
+            assert_eq!(cmp_normalized(query, title), Ordering::Equal);
+            assert!(Query::new(query).matches(title));
+            assert!(!Query::new(query).matches(PLAIN));
+            assert!(!Query::new(PLAIN).matches(title));
+            assert_eq!(CompiledQuery::new(query).match_aliases("Unrelated", &[title], &mut scratch),
+                Some(MatchTier::Exact));
+            assert_eq!(CompiledQuery::new(query).match_aliases("Unrelated", &[PLAIN], &mut scratch),
+                None);
+        }
+
+        let longer = format!("{NFC} Deluxe");
+        let rows = [(12, "Same display title", PLAIN), (91, "Same display title", &longer[..]),
+            (37, "Same display title", NFC), (18, "Same display title", NFD)];
+        assert_eq!(ranked_shortcut_indices(NFD, rows.into_iter()), [37, 18, 91]);
+        assert_eq!(ranked_shortcut_indices(NFC, rows.into_iter()), [37, 18, 91]);
+        assert_eq!(CompiledQuery::new(SHORT_NFD).match_aliases("Unrelated", &[NFC], &mut scratch),
+            Some(MatchTier::Prefix));
+        assert!(Query::new(SHORT_NFD).matches(NFC));
+        assert_ne!(cmp_normalized(NFC, PLAIN), Ordering::Equal);
+    }
+
+    #[test]
+    fn w53_cyrillic_canonical_marks_keep_blockers_and_unknown_marks() {
+        let normalized = |s: &str| NormalizedChars::new(s).collect::<String>();
+        // A different class is reordered but kept, and same-class marks
+        // retain source order. A blocked breve does not become a plain Й.
+        assert_eq!(normalized("\u{0419}\u{0323}"), normalized("\u{0418}\u{0323}\u{0306}"));
+        assert_eq!(normalized("\u{0418}\u{0483}\u{0306}"), "\u{0438}\u{0483}\u{0306}");
+        assert_eq!(normalized("\u{0418}\u{0301}\u{0306}"), "\u{0438}\u{0301}\u{0306}");
+        assert_eq!(normalized("\u{0418}\u{034f}\u{0306}"), "\u{0438}\u{034f}\u{0306}");
+        assert_ne!(normalized("\u{0419}\u{0301}"), normalized("\u{0418}\u{0301}\u{0306}"));
+        assert_ne!(normalized("\u{0415}\u{0301}"), normalized("\u{0415}"));
+        assert_eq!(normalized("\u{0415}\u{0344}"), normalized("\u{0401}\u{0301}"));
+    }
+
+    #[test]
+    fn w53_cyrillic_all_canonical_pairs_keep_plain_letter_distinct() {
+        for &(mark, pairs) in CYRILLIC_MARK_PAIRS {
+            let mut chars = pairs.chars();
+            while let (Some(starter), Some(composed)) = (chars.next(), chars.next()) {
+                let decomposed = format!("{starter}{mark}");
+                assert_eq!(KeyboardChars::new(&decomposed).next(), Some(composed));
+                assert_eq!(KeyboardChars::new(&decomposed).count(), 1);
+                assert_eq!(cmp_normalized(&decomposed, &composed.to_string()), Ordering::Equal);
+                assert_ne!(cmp_normalized(&decomposed, &starter.to_string()), Ordering::Equal);
+            }
+        }
     }
 }
