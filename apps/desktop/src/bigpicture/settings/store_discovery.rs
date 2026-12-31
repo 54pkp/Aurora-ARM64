@@ -1517,6 +1517,7 @@ mod tests {
 
     #[test]
     fn w53_queue_preference_postwrite_conflict_keeps_current_proven_value() {
+        use crate::bigpicture::steam_ui::primitives;
         use client::{DiscoveryPreferencesReadback as Readback,DiscoveryPreferencesVerification as V};
         for pane in [Pane::Discovery,Pane::NewOnSteam] {
             let scope=exclusion_scope();
@@ -1550,7 +1551,7 @@ mod tests {
                         for scale in [1.0,1.5] {
                             let ctx=egui::Context::default();
                             let mut textures=crate::test_textures::FrameTextures::default();
-                            let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+                            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1280.0,720.0));
                             let mut bp=BigPicture::default();
                             view.ctx=ctx.clone();
                             view.viewport=ctx.viewport_id();
@@ -1568,7 +1569,7 @@ mod tests {
                                         pressed:true,modifiers:egui::Modifiers::NONE}]}else{Vec::new()};
                                 let mut old=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),events,..Default::default()},|ui| {
                                     bp.focus.begin(ui,None,false);
-                                    let hit=super::super::super::steam_ui::primitives::sp_row_toggle(ui,&mut bp.focus,
+                                    let hit=primitives::sp_row_toggle(ui,&mut bp.focus,
                                         original,old_rect,screen,&field_label(4),None,false,scale);
                                     activated|=hit.activated;
                                 });
@@ -1585,7 +1586,7 @@ mod tests {
                                 // owning panel (the fallback is a real row).
                                 let back=row_id(&child_key(view.serial,0,"back"));
                                 let rect=Rect::from_min_size(pos2(30.0,20.0),vec2(800.0,48.0*scale));
-                                let hit=super::super::super::steam_ui::primitives::sp_row_action(ui,&mut bp.focus,
+                                let hit=primitives::sp_row_action(ui,&mut bp.focus,
                                     back,rect,screen,t!("Back"),None,None,false,scale);
                                 activated|=hit.activated;
                                 pointer_exposed|=hit.response.is_some();
@@ -1594,14 +1595,14 @@ mod tests {
                                     let rect=Rect::from_min_size(pos2(30.0,20.0+(i+1) as f32*50.0*scale),vec2(800.0,48.0*scale));
                                     match row {
                                         Row::Toggle{key,label,note,on,enabled,..}=>{
-                                            let hit=super::super::super::steam_ui::primitives::sp_row_toggle(ui,&mut bp.focus,
+                                            let hit=primitives::sp_row_toggle(ui,&mut bp.focus,
                                                 row_id(key),rect,screen,label,Some(note),*on,scale);
                                             activated|=hit.activated&&*enabled;
                                             pointer_exposed|=hit.response.is_some();
                                         }
-                                        Row::Info{label,value}=>super::super::super::steam_ui::primitives::sp_row_info(ui.painter(),rect,label,value,scale),
+                                        Row::Info{label,value}=>primitives::sp_row_info(ui.painter(),rect,label,value,scale),
                                         Row::Button{key,label,..}=>{
-                                            let hit=super::super::super::steam_ui::primitives::sp_row_action(ui,&mut bp.focus,
+                                            let hit=primitives::sp_row_action(ui,&mut bp.focus,
                                                 row_id(key),rect,screen,label,None,None,false,scale);
                                             activated|=hit.activated;
                                             pointer_exposed|=hit.response.is_some();

@@ -1434,7 +1434,7 @@ mod tests {
         use super::super::{BigPicture, Frame, SettingsRowPass, FAMILY_READOUT, dropdowns, gap1a};
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap()
             .expect("private fixture profile");
-        crate::builtin::store::disable_for_preview().unwrap();
+        ::store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = crate::app::SteamApp::new(&cc, None);

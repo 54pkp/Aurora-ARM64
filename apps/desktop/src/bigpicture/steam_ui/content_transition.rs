@@ -879,13 +879,13 @@ mod tests {
         let id = handle.id();
         let rect = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(30.0, 40.0));
         let uv = Rect::from_min_max(egui::pos2(0.0, 2.0), egui::pos2(1.0, 0.0));
-        let nested = |id, uv| [ClippedShape {
-            clip_rect: rect,
-            shape: Shape::Vec(vec![Shape::Vec(vec![
+        let nested = |id, uv| [ClippedShape::new(
+            rect,
+            Shape::Vec(vec![Shape::Vec(vec![
                 egui::epaint::RectShape::filled(rect, 0.0, egui::Color32::WHITE)
                     .with_texture(id, uv).into(),
             ])]),
-        }];
+        )];
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         textures.finish(&mut out);
         assert!(replayable(&ctx, &nested(id, uv)), "flipped clamp UV is valid");

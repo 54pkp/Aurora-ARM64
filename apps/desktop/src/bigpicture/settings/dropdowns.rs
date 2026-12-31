@@ -5343,10 +5343,10 @@ mod w21_settings_body_tests {
         let clip=r(0.,0.,400.,200.);
         let row=r(20.,20.,360.,60.);
         let selector=r(220.,30.,140.,40.);
-        let empty=ChoiceOptions{entries:vec![],selected:None};
-        let auto=ChoiceOptions{entries:vec![("session-17:3:auto".into(),"Automatic".into())],selected:None};
+        let empty=ChoiceOptions{entries:vec![],selected:None,denied:None};
+        let auto=ChoiceOptions{entries:vec![("session-17:3:auto".into(),"Automatic".into())],selected:None,denied:None};
         let measured=ChoiceOptions{entries:vec![("session-17:3:auto".into(),"Automatic".into()),
-            ("session-17:3:41".into(),"Measured region".into())],selected:Some(0)};
+            ("session-17:3:41".into(),"Measured region".into())],selected:Some(0),denied:None};
         assert!(!download_region_has_choice(None));
         assert!(!download_region_has_choice(Some(&empty)));
         assert!(!download_region_has_choice(Some(&ChoiceOptions{selected:Some(0),..auto.clone()})));
@@ -5467,7 +5467,7 @@ mod w21_settings_body_tests {
         let event=|pressed|egui::Event::PointerButton{pos:point,pressed,
             button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
         let menu=|epoch|ChoiceOptions{entries:vec![(format!("session-{epoch}:auto"),"Automatic".into()),
-            (format!("session-{epoch}:41"),"Measured".into())],selected:Some(0)};
+            (format!("session-{epoch}:41"),"Measured".into())],selected:Some(0),denied:None};
         let mut focus=Focus::default();
         focus.current=Some(id);
         let mut picker=ListedDropdown::default();
@@ -5492,7 +5492,7 @@ mod w21_settings_body_tests {
                 focus.begin(ui,None,false);
                 if !ready {
                     assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,
-                        Some(&ChoiceOptions{entries:vec![],selected:None})));
+                        Some(&ChoiceOptions{entries:vec![],selected:None,denied:None})));
                     let lease_key=Id::unique(("w21-settings-body-pointer",ui.ctx().viewport_id()));
                     assert!(ui.ctx().data(|d|d.get_temp::<W21BodyPointer>(lease_key)).is_none());
                     accepted.push(false);

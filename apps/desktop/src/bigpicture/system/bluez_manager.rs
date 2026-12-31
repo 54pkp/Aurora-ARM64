@@ -3329,7 +3329,7 @@ pub(crate) mod native {
 mod tests {
     use super::*;
 
-    fn sample_rfkill() -> Vec<RfkillEntry> {
+    pub(super) fn sample_rfkill() -> Vec<RfkillEntry> {
         parse_rfkill_list(
             "\
 0: hci0: Bluetooth
@@ -3699,6 +3699,7 @@ mod tests {
 #[cfg(test)]
 mod w22_bluetooth_discovery_tests {
     use super::*;
+    use super::tests::sample_rfkill;
 
     fn binding(request: &BluetoothDiscovery, connection: &str) -> DiscoveryBinding {
         DiscoveryBinding {

@@ -430,7 +430,7 @@ pub(super) fn preview_step(root: &std::path::Path, owner: u64, cursor: &mut Opti
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn preview(root: &std::path::Path, owner: u64, current: impl Fn() -> bool)
+pub(super) fn preview(root: &std::path::Path, owner: u64, current: impl Fn() -> bool)
     -> std::io::Result<RecordingRecoveryPreview> {
     preview_step(root, owner, &mut None, current, || true)
 }

@@ -6535,7 +6535,7 @@ impl ReadOnlyStickSession {
         let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
             let mut feed = samples.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            if !ReadOnlyStickFeed::fresh(now, feed.permitted_at) {
+            if !ReadOnlyStickFeed::<NativeEndpoint>::fresh(now, feed.permitted_at) {
                 feed.revoke();
                 drop(feed);
                 if let Some(stop) = stop.upgrade() {

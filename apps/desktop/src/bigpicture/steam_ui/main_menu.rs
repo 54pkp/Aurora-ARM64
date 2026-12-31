@@ -2394,7 +2394,7 @@ mod tests {
                     focus.current = Some(old);
                     let mut scroll = Scroller::default();
                     let mut selection = MainMenuSelection::default();
-                    let mut frame = |closing, press, expected| {
+                    let mut frame = |closing: bool, press, expected| {
                         let model = MainMenuModel {
                             running_game: Some(MainMenuRunningGame {
                                 app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,

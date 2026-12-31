@@ -6586,7 +6586,7 @@ mod tests {
         state.cloud_choice_receipts.insert(ticket.request_id(), (ticket, S::Failed("fixture".into())));
         watch.observe(&state);
         assert!(replacement_for_terminal_choice(&state, &old, scope, &watch)
-            .is_some_and(|rep| same_live_report(rep, &fresh)));
+            .is_some_and(|(origin, rep)| origin == scope && same_live_report(rep, &fresh)));
         assert!(replacement_for_terminal_choice(&state, &old, LaunchScope { turn: 12, ..scope }, &watch).is_none());
         let session = ReviewSession::open(7, 440, PathBuf::from("fixture"), fresh,
             Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 1);

@@ -3258,7 +3258,7 @@ mod tests {
             (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
             (i18n::Lang::SimplifiedChinese, 1.5, ChatTarget::Friend(42)),
         ] {
-            i18n::set_language(Some(lang));
+            i18n::set_language(lang);
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             // These text-only fixture Contexts do not install a network image loader.

@@ -8789,6 +8789,7 @@ mod tests {
             launch_options: LaunchOptionsInbox::new(None).1,
             frames: client.frames.clone(),
             image: None,
+            steam_fallback: None,
             reviews: VecDeque::new(),
             focused_review: None,
             session_sweep: None,

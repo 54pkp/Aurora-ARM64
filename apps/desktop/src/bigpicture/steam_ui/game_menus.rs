@@ -14850,7 +14850,7 @@ mod tests {
                             assert_ne!(bp.page(), Page::GameManage(APP));
                             let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
                         }
-                        1 => { let _ = tick(&mut bp, Some(APP), scroll, None, PropertiesFixture::DlcReflow, vec![]); }
+                        1 => { let _ = tick(&mut bp, Some(APP), scroll, None, false, true, vec![]); }
                         2 => {
                             mailbox.replace_device();
                             // A failed reply can arrive after the producer changed. It must
@@ -15301,8 +15301,9 @@ mod tests {
                     bp.open(Page::Game(id), 0.2);
                     bp.open(Page::GameManage(id), 0.4);
                     bp.manage.property_tab = GamePropertiesTab::Betas;
-                    bp.settings.ensure_accessibility_loaded();
-                    bp.settings.accessibility_cfg.set_ui_text_scale_pct(pct);
+                    let mut access = bp.settings.ensure_accessibility_loaded().clone();
+                    access.set_ui_text_scale_pct(pct);
+                    bp.settings.set_accessibility_for_test(access);
                     let rail = GamePropertiesTab::Betas.id();
                     bp.focus.current = Some(rail);
                     let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
@@ -15543,8 +15544,9 @@ mod tests {
                 bp.skin.set_skin(ActiveSkin::SteamGameMode);
                 bp.sync_skin_with_ctx(&ctx);
                 bp.open(Page::GameManage(id), 0.0);
-                bp.settings.ensure_accessibility_loaded();
-                bp.settings.accessibility_cfg.set_ui_text_scale_pct(150);
+                let mut access = bp.settings.ensure_accessibility_loaded().clone();
+                access.set_ui_text_scale_pct(150);
+                bp.settings.set_accessibility_for_test(access);
                 let mut scroll = Scroller::default();
                 let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                                 scroll: &mut Scroller, accept, stick, events: Vec<egui::Event>| {

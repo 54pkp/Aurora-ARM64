@@ -3038,7 +3038,7 @@ mod w50_audio_node_and_mixer_readback {
                     let mut raw = egui::RawInput {screen_rect:Some(screen),focused:true,..Default::default()};
                     raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
                     let mut out = ctx.run_ui(raw, |ui| {
-                        settings_paint::publish_native_text_scale(&ctx,pct);
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,pct);
                         let input = capture_settings_dropdown(bp,&ctx,&mut pressed,true,true);
                         let Row::Choice { value,step,.. } = audio_device_row("audio-input-source","Input",
                             SettingsAudioKind::Input,g,g.is_some(),"","",None,100) else {unreachable!()};
@@ -15138,7 +15138,7 @@ mod wave8_settings_tests {
                             let mut raw = egui::RawInput {screen_rect:Some(screen),events,focused:true,..Default::default()};
                             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
                             let mut out = ctx.run_ui(raw,|ui| {
-                                settings_paint::publish_native_text_scale(&ctx,pct);
+                                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,pct);
                                 focus.begin(ui,None,!pointer && phase==2);
                                 let body=W21BodyInput{native:true,active:true,scrolling:false,
                                     direction:None,clip:screen,reveal:std::cell::Cell::new(None)};

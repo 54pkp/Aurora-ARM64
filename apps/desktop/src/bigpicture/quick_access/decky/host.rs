@@ -6166,7 +6166,7 @@ mod tests {
                         assert_eq!(next_allocation, allocation, "ViewPresentation must reuse its pixel allocation");
 
                         match exit {
-                            "skin" => ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::AuroraDefault)),
+                            "skin" => { ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::AuroraDefault)); }
                             "ask" => assert!(events.try_send(Notice::Ask(Review {
                                 id: 5, method: "fixture.read".into(), args: "[]".into(),
                                 until: Instant::now() + Duration::from_secs(30),
