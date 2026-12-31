@@ -2184,6 +2184,50 @@ fn read_pack_field(key: &str) -> Option<String> {
     (value.len() <= 64).then_some(value)
 }
 
+/// Reconcile only this native worker observation. The pinned threshold probe
+/// can contradict a positive charge indication, but its percentage is a
+/// limit, not pack identity, current capacity, or the reason for a pause.
+#[cfg(any(test, target_os = "linux"))]
+fn sample_worker_pack(
+    sysfs: Battery, vpower: impl FnMut(&str) -> Option<String>,
+    active: impl FnOnce() -> Option<(u64, super::armada_power::ActiveChargeReadback)>,
+) -> Battery {
+    use super::hardware_info::BatteryStatus as Phase;
+    let mut selected = vpower_sample(vpower, sysfs).unwrap_or(sysfs);
+    let Battery::Present { charge, details, .. } = &mut selected else { return selected; };
+    details.active_charge = None;
+    let Some((wake, receipt)) = active() else { return selected; }; // No threshold proof: keep live phase.
+    let ac_agrees = details.vpower_ac == Some(true) && receipt.ac == Some(true);
+    if *charge == Charge::Charging
+        && (receipt.ac == Some(false)
+            || matches!(receipt.status, Phase::NotCharging | Phase::Full | Phase::Discharging)
+            || (receipt.status == Phase::Unknown
+                && !matches!(sysfs, Battery::Present { charge: Charge::Charging, .. })))
+    {
+        // Use the kernel pack's own fields for a positive stop: the ordinary
+        // system observation and the repeated unique pinned pack agree. Do
+        // not graft a different vpower pack's percentage or ETA onto it.
+        if ac_agrees && receipt.status == Phase::NotCharging
+            && let Battery::Present { percent, charge: Charge::Stopped, mut details } = sysfs
+        {
+            details.vpower_ac = Some(true);
+            details.seconds = None;
+            details.active_charge = Some((wake, receipt));
+            return Battery::Present { percent, charge: Charge::Stopped, details };
+        }
+        *charge = Charge::Unknown;
+        details.seconds = None;
+        details.power_mw = None;
+        if !ac_agrees {
+            details.vpower_ac = None;
+            details.ac_input_mw = None;
+        }
+    } else if receipt.status != Phase::Unknown {
+        details.active_charge = Some((wake, receipt));
+    }
+    selected
+}
+
 pub(super) fn sample_battery<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
     #[cfg(not(test))]
     {
@@ -2191,20 +2235,17 @@ pub(super) fn sample_battery<'a>(samples: impl IntoIterator<Item = Option<&'a st
         // original ticket after all bounded reads have completed.
         let rows = samples.into_iter().map(|s| s.map(SystemStatus::supplement_odin_pack_row)).collect::<Vec<_>>();
         let sysfs = sysfs_supplies(rows.iter().map(Option::as_deref));
-        let mut battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
-        // Reuse the same bounded physical worker and its original battery
-        // ticket, not a UI-thread probe or a standalone refresh cadence.
-        if let Battery::Present { details, .. } = &mut battery
-            && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
-            && !crate::odin_sway::drm_probe::virtual_session()
-        {
+        // Only this existing worker samples the native charge probe, on the same
+        // wake. The read-only pack resolver also serves the offline replay tests.
+        let battery = sample_worker_pack(sysfs, read_vpower_value, || {
+            if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
+                || crate::odin_sway::drm_probe::virtual_session()
+            { return None; }
             let wake = crate::odin_resume::recovery::global_wake_epoch();
-            let observed = super::armada_power::probe_active_charge_readback(
-                || read_vpower_value("ac_status").as_deref().and_then(vpower_ac_state));
-            if wake == crate::odin_resume::recovery::global_wake_epoch() {
-                details.active_charge = observed.map(|receipt| (wake, receipt));
-            }
-        }
+            let receipt = super::armada_power::probe_active_charge_readback(
+                || read_vpower_value("ac_status").as_deref().and_then(vpower_ac_state))?;
+            (wake == crate::odin_resume::recovery::global_wake_epoch()).then_some((wake, receipt))
+        });
         update_host_load();
         battery
     }
@@ -2807,6 +2848,97 @@ mod pack_power_tests {
             assert!(absent(value).ui_at(now + Duration::from_secs(15), 3).is_none());
             assert!(absent(value).ui_at(now - Duration::from_nanos(1), 3).is_none());
         }
+    }
+
+    // Offline, through the worker's real parser, arbitration and public projections;
+    // no power-supply files, helper process or settings mutation.
+    fn m35w_pack_replay(
+        kernel_status: &str, kernel_percent: u8, firmware_status: Option<&str>,
+        receipt: Option<(super::super::hardware_info::BatteryStatus, Option<bool>)>,
+        at: std::time::Instant,
+    ) -> super::BatteryReadback {
+        use super::super::armada_power::ActiveChargeReadback;
+        let row = format!("POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_STATUS={kernel_status}\nPOWER_SUPPLY_CAPACITY={kernel_percent}");
+        let sysfs = super::sysfs_supplies([Some(row.as_str())]);
+        let mut phase_reads = 0;
+        let battery = super::sample_worker_pack(sysfs, |key| match key {
+            "ac_status" => Some("online".into()),
+            "battery_status" => { phase_reads += 1; firmware_status.map(str::to_owned) }
+            "battery_percent" => Some("80%".into()),
+            "secs_until_battery_full" => Some("1200".into()),
+            _ => None,
+        }, || receipt.map(|(status, ac)| (7, ActiveChargeReadback { threshold_pct: 80, status, ac })));
+        assert_eq!(phase_reads, if firmware_status.is_some() { 2 } else { 1 });
+        super::BatteryReadback { stamp: super::HostReadStamp { started: at, wake_epoch: 7 }, battery }
+    }
+
+    #[test]
+    fn w53_m35w_charge_cap_same_percent_stop_failure_and_recovery() {
+        use super::super::{hardware_info::BatteryStatus as Phase, power::BatteryUiSnapshot};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let ac = Some(true);
+        let charge = Some("Charging");
+        let mut cache = None;
+        let rows = [
+            ("Charging", charge, Some((Phase::Charging, ac)), Phase::Charging, Some(80)),
+            ("Not charging", charge, Some((Phase::NotCharging, ac)), Phase::NotCharging, Some(80)),
+            // A stable limit with no usable kernel phase does not certify the
+            // repeatedly stale firmware claim; do not infer pause or protection.
+            ("Unknown", charge, Some((Phase::Unknown, ac)), Phase::Unknown, None),
+            ("Unknown", None, None, Phase::Unknown, None),
+            // A fresh, independently supported phase needs no threshold ABI.
+            ("Charging", charge, None, Phase::Charging, None),
+            ("Charging", charge, Some((Phase::Charging, ac)), Phase::Charging, Some(80)),
+        ];
+        for (i, (sys, fw, proof, expected, limit)) in rows.into_iter().enumerate() {
+            let at = start + Duration::from_secs(i as u64);
+            let ticket = m35w_pack_replay(sys, 80, fw, proof, at);
+            super::accept_battery_readback(&mut cache, ticket);
+            if i != 0 {
+                let late = m35w_pack_replay("Charging", 80, charge, Some((Phase::Charging, ac)), start);
+                super::accept_battery_readback(&mut cache, late);
+            }
+            let accepted = cache.unwrap();
+            let (raw, qam, _) = accepted.ui_at(at, 7).unwrap();
+            let qam = qam.unwrap();
+            let (hud, _) = accepted.hud_at(at, 7).unwrap();
+            let positive = expected == Phase::Charging;
+            assert_eq!((qam.ticket, qam.percent), ((at, 7), Some(80)));
+            assert_eq!((qam.direction, qam.seconds), (positive.then_some(true), positive.then_some(1200)));
+            assert_eq!(qam.stopped, expected == Phase::NotCharging);
+            assert_eq!((hud.eta_charging, hud.eta_mins), (positive.then_some(true), positive.then_some(20)));
+            let ui = BatteryUiSnapshot::from_worker(raw, Some(qam));
+            assert_eq!((ui.phase, ui.display.green(), ui.display.charge_limit), (expected, positive, limit));
+            assert_eq!(raw.is_plugged_charging(), positive);
+            assert!(accepted.ui_at(at, 8).is_none());
+        }
+    }
+
+    #[test]
+    fn w53_m35w_charge_cap_conflicting_sources_never_certify_pause_or_mix_packs() {
+        use super::super::{hardware_info::BatteryStatus as Phase, power::BatteryUiSnapshot};
+        let now = std::time::Instant::now();
+        for (kernel, phase, ac) in [
+            ("Charging", Phase::NotCharging, Some(true)),
+            ("Not charging", Phase::NotCharging, None),
+            ("Not charging", Phase::NotCharging, Some(false)),
+            ("Discharging", Phase::Discharging, Some(true)),
+            ("Full", Phase::Full, Some(true)),
+        ] {
+            let sample = m35w_pack_replay(kernel, 80, Some("Charging"), Some((phase, ac)), now);
+            let (raw, qam, _) = sample.ui_at(now, 7).unwrap();
+            let qam = qam.unwrap();
+            assert_eq!((qam.stopped, qam.direction, qam.seconds, qam.active_charge), (false, None, None, None));
+            let ui = BatteryUiSnapshot::from_worker(raw, Some(qam));
+            assert_eq!((ui.phase, ui.display.green(), ui.display.charge_limit), (Phase::Unknown, false, None));
+        }
+        // If the pinned kernel pack wins, use that pack's actual percentage,
+        // not the firmware's 80% or the independently observed threshold of 80.
+        let separate = m35w_pack_replay("Not charging", 76, Some("Charging"),
+            Some((Phase::NotCharging, Some(true))), now);
+        let qam = separate.qam_at(now, 7).unwrap();
+        assert_eq!((qam.percent, qam.stopped, qam.seconds), (Some(76), true, None));
     }
 
     #[test]
