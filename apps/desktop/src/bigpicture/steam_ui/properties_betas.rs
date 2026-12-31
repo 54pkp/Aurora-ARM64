@@ -275,18 +275,68 @@
         }
     }
 
-    fn track_visit(slot: &mut Option<Visit>, scope: Option<Scope>, pass: u64, frame: u64, now: Instant) {
-        if slot.as_ref().is_some_and(|old| Some(old.scope) != scope
-            || frame > old.last_frame.saturating_add(1))
-        {
+    fn private_beta_form_presented(steam_launcher: bool, app: model::AppId, owned: Option<&model::OwnedApp>) -> bool {
+        steam_launcher && app != 0
+            && owned.is_some_and(|game| game.app_id == app && !game.is_dlc())
+    }
+
+    fn track_visit(slot: &mut Option<Visit>, scope: Option<Scope>, pass: u64, frame: u64) -> Option<Scope> {
+        let retired = slot.as_ref().filter(|old| Some(old.scope) != scope
+            || frame > old.last_frame.saturating_add(1)).map(|old| old.scope);
+        if retired.is_some() {
             *slot = None;
         }
         if let Some(scope) = scope {
             let visit = slot.get_or_insert_with(|| Visit::new(scope, pass, frame));
             visit.last_pass = pass;
             visit.last_frame = frame;
-            visit.observe(now, frame);
         }
+        retired
+    }
+
+    fn beta_scaled_presentation(locale: Id, scale: f32, rail_scale: f32, pixels_per_point: f32) -> Id {
+        locale.with((scale.to_bits(), rail_scale.to_bits(), pixels_per_point.to_bits()))
+    }
+
+    fn private_beta_focus_scope(scope: Scope) -> Id {
+        Id::unique(("w13-private-beta", scope))
+    }
+
+    fn retire_private_beta_input(ctx: &egui::Context, volatile_key: Id, scope: Scope) {
+        let focus = private_beta_focus_scope(scope);
+        retire_private_beta_back(ctx);
+        fence_private_beta_input(ctx);
+        discard_private_beta_events(ctx);
+        ctx.data_mut(|d| {
+            d.remove::<u64>(volatile_key.with("enter"));
+            d.remove::<CompleteRowInput>(focus.with("field").with("complete-row-input"));
+            d.remove::<CompleteRowInput>(focus.with("check").with("complete-row-input"));
+        });
+        ctx.request_repaint();
+    }
+
+    fn sync_private_beta_visit(
+        slot: &mut Option<Visit>, scope: Option<Scope>, presentation: Id, ctx: &egui::Context,
+        volatile_key: Id, pass: u64, frame: u64, now: Instant,
+    ) -> bool {
+        let retired = track_visit(slot, scope, pass, frame);
+        let presentation_changed = slot.as_mut().and_then(|visit| {
+            visit.observe_presentation(presentation, frame).then_some(visit.scope)
+        });
+        // Revoke stale input before reading any receipt. When the form is no
+        // longer presented, track_visit has already dropped its receiver.
+        if let Some(scope) = retired.or(presentation_changed) {
+            retire_private_beta_input(ctx, volatile_key, scope);
+        }
+        let expired_editor = slot.as_mut().and_then(|visit| {
+            let was_editing = visit.keyboard.is_some();
+            visit.observe(now, frame);
+            (was_editing && visit.keyboard.is_none()).then_some(visit.scope)
+        });
+        if let Some(scope) = expired_editor {
+            retire_private_beta_input(ctx, volatile_key, scope);
+        }
+        retired.is_some() || presentation_changed.is_some() || expired_editor.is_some()
     }
     #[cfg(test)]
     fn has_exact_base_manifest(depots: &[model::DepotInfo], branch: &str) -> bool {
@@ -1798,12 +1848,173 @@
         }
     }
 
+    #[cfg(test)]
+    fn m32h_beta_private_hidden_form_retires() {
+        let scope: Scope = (1, 2, 7, 4, 5);
+        let owned = model::OwnedApp { app_id: scope.2, kind: "game".into(), ..Default::default() };
+        let dlc = model::OwnedApp { kind: "dlc".into(), ..owned.clone() };
+        let other = model::OwnedApp { app_id: 8, ..owned.clone() };
+        for (steam_launcher, hidden) in [
+            (true, None), (true, Some(&dlc)), (false, Some(&owned)), (true, Some(&other)),
+        ] {
+            for branch in ["editor", "in-flight", "granted"] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut slot = None;
+                let key = Id::new("m32h-private-hidden-fixture");
+                let now = Instant::now();
+                let presentation = beta_scaled_presentation(Id::new(("en", "english")), 1.0, 1.0, 1.0);
+                let mut draw = |launcher, owned, slot: &mut Option<Visit>| {
+                    let mut fence = None;
+                    let mut out = ctx.run_ui(Default::default(), |ui| {
+                        let ctx = ui.ctx();
+                        let eligible_scope = private_beta_form_presented(launcher, scope.2, owned).then_some(scope);
+                        let retired = sync_private_beta_visit(
+                            slot, eligible_scope, presentation, ctx, key,
+                            ctx.cumulative_pass_nr(), ctx.cumulative_frame_nr(), now,
+                        );
+                        fence = Some((retired, private_beta_input_fenced(ctx)));
+                    });
+                    textures.finish(&mut out);
+                    fence.unwrap()
+                };
+                assert_eq!(draw(true, Some(&owned), &mut slot), (false, false));
+                let visit = slot.as_mut().unwrap();
+                let frame = visit.last_frame;
+                visit.start_edit(frame, now);
+                visit.draft.push('x');
+                let mut pending_reply = None;
+                if branch != "editor" {
+                    visit.keyboard = None;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    visit.send_check(frame + 1, now, |_, _, _| Some(rx));
+                    let receipt = client::AppBetaReceipt {
+                        owner: scope.0, epoch: scope.1, app_id: scope.2,
+                        request_id: visit.last_request.unwrap(),
+                        result: client::AppBetaResult::Granted(vec!["synthetic-old".into()]),
+                    };
+                    if branch == "granted" {
+                        tx.send(receipt).unwrap();
+                        visit.observe(now, frame + 1);
+                        assert_eq!(visit.granted_names(), ["synthetic-old"]);
+                    } else {
+                        pending_reply = Some((tx, receipt));
+                    }
+                }
+                assert_eq!(draw(steam_launcher, hidden, &mut slot), (true, true));
+                assert!(slot.is_none(), "hidden form must not retain editor, receiver, or grant ({branch})");
+                if let Some((tx, receipt)) = pending_reply {
+                    assert!(tx.send(receipt).is_err(), "retire the old receiver before Observe");
+                }
+                assert_eq!(draw(true, Some(&owned), &mut slot), (false, false));
+                let live = slot.as_ref().unwrap();
+                assert!(live.keyboard.is_none() && live.draft.used == 0 && live.pending.is_none());
+                assert!(live.granted_names().is_empty() && live.last_request.is_none());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn m32h_beta_private_dpr_edge_retires() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for scale in [1.0_f32, 1.3, 1.5] {
+                for screen in [
+                    Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),
+                    Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)),
+                ] {
+                    let scope: Scope = (1, 2, 7, 4, 5);
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let mut slot = None;
+                    let key = Id::new("m32h-private-dpr-fixture");
+                    let check_id = private_beta_focus_scope(scope).with("check");
+                    let now = Instant::now();
+                    let mut sent = 0;
+                    let mut reply = None;
+                    let mut previous_rect = None;
+                    let mut check_rect = None;
+                    // Keep logical geometry fixed; change only the physical
+                    // presentation while the initial physical press is held.
+                    for (tick, (dpr, edge)) in [
+                        (1.0, None), (1.0, None), (1.0, Some(true)),
+                        (1.42, None), (1.42, Some(false)), (1.42, None),
+                        (1.42, Some(true)), (1.42, Some(false)), (1.5, None),
+                    ].into_iter().enumerate() {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        raw.viewports.get_mut(&raw.viewport_id).unwrap().native_pixels_per_point = Some(dpr);
+                        if let (Some(pressed), Some(rect)) = (edge, check_rect) {
+                            let point: Pos2 = rect;
+                            raw.events = vec![
+                                egui::Event::PointerMoved(point),
+                                egui::Event::PointerButton {
+                                    pos: point, button: egui::PointerButton::Primary,
+                                    pressed, modifiers: egui::Modifiers::NONE,
+                                },
+                            ];
+                        }
+                        let mut geometry = None;
+                        let mut actual_dpr = 0.0;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let frame = ui.ctx().cumulative_frame_nr();
+                            actual_dpr = ui.ctx().pixels_per_point();
+                            let presentation = beta_scaled_presentation(
+                                Id::new((lang.code(), "english")), scale, scale, actual_dpr,
+                            );
+                            let _ = sync_private_beta_visit(
+                                &mut slot, Some(scope), presentation, ui.ctx(), key,
+                                ui.ctx().cumulative_pass_nr(), frame, now,
+                            );
+                            let [_, _, label] = beta_private_copy(lang);
+                            // A deliberately wide unwrapped label, where the
+                            // physical scale change does not move the logical controls.
+                            let (field, check, _) = beta_code_controls(
+                                ui.painter(), 40.0, 110.0, 730.0, scale, 44.0, &label,
+                            );
+                            geometry = Some((field, check));
+                            check_rect = Some(check.center());
+                            focus.begin(ui, None, false);
+                            let Some(visit) = slot.as_mut() else { return };
+                            if tick == 0 { visit.draft.push('x'); }
+                            let accepted = !private_beta_input_fenced(ui.ctx()) && visit.can_send(frame)
+                                && guarded_complete_property_row(ui, &mut focus, check_id, check, screen,
+                                    Some(private_beta_focus_scope(scope).with(presentation)),
+                                    |ui, focus| focus.item(ui, check_id, check, screen, Place::Page).activated);
+                            if accepted {
+                                visit.send_check(frame, now, |_, _, _| {
+                                    sent += 1;
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    reply = Some(tx);
+                                    Some(rx)
+                                });
+                            }
+                        });
+                        textures.finish(&mut out);
+                        assert!((actual_dpr - dpr).abs() < 0.005);
+                        if let Some(before) = previous_rect {
+                            assert_eq!(geometry, Some(before), "fixture specifically keeps point geometry identical");
+                        }
+                        previous_rect = geometry;
+                        assert_eq!(sent, usize::from(tick >= 7),
+                            "old physical release cannot send; a fresh complete click must send exactly once ({tick})");
+                    }
+                    let live = slot.as_ref().unwrap();
+                    assert!(live.pending.is_some());
+                    assert!(!reply.unwrap().is_closed(), "submitted Check survives a geometry-only change on the same visit");
+                }
+            }
+        }
+    }
+
     // This source is an included block expression. Test builds exercise the
     // same transaction once when a fixture draws Betas. Only synthetic receipts.
     #[cfg(test)]
     {
         static FIXTURES: std::sync::Once = std::sync::Once::new();
         FIXTURES.call_once(|| {
+            m32h_beta_private_hidden_form_retires();
+            m32h_beta_private_dpr_edge_retires();
             use client::AppBetaResult as R;
             // This fixture is called by the actual included Betas screen
             // in the existing properties multiframe test. No backend or
@@ -2280,7 +2491,7 @@
             retire_unpainted(&mut slot, 1, true);
             assert!(slot.is_none());
             assert!(tx.send(late).is_err());
-            track_visit(&mut slot, Some(scope), 2, 13, now);
+            let _ = track_visit(&mut slot, Some(scope), 2, 13);
             let v = slot.as_mut().unwrap();
             v.draft.push('x');
             v.draft_until = Some(now);
@@ -2296,7 +2507,7 @@
             assert_eq!(private_beta_check_return(before_expiry,Some(&next_app),14,Some(check),check,field),None);
             v.draft.push('x');
             let other = (scope.0, scope.1 + 1, scope.2, scope.3, scope.4);
-            track_visit(&mut slot, Some(other), 3, 14, now);
+            let _ = track_visit(&mut slot, Some(other), 3, 14);
             assert_eq!(slot.as_ref().unwrap().draft.used, 0);
             assert!(slot.as_ref().unwrap().granted_names().is_empty());
             let v = slot.as_mut().unwrap();
@@ -2305,7 +2516,7 @@
             v.send_check(15, now, |_, _, _| Some(rx));
             v.observe(now + RECEIPT_TTL, 16);
             assert_eq!(v.note, Some(Note::TimedOut));
-            track_visit(&mut slot, None, 4, 16, now);
+            let _ = track_visit(&mut slot, None, 4, 16);
             assert!(slot.is_none());
         });
     }
@@ -2321,8 +2532,9 @@
         top, props_rail_scale);
     let state = &f.app.state;
     let blocked_by_game = op_busy || running || launch_pending || state.launching == Some(id);
+    let private_form_presented = private_beta_form_presented(steam_launcher, id, owned.as_ref());
     let private_scope = properties_owner
-        .filter(|&owner| owner == state.steam_id && state.launch_epoch != 0
+        .filter(|&owner| private_form_presented && owner == state.steam_id && state.launch_epoch != 0
             && state.online() && state.phase == client::state::Phase::LoggedIn
             && property_view_clear(bp, ui, id, has_inline_confirm)
             && !bp.in_game() && !blocked_by_game && !f.app.exiting)
@@ -2333,9 +2545,10 @@
     let beta_connection = (state.connection_attempt, state.connection_attempt_floor);
     // Layout scale and device scale may change without moving a compact
     // row in points. They still change which presentation owns old input.
-    let public_beta_presentation = beta_presentation.with((
-        s.to_bits(), props_rail_scale.to_bits(), ui.ctx().pixels_per_point().to_bits(),
-    ));
+    let private_beta_presentation = beta_scaled_presentation(
+        beta_presentation, s, props_rail_scale, ui.ctx().pixels_per_point(),
+    );
+    let public_beta_presentation = private_beta_presentation;
     let volatile_key = Id::new(("w13-private-beta-volatile", viewport_id));
     let install_hook_key = volatile_key.with("retire-hook");
     let (volatile, install_hook) = ui.ctx().data_mut(|d| {
@@ -2405,20 +2618,10 @@
     }
     let mut private = volatile.lock().unwrap_or_else(|e| e.into_inner());
     let check_before = private.as_ref().and_then(CheckFocusBefore::capture);
-    let prior_editor = private.as_ref().filter(|visit| visit.keyboard.is_some())
-        .map(|visit| visit.scope);
-    track_visit(&mut private, private_scope, pass, frame, now);
-    let presentation_changed = private.as_mut().is_some_and(|visit|
-        visit.observe_presentation(beta_presentation, frame));
-    if presentation_changed || prior_editor.is_some_and(|scope| {
-        private.as_ref().is_none_or(|visit| visit.scope != scope || visit.keyboard.is_none())
-    }) {
-        retire_private_beta_back(ui.ctx());
-        fence_private_beta_input(ui.ctx());
-        discard_private_beta_events(ui.ctx());
-        ui.ctx().data_mut(|d| d.remove::<u64>(volatile_key.with("enter")));
+    if sync_private_beta_visit(
+        &mut private, private_scope, private_beta_presentation, ui.ctx(), volatile_key, pass, frame, now,
+    ) {
         bp.focus.take_press();
-        ui.ctx().request_repaint();
     }
     // Drain the foreground controller edge before any public branch/button can
     // see it while the scoped local keyboard owns input.
@@ -3004,7 +3207,7 @@
     // when the full field and trailing action cannot coexist on narrow panes.
     let unit = wide_fields.map_or(s, |fields| fields.unit);
     let painter = ui.painter().with_clip_rect(clip);
-    if steam_launcher && id != 0 && owned.as_ref().is_some_and(|game| !game.is_dlc()) {
+    if private_form_presented {
         y += 20.0 * unit;
         let [title, help, check_label] = beta_private_copy(i18n::language());
         let title_galley = beta_wrapped_text(&painter, &title, w::font(14.0 * unit),
@@ -3019,7 +3222,7 @@
         y += (26.0 * unit).max(help_rect.height() + 6.0 * unit);
         let (field, check, caption) =
             beta_code_controls(&painter, left, y, width, unit, hit_floor, &check_label);
-        let scope_focus = private_scope.map(|scope| Id::unique(("w13-private-beta", scope)));
+        let scope_focus = private_scope.map(private_beta_focus_scope);
         let field_id = scope_focus.unwrap_or(volatile_key).with("field");
         let check_id = scope_focus.unwrap_or(volatile_key).with("check");
         let inputs_allowed = !editor_open && !private_beta_input_fenced(ui.ctx()) && !blocked_by_game
@@ -3040,7 +3243,7 @@
         }
         let settled = private.as_ref().is_some_and(|v| v.changed_frame != frame);
         let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse
-            && settled && !return_from_check).map(|scope| scope.with(beta_presentation));
+            && settled && !return_from_check).map(|scope| scope.with(private_beta_presentation));
         // A fenced Back or settled response still paints/registers the exact
         // opener this frame. No activation is admitted until a fresh gesture.
         beta_reveal_clipped_press(ui,&mut bp.focus,field_id,field,clip,field_enabled&&private_input.is_some());
