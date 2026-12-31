@@ -10,6 +10,7 @@ use proto::user_news::{GetUserNewsRequest, GetUserNewsResponse, UserNewsEvent};
 
 const MAX_FRIENDS: usize = 256;
 const NEWS_COUNT: u32 = 20;
+const MAX_NEWS_SCAN: usize = 256;
 // SteamUI UserNews.GetUserNews#1, official filter bit flags (not wire eventtype IDs).
 const NEWS_FILTER_FLAGS: u32 = 2 | 4 | 128 | 256 | 512 | 1024 | 4096 | 131072;
 const MAX_STATUS_CHARS: usize = 1000;
@@ -173,6 +174,24 @@ fn status_deadline(
     (now < total_deadline).then(|| (now + NEWS_STATUS_WAIT).min(total_deadline))
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum NewsDedupKey {
+    Achievement(SteamId, u64, Vec<String>),
+    Other(SteamId, u64, std::mem::Discriminant<AppUserNewsKind>),
+}
+
+fn news_dedup_key(actor: SteamId, time: u64, kind: &AppUserNewsKind) -> NewsDedupKey {
+    match kind {
+        AppUserNewsKind::AchievementUnlocked(names) => {
+            let mut normalized = names.clone();
+            normalized.sort();
+            normalized.dedup();
+            NewsDedupKey::Achievement(actor, time, normalized)
+        }
+        _ => NewsDedupKey::Other(actor, time, std::mem::discriminant(kind)),
+    }
+}
+
 async fn hydrate_news<A, F, R>(
     events: impl IntoIterator<Item = UserNewsEvent>,
     names: &std::collections::HashMap<String, String>,
@@ -187,24 +206,32 @@ where
     R: std::future::Future<Output = Result<CPlayerGetPostedStatusResponse, net::Error>>,
 {
     let mut news = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_status = std::collections::HashSet::new();
+    let mut seen_kinds = std::collections::HashSet::new();
+    let mut status_fetches = 0usize;
     let mut unresolved = false;
-    for event in events.into_iter().take(NEWS_COUNT as usize) {
+    for event in events.into_iter().take(MAX_NEWS_SCAN) {
         if !authority() {
             return Err("Detail session unavailable".into());
         }
         let Some((actor, time)) = event_identity(&event, app_id) else { continue; };
-        // Deduplicate the identity before any secondary RPC, including a row
-        // whose first hydration failed. No accidental retry of that same post.
-        if !seen.insert((actor, time, event.eventtype)) {
-            continue;
-        }
         let kind = if event.eventtype == Some(16) {
+            // Deduplicate the status identity before any secondary RPC, including
+            // a row whose first hydration failed. No accidental retry of that post.
+            if !seen_status.insert((actor, time)) {
+                continue;
+            }
+            if status_fetches >= NEWS_COUNT as usize {
+                continue;
+            }
             // SteamUI sp.js uses eventtime as GetPostedStatus postid.
             let receipt = match status_deadline(tokio::time::Instant::now(), deadline) {
-                Some(until) => tokio::time::timeout_at(until, fetch(actor, time))
-                    .await
-                    .unwrap_or(Err(net::Error::Timeout)),
+                Some(until) => {
+                    status_fetches += 1;
+                    tokio::time::timeout_at(until, fetch(actor, time))
+                        .await
+                        .unwrap_or(Err(net::Error::Timeout))
+                }
                 None => Err(net::Error::Timeout),
             };
             if !authority() {
@@ -220,10 +247,17 @@ where
             }
         } else {
             // Preserve ordinary rows even after the status budget expires.
-            basic_kind(&event, names)
+            let Some(kind) = basic_kind(&event, names) else { continue; };
+            if !seen_kinds.insert(news_dedup_key(actor, time, &kind)) {
+                continue;
+            }
+            Some(kind)
         };
         if let Some(kind) = kind {
             news.push(AppUserNewsEvent { app_id, actor, time, kind });
+            if news.len() >= NEWS_COUNT as usize {
+                break;
+            }
         }
     }
     if !authority() {
@@ -1028,5 +1062,191 @@ mod tests {
         assert!(event_app(&e,70300)); assert!(!event_app(&e,42));
         assert_eq!(basic_kind(&e,&Default::default()),Some(AppUserNewsKind::PlayedGameFirstTime));
         e.eventtype=Some(8888); assert!(basic_kind(&e,&Default::default()).is_none());
+    }
+
+    #[tokio::test]
+    async fn w53_hydrate_news_does_not_truncate_after_filtered_or_deleted_prefix_and_caps_rpcs() {
+        use std::{cell::Cell, future::ready};
+        let actor = model::account_to_steam_id(7);
+        let mut events = Vec::new();
+        // 12 non-matching / invalid / unknown / deleted prefix rows before valid rows.
+        for t in 1..=4 {
+            events.push(activity_fixture(30, 99, actor, t)); // wrong app
+        }
+        events.push(activity_fixture(30, 42, 0, 5)); // invalid actor
+        events.push(activity_fixture(30, 42, actor, 0)); // invalid time
+        events.push(activity_fixture(8888, 42, actor, 6)); // unknown kind
+        for t in 10..=14 {
+            events.push(activity_fixture(16, 42, actor, t)); // deleted statuses
+        }
+        // 22 valid ordinary rows after the prefix; output must cap at NEWS_COUNT (20).
+        for t in 100..122 {
+            events.push(activity_fixture(30, 42, actor, t));
+        }
+
+        let fetches = Cell::new(0usize);
+        let rows = hydrate_news(
+            events,
+            &Default::default(),
+            42,
+            || true,
+            |who, post| {
+                fetches.set(fetches.get() + 1);
+                let mut deleted = status_fixture(42, who, post, "deleted");
+                deleted.deleted = Some(true);
+                ready(Ok(deleted))
+            },
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fetches.get(), 5);
+        assert_eq!(rows.len(), NEWS_COUNT as usize);
+        let times: Vec<u64> = rows.iter().map(|r| r.time).collect();
+        let expected_times: Vec<u64> = (100..120).rev().collect();
+        assert_eq!(times, expected_times);
+
+        // Verify GetPostedStatus RPCs are capped at NEWS_COUNT even with >20 deleted statuses,
+        // while subsequent ordinary rows are still preserved.
+        let mut status_flood = Vec::new();
+        for t in 1..=25 {
+            status_flood.push(activity_fixture(16, 42, actor, t));
+        }
+        status_flood.push(activity_fixture(30, 42, actor, 500));
+        let rpc_count = Cell::new(0usize);
+        let flood_rows = hydrate_news(
+            status_flood,
+            &Default::default(),
+            42,
+            || true,
+            |who, post| {
+                rpc_count.set(rpc_count.get() + 1);
+                let mut deleted = status_fixture(42, who, post, "deleted");
+                deleted.deleted = Some(true);
+                ready(Ok(deleted))
+            },
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rpc_count.get(), NEWS_COUNT as usize);
+        assert_eq!(flood_rows.len(), 1);
+        assert_eq!(flood_rows[0].time, 500);
+        assert_eq!(flood_rows[0].kind, AppUserNewsKind::PlayedGameFirstTime);
+
+        // Verify raw scan cap protects against unbounded invalid prefixes.
+        let mut dos_events: Vec<_> = (1..=(MAX_NEWS_SCAN as u32 + 5))
+            .map(|t| activity_fixture(30, 99, actor, t))
+            .collect();
+        dos_events.push(activity_fixture(30, 42, actor, 999));
+        let dos_rows = hydrate_news(
+            dos_events,
+            &Default::default(),
+            42,
+            || true,
+            |_, _| ready(Ok(CPlayerGetPostedStatusResponse::default())),
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert!(dos_rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn w53_hydrate_news_same_second_achievements_and_media_alias_dedup() {
+        use std::future::ready;
+        let actor = model::account_to_steam_id(9);
+        let names = std::collections::HashMap::from([
+            ("ACH_A".to_owned(), "First Blood".to_owned()),
+            ("ACH_B".to_owned(), "Boss Slayer".to_owned()),
+            ("ACH_C".to_owned(), "Speedrun".to_owned()),
+        ]);
+
+        let ach = |time: u32, list: &[&str]| UserNewsEvent {
+            eventtype: Some(2),
+            gameid: Some(42),
+            steamid_actor: Some(actor),
+            eventtime: Some(time),
+            achievement_names: list.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+
+        let events = vec![
+            ach(200, &["ACH_A"]),
+            ach(200, &["ACH_B"]),                  // same second, different achievement -> keep
+            ach(200, &["ACH_A"]),                  // exact duplicate payload -> drop
+            ach(200, &["ACH_A", "ACH_C"]),         // multi-achievement -> keep
+            ach(200, &["ACH_C", "ACH_A", "ACH_A"]), // reordered/repeated same normalized set -> drop
+            activity_fixture(11, 42, actor, 200),  // PostedScreenshot
+            activity_fixture(13, 42, actor, 200),  // PostedScreenshot alias -> merge
+            activity_fixture(21, 42, actor, 200),  // PostedScreenshot alias -> merge
+            activity_fixture(12, 42, actor, 200),  // PostedVideo
+            activity_fixture(14, 42, actor, 200),  // PostedVideo alias -> merge
+            activity_fixture(16, 42, actor, 200),  // UserStatus at same second -> keep
+            activity_fixture(30, 42, actor, 300),  // newer event -> sorted first
+        ];
+
+        let rows = hydrate_news(
+            events,
+            &names,
+            42,
+            || true,
+            |who, post| ready(Ok(status_fixture(42, who, post, "gg"))),
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 300,
+                    kind: AppUserNewsKind::PlayedGameFirstTime,
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::AchievementUnlocked(vec!["First Blood".into()]),
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::AchievementUnlocked(vec!["Boss Slayer".into()]),
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::AchievementUnlocked(vec![
+                        "First Blood".into(),
+                        "Speedrun".into(),
+                    ]),
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::PostedScreenshot,
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::PostedVideo,
+                },
+                AppUserNewsEvent {
+                    app_id: 42,
+                    actor,
+                    time: 200,
+                    kind: AppUserNewsKind::UserStatus("gg".into()),
+                },
+            ]
+        );
     }
 }
