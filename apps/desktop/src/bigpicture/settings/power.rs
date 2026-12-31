@@ -2759,16 +2759,36 @@ mod a04_idle_preference_tests {
         });
     }
 
-    // Deliver the same terminal a real worker uses, with real id/view/lease checks.
-    // The private clock is held still; bring only the next sampling deadline forward.
-    fn start_fixture_read(ctx: &egui::Context, at: Instant) -> u64 {
-        ctx.data_mut(|d| {
-            let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap();
-            io.last_read = None;
-            let ticket = io.start(PowerPreferenceWork::Read, at).expect("single passive read");
-            d.insert_temp(power_io_key(), io);
-            ticket.id
-        })
+    // A paint can already own a read. Never clear a pending worker or consume its inbox.
+    fn fixture_read(ctx: &egui::Context, bp: &BigPicture, at: Instant, stage: &str) -> Result<u64, &'static str> {
+        let gate = ChargeGate::capture(ctx, bp.page_focus_epoch);
+        let frame = ctx.cumulative_frame_nr();
+        let boundary = (bp.page() == Page::Settings && bp.settings.section == POWER
+            && crate::bigpicture::handoff::focused(ctx) && gate.current()).then_some(gate.scope.boundary());
+        let (result, actual, view, previous, pending) = ctx.data_mut(|d| {
+            let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap_or_default();
+            let result = if boundary.is_none() || io.boundary != boundary || !io.view_live(io.view, frame) {
+                Err("inactive boundary or frame")
+            } else if io.inbox.is_some() {
+                Err("terminal already queued")
+            } else if let Some(ticket) = &io.pending {
+                if ticket.work.is_edit() { Err("edit owns slot") }
+                else if ticket.view != io.view { Err("old visit") }
+                else if !io.accepts(ticket, at, frame) { Err("outside read lease") }
+                else { Ok(ticket.id) }
+            } else {
+                // Only the empty, live slot's cadence is synthetic. The ticket is real.
+                io.last_read = None;
+                io.start(PowerPreferenceWork::Read, at).map(|ticket| ticket.id).ok_or("read did not start")
+            };
+            let pending = io.pending.as_ref().map(|t| (t.id, t.view, at.checked_duration_since(t.requested)));
+            let state = (result, io.boundary, io.view, io.frame, pending);
+            if result.is_ok() { d.insert_temp(power_io_key(), io); }
+            state
+        });
+        eprintln!("power fixture {stage}: {result:?}; expected={boundary:?} actual={actual:?} \
+            view={view} frame={frame}/{previous:?} pending(id,view,age)={pending:?}");
+        result
     }
 
     fn exercise_unconfirmed_power_rows(ctx: &egui::Context, app: &mut crate::app::SteamApp,
@@ -2778,7 +2798,10 @@ mod a04_idle_preference_tests {
         let limit = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 83 };
         let off = PowerSleepPolicy { inhibit_during_activity: false, ..Default::default() };
         let read = |charge, sleep| PowerPreferenceResult::Read { charge, sleep, battery_known: true };
-        let deliver = |result| complete_power_preference(ctx, start_fixture_read(ctx, at), result);
+        let deliver = |bp: &BigPicture, stage: &str, result| {
+            let id = fixture_read(ctx, bp, at, stage).expect("current passive read");
+            complete_power_preference(ctx, id, result);
+        };
         let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap().pending;
         let mut draw = |bp: &mut BigPicture, key, events, confirm| paint_power_control_in(
             ctx, app, bp, key, scale, 0., events, confirm, (590., (scale != 1.).then_some(scale)));
@@ -2790,7 +2813,7 @@ mod a04_idle_preference_tests {
 
         let factory = observed_preference(read_sleep_pref(&private.join("m34u-absent-sleep.json")));
         assert!(factory.is_some_and(|p| p.inhibit_during_activity));
-        deliver(read(Some(limit), factory));
+        deliver(bp, "factory", read(Some(limit), factory));
         let initial = draw(bp, ACTIVITY_ROW, vec![], false);
         assert_eq!((initial.on, initial.editable), (Some(true), true));
         assert_eq!(initial.threshold, Some(("83%".into(), Some(23.0 / 40.0))));
@@ -2798,15 +2821,15 @@ mod a04_idle_preference_tests {
         std::fs::write(&corrupt, b"not json").unwrap(); // private preview fixture only
         let invalid = observed_preference(read_sleep_pref(&corrupt));
         let denied = observed_preference::<PowerSleepPolicy>(Err(std::io::ErrorKind::PermissionDenied.into()));
-        for loss in [invalid, denied] {
+        for (stage, loss) in [("invalid sleep", invalid), ("denied sleep", denied)] {
             assert!(loss.is_none());
-            deliver(read(Some(limit), loss));
+            deliver(bp, stage, read(Some(limit), loss));
             let missing = draw(bp, ACTIVITY_ROW, vec![], true);
             assert!(missing.unknown && missing.on.is_none() && !missing.picked && pending().is_none());
             assert_eq!((missing.unknown_timers, missing.charge_on), (4, Some(true)));
         }
 
-        deliver(read(Some(limit), Some(off)));
+        deliver(bp, "known Off", read(Some(limit), Some(off)));
         let prior = draw(bp, ACTIVITY_ROW, vec![], false);
         assert_eq!(prior.on, Some(false));
         let saved = preference_readback(ctx).unwrap();
@@ -2833,7 +2856,7 @@ mod a04_idle_preference_tests {
             modifiers: egui::Modifiers::NONE };
         draw(bp, held, vec![egui::Event::PointerMoved(pos)], false);
         draw(bp, held, vec![edge(true)], false);
-        deliver(PowerPreferenceResult::Unconfirmed);
+        deliver(bp, "held touch loses read", PowerPreferenceResult::Unconfirmed);
         let lost = draw(bp, held, vec![], false);
         assert!(lost.unknown && lost.on.is_none() && lost.charge_unknown && lost.charge_on.is_none());
         assert_eq!(lost.threshold, Some((unknown.into(), None)));
@@ -2851,29 +2874,42 @@ mod a04_idle_preference_tests {
         bp.menu.take();
 
         // A matching 83% policy is new evidence, not the prior Retry or touch.
-        deliver(read(Some(limit), Some(off)));
+        deliver(bp, "restore after menu", read(Some(limit), Some(off)));
         let restored = draw(bp, held, vec![edge(false)], false);
         assert_eq!((restored.charge_on, restored.threshold), (Some(true), Some(("83%".into(), Some(23.0 / 40.0)))));
         assert_eq!(restored.recovery.as_deref(), Some(t!("Apply configured charge limit")));
         assert!(!restored.picked && !restored.charge_save_failure && !restored.charge_receipt && pending().is_none());
         let disabled = armada_power::ChargeLimitPolicy { enabled: false, ..limit };
-        deliver(read(Some(disabled), Some(off)));
+        deliver(bp, "charge disabled", read(Some(disabled), Some(off)));
         let disabled_row = draw(bp, held, vec![], false);
         assert_eq!(disabled_row.charge_on, Some(false));
         assert!(disabled_row.threshold.is_none() && !disabled_row.picked);
 
         // An expired original ticket must not erase a still-current, separately
         // sampled Off. Its replacement is an ordinary read, never an edit.
-        let expired = start_fixture_read(ctx, at - POWER_PREFERENCE_LEASE);
+        let requested = at - POWER_PREFERENCE_LEASE;
+        assert!(pending().is_none(), "expiry setup needs a vacant slot; pending={:?}", pending().map(|t| t.id));
+        let expired = fixture_read(ctx, bp, requested, "construct expiry").unwrap();
+        assert_eq!(pending().map(|t| (t.id, t.requested)), Some((expired, requested)));
+        assert_eq!(fixture_read(ctx, bp, at, "at lease edge"), Err("outside read lease"));
         complete_power_preference(ctx, expired, PowerPreferenceResult::Unconfirmed);
         let retained = draw(bp, held, vec![], false);
         assert_eq!((retained.on, retained.charge_on), (Some(false), Some(false)));
         let replacement = pending().expect("passive read after expired ticket");
         assert!(matches!(replacement.work, PowerPreferenceWork::Read));
+        assert_ne!(replacement.id, expired);
+        assert_eq!(fixture_read(ctx, bp, at, "bind painted replacement"), Ok(replacement.id));
+        complete_power_preference(ctx, expired, PowerPreferenceResult::Unconfirmed); // wrong id
+        assert!(ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap().inbox.is_none()));
         complete_power_preference(ctx, replacement.id, read(Some(disabled), Some(off)));
-        draw(bp, held, vec![], false);
+        assert_eq!(fixture_read(ctx, bp, at, "duplicate replacement"), Err("terminal already queued"));
+        complete_power_preference(ctx, replacement.id, PowerPreferenceResult::Unconfirmed); // duplicate
+        let confirmed_off = draw(bp, held, vec![], false);
+        assert_eq!((confirmed_off.on, confirmed_off.charge_on), (Some(false), Some(false)));
         assert!(draw(bp, held, vec![], true).picked);
         let edit = pending().unwrap();
+        assert_eq!(fixture_read(ctx, bp, at, "edit still owns slot"), Err("edit owns slot"));
+        assert_eq!(pending().map(|t| t.id), Some(edit.id));
         match edit.work {
             PowerPreferenceWork::Charge { before, after, .. } => {
                 assert_eq!(before, disabled); assert!(after.enabled);
@@ -2887,14 +2923,18 @@ mod a04_idle_preference_tests {
         }
         draw(bp, held, vec![], false);
 
-        let old = start_fixture_read(ctx, at);
+        let old = fixture_read(ctx, bp, at, "bind departing visit").unwrap();
         bp.back(2.);
         bp.open_settings_at(POWER, 3.);
+        assert_eq!(fixture_read(ctx, bp, at, "before reentry paint"), Err("inactive boundary or frame"));
         draw(bp, held, vec![], false);
+        assert_eq!(fixture_read(ctx, bp, at, "after reentry paint"), Err("old visit"));
+        assert_eq!(pending().map(|t| t.id), Some(old));
         complete_power_preference(ctx, old, PowerPreferenceResult::Unconfirmed);
         draw(bp, held, vec![], false);
         let current = pending().expect("new visit's read");
         assert_ne!(current.id, old);
+        assert_eq!(fixture_read(ctx, bp, at, "bind new visit"), Ok(current.id));
         complete_power_preference(ctx, current.id, read(Some(limit), factory));
         draw(bp, ACTIVITY_ROW, vec![], false);
         complete_power_preference(ctx, old, PowerPreferenceResult::Unconfirmed);
@@ -2909,7 +2949,7 @@ mod a04_idle_preference_tests {
         ctx.data_mut(|d| d.insert_temp(journal_key(), ChargeJournal { scope: fresh_scope, saved: fresh_prefs,
             request: armada_power::ChargeRequest { ticket: epoch, before: armada_power::ChargeCapability::for_test(1, 85),
                 policy: limit }, result: None, evidence: Default::default() }));
-        deliver(PowerPreferenceResult::Unconfirmed);
+        deliver(bp, "hardware single flight", PowerPreferenceResult::Unconfirmed);
         let busy = draw(bp, CHARGE_ENABLE_ROW, vec![], true);
         assert!(busy.unknown && !busy.picked && charge_pending(ctx) && pending().is_none());
         assert_eq!(CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire), epoch);
