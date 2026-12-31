@@ -34801,6 +34801,7 @@ fn inventory_item_chip_layout(widths: &[f32], width: f32, gap: f32, min_chip: f3
     result
 }
 
+#[cfg(test)]
 fn build_inventory_controls(
     target: &InventoryTarget,
     self_id: model::SteamId,
@@ -34811,6 +34812,33 @@ fn build_inventory_controls(
     items: &[(&model::InventoryItem, u64)],
     sale: Option<StripSale>,
 ) -> (Vec<InventoryControl>, Vec<InventoryControl>) {
+    build_inventory_controls_sized(target, self_id, is_friend, apps, active, selected_asset, items, sale, 4, 6)
+}
+
+/// A compact row still needs real touch targets including both arrows. The
+/// selected asset/context anchors the page, not the old numeric page offset.
+fn inventory_strip_page_sizes(area: Rect, s: f32) -> (usize, usize) {
+    let width = (area.width() - 36.0 * s).max(0.0);
+    let gap = (10.0 * s).min(10.0);
+    let slots = ((width + gap) / ((64.0 * s).max(44.0) + gap)).floor().max(3.0) as usize;
+    let entries = slots.saturating_sub(2).max(1);
+    (entries.min(4), entries.min(6))
+}
+
+fn build_inventory_controls_sized(
+    target: &InventoryTarget,
+    self_id: model::SteamId,
+    is_friend: bool,
+    apps: &[InventoryTab],
+    active: Option<(AppId, u64)>,
+    selected_asset: Option<u64>,
+    items: &[(&model::InventoryItem, u64)],
+    sale: Option<StripSale>,
+    app_page: usize,
+    item_page: usize,
+) -> (Vec<InventoryControl>, Vec<InventoryControl>) {
+    let app_page = app_page.max(1);
+    let item_page = item_page.max(1);
     let mine = target.owner != 0 && target.owner == self_id;
     let mut primary = Vec::new();
     if mine {
@@ -34854,7 +34882,7 @@ fn build_inventory_controls(
     }
     // Each arrow selects the first real entry on the adjacent page; focus
     // follows its stable ID. No offsets survive an owner/filter/context change.
-    let game_start = apps.iter().position(|t| Some((t.0, t.1)) == active).unwrap_or(0) / 4 * 4;
+    let game_start = apps.iter().position(|t| Some((t.0, t.1)) == active).unwrap_or(0) / app_page * app_page;
     let tab_chip = |tab: &InventoryTab, arrow: Option<bool>| InventoryControl {
         id: Id::unique(("bp-inv-app", target.owner, tab.0, tab.1, arrow)),
         icon: None,
@@ -34862,13 +34890,13 @@ fn build_inventory_controls(
         active: arrow.is_none() && !target.listings && active == Some((tab.0, tab.1)),
         action: InventoryControlAction::SelectApp { app_id: tab.0, context: tab.1 },
     };
-    if game_start > 0 { primary.push(tab_chip(&apps[game_start - 4], Some(false))); }
-    primary.extend(apps.iter().skip(game_start).take(4).map(|tab| tab_chip(tab, None)));
-    if let Some(tab) = apps.get(game_start + 4) { primary.push(tab_chip(tab, Some(true))); }
+    if game_start > 0 { primary.push(tab_chip(&apps[game_start - app_page], Some(false))); }
+    primary.extend(apps.iter().skip(game_start).take(app_page).map(|tab| tab_chip(tab, None)));
+    if let Some(tab) = apps.get(game_start + app_page) { primary.push(tab_chip(tab, Some(true))); }
 
     let mut item_controls = Vec::new();
     if !target.listings && let Some((app_id, context)) = active {
-        let start = items.iter().position(|(i, _)| Some(i.asset_id) == selected_asset).unwrap_or(0) / 6 * 6;
+        let start = items.iter().position(|(i, _)| Some(i.asset_id) == selected_asset).unwrap_or(0) / item_page * item_page;
         let item_chip = |i: &model::InventoryItem, arrow: Option<bool>| InventoryControl {
             id: Id::unique(("bp-inv-item", target.owner, app_id, context, i.asset_id, arrow)),
             icon: None,
@@ -34876,9 +34904,9 @@ fn build_inventory_controls(
             active: arrow.is_none() && selected_asset == Some(i.asset_id),
             action: InventoryControlAction::SelectItem { app_id, context, asset_id: i.asset_id },
         };
-        if start > 0 { item_controls.push(item_chip(items[start - 6].0, Some(false))); }
-        item_controls.extend(items.iter().skip(start).take(6).map(|(item, _)| item_chip(item, None)));
-        if let Some((i, _)) = items.get(start + 6) { item_controls.push(item_chip(i, Some(true))); }
+        if start > 0 { item_controls.push(item_chip(items[start - item_page].0, Some(false))); }
+        item_controls.extend(items.iter().skip(start).take(item_page).map(|(item, _)| item_chip(item, None)));
+        if let Some((i, _)) = items.get(start + item_page) { item_controls.push(item_chip(i, Some(true))); }
         if let Some(sale) = sale.filter(|r| mine && r.owner == target.owner && r.app == app_id &&
             r.context == context && selected_asset == Some(r.asset) && items.iter().any(|(i, _)| i.asset_id == r.asset)) {
             item_controls.push(InventoryControl {
@@ -34891,7 +34919,28 @@ fn build_inventory_controls(
     (primary, item_controls)
 }
 
+#[derive(Clone)]
+struct InventoryStripRestore {
+    viewer: model::SteamId,
+    epoch: u64,
+    frame: u64,
+    route: String,
+    id: Id,
+}
+
+#[cfg(test)]
 fn draw_inventory_focus_strip(
+    focus: &mut super::focus::Focus, ui: &Ui, t: &ui::Theme, s: f32,
+    area: Rect, primary: &[InventoryControl], items: &[InventoryControl],
+) -> (f32, Option<InventoryControlAction>) {
+    draw_inventory_focus_strip_with_restore(focus, ui, t, s, area, primary, items, None)
+}
+
+/// Keep the real controls in a bounded strip and reserve the rest of the
+/// visible area for the inventory grid/detail. Only when the natural layout
+/// cannot fit, use a compact one-line row per logical group; its existing
+/// bounded data pages still expose every entry and both adjacent-page arrows.
+fn draw_inventory_focus_strip_with_restore(
     focus: &mut super::focus::Focus,
     ui: &Ui,
     t: &ui::Theme,
@@ -34899,22 +34948,145 @@ fn draw_inventory_focus_strip(
     area: Rect,
     primary: &[InventoryControl],
     items: &[InventoryControl],
+    restore: Option<Id>,
 ) -> (f32, Option<InventoryControlAction>) {
-    let pad_x = 18.0 * s;
+    let clip = area.intersect(ui.clip_rect());
+    if !clip.is_positive() || !ui.is_visible() { return (0.0, None); }
+    let view = clip;
+    let pad_x = (18.0 * s).min(view.width() * 0.08);
     let pad_y = 12.0 * s;
     let gap_x = 10.0 * s;
     let gap_y = 8.0 * s;
     let steam_skin = is_steam_skin(ui.ctx());
     let row_h = if steam_skin { (44.0 * s).max(44.0) } else { 44.0 * s };
     let item_h = if steam_skin { (40.0 * s).max(44.0) } else { 36.0 * s };
-    let clip = area.intersect(ui.clip_rect());
-    let mut activated: Option<InventoryControlAction> = None;
+    let first_game = primary.iter().position(|c| matches!(c.action, InventoryControlAction::SelectApp { .. })).unwrap_or(primary.len());
+    let (top, games) = primary.split_at(first_game);
+    let sale_start = items.iter().position(|c| matches!(c.action, InventoryControlAction::Sale(_))).unwrap_or(items.len());
+    let (items, sale) = items.split_at(sale_start);
+    let groups = [top, games, items, sale];
+    let font_primary = 18.0 * s;
+    let font_item = 15.0 * s;
+    let left = view.left() + pad_x;
+    let width = (view.width() - 2.0 * pad_x).max(0.0);
+    let max_x = left + width;
+    let budget = view.height() * 0.48;
+    let mut layout: Vec<(&InventoryControl, Rect, f32)> = Vec::new();
+    let mut y = view.top() + pad_y;
+    for (row, font, height) in [(top, font_primary, row_h), (games, font_primary, row_h)] {
+        if row.is_empty() { continue; }
+        let mut x = left;
+        for ctrl in row {
+            let icon_w = if ctrl.icon.is_some() { font + 6.0 * s } else { 0.0 };
+            let w = (paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font)) + icon_w + 32.0 * s).min(width);
+            if x > left && x + w > max_x { x = left; y += height + gap_y; }
+            layout.push((ctrl, Rect::from_min_max(pos2(x, y), pos2((x + w).min(max_x), y + height)), font));
+            x += w + gap_x;
+        }
+        y += height + gap_y;
+    }
+    if !items.is_empty() {
+        let widths: Vec<_> = items.iter().map(|item| {
+            paint::text_width(ui.painter(), &item.label, w::font_semibold(font_item)) + 32.0 * s
+        }).collect();
+        let placements = inventory_item_chip_layout(&widths, width, gap_x, 140.0 * s);
+        let rows = placements.last().map_or(0, |(row, _, _)| row + 1);
+        for (ctrl, (row, dx, w)) in items.iter().zip(placements) {
+            let x = left + dx;
+            let top = y + row as f32 * (item_h + gap_y);
+            layout.push((ctrl, Rect::from_min_max(pos2(x, top), pos2((x + w).min(max_x), top + item_h)), font_item));
+        }
+        y += rows as f32 * (item_h + gap_y);
+    }
+    for ctrl in sale {
+        let w = (paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary)) + 32.0 * s).min(width);
+        layout.push((ctrl, Rect::from_min_size(pos2(left, y), vec2(w, row_h)), font_primary));
+        y += row_h + gap_y;
+    }
+    if y - view.top() > budget {
+        // In this mode every category/item page is a single bounded row. Use
+        // the real text painter (ellipsized) and reserve a real body viewport.
+        layout.clear();
+        let count = groups.iter().filter(|row| !row.is_empty()).count();
+        if count == 0 { return (0.0, None); }
+        let pad = pad_y.min(budget * 0.035);
+        let gy = gap_y.min(budget * 0.035);
+        let gx = gap_x.min(width * 0.012).min(10.0);
+        let h = ((budget - pad - gy * count as f32) / count as f32).min(row_h).max(0.0);
+        y = view.top() + pad;
+        for (index, row) in groups.iter().enumerate() {
+            if row.is_empty() { continue; }
+            let w = ((width - gx * (row.len() - 1) as f32) / row.len() as f32).max(0.0);
+            let sz = (if index == 2 { font_item } else { font_primary }).min(h * 0.56);
+            for (i, ctrl) in row.iter().enumerate() {
+                let x = left + i as f32 * (w + gx);
+                let rect = Rect::from_min_max(pos2(x, y), pos2((x + w).min(max_x), y + h));
+                layout.push((ctrl, rect, sz));
+            }
+            y += h + gy;
+        }
+    }
+    let used = (y.min(view.top() + budget) - area.top()).clamp(0.0, area.height());
+    let strip_clip = clip.intersect(Rect::from_min_max(area.min, pos2(area.right(), area.top() + used)));
+    let clip = strip_clip;
+    layout.retain(|(_, rect, _)| rect.is_positive() && clip.contains_rect(*rect));
+    if layout.is_empty() { return (used, None); }
+    let visible = |id: Id| layout.iter().any(|(c, _, _)| c.id == id);
+    let prefer = |row: &[InventoryControl]| row.iter().find(|c| c.active && visible(c.id))
+        .or_else(|| row.iter().find(|c| visible(c.id))).map(|c| c.id);
+    // When a previously registered strip entry disappears (new list/order/page),
+    // do not recover by a physical row number or let its old A edge select a
+    // replacement. Choose the current real selected entry of that group.
+    let state_id = Id::unique(("bp-inventory-strip-visible-ids", ui.ctx().viewport_id()));
+    let previous = ui.ctx().data(|d| d.get_temp::<Vec<(Id, usize)>>(state_id)).unwrap_or_default();
+    let mut did_restore = false;
+    if ui.is_enabled() {
+        if let Some(id) = restore.filter(|id| visible(*id)) {
+            // An edge from the arrow's earlier paint may not activate the
+            // newly revealed chip. The next independent edge can.
+            let _ = focus.take_press();
+            focus.redirect_direction(id);
+            did_restore = true;
+        }
+        if !did_restore && let Some(old) = focus.current
+            && !visible(old)
+            && let Some((_, group)) = previous.iter().find(|(id, _)| *id == old)
+        {
+            let _ = focus.take_press();
+            if let Some(id) = prefer(groups[*group]).or_else(|| prefer(top)).or_else(|| prefer(games)).or_else(|| prefer(items)) {
+                focus.redirect_direction(id);
+            }
+        }
+        let current = groups.iter().enumerate().flat_map(|(group, row)| row.iter().filter(|c| visible(c.id)).map(move |c| (c.id, group))).collect::<Vec<_>>();
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, current));
+    }
+    // Existing directional links, but only among actually visible chip rects.
+    if !did_restore && let Some(from) = focus.direction_source_id() {
+        use super::focus::Dir;
+        let in_row = |r: &[InventoryControl]| r.iter().any(|c| c.id == from);
+        let next = match focus.last_dir {
+            Some(Dir::Down) if focus.direction_source().is_some_and(|(_, p)| p == Place::Bar) =>
+                prefer(top).or_else(|| prefer(games)).or_else(|| prefer(items)),
+            Some(Dir::Down) if in_row(top) => prefer(games).or_else(|| prefer(items)),
+            Some(Dir::Down) if in_row(games) => prefer(items),
+            Some(Dir::Down) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(sale),
+            Some(Dir::Up) if in_row(sale) => prefer(items),
+            Some(Dir::Up) if in_row(games) => prefer(top),
+            Some(Dir::Up) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(games).or_else(|| prefer(top)),
+            _ => None,
+        };
+        if let Some(id) = next { focus.redirect_direction(id); }
+    }
+    let mut activated = None;
 
     let draw_chip = |focus: &mut super::focus::Focus,
                      ctrl: &InventoryControl,
                      rect: Rect,
                      font_size: f32|
      -> bool {
+        if !rect.is_positive() || !clip.contains_rect(rect) || !ui.is_visible() {
+            return false;
+        }
         let hit = focus.item(ui, ctrl.id, rect, clip, Place::Page);
         if steam_skin && ui.is_enabled()
             && matches!(ctrl.action, InventoryControlAction::SelectItem { .. })
@@ -34943,12 +35115,13 @@ fn draw_inventory_focus_strip(
         if steam_skin && !hit.focused && !ctrl.active {
             p.rect_stroke(rect, paint::radius(r), egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
         }
-        let mut text_x = rect.left() + 16.0 * s;
-        if let Some(icon) = ctrl.icon {
+        let gutter = (16.0 * s).min(rect.width() * 0.14);
+        let mut text_x = rect.left() + gutter;
+        if let Some(icon) = ctrl.icon.filter(|_| rect.width() >= font_size * 2.8 + gutter * 2.0) {
             p.text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, icon, w::font(font_size), fg);
             text_x += font_size + 6.0 * s;
         }
-        let max_w = (rect.right() - text_x - 14.0 * s).max(16.0 * s);
+        let max_w = (rect.right() - text_x - gutter).max(0.0);
         paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, &ctrl.label, w::font_semibold(font_size), fg, max_w);
         if hit.focused {
             if steam_skin {
@@ -34960,78 +35133,11 @@ fn draw_inventory_focus_strip(
         hit.activated
     };
 
-    let first_game = primary.iter().position(|c| matches!(c.action, InventoryControlAction::SelectApp { .. })).unwrap_or(primary.len());
-    let (top, games) = primary.split_at(first_game);
-    let sale_start = items.iter().position(|c| matches!(c.action, InventoryControlAction::Sale(_))).unwrap_or(items.len());
-    let (items, sale) = items.split_at(sale_start);
-    let prefer = |row: &[InventoryControl]| row.iter().find(|c| c.active).or(row.first()).map(|c| c.id);
-    // Do not skip the games row when a narrow chip above aligns with an item
-    // below but not a game. Horizontal navigation still uses actual geometry.
-    if let Some(from) = focus.direction_source_id() {
-        use super::focus::Dir;
-        let in_row = |r: &[InventoryControl]| r.iter().any(|c| c.id == from);
-        let next = match focus.last_dir {
-            Some(Dir::Down) if focus.direction_source().is_some_and(|(_, p)| p == Place::Bar) =>
-                prefer(top).or_else(|| prefer(games)).or_else(|| prefer(items)),
-            Some(Dir::Down) if in_row(top) => prefer(games),
-            Some(Dir::Down) if in_row(games) => prefer(items),
-            Some(Dir::Down) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(sale),
-            Some(Dir::Up) if in_row(sale) => prefer(items),
-            Some(Dir::Up) if in_row(games) => prefer(top),
-            Some(Dir::Up) if in_row(items) && !items.iter().any(|c| Some(c.id) == focus.current) => prefer(games),
-            _ => None,
-        };
-        if let Some(id) = next { focus.redirect_direction(id); }
-    }
-    let mut x = area.left() + pad_x;
-    let mut y = area.top() + pad_y;
-    let max_x = area.right() - pad_x;
-    let font_primary = 18.0 * s;
-    for (index, ctrl) in primary.iter().enumerate() {
-        if index == first_game && index > 0 {
-            x = area.left() + pad_x;
-            y += row_h + gap_y;
-        }
-        let icon_w = if ctrl.icon.is_some() { font_primary + 6.0 * s } else { 0.0 };
-        let text_w = paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary));
-        let chip_w = (text_w + icon_w + 32.0 * s).min((max_x - area.left() - pad_x).max(80.0 * s));
-        if x > area.left() + pad_x && x + chip_w > max_x {
-            x = area.left() + pad_x;
-            y += row_h + gap_y;
-        }
-        let rect = Rect::from_min_size(pos2(x, y), vec2(chip_w, row_h));
-        if draw_chip(focus, ctrl, rect, font_primary) && activated.is_none() {
+
+    for (ctrl, rect, font) in layout {
+        if draw_chip(focus, ctrl, rect, font) && activated.is_none() {
             activated = Some(ctrl.action.clone());
         }
-        x += chip_w + gap_x;
-    }
-    let mut used = (y + row_h - area.top()) + gap_y;
-
-    if !items.is_empty() {
-        let font_item = 15.0 * s;
-        let widths: Vec<_> = items.iter().map(|item| {
-            paint::text_width(ui.painter(), &item.label, w::font_semibold(font_item)) + 32.0 * s
-        }).collect();
-        let layout = inventory_item_chip_layout(&widths, (area.width() - 2.0 * pad_x).max(0.0), gap_x, 140.0 * s);
-        let row_count = layout.last().map_or(0, |(row, _, _)| row + 1);
-        for (item, (row, dx, chip_w)) in items.iter().zip(layout) {
-            let rect = Rect::from_min_size(
-                pos2(area.left() + pad_x + dx, area.top() + used + row as f32 * (item_h + gap_y)),
-                vec2(chip_w, item_h),
-            );
-            if draw_chip(focus, item, rect, font_item) && activated.is_none() {
-                activated = Some(item.action.clone());
-            }
-        }
-        used += row_count as f32 * (item_h + gap_y);
-    }
-
-    for ctrl in sale {
-        let w = (paint::text_width(ui.painter(), &ctrl.label, w::font_semibold(font_primary)) + 32.0 * s)
-            .min((area.width() - 2.0 * pad_x).max(0.0));
-        let rect = Rect::from_min_size(pos2(area.left() + pad_x, area.top() + used), vec2(w, row_h));
-        if draw_chip(focus, ctrl, rect, font_primary) && activated.is_none() { activated = Some(ctrl.action.clone()); }
-        used += row_h + gap_y;
     }
     (used, activated)
 }
@@ -35040,6 +35146,7 @@ fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area
     let mut target = parse_inventory_arg(arg, f.app.state.steam_id);
     let app = &mut *f.app;
     let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
+    let (app_page, item_page) = inventory_strip_page_sizes(area.intersect(ui.clip_rect()), f.s);
     let Some((primary, item_controls)) = app.registry.with_ext::<Inventory, _>("inventory", env, |inv, ctx| {
         let me = ctx.state.steam_id;
         if let Some(listings) = inv.strip_listings(me, target.owner) { target.listings = listings; }
@@ -35047,11 +35154,17 @@ fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area
         let tabs = inventory_tabs(ctx.state, target.owner);
         let active = inventory_active_location(&target, live.map(|(loc, _)| loc), &tabs);
         let items = active.map(|(a, c)| inv.strip_tiles(ctx.state, target.owner, a, c)).unwrap_or_default();
-        build_inventory_controls(&target, me, ctx.state.friends.get(&target.owner) == Some(&model::Relationship::Friend),
-            &tabs, active, live.and_then(|(_, asset)| asset), &items, inv.strip_sale(ctx.state, target.owner))
+        build_inventory_controls_sized(&target, me, ctx.state.friends.get(&target.owner) == Some(&model::Relationship::Friend),
+            &tabs, active, live.and_then(|(_, asset)| asset), &items, inv.strip_sale(ctx.state, target.owner), app_page, item_page)
     }) else { return 0.0; };
     bp.preferred = primary.first().map(|c| c.id);
-    let (used_h, activated) = draw_inventory_focus_strip(
+    let restore_key = Id::unique(("bp-inventory-reveal-entry", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.ctx().data(|d| d.get_temp::<InventoryStripRestore>(restore_key));
+    let restore = previous.as_ref().filter(|r| r.viewer == app.state.steam_id
+        && r.epoch == bp.page_focus_epoch && frame.wrapping_sub(r.frame) <= 2
+        && arg == Some(r.route.as_str())).map(|r| r.id);
+    let (used_h, activated) = draw_inventory_focus_strip_with_restore(
         &mut bp.focus,
         ui,
         &f.t,
@@ -35059,8 +35172,27 @@ fn embedded_inventory_controls(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, area
         area,
         &primary,
         &item_controls,
+        restore,
     );
+    if previous.is_some() && (restore.is_none() || (ui.is_enabled() && restore.is_some_and(|id| bp.focus.exists(id)))) {
+        ui.ctx().data_mut(|d| d.remove::<InventoryStripRestore>(restore_key));
+    }
     if let Some(action) = activated {
+        // The existing route dispatcher remains the only operation authority.
+        // This receipt is only a geometry/focus restoration for its exact ID.
+        let reveal = match &action {
+            InventoryControlAction::SelectApp { app_id, context } => Some((
+                format!("{}/{}/@{}", target.owner, app_id, context),
+                Id::unique(("bp-inv-app", target.owner, *app_id, *context, None::<bool>)))),
+            InventoryControlAction::SelectItem { app_id, context, asset_id } => Some((
+                format!("{}/{}/@{}/{}", target.owner, app_id, context, asset_id),
+                Id::unique(("bp-inv-item", target.owner, *app_id, *context, *asset_id, None::<bool>)))),
+            _ => None,
+        };
+        if let Some((route, id)) = reveal {
+            let restore = InventoryStripRestore { viewer: app.state.steam_id, epoch: bp.page_focus_epoch, frame, route, id };
+            ui.ctx().data_mut(|d| d.insert_temp(restore_key, restore));
+        }
         let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
         match action {
             InventoryControlAction::Sale(sale) => {
@@ -35167,8 +35299,29 @@ fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Op
     let mut child = ui.new_child(builder);
     child.set_clip_rect(content_area.intersect(ui.clip_rect()));
     let app = &mut *f.app;
-    let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
-    if !app.registry.show_page(page, &mut child, env) {
+    let shown = if page == "inventory" && content_area.height() < 480.0 && content_area.is_positive() {
+        // The extension has its own grid/detail scroll areas; on a short screen
+        // reserve a usable virtual body so its header cannot displace both.
+        // The outer viewport keeps their real geometry clipped and reachable by
+        // ordinary touch/wheel scroll instead of presenting a zero-height body.
+        let target = parse_inventory_arg(arg, app.state.steam_id);
+        let scroll_id = ("bp-inventory-short-body", bp.page_focus_epoch, app.state.steam_id,
+            target.owner, target.app_id, target.context, target.listings);
+        let mut shown = false;
+        egui::ScrollArea::vertical().id_salt(scroll_id)
+            .max_height(content_area.height()).auto_shrink([false, false]).show(&mut child, |ui| {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(width, 800.0), egui::Layout::top_down(egui::Align::Min), |body| {
+                    let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: &mut *f.actions };
+                    shown = app.registry.show_page(page, body, env);
+                });
+            });
+        shown
+    } else {
+        let env = extensions::Env { state: &app.state, local: &app.local, theme: &f.t, zoom: app.prefs.zoom, client: &app.client, actions: f.actions };
+        app.registry.show_page(page, &mut child, env)
+    };
+    if !shown {
         let msg_fg = if steam_skin { super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
         ui.painter().text(content_area.center(), Align2::CENTER_CENTER, t!("This page isn't available"), w::font(24.0 * f.s), msg_fg);
     }
@@ -36330,21 +36483,28 @@ mod inventory_focus_tests {
             let mut focus = Focus::default();
             focus.current = Some(card_id);
             qa_state::begin_explicit_labels(qa_on);
+            let mut activated = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if !visible {
                     ui.set_clip_rect(Rect::from_min_size(screen.min, vec2(64.0, 64.0)));
                 }
-                focus.begin(ui, None, false);
-                let (_, activated) = draw_inventory_focus_strip(&mut focus, ui, &theme, 1.0, area, &primary, &cards);
-                assert!(activated.is_none());
+                focus.begin(ui, None, !visible);
+                activated = draw_inventory_focus_strip(&mut focus, ui, &theme, 1.0, area, &primary, &cards).1;
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
-            let (rect, place) = focus.focused().expect("registered item under D-pad focus");
-            let label = qa_state::lookup_explicit_label(focus.current, rect);
+            assert!(activated.is_none());
+            if visible {
+                let (rect, place) = focus.focused().expect("registered visible item under D-pad focus");
+                let label = qa_state::lookup_explicit_label(focus.current, rect);
+                assert_eq!(place, Place::Page);
+                assert_eq!(focus.current, Some(card_id));
+                assert_eq!(label.as_deref(), expected);
+            } else {
+                assert!(!focus.exists(card_id));
+                assert!(focus.focused().is_none());
+                assert_eq!(expected, None);
+            }
             qa_state::begin_explicit_labels(false);
-            assert_eq!(place, Place::Page);
-            assert_eq!(focus.current, Some(card_id));
-            assert_eq!(label.as_deref(), expected);
         }
     }
 
@@ -36478,6 +36638,243 @@ mod inventory_focus_tests {
         let narrow = inventory_item_chip_layout(&[900.0; 6], 100.0, 10.0, 140.0);
         assert_eq!(narrow.len(), 6);
         assert_eq!(narrow[5], (5, 0.0, 100.0));
+    }
+
+    #[test]
+    fn w53_embedded_inventory_strip_preserves_body_and_reachable_pagination_on_short_view() {
+        // Use the actual embedded renderer and registered Inventory extension;
+        // the isolated demo subprocess prevents reading any personal data.
+        const CHILD: &str = "AURORA_W53_INVENTORY_HEIGHT_CHILD";
+        const DONE: &str = "W53_INVENTORY_HEIGHT_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_embedded_inventory_strip_preserves_body_and_reachable_pagination_on_short_view");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo);
+        let owner = 90u64;
+        let app_id = 440u32;
+        let make_fixture = |lang| {
+            let long_name = match lang {
+                i18n::Lang::English => "exceptionally long inventory category ",
+                i18n::Lang::French => "cat\u{e9}gorie exceptionnellement longue ",
+                i18n::Lang::Spanish => "categor\u{ed}a de inventario muy larga ",
+                i18n::Lang::Russian => "\u{434}\u{43b}\u{438}\u{43d}\u{43d}\u{430}\u{44f} \u{43a}\u{430}\u{442}\u{435}\u{433}\u{43e}\u{440}\u{438}\u{44f} ",
+                i18n::Lang::SimplifiedChinese => "\u{8d85}\u{957f}\u{7269}\u{54c1}\u{5e93}\u{5b58}\u{5206}\u{7c7b}",
+            };
+            let mut fixture = client::State::default();
+            fixture.steam_id = owner;
+            fixture.inventory_apps.insert(owner, Ok(vec![model::InventoryApp {
+                app_id, name: "Fixture game".into(), icon: None,
+                contexts: (2u64..9).map(|c| (c, format!("Category {c} {}", long_name.repeat(4)), 13)).collect(),
+            }]));
+            for context_id in 2u64..9 {
+                fixture.inventories.insert((owner, app_id, context_id), model::Inventory {
+                    steam_id: owner, app_id, context_id, total: 13,
+                    items: (1u64..=13).map(|asset_id| model::InventoryItem {
+                        asset_id, class_id: asset_id, context_id, amount: 1,
+                        name: format!("Asset {asset_id} -- {}", long_name.repeat(3)),
+                        kind: format!("DETAIL-FIXTURE-{asset_id}"),
+                        ..Default::default()
+                    }).collect(), ..Default::default()
+                });
+            }
+            fixture
+        };
+        let app_chip = |cx, arrow| Id::unique(("bp-inv-app", owner, app_id, cx, arrow));
+        let item_chip = |cx, asset, arrow| Id::unique(("bp-inv-item", owner, app_id, cx, asset, arrow));
+        let bar = Id::unique("w53-inventory-height-bar");
+        let preferred = Id::unique("bp-inv-trade-offers");
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut visit_epoch = 1000u64;
+        for (w, h) in [(1280.0, 720.0), (800.0, 500.0)] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            let view = Rect::from_min_max(pos2(12.0, 88.0), pos2(w - 12.0, h - 40.0));
+            for (zoom, scale) in [(1.0, 1.0), (1.42, 1.42), (1.5, 1.5), (2.0, 1.8)] {
+                app.prefs.zoom = zoom;
+                let area = view.shrink2(vec2(12.0, 6.0 * scale));
+                let (app_page, item_page) = super::inventory_strip_page_sizes(area, scale);
+                for lang in i18n::Lang::ALL {
+                    crate::builtin::with_language(lang, || {
+                        app.state = make_fixture(lang);
+                        app.registry = extensions::Registry::default();
+                        app.registry.register(crate::builtin::inventory::Inventory::default());
+                        let mut bp = BigPicture::default();
+                        let origin = Page::Profile(owner);
+                        bp.open(origin.clone(), 0.0);
+                        bp.open(Page::Embedded("inventory".into(), Some("90/440/@2/1".into())), 0.5);
+                        visit_epoch += 1;
+                        bp.page_focus_epoch = visit_epoch;
+                        bp.focus.current = Some(bar);
+                        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                                         dir: Option<Dir>, press: bool, events: Vec<egui::Event>| {
+                            let now = 10.0 + ctx.cumulative_frame_nr() as f64 / 30.0;
+                            let Page::Embedded(_, arg) = bp.page() else { panic!("left inventory unexpectedly"); };
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+                            }, |ui| {
+                                bp.focus.begin(ui, dir, press);
+                                bp.focus.item(ui, bar, Rect::from_min_size(pos2(20.0, 10.0), vec2(80.0, 44.0)), screen, Place::Bar);
+                                let mut actions = Vec::new();
+                                let mut f = super::Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                                super::embedded(bp, ui, &mut f, "inventory", arg.as_deref());
+                                bp.focus.end(&[preferred], bar);
+                            });
+                            textures.finish(&mut out);
+                            // Actual text bounding rect must intersect its painted
+                            // clip, not just be present in an offscreen shape.
+                            out.shapes.iter().filter_map(|shape| {
+                                let egui::Shape::Text(text) = &shape.shape else { return None; };
+                                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                                (rect.intersect(shape.clip_rect).intersect(screen).is_positive())
+                                    .then(|| text.galley.job.text.clone())
+                            }).collect::<Vec<_>>()
+                        };
+                        frame(&mut bp, &mut app, None, false, vec![]);
+                        frame(&mut bp, &mut app, Some(Dir::Down), false, vec![]);
+                        assert_eq!(bp.focus.current, Some(preferred));
+                        // Actual next/previous activation and complete visible
+                        // coverage across data pages, not just generated tuples.
+                        let mut start = 0usize;
+                        loop {
+                            for i in start..(start + app_page).min(7) {
+                                assert!(bp.focus.exists(app_chip(i as u64 + 2, None::<bool>)));
+                            }
+                            if start + app_page >= 7 { break; }
+                            start += app_page;
+                            let next = app_chip(start as u64 + 2, Some(true));
+                            assert!(bp.focus.exists(next));
+                            bp.focus.current = Some(next);
+                            frame(&mut bp, &mut app, None, true, vec![]);
+                            frame(&mut bp, &mut app, None, false, vec![]);
+                            assert_eq!(bp.focus.current, Some(app_chip(start as u64 + 2, None::<bool>)));
+                            let (r, place) = bp.focus.focused().unwrap();
+                            assert!(area.contains_rect(r) && place == Place::Page);
+                            assert!(r.bottom() <= area.top() + area.height() * 0.48 + 0.1);
+                        }
+                        while start > 0 {
+                            start -= app_page;
+                            let prev = app_chip(start as u64 + 2, Some(false));
+                            assert!(bp.focus.exists(prev));
+                            bp.focus.current = Some(prev);
+                            frame(&mut bp, &mut app, None, true, vec![]);
+                            frame(&mut bp, &mut app, None, false, vec![]);
+                            assert_eq!(bp.focus.current, Some(app_chip(start as u64 + 2, None::<bool>)));
+                        }
+                        frame(&mut bp, &mut app, Some(Dir::Down), false, vec![]);
+                        assert!(bp.focus.focused().is_some());
+                        let mut start = 0usize;
+                        loop {
+                            for i in start..(start + item_page).min(13) {
+                                assert!(bp.focus.exists(item_chip(2u64, i as u64 + 1, None::<bool>)));
+                            }
+                            if start + item_page >= 13 { break; }
+                            start += item_page;
+                            let next = item_chip(2u64, start as u64 + 1, Some(true));
+                            assert!(bp.focus.exists(next));
+                            bp.focus.current = Some(next);
+                            frame(&mut bp, &mut app, None, true, vec![]);
+                            frame(&mut bp, &mut app, None, false, vec![]);
+                            assert_eq!(bp.focus.current, Some(item_chip(2u64, start as u64 + 1, None::<bool>)));
+                        }
+                        // If the tail has only one item, go back to the real
+                        // previous page before choosing a different item by pointer.
+                        if 13 - start == 1 && start > 0 {
+                            start -= item_page;
+                            let prev = item_chip(2u64, start as u64 + 1, Some(false));
+                            assert!(bp.focus.exists(prev));
+                            bp.focus.current = Some(prev);
+                            frame(&mut bp, &mut app, None, true, vec![]);
+                            frame(&mut bp, &mut app, None, false, vec![]);
+                        }
+                        // Select a different actual registered entry by pointer:
+                        // both its body detail and stable embedded route must change.
+                        let asset = (start + item_page).min(13) as u64;
+                        let chosen = item_chip(2u64, asset, None::<bool>);
+                        bp.focus.current = Some(chosen);
+                        frame(&mut bp, &mut app, None, false, vec![]);
+                        let (r, _) = bp.focus.focused().unwrap();
+                        assert!(area.contains_rect(r));
+                        let pos = r.center();
+                        let click = |pressed| egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                        };
+                        frame(&mut bp, &mut app, None, false, vec![egui::Event::PointerMoved(pos), click(true)]);
+                        frame(&mut bp, &mut app, None, false, vec![egui::Event::PointerMoved(pos), click(false)]);
+                        let wanted = format!("90/440/@2/{asset}");
+                        assert_eq!(bp.page(), Page::Embedded("inventory".into(), Some(wanted)));
+                        let marker = format!("DETAIL-FIXTURE-{asset}");
+                        let mut visible_detail = false;
+                        // Wheel over the real body edge; allow the outer scroll
+                        // and the detail viewport to unveil the actual marker.
+                        let body_pos = pos2(area.right() - 18.0, area.bottom() - 22.0);
+                        for step in 0..12 {
+                            let events = if step == 0 { vec![] } else {
+                                vec![egui::Event::PointerMoved(body_pos), egui::Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0),
+                                    modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move,
+                                    source: egui::MouseWheelSource::Wheel,
+                                }]
+                            };
+                            let text = frame(&mut bp, &mut app, None, false, events);
+                            if text.iter().any(|label| label == &marker) { visible_detail = true; break; }
+                        }
+                        assert!(visible_detail, "detail not painted at {w}x{h}, {zoom}, {lang:?}");
+                        // Previous remains a real reachable, distinct target.
+                        while start > 0 {
+                            start -= item_page;
+                            let prev = item_chip(2u64, start as u64 + 1, Some(false));
+                            assert!(bp.focus.exists(prev));
+                            bp.focus.current = Some(prev);
+                            frame(&mut bp, &mut app, None, true, vec![]);
+                            frame(&mut bp, &mut app, None, false, vec![]);
+                            assert_eq!(bp.focus.current, Some(item_chip(2u64, start as u64 + 1, None::<bool>)));
+                        }
+                        // Language changes and a reordered or absent asset use
+                        // stable IDs, never the previous row number.
+                        let old = item_chip(2u64, 1u64, None::<bool>);
+                        bp.focus.current = Some(old);
+                        frame(&mut bp, &mut app, None, true, vec![]);
+                        frame(&mut bp, &mut app, None, false, vec![]);
+                        app.state.inventories.get_mut(&(owner, app_id, 2)).unwrap().items.reverse();
+                        // The with_language helper already holds its test lock;
+                        // change the real locale within that same isolated visit.
+                        let changed_language = if lang == i18n::Lang::English { i18n::Lang::SimplifiedChinese } else { i18n::Lang::English };
+                        i18n::set_language(changed_language);
+                        frame(&mut bp, &mut app, None, false, vec![]);
+                        i18n::set_language(lang);
+                        assert_eq!(bp.focus.current, Some(old));
+                        app.state.inventories.get_mut(&(owner, app_id, 2)).unwrap().items.clear();
+                        frame(&mut bp, &mut app, None, true, vec![]);
+                        assert!(!bp.focus.exists(old));
+                        assert!(bp.focus.exists(preferred));
+                        assert!(matches!(bp.page(), Page::Embedded(_, _)));
+                        bp.back(999.0);
+                        assert_eq!(bp.page(), origin);
+                    });
+                }
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]
