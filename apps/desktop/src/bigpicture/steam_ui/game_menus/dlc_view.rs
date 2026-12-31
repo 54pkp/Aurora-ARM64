@@ -25,7 +25,17 @@ struct View{
     editor_closed_frame:Option<u64>,
     editor:Option<Editor>,
     cache:dlc_filter::ProjectionCache,
+    painted_order: Option<PaintedOrder>,
 }
+
+#[derive(Clone, Copy)]
+struct PaintedOrder {
+    frame: u64,
+    copy: Id,
+    child: AppId,
+    index: usize,
+}
+
 struct Editor{
     opened:u64,
     painted:u64,
@@ -432,10 +442,45 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
 }
 
 
+// Mark an actual move for the existing ROOT reveal consumer, even though the
+// navigation ID has not changed. Never transfer focus to the same ordinal.
+pub(super) fn reveal_reordered_child(
+    ctx: &egui::Context, bp: &mut BigPicture, app: AppId, copy: Option<Id>,
+    rows: &[(AppId, String)], indices: &[usize],
+) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return false;
+    }
+    let h = handle(ctx);
+    let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = v.painted_order.take();
+    let Some(previous) = previous.filter(|old| Some(old.copy) == copy
+        && old.frame.checked_add(1) == Some(frame) && v.sort == Sort::DiskDesc
+        && v.editor.is_none() && !bp.focus.by_pointer && !bp.focus.moved
+        && bp.focus.last_dir.is_none()) else { return false; };
+    let target = dlc_payload_row_id(app, previous.child);
+    if bp.focus.current != Some(target) {
+        return false;
+    }
+    let mut matches = indices.iter().enumerate().filter_map(|(slot, &row)| {
+        rows.get(row).filter(|row| row.0 == previous.child).map(|_| slot)
+    });
+    let moved = matches.next().is_some_and(|slot| slot != previous.index)
+        && matches.next().is_none();
+    if moved {
+        drop(v);
+        restore_focus(bp, ctx, target);
+    }
+    moved
+}
+
 // Observe the actual row after painting: a touch can change focus during
 // registration, after the projection was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId,
-    owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize]){
+    owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize],
+    copy: Option<Id>, clip: Rect){
     let Some(scope) = binding(bp,owner,epoch) else { return; };
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,6 +492,27 @@ pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId
     v.focused_child = indices.iter().filter_map(|&i| rows.get(i)).map(|row| row.0)
         .find(|&child| bp.focus.current == Some(dlc_payload_row_id(app,child)));
     if v.focused_child.is_some() { v.anchor = v.focused_child; }
+
+    let frame = ctx.cumulative_frame_nr();
+    if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        v.painted_order = copy.zip(v.focused_child)
+            .filter(|_| v.sort == Sort::DiskDesc && !bp.focus.by_pointer
+                && bp.focus.focused().is_some_and(|(rect, place)| {
+                    place == Place::Page && complete_row_clip(rect, clip)
+                }))
+            .and_then(|(copy, child)| {
+                let mut slots = indices.iter().enumerate().filter_map(|(slot, &row)| {
+                    rows.get(row).filter(|row| row.0 == child).map(|_| slot)
+                });
+                let index = slots.next()?;
+                slots.next().is_none().then_some(PaintedOrder { frame, copy, child, index })
+            });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_disk_sort_for_fixture(ctx: &egui::Context) {
+    handle(ctx).lock().unwrap_or_else(|e| e.into_inner()).sort = Sort::DiskDesc;
 }
 
 #[cfg(test)]
