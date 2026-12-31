@@ -62,7 +62,10 @@ impl Inbox {
         if let Some(old) = g.runtime.upgrade() && let Ok(mut old) = old.lock() { *old = Default::default(); }
         let runtime = Arc::new(Mutex::new(crate::cloud::CloudRuntimeSummary { owner: account, ..Default::default() }));
         g.runtime = Arc::downgrade(&runtime);
-        Policy { inbox: self.clone(), _runtime: runtime, ..Default::default() }
+        let mut policy = Policy::default();
+        policy.inbox = self.clone();
+        policy._runtime = runtime;
+        policy
     }
 
     pub(super) fn login_for_link(&self, account: model::SteamId, initially_offline: bool) -> Policy {
