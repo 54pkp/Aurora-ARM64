@@ -106,6 +106,23 @@ fn return_key(ctx: &egui::Context) -> Id {
     Id::unique(("native-shelf-logical-return", ctx.viewport_id()))
 }
 
+// Context::viewport_id reads Context state itself. Snapshot the viewport key
+// before entering egui's data lock so shelf return stays isolated per viewport
+// without reentering Context::write or nesting locks.
+fn clear_return(ctx: &egui::Context) {
+    let key = return_key(ctx);
+    ctx.data_mut(|d| d.remove::<ShelfReturn>(key));
+}
+
+fn open_detail(bp: &mut BigPicture, ctx: &egui::Context, now: f64, anchor: ShelfReturn) {
+    bp.focus.current = Some(anchor.opener);
+    bp.open(Page::StoreApp(anchor.product), now);
+    if bp.page() == Page::StoreApp(anchor.product) {
+        let key = return_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, anchor));
+    }
+}
+
 fn shelf_card(stamp:&NativeShelfStamp,app:AppId)->Id {
     Id::unique(("native-shelf-item",stamp,app))
 }
@@ -287,10 +304,11 @@ fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShe
 
 fn recover_removed_card(bp:&mut BigPicture,ui:&Ui,removed:Option<Id>,fallback:Id) {
     // A retained B-return ticket is stronger while the exact card is loading.
-    if removed.is_some() && removed==bp.focus.current
-        && ui.ctx().data(|d|d.get_temp::<ShelfReturn>(return_key(ui.ctx())).is_none())
-    {
-        super::store_editions::reveal_browse_focus(bp,ui,fallback);
+    if removed.is_some() && removed==bp.focus.current {
+        let key=return_key(ui.ctx());
+        if ui.ctx().data(|d|d.get_temp::<ShelfReturn>(key).is_none()) {
+            super::store_editions::reveal_browse_focus(bp,ui,fallback);
+        }
     }
 }
 
@@ -404,7 +422,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     if !f.app.state.online() || f.app.demo || f.app.exiting || bp.in_game()
         || bp.is_lock_screen_active() || bp.pin_modal_open()
         || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store) {
-        ui.ctx().data_mut(|d|d.remove::<ShelfReturn>(return_key(ui.ctx())));
+        clear_return(ui.ctx());
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     }
@@ -414,7 +432,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         let scope=store.native_shelf_scope(cx)?;
         Some((scope,store.native_shelf_page(cx,kind,visit,allow_start)?))
     }).flatten() else {
-        ui.ctx().data_mut(|d|d.remove::<ShelfReturn>(return_key(ui.ctx())));
+        clear_return(ui.ctx());
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     };
@@ -507,14 +525,10 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 if opened && current(bp,f,ui,kind,visit)
                     && with_store(f.app,f.actions,|store,cx|store.native_shelf_action(
                         cx,&snap.stamp,NativeShelfAction::Open(item.app_id)))==Some(true) {
-                    bp.focus.current=Some(key);
-                    bp.open(Page::StoreApp(item.app_id),f.now);
-                    if bp.page()==Page::StoreApp(item.app_id) {
-                        ui.ctx().data_mut(|d|d.insert_temp(return_key(ui.ctx()),ShelfReturn{
-                            kind,visit,domain,page:snap.page,limit:snap.limit,
-                            product:item.app_id,opener:key,waiting:None,
-                        }));
-                    }
+                    open_detail(bp,ui.ctx(),f.now,ShelfReturn{
+                        kind,visit,domain,page:snap.page,limit:snap.limit,
+                        product:item.app_id,opener:key,waiting:None,
+                    });
                     return y-top+row_h*(row+1) as f32;
                 }
             }
@@ -916,5 +930,93 @@ mod tests {
         bp.back(3.0);
         assert_eq!(bp.page(),shelf);
         assert_eq!(bp.focus.current,Some(b));
+    }
+
+    #[test]
+    fn w53_m29rr_shelf_return_lock_safe_and_viewport_isolated() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+        let root_vp = egui::ViewportId::ROOT;
+        let secondary_vp = egui::ViewportId::from_hash_of("w53-m29rr-secondary-shelf-viewport");
+        let fallback = Id::unique("w53-m29rr-any-price");
+
+        let mut bp_root = BigPicture { active: true, ..Default::default() };
+        let root_shelf = Page::StoreShelf(NativeShelf::Specials, 7);
+        bp_root.open(root_shelf.clone(), 1.0);
+        let root_anchor = ShelfReturn {
+            kind: NativeShelf::Specials,
+            visit: 7,
+            domain: Id::unique("w53-m29rr-root-scope"),
+            page: 0,
+            limit: Some(1000),
+            product: 42,
+            opener: Id::unique("w53-m29rr-root-card-42"),
+            waiting: None,
+        };
+
+        let mut bp_secondary = BigPicture { active: true, ..Default::default() };
+        let secondary_shelf = Page::StoreShelf(NativeShelf::TopSellers, 9);
+        bp_secondary.open(secondary_shelf.clone(), 1.0);
+        let secondary_anchor = ShelfReturn {
+            kind: NativeShelf::TopSellers,
+            visit: 9,
+            domain: Id::unique("w53-m29rr-secondary-scope"),
+            page: 1,
+            limit: None,
+            product: 99,
+            opener: Id::unique("w53-m29rr-secondary-card-99"),
+            waiting: None,
+        };
+
+        let mut root_key = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { viewport_id: root_vp, screen_rect: Some(clip), ..Default::default() },
+            |ui| {
+                bp_root.focus.begin(ui, None, false);
+                open_detail(&mut bp_root, ui.ctx(), 2.0, root_anchor);
+                assert_eq!(bp_root.page(), Page::StoreApp(42));
+                assert_eq!(bp_root.focus.current, Some(root_anchor.opener));
+                let key = return_key(ui.ctx());
+                root_key = Some(key);
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(key)), Some(root_anchor));
+                // Retained return ticket blocks fallback override without nesting Context locks.
+                recover_removed_card(&mut bp_root, ui, Some(root_anchor.opener), fallback);
+                assert_eq!(bp_root.focus.current, Some(root_anchor.opener));
+            },
+        );
+        textures.finish(&mut out);
+        let root_key = root_key.expect("root viewport return key");
+
+        let mut out = ctx.run_ui(
+            egui::RawInput { viewport_id: secondary_vp, screen_rect: Some(clip), ..Default::default() },
+            |ui| {
+                bp_secondary.focus.begin(ui, None, false);
+                open_detail(&mut bp_secondary, ui.ctx(), 3.0, secondary_anchor);
+                assert_eq!(bp_secondary.page(), Page::StoreApp(99));
+                let secondary_key = return_key(ui.ctx());
+                assert_ne!(secondary_key, root_key);
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(secondary_key)), Some(secondary_anchor));
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
+                // Clearing secondary viewport does not touch root viewport's return ticket.
+                clear_return(ui.ctx());
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(secondary_key)), None);
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
+                // Once cleared, removed card falls back to the filter control.
+                recover_removed_card(&mut bp_secondary, ui, Some(secondary_anchor.opener), fallback);
+                assert_eq!(bp_secondary.focus.current, Some(fallback));
+            },
+        );
+        textures.finish(&mut out);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput { viewport_id: root_vp, screen_rect: Some(clip), ..Default::default() },
+            |ui| {
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), Some(root_anchor));
+                clear_return(ui.ctx());
+                assert_eq!(ui.ctx().data(|d| d.get_temp::<ShelfReturn>(root_key)), None);
+            },
+        );
+        textures.finish(&mut out);
     }
 }
