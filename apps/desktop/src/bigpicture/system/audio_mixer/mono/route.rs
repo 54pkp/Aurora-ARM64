@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{NODE_PREFIX as PREFIX, RECEIPT_AGE};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 const ROUTE_KEY: &str = "default.audio.sink";
 const CONFIGURED_KEY: &str = "default.configured.audio.sink";
 const TYPE_JSON: &str = "Spa:String:JSON";
@@ -567,11 +567,35 @@ impl Plan {
         }
     }
 
+    // A coherent readback can name a new default legitimately. Only the
+    // old lease's exact node names matter; never claim the replacement.
+    fn release_settled(&self, graph: Option<&Graph>) -> bool {
+        graph.is_some_and(|g| g.default != self.inlet && !g.rows.iter().any(|r| {
+            interface(r, "Node") && (props(r)["node.name"] == self.inlet
+                || props(r)["node.name"] == self.outlet)
+        }))
+    }
+
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
         self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
                 .is_some_and(|node| published.is_some_and(|p| *p == node))
     }
+}
+
+// Never use this wait to regain restore authority. Reject even a positive
+// receipt if the read-only probe finished after the shared deadline.
+fn poll_release(remaining: impl Fn() -> Duration, mut settled: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration)) -> bool
+{
+    while !remaining().is_zero() {
+        let cleared = settled();
+        let left = remaining();
+        if left.is_zero() { break; }
+        if cleared { return true; }
+        sleep(left.min(Duration::from_millis(40)));
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -807,11 +831,12 @@ mod runtime {
             let stopped = stop(&mut self.child);
             // On physical loss or external change, remove only our node and
             // let normal session policy decide; never redirect to a new sink.
-            let after = observe(&||true);
-            restored && stopped && after.is_some_and(|g| {
-                g.default != self.plan.inlet && !g.rows.iter().any(|r| interface(r,"Node")
-                    && (props(r)["node.name"] == self.plan.inlet || props(r)["node.name"] == self.plan.outlet))
-            })
+            let until = Instant::now() + Duration::from_millis(1500);
+            let remaining = || until.saturating_duration_since(Instant::now());
+            let settled = poll_release(remaining,
+                || self.plan.release_settled(observe(&|| Instant::now() < until).as_ref()),
+                std::thread::sleep);
+            restored && stopped && settled
         }
     }
     impl Drop for Lease { fn drop(&mut self) { let _ = self.release(); } }
@@ -861,6 +886,55 @@ mod tests {
         ]);
         rows[2]["metadata"][0]["value"]["name"] = json!(plan.inlet);
     }
+    #[test]
+    fn w53_mono_release_waits_for_coherent_default_and_both_nodes() {
+        let name = "alsa_output.card.stereo";
+        let clean = graph_rows();
+        let plan = Plan::new(&graph(&clean, name).unwrap(), "settle").unwrap();
+        let mut residual = clean.clone();
+        create(&mut residual, &plan);
+        residual[2]["metadata"][0]["value"]["name"] = json!(name);
+        let mut inlet = residual.clone();
+        inlet.retain(|r| props(r)["node.name"] != plan.outlet);
+        let mut outlet = residual.clone();
+        outlet.retain(|r| props(r)["node.name"] != plan.inlet);
+        let mut old_default = clean.clone();
+        old_default[2]["metadata"][0]["value"]["name"] = json!(&plan.inlet);
+        let mut other = clean.clone();
+        other[4]["info"]["props"]["node.name"] = json!("alsa_output.new");
+        other[2]["metadata"][0]["value"]["name"] = json!("alsa_output.new");
+        let torn = graph(&clean, &plan.inlet);
+        assert!(torn.is_none());
+        let mut receipts = [torn, Some(graph(&residual, name).unwrap()),
+            Some(graph(&inlet, name).unwrap()), Some(graph(&outlet, name).unwrap()),
+            Some(graph(&old_default, &plan.inlet).unwrap()),
+            Some(graph(&other, "alsa_output.new").unwrap())].into_iter();
+        let elapsed = std::cell::Cell::new(0u64);
+        assert!(poll_release(|| Duration::from_millis(1500 - elapsed.get()),
+            || plan.release_settled(receipts.next().expect("no probe after clearance").as_ref()),
+            |step| elapsed.set(elapsed.get() + u64::try_from(step.as_millis()).unwrap())));
+        assert_eq!(elapsed.get(), 200);
+    }
+
+    #[test]
+    fn w53_mono_release_deadline_caps_polling_and_rejects_late_receipt() {
+        let elapsed = std::cell::Cell::new(0u64);
+        let left = || Duration::from_millis(85u64.saturating_sub(elapsed.get()));
+        let mut pauses = Vec::new();
+        let mut probes = 0;
+        assert!(!poll_release(left, || { probes += 1; false }, |step| {
+            let ms = u64::try_from(step.as_millis()).unwrap();
+            pauses.push(ms);
+            elapsed.set(elapsed.get() + ms);
+        }));
+        assert_eq!((probes, pauses), (3, vec![40, 40, 5]));
+        elapsed.set(0);
+        assert!(!poll_release(left, || { elapsed.set(86); true }, |_| panic!("late probe slept")));
+        assert!(!poll_release(left, || panic!("expired probe ran"), |_| panic!("expired sleep")));
+        elapsed.set(0);
+        assert!(poll_release(left, || true, |_| panic!("clean probe slept")));
+    }
+
     #[test]
     fn w50_mono_argv_has_one_common_mono_layout_and_all_physical_output_channels() {
         let mut rows = graph_rows();
