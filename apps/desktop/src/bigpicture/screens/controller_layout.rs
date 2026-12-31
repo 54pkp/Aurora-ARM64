@@ -923,7 +923,22 @@ enum PrivateSetResult {
     Unconfirmed,
     Saved { key: String, selected: bool },
     AuthorSaved,
+    LayerAdded(AddedLayerReceipt),
     StartupSaved,
+}
+
+#[derive(Debug,PartialEq,Eq)]
+struct AddedLayerReceipt {
+    parent:String, key:String, revision:u64, digest:String, identity:serde_json::Value,
+}
+impl AddedLayerReceipt {
+    fn resolve(&self,proof:&DisplayKey,visit:Visit,ctx:&ActionSetContext,rows:&[(action_set_editor::Operation,String,bool)])
+        ->Option<action_set_editor::Operation> {
+        (proof.visit==visit && ctx.actor_login==proof.actor_login && ctx.ui_login==proof.ui_login
+            && ctx.root==proof.root && ctx.install==proof.copy && ctx.choice==proof.choice
+            && ctx.endpoint==proof.endpoint && ctx.revision==self.revision && ctx.digest==self.digest
+            && ctx.scope==self.identity).then(||action_set_editor::Operation::exact_added_row(&self.parent,&self.key,rows)).flatten()
+    }
 }
 
 // A per-document legacy startup mapping is not the selected runtime action set,
@@ -3508,6 +3523,32 @@ struct ConfigReview {
 // A native popup's write proof and its later focus proof are different.
 // Save may legitimately change the command program, but returning to a
 // same-number row in a different action set or endpoint must never borrow it.
+struct StickReturn<E=NativeEndpoint> {
+    visit:Visit, saved:BindingChoice, session:(u64,u64), endpoint:E,
+    identity:serde_json::Value, field:StickField,
+}
+impl StickReturn {
+    fn capture(review:&ConfigReview)->Option<Self>{
+        let ReviewKind::Stick(field)=review.kind else{return None;};
+        let ticket=review.axis_ticket.as_ref()?;
+        Some(Self{visit:ticket.visit,saved:review.saved.clone(),session:(ticket.stamp.0,ticket.stamp.1),
+            endpoint:ticket.endpoint.clone(),identity:ticket.scope.clone(),field})
+    }
+}
+#[derive(Debug,PartialEq,Eq)]
+enum StickReturnDecision { Wait, Rail, Field(StickField) }
+impl<E:PartialEq> StickReturn<E> {
+    fn same_domain(&self,visit:Visit,saved:&BindingChoice,session:(u64,u64),endpoint:Option<&E>)->bool {
+        self.visit==visit && &self.saved==saved && self.session==session && endpoint==Some(&self.endpoint)
+    }
+    fn resolve(&self,visit:Visit,saved:&BindingChoice,session:(u64,u64),endpoint:Option<&E>,
+        checking:bool,identity:Option<&serde_json::Value>,available:bool)->StickReturnDecision{
+        if !self.same_domain(visit,saved,session,endpoint){return StickReturnDecision::Rail;}
+        if checking{return StickReturnDecision::Wait;}
+        if available && identity==Some(&self.identity){StickReturnDecision::Field(self.field)}
+        else{StickReturnDecision::Rail}
+    }
+}
 struct NativeCommandReturn {
     origin:ReviewOrigin,
     visit:Visit,
@@ -4511,6 +4552,9 @@ pub(in crate::bigpicture) struct Picker {
     private_set_edit: Option<PrivateSetEdit>,
     private_save: Option<personal_save::Pending>,
     private_set_return: Option<PrivateSetOperation>,
+    // Receipt-only, consumed once the replacement checked rows are available.
+    private_layer_return: Option<(DisplayKey,AddedLayerReceipt)>,
+    stick_return: Option<StickReturn>,
     private_return_drain: bool,
     private_set_status: Option<&'static str>,
 }
@@ -5208,6 +5252,8 @@ impl Picker {
         if !matches!(view, View::Templates | View::CachedCommunity) { self.live_community = None; }
         self.virtual_menu_confirm = None;
         self.virtual_menu_paint = None;
+        self.private_layer_return = None;
+        self.stick_return = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
         self.native_command_return = None;
@@ -5421,7 +5467,7 @@ impl Picker {
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
             || (self.private_set_return.is_some() && self.displayed != Some(self.epoch))
-            || (self.native_command_return.is_some() && self.displayed != Some(self.epoch)) {
+            || ((self.native_command_return.is_some() || self.stick_return.is_some()) && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
         }
@@ -5454,6 +5500,8 @@ impl Picker {
             let review=self.config_review.take();
             let origin=review.as_ref().map(|r|r.origin);
             let native_return=review.as_ref().and_then(NativeCommandReturn::capture);
+            let stick=review.as_ref().is_some_and(|r|matches!(r.kind,ReviewKind::Stick(_)));
+            let stick_return=review.as_ref().and_then(StickReturn::capture);
             let action_return=review.as_ref().and_then(|r| {
                 let (overview, proof)=match r.origin {
                     ReviewOrigin::OverviewActionSet(proof)=>(true,proof),
@@ -5468,9 +5516,11 @@ impl Picker {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
             }else{
-                self.config_return=origin;
+                self.config_return=if stick { None } else { origin };
                 self.switch(View::Browse);
                 self.native_command_return=native_return;
+                self.stick_return=stick_return;
+                if stick { self.private_return_drain=true; }
             }
             self.action_set_focus_return=action_return;
             return true;
@@ -7189,8 +7239,10 @@ fn draw_steam_configurator_editor(
     if let Some(tab) = tab_change.unique() {
         if picker.private_set_return.is_some() {
             picker.private_set_return = None;
+            picker.private_layer_return = None;
             picker.private_return_drain = false;
         }
+        picker.stick_return = None;
         picker.key_return = None;
         picker.config_return = None;
         picker.native_command_return = None;
@@ -7477,10 +7529,11 @@ fn draw_steam_configurator_editor(
         }
         false
     };
-    let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers){
+    let axis_display=(client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers))
+        .then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()));
+    let axis_state=if let Some(display)=axis_display.as_ref(){
         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
-        axis_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
-            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
+        axis_presentation(display,scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
     }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let axis_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,field:AxisField|{
         let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
@@ -7772,8 +7825,30 @@ fn draw_steam_configurator_editor(
             let tuning=axis_state.value(AxisField::StickGain);
             // The gear is local disclosure only, keyed to the exact editor
             // visit and physical endpoint, not the last list position.
+            let mut restore=None;
+            let mut rail=false;
+            let mut checking=false;
+            if let Some(w)=picker.stick_return.take() {
+                let session=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0);
+                // Compare the same checked document used to paint the current field:
+                // the complete checked document/copy/set identity, not
+                // the ordinal or the old value: a successful edit can change it.
+                let current=axis_display.as_ref().and_then(DisplayState::ready).and_then(|ctx|axis_controls::editor_axis_scope(&ctx.scope,
+                    ctx.selected(cfg).and_then(|i|ctx.identity(i)),cfg.action_set_scope.is_some()));
+                match w.resolve(scope,saved,session,endpoint.as_ref(),matches!(axis_display.as_ref(),Some(DisplayState::Checking)),
+                    current.as_ref(),tuning.is_some() && axis_state.proof.is_some()) {
+                    StickReturnDecision::Wait=>{
+                        checking=true;picker.stick_return=Some(w);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+                    }
+                    StickReturnDecision::Field(field)=>restore=Some(field),
+                    StickReturnDecision::Rail=>rail=true,
+                }
+                picker.private_return_drain=true;
+                bp.focus.take_press(); bp.focus.suppress_drawer_pointer(); bp.focus.moved=true;
+            }
             if picker.stick_gear.as_ref().is_some_and(|(visit,selected,_)| *visit!=scope || endpoint.as_ref()!=Some(selected))
-                || tuning.is_none(){picker.stick_gear=None;}
+                || (tuning.is_none()&&!checking){picker.stick_gear=None;}
             for (side,heading,idx,click,touch) in [
                 (NativeStickSide::Right,t!("Right Stick"),2,Icon::Glyph(SteamGlyph::R3),Icon::StickTouchRight),
                 (NativeStickSide::Left,t!("Left Stick"),0,Icon::Glyph(SteamGlyph::L3),Icon::StickTouchLeft),
@@ -7783,6 +7858,11 @@ fn draw_steam_configurator_editor(
                 let row=90+side.index();
                 if let (Some(t),Some(proof),Some(endpoint))=(tuning,axis_state.proof,endpoint.as_ref()){
                     let value=field.current(t);
+                    if restore==Some(field) {
+                        restore=None; restore_template_focus(bp,row_key("prim",row));
+                        summary_reveal(bp,layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS),top,body_clip,cs);
+                        ui.ctx().request_repaint();
+                    }
                     let (primary,gear)=paint_binding_glyph(bp,&mut y,row,None,field.title(),&value,true);
                     if primary && !bp.focus.moved {
                         picker.open_stick_review(field,ReviewOrigin::Card(tab_idx,"prim",row),bp,ui,f,scope,saved,proof);
@@ -7797,6 +7877,11 @@ fn draw_steam_configurator_editor(
                         for (n,field) in StickField::parameters(side).into_iter().enumerate(){
                             let parameter=100+side.index()*10+n;
                             let value=field.current(t);
+                            if restore==Some(field) {
+                                restore=None; restore_template_focus(bp,row_key("drop",parameter));
+                                summary_reveal(bp,layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS),top,body_clip,cs);
+                                ui.ctx().request_repaint();
+                            }
                             if paint_dropdown(bp,&mut y,parameter,field.title(),&value){
                                 picker.open_stick_review(field,ReviewOrigin::Card(tab_idx,"drop",parameter),bp,ui,f,scope,saved,proof);
                                 ui.ctx().request_repaint();return view.height();
@@ -7819,6 +7904,10 @@ fn draw_steam_configurator_editor(
                 if native_row(bp,picker,&mut y,idx,click,click_label)
                     || native_row(bp,picker,&mut y,idx+1,touch,touch_label)
                     || native_row(bp,picker,&mut y,4+side.index(),touch,t!("Outer Ring Command")){return view.height();}
+            }
+            if rail || restore.is_some() {
+                restore_template_focus(bp,Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
+                ui.ctx().request_repaint();
             }
             let dz_label = saved_stick_deadzone(id).label();
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
@@ -8148,7 +8237,12 @@ fn draw_steam_configurator_editor(
             }
             if !matches!(&display,DisplayState::Checking) {
                 let return_op=picker.private_set_return.clone();
-                let resolved=match return_op.as_ref(){
+                let resolved=if let Some((proof,layer))=picker.private_layer_return.take(){
+                    // Even an identically named layer on another document is
+                    // not the result of this confirmation; fall back to rail.
+                    action_sets.filter(|_|can_manage).and_then(|ctx|layer.resolve(&proof,scope,ctx,&author_rows))
+                        .map(PrivateSetOperation::Author)
+                }else{match return_op.as_ref(){
                     Some(PrivateSetOperation::Author(op)) if can_manage=>
                         op.return_target(&author_rows).map(PrivateSetOperation::Author),
                     Some(PrivateSetOperation::Rename(key)) if can_manage=>
@@ -8157,7 +8251,7 @@ fn draw_steam_configurator_editor(
                         }else{Some(PrivateSetOperation::Add)},
                     Some(PrivateSetOperation::Add) if can_manage=>return_op.clone(),
                     _=>None,
-                };
+                }};
                 if matches!(return_op,Some(PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_)|PrivateSetOperation::Add)){
                     picker.private_set_return=resolved;
                     if picker.private_set_return.is_none(){
@@ -11009,6 +11103,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             drop(pending);
             if let Some(mut edit)=picker.private_set_edit.take(){
                 let mut finish=true;
+                let mut added=None;
                 match result{
                     PrivateSetResult::Rejected=>{
                         edit.failure=Some(t!("Action set change not confirmed."));
@@ -11016,6 +11111,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                     PrivateSetResult::Unconfirmed=>picker.private_set_status=Some(t!("Action set change not confirmed.")),
                     PrivateSetResult::AuthorSaved=>picker.private_set_status=Some(t!("Saved")),
+                    PrivateSetResult::LayerAdded(layer)=>{
+                        picker.private_set_status=Some(t!("Saved"));
+                        added=Some((edit.proof.clone(),layer));
+                    }
                     PrivateSetResult::StartupSaved=>picker.private_set_status=Some(t!("Saved")),
                     PrivateSetResult::Saved{key,selected}=>{
                         picker.private_set_status=Some(if selected{t!("Action set saved.")}else{t!("Action set saved; selection unavailable.")});
@@ -11029,6 +11128,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         op=>op,
                     };
                     picker.switch(View::Browse);picker.private_set_return=Some(opener);
+                    picker.private_layer_return=added;
                 }else{picker.private_set_edit=Some(edit);}
             }else{picker.switch(View::Browse);}
         }else{
@@ -11226,16 +11326,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // B still follows Picker::back, independently of this confirm gate.
     let author_return=matches!(&picker.private_set_return,
         Some(PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_)|PrivateSetOperation::Add));
-    if picker.view==View::Browse && (author_return||picker.private_return_drain){
+    if picker.stick_return.is_some() && (!uses_full_steam_editor(bp,ui,f)
+        || picker.steam_nav_tab.unwrap_or_else(||nav_tab_for_section(picker.steam_section))!=cfg_paint::ConfiguratorNavTab::Joysticks) {
+        picker.stick_return=None;
+        picker.private_return_drain=true;
+    }
+    if picker.view==View::Browse && (author_return||picker.stick_return.is_some()||picker.private_return_drain){
         if author_return && !uses_full_steam_editor(bp,ui,f) {
             picker.private_set_return=None;
+            picker.private_layer_return=None;
             picker.private_return_drain=true;
         }
         let (neutral,_)=command_editor::raw_neutral(ui,pad_neutral);
         ready=false;
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
-        if !author_return && neutral && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(){
+        if !author_return && picker.stick_return.is_none() && neutral && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(){
             picker.private_return_drain=false;
             ui.ctx().request_repaint();
         }else{
@@ -14684,6 +14790,85 @@ mod tests {
         assert_eq!(exclusive_card_activation(false,true), (false,true));
         assert_eq!(exclusive_card_activation(true,false), (true,false));
         assert_eq!(exclusive_card_activation(false,false), (false,false));
+    }
+
+    #[test]
+    fn w53_stick_review_cancel_returns_only_to_original_axis_scope() {
+        use crate::bigpicture::focus::Focus;
+        let visit=Visit{owner:7,game:42,opened:2};
+        let saved=BindingChoice::Auto;
+        let field=StickField::Curve(NativeStickSide::Left);
+        let tab=cfg_paint::ConfiguratorNavTab::ALL.iter().position(|&t|t==cfg_paint::ConfiguratorNavTab::Joysticks).unwrap();
+        let index=100+NativeStickSide::Left.index()*10+StickField::parameters(NativeStickSide::Left)
+            .iter().position(|v|*v==field).unwrap();
+        let origin=ReviewOrigin::Card(tab,"drop",index);
+        // A retired proof in the real Back transition never reuses Card(tab,
+        // index) and never falls through to a save or fresh activator.
+        let mut p=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+            kind:ReviewKind::Stick(field),origin,scope:visit,saved:saved.clone(),revision:1,expected:Default::default(),
+            devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,
+            native_epochs:(4,6,2),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+        }),..Default::default()};
+        assert!(p.back() && p.view==View::Browse && p.config_review.is_none());
+        assert!(p.config_return.is_none() && p.private_return_drain && p.private_save.is_none());
+        // Same model string but different connection generation; no native
+        // device polling is needed here. Production passes complete endpoints.
+        let a=("same-model",1_u32);let b=("same-model",2_u32);
+        let set=serde_json::json!({"device":{"id":"synthetic","generation":1},"set":"A","copy":1});
+        let witness=StickReturn{visit,saved:saved.clone(),session:(4,6),endpoint:a,identity:set.clone(),field};
+        assert!(witness.same_domain(visit,&saved,(4,6),Some(&a)));
+        assert!(!witness.same_domain(Visit{opened:3,..visit},&saved,(4,6),Some(&a)));
+        assert!(!witness.same_domain(visit,&saved,(4,6),Some(&b)));
+        assert!(!witness.same_domain(visit,&saved,(4,7),Some(&a)));
+        let mut other=set.clone();other["set"]="B".into();
+        let resolve=|check,identity,available|witness.resolve(visit,&saved,(4,6),Some(&a),check,identity,available);
+        assert_eq!(resolve(false,Some(&other),true),StickReturnDecision::Rail);
+        let mut other_copy=set.clone();other_copy["copy"]=2.into();
+        assert_eq!(resolve(false,Some(&other_copy),true),StickReturnDecision::Rail);
+        assert_eq!(resolve(false,None,false),StickReturnDecision::Rail);
+        assert_eq!(resolve(false,Some(&set),false),StickReturnDecision::Rail);
+        assert_eq!(resolve(true,None,false),StickReturnDecision::Wait);
+        assert_eq!(resolve(false,Some(&set),true),StickReturnDecision::Field(field));
+        assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&b),true,None,false),StickReturnDecision::Rail);
+        for (scale,caption) in [(1.0_f32,"\u{54cd}\u{5e94}\u{66f2}\u{7ebf}"),(1.5,"Courbe de r\u{e9}ponse du joystick gauche")] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();let mut retained=Some(&witness);
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(480.,230.));
+            let id=origin.id(visit,p.epoch);let rail=Id::unique(("bp-steam-cfg-rail",visit.owner,visit.game,visit.opened,p.epoch,tab));
+            let mut hits=0;
+            for frame in 0..6 {
+                let mut activated=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    focus.begin(ui,None,frame==0||frame==1||frame==5);
+                    let card=Rect::from_min_size(pos2(4.,50.),vec2(460.,48.*scale));
+                    let rect=cfg_paint::BindingRowControlLayout::compute(card,scale).standalone_dropdown;
+                    let rail_rect=Rect::from_min_size(pos2(4.,4.),vec2(110.,30.));
+                    focus.item(ui,rail,rail_rect,screen,Place::Page);
+                    let mut preferred=rail;
+                    // Checking first, then the checked rows become drawable.
+                    if let Some(proof)=retained.take() {
+                        focus.take_press();focus.suppress_drawer_pointer();
+                        match proof.resolve(visit,&saved,(4,6),Some(&a),frame==0,(frame>0).then_some(&set),frame>0){
+                            StickReturnDecision::Wait=>retained=Some(proof),
+                            StickReturnDecision::Field(restored) if restored==field=>{preferred=id;focus.current=None;}
+                            _=>{}
+                        }
+                    }
+                    if frame>0{
+                        let hit=focus.item(ui,id,rect,screen,Place::Page);
+                        cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,scale,hit.focused,caption,"Linear",
+                            cfg_paint::ControlVisualState::Normal);
+                        activated=hit.activated && hit.response.as_ref().is_some_and(|r|editor_control_fully_visible(rect,screen,r.rect));
+                    }
+                    focus.end(&[preferred],rail);
+                });
+                textures.finish(&mut out);
+                assert_eq!(activated,frame==5);if activated {hits+=1;}
+                if frame>=1 { assert_eq!(focus.current,Some(id)); }
+            }
+            assert_eq!(hits,1);
+        }
     }
 
     #[test]

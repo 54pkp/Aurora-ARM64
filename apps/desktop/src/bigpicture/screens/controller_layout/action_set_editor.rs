@@ -71,6 +71,13 @@ impl Operation {
         let parent=Self::AddLayer{parent};
         live(&parent).then_some(parent)
     }
+    /// An add receipt is a focus witness, not an action or an ordinal. Do not
+    /// use the permissive ordinary-return fallback for a different snapshot.
+    pub(super) fn exact_added_row(parent:&str,key:&str,rows:&[(Operation,String,bool)])->Option<Self>{
+        let row=Self::RenameLayer{parent:parent.to_owned(),key:key.to_owned()};
+        let mut found=rows.iter().filter(|(op,_,_)|op==&row);
+        (found.next().is_some_and(|(_,_,enabled)|*enabled) && found.next().is_none()).then_some(row)
+    }
     pub(super) fn starts_keyboard(&self)->bool{matches!(self,Self::CopyBase{..}|Self::AddLayer{..}|Self::RenameLayer{..})}
     pub(super) fn rename_key(&self)->Option<&str>{match self{Self::RenameLayer{key,..}=>Some(key),_=>None}}
     pub(super) fn target_label(&self, doc: &LayoutDocument) -> String {
