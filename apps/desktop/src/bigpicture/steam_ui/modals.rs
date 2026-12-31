@@ -81,6 +81,16 @@ impl FlatContextList {
         }
     }
 
+    fn reserve_power_row(&mut self, bounds: Rect) {
+        // Keep a complete action reachable below a large external title.
+        // Spend the outer gaps first, leaving type and hit geometry intact.
+        let spare = (bounds.height() - self.caption - self.row_h).max(0.0);
+        let top_gap = self.margin.min(self.caption * 10.0 / 42.0);
+        if spare < self.margin + top_gap {
+            self.margin = (spare * 0.5).floor();
+        }
+    }
+
     pub(super) fn body_height(self, rows: usize, gaps: usize) -> f32 {
         self.row_h * rows as f32 + self.gap * gaps as f32
     }
@@ -568,7 +578,8 @@ fn draw_context_menu_modal(
     let list_h = flat.map_or(row_h * rows.len() as f32, |list| list.body_height(rows.len(), group_gaps));
     let total_content_h = pad_y * 2.0 + notes_h + list_h;
     let card_h = header_h + total_content_h;
-    let (card, flat_height) = if let Some(list) = flat {
+    let (card, flat_height) = if let Some(mut list) = flat {
+        list.reserve_power_row(flat_bounds);
         let (card, height) = list.centered_with_height(flat_bounds, card_h);
         (card, Some(height))
     } else {
@@ -5624,6 +5635,29 @@ mod tests {
             assert!(y > 500.0);
         }
         assert_eq!(confirm_footer(10.0, 38.0, 30.0, 72.0), (10.0, 28.0));
+    }
+
+    #[test]
+    fn compact_power_spends_outer_gaps_before_clipping_an_action() {
+        let bounds = Rect::from_min_max(pos2(0., 60.), pos2(640., 240.));
+        let mut list = FlatContextList::new(bounds, 1.5);
+        // A 53-point title at 150% text with the normal caption padding.
+        list.caption = 53. + 20. * 1.5;
+        let height = list.body_height(6, 2);
+        assert!(list.centered(bounds, height).height() < list.row_h);
+        let original = list;
+        list.reserve_power_row(bounds);
+        let card = list.centered(bounds, height);
+        assert!(bounds.contains_rect(card));
+        assert!(card.height() >= original.row_h);
+        assert!(card.top() - list.caption >= bounds.top());
+        assert_eq!((list.row_h, list.caption, list.width),
+            (original.row_h, original.caption, original.width));
+
+        let roomy = Rect::from_min_max(bounds.min, pos2(640., 480.));
+        let mut control = original;
+        control.reserve_power_row(roomy);
+        assert_eq!(control.centered(roomy, height), original.centered(roomy, height));
     }
 
     #[test]

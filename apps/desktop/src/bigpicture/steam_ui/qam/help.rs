@@ -429,6 +429,13 @@ fn covered_stop_review_caption(lang: i18n::Lang) -> &'static str {
     }
 }
 
+// A wrapped shortcut that fits is one reading stop. Only truly taller
+// labels need overlapping page context for the next directional press.
+fn keyboard_reveal_pages(label: &egui::Galley, height: f32) -> Vec<(usize, f32, f32)> {
+    let budget = if label.size().y <= height { height } else { height * 0.7 };
+    text_reveal_pages(label, budget)
+}
+
 fn keyboard_help_lines() -> impl Iterator<Item = (&'static str, String)> {
     use super::super::super::input::{self, Press};
     input::key_map(false)
@@ -510,7 +517,7 @@ fn draw_help_sheet(
             let label = help_label(&body, &line, inner_w, s);
             let rect = Rect::from_min_size(pos2(span.min, y), vec2(width, label.size().y + 10.0 * s));
             let origin = pos2(span.min + pad, y + 5.0 * s) - label.rect.min.to_vec2();
-            for (start, top, bottom) in text_reveal_pages(&label, clip.height() * 0.7) {
+            for (start, top, bottom) in keyboard_reveal_pages(&label, clip.height()) {
                 let id = guide_row_id(key).with(start);
                 let anchor = Rect::from_min_max(
                     pos2(span.min, origin.y + top),
@@ -686,6 +693,25 @@ fn draw_help_sheet(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn wrapped_keyboard_hint_is_one_stop_until_it_exceeds_the_viewport() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let hint = help_label(ui.painter(), "F2 · Acceso\nrápido", 340.0, 2.13);
+            assert_eq!(hint.rows.len(), 2);
+            let height = hint.size().y;
+            let pages = keyboard_reveal_pages(&hint, height + 1.0);
+            assert_eq!(pages, vec![(0, hint.rows[0].rect().top(), hint.rows[1].rect().bottom())]);
+            let split = keyboard_reveal_pages(&hint, height - 1.0);
+            assert_eq!(split.len(), 2);
+            assert_eq!((split[0].0, split[1].0), (0, 1));
+            assert!(keyboard_reveal_pages(&hint, 0.0).is_empty());
+        });
+        textures.finish(&mut out);
+    }
 
     fn full() -> HelpModel {
         HelpModel {
