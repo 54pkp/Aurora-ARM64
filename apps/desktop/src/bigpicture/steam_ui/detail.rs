@@ -4952,6 +4952,7 @@ fn draw_inner_observed(
         },
         DetailTab::GameInfo => {
             let tab_scope = navigation.tab_scope.filter(|_| secondary_eligible && !retire_old_body
+                && bp.page() == Page::Game(model.app_id) && bp.steam_detail_tab == DetailTab::GameInfo
                 && action.is_none() && auxiliary.is_none() && !input.start && !input.lb && !input.rb);
             let reflow = (input.steam_launcher && !navigation.page_stick_scrolling
                 && !bp.osk_open() && bp.menu.is_none() && bp.quick_access.is_none()
@@ -8807,14 +8808,19 @@ fn body_detail_hit(bp: &mut BigPicture, ui: &Ui, id: Id, scope: Option<Id>, acti
 
 fn community_row_hit(bp: &mut BigPicture, ui: &Ui, id: Id, row: Rect, clip: Rect,
     label: &str, hint: &str, s: f32) -> (Rect, super::super::focus::Hit) {
+    detail_wrapped_action_row(&mut bp.focus, ui, id, row, clip, label, hint, s)
+}
+
+fn detail_wrapped_action_row(focus: &mut super::super::focus::Focus, ui: &Ui, id: Id,
+    row: Rect, clip: Rect, label: &str, hint: &str, s: f32) -> (Rect, super::super::focus::Hit) {
     let Some((title, value)) = photo_meta_wrap(ui.painter(), row.width(), label, hint, s) else {
-        let hit = primitives::sp_row_action(ui, &mut bp.focus, id, row, clip,
+        let hit = primitives::sp_row_action(ui, focus, id, row, clip,
             label, None, Some(hint), false, s);
         return (row, hit);
     };
     let height = row.height().max(title.size().y + value.size().y + 20.0 * s);
     let rect = Rect::from_min_size(row.min, vec2(row.width(), height));
-    let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, clip,
+    let hit = primitives::sp_row_action(ui, focus, id, rect, clip,
         "", None, None, false, s);
     if let Some(response) = &hit.response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
@@ -9193,6 +9199,11 @@ fn game_info_reflow_view(bp: &BigPicture, ui: &Ui, geometry: DetailReveal) -> Op
         && (sc.pos - geometry.painted_scroll).abs() <= 0.01).then_some(geometry)
 }
 
+fn game_info_feature_paint_scope(ui: &Ui, tab_scope: Option<Id>) -> Option<Id> {
+    tab_scope.filter(|_| ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::super::handoff::focused(ui.ctx()))
+}
+
 fn draw_game_info_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -9383,6 +9394,16 @@ fn draw_game_info_tab(
     );
     y += header_h + header_gap;
 
+    // A paint of the departed or covered body cannot publish a logical row
+    // to the live Focus. Even a disabled UI can otherwise request restoration
+    // of an old opener. Keep the stock layout and still observe None below
+    // so the last visible and pressed gesture witnesses are retired.
+    let feature_scope = game_info_feature_paint_scope(ui, tab_scope);
+    let mut passive_focus = feature_scope.is_none().then(|| {
+        let mut focus = super::super::focus::Focus::default();
+        focus.pause_frame();
+        focus
+    });
     let mut focused_feature = None;
     for (route,label) in [(GameInfoFeature::Store,t!("Store Page")),
         (GameInfoFeature::Support,t!("Support")),(GameInfoFeature::Properties,t!("Properties"))] {
@@ -9399,8 +9420,9 @@ fn draw_game_info_tab(
         // action, the current tab/visit and this row's real clip and geometry.
         let controller=detail_secondary_controller(bp,id);
         let navigated=bp.focus.last_dir.is_some();
-        let (rect,hit)=community_row_hit(bp,ui,id,r,clip,label,t!("Open"),s);
-        let scope=tab_scope.map(|tab|tab.with((route,ui.ctx().pixels_per_point().to_bits())));
+        let (rect, hit) = detail_wrapped_action_row(passive_focus.as_mut().unwrap_or(&mut bp.focus),
+            ui, id, r, clip, label, t!("Open"), s);
+        let scope=feature_scope.map(|tab|tab.with((route,ui.ctx().pixels_per_point().to_bits())));
         if body_detail_hit(bp,ui,id,scope,DetailSecondaryAction::GameInfoFeature(route),
             rect,clip,&hit,true,controller,navigated) && action.is_none()
             && let Some(scope)=scope
@@ -17171,17 +17193,21 @@ mod tests {
                 let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
                 place_short(&mut bp, prior.0.unwrap(), prior.4);
                 assert_eq!(frame(&mut bp, &mut app, &short, false, vec![], 0.0, true).1, Some(true));
+                assert_eq!(bp.focus.current, Some(id), "the old visit owns the painted opener");
                 bp.open(Page::Game(APP + 1), 50.0);
-                // The outgoing model can still be painted, but the new app
-                // cannot borrow its retained focus, footer, or action receipt.
-                bp.focus.current = Some(id);
-                bp.steam_detail_tab = DetailTab::GameInfo;
+                // Real arrival saves the old opener for Back and clears the
+                // new visit's focus geometry. Do not inject that old ID into
+                // the new visit: begin() would then ask to reveal the fabricated opener.
+                assert_eq!(bp.focus.current, None);
                 let outgoing = frame(&mut bp, &mut app, &long, true, vec![], 0.0, false);
-                assert!(outgoing.1 == Some(false) && !outgoing.3 && outgoing.6.is_none());
+                assert_eq!(outgoing.1, Some(false), "outgoing footer at scale {scale}");
+                assert!(!outgoing.3, "outgoing focus moved at scale {scale}");
+                assert!(outgoing.6.is_none(), "outgoing action at scale {scale}: {:?}", outgoing.6);
+                assert!(!bp.focus.exists(id), "outgoing Feature never registers in the new visit");
                 assert_eq!(bp.page(), Page::Game(APP + 1));
                 bp.back(51.0);
                 bp.steam_detail_tab = DetailTab::GameInfo;
-                bp.focus.current = Some(id);
+                assert_eq!(bp.focus.current, Some(id), "real Back restores the original opener");
                 let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
                 place_short(&mut bp, prior.0.unwrap(), prior.4);
                 frame(&mut bp, &mut app, &short, false, vec![], 0.0, true);
@@ -17198,6 +17224,60 @@ mod tests {
             });
         }
         println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_m36t_game_info_retired_body_cannot_adopt_restore_focus() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 1600.0));
+        let area = Rect::from_min_size(pos2(40.0, 50.0), vec2(500.0, 1.0));
+        for disabled in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = Box::new(BigPicture::default());
+            let mut model = sample_game_model(DetailTab::GameInfo);
+            model.app_id = 4_000_036;
+            model.game_info_summary = None;
+            let route = GameInfoFeature::Store;
+            let id = route.focus_id(model.app_id);
+            bp.open(Page::Game(model.app_id), 1.0);
+            bp.steam_detail_tab = DetailTab::GameInfo;
+            bp.focus.current = Some(id);
+            let mut step = |bp: &mut BigPicture, scope, disable_ui, press| {
+                let mut result = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    if disable_ui { ui.disable(); }
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let moved_before = bp.focus.moved;
+                    let (_, action) = draw_game_info_tab(bp, ui, area, screen, &model,
+                        1.0, false, scope, None);
+                    let footer = action_row_footer_select(bp, ui.ctx(), model.app_id);
+                    result = Some((moved_before, bp.focus.moved, bp.focus.exists(id),
+                        footer, action, take_game_info_release(ui).is_some()));
+                });
+                textures.finish(&mut output);
+                result.expect("real Game Info body painted")
+            };
+            let old = Some(Id::new("m36t-old-feature-body"));
+            let live = step(&mut bp, old, false, false);
+            assert!(live.2 && live.3 == Some(true) && live.4.is_none() && !live.5);
+            // Pause preserves the old row's actual geometry. This is a real
+            // restored opener, unlike writing its ID into a different AppID.
+            bp.focus.pause_frame();
+            let retired = step(&mut bp, None, disabled, true);
+            assert_eq!(retired, (false, false, false, Some(false), None, false));
+            assert_eq!(bp.focus.current, Some(id), "covered paint preserves logical Back focus");
+            let new = Some(Id::new("m36t-new-feature-body"));
+            let first = step(&mut bp, new, false, true);
+            assert!(first.2 && first.4.is_none() && !first.5, "stale first edge is inert");
+            let fresh = step(&mut bp, new, false, true);
+            assert_eq!(fresh.4, Some(GameDetailAction::OpenInfoFeature(route)));
+            assert!(fresh.5, "the first qualified fresh edge mints its new exact receipt");
+        }
     }
 
     #[test]
