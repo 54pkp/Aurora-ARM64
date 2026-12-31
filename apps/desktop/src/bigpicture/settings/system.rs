@@ -7,7 +7,9 @@ use audio_mixer::{
 use audio_mixer::SettingsAudioServer;
 
 mod update_channels;
-pub(super) use update_channels::{consume_os_check_back, show_os_check_failure, OS_CHECK_ROW, OS_REVIEW_ROW};
+pub(super) use update_channels::{cache_status_label, consume_os_check_back, show_os_check_failure, OS_CHECK_ROW, OS_REVIEW_ROW};
+#[cfg(test)]
+pub(super) use update_channels::os_review_render_fixture;
 #[cfg(any(test, target_os = "linux"))]
 mod game_input_use;
 
@@ -2468,6 +2470,8 @@ pub(super) fn audio_output_heading() -> &'static str {
 pub(super) struct AudioSliderView {
     pub(super) target: Option<SettingsAudioTarget>,
     pub(super) percent: Option<u8>,
+    /// Mute belongs to this exact observed endpoint, not to the painted gain.
+    pub(super) mute: Option<bool>,
     pub(super) maximum: u8,
     pub(super) enabled: bool,
 }
@@ -2577,7 +2581,8 @@ fn audio_gain_row(
     let mute = node.and_then(|r| r.mute);
     let enabled = ready && target.as_ref().is_some_and(|id| id.serial > 0) && pct.is_some() && mute.is_some();
     if matches!(key, AUDIO_OUT_SLIDER | AUDIO_IN_SLIDER) {
-        let visual = AudioSliderView { target: target.clone(), percent: pct, maximum: max, enabled };
+        let visual = AudioSliderView { target: target.clone(), percent: pct,
+            mute: target.as_ref().filter(|id| id.serial > 0).and(mute), maximum: max, enabled };
         ctx.data_mut(|data| data.insert_temp(Id::new(("w13-audio-slider", key)), visual));
     }
     let value = match (pct, mute) {
@@ -2881,6 +2886,9 @@ fn audio_fallback_output_target(
     let fallback = candidate(true).or_else(|| candidate(false))?;
     Some((previous, fallback.target.clone(), fallback.mute))
 }
+
+#[cfg(test)]
+pub(super) use w50_audio_node_and_mixer_readback::rail_fixture;
 
 #[cfg(test)]
 mod w50_audio_node_and_mixer_readback {
@@ -3192,6 +3200,52 @@ mod w50_audio_node_and_mixer_readback {
         assert_eq!(value, format!("{} (Built-in Audio)", t!("Default")));
         assert!(note.starts_with(unavailable.unavailable_reason(snap.current(SettingsAudioKind::Input))));
         assert!(note.ends_with(snap.nodes[1].label.as_str()) && !menu);
+    }
+
+    pub(in crate::bigpicture::settings) fn rail_fixture(ctx: &egui::Context, microphone: bool,
+        percent: Option<u8>, mute: Option<bool>, ready: bool) -> Row
+    {
+        let mut snap = graph();
+        let node = &mut snap.nodes[usize::from(microphone)];
+        node.volume = percent;
+        node.mute = mute;
+        let (key, title) = if microphone { (AUDIO_IN_SLIDER, "Microphone") } else { (AUDIO_OUT_SLIDER, "Volume") };
+        audio_gain_row(key, title, Some(node), 100, ready, "", ctx, None)
+    }
+
+    #[test]
+    fn native_gain_projection_follows_the_observed_endpoint_after_unplug() {
+        let mut snap = graph();
+        let ctx = egui::Context::default();
+        let primary = snap.nodes[0].clone();
+        let mut fallback = primary.clone();
+        fallback.target.serial += 30;
+        fallback.target.index += 30;
+        fallback.target.name = "fallback-speaker".into();
+        fallback.mute = Some(true);
+        fallback.is_default = false;
+        snap.nodes.push(fallback);
+        let (previous, next, muted) = audio_fallback_output_target(&snap).unwrap();
+        assert_eq!(previous.as_ref(), Some(&primary.target));
+        assert_eq!(muted, Some(true));
+        let project = |node: &SettingsAudioNode, ready| {
+            let _ = audio_gain_row(AUDIO_OUT_SLIDER, "Volume", Some(node), 100, ready, "", &ctx, None);
+            audio_slider_view(&ctx, AUDIO_OUT_SLIDER).unwrap()
+        };
+        let before = project(&primary, true);
+        let next = snap.nodes.iter_mut().find(|n| n.target == next).unwrap();
+        next.is_default = true;
+        let after = project(next, true);
+        assert_eq!(before.percent, after.percent);
+        assert_ne!(before.target, after.target);
+        assert_eq!((before.mute, after.mute), (Some(false), Some(true)));
+        assert!(after.enabled, "adjusting gain and unmuting are separate");
+        let locked = project(next, false);
+        assert!(!locked.enabled && locked.mute == Some(true));
+        next.volume = None;
+        assert_eq!(project(next, false).mute, Some(true));
+        next.target.serial = 0;
+        assert_eq!(project(next, false).mute, None, "no identity, no mute witness");
     }
 
     #[test]

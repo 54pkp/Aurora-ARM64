@@ -288,7 +288,11 @@ struct CacheVisit {
     wake: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheFailure { Timeout, Refused }
+
 struct CacheRequest {
+    visit: CacheVisit,
     id: u64,
     started: Instant,
     visible: bool,
@@ -316,7 +320,7 @@ struct UpdateState {
     cache: Option<(Instant, CacheResult)>,
     pending: Option<CacheRequest>,
     cache_visit: Option<CacheVisit>,
-    cache_timed_out: bool,
+    cache_failure: Option<(CacheVisit, u64, CacheFailure)>,
     last_cache_request: u64,
     last_frame: Option<u64>,
     // A previously accepted readback must not get a new visual lease just
@@ -426,7 +430,7 @@ impl UpdateState {
         if self.cache_visit == visit { return; }
         self.cache_visit = visit;
         self.cache = None;
-        self.cache_timed_out = false;
+        self.cache_failure = None;
         if let Some(request) = &mut self.pending {
             request.visible = false;
         }
@@ -436,7 +440,7 @@ impl UpdateState {
         let Some(request) = &mut self.pending else { return };
         if request.visible && !fresh(now, request.started, TIMEOUT) {
             request.visible = false;
-            self.cache_timed_out = true;
+            self.cache_failure = Some((request.visit, request.id, CacheFailure::Timeout));
         }
         // A retired result still owns the physical reader. Only join after
         // exit; cancellation and page changes never block the UI.
@@ -445,7 +449,7 @@ impl UpdateState {
             let result = request.reader.join().unwrap_or(Err(CheckFailure::Missing));
             if request.visible {
                 self.cache = Some((now, result));
-                self.cache_timed_out = false;
+                self.cache_failure = None;
             }
         }
     }
@@ -474,13 +478,10 @@ impl UpdateState {
             CacheControl::Check { visit: painted, seen } if painted == visit => {
                 let Some(id) = seen.checked_add(1) else { return };
                 self.last_cache_request = id;
-                self.cache_timed_out = false;
+                self.cache_failure = None;
                 match spawn() {
-                    Ok(reader) => self.pending = Some(CacheRequest { id, started: now, visible: true, reader }),
-                    Err(_) if !self.cache.as_ref().is_some_and(|(at, _)| fresh(now, *at, CACHE_MAX_AGE)) => {
-                        self.cache = Some((now, Err(CheckFailure::Missing)));
-                    }
-                    Err(_) => {} // retain a fresh result, without renewing it
+                    Ok(reader) => self.pending = Some(CacheRequest { visit, id, started: now, visible: true, reader }),
+                    Err(_) => self.cache_failure = Some((visit, id, CacheFailure::Refused)),
                 }
             }
             _ => {}
@@ -880,8 +881,26 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
             "Проверка локального кэша…", "正在检查本地缓存…",
         ).into();
     }
+    if let Some((visit, attempt, failure)) = state.cache_failure
+        && Some(visit) == state.cache_visit && attempt == state.last_cache_request
+    {
+        let latest = match failure {
+            CacheFailure::Timeout => cache_timeout_note(),
+            CacheFailure::Refused => steam_system_text(
+                "Could not start the cache check", "Impossible de lancer la vérification du cache",
+                "No se pudo iniciar la comprobación de la caché", "Не удалось начать проверку кэша", "无法启动缓存检查",
+            ),
+        };
+        if let Some((at, Ok(previous))) = &state.cache && fresh(now, *at, CACHE_MAX_AGE) {
+            let old = steam_system_text(
+                "Previous result (unverified)", "Résultat précédent (non vérifié)",
+                "Resultado anterior (sin verificar)", "Предыдущий результат (не проверен)", "此前结果（未验证）",
+            );
+            return format!("{latest}\n{old}: {}", cache_comparison(previous));
+        }
+        return latest.into();
+    }
     let Some((at, result)) = &state.cache else {
-        if state.cache_timed_out { return cache_timeout_note().into(); }
         if state.pending.is_some() { return cache_draining_note().into(); }
         return t!("Unknown").into();
     };
@@ -892,17 +911,7 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
         ).into();
     }
     match result {
-        Ok(CachedComparison::NoNewer) => steam_system_text(
-            "No newer candidate found in cache; online status unknown",
-            "Aucun candidat plus récent en cache ; état en ligne inconnu",
-            "Sin candidato más reciente en caché; estado en línea desconocido",
-            "Новый кандидат в кэше не найден; сетевой статус неизвестен",
-            "缓存未发现较新候选；在线状态未知",
-        ).into(),
-        Ok(CachedComparison::Candidate(version)) => format!("{}: {version}", steam_system_text(
-            "Unverified cached candidate", "Candidat en cache non vérifié", "Candidato en caché no verificado",
-            "Непроверенный кандидат из кэша", "未经验证的缓存候选",
-        )),
+        Ok(comparison) => cache_comparison(comparison),
         Err(CheckFailure::Invalid) => steam_system_text(
             "Invalid cached manifest", "Manifeste en cache non valide", "Manifiesto en caché no válido",
             "Некорректный манифест в кэше", "缓存清单无效",
@@ -910,6 +919,31 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
         Err(CheckFailure::Missing) => t!("Unavailable").into(),
     }
 }
+
+fn cache_comparison(result: &CachedComparison) -> String {
+    match result {
+        CachedComparison::NoNewer => steam_system_text(
+            "No newer candidate found in cache; online status unknown",
+            "Aucun candidat plus récent en cache ; état en ligne inconnu",
+            "Sin candidato más reciente en caché; estado en línea desconocido",
+            "Новый кандидат в кэше не найден; сетевой статус неизвестен",
+            "缓存未发现较新候选；在线状态未知",
+        ).into(),
+        CachedComparison::Candidate(version) => format!("{}: {version}", steam_system_text(
+            "Unverified cached candidate", "Candidat en cache non vérifié", "Candidato en caché no verificado",
+            "Непроверенный кандидат из кэша", "未经验证的缓存候选",
+        )),
+    }
+}
+
+pub(in crate::bigpicture::settings) fn cache_status_label() -> &'static str {
+    steam_system_text(
+        "Aurora release metadata", "Métadonnées de version Aurora", "Metadatos de la versión de Aurora",
+        "Метаданные выпуска Aurora", "Aurora 发布元数据",
+    )
+}
+
+fn cache_status_row(value: String) -> Row { info(cache_status_label(), value) }
 
 fn cache_timeout_note() -> &'static str {
     steam_system_text(
@@ -962,7 +996,7 @@ fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: L
     let request = preview.request;
     let target = preview.target;
     let opener = match (target, &preview.proposed) {
-        (Target::Os, Operation::Apply(_)) => OS_REVIEW_ROW,
+        (Target::Os, Operation::Apply(_)) => OS_CHECK_ROW,
         (Target::Client, Operation::Apply(_)) => "sys-client-review-release",
         (target, Operation::Switch(_)) => target.key(),
     };
@@ -1008,6 +1042,9 @@ fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: L
         act(move |bp, f, ctx| {
             if !can_act(bp, f, ctx) { return; }
             if lock(&cancel).cancel(request) {
+                // Close consumes the input edge; restoring an anchor (or the normal
+                // nearest-row fallback) must not activate any action at that position.
+                bp.focus.take_press();
                 let id = Id::unique(("bp-set-row", SYSTEM, opener));
                 bp.focus.redirect_direction(id);
                 bp.preferred = Some(id);
@@ -1495,10 +1532,7 @@ fn project_rows_with_writer(
     out.maintenance.push(cache_action(state.clone(), cache_control, read_cached_comparison));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let _ = cache_control;
-    out.maintenance.push(info(steam_system_text(
-        "Aurora release metadata", "Métadonnées de version Aurora", "Metadatos de la versión de Aurora",
-        "Метаданные выпуска Aurora", "Aurora 发布元数据",
-    ), cache));
+    out.maintenance.push(cache_status_row(cache));
     if let Some(preview) = preview {
         let group = match (preview.target, &preview.proposed) {
             (Target::Os, Operation::Apply(_)) => &mut out.updates,
@@ -1546,6 +1580,9 @@ pub(super) fn unavailable_fixture_rows() -> UpdateRows {
 }
 
 #[cfg(test)]
+pub(in crate::bigpicture::settings) use tests::os_review_render_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1569,6 +1606,41 @@ mod tests {
         observed.candidate.value = Some("0.8.1-rc1".into());
         observed.current.value = Some(Channel::Unknown);
         assert_eq!(observed.badge_deadline(Target::Os, now, None), None);
+    }
+
+    // Produces production primary/preview rows on synthetic, in-memory readbacks.
+    // The render test may dispatch Close only; it never invokes a provider.
+    pub(in crate::bigpicture::settings) fn os_review_render_fixture() -> impl Fn(bool, bool, Option<bool>) -> Vec<Row> {
+        let shared = Shared::default();
+        let now = Instant::now();
+        let receipt = status(Target::Os, now);
+        move |seed_preview, checking, cache_refused: Option<bool>| {
+            let lookup = if checking { Lookup::Checking } else { Lookup::Ready };
+            if seed_preview {
+                lock(&shared).preview = Some(Preview { request: 18, target: Target::Os, snapshot: receipt.clone(),
+                    proposed: Operation::Apply("0.8.1-rc1".into()), opened: now });
+            }
+            let mut rows = os_update_rows(&shared, now, Some(&receipt), 1, lookup, true);
+            // Preserve the real action key, type and face, but trap any unexpected
+            // primary activation before it could even attempt provider discovery.
+            for row in &mut rows {
+                if let Row::Button { act: action, .. } = row {
+                    *action = act(|_, _, _| panic!("closing a preview must not dispatch an OS check or review"));
+                }
+            }
+            let preview = lock(&shared).preview.clone();
+            if let Some(preview) = preview { preview_rows(&mut rows, &shared, preview, lookup, None); }
+            if let Some(refused) = cache_refused {
+                let visit = CacheVisit { page: 1, wake: 1 };
+                let mut model = UpdateState::default();
+                model.observe_cache_visit(Some(visit));
+                model.cache = Some((now, Ok(CachedComparison::Candidate("fixture-prior-1".into()))));
+                model.last_cache_request = 2;
+                model.cache_failure = Some((visit, 2, if refused { CacheFailure::Refused } else { CacheFailure::Timeout }));
+                rows.push(cache_status_row(cache_value(&model, now)));
+            }
+            rows
+        }
     }
 
     fn status(target: Target, now: Instant) -> ManagedStatus {
@@ -2266,6 +2338,71 @@ mod tests {
             assert!(Instant::now() < deadline, "offline reader never drained");
             model.poll_cache(simulated_now);
             std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn w53_aurora_cache_latest_failure_keeps_prior_unverified_result() {
+        let t = Instant::now();
+        let visit = CacheVisit { page: 3, wake: 7 };
+        for previous in [None, Some(CachedComparison::NoNewer), Some(CachedComparison::Candidate("prior".into()))] {
+            for age in [Duration::from_secs(1), CACHE_MAX_AGE] {
+                for failure in [CacheFailure::Timeout, CacheFailure::Refused] {
+                    let mut model = UpdateState::default();
+                    model.observe_cache_visit(Some(visit));
+                    let stamp = t - age;
+                    model.cache = previous.clone().map(|old| (stamp, Ok(old)));
+                    let old_cache = model.cache.clone();
+                    let (release, blocked) = mpsc::channel::<CacheResult>();
+                    let action = model.cache_control();
+                    model.use_cache_control(action, visit, t, || match failure {
+                        CacheFailure::Timeout => std::thread::Builder::new().spawn(move || blocked.recv().unwrap()),
+                        CacheFailure::Refused => Err(std::io::Error::other("fixture refused thread")),
+                    });
+                    let when = t + TIMEOUT;
+                    model.poll_cache(when);
+                    let value = cache_value(&model, when);
+                    assert_eq!(model.cache_failure, Some((visit, 1, failure)));
+                    assert_eq!(model.cache, old_cache, "failure never renews or replaces prior data");
+                    if failure == CacheFailure::Timeout {
+                        assert!(value.starts_with(cache_timeout_note()));
+                        assert_eq!(model.cache_control(), CacheControl::Draining);
+                        release.send(Ok(CachedComparison::Candidate("late".into()))).unwrap();
+                        drain_cache_fixture(&mut model, when);
+                        assert_eq!(value, cache_value(&model, when));
+                    } else {
+                        assert!(!value.is_empty() && value != t!("Unknown") && !value.starts_with(cache_timeout_note()));
+                    }
+                    let has_prior = previous.is_some() && fresh(when, stamp, CACHE_MAX_AGE);
+                    assert_eq!(value.lines().count(), if has_prior { 2 } else { 1 });
+                    if let Some(prior) = &previous {
+                        assert_eq!(value.contains(&cache_comparison(prior)), has_prior);
+                    }
+                    assert_eq!(cache_value(&model, stamp + CACHE_MAX_AGE).lines().count(), 1);
+                    assert!(!value.contains("late") && model.status(Target::Os).is_none()
+                        && model.status(Target::Client).is_none());
+
+                    let (release, blocked) = mpsc::channel::<CacheResult>();
+                    model.use_cache_control(model.cache_control(), visit, when, || std::thread::Builder::new()
+                        .spawn(move || blocked.recv().unwrap()));
+                    assert!(model.cache_failure.is_none(), "next explicit attempt retires failure");
+                    model.use_cache_control(model.cache_control(), visit, when, || panic!("cancel cannot spawn"));
+                    release.send(Ok(CachedComparison::Candidate("cancelled".into()))).unwrap();
+                    drain_cache_fixture(&mut model, when);
+                    assert!(model.cache_failure.is_none() && model.cache == old_cache);
+                    model.use_cache_control(model.cache_control(), visit, when, || std::thread::Builder::new()
+                        .spawn(|| Ok(CachedComparison::Candidate("recovered".into()))));
+                    drain_cache_fixture(&mut model, when);
+                    assert_eq!(cache_value(&model, when), cache_comparison(&CachedComparison::Candidate("recovered".into())));
+                    for next in [Some(CacheVisit { wake: 8, ..visit }), None] {
+                        model.observe_cache_visit(Some(visit));
+                        model.use_cache_control(model.cache_control(), visit, when, || Err(std::io::Error::other("fixture")));
+                        assert!(model.cache_failure.is_some());
+                        model.observe_cache_visit(next);
+                        assert!(model.cache_failure.is_none() && model.cache.is_none());
+                    }
+                }
+            }
         }
     }
 
