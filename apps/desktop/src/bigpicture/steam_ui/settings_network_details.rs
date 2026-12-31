@@ -597,7 +597,10 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
         let device = routes.and_then(|r| r.device.as_deref());
         let v6 = routes.and_then(|r| ipv6_cidr(r.ipv6, device));
         let gateway6 = routes.and_then(|r| r.gateway6).and_then(|ip| ipv6_text(ip, device));
-        let dns = routes.and_then(|r| ethernet_dns_text(&r.dns, device));
+        let dns = routes.and_then(|r| {
+            ethernet_dns_text(&r.dns, device).or_else(||
+                (r.dns.is_empty() && r.dns_report_complete).then(|| t!("Not reported").to_owned()))
+        });
         let interface = t!("Ethernet");
         rows.extend([
             route_readout(interface, "wired-internet", t!("Internet"),
@@ -620,7 +623,7 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
 fn settle_readout_gateway(
     readout: &mut Readout,
     owner: Option<&str>,
-    defaults: [Option<&str>; 2],
+    defaults: DefaultRouteDetails<&str>,
 ) {
     let family = match readout.key {
         "gw" | "wired-gw4" => 0,
@@ -1080,7 +1083,7 @@ pub(super) fn draw_with_default_routes(
     let wifi_owner = current_routes(snapshot).and(ipv6).and_then(|sample| sample.device);
     let wired_owner = ethernet.filter(|sample| ethernet_has_link(sample.status))
         .and_then(|sample| sample.routes.as_ref()?.device.as_deref());
-    let defaults = default_routes.unwrap_or_default().map(|(interface, _)| interface);
+    let defaults = default_routes.unwrap_or_default();
     for mut readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten())
         .chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps, wifi_directional_rates)])
@@ -1668,6 +1671,7 @@ mod tests {
             ipv6:Some(("2001:db8::1".parse().unwrap(),129)),
             gateway6:Some("::".parse().unwrap()),
             dns:vec!["bad".into(),"::".into(),"2001:db8::53".into(),"192.0.2.53".into()],
+            dns_report_complete: false,
             link_rate_kbps: None,
             reachability: EthernetReachability::Unknown,
         })};
@@ -2128,6 +2132,92 @@ mod tests {
     }
 
     #[test]
+    fn w53_details_verified_absent_gateways_and_wired_dns_render_by_family() {
+        use crate::bigpicture::system::net_diag::{EthernetRoutes, EthernetWitness, ethernet_samples, project_ethernet};
+        const PORT: &str = concat!(
+            "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/5\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8\n",
+            "IP4.ADDRESS[1]:198.51.100.2/24\nIP4.GATEWAY:198.51.100.1\n",
+            "IP6.ADDRESS[1]:2001:db8:1::2/64\nIP6.GATEWAY:fe80::2\n",
+        );
+        let proof = EthernetWitness { carrier: true, ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()), default4: true, default6: true,
+            connectivity: [4, 4] };
+        let project_wire = |raw: &str| project_ethernet(ethernet_samples(raw).unwrap(), vec![proof.clone()]).unwrap();
+        let empty = project_wire(PORT);
+        let invalid = project_wire(&format!("{PORT}IP4.DNS[1]:broken\nIP4.DNS[2]:198.51.100.53\n"));
+        let mixed = project_wire(&format!("{PORT}IP4.DNS[1]:broken\nIP4.DNS[2]:198.51.100.53\nIP6.DNS[1]:2001:db8:1::53\n"));
+        let ambiguous = EthernetReadback { status: EthernetStatus::Connected, routes: None };
+        let disconnected = EthernetReadback { status: EthernetStatus::Disconnected, routes: Some(EthernetRoutes::default()) };
+        let wifi_dns = vec!["192.0.2.53".to_owned()];
+        let wifi = fixture(&wifi_dns);
+        let v6 = CachedIpv6 { device: Some("wlan-fixture"),
+            address: Some(("2001:db8::17".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()) };
+
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(language, || for pct in [100_u8, 150] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 3000.0));
+                let pane = Rect::from_min_size(pos2(100.0, 15.0), vec2(1000.0, 2800.0));
+                let mut focus = Focus::default();
+                let unknown = t!("Unknown");
+                let not_reported = t!("Not reported");
+                let render = |focus: &mut Focus, textures: &mut crate::test_textures::FrameTextures,
+                              defaults: DefaultRouteDetails<&str>, wire: &EthernetReadback,
+                              key: &'static str, value: &str| {
+                    let id = info_id(key);
+                    focus.current = Some(id);
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin(ui, None, false);
+                        draw_with_default_routes(ui, focus, pane, pane.x_range(), pane.top(), 1.0,
+                            true, Place::Page, &wifi, Some(v6), Some(wire), None, None, Some(defaults), false);
+                    });
+                    textures.finish(&mut output);
+                    let row = focus.focused().expect("real readout row").0;
+                    assert_eq!(focus.current, Some(id));
+                    assert!(pane.contains_rect(row), "{key} at {pct}%");
+                    fn value_in_row(shape: &Shape, area: Rect, expected: &str) -> bool {
+                        match shape {
+                            Shape::Text(t) => area.intersects(t.galley.rect.translate(t.pos.to_vec2()))
+                                && t.galley.job.text == expected && !t.galley.elided,
+                            Shape::Vec(children) => children.iter().any(|child| value_in_row(child, area, expected)),
+                            _ => false,
+                        }
+                    }
+                    assert!(output.shapes.iter().any(|shape| shape.clip_rect.intersects(row)
+                        && value_in_row(&shape.shape, row, value)), "{key}: {value}");
+                };
+                for (defaults, selected) in [
+                    ([(Some("wlan-fixture"), false), (Some("wlan-fixture"), false)],
+                        ["192.0.2.1", "fe80::1%wlan-fixture", unknown, unknown]),
+                    ([(Some("eth-fixture"), false), (Some("eth-fixture"), false)],
+                        [unknown, unknown, "198.51.100.1", "fe80::2%eth-fixture"]),
+                    ([(None, true), (None, false)], [unknown, "fe80::1%wlan-fixture", unknown, "fe80::2%eth-fixture"]),
+                    ([(None, false), (None, true)], ["192.0.2.1", unknown, "198.51.100.1", unknown]),
+                    ([(None, false), (None, false)],
+                        ["192.0.2.1", "fe80::1%wlan-fixture", "198.51.100.1", "fe80::2%eth-fixture"]),
+                ] {
+                    for (key, value) in ["gw", "gw6", "wired-gw4", "wired-gw6"].into_iter().zip(selected) {
+                        render(&mut focus, &mut textures, defaults, &empty, key, value);
+                    }
+                    render(&mut focus, &mut textures, defaults, &empty, "wired-dns", not_reported);
+                    render(&mut focus, &mut textures, defaults, &empty, "dns", "192.0.2.53");
+                }
+                for (wire, label) in [(&invalid, unknown), (&mixed, "2001:db8:1::53"), (&ambiguous, unknown)] {
+                    render(&mut focus, &mut textures, [(None, false); 2], wire, "wired-dns", label);
+                }
+                assert_eq!(ethernet_readouts(&disconnected).len(), 1);
+                render(&mut focus, &mut textures, [(None, false); 2], &disconnected, "wired-status", t!("Disconnected"));
+            });
+        }
+    }
+
+    #[test]
     fn w52_m24c_network_dualstack_async_interface_reflow_reveals_current_focus() {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let short_dns = vec!["192.0.2.53".to_owned()];
@@ -2160,7 +2250,7 @@ mod tests {
         assert_eq!(ip4.value, t!("Unknown"));
         assert_eq!(gw4.value, t!("Unknown"));
         let mut wifi_gateway6 = project_ipv6(&new_wifi, new_v6)[1].clone();
-        settle_readout_gateway(&mut wifi_gateway6, new_v6.device, new_defaults);
+        settle_readout_gateway(&mut wifi_gateway6, new_v6.device, new_defaults.map(|interface| (interface, false)));
         assert_eq!(wifi_gateway6.value, "fe80::2%wlan-new");
         assert_eq!(ethernet_readouts(&new_wire)[2].value, t!("Unknown"));
         assert_eq!(ethernet_readouts(&new_wire)[4].value, "2001:db8:1::11/64");
@@ -2863,6 +2953,7 @@ mod tests {
                     ipv6: None,
                     gateway6: None,
                     dns: vec!["198.51.100.53".into()],
+                    dns_report_complete: true,
                     link_rate_kbps: Some(1_000_000),
                     reachability: EthernetReachability::NoInternet,
                 }),

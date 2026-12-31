@@ -901,11 +901,13 @@ pub(crate) fn is_valid_net_device(device: &str) -> bool {
 }
 
 /// An independently observed default for this address family can disprove
-/// a cached gateway's current default ownership. Missing/invalid interface
-/// evidence is not a replacement route, and never assigns link reachability.
-pub(crate) fn default_route_conflicts(owner: Option<&str>, observed: Option<&str>) -> bool {
+/// a cached gateway's current default ownership. A positively verified
+/// absence retires any default gateway for that family, even without an
+/// owner name; missing/invalid evidence does not retire a valid cache.
+pub(crate) fn default_route_conflicts(owner: Option<&str>, observed: (Option<&str>, bool)) -> bool {
+    if observed == (None, true) { return true; }
     owner.filter(|name| is_valid_net_device(name))
-        .zip(observed.filter(|name| is_valid_net_device(name)))
+        .zip(observed.0.filter(|name| is_valid_net_device(name)))
         .is_some_and(|(owner, observed)| owner != observed)
 }
 
@@ -1074,6 +1076,8 @@ pub(crate) struct EthernetRoutes {
     pub(crate) ipv6: Option<(std::net::Ipv6Addr, u8)>,
     pub(crate) gateway6: Option<std::net::Ipv6Addr>,
     pub(crate) dns: Vec<String>,
+    /// True only for a complete, selected same-port resolver observation.
+    pub(crate) dns_report_complete: bool,
     /// Negotiated wired speed in decimal kbit/s; travels with this port's routes.
     pub(crate) link_rate_kbps: Option<u64>,
     /// Same-port, same-generation Internet reachability; travels with this port's routes.
@@ -1126,6 +1130,11 @@ pub(in crate::bigpicture) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetS
             }
             _ => return None,
         };
+        // A malformed family is not proved empty. Do not leak surviving
+        // literals from that family; keep independently valid other-family DNS.
+        let invalid = sample.dns_invalid;
+        let mut dns = sample.detail.dns;
+        dns.retain(|value| !invalid[value.contains(':') as usize]);
         wired.push(EthernetSample {
             device: sample.detail.device,
             device_path: sample.device_path,
@@ -1137,7 +1146,8 @@ pub(in crate::bigpicture) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetS
                 gateway4: sample.detail.gateway,
                 ipv6: sample.ipv6.address,
                 gateway6: sample.ipv6.gateway,
-                dns: sample.detail.dns,
+                dns,
+                dns_report_complete: !invalid.into_iter().any(|bad| bad),
                 link_rate_kbps: None,
                 reachability: EthernetReachability::Unknown,
             },
@@ -1214,7 +1224,14 @@ pub(in crate::bigpicture) fn project_ethernet(
                 if !witness.default6 || witness.ip6.is_none() {
                     scoped.gateway6 = None;
                 }
-                bound_scoped_dns(&mut scoped.dns, [witness.ip4.is_some(), witness.ip6.is_some()]);
+                let configured = [witness.ip4.is_some(), witness.ip6.is_some()];
+                // As on Wi-Fi, an absent/unusable configuration or a
+                // resolver outside the witnessed family cannot prove emptiness.
+                scoped.dns_report_complete &= configured.into_iter().any(|present| present)
+                    && (!configured[0] || ipv4_host_rank(&scoped.ipv4).is_some())
+                    && (!configured[1] || scoped.ipv6.is_some_and(|(_, bits)| bits <= 128))
+                    && scoped.dns.iter().all(|server| configured[server.contains(':') as usize]);
+                bound_scoped_dns(&mut scoped.dns, configured);
                 // Keep the route claim separate from the address/config payload.
                 // A competing default with incomplete IP data still prevents
                 // choosing the wrong port as the sole default.
@@ -1314,6 +1331,47 @@ mod w49_ethernet_projection_tests {
             default6: false,
             connectivity,
         }
+    }
+
+    #[test]
+    fn w53_default_absence_and_wired_dns_are_independent_family_proofs() {
+        assert!(default_route_conflicts(Some("eth-fixture"), (None, true)));
+        assert!(default_route_conflicts(None, (None, true)));
+        assert!(!default_route_conflicts(Some("eth-fixture"), (None, false)));
+        assert!(!default_route_conflicts(Some("eth-fixture"), (Some("invalid%iface"), false)));
+        assert!(default_route_conflicts(Some("eth-fixture"), (Some("wlan-fixture"), false)));
+
+        let empty = WIRED.replace("IP4.DNS[1]:192.0.2.53\n", "")
+            .replace("IP6.DNS[1]:2001:db8::53\n", "");
+        let empty = ethernet_samples(&empty).unwrap();
+        let good = witness(true, [4, 1]);
+        let routes = project_ethernet(empty.clone(), vec![good.clone()]).unwrap().routes.unwrap();
+        assert!(routes.dns.is_empty() && routes.dns_report_complete);
+        let broken4 = format!("{WIRED}IP4.DNS[2]:not-a-resolver\n");
+        let broken6 = format!("{WIRED}IP6.DNS[2]:not-a-resolver\n");
+        let both_bad = format!("{WIRED}IP4.DNS[2]:not-a-resolver\nIP6.DNS[2]:not-a-resolver\n");
+        for (raw, expected) in [(broken4, vec!["2001:db8::53"]), (broken6, vec!["192.0.2.53"]),
+            (both_bad, Vec::<&str>::new())] {
+            let routes = project_ethernet(ethernet_samples(&raw).unwrap(), vec![good.clone()])
+                .unwrap().routes.unwrap();
+            assert_eq!(routes.dns.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+            assert!(!routes.dns_report_complete);
+        }
+        let mut no_v4 = good.clone();
+        no_v4.ip4 = None;
+        let routes = project_ethernet(ethernet_samples(WIRED).unwrap(), vec![no_v4.clone()])
+            .unwrap().routes.unwrap();
+        assert_eq!(routes.dns, ["2001:db8::53"]);
+        assert!(!routes.dns_report_complete, "out-of-scope DNS cannot prove emptiness");
+        no_v4.ip6 = None;
+        let routes = project_ethernet(empty.clone(), vec![no_v4]).unwrap().routes.unwrap();
+        assert!(routes.dns.is_empty() && !routes.dns_report_complete);
+        let other = WIRED.replace("eth-fixture", "usb-fixture")
+            .replace("Devices/5", "Devices/6").replace("ActiveConnection/8", "ActiveConnection/9");
+        let ambiguous = project_ethernet(ethernet_samples(&format!("{WIRED}{other}")).unwrap(),
+            vec![good.clone(), good.clone()]).unwrap();
+        assert!(ambiguous.routes.is_none(), "competing ports cannot supply a resolver list");
+        assert!(project_ethernet(empty, vec![witness(false, [4, 4])]).unwrap().routes.is_none());
     }
 
     #[test]

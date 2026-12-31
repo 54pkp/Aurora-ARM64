@@ -12656,7 +12656,7 @@ fn project_internet_root_wifi(
     };
     let (mut projection, readback) = scoped_default_network(link, unsettled, status.controls.scoped_wifi_readback());
     if !hide_host {
-        projection.settle_default_interfaces(status.controls.default_route_interfaces());
+        projection.settle_default_interfaces(status.controls.default_route_details());
     }
     (projection, readback)
 }
@@ -12849,7 +12849,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         if ui.is_enabled() && !f.app.demo && !f.app.exiting {
-            bp.system.refresh_network_details(ui.ctx());
+            bp.system.refresh_network_details_for_visit(ui.ctx(), bp.settings.network_details.opened_at());
             bp.system.refresh_ethernet_details_for_visit(ui.ctx(), bp.settings.network_details.opened_at());
             bp.system.refresh_default_route_details(ui.ctx());
         }
@@ -12970,7 +12970,7 @@ fn draw_projected_network_details(
         Some(ipv6), ethernet, projected.route_readouts.clone(), projected.no_dns_reported);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn draw_live_network_details_from_cache(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     hide_host: bool, clock: Option<&str>,
@@ -13010,13 +13010,21 @@ mod w41_network_settings_tests {
     fn details_frame_with(
         bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
-        mut draw: impl FnMut(&mut BigPicture, &Ui, Rect),
+        draw: impl FnMut(&mut BigPicture, &Ui, Rect),
     ) -> Vec<String> {
-        live_details_frame_size(bp, ctx, textures, covered, vec2(1080.0, 1770.0))
+        details_frame_with_size(bp, ctx, textures, covered, vec2(1080.0, 1770.0), draw)
     }
 
     fn live_details_frame_size(bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool, size: egui::Vec2) -> Vec<String> {
+        details_frame_with_size(bp, ctx, textures, covered, size, |bp, ui, screen| {
+            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
+        })
+    }
+
+    fn details_frame_with_size(bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures, covered: bool, size: egui::Vec2,
+        mut draw: impl FnMut(&mut BigPicture, &Ui, Rect)) -> Vec<String> {
         fn collect(shape: &egui::Shape, text: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(item) => text.push(item.galley.job.text.clone()),
@@ -13056,7 +13064,6 @@ mod w41_network_settings_tests {
         })
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn live_details_frame(
         bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
@@ -13154,7 +13161,7 @@ mod w41_network_settings_tests {
             crate::builtin::with_language(language, || for pct in [100_u8, 150] {
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                settings_paint::publish_native_text_scale(&ctx, pct);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -13211,6 +13218,69 @@ mod w41_network_settings_tests {
                 assert!(paint(&mut bp,retry).contains("198.51.100.8/24"));
                 assert!(close_network_details(&mut bp));
                 assert!(matches!(bp.settings.network_transition_focus,Some((id,_)) if id == network_details::entry_id()));
+            });
+        }
+    }
+
+    #[test]
+    fn w53_network_details_visit_refresh_paints_only_post_open_samples() {
+        use crate::bigpicture::system::SystemMonitor;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings, 1.0);
+                bp.settings.section = INTERNET;
+                let mut monitor = SystemMonitor::offline_test_monitor();
+                let mut old = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+                old.network.detail.ip4_address = "192.0.2.79/24".into();
+                old.network.detail.dns = vec!["192.0.2.53".into()];
+                let started = Instant::now() - Duration::from_millis(5);
+                monitor.seed_offline_network_details(Wifi::Connected, Some(old.clone()), None, started, 1);
+                monitor.refresh_network_details(&ctx); // real root refresh, warm cache
+                assert_eq!(monitor.queued_network_reads(), (false, false, false));
+                assert!(enter_network_details(&mut bp));
+                let opened = bp.settings.network_details.opened_at().unwrap();
+                monitor.refresh_network_details_for_visit(&ctx, Some(opened));
+                assert_eq!(monitor.queued_network_reads(), (false, true, false));
+                let (active, queued, _) = monitor.offline_wifi_refresh_at(&ctx, Some(opened), opened, true);
+                assert!(active && !queued);
+                bp.sys_status = monitor.offline_cached_at(opened);
+                let waiting = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
+                assert!(!waiting.contains("192.0.2.79") && !waiting.contains("192.0.2.53"));
+                assert!(waiting.contains(t!("Unknown")));
+                let sampled = Instant::now().max(opened + Duration::from_nanos(1));
+                monitor.complete_queued_offline_wifi_details(sampled, sampled, Some(old.clone()));
+                bp.sys_status = monitor.offline_cached_at(sampled);
+                let visible = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
+                assert!(visible.contains("192.0.2.79/24") && visible.contains("192.0.2.53"));
+                assert!(close_network_details(&mut bp));
+                assert!(enter_network_details(&mut bp));
+                let reopened = bp.settings.network_details.opened_at().unwrap();
+                assert!(reopened >= sampled);
+                // Fresh receipt in root cache, but stale for the second visit.
+                monitor.refresh_network_details_for_visit(&ctx, Some(reopened));
+                assert_eq!(monitor.queued_network_reads(), (false, true, false));
+                let (active, queued, _) = monitor.offline_wifi_refresh_at(&ctx, Some(reopened), reopened, true);
+                assert!(active && !queued);
+                let (active, queued, _) = monitor.offline_wifi_refresh_at(&ctx, Some(reopened), reopened, false);
+                assert!(active && !queued);
+                bp.sys_status = monitor.offline_cached_at(reopened);
+                let pending = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
+                assert!(!pending.contains("192.0.2.79") && !pending.contains("192.0.2.53"));
+                let failed = reopened + Duration::from_millis(1);
+                monitor.complete_queued_offline_wifi_details(failed, failed, None);
+                bp.sys_status = monitor.offline_cached_at(failed);
+                let no_receipt = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
+                assert!(!no_receipt.contains("192.0.2.79") && !no_receipt.contains("192.0.2.53"));
+                assert!(no_receipt.contains(t!("Unknown")));
+                assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), failed + Duration::from_secs(1), false),
+                    (false, false, Duration::from_secs(3)));
+                assert!(close_network_details(&mut bp));
             });
         }
     }
