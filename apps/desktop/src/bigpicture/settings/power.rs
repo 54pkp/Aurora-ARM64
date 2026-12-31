@@ -1724,7 +1724,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         });
     }
     // These rows are policy values, not completion receipts from the hardware.
-    let sp = prefs.sleep.unwrap_or(bp.settings.power_sleep_policy).sanitized();
+    let confirmed_sleep = prefs.sleep.map(|policy| policy.sanitized());
+    let sp = confirmed_sleep.unwrap_or_else(|| bp.settings.power_sleep_policy.sanitized());
     let settings = [
         (IdlePowerSource::Ac, IdleTimer::Sleep, "power-ac-sleep",
             t!("Auto-sleep on AC"), t!("Automatically sleep after inactivity while plugged in.")),
@@ -1744,6 +1745,10 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let idle_writable = idle_review_live && !io_busy && !idle_browse_only;
     for (source, timer, key, label, help) in settings {
         let mins = timer.mins(source, sp);
+        let note = match timer {
+            IdleTimer::Dim => idle_dim_deadline_note(confirmed_sleep, source, i18n::language()).unwrap_or(help),
+            IdleTimer::Sleep => help,
+        };
         let row = Id::unique(("bp-set-row", POWER, key));
         let keep_review = idle_review_live && idle_browse_only
             && bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)|
@@ -1754,7 +1759,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             // pass's callback when a read fails on a later pass.
             bp.settings.listed_dropdown.retire_row(POWER, row);
             out.push(choice(key, label,
-                if sleep_known { help } else { t!("Sleep preference could not be read") },
+                if sleep_known { note } else { t!("Sleep preference could not be read") },
                 if sleep_known { format_idle_timeout_mins(mins) } else { t!("Unknown").into() },
                 true, true, step_act(|_, _, _, _| {})));
             continue;
@@ -1762,7 +1767,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(choice(
             key,
             label,
-            help,
+            note,
             format_idle_timeout_mins(mins),
             mins == 0,
             mins >= POWER_SLEEP_PRESETS_MINS[POWER_SLEEP_PRESETS_MINS.len() - 1],
@@ -2125,6 +2130,40 @@ impl IdleTimer {
     }
 }
 
+// This describes the saved schedule, not a hardware completion receipt.
+// The runtime evaluates sleep before dimming when both deadlines are due.
+fn idle_dim_deadline_note(
+    confirmed: Option<PowerSleepPolicy>,
+    source: IdlePowerSource,
+    lang: i18n::Lang,
+) -> Option<&'static str> {
+    let (dim, sleep) = source.timers(confirmed?);
+    if dim == 0 || sleep == 0 || sleep > dim {
+        return None;
+    }
+
+    // The scoped Chinese fallback stays here until these keys are integrated
+    // into the shared locale table. Other languages use the usual fallback.
+    let (note, english, chinese) = if sleep == dim {
+        (
+            t!("Same deadline. Sleep skips dimming.", @lang lang),
+            "Same deadline. Sleep skips dimming.",
+            "同时到期，睡眠优先，不调暗。",
+        )
+    } else {
+        (
+            t!("Sleep due sooner. Dimming skipped.", @lang lang),
+            "Sleep due sooner. Dimming skipped.",
+            "睡眠计时先到，本轮不调暗。",
+        )
+    };
+    Some(if lang == i18n::Lang::SimplifiedChinese && note == english {
+        chinese
+    } else {
+        note
+    })
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 type IdleLockReadback = Result<native_power::IdleLockScope, native_power::Failure>;
 
@@ -2467,6 +2506,9 @@ mod a04_idle_preference_tests {
                     let mut drive = |bp: &mut BigPicture, ms, open, mut presses: Vec<(Press, bool)>, events| {
                         ctx.data_mut(|d| d.insert_temp(Id::unique("w53-charge-follow-test-clock"), at(ms)));
                         let mut effect = false;
+                        let initial = ms == 20;
+                        let lost_read = ms == 3_020 && matches!(case, "read-error" | "no-receipt");
+                        let mut dim_rows = [None, None];
                         let mut output = ctx.run_ui(egui::RawInput {
                             screen_rect: Some(screen), time: Some(secs(ms)), events, focused: true, ..Default::default()
                         }, |ui| {
@@ -2476,6 +2518,15 @@ mod a04_idle_preference_tests {
                                 s: scale, view: screen, pad: 24.0, now: secs(ms), x: false, y: false,
                                 lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
                             let mut rows = power_rows(bp, &mut f, &ctx);
+                            if initial || lost_read {
+                                dim_rows = ["power-ac-dim", "power-battery-dim"].map(|timer_key| {
+                                    rows.iter().find_map(|row| match row {
+                                        Row::Choice { key, note, value, .. } if key == timer_key =>
+                                            Some((note.clone(), value.clone())),
+                                        _ => None,
+                                    })
+                                });
+                            }
                             let i = rows.iter().position(|r| matches!(r, Row::Choice { key: actual, .. } if *actual == key))
                                 .expect("real idle row");
                             let Row::Choice { label, value, step, .. } = rows.remove(i) else { unreachable!() };
@@ -2491,6 +2542,18 @@ mod a04_idle_preference_tests {
                             assert!(actions.is_empty());
                         });
                         textures.finish(&mut output);
+                        if initial {
+                            assert_eq!(dim_rows, [
+                                Some((idle_dim_deadline_note(Some(before), IdlePowerSource::Ac, lang)
+                                    .expect("AC sleep precedes dimming").into(), format_idle_timeout_mins(15))),
+                                Some((t!("Dim display brightness after inactivity while on battery.").into(),
+                                    format_idle_timeout_mins(5))),
+                            ]);
+                        } else if lost_read {
+                            assert_eq!(dim_rows, std::array::from_fn(|_| {
+                                Some((t!("Sleep preference could not be read").into(), t!("Unknown").into()))
+                            }), "both lanes must discard old deadline evidence");
+                        }
                         effect
                     };
                     let pending = || ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key()))
@@ -4017,6 +4080,104 @@ mod w16_charge_pref_tests{
                 }
                 assert_eq!(idle_minute_change(presets, &shown, Pick(shown.len())), None);
                 assert_eq!(idle_minute_change(presets, &shown, Step(-1)), Some(Step(-1)));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_power_dim_deadline_note_is_per_confirmed_source_and_never_overrides_zero() {
+        use IdlePowerSource::{Ac, Battery};
+        use i18n::Lang::{English, SimplifiedChinese};
+
+        let confirmed = PowerSleepPolicy {
+            ac_dim_mins: 10, ac_sleep_mins: 5,
+            battery_dim_mins: 5, battery_sleep_mins: 10,
+            ..Default::default()
+        };
+        for (lang, earlier, tied) in [
+            (English, "Sleep due sooner. Dimming skipped.", "Same deadline. Sleep skips dimming."),
+            (SimplifiedChinese, "睡眠计时先到，本轮不调暗。", "同时到期，睡眠优先，不调暗。"),
+        ] {
+            assert_eq!(idle_dim_deadline_note(Some(confirmed), Ac, lang), Some(earlier));
+            assert_eq!(idle_dim_deadline_note(Some(confirmed), Battery, lang), None);
+            let tied_battery = PowerSleepPolicy { battery_sleep_mins: 5, ..confirmed };
+            assert_eq!(idle_dim_deadline_note(Some(tied_battery), Ac, lang), Some(earlier));
+            assert_eq!(idle_dim_deadline_note(Some(tied_battery), Battery, lang), Some(tied));
+            for p in [
+                PowerSleepPolicy { ac_dim_mins: 0, ..confirmed },
+                PowerSleepPolicy { ac_sleep_mins: 0, ..confirmed },
+                PowerSleepPolicy { ac_sleep_mins: 15, ..confirmed },
+            ] {
+                assert_eq!(idle_dim_deadline_note(Some(p), Ac, lang), None);
+            }
+            assert_eq!(idle_dim_deadline_note(None, Ac, lang), None);
+            assert_eq!(idle_dim_deadline_note(None, Battery, lang), None);
+        }
+    }
+
+    #[test]
+    fn w53_power_dim_deadline_note_fits_native_choice_at_large_text_scale() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 490.0));
+
+        for scale in [1.0, 1.5] {
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                let mut checks = Vec::new();
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                    |ui| {
+                        checks.clear();
+                        let p = ui.painter();
+                        let (title_rows, note_rows) = dropdowns::choice_text_row_limits(
+                            POWER, "power-ac-dim", true, false, false,
+                        );
+                        for sleep in [5, 10] {
+                            let policy = PowerSleepPolicy {
+                                ac_dim_mins: 10, ac_sleep_mins: sleep, ..Default::default()
+                            };
+                            let note = idle_dim_deadline_note(Some(policy), IdlePowerSource::Ac, lang)
+                                .unwrap_or_default();
+                            let label = t!("Dim screen on AC", @lang lang);
+                            for width in [440.0, 690.0] {
+                                let plan = dropdowns::settings_dropdown_layout(width, scale,
+                                    dropdowns::settings_dropdown_preferred_width("power-ac-dim", 0.0, scale));
+                                let cols = plan.columns;
+                                let room = cols.label_right - cols.label_left;
+                                let title = layout_wrapped(p, label, w::font(16.0 * scale),
+                                    Color32::WHITE, room, title_rows);
+                                let subtitle = layout_wrapped(p, note, w::font(12.0 * scale),
+                                    Color32::WHITE, room, note_rows);
+                                let gap = dropdowns::settings_dropdown_note_gap(false, scale);
+                                let h = steam_field_height(title.size().y, subtitle.size().y, true, scale);
+                                let row = Rect::from_min_size(pos2(48.0, 88.0), vec2(width, h));
+                                let face = dropdowns::settings_dropdown_box(row, plan.paint_scale, cols);
+                                let top = pos2(row.left() + cols.label_left,
+                                    row.center().y - (title.size().y + gap + subtitle.size().y) * 0.5);
+                                let note_pos = top + vec2(0.0, title.size().y + gap);
+                                checks.push((
+                                    width,
+                                    !note.is_empty() && !subtitle.elided && subtitle.job.text == note,
+                                    top.x + title.size().x.max(subtitle.size().x) <= face.left() - 1.0,
+                                    top.y >= row.top() && note_pos.y + subtitle.size().y <= row.bottom(),
+                                    row.contains_rect(face),
+                                ));
+                                p.galley(top, title, Color32::WHITE);
+                                p.galley(note_pos, subtitle, Color32::WHITE);
+                                dropdowns::paint_settings_dropdown_box(p, face, "10", false, plan.paint_scale);
+                            }
+                        }
+                    },
+                );
+                textures.finish(&mut output);
+                assert_eq!(checks.len(), 4);
+                for (width, complete, separate, inside, selector) in checks {
+                    let case = format!("{lang:?}, scale {scale}, width {width}");
+                    assert!(complete, "deadline explanation clipped: {case}");
+                    assert!(separate, "deadline explanation overlaps selector: {case}");
+                    assert!(inside && selector, "row geometry escaped its bounds: {case}");
+                }
             }
         }
     }
