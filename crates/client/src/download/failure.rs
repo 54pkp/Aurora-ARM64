@@ -50,6 +50,12 @@ impl From<Failure> for crate::DownloadFinishError {
 }
 
 impl Failure {
+    /// Merge the actor's exact-worker cancellation receipt with the terminal result.
+    /// A fully successful publish is never rewritten by a racing UI command.
+    pub(crate) fn finish_worker<T>(result: Result<T, Self>, accepted: bool) -> Result<T, crate::DownloadFinishError> {
+        result.map_err(|failure| if accepted { crate::DownloadFinishError::Cancelled } else { failure.into() })
+    }
+
     #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
     pub(crate) fn storage_message(message: String) -> Self {
         Self {
@@ -735,4 +741,20 @@ mod classification_tests {
             assert!(!failure.message.contains(&addr.to_string()));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m30zb_cancel_race_normalizes_worker_error_to_cancelled() {
+    use crate::DownloadFinishError::{Cancelled, Failed};
+    for kind in [FailureKind::Network, FailureKind::Storage, FailureKind::ProxyAuth,
+        FailureKind::CdnAuth, FailureKind::Other, FailureKind::Cancelled] {
+        for accepted in [false, true] {
+            let mut failure = Failure::from("worker error");
+            failure.kind = kind;
+            let expected = if accepted || kind == FailureKind::Cancelled { Cancelled } else { Failed("worker error".into()) };
+            assert_eq!(Failure::finish_worker::<()>(Err(failure), accepted), Err(expected));
+        }
+    }
+    assert_eq!(Failure::finish_worker(Ok(42), true), Ok(42));
 }

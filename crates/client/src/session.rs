@@ -1671,6 +1671,83 @@ fn unambiguous_workshop_library(
     libraries.all(|library| library == first).then_some(first)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn admit_native_worker_resume(link: Link, auto_paused: &mut bool, held: &mut crate::download::held::Queue, app: AppId,
+    check: impl FnOnce() -> Result<(), local::odin_storage::StorageError>,
+) -> bool {
+    if link != Link::Online {
+        // An offline Resume is a deferred intent, never a manual Pause.
+        *auto_paused = true;
+        return false;
+    }
+    held.paused = check().err().map(|error| (app, error));
+    let storage_blocked = held.paused.is_some();
+    held.manual_control(app, storage_blocked);
+    !storage_blocked
+}
+
+fn cloud_capable(app: Option<&OwnedApp>) -> bool {
+    crate::cloud::ownership::supports_cloud(app.and_then(|a| a.cloud.as_ref()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloudExitWork { None, Hold, Observe }
+
+fn automatic_cloud_launch(app: &OwnedApp, skip: bool, aurora_sync: bool) -> bool {
+    !skip && aurora_sync && cloud_capable(Some(app))
+}
+
+impl CloudExitWork {
+    fn for_exit(app: Option<&OwnedApp>, observed: bool, permit: bool) -> Self {
+        if !observed && app.is_some_and(|a| !cloud_capable(Some(a))) { return Self::None; }
+        // Missing catalogue is not proof of no cloud. Preserve the existing
+        // hold on an earlier pending run when metadata is temporarily absent.
+        if permit { Self::Observe } else { Self::Hold }
+    }
+    fn preserve(self, hold: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        if self == Self::Hold { hold() } else { Ok(()) }
+    }
+    fn observation<T>(self, dir: Option<T>) -> Option<T> {
+        dir.filter(|_| self == Self::Observe)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_incomplete_ufs_launch_exit_has_no_permit_hold_or_paused_report() {
+    let inbox = CloudInbox::default();
+    let mut policy = inbox.login(7);
+    let revision = inbox.issue(Some(7), true, &[]);
+    assert!(policy.apply(revision, true, vec![]));
+    let app = |max_files| OwnedApp { app_id: 42, cloud: Some(model::CloudConfig {
+        quota: 0, max_files, save_files: vec![], ..Default::default()
+    }), ..Default::default() };
+    for (files, expected) in [(0, CloudExitWork::None), (1, CloudExitWork::Observe)] {
+        let app = app(files);
+        let automatic = automatic_cloud_launch(&app, false, true);
+        let permit = automatic.then(|| policy.preflight(42)).flatten();
+        assert_eq!(permit.is_some(), files != 0);
+        policy.started_with(42, permit);
+        // The two actor arms are the only paths to hold_cloud_pending and
+        // remember_unconfirmed/PAUSED; an incomplete UFS enters neither.
+        let work = CloudExitWork::for_exit(Some(&app), false, policy.finished(42));
+        assert_eq!(work, expected);
+        let root = tempfile::tempdir().unwrap();
+        let mut paused_reports = 0;
+        work.preserve(|| std::fs::write(root.path().join("fixture.hold"), b"fixture")).unwrap();
+        if let Some(dir) = work.observation(Some(root.path())) {
+            // Fake an unavailable snapshot in the real exit decision's observation arm.
+            std::fs::write(dir.join("cloud-pending.json"), b"[]").unwrap();
+            paused_reports += 1;
+        }
+        assert!(!root.path().join("fixture.hold").exists());
+        assert_eq!(root.path().join("cloud-pending.json").exists(), files != 0);
+        assert_eq!(paused_reports, if files == 0 { 0 } else { 1 });
+    }
+    assert_eq!(CloudExitWork::for_exit(Some(&app(1)), false, false), CloudExitWork::Hold);
+    assert_eq!(CloudExitWork::for_exit(None, false, false), CloudExitWork::Hold);
+}
+
 async fn finish_workshop_unsubscribe(
     result: Result<(), String>,
     app_id: AppId,
@@ -1710,10 +1787,14 @@ async fn finish_workshop_unsubscribe(
 async fn workshop_commands_and_replies_plain_unsubscribe_preserves_local_after_success() {
     use crate::workshop::{
         LocalDeleteConfirmation::KeepLocalFiles,
-        workshop_preserve_fixture::{APP, Fixture, KEEP},
+        workshop_preserve_fixture::{APP, Fixture, KEEP, OWNER},
     };
 
     let fixture = Fixture::new();
+    let attempts = crate::workshop::ItemAttempts::default();
+    let key = (OWNER, 9, APP, KEEP);
+    let old = attempts.replace(key, true).unwrap();
+    attempts.retire(key); // admission, before delayed server receipt
     let receipt = finish_workshop_unsubscribe(
         Ok(()),
         APP,
@@ -1730,6 +1811,8 @@ async fn workshop_commands_and_replies_plain_unsubscribe_preserves_local_after_s
             result: Ok(())
         }
     ));
+    assert!(!old.live());
+    old.emit(|| panic!("retired automatic sync receipt"));
     fixture.assert_kept();
 }
 
@@ -2111,6 +2194,24 @@ mod w44_held_entry_tests {
             assert_eq!(f.pending.len(), 1);
             assert!(f.manual.is_empty());
             assert!(!f.retry(ticket, generation));
+        }
+    }
+
+    #[test]
+    fn m30zb_offline_resume_preserves_reconnect_worker_and_auto_pause() {
+        for link in [Link::Offline, Link::Reconnecting { attempt: 1, retry_in: 3 }] {
+            let mut f = Fixture::new();
+            let worker = f.dispatch();
+            f.held.disconnected(true);
+            let mut auto_paused = false;
+            assert!(!admit_native_worker_resume(link, &mut auto_paused, &mut f.held, 17,
+                || panic!("offline resume must not probe storage")));
+            assert!(auto_paused && !f.held.manually_paused(17));
+            f.held.recovered();
+            let generation = f.held.reconnect_generation().unwrap();
+            f.fail();
+            let key = f.held.rows[0].reconnect_ticket_for_job(worker).unwrap();
+            assert!(f.retry(key, generation));
         }
     }
 
@@ -8076,6 +8177,8 @@ struct Online {
     frozen_dlc_seen: HashSet<(u64, u64)>,
     frozen_dlc_active: Option<ActiveFrozenDlc>,
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    accepted_cancel: Option<std::sync::Weak<depot::Progress>>,
     throttle: crate::download::WorkerThrottle,
     download_games: HashSet<AppId>,
     manual_requests: HashSet<AppId>,
@@ -8117,6 +8220,7 @@ struct Online {
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
     // A reconnect can retain the login and app while replacing the connection.
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
+    workshop_attempts: crate::workshop::ItemAttempts,
     workshop_subscribed_reads: workshop_search::SubscribedReads,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     workshop_since: u64,
@@ -10811,6 +10915,8 @@ async fn online(
         frozen_dlc_active: None,
         active_req: None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        accepted_cancel: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         active_copy: None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         verify_copies: HashMap::new(),
@@ -10840,6 +10946,7 @@ async fn online(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
+        workshop_attempts: Default::default(),
         workshop_subscribed_reads: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         workshop_since: download_login,
@@ -11143,7 +11250,7 @@ async fn online(
             // An invalid launch cannot change any local saves. Preserve
             // earlier pending work until this request passes validation.
             if let Some(_guard) = local_only_guard {
-                if !held_pause && st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                if !held_pause && cloud_capable(st.apps.get(&app_id)) && offline::hold_cloud_pending(st.me, app_id).is_err() {
                     st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Could not pause an earlier Steam Cloud upload.".into(), sink);
                     continue;
                 }
@@ -12523,7 +12630,7 @@ async fn online(
                         ticket.finish();
                         reject("This held choice is no longer current."); continue;
                     }
-                    if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some())
+                    if cloud_capable(st.apps.get(&app_id))
                         && offline::hold_cloud_pending(st.me, app_id).is_err() {
                         ticket.finish();
                         reject("Could not pause an earlier Steam Cloud upload."); continue;
@@ -14065,8 +14172,10 @@ async fn online(
                 }
                 Some(Command::ResumeDownload { app_id }) => {
                     if st.active.as_ref().is_some_and(|(id, _)| *id == app_id) {
-                        let playing = st.download_gameplay();
-                        st.throttle.manual(true, playing);
+                        if st.link == Link::Online {
+                            let playing = st.download_gameplay();
+                            st.throttle.manual(true, playing);
+                        }
                         st.resume_download(app_id, sink);
                     }
                 }
@@ -14741,7 +14850,12 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { st.active_copy = None; }
                 st.auto_paused = false;
-                sink(Event::DownloadFinished { app_id, result: result.map_err(crate::DownloadFinishError::from) });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let accepted = st.accepted_cancel.take().and_then(|w| w.upgrade())
+                    .zip(_worker.as_ref()).is_some_and(|(accepted, worker)| std::sync::Arc::ptr_eq(&accepted, worker));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let accepted = false;
+                sink(Event::DownloadFinished { app_id, result: crate::download::Failure::finish_worker(result, accepted) });
                 st.pump(sink, &dl_tx);
                 st.flush_cloud(sink);
                 st.save_downloads(sink);
@@ -15393,7 +15507,8 @@ async fn online(
                 }
                 let upload_allowed = st.auto_cloud.finished(app_id);
                 let cloud_run = st.cloud_runs.remove(&app_id);
-                if !upload_allowed && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                let exit_work = CloudExitWork::for_exit(st.apps.get(&app_id), cloud_run.is_some(), upload_allowed);
+                if exit_work.preserve(|| offline::hold_cloud_pending(st.me, app_id)).is_err() {
                     sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15465,7 +15580,7 @@ async fn online(
                 } else { false };
                 // Like Steam: send changed saves up after the game closes,
                 // or remember to once back online.
-                if let Some(dir) = st.launched_dirs.remove(&app_id).or(host_cloud_dir).filter(|_| upload_allowed) {
+                if let Some(dir) = exit_work.observation(st.launched_dirs.remove(&app_id).or(host_cloud_dir)) {
                     use crate::cloud::ownership::PAUSED;
                     // Finish the observation while this login still owns the run.
                     // A later retry must never adopt whatever bytes it first sees.
@@ -15556,6 +15671,7 @@ async fn online(
                         hb.tick().await;
                         chat_window = crate::chat_delivery::Window::new();
                         status_posts.retire();
+                        achievement_reads.retire();
                         group_requests.retire();
                         community_floor = community_order();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -16741,9 +16857,9 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((id, progress)) = &self.active
             && *id == app_id && self.active_req.as_ref().is_some_and(|req| req.app_id == app_id)
-            && !crate::odin_install_finish::cancel_transfer(progress)
         {
-            return;
+            if !crate::odin_install_finish::cancel_transfer(progress) { return; }
+            self.accepted_cancel = Some(std::sync::Arc::downgrade(progress));
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(req) = self.active_req.iter().chain(self.queue.iter()).find(|r| r.app_id == app_id) {
@@ -16782,22 +16898,13 @@ impl Online {
             if self.active.as_ref().is_some_and(|(id, p)| *id == app_id && crate::odin_install_finish::publishing(p)) {
                 return;
             }
-            self.held.manual_control(app_id, true);
-            if self.link != Link::Online {
-                // Keep the worker paused until reconnection, unless a later
-                // user pause supersedes this resume request.
-                self.auto_paused = true;
+            if !admit_native_worker_resume(self.link, &mut self.auto_paused, &mut self.held, app_id, || {
+                req.target.as_ref().ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                    .and_then(|target| target.check(app_id))
+            }) {
                 self.save_downloads(_sink);
                 return;
             }
-            let result = req.target.as_ref().ok_or(local::odin_storage::StorageError::ConfirmationRequired)
-                .and_then(|t| t.check(app_id));
-            self.held.paused = result.err().map(|e| (app_id, e));
-            if self.held.paused.is_some() {
-                self.save_downloads(_sink);
-                return;
-            }
-            self.held.manual_control(app_id, false);
         }
         self.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
         self.save_downloads(_sink);
@@ -17631,6 +17738,7 @@ impl Online {
         &self, app_id: AppId, file_id: u64, policy: crate::workshop::LocalDeleteConfirmation, sink: &Sink,
     ) {
         let source = std::sync::Arc::downgrade(&self.workshop_events);
+        self.workshop_attempts.retire((self.me, self.launch_epoch, app_id, file_id));
         let (conn, sink, root) = (self.conn.clone(), sink.clone(), self.steam_root.clone());
         tokio::spawn(async move {
             let r: Result<CPublishedFileUnsubscribeResponse, _> = conn
@@ -17798,17 +17906,23 @@ impl Online {
             connection: self.conn.clone(), owner: self.me, epoch: self.launch_epoch,
             cell: self.download_cell.unwrap_or(self.cell_id), steam_root: self.steam_root.clone(),
             options: self.workshop_options(), source: std::sync::Arc::downgrade(&self.workshop_events),
+            item_attempt: None,
         }
     }
 
     fn workshop_subscribe(&self, app_id: AppId, file_id: u64,
         parent: Option<crate::WorkshopMutationTicket>, sink: &Sink)
     {
-        let worker = self.workshop_sync_worker();
+        let mut worker = self.workshop_sync_worker();
+        // Admission is synchronous with actor order, before copy scan / transport.
+        // Legacy item/manual sync keeps its prior behavior; a matching new write
+        // still supersedes the preceding native auto-sync.
+        worker.item_attempt = self.workshop_attempts.replace(
+            (self.me, self.launch_epoch, app_id, file_id), parent.is_some());
         let (conn, sink) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
             let auto = worker.automatic_ticket(app_id, parent).await;
-            if worker.source.strong_count() == 0 { return; }
+            if worker.source.strong_count() == 0 || !worker.item_live() { return; }
             let r: Result<CPublishedFileSubscribeResponse, _> = conn
                 .call(
                     "PublishedFile.Subscribe#1",
@@ -18742,12 +18856,12 @@ impl Online {
         let probe = None;
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cloud_reviews.remove(&app_id);
-        let automatic = !args.skip_cloud_upload && mode.uses_aurora_sync() && app.cloud.is_some();
+        let automatic = automatic_cloud_launch(app, args.skip_cloud_upload, mode.uses_aurora_sync());
         let Ok(_cloud_guard) = cloud_lock(self.me, app_id).try_lock_owned() else {
             sink(Event::Error("Steam Cloud is already syncing this game.".into()));
             return Ok(());
         };
-        if app.cloud.is_some() && (!automatic || !self.auto_cloud.enabled(app_id)) && offline::hold_cloud_pending(self.me, app_id).is_err() {
+        if cloud_capable(Some(app)) && (!automatic || !self.auto_cloud.enabled(app_id)) && offline::hold_cloud_pending(self.me, app_id).is_err() {
             sink(Event::Error("Could not pause an earlier Steam Cloud upload.".into()));
             return Ok(());
         }
@@ -20331,6 +20445,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
         self.workshop_subscribed_reads.retire();
+        self.workshop_attempts.retire_all();
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.profile_read = None;
         self.startup_movie_read = None;
@@ -20401,6 +20516,7 @@ impl Online {
     /// Signed in again on a new connection: same session for the UI.
     fn reconnected(&mut self, conn: Connection, info: Logon, sink: &Sink) {
         tracing::info!("reconnected to Steam");
+        self.workshop_attempts.retire_all();
         self.inspection_epoch.retire();
         self.retire_nickname();
         self.conn = conn;
@@ -20454,6 +20570,13 @@ impl Online {
         self.wishlist_category_notifications.retire_transport();
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // LoggedIn/LaunchEpoch retire the old frame. Keep the pre-Online
+            // publication for ReconnectSweep AND seed the new catalog-pending frame.
+            self.publish_held(sink);
+            sink(Event::DownloadQueue(self.queue.iter().map(|req| req.app_id).collect()));
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(ticket) = self.stop_reviews.rebind(self.me, self.launch_epoch, &self.stop_flags) {
             if self.stop_routes.get(&ticket.app_id)

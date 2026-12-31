@@ -302,19 +302,87 @@ impl SyncTicket {
     }
 }
 
+type ItemScope = (SteamId, u64, AppId, u64);
+use depot::install::PublicationLease;
+
+/// Only the session actor admits a write. A new subscribe gets a fresh grant;
+/// unsubscribe retires the preceding grant without touching local content.
+#[derive(Default)]
+pub(crate) struct ItemAttempts {
+    lanes: std::sync::Mutex<BTreeMap<ItemScope, std::sync::Weak<ItemLane>>>,
+}
+
+#[derive(Default)]
+struct ItemLane {
+    current: std::sync::Mutex<Option<PublicationLease>>,
+    // Distinct generations must not concurrently write the same staging files.
+    writer: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ItemAttempt { grant: PublicationLease, lane: Arc<ItemLane> }
+
+impl ItemAttempt {
+    pub(crate) fn live(&self) -> bool { self.grant.while_current(|| ()).is_some() }
+    pub(crate) fn emit(&self, emit: impl FnOnce()) { let _ = self.grant.while_current(emit); }
+    pub(crate) async fn writer(&self) -> tokio::sync::OwnedMutexGuard<()> { self.lane.writer.clone().lock_owned().await }
+}
+
+impl ItemAttempts {
+    pub(crate) fn retire(&self, key: ItemScope) { let _ = self.replace(key, false); }
+
+    pub(crate) fn replace(&self, key: ItemScope, issue: bool) -> Option<ItemAttempt> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.retain(|_, lane| lane.strong_count() != 0);
+        let lane = match lanes.get(&key).and_then(|lane| lane.upgrade()) {
+            Some(lane) => lane,
+            None if issue => {
+                let lane = Arc::new(ItemLane::default());
+                lanes.insert(key, Arc::downgrade(&lane));
+                lane
+            }
+            None => return None,
+        };
+        let mut current = lane.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = current.take() { old.retire(); }
+        let grant = issue.then(PublicationLease::issue)?;
+        *current = Some(grant.clone());
+        drop(current);
+        Some(ItemAttempt { grant, lane })
+    }
+
+    pub(crate) fn retire_all(&self) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        for lane in lanes.values().filter_map(|lane| lane.upgrade()) {
+            if let Some(old) = lane.current.lock().unwrap_or_else(|e| e.into_inner()).take() { old.retire(); }
+        }
+        lanes.clear();
+    }
+}
+
+impl Drop for ItemAttempts {
+    fn drop(&mut self) { self.retire_all(); }
+}
+
 pub(crate) struct SyncGate {
     live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>,
     terminal: std::sync::Mutex<Option<SyncBlock>>,
+    publication: Option<PublicationLease>,
     scan: Option<Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>>,
 }
 
 impl SyncGate {
     pub(crate) fn new(live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
-        Self { live, terminal: std::sync::Mutex::new(None), scan: None }
+        Self { live, terminal: std::sync::Mutex::new(None), scan: None, publication: None }
     }
 
     pub(crate) fn with_scan(mut self, scan: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
         self.scan = Some(scan);
+        self
+    }
+
+    pub(crate) fn with_item(mut self, attempt: Option<&ItemAttempt>) -> Self {
+        self.publication = attempt.map(|a| a.grant.clone());
         self
     }
 
@@ -340,7 +408,11 @@ impl SyncGate {
         let mut first = self.terminal.lock().map_err(|_| SyncBlock::Unconfirmed.message().to_owned())?;
         match *first {
             Some(block) => Err(block.message().into()),
-            None => (self.live)().map_err(|block| {
+            None => (self.live)().and_then(|()| {
+                if self.publication.as_ref().is_some_and(|g| g.while_current(|| ()).is_none()) {
+                    Err(SyncBlock::Unconfirmed)
+                } else { Ok(()) }
+            }).map_err(|block| {
                 *first = Some(block);
                 block.message().into()
             }),
@@ -350,6 +422,15 @@ impl SyncGate {
     fn failure(&self) -> Option<SyncBlock> {
         self.terminal.lock().map_or(Some(SyncBlock::Unconfirmed), |result| *result)
     }
+}
+
+// A check followed by a write is insufficient: admission can interleave in
+// that gap. Only short synchronous publication is serialized with retirement.
+fn commit_sync<T>(gate: Option<&SyncGate>, write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    ensure_sync(gate)?;
+    if let Some(grant) = gate.and_then(|g| g.publication.as_ref()) {
+        grant.while_current(write).ok_or_else(|| SyncBlock::Unconfirmed.message().to_owned())?
+    } else { write() }
 }
 
 fn ensure_sync(gate: Option<&SyncGate>) -> Result<(), String> {
@@ -417,6 +498,21 @@ fn w52_workshop_sync_guard_latches_stale_no_write_and_new_retry() {
     assert_eq!(writes.load(Relaxed), 0);
     let retry = SyncGate::new(Arc::new(|| Ok(())));
     assert!(ensure_sync(Some(&retry)).is_ok());
+
+    let attempts = ItemAttempts::default();
+    let scope = (77, 3, 42, 101);
+    let first = attempts.replace(scope, true).unwrap();
+    let gate = SyncGate::new(Arc::new(|| Ok(()))).with_item(Some(&first));
+    for different in [(88, 3, 42, 101), (77, 4, 42, 101), (77, 3, 43, 101), (77, 3, 42, 102)] {
+        attempts.retire(different);
+        assert!(gate.check().is_ok());
+    }
+    attempts.retire(scope);
+    assert!(commit_sync(Some(&gate), || -> Result<(), String> { panic!("stale write") }).is_err());
+    assert_eq!(gate.failure(), Some(SyncBlock::Unconfirmed));
+    let next = attempts.replace(scope, true).unwrap();
+    assert!(!first.live() && next.live());
+    assert!(gate.check().is_err());
 }
 
 const SUBSCRIPTION_PAGE_SIZE: usize = 100;
@@ -1117,6 +1213,9 @@ pub(crate) async fn sync_guarded(
     options: SyncOptions, gate: &SyncGate,
 ) -> SyncResult {
     let result = sync_path(conn, me, app, library, cell_id, items, options, Some(gate)).await;
+    // If supersession raced a depot cancellation or an installer error, it
+    // is an unconfirmed authority, not a transfer failure.
+    if gate.publication.is_some() { let _ = gate.check(); }
     if let Some(reason) = gate.failure() { return Err(reason); }
     result.map_err(|_| SyncBlock::Failed)
 }
@@ -1742,12 +1841,12 @@ where
                 );
                 // Merge only the completed item against the latest private
                 // record; a simultaneous sync must not revert a sibling item.
-                match record_completed_item(
+                match commit_sync(gate, || record_completed_item(
                     &owned,
                     app,
                     id,
                     Installed { size, updated: d.time_updated(), manifest, subscribed_by: me },
-                ) {
+                )) {
                     Ok(()) => report.downloaded.push((id, title)),
                     Err(e) => {
                         tracing::warn!(
@@ -1965,9 +2064,10 @@ async fn install_depot_manifest_guarded(
         uses_proxy = cdn.uses_proxy(),
         "workshop: starting depot manifest install"
     );
-    ensure_sync(gate)?;
-    depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    commit_sync(gate, || {
+        depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())
+    })?;
 
     let mut attempt = 0usize;
     loop {
@@ -1979,7 +2079,12 @@ async fn install_depot_manifest_guarded(
             key: key.clone(),
             old: old_manifest.clone(),
         };
-        match depot::install(cdn.clone(), dir, vec![job], workshop_progress(concurrency, limit_kbps)).await {
+        let progress = workshop_progress(concurrency, limit_kbps);
+        let installed = match gate.and_then(|g| g.publication.clone()) {
+            Some(lease) => depot::install::install_with_lease(cdn.clone(), dir, vec![job], progress, lease).await,
+            None => depot::install(cdn.clone(), dir, vec![job], progress).await,
+        };
+        match installed {
             Ok(_) => break,
             Err(err) => {
                 let diag = err.diagnostic();
@@ -2007,39 +2112,40 @@ async fn install_depot_manifest_guarded(
         }
     }
 
-    ensure_sync(gate)?;
-    if let Some(cur_manifest_path) = ws_root.and_then(|ws| workshop_manifest_cache_path(ws, app, publishedfileid, gid)) {
-        if let Err(err) = manifest.write_atomic(&cur_manifest_path) {
-            tracing::warn!(
+    commit_sync(gate, || {
+        if let Some(cur_manifest_path) = ws_root.and_then(|ws| workshop_manifest_cache_path(ws, app, publishedfileid, gid)) {
+            if let Err(err) = manifest.write_atomic(&cur_manifest_path) {
+                tracing::warn!(
+                    app_id = app,
+                    publishedfileid,
+                    manifest_gid = gid,
+                    error_class = err.classify().code(),
+                    "workshop: failed to persist verified manifest cache after commit"
+                );
+            } else if let Some(prev_path) = prev_manifest_path
+                && prev_path != cur_manifest_path
+                && let Ok(meta) = std::fs::symlink_metadata(&prev_path)
+                && meta.is_file()
+                && plain_record_part(&meta)
+            {
+                let _ = std::fs::remove_file(&prev_path);
+            }
+        }
+
+        let (removed, failed, truncated) = cleanup_orphan_sirparts(dir);
+        if removed > 0 || failed > 0 || truncated {
+            tracing::debug!(
                 app_id = app,
                 publishedfileid,
                 manifest_gid = gid,
-                error_class = err.classify().code(),
-                "workshop: failed to persist verified manifest cache after commit"
+                orphan_sirparts_removed = removed,
+                orphan_sirparts_failed = failed,
+                scan_truncated = truncated,
+                "workshop: cleaned up post-commit staging files"
             );
-        } else if let Some(prev_path) = prev_manifest_path
-            && prev_path != cur_manifest_path
-            && let Ok(meta) = std::fs::symlink_metadata(&prev_path)
-            && meta.is_file()
-            && plain_record_part(&meta)
-        {
-            let _ = std::fs::remove_file(&prev_path);
         }
-    }
-
-    ensure_sync(gate)?;
-    let (removed, failed, truncated) = cleanup_orphan_sirparts(dir);
-    if removed > 0 || failed > 0 || truncated {
-        tracing::debug!(
-            app_id = app,
-            publishedfileid,
-            manifest_gid = gid,
-            orphan_sirparts_removed = removed,
-            orphan_sirparts_failed = failed,
-            scan_truncated = truncated,
-            "workshop: cleaned up post-commit staging files"
-        );
-    }
+        Ok(())
+    })?;
     Ok(size)
 }
 
@@ -2944,13 +3050,20 @@ async fn legacy_item_with_context(
         }
     })
     .await?;
-    ensure_sync(gate)?;
-    publish_legacy_item_bytes(dir, &name, &bytes, file_sha)
+    publish_legacy_item_bytes_guarded(dir, &name, &bytes, file_sha, gate)
 }
 
 /// The complete-body publication seam; never reached on a failed fetch.
 /// Keep the real checksum and private-write guards in this shared path.
+#[cfg(test)]
 fn publish_legacy_item_bytes(dir: &Path, name: &str, bytes: &[u8], file_sha: &[u8]) -> Result<u64, String> {
+    publish_legacy_item_bytes_guarded(dir, name, bytes, file_sha, None)
+}
+
+fn publish_legacy_item_bytes_guarded(dir: &Path, name: &str, bytes: &[u8], file_sha: &[u8],
+    gate: Option<&SyncGate>,
+) -> Result<u64, String> {
+    ensure_sync(gate)?;
     if !is_safe_filename(name) || bytes.len() > MAX_LEGACY_ITEM_BYTES {
         return Err("invalid Workshop item payload".into());
     }
@@ -2968,7 +3081,28 @@ fn publish_legacy_item_bytes(dir: &Path, name: &str, bytes: &[u8], file_sha: &[u
         return Err("refusing symlink Workshop file".into());
     }
     // Publish a new private inode; do not mutate a pre-existing linked file.
-    crate::store::write_private(&target, bytes).map_err(|e| e.to_string())?;
+    if gate.is_some_and(|g| g.publication.is_some()) {
+        // Stage and flush the potentially large payload outside the actor's
+        // revocation lock. A losing attempt only drops its own private temp.
+        use std::io::Write;
+        crate::store::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        staged.write_all(bytes).and_then(|()| staged.as_file().sync_all()).map_err(|e| e.to_string())?;
+        commit_sync(gate, || {
+            // The private-directory/ancestor witness can change during the flush.
+            crate::store::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+            let parent = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+            if is_symlink_or_reparse(&parent) || !parent.is_dir()
+                || std::fs::symlink_metadata(&target).is_ok_and(|m| is_symlink_or_reparse(&m)) {
+                return Err("refusing changed Workshop destination".into());
+            }
+            staged.persist(&target).map(|_| ()).map_err(|e| e.error.to_string())
+        })?;
+    } else {
+        // Keep legacy/manual publication and all copy/liveness checks unchanged.
+        ensure_sync(gate)?;
+        crate::store::write_private(&target, bytes).map_err(|e| e.to_string())?;
+    }
     Ok(bytes.len() as u64)
 }
 
@@ -3941,6 +4075,66 @@ mod tests {
                 assert_eq!(result.unwrap_err(), SUBSCRIPTION_INCOMPLETE);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn w53_workshop_old_auto_sync_cannot_commit_after_exact_unsubscribe() {
+        use workshop_preserve_fixture::{APP, Fixture, KEEP, OTHER, OWNER};
+        use std::{cell::Cell, future::ready};
+        let fixture = Fixture::new();
+        let attempts = ItemAttempts::default();
+        let key = (OWNER, 3, APP, KEEP);
+        let old = attempts.replace(key, true).unwrap();
+        let sibling = attempts.replace((OWNER, 3, APP, OTHER), true).unwrap();
+        let old_gate = SyncGate::new(Arc::new(|| Ok(()))).with_item(Some(&old));
+        let writes = Cell::new(0);
+        let successes = Cell::new(0);
+        let detail = |batch: Vec<u64>| ready(Ok(CPublishedFileGetDetailsResponse {
+            publishedfiledetails: batch.into_iter().map(|id| PublishedFileDetails {
+                publishedfileid: Some(id), result: Some(1), consumer_appid: Some(APP),
+                hcontent_file: Some(31), time_updated: Some(15), ..Default::default()
+            }).collect(),
+        }));
+        let (at_commit, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut handshake = Some((at_commit, held));
+        let g = &old_gate;
+        let count = &writes;
+        let old_sync = sync_with_ops_guarded(OWNER, APP, &fixture.library, vec![KEEP],
+            ready(Ok(vec![])), detail, |_, dir| {
+                let (at_commit, held) = handshake.take().unwrap();
+                async move {
+                    at_commit.send(()).unwrap();
+                    held.await.unwrap(); // fake installer, paused just before its first visible write
+                    let result = publish_legacy_item_bytes_guarded(&dir, "edited.dat", b"stale payload", &[], Some(g));
+                    if result.is_ok() { count.set(count.get() + 1); }
+                    result
+                }
+            }, Some(g));
+        let unsubscribe = async {
+            waiting.await.unwrap();
+            attempts.retire(key); // exact actor admission; no delete action
+            release.send(()).unwrap();
+        };
+        let (old_result, ()) = tokio::join!(old_sync, unsubscribe);
+        assert!(old_result.is_err());
+        old.emit(|| successes.set(successes.get() + 1)); // could not enqueue a successful terminal receipt
+        assert_eq!((writes.get(), successes.get()), (0, 0));
+        assert_eq!(old_gate.failure(), Some(SyncBlock::Unconfirmed));
+        fixture.assert_kept(); // exact original manifest bytes, edited content, unrelated items and copies
+
+        let fresh = attempts.replace(key, true).unwrap();
+        for (id, attempt) in [(OTHER, sibling), (KEEP, fresh)] {
+            let gate = SyncGate::new(Arc::new(|| Ok(()))).with_item(Some(&attempt));
+            let report = sync_with_ops_guarded(OWNER, APP, &fixture.library, vec![id],
+                ready(Ok(vec![])), detail, |_, dir| ready(
+                    publish_legacy_item_bytes_guarded(&dir, "new.dat", b"fresh payload", &[], Some(&gate))
+                ), Some(&gate)).await.unwrap();
+            assert_eq!(report.downloaded.iter().map(|d| d.0).collect::<Vec<_>>(), vec![id]);
+            assert!(report.failed.is_empty());
+            attempt.emit(|| successes.set(successes.get() + 1));
+        }
+        assert_eq!(successes.get(), 2);
     }
 
     #[tokio::test]
