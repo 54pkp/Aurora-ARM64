@@ -482,9 +482,15 @@ pub struct SettingsState {
     /// Launcher-only color readout; restores the Display parent's scroll on Back.
     display_color_readout_parent: Option<(f32, f32)>,
     display_color_readout_focus_pending: bool,
+    // Strong visit owner; workers and egui temp state hold only Weak. Back,
+    // rail reset or replacement of SettingsState retires this editor alone.
+    display_color_editor_lease: Option<std::sync::Arc<()>>,
     /// In-memory preview only; never read by the confirmed color broker.
     hdr_preview_draft: Option<HdrDraft>,
     hdr_preview_generation: u64,
+    hdr_preview_lease: Option<std::sync::Arc<()>>,
+    // Last observed eligibility and actual managed receipt scope (not TTL).
+    hdr_preview_output: Option<(bool, Option<((u64,u64,i64,i64),u64,u64,u64)>)>,
     /// Installed themes (cached per visit).
     themes: Option<Vec<(Option<String>, String)>>,
     /// Cached storage probe (library free space + picture cache size).
@@ -914,8 +920,26 @@ struct ControllerCalibrationParent {
 
 fn focus_current_section_rail(bp: &mut BigPicture) { SettingsPageLayout::focus_current_section_rail(bp) }
 impl SettingsState {
+    fn retire_display_color_editor(&mut self) {
+        self.display_color_editor_lease = None;
+    }
+
+    /// Color-editor-only retirement for real launcher/page/account exit.
+    /// No persisted preferences, device state or shared QAM receipt touched.
+    pub(super) fn retire_color_navigation(&mut self) {
+        self.retire_display_color_editor();
+        self.display_color_readout_parent = None;
+        self.display_color_readout_focus_pending = false;
+        if self.hdr_preview_draft.is_some() || self.hdr_preview_lease.is_some() ||
+            self.hdr_preview_output.is_some() {
+            self.retire_hdr_preview();
+        }
+    }
+
     fn retire_hdr_preview(&mut self) {
         self.hdr_preview_draft = None;
+        self.hdr_preview_lease = None;
+        self.hdr_preview_output = None;
         // An old painted action must not compare equal after Back or rail ABA.
         self.hdr_preview_generation = self.hdr_preview_generation.saturating_add(1);
     }

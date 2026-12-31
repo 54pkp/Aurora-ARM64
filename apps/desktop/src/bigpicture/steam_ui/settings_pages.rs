@@ -9055,19 +9055,28 @@ mod readout {
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn close_display_color_readout(bp: &mut BigPicture) -> bool {
             if !display_color_open(bp) { return false; }
+            bp.settings.retire_display_color_editor();
             let (pos, target) = bp.settings.display_color_readout_parent.take().unwrap();
             let sc = bp.scroller("rows");
             sc.pos = pos;
             sc.target = target;
             bp.settings.display_color_readout_focus_pending = true;
+            bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
+            bp.settings.pending_step = None;
+            bp.settings.choice_ids.clear();
+            bp.settings.choice_can_step_left.clear();
+            bp.settings.root_row_ids.clear();
+            bp.settings.root_rendered = false;
+            bp.settings.last_row_index = None;
+            bp.settings.rows_paused = None;
             true
         }
     }
 
     fn retire_display_color_navigation(settings: &mut SettingsState, visible: bool) {
         if !visible {
-            settings.display_color_readout_parent = None;
-            settings.display_color_readout_focus_pending = false;
+            settings.retire_color_navigation();
         }
     }
 
@@ -11263,8 +11272,7 @@ mod page_session {
             self.storage_copy_return = None;
             self.bluetooth_overview_parent = None;
             self.bluetooth_transition_focus = None;
-            self.display_color_readout_parent = None;
-            self.display_color_readout_focus_pending = false;
+            self.retire_color_navigation();
             self.controller_hub = None;
             self.gap18_advanced_parent = None;
             self.controller_calibration_parent = None;
