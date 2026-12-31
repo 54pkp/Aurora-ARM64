@@ -17441,6 +17441,7 @@ mod tests {
 
     #[test]
     fn w53_m37b_real_tab_transition_retires_compatibility_before_old_body_paint() {
+        use super::super::super::screens::synthetic_detail_operation_scope;
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
