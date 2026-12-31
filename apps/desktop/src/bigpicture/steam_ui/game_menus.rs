@@ -17416,6 +17416,7 @@ mod tests {
     // A genuine parent/page/child sequence in the existing isolated preview
     // process, with one app, one Context and one texture consumer throughout.
     fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context, open_sheet_busy: bool) {
+        use super::super::compat_feedback::discovery_probe::{Origin, Probe, Read};
         use extensions::Extension;
         use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
         const APP: AppId = 900_038_381;
@@ -17435,7 +17436,12 @@ mod tests {
             r#"{{"games":{{"{APP}":{{"auto_update":1,"background":2}}}}}}"#));
         // Setup events belong solely to the in-memory receiver, never a live
         // client. From now on neither A nor Cancel may issue a command.
-        while rx.try_recv().is_ok() {}
+        assert!(matches!(rx.try_recv(), Ok(Command::CloudPreferences { account, steam_root, .. })
+            if account == owner && steam_root.as_deref() == Some(app.local.steam_root.as_path())));
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadSteamCollections)));
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadPlayerGames { steam_id, language })
+            if steam_id == owner && language == i18n::language().steam_name()));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         let snapshot = |app: &mut crate::app::SteamApp| {
             with_library(app, &mut Vec::new(), |lib, _| {
                 let snap = lib.game_manage_snapshot(APP);
@@ -17513,8 +17519,13 @@ mod tests {
         // Sample the previous child's exact IDs even after the session no
         // longer exists. This is not a response-cache or option-index guess.
         let watch_picker = std::cell::Cell::new(None::<(Id,usize)>);
+        let probe = Probe::install(ctx, rx);
+        let next_read = std::cell::Cell::new(Some(Origin::First));
+        let (login, launch, visit_epoch, viewport) =
+            (app.qam_identity_epochs().0, app.state.launch_epoch, bp.page_focus_epoch, ctx.viewport_id());
         let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                         a: bool, events: Vec<egui::Event>| {
+            let origin = next_read.take();
             let mut painted = Painted::default();
             let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut actions = Vec::new();
@@ -17528,12 +17539,12 @@ mod tests {
                     t: ui::Theme::default(), s: 1.0, view, pad: 24.0, now,
                     x: false, y: false, lb: false, rb: false, lt: false, rt: false,
                     start: false, stick_scroll: 0.0 };
+                painted.frame = ctx.cumulative_frame_nr();
                 painted.review = property_update_review(&mut f, owner, APP);
                 if open_sheet_busy {
                     let viewer = identity::viewer(&f.app.state);
                     painted.scope = live_properties_dropdown_scope(bp,&child,APP,viewer,false);
                     painted.preference = property_preference_key(bp,&child,APP,viewer,&f.app.state,false);
-                    painted.frame = ctx.cumulative_frame_nr();
                     painted.pointer_down = ui.input(|i| i.pointer.primary_down());
                 }
                 draw_properties(bp, &mut child, &mut f, view.top(), APP);
@@ -17569,7 +17580,9 @@ mod tests {
                 collect(&shape.shape, shape.clip_rect.intersect(view), &mut painted);
             }
             assert!(actions.is_empty(), "Updates navigation cannot dispatch application work");
-            assert!(rx.try_recv().is_err(), "no command may leave the fake actor");
+            let expected = origin.map(|origin| Read { origin, app: APP, owner, login, launch,
+                visit: visit_epoch, viewport, frame: painted.frame });
+            probe.check(expected).expect("Updates must send no commands besides the exact discovery READ");
             assert_eq!(snapshot(app), original, "no local policy or global revision write");
             assert!(ctx.data(|d| d.get_temp::<UpdateApplyNotice>(properties_update_apply_key())).is_none(),
                 "no rejected/accepted write receipt from an old press or Cancel");
@@ -17687,6 +17700,9 @@ mod tests {
                 // admission evidence remain valid. The transition frame itself
                 // must close the real opened child, not merely refuse a write.
                 app.state.playing = Some(APP);
+                // The first child interrupted a pending discovery; Busy retires
+                // that sheet and repaints the live parent in this very frame.
+                if i == 0 { next_read.set(Some(Origin::Recover)); }
                 let busy = tick(app, &mut bp, false, vec![]);
                 assert!(busy.pointer_down, "the old physical contact is still held through the Busy transition");
                 assert_eq!(busy.review, Some(review));
@@ -17754,6 +17770,7 @@ mod tests {
                 stable_identity(app,&bp);
                 watch_picker.set(None);
             }
+            assert_eq!(probe.verified_counts(), (1, 1), "first Open and one recovery, not per sheet");
             return;
         }
 
@@ -17778,11 +17795,14 @@ mod tests {
                     bp.focus.current = Some(row);
                     blocked(&tick(app, &mut bp, true, vec![]), unavailable);
                     gate(app, unavailable, false);
+                    // "demo" removes this owner scope; restoration creates a new Open.
+                    if unavailable { next_read.set(Some(Origin::First)); }
                     available(&tick(app, &mut bp, false, vec![]));
                 } else {
                     // Re-enable in the middle of the old contact. A release
                     // that arrives after re-enable must still not open a sheet.
                     gate(app, unavailable, false);
+                    if unavailable { next_read.set(Some(Origin::First)); }
                     let held = tick(app, &mut bp, false, vec![]);
                     assert!(held.sheet.is_none());
                     let released = tick(app, &mut bp, false, pointer(pos, false));
@@ -17822,8 +17842,12 @@ mod tests {
                     blocked(&tick(app, &mut bp, true, vec![]), unavailable);
                     assert_eq!(bp.focus.current, Some(rail));
                     gate(app, unavailable, false);
+                    if unavailable { next_read.set(Some(Origin::First)); }
                     available(&tick(app, &mut bp, false, vec![]));
                 } else {
+                    // The real sheet paused the pending read. Only the first
+                    // uncovered frame may recover it, once per fresh scope.
+                    next_read.set(Some(Origin::Recover));
                     available(&tick(app, &mut bp, true, vec![]));
                     assert_eq!(bp.focus.current, Some(row), "a live opener returns with no repeated A");
                 }
@@ -17890,6 +17914,7 @@ mod tests {
         }
         gate(app, false, false);
         assert_eq!(snapshot(app), original);
+        assert_eq!(probe.verified_counts(), (4, 2), "first entries after scope loss vs same-scope recovery");
     }
 
 
