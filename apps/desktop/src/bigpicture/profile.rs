@@ -935,6 +935,16 @@ impl ProfileState {
         }))
     }
 
+    fn request_review_page(&mut self, state: &client::State, client: &client::Client, id: SteamId, page: u32) {
+        // An accepted terminal releases the in-flight marker. Both a result
+        // and an error still belong to this page until State retires them.
+        if id != 0 && page != 0 && can_fetch(state) && !state.reviews.contains_key(&(id, page))
+            && self.lists_requested.insert((id, 2, page))
+        {
+            client.send(Command::LoadReviews { steam_id: id, page });
+        }
+    }
+
     fn request_social(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
         if id == 0 || !can_fetch(state) {
             return;
@@ -945,9 +955,7 @@ impl ProfileState {
         } else if self.social_requested.insert(id) {
             client.send(Command::LoadComments { steam_id: id, start: 0 });
         }
-        if !state.reviews.contains_key(&(id, 1)) && self.lists_requested.insert((id, 2, 1)) {
-            client.send(Command::LoadReviews { steam_id: id, page: 1 });
-        }
+        self.request_review_page(state, client, id, 1);
         if self.lists_requested.insert((id, 3, 0)) {
             client.send(Command::LoadGroups { steam_id: id });
         }
@@ -3415,9 +3423,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         return y - top + 340.0 * s;
     }
     let page = bp.profile.review_page.max(1);
-    if bp.profile.lists_requested.insert((id, 2, page)) {
-        f.app.client.send(Command::LoadReviews { steam_id: id, page });
-    }
+    bp.profile.request_review_page(&f.app.state, &f.app.client, id, page);
     let name = profile_display_name(&f.app.state, id);
 
     let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
@@ -6107,6 +6113,47 @@ mod tests {
         assert_eq!(public_label.title, t!("Achievements"));
         assert_eq!(public_label.description, "Complete stage 1");
         assert_eq!(public_label.rarity_pct, 0.0);
+    }
+
+    #[test]
+    fn m37a_native_review_pages_keep_terminal_results_until_retirement() {
+        let (viewer, subject, other) = (11, 22, 33);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut state = client::State::default();
+        let mut profile = ProfileState::default();
+        let apply = |state: &mut client::State, profile: &mut ProfileState, event: &Event| {
+            state.apply(event);
+            profile.on_event(event, &client, viewer, &mut Vec::new());
+        };
+        apply(&mut state, &mut profile, &Event::LoggedIn { steam_id: viewer, account: "fixture".into() });
+        apply(&mut state, &mut profile, &Event::LaunchEpoch { owner: viewer, epoch: 7 });
+        apply(&mut state, &mut profile, &Event::Link(client::Link::Online));
+        for result in [Ok(model::UserReviews { total: 1, ..Default::default() }), Err("private".into())] {
+            for _ in 0..3 { profile.request_review_page(&state, &client, subject, 1); }
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id, page: 1 }) if steam_id == subject));
+            assert!(rx.try_recv().is_err());
+            let (_connection, started, terminal) =
+                client.test_profile_review_receipts(&state, subject, 1, result.clone()).unwrap();
+            apply(&mut state, &mut profile, &started);
+            apply(&mut state, &mut profile, &terminal);
+            assert!(!profile.lists_requested.contains(&(subject, 2, 1)));
+            for _ in 0..3 { profile.request_review_page(&state, &client, subject, 1); }
+            assert_eq!(state.reviews.get(&(subject, 1)), Some(&result));
+            assert!(rx.try_recv().is_err());
+            for (id, page) in [(subject, 2), (other, 1)] {
+                profile.request_review_page(&state, &client, id, page);
+                profile.request_review_page(&state, &client, subject, 1);
+                assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id, page: p }) if (steam_id, p) == (id, page)));
+                assert!(rx.try_recv().is_err());
+            }
+            apply(&mut state, &mut profile, &Event::Link(client::Link::Offline));
+            profile.request_review_page(&state, &client, subject, 1);
+            assert!(rx.try_recv().is_err());
+            apply(&mut state, &mut profile, &Event::Link(client::Link::Online));
+            apply(&mut state, &mut profile, &terminal);
+            assert!(!state.reviews.contains_key(&(subject, 1)));
+        }
     }
 
     #[test]
