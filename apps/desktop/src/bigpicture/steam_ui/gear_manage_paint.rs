@@ -108,13 +108,23 @@ pub(super) fn paint_gear_context_chevron(p: &Painter, cell: Rect, s: f32) {
     );
 }
 
+// The render-only headless scene also includes this module. Keep its official
+// unscaled entry point; the live host passes its independently measured type.
 pub(super) fn paint_parent<'a>(
+    painter: &Painter, bounds: Rect, parent: Rect, row_h: f32, gap: f32, s: f32,
+    rows: impl IntoIterator<Item = ParentRow<'a>>,
+) {
+    paint_parent_with_type(painter, bounds, parent, row_h, gap, s, s, rows);
+}
+
+pub(super) fn paint_parent_with_type<'a>(
     painter: &Painter,
     bounds: Rect,
     parent: Rect,
     row_h: f32,
     gap: f32,
     s: f32,
+    text_s: f32,
     rows: impl IntoIterator<Item = ParentRow<'a>>,
 ) {
     let p = painter.with_clip_rect(bounds.intersect(parent));
@@ -143,7 +153,7 @@ pub(super) fn paint_parent<'a>(
             label_cell,
             Align2::LEFT_CENTER,
             row.label,
-            w::font(SpTypography::FIELD_LABEL * s),
+            w::font(SpTypography::FIELD_LABEL * text_s),
             ink,
         );
         if row.submenu {
@@ -161,7 +171,7 @@ pub(super) fn paint_parent<'a>(
 
 // Prefer the full label at the existing font. The host's row heights, hit
 // rectangles and scroll extent must not change just because a label is long.
-fn paint_bounded_label(
+pub(super) fn paint_bounded_label(
     p: &Painter,
     cell: Rect,
     align: Align2,
@@ -225,6 +235,8 @@ fn paint_bounded_label(
 
     let x = if align == Align2::RIGHT_CENTER {
         cell.right()
+    } else if align == Align2::CENTER_CENTER {
+        cell.center().x
     } else {
         cell.left()
     };
