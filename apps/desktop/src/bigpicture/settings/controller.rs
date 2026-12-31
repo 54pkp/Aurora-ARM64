@@ -1963,6 +1963,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                     out.push(controller_refresh_row());
                 }
                 Step::Gyro => {
+                    out.extend(pad_test::wizard_gyro_cancel_row(bp, ctx));
                     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
                     out.extend(pad_test::wizard_gyro_rows(bp, &devices));
                     out.push(controller_refresh_row());

@@ -1404,6 +1404,7 @@ impl From<&DetectedController> for Device {
 }
 
 impl Device {
+    #[cfg(test)]
     fn available(&self, pads: &[DetectedController]) -> bool {
         pads.iter().any(|pad| self.matches(pad) && addressable(pads, pad))
     }
@@ -1970,6 +1971,8 @@ struct View {
     probe_ticket: Option<ProbeTicket>,
     probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
+    // Presentation only: no report, sample, or bias can survive disconnection.
+    gyro_sampling_disconnected: bool,
     gyro_scope: Option<GyroCalibrationScope>,
     gyro_report: Option<client::pads::GyroReportStamp>,
     motion_back: bool,
@@ -2392,8 +2395,10 @@ impl View {
         } else {
             // Reconnection requires a new explicit selection, even if a
             // recycled slot, device path or SDL instance ID looks familiar.
-            let wizard_attempt_lost=self.host==Some(TestOrigin::WizardGyro)
-                && (self.motion_capture.started()||self.motion_capture.failure_at(now).is_some());
+            let in_gyro_wizard = self.host == Some(TestOrigin::WizardGyro);
+            self.gyro_sampling_disconnected |= in_gyro_wizard && self.motion_capture.started();
+            let wizard_attempt_lost = in_gyro_wizard
+                && (self.motion_capture.started() || self.motion_capture.failure_at(now).is_some());
             self.disconnected = true;
             self.bound = None;
             self.generation = None;
@@ -2849,6 +2854,18 @@ fn activate_with(
     current: impl FnOnce() -> DetectionSnapshot,
     begin: impl FnOnce(TestRequest) -> Test,
 ) -> bool {
+    activate_with_generation(bp, ctx, request, current, begin, reader_generation, configured_global_target)
+}
+
+fn activate_with_generation(
+    bp: &mut BigPicture,
+    ctx: &Context,
+    request: TestRequest,
+    current: impl FnOnce() -> DetectionSnapshot,
+    begin: impl FnOnce(TestRequest) -> Test,
+    generation: impl FnOnce(&str) -> Option<u32>,
+    global: impl FnOnce() -> Option<EmulatedDevice>,
+) -> bool {
     let from_calibration = request.origin != TestOrigin::ExistingRoot;
     if bp.settings.input_test.is_some() || !super::controller::controller_calibration_scope(bp)
         || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
@@ -2871,12 +2888,13 @@ fn activate_with(
         || request.fallback.is_some_and(|expected| snapshot.controllers.iter().any(|p|
             request.pad.matches(p) && p.connection == request.transport
                 && fallback_test_source(request.origin, p).is_some_and(|stamp| stamp.at_or_after(expected))));
-    if !exact || !fallback_current || !request.pad.available(&snapshot.controllers)
-        || request.generation != reader_generation(&request.pad.id)
-        || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport
-            && request.pad.has_gyro == p.has_gyro)
-        || (request.origin == TestOrigin::WizardGyro &&
-        !wizard_gyro_device(&snapshot, configured_global_target()).is_ok_and(|p| request.pad.matches(p))) {
+    let selected = snapshot.controllers.iter().find(|p| request.pad.matches(p)
+        && p.connection == request.transport && request.pad.has_gyro == p.has_gyro
+        && addressable(&snapshot.controllers, p));
+    if !exact || !fallback_current || request.generation != generation(&request.pad.id)
+        || !selected.is_some_and(|pad| request.origin != TestOrigin::WizardGyro
+            || wizard_motion_gate(pad, &wizard_gyro_endpoints(&snapshot), global()).is_ok())
+    {
         bp.settings.controller_cache = None;
         if let Some(visit) = &request.detail_visit {
             visit.restore_focus(bp, ctx, true);
@@ -2886,6 +2904,10 @@ fn activate_with(
         return true;
     }
     let row_id = request.row_id;
+    if request.origin == TestOrigin::WizardGyro {
+        let key = wizard_gyro_cancel_key(ctx);
+        ctx.data_mut(|data| data.remove::<super::controller_wizard::WizardVisit>(key));
+    }
     bp.settings.input_test = Some(begin(request));
     if from_calibration {
         bp.focus.current = Some(row_id);
@@ -2950,24 +2972,49 @@ fn wizard_motion_gate(
     gyro_gate_warning(gyro_calibration_gate(pad, targets.as_deref())).map_or(Ok(()), Err)
 }
 
+fn wizard_gyro_endpoints(devices: &DetectionSnapshot) -> Vec<&DetectedController> {
+    devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect()
+}
+
 fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice>) -> Result<&DetectedController, String> {
-    let usable: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
+    let usable = wizard_gyro_endpoints(devices);
+    // Preserve the existing explanation priority when no choices qualify.
     let primary = select_gyro_pad(&usable, global)
         .ok_or_else(|| t!("No accessible motion controller").to_owned())?;
     wizard_motion_gate(primary, &usable, global)?;
     Ok(primary)
 }
 
-/// Offer the same live IMU tester and session calibration as the controller root,
-/// but only for the selected, addressable motion-capable input path.
+/// Each addressable, motion-capable endpoint gets its own existing test
+/// action. Inventory order only affects the ordinal caption, not admission.
 pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
-    let primary = match wizard_gyro_device(devices, configured_global_target()) {
-        Ok(primary) => primary,
-        Err(reason) => return vec![Row::Info { label: t!("Gyro calibration").into(), value: reason }],
-    };
-    device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|r| {
-        matches!(r, Row::Button { act: Act::TestController(req), .. } if req.pad.matches(primary))
-    }).collect()
+    wizard_gyro_rows_with_target(bp, devices, configured_global_target())
+}
+
+fn wizard_gyro_rows_with_target(
+    bp: &BigPicture, devices: &DetectionSnapshot, global: Option<EmulatedDevice>,
+) -> Vec<Row> {
+    let usable = wizard_gyro_endpoints(devices);
+    let rows: Vec<_> = device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|row| {
+        matches!(row, Row::Button { act: Act::TestController(req), .. }
+            if usable.iter().any(|pad| req.pad.matches(pad) && wizard_motion_gate(pad, &usable, global).is_ok()))
+    }).collect();
+    if !rows.is_empty() { return rows; }
+    let reason = wizard_gyro_device(devices, global).err()
+        .unwrap_or_else(|| t!("Input unavailable").into());
+    vec![Row::Info { label: t!("Gyro calibration").into(), value: reason }]
+}
+
+fn wizard_gyro_cancel_key(ctx: &Context) -> Id {
+    Id::unique(("gyro-sampling-disconnect", ctx.viewport_id()))
+}
+
+pub(super) fn wizard_gyro_cancel_row(bp: &BigPicture, ctx: &Context) -> Option<Row> {
+    let key = wizard_gyro_cancel_key(ctx);
+    let current = TestRequest::current_wizard_visit(bp, ctx)?;
+    let saved = ctx.data(|data| data.get_temp::<super::controller_wizard::WizardVisit>(key));
+    saved.filter(|visit| visit.admits(TestOrigin::WizardGyro, Some(current)))
+        .map(|_| Row::Info { label: t!("Gyro calibration").into(), value: display::gyro_cancelled_label().into() })
 }
 
 /// A visible choice is bound to the wizard's full live endpoint, never its
@@ -3573,6 +3620,9 @@ fn input_test_at_with_clock(
     let (scope, actual_bias)=active.map_or((None,GyroBias::default()),|(scope,bias)|(Some(scope),bias));
     let scope_lost=test.gyro_scope.is_some() && test.gyro_scope!=scope;
     let was_sampling=matches!(test.gyro_calibrator.state(),CalibrationState::Sampling{..});
+    if !test.read_only && view.host == Some(TestOrigin::WizardGyro) && view.disconnected && was_sampling {
+        view.gyro_sampling_disconnected = true;
+    }
     if test.gyro_scope!=scope || (!was_sampling && test.gyro_calibrator.bias()!=actual_bias) {
         test.gyro_scope=scope;
         test.gyro_calibrator=GyroCalibrator::with_prior_bias(test.gyro_scope.is_some(),actual_bias);
@@ -3770,6 +3820,14 @@ fn input_test_at_with_clock(
             view.disconnected || view.live.is_none(), now)
     };
     if ready {
+        if lost && !test.read_only && view.host == Some(TestOrigin::WizardGyro)
+            && (view.gyro_sampling_disconnected || (was_sampling
+                && !matches!(test.gyro_calibrator.state(), CalibrationState::Completed)))
+            && let Some(visit) = view.wizard_visit
+        {
+            let key = wizard_gyro_cancel_key(ui.ctx());
+            ui.ctx().data_mut(|data| data.insert_temp(key, visit));
+        }
         if let Some(visit) = &view.detail_visit {
             visit.restore_focus(bp, ui.ctx(), lost);
         } else if lost {
@@ -4625,6 +4683,172 @@ mod selection_tests {
         }
         assert!(!View { wizard_visit: None, ..view }.wizard_host_current(original));
         assert!(View::default().wizard_host_current(None));
+    }
+
+    fn enter_synthetic_gyro_wizard(bp: &mut BigPicture, ctx: &Context) {
+        use super::super::{
+            ActiveSkin, ControllerPanel, apply_live_skin_with_path, navigate_controller_panel,
+            open_controller_panel,
+        };
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        assert!(open_controller_panel(bp, ControllerPanel::WIZARD));
+        assert!(navigate_controller_panel(bp, true));
+        assert!(navigate_controller_panel(bp, true));
+        assert!(TestOrigin::WizardGyro.allows_panel(current_controller_panel(bp)));
+    }
+
+    fn gyro_request(
+        bp: &BigPicture, ctx: &Context, inventory: &DetectionSnapshot, id: &str, generation: u32,
+    ) -> TestRequest {
+        let mut request = wizard_gyro_rows_with_target(bp, inventory, None).into_iter().find_map(|row| match row {
+            Row::Button { act: Act::TestController(request), .. } if request.pad.id == id =>
+                Some(request),
+            _ => None,
+        }).expect("visible production wizard row");
+        // No real producer: inject only the synthetic generation on the
+        // actual typed row and use the same bind/dispatch path as Settings.
+        request.generation = Some(generation);
+        assert!(request.bind_wizard_visit(bp, ctx));
+        request
+    }
+
+    fn begin_synthetic_gyro(request: TestRequest) -> Test {
+        let mut test = example();
+        test.pad = request.pad;
+        test
+    }
+
+    #[test]
+    fn w53_settings_gyro_twins_keep_explicit_row_across_reorder() {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        enter_synthetic_gyro_wizard(&mut bp, &ctx);
+        let a = odin_deck("w53-gyro-twin-a");
+        let mut b = a.clone();
+        b.id = "w53-gyro-twin-b".into();
+        let frame = |controllers| DetectionSnapshot { controllers, ..Default::default() };
+        let both = frame(vec![a.clone(), b.clone()]);
+        let row_a = gyro_request(&bp, &ctx, &both, &a.id, 11);
+        let row_b = gyro_request(&bp, &ctx, &both, &b.id, 22);
+        assert_ne!(row_a.row_id, row_b.row_id);
+        let b_row = row_b.row_id;
+        assert!(activate_with_generation(&mut bp, &ctx, row_b, || both.clone(),
+            begin_synthetic_gyro, |id| {
+                assert_eq!(id, b.id);
+                Some(22)
+            }, || None));
+        assert_eq!(bp.settings.input_test.take().unwrap().pad.id, b.id);
+        assert_eq!(bp.focus.current, Some(b_row));
+
+        let mut gated_a = a.clone();
+        gated_a.has_gyro = false;
+        let gated = frame(vec![gated_a, b.clone()]);
+        let rows = wizard_gyro_rows_with_target(&bp, &gated, None);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Button { .. })).count(), 1);
+        let surviving = gyro_request(&bp, &ctx, &gated, &b.id, 22);
+        assert!(activate_with_generation(&mut bp, &ctx, surviving, || gated,
+            begin_synthetic_gyro, |_| Some(22), || None));
+        assert_eq!(bp.settings.input_test.take().unwrap().pad.id, b.id);
+
+        let reordered = frame(vec![b.clone(), a.clone()]);
+        let a_row = row_a.row_id;
+        assert_eq!(gyro_request(&bp, &ctx, &reordered, &a.id, 11).row_id, a_row);
+        assert!(activate_with_generation(&mut bp, &ctx, row_a, || reordered.clone(),
+            begin_synthetic_gyro, |_| Some(11), || None));
+        assert_eq!(bp.settings.input_test.take().unwrap().pad.id, a.id);
+        assert_eq!(bp.focus.current, Some(a_row));
+
+        let old_a = gyro_request(&bp, &ctx, &both, &a.id, 11);
+        assert!(activate_with_generation(&mut bp, &ctx, old_a, || reordered,
+            |_| panic!("stale selection was admitted"), |_| Some(33), || None));
+        assert!(bp.settings.input_test.is_none());
+        assert_eq!(bp.focus.current,
+            Some(super::super::controller::controller_calibration_row_id("ctrl-refresh")));
+    }
+
+    #[test]
+    fn w53_settings_gyro_sampling_disconnect_paints_cancel_outcome() {
+        use client::pads::{GyroReportSource, GyroReportStamp};
+        for (width, height, scale, retry) in [
+            (900.0, 640.0, 1.0, false), (675.0, 510.0, 1.5, true),
+        ] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            enter_synthetic_gyro_wizard(&mut bp, &ctx);
+            let now = Instant::now();
+            let a = odin_deck("w53-cancel-synthetic-a");
+            let b = odin_deck("w53-cancel-synthetic-b");
+            let prior = GyroBias { calibrated: true, offset_deg_s: [0.2, -0.1, 0.3] };
+            let mut test = example();
+            test.pad = Device::from(&a);
+            test.gyro_calibrator = GyroCalibrator::with_prior_bias(true, prior);
+            let mut view = View {
+                host: Some(TestOrigin::WizardGyro), wizard_visit: TestRequest::current_wizard_visit(&bp, &ctx),
+                transport: Some(a.connection), ..View::default()
+            };
+            view.ingest_pads_with_generation(&test.pad, std::slice::from_ref(&a), false, now, |_| None);
+            let report = GyroReportStamp {
+                source: GyroReportSource::OdinEvdev, generation: 1, timestamp_ns: 1, received_at: now,
+            };
+            assert!(view.motion_capture.start(Some(report), now));
+            assert!(test.gyro_calibrator.start().is_ok());
+            let sample_at = now + Duration::from_millis(2);
+            let next = GyroReportStamp { timestamp_ns: 2, received_at: sample_at, ..report };
+            view.motion_capture.publish_scoped(Some(next), true, [0.0; 3], sample_at);
+            let sample = view.motion_capture.take(sample_at);
+            assert!(sample.is_some());
+            assert!(finish_gyro_sample(&mut test.gyro_calibrator, sample, false).is_none());
+            assert!(matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { collected: 1, .. }));
+
+            let lost_at = sample_at + Duration::from_millis(2);
+            let survivor = DetectionSnapshot { controllers: vec![b.clone()], ..Default::default() };
+            let b_before = gyro_calibration_snapshot(&b.id);
+            assert!(view.ingest_pads_with_generation(&test.pad, &survivor.controllers, false, lost_at, |_| None));
+            assert!(view.disconnected && view.bound.is_none() && view.motion_capture.take(lost_at).is_none());
+            let reader = Arc::new(Mutex::new(view));
+            test.shared = reader.clone();
+            bp.settings.input_test = Some(test);
+            let mut render = |bp: &mut BigPicture, at| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                    ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+                let mut drew = false;
+                let mut out = ctx.run_ui(input, |ui| {
+                    drew = input_test_at(bp, ui, &Theme::default(), scale, &[], false, at);
+                });
+                textures.finish(&mut out);
+                assert!(drew);
+                out
+            };
+            let first = render(&mut bp, lost_at);
+            assert!(first.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text.contains(display::gyro_cancelled_label()))));
+            assert_eq!(bp.settings.input_test.as_ref().unwrap().gyro_calibrator.bias(), prior);
+            assert!(bp.settings.input_test.as_ref().unwrap().gyro_scope.is_none());
+            render(&mut bp, lost_at + QUIET);
+            assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
+            assert_eq!(gyro_calibration_snapshot(&b.id), b_before);
+            assert!(matches!(wizard_gyro_cancel_row(&bp, &ctx), Some(Row::Info { value, .. })
+                if value == display::gyro_cancelled_label()));
+            assert!(!bp.focus.take_press());
+
+            if retry {
+                let new_b = gyro_request(&bp, &ctx, &survivor, &b.id, 44);
+                assert!(activate_with_generation(&mut bp, &ctx, new_b, || survivor,
+                    begin_synthetic_gyro, |_| Some(44), || None));
+                assert!(wizard_gyro_cancel_row(&bp, &ctx).is_none());
+                assert_eq!(bp.settings.input_test.take().unwrap().pad.id, b.id);
+            } else {
+                assert!(super::super::navigate_controller_panel(&mut bp, true));
+                assert!(super::super::navigate_controller_panel(&mut bp, false));
+                assert!(wizard_gyro_cancel_row(&bp, &ctx).is_none());
+            }
+        }
     }
 
     #[test]

@@ -26,6 +26,10 @@ pub(super) struct GyroCalUi {
     pub(super) failure: Option<super::MotionFailure>,
 }
 
+pub(super) fn gyro_cancelled_label() -> &'static str {
+    t!("Calibration cancelled. No new bias was applied.")
+}
+
 fn gyro_status_notice(cal: GyroCalUi) -> Option<String> {
     if let Some(failure)=cal.failure {
         return Some(match failure {
@@ -39,8 +43,7 @@ fn gyro_status_notice(cal: GyroCalUi) -> Option<String> {
             Some(t!("Keep the controller still · {collected}/{target}",collected=collected,target=target)),
         CalibrationState::Completed if verified_bias_notice(cal).is_some() =>
             Some(t!("Gyro calibrated and verified for this connection.").into()),
-        CalibrationState::Cancelled =>
-            Some(t!("Calibration cancelled. No new bias was applied.").into()),
+        CalibrationState::Cancelled => Some(gyro_cancelled_label().into()),
         _=>None,
     }
 }
@@ -1037,7 +1040,9 @@ fn draw(
             kind!=0 && cal_ui.can_calibrate && !leaving && view.live.is_some());
     }
     let gyro_notice=gyro.and_then(gyro_status_notice);
-    let notice = if lost_wizard {
+    let notice = if lost_wizard && view.gyro_sampling_disconnected {
+        gyro_cancelled_label()
+    } else if lost_wizard {
         "" // The body already instructs the user to reselect; there is no selected input to release.
     } else if leaving {
         t!("Release the controls and center the sticks to return.")
