@@ -445,8 +445,10 @@ fn game_cancel_touch_interrupted(events: &[egui::Event]) -> bool {
     let mut released = false;
     for event in events {
         match event {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
-                released = true;
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => {
+                // A previous Up -> Gone does not license a later Down -> Gone
+                // when two sequences are drained in the same rendered frame.
+                released = !*pressed;
             }
             egui::Event::PointerGone if !released => return true,
             egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => return true,
@@ -1303,6 +1305,15 @@ impl Editor {
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
+            // B can close the editor between overlap loss and the last native
+            // Up. Carry only this held-frame bit (never text or coordinates)
+            // through the closing frame for the replacement's release/RT gate.
+            if self.draft_touch_frame.is_some_and(|f| frame.saturating_sub(f) <= 1)
+                && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed())
+            {
+                let fence = Id::new(("game-draft-tap-held", ui.ctx().viewport_id()));
+                ui.ctx().data_mut(|d| d.insert_temp(fence, frame));
+            }
             self.retire_game_frame(ui.ctx());
             keys.clear();
             self.cancel();
@@ -1621,6 +1632,21 @@ impl Editor {
                     | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)))
                 || i.multi_touch().is_some());
             self.draft_touch = None;
+            // The seat can deliver the original Down and the overlap loss in
+            // one drain, before any frame saw a capture. Consume competing RT
+            // only for a Down on this same previously visible, unchanged band.
+            if interrupted && pressed && let Some((revision, cap, _, _)) = draft_hit.as_ref()
+                && self.draft_surface.is_some_and(|(prev, id, old)| {
+                    prev.checked_add(1) == Some(frame) && id == *revision && old == *cap
+                })
+                && ui.input(|i| i.raw.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary,
+                        pressed: true, pos, .. } => Some(*pos),
+                    _ => None,
+                }).is_some_and(|at| cap.rect.contains(at)))
+            {
+                draft_owned = true;
+            }
             if !interrupted && let Some((revision, cap, response, caret)) = draft_hit.as_ref() {
                 if let Some((old_revision, mut tap)) = prior {
                     tap.valid &= old_revision == *revision && caret.is_some()
@@ -4976,7 +5002,7 @@ mod tests {
     }
 
     fn w53_game_frame(ctx:&egui::Context,ed:&mut Editor,scale:f32,now:f64,mut keys:Vec<Press>,
-        events:Vec<egui::Event>,language:OskInputLanguage) {
+        events:Vec<egui::Event>,language:OskInputLanguage) -> egui::FullOutput {
         use OskInputLanguage::{EnUsQwerty,ZhCnPinyin};
         ctx.data_mut(|d|{
             d.insert_temp(Id::unique("aurora_active_skin"),crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -4990,13 +5016,97 @@ mod tests {
         viewport.native_pixels_per_point=Some(scale);viewport.focused=Some(true);
         // TestUi uses the Context's real resident texture consumer for every
         // prewarm/visible/return frame. Actual Editor::frame→frame_with_wait.
-        ctx.run_unrendered(raw,|ui| ed.frame(ui,screen,scale,&Theme::default(),now,&mut keys));
+        ctx.run_unrendered(raw,|ui| ed.frame(ui,screen,scale,&Theme::default(),now,&mut keys))
     }
 
     fn w53_native_fixture(text:&str)->Editor {
         let mut ed=Editor::for_game_layer();assert!(ed.change(Status::Active));
         ed.draft=text.into();ed.osk.caret=text.chars().count();
         ed.osk.instant_menus=true;ed.osk.nav_sounds=false;ed
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m31g_native_second_touch_retires_game_draft_caret() {
+        use crate::odin_layer::GameSeatFixture;
+        use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        let text = "local \u{754c} sample";
+        let end = text.chars().count();
+        let unchanged = |ed: &mut Editor, caret| {
+            assert_eq!((ed.draft.as_str(), ed.osk.caret, ed.osk.selected_all), (text, caret, false));
+            assert!(!ed.closed && ed.take_submission().is_none(), "tap or stale RT submitted");
+        };
+        for (language, expected_lang) in [(ZhCnPinyin, "ZhCnPinyin"), (EnUsQwerty, "EnUsQwerty")] {
+            for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                let mut ed = w53_native_fixture(text);
+                let mut seat = GameSeatFixture::default();
+                let mut now = 1.0;
+                let mut frame = |ed: &mut Editor, keys, native: Vec<egui::Event>| {
+                    now += 0.1;
+                    let events = native.into_iter()
+                        .map(|e| super::super::scale_input_event(e, scale)).collect();
+                    w53_game_frame(&ctx, ed, scale, now, keys, events, language)
+                };
+                for _ in 0..3 { frame(&mut ed, vec![], vec![]); }
+                let out = frame(&mut ed, vec![], vec![]);
+                assert_eq!(ed.qa_language(), expected_lang);
+                let (earlier, at, _) = m29d_previous_stop(&out, text, false);
+                let px = pos2(at.x * scale, at.y * scale);
+                let other = px + vec2(10.0, 5.0);
+
+                frame(&mut ed, vec![], seat.down(10, px));
+                assert!(ed.draft_touch.is_some(), "the actual ink captured the first press");
+                frame(&mut ed, vec![Press::Rt], seat.down(11, other));
+                assert!(ed.draft_touch.is_none());
+                unchanged(&mut ed, end);
+                frame(&mut ed, vec![Press::Rt], seat.up(10));
+                unchanged(&mut ed, end);
+                frame(&mut ed, vec![Press::Rt], seat.up(11));
+                unchanged(&mut ed, end);
+
+                // Entire overlap may arrive between renders, with no prior capture.
+                let mut burst = seat.down(12, px);
+                burst.extend(seat.down(13, other));
+                burst.extend(seat.up(12));
+                burst.extend(seat.up(13));
+                frame(&mut ed, vec![Press::Rt], burst);
+                unchanged(&mut ed, end);
+
+                // In contrast, a subsequent real single-finger Up followed by
+                // normal Gone moves the caret without committing the draft.
+                frame(&mut ed, vec![], seat.down(10, px));
+                frame(&mut ed, vec![Press::Rt], seat.up(10));
+                unchanged(&mut ed, earlier);
+
+                // Cancel/reopen with identical text and geometry cannot adopt
+                // the held caret. Deliver the old Ups (and controller RT) to
+                // the new editor; the shared per-context hold fence drains it.
+                frame(&mut ed, vec![], vec![]);
+                frame(&mut ed, vec![], seat.down(20, px));
+                assert!(ed.draft_touch.is_some());
+                frame(&mut ed, vec![], seat.down(21, other));
+                frame(&mut ed, vec![Press::B], vec![]);
+                assert!(ed.closed && ed.take_submission().is_none());
+                ed = w53_native_fixture(text);
+                let mut late = seat.up(20);
+                late.extend(seat.up(21));
+                frame(&mut ed, vec![Press::Rt], late);
+                unchanged(&mut ed, end);
+
+                // A real wl_touch Cancel balances immediately; subsequent Ups
+                // are not releases in the replacement's next touch sequence.
+                for _ in 0..2 { frame(&mut ed, vec![], vec![]); }
+                frame(&mut ed, vec![], seat.down(30, px));
+                frame(&mut ed, vec![], seat.down(31, other));
+                frame(&mut ed, vec![Press::Rt], seat.cancel());
+                unchanged(&mut ed, end);
+                assert!(seat.up(30).is_empty() && seat.up(31).is_empty());
+                frame(&mut ed, vec![], seat.down(32, px));
+                frame(&mut ed, vec![], seat.up(32));
+                unchanged(&mut ed, earlier);
+            }
+        }
     }
 
     #[test]

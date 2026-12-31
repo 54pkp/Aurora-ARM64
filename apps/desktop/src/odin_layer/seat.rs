@@ -19,6 +19,14 @@ fn seat_global(globals: &[Global]) -> Option<(u32, u32)> {
     (seat.version >= 5).then_some((seat.name, seat.version.min(8)))
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum GameTouch {
+    #[default]
+    None,
+    Single,
+    Draining,
+}
+
 #[derive(Default)]
 pub(super) struct Input {
     binding: Option<Binding>,
@@ -37,9 +45,18 @@ pub(super) struct Input {
     pointer_down: Vec<PointerButton>,
     pointer_owners: Vec<PointerButton>,
     touch_ids: Vec<i32>,
+    // A second contact on the live native game field invalidates the whole
+    // sequence. Keep the projected primary owned (off-surface) until every
+    // physical id drains, so neither a late Up nor a mouse edge can adopt it.
+    game_touch: GameTouch,
+    ordinary_draft_route: bool,
 }
 
 impl Input {
+    pub(super) fn for_draft_route(ordinary_draft_route: bool) -> Self {
+        Self { ordinary_draft_route, ..Self::default() }
+    }
+
     pub(super) fn bind(&mut self, globals: &GlobalList, q: &QueueHandle<State>) {
         self.binding = globals.contents().with_list(|list| {
             let (global, version) = seat_global(list)?;
@@ -135,7 +152,26 @@ impl Input {
         true
     }
 
+    fn project_touch_down(&mut self, id: i32, at: Pos2, current_editable_field: bool) -> Vec<Event> {
+        let active_game_field = self.ordinary_draft_route && current_editable_field;
+        let second = self.game_touch == GameTouch::Single && self.touch_ids.len() == 1
+            && !self.touch_ids.contains(&id);
+        if self.touch_down(id, at) {
+            self.game_touch = if active_game_field { GameTouch::Single } else { GameTouch::None };
+            vec![Event::PointerMoved(at), click(at, PointerButton::Primary, true)]
+        } else if second && active_game_field {
+            self.game_touch = GameTouch::Draining;
+            // Gone first retires raw caret/cancel captures, then motion
+            // disarms egui's click. Balance the button only on the last Up.
+            vec![Event::PointerGone, Event::PointerMoved(neutral_position()), Event::PointerGone]
+        } else {
+            if second { self.game_touch = GameTouch::None; }
+            Vec::new()
+        }
+    }
+
     fn touch_motion(&mut self, id: i32, at: Pos2) -> Option<Event> {
+        if self.game_touch == GameTouch::Draining { return None; }
         let (owner, old) = self.finger.as_mut()?;
         if *owner != id {
             return None;
@@ -145,15 +181,24 @@ impl Input {
     }
 
     fn touch_up(&mut self, id: i32) -> Option<Event> {
-        if !Self::new_edge(&mut self.touch_ids, id, false)
-            || !self.finger.is_some_and(|(owner, _)| owner == id)
-        {
-            return None;
+        if !Self::new_edge(&mut self.touch_ids, id, false) { return None; }
+        if self.game_touch == GameTouch::Draining {
+            if !self.touch_ids.is_empty() { return None; }
+            self.game_touch = GameTouch::None;
+            self.finger = None;
+            return Some(click(neutral_position(), PointerButton::Primary, false));
         }
+        if !self.finger.is_some_and(|(owner, _)| owner == id) { return None; }
+        self.game_touch = GameTouch::None;
         self.finger.take().map(|(_, at)| click(at, PointerButton::Primary, false))
     }
 
+    fn project_touch_up(&mut self, id: i32) -> Vec<Event> {
+        self.touch_up(id).map_or_else(Vec::new, |up| vec![up, Event::PointerGone])
+    }
+
     fn touch_cancel(&mut self) -> Vec<Event> {
+        self.game_touch = GameTouch::None;
         self.touch_ids.clear(); // Cancel ends all contacts on this wl_touch.
         if self.finger.take().is_some() {
             neutral_release(&[PointerButton::Primary])
@@ -165,6 +210,7 @@ impl Input {
     // A new geometry or a real focus loss revokes presentation ownership,
     // not the physical contacts. Their eventual release only drains state.
     fn retire_visit(&mut self) -> Vec<PointerButton> {
+        self.game_touch = GameTouch::None;
         let mut owners = std::mem::take(&mut self.pointer_owners);
         if self.finger.take().is_some() {
             debug_assert!(owners.is_empty());
@@ -245,6 +291,7 @@ impl Input {
 
     /// Caller flushes clear_cursor() on the live connection before releasing.
     pub(super) fn release_on_close(&mut self) {
+        self.game_touch = GameTouch::None;
         self.pointer_enter_serial = None;
         self.position = None;
         self.finger = None;
@@ -280,6 +327,11 @@ fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
         modifiers: Modifiers::NONE,
     }
 }
+fn neutral_position() -> Pos2 {
+    // Outside signed wl_fixed 24.8 surface coordinates, even under an implicit grab.
+    Pos2::new(-16_777_216.0, -16_777_216.0)
+}
+
 // Gone alone deliberately leaves egui's drag/button down. Mark the press
 // as having moved out of the surface before its non-clicking release.
 // Deliver Gone first so raw consumers (including Decky) cancel capture
@@ -287,9 +339,7 @@ fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
 fn neutral_release(buttons: &[PointerButton]) -> Vec<Event> {
     let mut events = vec![Event::PointerGone];
     if !buttons.is_empty() {
-        // wl_fixed surface positions are signed 24.8; even an implicit
-        // grab outside the layer cannot start at this finite sentinel.
-        let outside = Pos2::new(-16_777_216.0, -16_777_216.0);
+        let outside = neutral_position();
         events.push(Event::PointerMoved(outside));
         events.extend(buttons.iter().map(|button| click(outside, *button, false)));
         events.push(Event::PointerGone);
@@ -469,11 +519,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
         match event {
             Down { id, x, y, .. } => {
                 let at = pos(x, y);
-                if s.seat.touch_down(id, at) {
-                    s.seat.clear_cursor();
-                    s.input(Event::PointerMoved(at));
-                    s.input(click(at, PointerButton::Primary, true));
-                }
+                // Only a currently configured game keyboard with a positively
+                // classified editable Wayland field gets overlap cancellation.
+                // Menus, fallback, protected and passive layers keep their policy.
+                let game = s.input_current()
+                    && s.text.as_ref().is_some_and(|t| t.status() == super::text::Status::Active);
+                let events = s.seat.project_touch_down(id, at, game);
+                if matches!(events.first(), Some(Event::PointerMoved(_))) { s.seat.clear_cursor(); }
+                s.native_inputs(events);
             }
             Motion { id, x, y, .. } => {
                 if let Some(event) = s.seat.touch_motion(id, pos(x, y)) {
@@ -481,10 +534,8 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 }
             }
             Up { id, .. } => {
-                if let Some(event) = s.seat.touch_up(id) {
-                    s.input(event);
-                    s.input(Event::PointerGone);
-                }
+                let events = s.seat.project_touch_up(id);
+                s.native_inputs(events);
             }
             Cancel => {
                 let events = s.seat.touch_cancel();
@@ -565,6 +616,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     }
 }
 
+// Offline packets enter the same projection used by wl_touch::Dispatch;
+// no compositor object, input method, or real text endpoint is constructed.
+#[cfg(test)]
+pub(crate) struct GameSeatFixture(Input);
+
+#[cfg(test)]
+impl Default for GameSeatFixture {
+    fn default() -> Self { Self(Input::for_draft_route(true)) }
+}
+
+#[cfg(test)]
+impl GameSeatFixture {
+    pub(crate) fn down(&mut self, id: i32, at: Pos2) -> Vec<Event> {
+        self.0.project_touch_down(id, at, true)
+    }
+    pub(crate) fn up(&mut self, id: i32) -> Vec<Event> {
+        self.0.project_touch_up(id)
+    }
+    pub(crate) fn cancel(&mut self) -> Vec<Event> {
+        self.0.touch_cancel()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::test_textures::FrameTextures;
@@ -583,6 +657,94 @@ mod tests {
         assert_eq!(seat.finger, Some((1, pos(30.0, 40.0))));
         seat.finger = None;
         assert!(matches!(seat.pointer_position(None), Some(Event::PointerGone)));
+    }
+
+    #[test]
+    fn m31g_native_second_touch_retires_game_draft_caret_seat() {
+        let a = pos(200.0, 250.0);
+        let b = pos(300.0, 275.0);
+        use super::super::{KeyboardTarget, Owner};
+        let target = KeyboardTarget::hotkey(Owner::Game(1), false);
+        assert!(target.ordinary_hotkey_draft);
+        assert!(!KeyboardTarget::hotkey(Owner::Game(1), true).ordinary_hotkey_draft);
+        assert!(!KeyboardTarget::hotkey(Owner::Demo, false).ordinary_hotkey_draft);
+        let mut seat = Input::for_draft_route(target.ordinary_hotkey_draft);
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut project = |events| {
+            let mut buttons = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                buttons = ui.input(|i| (i.pointer.primary_down(), i.pointer.any_click()));
+            });
+            textures.finish(&mut out);
+            buttons
+        };
+        seat.on_pointer_enter(1);
+        let _ = seat.pointer_position(Some(b));
+        let down = seat.project_touch_down(10, a, true);
+        assert!(matches!(down.as_slice(), [
+            Event::PointerMoved(p), Event::PointerButton { pos, pressed: true, .. }
+        ] if *p == a && *pos == a));
+        assert_eq!(project(down), (true, false));
+        assert!(seat.project_touch_down(10, a, true).is_empty()); // duplicate is not overlap
+        let loss = seat.project_touch_down(11, b, true);
+        assert!(matches!(loss.as_slice(), [
+            Event::PointerGone, Event::PointerMoved(p), Event::PointerGone
+        ] if *p == neutral_position()));
+        assert_eq!(project(loss), (true, false));
+        assert!(seat.touch_motion(10, a).is_none() && seat.touch_motion(11, b).is_none());
+        assert!(seat.project_touch_up(10).is_empty()); // first finger cannot click
+        assert!(seat.pointer_button(0x110, true).is_none()); // never replay on touch drain
+        assert!(seat.project_touch_down(12, a, true).is_empty());
+        assert!(seat.project_touch_up(11).is_empty());
+        let drain = seat.project_touch_up(12);
+        assert!(matches!(drain.as_slice(), [
+            Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
+        ] if *pos == neutral_position()));
+        assert_eq!(project(drain), (false, false), "balanced without an egui click");
+        assert!(seat.project_touch_up(10).is_empty());
+        assert!(seat.pointer_button(0x110, false).is_none());
+        assert!(matches!(seat.pointer_button(0x110, true), Some(Event::PointerButton { pos, pressed: true, .. }) if pos == b));
+        assert!(seat.project_touch_down(15, a, true).is_empty());
+        assert!(seat.project_touch_down(16, b, true).is_empty());
+        assert!(seat.project_touch_up(15).is_empty() && seat.project_touch_up(16).is_empty());
+        assert!(matches!(seat.pointer_button(0x110, false), Some(Event::PointerButton { pos, pressed: false, .. }) if pos == b));
+        // An ordinary layer still clicks at the first finger, even with an overlap.
+        assert!(!seat.project_touch_down(10, a, false).is_empty());
+        assert!(seat.project_touch_down(11, b, false).is_empty());
+        assert!(matches!(seat.project_touch_up(10).as_slice(), [
+            Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
+        ] if *pos == a));
+        assert!(seat.project_touch_up(11).is_empty());
+        // A private/API/ordinary menu route cannot opt in even if the
+        // underlying compositor field reports Active.
+        let api = KeyboardTarget::steamworks(Owner::Game(1), None);
+        assert!(!api.ordinary_hotkey_draft);
+        let mut other = Input::for_draft_route(api.ordinary_hotkey_draft);
+        assert!(!other.project_touch_down(1, a, true).is_empty());
+        assert!(other.project_touch_down(2, b, true).is_empty());
+        assert!(matches!(other.project_touch_up(1).as_slice(), [
+            Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
+        ] if *pos == a));
+        assert!(other.project_touch_up(2).is_empty());
+        // Neither a contact begun on a non-active field nor one retired by a
+        // configure can arm the replacement's multi-touch policy.
+        assert!(!seat.project_touch_down(20, a, false).is_empty());
+        assert!(seat.project_touch_down(21, b, true).is_empty());
+        assert!(matches!(seat.project_touch_up(20).as_slice(), [
+            Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
+        ] if *pos == a));
+        assert!(seat.project_touch_up(21).is_empty());
+        assert!(!seat.project_touch_down(30, a, true).is_empty());
+        assert!(!seat.project_touch_down(31, b, true).is_empty());
+        assert!(seat.retire_configure().is_empty());
+        assert!(seat.project_touch_up(30).is_empty() && seat.project_touch_up(31).is_empty());
+        assert!(!seat.project_touch_down(40, a, true).is_empty());
+        assert!(!seat.project_touch_down(41, b, true).is_empty());
+        assert!(seat.project_touch_up(41).is_empty()); // reverse release order, no adoption
+        assert!(matches!(seat.project_touch_up(40).as_slice(), [
+            Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
+        ] if *pos == neutral_position()));
     }
 
     #[test]
