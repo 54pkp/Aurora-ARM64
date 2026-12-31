@@ -1180,8 +1180,8 @@ pub(super) mod native_drawer {
         Qam,
     }
 
-    /// The output state of the retained native drawable. Do not key on the
-    /// flip serial: equivalent flips refresh evidence, not the drawable.
+    /// Safety and visible tint of the retained drawable. Do not key on the
+    /// flip serial or an advanced plan this painter cannot consume.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::bigpicture) struct PaintOutput {
         wake: u64,
@@ -1190,6 +1190,7 @@ pub(super) mod native_drawer {
         ctm: bool,
         hdr_latched: bool,
         direct_latched: bool,
+        tint: Option<Color32>,
     }
 
     impl PaintOutput {
@@ -1206,7 +1207,21 @@ pub(super) mod native_drawer {
                 ctm: live_compositor_supports_ctm(),
                 hdr_latched: live_output_hdr_active(),
                 direct_latched: live_direct_scanout_active(),
+                tint: None,
             }
+        }
+
+        pub(in crate::bigpicture) fn with_plan(mut self, plan: &ColorPassPlan) -> Self {
+            // Capture is admitted only for a live native peer. Compare the
+            // actual quantized tint the panel could paint, not knob values.
+            self.tint = self.visible_tint(plan, true);
+            self
+        }
+
+        fn visible_tint(&self, plan: &ColorPassPlan, current_native_peer: bool) -> Option<Color32> {
+            placement_alpha(
+                plan, current_native_peer, self.evidence, self.ctm, self.hdr_latched, self.direct_latched,
+            )
         }
 
         pub(in crate::bigpicture) fn observe(last: &mut Option<Self>, current: Option<Self>) -> bool {
@@ -1458,18 +1473,11 @@ pub(super) mod native_drawer {
             // this pass using the previous output decision. Re-enter via the
             // existing native frame waker; do not start a separate poller.
             let current = PaintOutput::capture();
-            if current != before {
+            if current != (PaintOutput { tint: None, ..before }) {
                 ui.ctx().request_repaint();
                 return;
             }
-            let Some(tint) = placement_alpha(
-                plan,
-                current_native_peer,
-                current.evidence,
-                current.ctm,
-                current.hdr_latched,
-                current.direct_latched,
-            ) else {
+            let Some(tint) = current.visible_tint(plan, current_native_peer) else {
                 return;
             };
             if crate::odin_resume::recovery::global_wake_epoch() == before.wake
@@ -1548,7 +1556,14 @@ pub(super) mod native_drawer {
                 ctm: false,
                 hdr_latched: false,
                 direct_latched: false,
+                tint: None,
             };
+            let warm = evaluate_color_pipeline_for_scanout(
+                &DisplayColorParams { temperature_k: 4100, ..Default::default() },
+                false, false, false,
+            );
+            let tinted = sdr.with_plan(&warm);
+            assert!(tinted.tint.is_some());
             let different_output = PaintOutput {
                 output: Some(ColorOutputIdentity { node: 11, activation: 101 }),
                 ..sdr
@@ -1580,6 +1595,12 @@ pub(super) mod native_drawer {
             for (next, changed) in [
                 (Some(sdr), true),
                 (Some(sdr), false), // equivalent fresh broker evidence
+                (Some(tinted), true),
+                (Some(tinted), false), // fresh evidence + identical visible tint
+                (Some(ctm_active.with_plan(&warm)), true), // hardware CTM drops old tint
+                (Some(ctm_active), false),
+                (Some(tinted), true), // fresh SDR redraw restores it
+                (Some(sdr), true),    // a confirmed neutral plan must erase it too
                 (Some(ctm_active), true),
                 (Some(ctm_active), false),
                 (Some(hdr_latched), true),
@@ -1605,6 +1626,94 @@ pub(super) mod native_drawer {
             ] {
                 assert_eq!(PaintOutput::observe(&mut last, next), changed);
                 assert_eq!(last, next);
+            }
+        }
+
+        #[test]
+        fn w53_native_drawer_dirties_when_night_or_color_plan_changes_across_idle_frames() {
+            let plan = |params| evaluate_color_pipeline_for_scanout(&params, false, false, false);
+            let base = DisplayColorParams::default();
+            let neutral = plan(base);
+            let night = plan(DisplayColorParams {
+                night_mode_enabled: true, night_mode_strength: 0.38, ..base
+            });
+            let warmer_night = plan(DisplayColorParams {
+                night_mode_enabled: true, night_mode_strength: 0.83, ..base
+            });
+            let cool = plan(DisplayColorParams { temperature_k: 8500, ..base });
+            let sdr = PaintOutput {
+                wake: 7, evidence: Some(known_composited_sdr()),
+                output: Some(ColorOutputIdentity { node: 10, activation: 100 }),
+                ctm: false, hdr_latched: false, direct_latched: false, tint: None,
+            };
+            assert_ne!(sdr.with_plan(&night).tint, sdr.with_plan(&warmer_night).tint);
+
+            let hdr = PaintOutput { hdr_latched: true, ..sdr };
+            let ctm = PaintOutput { ctm: true, ..sdr };
+            let direct = PaintOutput { direct_latched: true, ..sdr };
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0 / 1.42, 1080.0 / 1.42));
+            let strip = |l, r| Rect::from_min_max(pos2(l / 1.42, 0.0), pos2(r / 1.42, screen.bottom()));
+            for side in [Side::Guide, Side::Qam] {
+                let ctx = Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut last = None;
+                let mut retained = None;
+                for (frame, (output, plan, dirty, visible)) in [
+                    (sdr, neutral, true, false),
+                    (sdr, night, true, true),
+                    (sdr, night, false, true),
+                    (sdr, warmer_night, true, true),
+                    (sdr, neutral, true, false),
+                    (sdr, neutral, false, false),
+                    (sdr, cool, true, true),
+                    (hdr, cool, true, false),
+                    (hdr, night, false, false),
+                    (ctm, cool, true, false),
+                    (ctm, warmer_night, false, false),
+                    (direct, warmer_night, true, false),
+                    (sdr, warmer_night, true, true),
+                ].into_iter().enumerate() {
+                    let current = output.with_plan(&plan);
+                    assert_eq!(PaintOutput::observe(&mut last, Some(current)), dirty);
+                    assert_eq!(current.tint.is_some(), visible);
+                    if !dirty {
+                        assert_eq!(retained, current.tint);
+                        continue;
+                    }
+
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen), time: Some((frame + 1) as f64), ..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+                    let mut rendered = ctx.run_ui(raw, |ui| {
+                        let start = PaintStart::begin(ui, side).unwrap();
+                        let duplicate = PaintStart::begin(ui, side).unwrap();
+                        let p = ui.painter();
+                        match side {
+                            Side::Guide => { p.rect_filled(strip(0.0, 480.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2); }
+                            Side::Qam => {
+                                p.rect_filled(strip(1428.0, 1496.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                                p.rect_filled(strip(1496.0, 1920.0), CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                            }
+                        }
+                        let first = start.finish(ui, screen).unwrap();
+                        let second = duplicate.finish(ui, screen).unwrap();
+                        if let Some(tint) = current.tint {
+                            first.paint_checked(ui, tint);
+                            second.paint_checked(ui, tint);
+                        }
+                    });
+                    textures.finish(&mut rendered);
+                    assert!((rendered.pixels_per_point - 1.42).abs() < 0.001);
+                    let colors: Vec<_> = rendered.shapes.iter().filter_map(|shape| {
+                        let egui::Shape::Mesh(mesh) = &shape.shape else { return None; };
+                        let color = mesh.vertices.first().unwrap().color;
+                        assert!(mesh.vertices.iter().all(|v| v.color == color));
+                        Some(color)
+                    }).collect();
+                    assert_eq!(colors, current.tint.into_iter().collect::<Vec<_>>());
+                    retained = colors.first().copied();
+                }
             }
         }
 

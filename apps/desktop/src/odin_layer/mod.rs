@@ -273,6 +273,31 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn passive_lifecycle_fixture() -> (Self, impl FnOnce() -> bool) {
+        use std::io::Read;
+        let (_sender, events) = mpsc::channel();
+        let (frames, queued) = mpsc::sync_channel(8);
+        let (wake, mut worker) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        worker.set_nonblocking(true).unwrap();
+        let host = Self {
+            events, frames, wake, commit_latch: Arc::new(CommitLatch::default()),
+            keyboard_ticket: 0, track_pages: false, drew_pages: false,
+        };
+        // A late Hide could still reach the mpsc queue, but it could not
+        // signal the worker after shutdown. Require the real wake before EOF.
+        let hidden_before_close = move || {
+            let mut signal = [0];
+            matches!(queued.try_recv(), Ok(Work::Hide))
+                && matches!(queued.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+                && matches!(worker.read(&mut signal), Ok(1))
+                && signal == [1]
+                && matches!(worker.read(&mut signal), Ok(0))
+        };
+        (host, hidden_before_close)
+    }
+
     pub fn open(repaint: egui::Context, keyboard: Option<KeyboardTarget>, trace: bool) -> io::Result<Self> {
         Self::spawn(repaint, keyboard, trace, false, false, false)
     }
