@@ -77,9 +77,9 @@ impl DeckyVisualPrefs {
     /// Secondary WebViews may read before the drawer publishes its first frame
     /// or after a reconnect. Only accessibility comes from the context.
     pub(super) fn from_ctx(ctx: &egui::Context, instant_menus: bool, fallback_scale: u8) -> Self {
-        let fallback_motion = instant_menus || crate::bigpicture::paint::is_reduced_motion_ctx(ctx);
+        let fallback_motion = crate::bigpicture::paint::is_reduced_motion_ctx(ctx);
         let (motion, contrast, scale) = ctx.data(|d| (
-            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion")).unwrap_or(false) || fallback_motion,
+            instant_menus || d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion")).unwrap_or(fallback_motion),
             d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false),
             d.get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct")).unwrap_or(fallback_scale),
         ));
@@ -668,6 +668,47 @@ mod tests {
                       "font-size: 125%;", "transition-duration: 0ms !important;"] {
             assert!(css.contains(token), "{token}");
         }
+    }
+
+    #[test]
+    fn w53_from_ctx_explicit_false_restores_reduced_motion_over_stale_paint_flag() {
+        let ctx = egui::Context::default();
+        let motion_key = egui::Id::unique("aurora_decky_live_reduced_motion");
+        let css_key = egui::Id::unique("aurora_decky_live_theme_css");
+        let cache_key = egui::Id::unique(VISUAL_PREF_CACHE_KEY);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        assert!(DeckyVisualPrefs::from_ctx(&ctx, false, 125).reduced_motion);
+
+        ctx.data_mut(|d| d.insert_temp(motion_key, true));
+        let reduced = DeckyVisualPrefs::from_ctx(&ctx, false, 125);
+        assert!(reduced.reduced_motion);
+        let css = reduced.render_css_variables();
+        assert!(css.contains("transition-duration: 0ms !important;"));
+        assert!(css.contains("scroll-behavior: auto;"));
+        ctx.data_mut(|d| {
+            d.insert_temp(cache_key, reduced);
+            d.insert_temp(css_key, css);
+        });
+
+        // The settings publisher invalidates the stylesheet but may be read by
+        // Decky's background host before the native paint flag is updated.
+        ctx.data_mut(|d| {
+            d.insert_temp(motion_key, false);
+            let _ = d.remove_temp::<String>(css_key);
+        });
+        assert!(crate::bigpicture::paint::is_reduced_motion_ctx(&ctx));
+        let restored = DeckyVisualPrefs::from_ctx(&ctx, false, 125);
+        assert!(!restored.reduced_motion);
+        assert_eq!(restored.ui_scale_pct, 125);
+        let css = restored.css_for_ctx(&ctx, css_key);
+        assert!(css.contains("scroll-behavior: smooth;"));
+        assert!(!css.contains("0ms !important;"));
+        assert!(DeckyVisualPrefs::from_ctx(&ctx, true, 125).reduced_motion);
+
+        ctx.data_mut(|d| { let _ = d.remove_temp::<bool>(motion_key); });
+        assert!(DeckyVisualPrefs::from_ctx(&ctx, false, 125).reduced_motion);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, false);
+        assert!(!DeckyVisualPrefs::from_ctx(&ctx, false, 125).reduced_motion);
     }
 
     #[test]
