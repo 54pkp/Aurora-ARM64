@@ -26,7 +26,7 @@ PRODUCERS = {"run_ui", "end_pass"}
 CONTEXT_WRITERS = {"data_mut", "memory_mut", "input", "input_mut", "output", "output_mut", "graphics", "graphics_mut"}
 CONTEXT_READERS = {"data", "memory", "options"}
 CONTEXT_GETTERS = {"viewport_id", "cumulative_frame_nr", "cumulative_pass_nr"}
-HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|TexturesDelta|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|TexturesDelta|FullOutput|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
 DISCARD_CALLS = {"drop", "mem::forget"}
 PRE_FINISH_PANIC_MACROS = {
     "assert",
@@ -61,6 +61,8 @@ REASONS = {
     "unconsumed-clone": "FullOutput/TexturesDelta is cloned before the original frame is consumed, leaving an unconsumed texture delta",
     "unguarded-frame-path": "one reachable arm can leave the frame without a texture consumer; finish it on both paths or before branching",
     "panic-before-finish": "may panic or exit before FullOutput's TexturesDelta is guarded (epaint Drop double-panics and aborts); finish the frame first or move raw texture assertions into with_frame",
+    "synthetic-delta-clear": "test clears a locally populated TexturesDelta without consumption; use the shared FrameTextures guard",
+    "synthetic-delta-escape": "test may unwind or exit with locally queued texture commands; guard them before the assertion or early exit",
     "private-delta-clear": "borrowed TexturesDelta is cleared without any evident data consumption; preserve the real decode/upload or use the shared guard",
     "manual-test-delta": "test manually extracts both set and free instead of using the shared persistent FrameTextures consumer; keep pixel sampling in with_frame",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
@@ -2804,6 +2806,357 @@ class Syntax:
                 return self.evidence(first, last + 5, "manual-test-delta", path, first)
         return None
 
+    def synthetic_test_deltas(self, path: str):
+        """Track definite commands in simple, explicitly constructed test locals.
+
+        Unlike run_ui/end_pass, a default delta is empty. Read-only borrowing
+        does not retire commands; a direct whole-owner handoff does. Do not
+        speculate across aliases, deferred code, or ambiguous type names.
+        """
+        if FRAME_TYPES.isdisjoint(self.t):
+            return
+
+        def egui_path(words):
+            return words in (
+                ["egui", "::", words[-1]], ["epaint", "::", words[-1]],
+                ["egui", "::", "epaint", "::", words[-1]],
+            ) if words and words[-1] in FRAME_TYPES else False
+
+        unwind_names = {"catch_unwind", "AssertUnwindSafe"}
+        type_names = FRAME_TYPES | {"egui", "epaint", "std"}
+        shadows = []
+        unwind_imports = []
+        for i, word in enumerate(self.t):
+            if word in type_names and self.at(i - 1) in {
+                "struct", "enum", "union", "type", "trait", "mod",
+            }:
+                shadows.append((self.parent[i], word))
+            if word in unwind_names and (self.at(i - 1) == "fn" or self.declaration(i)):
+                shadows.append((self.parent[i], word))
+            if word != "use":
+                continue
+
+            def imports(start, end, prefix):
+                part = prefix[:]
+                j = start
+                while j < end:
+                    tok = self.at(j)
+                    if tok in {",", ";"}:
+                        part = prefix[:]
+                    elif tok == "{":
+                        close = self.pair[j]
+                        imports(j + 1, close, part)
+                        part = prefix[:]
+                        j = close
+                    elif tok == "as":
+                        alias = self.at(j + 1)
+                        if alias in type_names | unwind_names:
+                            shadows.append((self.parent[i], alias))
+                        j += 1
+                    elif tok in unwind_names and self.at(j + 1) in {",", ";", "}"}:
+                        parts = ["std", "::", "panic", "::"]
+                        owner = (self.parent[i], tok)
+                        if part in (parts, ["::", *parts]):
+                            unwind_imports.append(owner)
+                        else:
+                            shadows.append(owner)
+                    elif tok in type_names and self.at(j + 1) in {",", ";", "}"}:
+                        if (tok in FRAME_TYPES and not egui_path(part + [tok])) or (
+                            tok not in FRAME_TYPES and part not in ([], ["::"])
+                        ):
+                            shadows.append((self.parent[i], tok))
+                    else:
+                        part.append(tok)
+                    j += 1
+
+            end = next((j for j in self.siblings(i + 1, self.scope_end(i))
+                        if self.at(j) == ";"), None)
+            if end is not None:
+                imports(i + 1, end + 1, [])
+
+        def frame_type(words, visible):
+            if not words or words[-1] not in FRAME_TYPES:
+                return None
+            if words[:1] == ["::"]:
+                return words[-1] if egui_path(words[1:]) else None
+            if words[0] not in visible and (len(words) == 1 or egui_path(words)):
+                return words[-1]
+            return None
+
+        for i, word in enumerate(self.t):
+            if word != "let":
+                continue
+            local = i + 1 + (self.at(i + 1) == "mut")
+            name = self.at(local)
+            if name == "_" or not IDENT.fullmatch(name):
+                continue
+            op = local + 1
+            annotation = []
+            if self.at(op) == ":":
+                eq = next((j for j in range(op + 1, min(op + 12, len(self.t)))
+                           if self.at(j) in {"=", ";", "{", "}", "("}), -1)
+                if eq < 0:
+                    continue
+                annotation = self.t[op + 1:eq]
+                op = eq
+            if self.at(op) != "=":
+                continue
+            close = next((j for j in range(op + 1, min(op + 15, len(self.t)))
+                          if self.at(j) in {";", "(", "{", "}"}), -1)
+            if close < 0:
+                continue
+            ancestors = {-1, *self.ancestors(local)}
+            visible = {word for owner, word in shadows if owner in ancestors}
+            if self.seq(close, "(", ")", ";") and self.seq(close - 2, "::", "default"):
+                constructor = self.t[op + 1:close - 2]
+                kind = frame_type(constructor, visible)
+                if kind is None and constructor in (["Default"], ["std", "::", "default", "::", "Default"]):
+                    kind = frame_type(annotation, visible)
+                start = close + 3
+            elif self.at(close) == "{" and self.at(self.pair[close] + 1) == ";":
+                # A manually assembled FullOutput may contain arbitrary
+                # fields. Only prove commands added afterwards.
+                kind = frame_type(self.t[op + 1:close], visible)
+                start = self.pair[close] + 2
+            else:
+                continue
+            if kind is None or not self.in_test_context(local, path):
+                continue
+            panic_imports = {word for owner, word in unwind_imports if owner in ancestors} - visible
+            yield from self.synthetic_delta_events(local, start, name, kind, path, panic_imports, "std" in visible)
+
+    def synthetic_delta_events(self, local, start, name, kind, path, panic_imports, std_shadowed):
+        findings = []
+        handoffs: dict[int, set[str]] = {}
+        reported = set()
+        all_fields = {"set", "free"}
+
+        def record(lo, hi, code, detail):
+            if (lo, code) in reported:
+                return
+            reported.add((lo, code))
+            ev = self.evidence(lo, hi, code, path)
+            findings.append(Finding(ev.path, ev.line, ev.code, ev.signature, f"{name}: {detail}"))
+
+        def receiver(k):
+            return self.at(k) == name and self.at(k - 1) not in {".", "::", "'"}
+
+        def owned_path(k):
+            if kind == "FullOutput" and self.seq(k + 1, ".", "textures_delta"):
+                return k + 3, True
+            return k + 1, kind == "TexturesDelta"
+
+        def std_panic_call(op, call):
+            if self.at(op) != "(" or self.at(op - 1) != call:
+                return None
+            p = op - 1
+            while self.at(p - 1) == "::" and IDENT.fullmatch(self.at(p - 2)):
+                p -= 2
+            if p == op - 1:
+                return p if call in panic_imports and self.at(p - 1) not in {".", "::"} else None
+            if self.t[p:op] == ["std", "::", "panic", "::", call]:
+                absolute = self.at(p - 1) == "::"
+                return p - int(absolute) if absolute or not std_shadowed else None
+            return None
+
+        def synchronous_unwind(k, target):
+            # The standard library synchronously invokes this exact inline
+            # closure, unlike an arbitrary callback or a stored closure.
+            if not self.seq(k, "||", "{"):
+                return False
+            parent = self.parent[k]
+            first = k - (self.at(k - 1) == "move")
+            if first != parent + 1 or self.at(parent) != "(":
+                return False
+            if self.t[target:self.pair[parent]] not in ([], [","]):
+                return False
+            wrapper = std_panic_call(parent, "AssertUnwindSafe")
+            if wrapper is None:
+                return std_panic_call(parent, "catch_unwind") is not None
+            outer = self.parent[parent]
+            return (wrapper == outer + 1 and std_panic_call(outer, "catch_unwind") is not None
+                    and self.t[self.pair[parent] + 1:self.pair[outer]] in ([], [","]))
+
+        def conditional(k, hi, initial, loops):
+            body = next((j for j in self.siblings(k + 1, hi) if self.at(j) == "{"), hi)
+            if body == hi:
+                return None
+            pending = walk(k + 1, body, initial, loops)
+            end = self.pair[body]
+            target = [name] if kind == "TexturesDelta" else [name, ".", "textures_delta"]
+            empty_only = bool(pending) and self.t[k + 1:body] == target + [".", "is_empty", "(", ")"]
+            left = None if empty_only else walk(body + 1, end, pending, loops)
+            if self.seq(end + 1, "else", "{"):
+                right_end = self.pair[end + 2]
+                right = walk(end + 3, right_end, pending, loops)
+                return right if left is None else left & right, right_end + 1
+            if self.seq(end + 1, "else", "if"):
+                alternate = conditional(end + 2, hi, pending, loops)
+                if alternate is not None:
+                    right, alternate_end = alternate
+                    return right if left is None else left & right, alternate_end
+            return pending if left is None else left & pending, end + 1
+
+        def walk(lo, hi, pending, loops=0):
+            # Track definite liveness only. Fork simple if/else blocks from the
+            # same state; never let a conditional consumer prove both paths.
+            pending = pending.copy()
+            k = lo
+            while k < hi:
+                w = self.at(k)
+                if w in {"|", "||"}:
+                    target = self._skip_closure(k, hi)
+                    if target is not None:
+                        if synchronous_unwind(k, target):
+                            before = len(findings)
+                            after = walk(k + 2, target - 1, pending, loops)
+                            # If a risk occurs before the handoff, a caught
+                            # unwind can leave this owner active after the call.
+                            if len(findings) == before:
+                                pending &= after
+                        k = target
+                        continue
+                if w in {"fn", "mod", "const", "async", "match"} and self.at(k - 1) not in {".", "::"}:
+                    body = next((j for j in self.siblings(k + 1, hi)
+                                 if self.at(j) in {"{", ";"}), hi)
+                    if body < hi:
+                        # Matching arms, nested items and deferred bodies
+                        # have their own control flow, not a proven join.
+                        if w == "match" and name in self.t[k:self.pair.get(body, body) + 1]:
+                            pending.clear()
+                        k = self.pair.get(body, body) + 1
+                        continue
+                if w == "if" and self.at(k - 1) not in {".", "::"}:
+                    branch = conditional(k, hi, pending, loops)
+                    if branch is not None:
+                        pending, k = branch
+                        continue
+                if w in {"&&", "||"}:
+                    end = next((j for j in self.siblings(k + 1, hi)
+                                if self.at(j) in {";", ","}), hi)
+                    walk(k + 1, end, pending, loops)
+                    k = end
+                    continue
+                if receiver(k) and self.declaration(k):
+                    if self.seq(k + 1, "=", name, ";"):
+                        # The same object was moved into an inline binding,
+                        # e.g. to exercise its destructor during unwinding.
+                        k += 4
+                        continue
+                    # A different shadow ends this binding in this block.
+                    return pending
+                if receiver(k):
+                    after, is_delta = owned_path(k)
+                    fields = all_fields
+                    method_at = after + 1
+                    if (is_delta and self.at(after) == "." and self.at(after + 1) in all_fields
+                            and self.at(after + 2) == "."):
+                        fields = {self.at(after + 1)}
+                        method_at = after + 3
+                    method = self.at(method_at)
+                    if (is_delta and self.at(method_at - 1) == "." and
+                            self.at(method_at + 1) == "(" and
+                            method in {"push", "free", "insert", "clear"}):
+                        close = self.pair[method_at + 1]
+                        pending = walk(method_at + 2, close, pending, loops)
+                        if method == "clear" and close == method_at + 2:
+                            if pending & fields and kind != "FullOutput":
+                                record(k, close + 1, "synthetic-delta-clear", "nonempty texture commands")
+                            # Manually constructed FullOutput already receives
+                            # the existing bare-clear finding for this syntax.
+                            pending -= fields
+                        elif fields != all_fields:
+                            if method in {"push", "insert"} and close > method_at + 2:
+                                pending |= fields
+                        elif method in {"push", "free"} and close > method_at + 2:
+                            pending.add("set" if method == "push" else "free")
+                        k = close + 1
+                        continue
+                    if self.at(after) == "=":
+                        # Stop at uncertain replacement; same-named values
+                        # after this point need their own constructor proof.
+                        return set()
+                    if self.at(after) in {",", ")"}:
+                        call = self.call_parens(k)
+                        first = k - 2 if self.seq(k - 2, "&", "mut") else k
+                        if (call is not None and not call[0].endswith("!")
+                                and IDENT.fullmatch(call[0]) and self.at(first - 1) in {"(", ","}
+                                and self.parent[first] == call[1]):
+                            if call[0] not in DISCARD_CALLS:
+                                handoffs[call[2]] = all_fields
+                            elif pending and first == k:
+                                record(k, after, "synthetic-delta-escape", "explicit discard")
+                                pending.clear()
+                    if (self.at(after) == ";" and
+                            (self.at(k - 1) == "=" or self.seq(k - 3, "=", "&", "mut"))):
+                        # Direct moves or escaping mutable aliases are
+                        # uncertain; simple read-only aliases do not count.
+                        if pending and self.wildcard(k):
+                            record(k, after, "synthetic-delta-escape", "wildcard discard")
+                        pending.clear()
+                if IDENT.fullmatch(w) and self.at(k + 1) == "!" and self.at(k + 2) in OPEN:
+                    op = k + 2
+                    end = self.pair[op]
+                    if w in PRE_FINISH_PANIC_MACROS:
+                        # The condition (and both operands of assert_eq/ne)
+                        # executes before the assertion; format arguments
+                        # are conditional and cannot prove a valid handoff.
+                        if "assert" in w:
+                            cursor = op + 1
+                            for _ in range(2 if w.endswith(("_eq", "_ne")) else 1):
+                                stop = next((j for j in self.siblings(cursor, end)
+                                             if self.at(j) == ","), end)
+                                pending = walk(cursor, stop, pending, loops)
+                                cursor = stop + 1
+                        if pending:
+                            record(k, end + 1, "synthetic-delta-escape", w + "!")
+                    elif any(receiver(j) and (
+                        self.seq(j - 2, "&", "mut") or
+                        (self.at(j - 1) in {"(", ","} and self.at(owned_path(j)[0]) in {",", ")", "}"})
+                    ) for j in range(op + 1, end)):
+                        # An unknown macro may take or mutate this local;
+                        # mere read-only logging does not affect liveness.
+                        pending.clear()
+                    k = end + 1
+                    continue
+                if (w == "return" or (w in {"break", "continue"} and loops == 0)) and pending:
+                    last = next((j for j in self.siblings(k + 1, hi) if self.at(j) == ";"), hi)
+                    # Evaluate a returned expression before deciding whether
+                    # it actually leaves this owner holding commands.
+                    after_expr = walk(k + 1, last, pending, loops)
+                    if after_expr and self.t[k + 1:last] != [name] and not (
+                        kind == "FullOutput" and self.t[k + 1:last] == [name, ".", "textures_delta"]
+                    ):
+                        record(k, min(last + 1, hi), "synthetic-delta-escape", "early " + w)
+                    k = last + 1
+                    continue
+                if w == "?" and pending and self.at(k + 1) != "Sized" and (
+                    self.at(k - 1) in {")", "]", "}"} or
+                    (IDENT.fullmatch(self.at(k - 1)) and self.at(k - 1) not in NON_TRY_PREV)
+                ):
+                    record(k, k + 1, "synthetic-delta-escape", "early ?")
+                if w == "." and self.at(k + 1) in PRE_FINISH_UNWRAP_METHODS and self.at(k + 2) == "(":
+                    close = self.pair[k + 2]
+                    pending = walk(k + 3, close, pending, loops)
+                    if pending:
+                        record(k, close + 1, "synthetic-delta-escape", self.at(k + 1) + "()")
+                    k = close + 1
+                    continue
+                if w in OPEN:
+                    end = self.pair[k]
+                    head = self.t[self.statement_start(k):k] if w == "{" else []
+                    is_loop = bool(head and head[0] in {"for", "while", "loop"})
+                    after = walk(k + 1, end, pending, loops + int(is_loop))
+                    pending = pending & after if is_loop else after
+                    pending -= handoffs.pop(end, set())
+                    k = end + 1
+                    continue
+                k += 1
+            return pending
+
+        walk(start, self.scope_end(local), set())
+        return findings
+
     def private_delta_clears(self, path: str):
         """Direct typed borrowed delta adapters that only inspect metadata then clear.
 
@@ -2955,6 +3308,7 @@ class Syntax:
                     findings.append(self.evidence(start, self.pair[op] + 1, "explicit-discard", path, op))
         extra = list(self.misplaced_cache_uses(path)) if "FrameTextures" in self.t else []
         extra.extend(clone_findings)
+        extra.extend(self.synthetic_test_deltas(path))
         need_ctx_checks = (
             (not CONTEXT_GETTERS.isdisjoint(self.t) and not CONTEXT_WRITERS.isdisjoint(self.t))
             or "finish_frame" in self.t

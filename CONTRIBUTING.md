@@ -85,6 +85,23 @@ Keep texture lifetime management in the shared guard; sample pixels and
 retain real decode/validation within its protected callback or an actual
 renderer that takes ownership.
 
+Synthetic commands have the same lifetime rule. Put nonempty test batches in a
+`FullOutput::default()` and use the same persistent cache even without `run_ui`:
+
+```rust
+let mut out = egui::FullOutput::default();
+out.textures_delta.free(id); // previously uploaded to this test cache
+textures.with_frame(&mut out, |frame, out| {
+    assert!(frame.image(id).is_some());
+    assert!(!out.textures_delta.is_empty());
+});
+assert!(textures.image(id).is_none());
+```
+
+Do not replace the guard with `clear`, `set.clear`, or `free.clear`. Read-only
+empty deltas, real renderer validation and the explicit closing retirement
+path retain their existing behavior.
+
 Read the viewport ID and frame or pass counters before entering a
 `Context::data_mut` callback. Accessing the same Context there, including
 through `finish_frame`, can deadlock. Avoid indirect reentry as well: compute
