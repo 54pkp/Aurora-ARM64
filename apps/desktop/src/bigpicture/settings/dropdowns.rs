@@ -2480,6 +2480,72 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
     }
 }
 
+// A real upward contact starts inside the painted list and can travel to the
+// top of the input viewport. A short vertical change can still be a drag:
+// the production threshold is Euclidean distance > 8, not vertical distance.
+#[cfg(test)]
+fn w53_compat_clip_drag(
+    variant: &str, screen: Rect, body: Rect, rows: &[Rect],
+) -> Result<(usize, egui::Pos2, egui::Pos2), String> {
+    let min = paint::MIN_HIT_TARGET_PX;
+    // Remaining travel to the last measured row's bottom. Native trailing
+    // padding only extends the clamp beyond this. No bottom-clipped target
+    // can exist in that extra range: even the last row is already visible.
+    let scroll = rows.last().map_or(0.0, |r| (r.bottom() - body.bottom()).max(0.0));
+    let reach = (body.bottom() - screen.top()).min(scroll);
+    if body.height() >= min {
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            // After translation by -dy, intersect(row, body) must have >=44
+            // points of height, with strictly more than 3 below the body.
+            let lo = (row.top() - body.bottom() + min).max(0.0);
+            let hidden_limit = row.bottom() - body.bottom() - 3.0;
+            let hi = reach.min(hidden_limit);
+            if hi < lo || lo >= hidden_limit || hi <= 0.0 { continue; }
+            // Prefer slack; also consider a reachable inclusive endpoint if
+            // rounding the midpoint to pointer coordinates touches a boundary.
+            for dy in [lo + (hi - lo) * 0.5, lo, hi] {
+                let y_min = body.top().max(screen.top() + dy);
+                let start = pos2(body.center().x, y_min + (body.bottom() - y_min) * 0.5);
+                let end = start + vec2(if dy <= 8.0 { 10.0 } else { 0.0 }, -dy);
+                let travel = start.y - end.y;
+                let translated = row.translate(vec2(0.0, -travel));
+                if travel > 0.0 && travel <= scroll && (start - end).length() > 8.0
+                    && body.contains(start) && screen.contains(end)
+                    && translated.bottom() > body.bottom() + 3.0
+                    && translated.intersect(body).height() >= min {
+                    return Ok((i, start, end));
+                }
+            }
+        }
+    }
+    Err(format!("fixture precondition: no reachable bottom-clipped option; variant={variant} \
+        screen={screen:?} body={body:?} rows={rows:?} scroll_room_to_last_row={scroll} drag_limit={reach}"))
+}
+
+#[test]
+fn w53_compat_drag_fixture_uses_reachable_interval_and_rejects_flat_rows() {
+    let body = Rect::from_min_size(egui::Pos2::ZERO, vec2(350.0, 270.0));
+    let row = |top, height| Rect::from_min_size(pos2(0.0, top), vec2(350.0, height));
+    let mut rows: Vec<_> = (0..11).map(|i| row(i as f32 * 44.0, 44.0)).collect();
+    rows.push(row(484.0, 80.0));
+    // The old half-visible sample needs 276 points; the real interval
+    // includes offsets 258..=270 inside this 270-point input viewport.
+    let (i, start, end) = w53_compat_clip_drag("tight reach", body, body, &rows).unwrap();
+    assert_eq!(i, 11);
+    assert!((258.0..=270.0).contains(&(start.y - end.y)));
+    // A thin surplus over the required hidden edge leaves <1 point of
+    // vertical travel. A diagonal contact still crosses the real drag slop.
+    let short_body = Rect::from_min_size(egui::Pos2::ZERO, vec2(350.0, 150.0));
+    let short_rows = [row(0.0, 80.0), row(80.0, 74.0), row(154.0, 44.0)];
+    let (_, a, b) = w53_compat_clip_drag("short drag", short_body, short_body, &short_rows).unwrap();
+    assert!(a.y > b.y && a.y - b.y < 1.0 && (a - b).length() > 8.0);
+    rows[11] = row(484.0, 44.0);
+    let err = w53_compat_clip_drag("all-44", body, body, &rows).unwrap_err();
+    for field in ["fixture precondition", "variant=all-44", "body=", "rows=", "scroll_room"] {
+        assert!(err.contains(field), "{err}");
+    }
+}
+
 // Exercises the actual Compatibility root, which exists only on Linux.
 // The shared reflow fixture above still runs all real common rows elsewhere.
 #[cfg(target_os = "linux")]
@@ -2500,7 +2566,9 @@ fn w53_compat_clipped_touch_reveals_before_selecting_exact_build() {
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(350.0,350.0));
         let clip=Rect::from_min_max(pos2(0.0,40.0),pos2(350.0,310.0));
         let labels:Vec<_>=(0..16).map(|i|if i==0{"Default".to_owned()}else{
-            format!("{phrase} {i} Preview ARM64 {phrase}")
+            // Explicit lines force real multiline ink on every font/DPR;
+            // do not assume one host's soft-wrap points or invent row heights.
+            format!("{phrase} {i}\nPreview\nARM64\n{phrase}\nBuild {i}\nCompatibility")
         }).collect();
         let mut bp=BigPicture::default();
         bp.open_settings_at(COMPATIBILITY,0.0);
@@ -2534,23 +2602,19 @@ fn w53_compat_clipped_touch_reveals_before_selecting_exact_build() {
         assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
         let sheet=key(&bp);
         let (body,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
-        // Use the real measured multi-line rectangles. A drag positions a
-        // prospective target with >=44px visible and a real hidden suffix.
         let min=paint::MIN_HIT_TARGET_PX;
-        let (target,delta)=rows.iter().enumerate().skip(1).find_map(|(i,r)|{
-            if r.height()<=min+8.0 {return None;}
-            let shown=min+(r.height()-min)*0.5;
-            let d=r.top()+shown-body.bottom();
-            (d>=12.0&&d<body.height()-26.0).then_some((i,d))
-        }).expect("fixture has a scroll-reachable, partly clipped tall option");
-        let start=pos2(body.center().x,body.bottom()-12.0);
-        let end=start-vec2(0.0,delta);
+        let variant=format!("{phrase}, scale={scale}, dpr={ppp}");
+        let (target,start,end)=w53_compat_clip_drag(&variant,ctx.content_rect(),body,&rows)
+            .unwrap_or_else(|err|panic!("{err}"));
+        let before=rows[target];
         assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(start),click(start,true)],vec![]),None);
         assert_eq!(drive(&mut bp,clip,false,vec![Event::PointerMoved(end)],vec![]),None);
         assert_eq!(drive(&mut bp,clip,false,vec![click(end,false),Event::PointerGone],vec![]),None);
         assert_eq!(drive(&mut bp,clip,false,vec![],vec![]),None);
         let (body,rows,_)=compatibility_test_geometry(&ctx,sheet,labels.len());
         let actual=rows[target];
+        assert!(((before.top()-actual.top())-(start.y-end.y)).abs()<0.05,
+            "real drag displacement; variant={variant} before={before:?} actual={actual:?} start={start:?} end={end:?}");
         let visible=actual.intersect(body);
         assert!(actual.bottom()>body.bottom()+3.0 && visible.height()>=min,
             "actual tall clipped row={actual:?} body={body:?}");
