@@ -120,7 +120,13 @@ fn decode_local_image(path: &Path) -> Option<(FileStamp, egui::ColorImage)> {
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
     if image.width() == 0 || image.height() == 0 { return None; }
-    let thumb = image.thumbnail(320, 240).to_rgba8();
+    // The review box is a ceiling. Resampling a smaller source can change
+    // even solid, opaque pixels before they reach the texture.
+    let thumb = if image.width() <= 320 && image.height() <= 240 {
+        image.into_rgba8()
+    } else {
+        image.thumbnail(320, 240).into_rgba8()
+    };
     if file_stamp(&std::fs::metadata(path).ok()?) != Some(stamp) { return None; }
     Some((stamp, egui::ColorImage::from_rgba_unmultiplied(
         [thumb.width() as usize, thumb.height() as usize], thumb.as_raw(),
@@ -685,6 +691,30 @@ mod tests {
         assert!(drafts.get(a).is_none());
         assert!(!drafts.access(0, 0));
         assert!(drafts.entries.is_empty());
+    }
+
+    #[test]
+    fn local_review_preserves_native_pixels_and_bounds_larger_images() {
+        let temp = tempfile::tempdir().unwrap();
+        for (width, height) in [(16, 24), (24, 16), (320, 240), (1, 1)] {
+            let path = temp.path().join(format!("small-{width}x{height}.png"));
+            let source = image::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([x as u8, y as u8, 201, if x == y { 128 } else { 255 }])
+            });
+            source.save(&path).unwrap();
+            let (_, decoded) = decode_local_image(&path).expect("synthetic PNG");
+            assert_eq!(decoded.size, [width as usize, height as usize]);
+            for (pixel, source) in decoded.pixels.iter().zip(source.pixels()) {
+                let [r, g, b, a] = source.0;
+                assert_eq!(*pixel, egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+            }
+        }
+        for (width, height, expected) in [(640, 120, [320, 60]), (120, 480, [60, 240])] {
+            let path = temp.path().join(format!("large-{width}x{height}.png"));
+            image::RgbaImage::from_pixel(width, height, image::Rgba([4, 5, 6, 255]))
+                .save(&path).unwrap();
+            assert_eq!(decode_local_image(&path).unwrap().1.size, expected);
+        }
     }
 
     #[test]
