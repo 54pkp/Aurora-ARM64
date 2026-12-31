@@ -741,20 +741,28 @@ struct CoverFade {
     // None is the neutral matte observed while the very first cover loaded.
     base: Option<(ResidentArt, bool)>,
     start: f64,
+    // Last non-zero opacity actually painted for the incoming art (0.0 until a visible frame paints alpha > 0).
+    painted_opacity: f32,
+    // True while holding a painted partial-opacity cover across a same-family size bucket load.
+    held: bool,
 }
 
 impl CoverFade {
     fn is_early(&self, now: f64) -> bool {
         (0.0..0.075).contains(&(now - self.start))
     }
+
+    fn has_painted_ink(&self) -> bool {
+        (self.painted_opacity * 255.0).round() > 0.0
+    }
 }
 
 impl ResidentCoverEntry {
     // Alternate cover kinds are not a shortcut to an incoming texture
     // that has not yet become the dominant visible layer. In particular,
-    // an early cold fade deliberately has no usable base at all.
+    // an early or held cold fade deliberately has no usable base at all.
     fn visible_art(&self, now: f64) -> Option<&ResidentArt> {
-        match self.fade.as_ref().filter(|fade| fade.is_early(now)) {
+        match self.fade.as_ref().filter(|fade| fade.is_early(now) || fade.held) {
             Some(fade) => fade.base.as_ref().map(|(art, _)| art),
             None => self.art.as_ref(),
         }
@@ -764,6 +772,26 @@ impl ResidentCoverEntry {
 struct CoverLayers {
     base: Option<(egui::load::SizedTexture, bool)>,
     opacity: f32,
+}
+
+struct RetainedCover {
+    base: Option<(egui::load::SizedTexture, bool)>,
+    texture: egui::load::SizedTexture,
+    exact: bool,
+    opacity: f32,
+}
+
+fn same_other_bucket(ctx: &egui::Context, art: &ResidentArt, urls: &[&str], px: Vec2) -> bool {
+    let Some((base, cover, _, _)) = w::parse_sized(&art.uri_hint) else { return false; };
+    if !cover || !urls.contains(&base) || !cover_is_live(ctx, art.texture) { return false; }
+    let target = w::sized_url(base, px, true);
+    target != art.uri_hint && w::parse_sized(&target).is_some()
+}
+
+fn same_size_family(a_uri: &str, b_uri: &str) -> bool {
+    let (Some((base_a, cover_a, _, _)), Some((base_b, cover_b, _, _))) =
+        (w::parse_sized(a_uri), w::parse_sized(b_uri)) else { return false; };
+    cover_a && cover_b && base_a == base_b && a_uri != b_uri
 }
 
 fn cover_is_live(ctx: &egui::Context, texture: egui::load::SizedTexture) -> bool {
@@ -825,21 +853,29 @@ impl ResidentCoverCache {
             if reduced || !now.is_finite() {
                 entry.fade = None;
             } else if changed {
-                // A replacement before the midpoint must not briefly promote a barely visible image.
-                let base = match entry.fade.take().filter(|fade| fade.is_early(now)) {
-                    // None here means the matte was the actual dominant
-                    // source. Do not replace it with the unseen incoming
-                    // texture (or another size that was never on this card).
-                    Some(fade) => fade.base.filter(|(p, _)| cover_is_live(ctx, p.texture)),
-                    None => prior.map(|p| (p, true)).or_else(|| alt
-                        .filter(|p| cover_is_live(ctx, p.texture)).cloned().map(|p| (p, false))),
-                };
-                entry.fade = (!base.as_ref().is_some_and(|(p, _)| p.texture.id == art.texture.id))
-                    .then_some(CoverFade { base, start: now });
+                let continue_fade = prior.as_ref().is_some_and(|p| same_size_family(&p.uri_hint, &art.uri_hint))
+                    && entry.fade.as_ref().is_some_and(|f| {
+                        f.has_painted_ink()
+                            && f.base.as_ref().is_none_or(|(p, _)| cover_is_live(ctx, p.texture))
+                    });
+                if !continue_fade {
+                    // A replacement before the midpoint must not briefly promote a barely visible image.
+                    let base = match entry.fade.take().filter(|fade| fade.is_early(now) || fade.held) {
+                        // None here means the matte was the actual dominant
+                        // source. Do not replace it with the unseen incoming
+                        // texture (or another size that was never on this card).
+                        Some(fade) => fade.base.filter(|(p, _)| cover_is_live(ctx, p.texture)),
+                        None => prior.map(|p| (p, true)).or_else(|| alt
+                            .filter(|p| cover_is_live(ctx, p.texture)).cloned().map(|p| (p, false))),
+                    };
+                    entry.fade = (!base.as_ref().is_some_and(|(p, _)| p.texture.id == art.texture.id))
+                        .then_some(CoverFade { base, start: now, painted_opacity: 0.0, held: false });
+                }
             }
             entry.loading = false;
             entry.art = Some(art);
-            if let Some(fade) = &entry.fade {
+            if let Some(fade) = &mut entry.fade {
+                fade.held = false;
                 let t = (now - fade.start) / 0.150;
                 if (0.0..1.0).contains(&t)
                     && fade.base.as_ref().is_none_or(|(p, _)| cover_is_live(ctx, p.texture))
@@ -856,6 +892,17 @@ impl ResidentCoverCache {
         })
     }
 
+    fn note_painted_fade(&self, key: ResidentCoverKey, id: egui::TextureId, opacity: f32) {
+        if key.app_id == 0 || key.account == 0 || !(opacity > 0.0 && opacity < 1.0) { return; }
+        let mut entries = self.entries.lock();
+        if let Some((_, entry)) = entries.iter_mut().find(|(k, _)| *k == key)
+            && entry.art.as_ref().is_some_and(|a| a.texture.id == id)
+            && let Some(fade) = &mut entry.fade
+        {
+            fade.painted_opacity = opacity;
+        }
+    }
+
     fn remove(&self, key: ResidentCoverKey) {
         self.entries.lock().retain(|(k, _)| *k != key);
     }
@@ -869,17 +916,11 @@ impl ResidentCoverCache {
         if key.app_id==0 || key.account==0{return None;}
         let now = ctx.input(|i| i.time);
         self.with_entry(key,now,|entry,_|{
-            let matches=|art:&ResidentArt|{
-                let Some((base,cover,_,_))=w::parse_sized(&art.uri_hint) else{return false;};
-                if !cover || !urls.contains(&base)||!cover_is_live(ctx,art.texture){return false;}
-                let target=w::sized_url(base,px,true);
-                target!=art.uri_hint && w::parse_sized(&target).is_some()
-            };
             // A fade never promotes an unseen or revoked candidate on a miss.
-            let art=match entry.fade.as_ref().filter(|f|f.is_early(now)) {
-                Some(fade) => fade.base.as_ref().filter(|(a,exact)|*exact&&matches(a))
+            let art=match entry.fade.as_ref().filter(|f|f.is_early(now)||f.held) {
+                Some(fade) => fade.base.as_ref().filter(|(a,exact)|*exact&&same_other_bucket(ctx,a,urls,px))
                     .map(|(a,_)|a.clone()),
-                None => entry.art.as_ref().filter(|a|matches(a)).cloned(),
+                None => entry.art.as_ref().filter(|a|same_other_bucket(ctx,a,urls,px)).cloned(),
             }?;
             let texture=art.texture;
             entry.art=Some(art);
@@ -889,25 +930,62 @@ impl ResidentCoverCache {
         })
     }
 
+    #[cfg(test)]
     fn lookup_live(
         &self, ctx: &egui::Context, key: ResidentCoverKey,
     ) -> Option<(egui::load::SizedTexture, bool)> {
+        self.lookup_live_for_request(ctx, key, &[], Vec2::ZERO)
+            .map(|retained| (retained.texture, retained.exact))
+    }
+
+    fn lookup_live_for_request(
+        &self, ctx: &egui::Context, key: ResidentCoverKey, urls: &[&str], px: Vec2,
+    ) -> Option<RetainedCover> {
         if key.app_id == 0 || key.account == 0 { return None; }
         let now = ctx.input(|i| i.time);
         self.with_entry(key, now, |entry, alt| {
             entry.loading = true;
-            if let Some(fade) = entry.fade.take().filter(|f| f.is_early(now)) {
+            if let Some(fade) = &entry.fade {
+                let active = (0.0..0.150).contains(&(now - fade.start)) || fade.held;
+                if active
+                    && fade.has_painted_ink()
+                    && entry.art.as_ref().is_some_and(|a| same_other_bucket(ctx, a, urls, px))
+                {
+                    let fade = entry.fade.as_mut().unwrap();
+                    fade.held = true;
+                    if fade.base.as_ref().is_some_and(|(p, _)| !cover_is_live(ctx, p.texture)) {
+                        fade.base = None;
+                    }
+                    let base = fade.base.as_ref().map(|(p, exact)| (p.texture, *exact));
+                    let texture = entry.art.as_ref().unwrap().texture;
+                    return Some(RetainedCover {
+                        base,
+                        texture,
+                        exact: true,
+                        opacity: fade.painted_opacity,
+                    });
+                }
+            }
+            if let Some(fade) = entry.fade.take().filter(|f| f.is_early(now) || f.held) {
                 let visible = fade.base.filter(|(p, _)| cover_is_live(ctx, p.texture));
                 entry.art = visible.as_ref().filter(|(_, exact)| *exact).map(|(p, _)| p.clone());
                 // A cold/retired base is authoritative absence. The pending
                 // sample cannot promote the incoming texture to full ink.
-                return visible.map(|(p, exact)| (p.texture, exact));
+                return visible.map(|(p, exact)| RetainedCover {
+                    base: None,
+                    texture: p.texture,
+                    exact,
+                    opacity: 1.0,
+                });
             }
             if let Some(art) = &entry.art {
-                if cover_is_live(ctx, art.texture) { return Some((art.texture, true)); }
+                if cover_is_live(ctx, art.texture) {
+                    return Some(RetainedCover { base: None, texture: art.texture, exact: true, opacity: 1.0 });
+                }
                 entry.art = None;
             }
-            alt.filter(|p| cover_is_live(ctx, p.texture)).map(|p| (p.texture, false))
+            alt.filter(|p| cover_is_live(ctx, p.texture))
+                .map(|p| RetainedCover { base: None, texture: p.texture, exact: false, opacity: 1.0 })
         })
     }
 }
@@ -1158,6 +1236,9 @@ fn paint_capsule_card(
             if (layers.opacity * 255.0).round() == 0.0 {
                 base_exact.unwrap_or(false)
             } else if paint_texture(texture, true, layers.opacity) {
+                if layers.opacity < 1.0 && let Some(m) = meta {
+                    resident_cover_cache(ui).note_painted_fade(m.resident_key(), texture.id, layers.opacity);
+                }
                 true
             } else {
                 if layers.opacity == 1.0 { paint_unloaded_capsule_background(p, shown, cr); }
@@ -1166,11 +1247,28 @@ fn paint_capsule_card(
         }
         (w::CoverStatus::Loading, _) | (w::CoverStatus::Ready, None) => {
             let retained = meta.and_then(|m| {
-                resident_cover_cache(ui).lookup_live(ui.ctx(), m.resident_key())
+                resident_cover_cache(ui).lookup_live_for_request(
+                    ui.ctx(), m.resident_key(), urls, request_size * ui.pixels_per_point(),
+                )
             });
-            if let Some((texture, exact_aspect)) = retained && paint_texture(texture, exact_aspect, 1.0) {
-                resident = true;
-                exact_aspect
+            if let Some(retained) = retained {
+                if retained.opacity < 1.0 {
+                    let base_exact = retained.base
+                        .and_then(|(old, exact)| paint_texture(old, exact, 1.0).then_some(exact));
+                    if base_exact.is_none() { paint_unloaded_capsule_background(p, shown, cr); }
+                    if paint_texture(retained.texture, retained.exact, retained.opacity) {
+                        resident = true;
+                        true
+                    } else {
+                        base_exact.unwrap_or(false)
+                    }
+                } else if paint_texture(retained.texture, retained.exact, 1.0) {
+                    resident = true;
+                    retained.exact
+                } else {
+                    paint_unloaded_capsule_background(p, shown, cr);
+                    false
+                }
             } else {
                 // Cold frame 1 Loading: clean dark matte ONLY — never flash white title text!
                 paint_unloaded_capsule_background(p, shown, cr);
@@ -5247,6 +5345,210 @@ mod tests {
         assert_eq!(frame(0.25, 7, 43, portrait, reused, B, screen, 1.0).0, [(532, 255)]);
         assert!(frame(0.26, 8, 43, portrait, reused, WAIT, screen, 1.0).0.is_empty(),
             "different account owns no former card");
+    }
+
+    #[test]
+    fn w53_home_visible_cold_cover_resize_keeps_painted_opacity() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        const SRC: &str = "https://fixture.invalid/m31u/home_recent.jpg";
+        const OTHER_SRC: &str = "https://fixture.invalid/m31u/other_recent.jpg";
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let handle_1x = ctx.load_texture(
+            "w53-m31u-cover-1x",
+            egui::ColorImage::filled([128, 192], Color32::from_rgb(200, 120, 40)),
+            egui::TextureOptions::LINEAR,
+        );
+        let handle_2x = ctx.load_texture(
+            "w53-m31u-cover-2x",
+            egui::ColorImage::filled([256, 384], Color32::from_rgb(40, 180, 220)),
+            egui::TextureOptions::LINEAR,
+        );
+        let id_1x = handle_1x.id();
+        let id_2x = handle_2x.id();
+        let size_1x = vec2(120.0, 180.0);
+        let size_2x = vec2(180.0, 270.0);
+        let uri_1x = w::sized_url(SRC, size_1x, true);
+        let uri_2x = w::sized_url(SRC, size_2x, true);
+        assert_ne!(uri_1x, uri_2x, "100% -> 150% UI resize must cross #sir-fit bucket");
+
+        struct ResizeLoader {
+            phase: AtomicU8,
+            uri_1x: String,
+            uri_2x: String,
+            id_1x: egui::TextureId,
+            id_2x: egui::TextureId,
+        }
+        impl TextureLoader for ResizeLoader {
+            fn id(&self) -> &str { "w53-m31u-dpi-fade-loader" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+                let phase = self.phase.load(Ordering::Relaxed);
+                if uri == self.uri_1x {
+                    return if phase >= 1 {
+                        Ok(TexturePoll::Ready { texture: SizedTexture::new(self.id_1x, vec2(128.0, 192.0)) })
+                    } else {
+                        Ok(TexturePoll::Pending { size: None })
+                    };
+                }
+                if uri == self.uri_2x {
+                    return if phase >= 2 {
+                        Ok(TexturePoll::Ready { texture: SizedTexture::new(self.id_2x, vec2(256.0, 384.0)) })
+                    } else {
+                        Ok(TexturePoll::Pending { size: None })
+                    };
+                }
+                let base = w::parse_sized(uri).map_or(uri, |(b, ..)| b);
+                if base == OTHER_SRC {
+                    return Ok(TexturePoll::Pending { size: None });
+                }
+                Err(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let loader = Arc::new(ResizeLoader {
+            phase: AtomicU8::new(0),
+            uri_1x,
+            uri_2x,
+            id_1x,
+            id_2x,
+        });
+        ctx.add_texture_loader(loader.clone());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let source = Id::new("w53-m31u-home-source");
+        let hit = Hit { focused: false, activated: false, glow: 0.0, response: None };
+        let expected_tint = |alpha: u8| Color32::from_rgba_unmultiplied(230, 230, 230, alpha);
+
+        let mut run_frame = |time: f64, account: u32, app_id: u32, url: &str, card_size: Vec2, phase: u8| {
+            loader.phase.store(phase, Ordering::Relaxed);
+            let card = Rect::from_min_size(pos2(40.0, 40.0), card_size);
+            let meta = CapsuleCoverMeta {
+                account,
+                app_id,
+                kind: CapsuleCoverKind::Portrait,
+                request_size: card_size,
+                upstream_pending: CardArtProbe::Checked(source),
+            };
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                let shown = sp_capsule_card_with_meta(
+                    ui,
+                    card,
+                    &[url],
+                    meta,
+                    &hit,
+                    SpCapsuleStyle::default(),
+                    1.0,
+                    0.0,
+                    CapsuleArtTreatment::OdinHomeIdle,
+                    |_, _| panic!("pending/ready resize must never emit missing placeholder"),
+                );
+                assert_eq!(shown, card);
+            });
+            let mut rect_layers = Vec::new();
+            let mut mesh_layers = Vec::new();
+            let mut px_1x = None;
+            let mut px_2x = None;
+            textures.with_frame(&mut out, |frame, output| {
+                px_1x = frame.image(id_1x).map(|img| img.pixels[0]);
+                px_2x = frame.image(id_2x).map(|img| img.pixels[0]);
+                for shape in flatten_clipped_shapes(&output.shapes) {
+                    if let egui::Shape::Rect(r) = shape
+                        && let Some(brush) = r.brush.as_ref()
+                        && (brush.fill_texture_id == id_1x || brush.fill_texture_id == id_2x)
+                        && r.fill.a() > 0
+                    {
+                        rect_layers.push((brush.fill_texture_id, r.fill));
+                    }
+                }
+                let paints = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                for prim in paints {
+                    if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive
+                        && (mesh.texture_id == id_1x || mesh.texture_id == id_2x)
+                    {
+                        let mut best: Option<Color32> = None;
+                        for v in &mesh.vertices {
+                            if v.color.a() > 0 && best.is_none_or(|b| v.color.a() > b.a()) {
+                                best = Some(v.color);
+                            }
+                        }
+                        if let Some(color) = best {
+                            mesh_layers.push((mesh.texture_id, color));
+                        }
+                    }
+                }
+            });
+            assert_eq!(rect_layers, mesh_layers, "RectShape brush and tessellated mesh must match");
+            (rect_layers, px_1x, px_2x)
+        };
+
+        // Main path: cold Pending -> Ready (0ms, alpha=0) -> Ready (60ms, alpha=90) ->
+        // cross-bucket Pending (65ms & 80ms, retains alpha=90) -> Ready (90ms, continues at alpha=165) -> 160ms solid.
+        assert!(run_frame(0.000, 7, 42, SRC, size_1x, 0).0.is_empty());
+        assert!(run_frame(0.000, 7, 42, SRC, size_1x, 1).0.is_empty(),
+            "first ready frame must remain alpha=0");
+
+        let (painted_60, px1, px2) = run_frame(0.060, 7, 42, SRC, size_1x, 1);
+        assert_eq!(px1, Some(Color32::from_rgb(200, 120, 40)));
+        assert_eq!(px2, Some(Color32::from_rgb(40, 180, 220)));
+        assert_eq!(painted_60, vec![(id_1x, expected_tint(90))],
+            "60ms cold fade must paint smoothstep(0.40)=0.352 -> alpha=90");
+
+        let (pending_65, _, _) = run_frame(0.065, 7, 42, SRC, size_2x, 1);
+        assert_eq!(pending_65, vec![(id_1x, expected_tint(90))],
+            "cross-bucket pending must hold previously painted alpha=90 instead of snapping to dark matte or 255");
+
+        let (pending_80, _, _) = run_frame(0.080, 7, 42, SRC, size_2x, 1);
+        assert_eq!(pending_80, vec![(id_1x, expected_tint(90))],
+            "continued cross-bucket pending past 75ms must not promote sub-half cover to full brightness");
+
+        let (ready_90, _, _) = run_frame(0.090, 7, 42, SRC, size_2x, 2);
+        assert_eq!(ready_90, vec![(id_2x, expected_tint(165))],
+            "new bucket ready must continue fade (smoothstep(0.60)=0.648 -> alpha=165) without restarting from 0");
+
+        let (ready_160, _, _) = run_frame(0.160, 7, 42, SRC, size_2x, 2);
+        assert_eq!(ready_160, vec![(id_2x, expected_tint(255))]);
+
+        // Counter-example 1: alpha=0 (never painted with alpha > 0) must NOT paint old texture on cross-bucket Pending.
+        assert!(run_frame(1.000, 7, 43, SRC, size_1x, 0).0.is_empty());
+        assert!(run_frame(1.000, 7, 43, SRC, size_1x, 1).0.is_empty());
+        assert!(run_frame(1.060, 7, 43, SRC, size_2x, 1).0.is_empty(),
+            "unpainted alpha=0 cover must not appear during cross-bucket pending");
+
+        // Counter-example 2: source URI change during painted early fade must NOT paint old texture.
+        assert!(run_frame(2.000, 7, 44, SRC, size_1x, 0).0.is_empty());
+        assert!(run_frame(2.000, 7, 44, SRC, size_1x, 1).0.is_empty());
+        assert_eq!(run_frame(2.060, 7, 44, SRC, size_1x, 1).0, vec![(id_1x, expected_tint(90))]);
+        assert!(run_frame(2.065, 7, 44, OTHER_SRC, size_2x, 1).0.is_empty(),
+            "different source URI must not reuse old painted cover");
+
+        // Counter-example 3: account change during painted early fade must NOT paint old texture.
+        assert!(run_frame(3.000, 7, 45, SRC, size_1x, 0).0.is_empty());
+        assert!(run_frame(3.000, 7, 45, SRC, size_1x, 1).0.is_empty());
+        assert_eq!(run_frame(3.060, 7, 45, SRC, size_1x, 1).0, vec![(id_1x, expected_tint(90))]);
+        assert!(run_frame(3.065, 8, 45, SRC, size_2x, 1).0.is_empty(),
+            "different account must not reuse old painted cover");
+
+        // Real texture release verification through the same FrameTextures consumer.
+        drop(handle_1x);
+        drop(handle_2x);
+        let mut released = ctx.run_ui(egui::RawInput {
+            time: Some(3.100),
+            screen_rect: Some(screen),
+            ..Default::default()
+        }, |_| {});
+        textures.finish(&mut released);
+        assert!(textures.image(id_1x).is_none(), "1x texture must be freed");
+        assert!(textures.image(id_2x).is_none(), "2x texture must be freed");
     }
 
     #[test]
