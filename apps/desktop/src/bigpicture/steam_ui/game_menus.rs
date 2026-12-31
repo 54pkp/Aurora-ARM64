@@ -7710,6 +7710,17 @@ fn properties_local_privacy_note(
     s: f32,
     odin: bool,
 ) -> Option<(Rect, std::sync::Arc<egui::Galley>)> {
+    properties_privacy_note_layout(p, row, note, s, odin, false)
+}
+
+fn properties_privacy_note_layout(
+    p: &egui::Painter,
+    row: Rect,
+    note: &str,
+    s: f32,
+    odin: bool,
+    detached: bool,
+) -> Option<(Rect, std::sync::Arc<egui::Galley>)> {
     let (pad, track, hit_outset) = if odin {
         ((12.0 * s).min(row.width() * 0.08),
             (SpMetrics::TOGGLE_WIDTH * s).min(row.width() * 0.25), 0.0)
@@ -7720,7 +7731,7 @@ fn properties_local_privacy_note(
     };
     let inline_width = (row.width() - 2.0 * pad - track - 12.0 * s).max(1.0);
     let font = w::font(SpTypography::FIELD_DESC * s);
-    if paint::text_width(p, note, font.clone()) <= inline_width {
+    if !detached && paint::text_width(p, note, font.clone()) <= inline_width {
         return None;
     }
     let note_pad = pad.min(row.width() * 0.25);
@@ -7735,6 +7746,112 @@ fn properties_local_privacy_note(
         vec2(note_width, galley.size().y),
     );
     Some((rect, galley))
+}
+
+// Independent noninteractive help, never part of the switch's hit rectangle
+// or subtitle. Known Busy keeps its own status; an absent provider has no
+// misleading help/Off state.
+fn paint_properties_hidden_caption(ui: &Ui, row: Rect, clip: Rect, s: f32,
+    odin: bool, known_scope: bool, lang: i18n::Lang) -> Option<Rect>
+{
+    if !known_scope { return None; }
+    let note = t!("Hiding changes only your Aurora library visibility. Find the game again in Hidden Games. Steam game privacy is unchanged.", @lang lang);
+    let (bounds, galley) = properties_privacy_note_layout(ui.painter(), row, note, s, odin, true)?;
+    let visible = bounds.intersect(clip).intersect(ui.clip_rect());
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        paint::line_galley(&p, bounds.left_top(), Align2::LEFT_TOP, note,
+            galley, SpPalette::GREYNEUTRAL_11);
+    }
+    Some(bounds)
+}
+
+#[test]
+fn m34v_properties_hidden_caption_is_detached_known_and_never_expands_hit() {
+    use crate::builtin::library::PropertyHiddenReview;
+    let note_label = |lang| t!("Hiding changes only your Aurora library visibility. Find the game again in Hidden Games. Steam game privacy is unchanged.", @lang lang);
+    let id = Id::unique(("m34v-ordinary-hidden-fixture", 42u32));
+    let review = PropertyHiddenReview { owner:7, login:10, app:42, revision:8, hidden:false, writable:true };
+    for lang in i18n::Lang::ALL {
+        for s in [1.0_f32, 1.42, 1.5] {
+            for odin in [false,true] {
+                let ctx=egui::Context::default();
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,900.0));
+                let row=Rect::from_min_size(pos2(40.0,50.0),vec2(245.0*s,56.0*s));
+                let mut focus=Focus::default();
+                focus.current=Some(id);
+                let key=Id::new("m34v-synthetic-current-hidden");
+                let mut previous=None;
+                let mut frame_no=0_u64;
+                let mut frame=|focus:&mut Focus, known:bool, active:bool, clip:Rect,
+                    press:bool, events:Vec<egui::Event>, input:PropertyHiddenInput| {
+                    frame_no+=1;
+                    let mut observed=None;
+                    let mut out=ctx.run_ui(egui::RawInput {
+                        screen_rect:Some(screen), focused:true, events, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(clip);
+                        focus.begin(ui,None,press);
+                        let label=t!("Hide this game", @lang lang);
+                        let toggled=if active && known {
+                            if odin {paint_properties_card_toggle(ui,focus,id,row,clip,label,None,false,s)}
+                            else {primitives::sp_row_toggle(ui,focus,id,row,clip,label,None,false,s).activated}
+                        } else {paint_properties_card_toggle_mode(ui,focus,id,row,clip,label,
+                            Some(if known {t!("Busy", @lang lang)}else{t!("Unavailable", @lang lang)}),
+                            known.then_some(false),false,s)};
+                        let note=paint_properties_hidden_caption(ui,row,clip,s,odin,known,lang);
+                        let witness=(active && known && clip.contains_rect(row)).then_some((key,review,row));
+                        let (next,accepted)=property_hidden_lease(previous,witness,frame_no,input,toggled);
+                        previous=next;
+                        observed=Some((note,toggled,accepted,focus.focused(),focus.exists(id)));
+                    });
+                    textures.finish(&mut out);
+                    let (note,toggled,accepted,focused,registered)=observed.unwrap();
+                    let text:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape {
+                        egui::Shape::Text(t)=>Some((t.galley.job.text.clone(),t.galley.elided,shape.clip_rect)),
+                        _=>None,
+                    }).collect();
+                    (note,toggled,accepted,focused,registered,text)
+                };
+                let neutral=PropertyHiddenInput::default();
+                let (note,act,accepted,focused,registered,text)=frame(&mut focus,true,true,screen,false,vec![],neutral);
+                let note=note.expect("known valid hide has independent text");
+                assert!(registered && !act && !accepted);
+                assert_eq!(focused.map(|(r,_)|r),Some(row));
+                assert!(note.top()>row.bottom() && note.left()>=row.left() && note.right()<=row.right());
+                assert!(text.iter().any(|(v,elided,clip)|v==note_label(lang) && !elided && note.intersect(*clip).is_positive()));
+                let point=note.center();
+                let edge=|pressed|vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{
+                    pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+                }];
+                let (_,act,accepted,_,_,_)=frame(&mut focus,true,true,screen,false,edge(true),
+                    PropertyHiddenInput{down:true,press:Some(point),pos:Some(point),pointer_activity:true,..neutral});
+                assert!(!act && !accepted);
+                let (_,act,accepted,_,_,_)=frame(&mut focus,true,true,screen,false,edge(false),
+                    PropertyHiddenInput{release:Some(point),pos:Some(point),pointer_activity:true,..neutral});
+                assert!(!act && !accepted,"help text cannot trigger the actual switch or same-row lease");
+                // Busy known: independent status and caption, but no control.
+                let (busy,act,accepted,_,registered,text)=frame(&mut focus,true,false,screen,true,vec![],neutral);
+                assert!(busy.is_some() && !act && !accepted && !registered);
+                assert!(text.iter().any(|(v,_,_)|v==t!("Busy", @lang lang)));
+                assert!(text.iter().any(|(v,_,_)|v==note_label(lang)));
+                let (unknown,act,accepted,_,registered,text)=frame(&mut focus,false,false,screen,true,vec![],neutral);
+                assert!(unknown.is_none() && !act && !accepted && !registered);
+                assert!(text.iter().any(|(v,_,_)|v=="?"));
+                assert!(!text.iter().any(|(v,_,_)|v==note_label(lang)));
+                // Cover only the help text: clipping is actual, and no reflow
+                // extends the switch hit or exposes another action.
+                let partial=Rect::from_min_max(screen.min,pos2(screen.right(),row.bottom()));
+                let (_,act,accepted,_,_,text)=frame(&mut focus,true,true,partial,false,vec![],
+                    PropertyHiddenInput{cancel:true,..neutral});
+                assert!(!act && !accepted);
+                assert!(!text.iter().any(|(v,_,_)|v==note_label(lang)));
+            }
+        }
+    }
 }
 
 #[test]
@@ -9583,6 +9700,20 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
     )
 }
 
+// Connection presentation never grants a read/write scope. Retrying and
+// explicit offline cache mode are distinct; only a current online scope can
+// display an observed account status.
+fn account_privacy_status_label(link: client::Link, current_scope: bool,
+    status: AccountPrivacyStatus, lang: i18n::Lang) -> &'static str
+{
+    match link {
+        client::Link::Offline => t!("Offline", @lang lang),
+        client::Link::Reconnecting { .. } => t!("Reconnecting…", @lang lang),
+        client::Link::Online if current_scope => status.label_for_lang(lang),
+        client::Link::Online => t!("Unavailable", @lang lang),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_account_game_privacy_with_lang(
     bp: &mut BigPicture,
@@ -9601,6 +9732,9 @@ fn paint_account_game_privacy_with_lang(
 ) -> f32 {
     let frame = ui.ctx().cumulative_frame_nr();
     let status = bp.manage.account_privacy.status(state);
+    // Do not present a stale account value or review when this UI scope
+    // differs from the current live scope. Backend gates are unchanged.
+    let scope = scope.filter(|candidate| live_scope == Some(*candidate) && candidate.current(state));
     let revision = bp.manage.account_privacy.revision();
     let key = scope.map(|scope| Id::new((scope, revision, status)));
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s).max(56.0 * s);
@@ -9609,9 +9743,8 @@ fn paint_account_game_privacy_with_lang(
     let text_at = |y| Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 1.0));
     let mut y = area.top();
     let title = t!("Steam game privacy", @lang lang);
-    let heading = format!("{title}: {}", if scope.is_none() && !state.online() {
-        t!("Offline", @lang lang)
-    } else { status.label_for_lang(lang) });
+    let heading = format!("{title}: {}", account_privacy_status_label(
+        state.link, scope.is_some(), status, lang));
     y += account_privacy_text(ui, text_at(y), clip, &heading, s);
     let action_id = Id::unique(("bp-steam-game-privacy", id));
     let align_id = Id::unique(("bp-steam-game-privacy-align", id));
@@ -9627,7 +9760,9 @@ fn paint_account_game_privacy_with_lang(
         bp.focus.current = Some(refresh_id); bp.focus.by_pointer = false; bp.focus.moved = true;
         bp.preferred = Some(refresh_id);
     }
-    if let Some((desired, dlc, opener, mode)) = bp.manage.account_privacy.review_details() {
+    if let Some((desired, dlc, opener, mode)) = bp.manage.account_privacy.review_details()
+        .filter(|_| scope.is_some())
+    {
         let details = match mode {
             AccountPrivacyReviewMode::Invert => {
                 let desired_label = if desired {
@@ -14174,6 +14309,17 @@ fn draw_properties_inner(
                 ui.ctx().request_repaint();
             }
 
+            // The note has its own non-hit geometry below the original toggle.
+            // Known Busy can explain the capability without replacing its
+            // state subtitle; missing/retired scope remains unavailable.
+            let known_hide_scope = hide_review.is_some() && hide_scope.is_some()
+                && ui.is_visible() && ui.opacity() >= 0.99 && bp.active && !ui.ctx().will_discard();
+            if steam_launcher && let Some(bounds) = paint_properties_hidden_caption(
+                ui, r, clip, s, odin_body, known_hide_scope, i18n::language())
+            {
+                y = y.max(bounds.bottom() + if odin_body { card_gap } else { 4.0 * s });
+            }
+
             if steam_launcher {
                 y += paint_account_game_privacy(bp, ui, f, id,
                     Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip,
@@ -14746,6 +14892,112 @@ mod tests {
         assert_eq!(dlc_payload_cache_handle(&ctx, 700).lock().unwrap().rebuilds, 2);
         assert_eq!(updated.sizes[10], Some(8192));
         assert!(updated.readouts[10].installed);
+    }
+
+    #[test]
+    fn m34v_account_privacy_link_labels_and_new_scope_readback_in_real_painter() {
+        use client::{CurrentCatalogLicense, Event, Link};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            for s in [1.0_f32,1.42,1.5] {
+                let ctx=egui::Context::default();
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures=crate::test_textures::FrameTextures::default();
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(1024.0,900.0));
+                let fixture=|epoch| {
+                    let mut state=client::State::default();
+                    state.apply(&Event::LoggedIn{steam_id:7,account:"synthetic".into()});
+                    state.apply(&Event::Link(Link::Online));
+                    state.apply(&Event::LaunchEpoch{owner:7,epoch});
+                    state.apply(&Event::Apps(vec![model::OwnedApp{app_id:42,kind:"game".into(),..Default::default()}]));
+                    state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
+                        owner:7,epoch,turn:1,apps:Some(std::sync::Arc::new([42_u32].into_iter().collect())),
+                    }));
+                    state
+                };
+                let mut state=fixture(9);
+                let old=AccountPrivacyScope{owner:7,epoch:9,app:42,visit:Id::new("m34v-synthetic-visit")};
+                let fresh=AccountPrivacyScope{epoch:10,..old};
+                let action=Id::unique(("bp-steam-game-privacy",42_u32));
+                let refresh=Id::unique(("bp-steam-game-privacy-refresh",42_u32));
+                let confirm=Id::unique(("bp-steam-game-privacy-confirm",42_u32));
+                let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+                let client=client::Client::from_sender(tx);
+                let mut bp=BigPicture::default();
+                bp.active=true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(42),0.0);
+                bp.manage.property_tab=GamePropertiesTab::Privacy;
+                let mut frame=|bp:&mut BigPicture,state:&client::State,shown:Option<AccountPrivacyScope>,
+                    live:Option<AccountPrivacyScope>,inject:Option<AccountPrivacyStatus>,press:bool,events:Vec<egui::Event>| {
+                    let mut out=ctx.run_ui(egui::RawInput{
+                        screen_rect:Some(screen),focused:true,events,..Default::default()
+                    },|ui|{
+                        bp.focus.begin(ui,None,press);
+                        bp.manage.account_privacy.enter(live,ui.ctx().cumulative_frame_nr());
+                        if let (Some(scope),Some(status))=(live,inject) {
+                            bp.manage.account_privacy.inject_test_status(scope,status);
+                        }
+                        let layout=privacy_root_layout(ui,screen,s,24.0,lang);
+                        paint_account_game_privacy_with_lang(bp,ui,state,&client,42,
+                            Rect::from_min_size(pos2(50.0,60.0),vec2(300.0*s,1.0)),
+                            screen,s,true,shown,live,lang,layout);
+                    });
+                    textures.finish(&mut out);
+                    out.shapes.iter().filter_map(|shape|match &shape.shape{
+                        egui::Shape::Text(t)=>Some(t.galley.job.text.clone()),_=>None
+                    }).collect::<Vec<_>>()
+                };
+                let heading=|label:&str|format!("{}: {label}",t!("Steam game privacy", @lang lang));
+                let ready=AccountPrivacyStatus::Ready{private:true,dlc:0,mixed:false};
+                bp.focus.current=Some(action);
+                let text=frame(&mut bp,&state,Some(old),Some(old),Some(ready),false,vec![]);
+                assert!(text.contains(&heading(ready.label_for_lang(lang))) && bp.focus.exists(action));
+                let pos=bp.focus.focused().expect("actual prior action").0.center();
+                let pointer=|pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                    pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+                }];
+                // Prime an old contact without allowing a release or a backend request.
+                frame(&mut bp,&state,Some(old),Some(old),None,false,pointer(true));
+                state.apply(&Event::Link(Link::Reconnecting{attempt:1,retry_in:5}));
+                let text=frame(&mut bp,&state,Some(old),None,None,true,pointer(false));
+                assert!(text.contains(&heading(t!("Reconnecting…", @lang lang))));
+                assert!(!text.contains(&heading(ready.label_for_lang(lang))));
+                assert!(!bp.focus.exists(action)&&!bp.focus.exists(refresh)&&!bp.focus.exists(confirm));
+                state.apply(&Event::Link(Link::Offline));
+                let text=frame(&mut bp,&state,Some(old),None,None,true,vec![]);
+                assert!(text.contains(&heading(t!("Offline", @lang lang))));
+                assert!(!bp.focus.exists(action)&&!bp.focus.exists(refresh));
+                state.apply(&Event::Link(Link::Online));
+                let text=frame(&mut bp,&state,Some(old),None,None,false,vec![]);
+                assert!(text.contains(&heading(t!("Unavailable", @lang lang))));
+                assert!(!bp.focus.exists(action)&&!bp.focus.exists(refresh));
+
+                // A new synthetic login epoch, current catalogue receipt and
+                // same page visit start Unread, not the old successful value.
+                state=fixture(10);
+                let text=frame(&mut bp,&state,Some(fresh),Some(fresh),None,false,vec![]);
+                assert!(text.contains(&heading(AccountPrivacyStatus::Unread.label_for_lang(lang))));
+                assert!(!bp.focus.exists(action)&&bp.focus.exists(refresh));
+                let text=frame(&mut bp,&state,Some(fresh),Some(fresh),Some(AccountPrivacyStatus::Failed),false,vec![]);
+                assert!(text.contains(&heading(AccountPrivacyStatus::Failed.label_for_lang(lang))));
+                assert!(!bp.focus.exists(action)&&bp.focus.exists(refresh));
+                let next=AccountPrivacyStatus::Ready{private:false,dlc:0,mixed:false};
+                let text=frame(&mut bp,&state,Some(fresh),Some(fresh),Some(next),false,vec![]);
+                assert!(text.contains(&heading(next.label_for_lang(lang)))&&bp.focus.exists(action));
+                // Even online, mismatch of old shown vs actual current scope
+                // cannot present the new or prior private account value.
+                let text=frame(&mut bp,&state,Some(old),Some(fresh),None,true,vec![]);
+                assert!(text.contains(&heading(t!("Unavailable", @lang lang))));
+                assert!(!bp.focus.exists(action)&&!bp.focus.exists(refresh));
+                assert_eq!(account_privacy_status_label(Link::Online,true,AccountPrivacyStatus::Loading,lang),
+                    AccountPrivacyStatus::Loading.label_for_lang(lang));
+                assert!(matches!(rx.try_recv(),Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+                    "no backend requests in disabled or synthetic readback presentation");
+            }
+        }
     }
 
     #[test]
