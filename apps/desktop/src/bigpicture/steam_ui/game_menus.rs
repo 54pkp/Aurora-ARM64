@@ -4645,6 +4645,12 @@ pub(crate) fn dismiss_properties_dropdown_on_back(
         || dismiss_ordinary_properties_dropdown_on_back(bp, ctx, viewer)
         || dismiss_compat_picker_on_back(bp, ctx, viewer)
     { return true; }
+    if let Some(scope) = properties_back_scope(bp, viewer)
+        && dismiss_installed_child_on_back(bp, ctx, viewer, scope.app)
+    {
+        return true;
+    }
+    if dismiss_general_fold_on_back(bp, ctx, viewer) { return true; }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if restore_gear_move_back(bp, ctx, viewer) {
         return true;
@@ -4784,6 +4790,77 @@ fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
             assert!(bp.focus.moved && !bp.focus.take_press());
         });
         textures.finish(&mut out);
+    }
+}
+
+#[test]
+fn w53_properties_keyboard_escape_matches_physical_back_for_installed_and_general_fold() {
+    for keyboard in [false, true] {
+        for tab in [GamePropertiesTab::InstalledFiles, GamePropertiesTab::General] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let owner = 7;
+            let app = 42;
+            bp.open(Page::Game(app), 0.5);
+            bp.open(Page::GameManage(app), 1.0);
+            bp.manage.property_tab = tab;
+            let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+            let scope = properties_back_scope(&bp, Some(owner)).unwrap();
+            let opener = Id::new(("w53-back-opener", tab));
+            let expansion = general_fold_expansion_key(&ctx, opener, 3, visit);
+            let file_controls = opener.with("fixture-controls");
+            let viewport = ctx.viewport_id();
+            let general_key = general_fold_back_key(viewport);
+            let installed_key = installed_back_key(&ctx);
+            let gear_key = GearMoveBack::key(&ctx);
+            let back = |bp: &mut BigPicture| {
+                (!keyboard && consume_properties_physical_back(bp, &ctx, Some(owner)))
+                    || dismiss_properties_dropdown_on_back(bp, &ctx, Some(owner))
+            };
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, time: Some(2.0), ..Default::default() }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                let origin = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, opener);
+                ctx.data_mut(|d| {
+                    d.insert_temp(gear_key, GearMoveBack { source: Page::Game(app), app,
+                        account: (owner, 3, 1), visit, viewport, seen: Some(frame) });
+                    if tab == GamePropertiesTab::InstalledFiles {
+                        d.insert_temp(installed_key, InstalledBackReceipt { owner, app, visit, frame, opener });
+                    } else {
+                        d.insert_temp(expansion, true);
+                        d.insert_temp(file_controls, true);
+                        d.insert_temp(general_key, GeneralFoldBack { origin, expansion, file_controls });
+                    }
+                });
+                bp.focus.begin(ui, None, true);
+                assert!(back(&mut bp));
+                assert_eq!(bp.page(), Page::GameManage(app));
+                assert!(bp.game_gear_menu.is_none());
+                assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(gear_key)).is_some());
+                if tab == GamePropertiesTab::InstalledFiles {
+                    assert_eq!(bp.focus.current, Some(opener));
+                    assert_eq!(take_installed_back_receipt(&ctx, installed_key.with("retired")).unwrap().opener, opener);
+                } else {
+                    assert!(ctx.data(|d| d.get_temp::<bool>(expansion)).is_none());
+                    let returned = properties_picker_return_opener(&bp, &ctx, Some(scope), 3);
+                    assert_eq!(returned, Some(opener));
+                    restore_properties_picker_opener(&mut bp.focus, returned.unwrap());
+                    assert_eq!(bp.focus.current, Some(opener));
+                }
+                assert!(!bp.focus.take_press());
+            });
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, time: Some(2.1), ..Default::default() }, |_| {
+                assert!(back(&mut bp), "only the second Back returns to the original Gear item");
+                assert_eq!(bp.page(), Page::Game(app));
+                let gear = bp.game_gear_menu.as_ref().expect("Gear restored, not a page pop alone");
+                assert_eq!(gear.view, GearMenuView::Manage);
+                assert_eq!(gear.focus.current, Some(gear_row_id(app, GearMenuView::Manage, "move", 0)));
+                assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(gear_key)).is_none());
+            });
+            textures.finish(&mut out);
+        }
     }
 }
 
@@ -5411,6 +5488,17 @@ pub(crate) fn consume_properties_physical_back(
         ctx.request_repaint();
         return true;
     }
+    if dismiss_installed_child_on_back(bp, ctx, owner, app) { return true; }
+    if owner.is_some_and(|owner| dismiss_device_preferences_on_back(bp, ctx, owner, app)) {
+        return true;
+    }
+    dismiss_ordinary_properties_dropdown_on_back(bp, ctx, owner)
+        || dismiss_general_fold_on_back(bp, ctx, owner)
+}
+
+fn dismiss_installed_child_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, app: AppId,
+) -> bool {
     let key = installed_back_key(ctx);
     let receipt = take_installed_back_receipt(ctx, key);
     if bp.manage.property_tab == GamePropertiesTab::InstalledFiles
@@ -5428,11 +5516,7 @@ pub(crate) fn consume_properties_physical_back(
         ctx.request_repaint();
         return true;
     }
-    if owner.is_some_and(|owner| dismiss_device_preferences_on_back(bp, ctx, owner, app)) {
-        return true;
-    }
-    dismiss_ordinary_properties_dropdown_on_back(bp, ctx, owner)
-        || dismiss_general_fold_on_back(bp, ctx, owner)
+    false
 }
 
 fn live_properties_dropdown_scope(
@@ -9874,7 +9958,11 @@ fn reconcile_property_focus(
     if lost_tab || focus.current.is_some_and(stale_focus)
         || focus.direction_source_id().is_some_and(stale_focus)
     {
-        focus.current = Some(active.id());
+        if lost_tab {
+            focus.redirect_direction(active.id());
+        } else {
+            focus.current = Some(active.id());
+        }
         focus.take_press();
         return true;
     }
@@ -9895,21 +9983,22 @@ fn properties_column_move(
             true
         }
         (Some(dir @ (Dir::Up | Dir::Down)), Some(id)) => {
-            if active == GamePropertiesTab::General {
-                if matches!(focus.direction_source(), Some((_, Place::Page))) {
+            if let Some(index) = tabs.iter().position(|tab| tab.id() == id) {
+                // The previous frame's geometry may not include a newly inserted category.
+                let next = if dir == Dir::Down {
+                    (index + 1).min(tabs.len() - 1)
+                } else { index.saturating_sub(1) };
+                focus.redirect_direction(tabs[next].id());
+                focus.take_press();
+            } else if dir == Dir::Down && super::super::is_bar_id(id) {
+                focus.redirect_direction(active.id());
+                focus.take_press();
+            } else if matches!(focus.direction_source(), Some((_, Place::Page))) {
+                if active == GamePropertiesTab::General {
                     focus.keep_general_page_vertical(id, dir);
-                } else if let Some(index) = tabs.iter().position(|tab| tab.id() == id) {
-                    // Vertical navigation in the rail never falls into header chrome.
-                    let next = if dir == Dir::Down {
-                        (index + 1).min(tabs.len() - 1)
-                    } else { index.saturating_sub(1) };
-                    focus.redirect_direction(tabs[next].id());
-                } else if dir == Dir::Down && super::super::is_bar_id(id) {
-                    // A retained global header focus re-enters the actual active rail.
-                    focus.redirect_direction(active.id());
+                } else {
+                    focus.keep_page_vertical(id, dir);
                 }
-            } else {
-                focus.keep_page_vertical(id, dir);
             }
             false
         }
@@ -11317,6 +11406,7 @@ fn draw_properties_inner(
         ui.ctx(), bp, detail_dlc_request, f.app.state.steam_id, f.app.state.launch_epoch,
         id, fresh_visit, detail_dlc_visible,
     );
+    let tab_before_rail = bp.manage.property_tab;
     let focus_rebased = reconcile_property_focus(
         &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
     );
@@ -11325,8 +11415,8 @@ fn draw_properties_inner(
     let private_beta_blocks_rail = private_beta_input_fenced(ui.ctx())
         || private_beta_editor_active(bp, ui.ctx(), properties_owner, f.app.state.launch_epoch);
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
-    if !private_beta_blocks_rail && !controller_handoff && !detail_dlc_handoff && !has_inline_confirm
-        && returning_opener.is_none() && bp.manage.launch.is_none()
+    if !focus_rebased && !private_beta_blocks_rail && !controller_handoff && !detail_dlc_handoff
+        && !has_inline_confirm && returning_opener.is_none() && bp.manage.launch.is_none()
     {
         if f.lb || f.lt || f.rb || f.rt {
             bp.focus.take_press();
@@ -11392,6 +11482,15 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
+    let reset_page = active_tab != tab_before_rail && !family_handoff && returning_opener.is_none();
+    let top = if reset_page {
+        // The host supplied top after applying the old page offset. Reset both
+        // the displayed position and target, and paint this frame unscrolled.
+        let old_pos = bp.scroller("page").pos;
+        restore_properties_scroll(bp, 0.0);
+        ui.ctx().request_repaint();
+        top + old_pos
+    } else { top };
     if active_tab != GamePropertiesTab::General {
         let key = display_apply_notice_key(ui.ctx());
         ui.ctx().data_mut(|data| data.remove::<DisplayApplyNotice>(key));
@@ -13224,10 +13323,10 @@ fn draw_properties_inner(
                     y += row_layout.height + row_gap;
                 }
 
-                if !rows_read_only && row_fits {
+                if view_clear && !review && !rows_read_only && row_fits {
                     dlc_view::remember_painted_child(
                         ui.ctx(), bp, id, owner, f.app.state.launch_epoch, &dlcs,
-                        &projection.indices, reflow_copy, row_clip,
+                        &projection.indices, projection.blocked, reflow_copy, row_clip,
                     );
                 }
                 if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
@@ -14454,12 +14553,12 @@ mod tests {
     // transport in a child instead of mutating process-wide config in other tests.
     #[test]
     fn wave7_draw_properties_multiframe() {
-        run_properties_frames_fixture(false, false);
+        run_properties_frames_fixture(PropertiesFixture::General);
     }
 
     #[test]
     fn w105_general_cloud_real_multiframe() {
-        run_properties_frames_fixture(true, false);
+        run_properties_frames_fixture(PropertiesFixture::Cloud);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -14657,7 +14756,7 @@ mod tests {
                             assert_ne!(bp.page(), Page::GameManage(APP));
                             let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
                         }
-                        1 => { let _ = tick(&mut bp, Some(APP), scroll, None, false, true, vec![]); }
+                        1 => { let _ = tick(&mut bp, Some(APP), scroll, None, PropertiesFixture::DlcReflow, vec![]); }
                         2 => {
                             mailbox.replace_device();
                             // A failed reply can arrive after the producer changed. It must
@@ -14691,21 +14790,34 @@ mod tests {
 
     #[test]
     fn w53_dlc_oversize_and_passive_reflow_keep_exact_child_action() {
-        run_properties_frames_fixture(false, true);
+        run_properties_frames_fixture(PropertiesFixture::DlcReflow);
     }
 
-    fn run_properties_frames_fixture(cloud_only: bool, dlc_reflow: bool) {
+    #[test]
+    fn w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced() {
+        run_properties_frames_fixture(PropertiesFixture::RailRefresh);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PropertiesFixture {
+        General,
+        Cloud,
+        DlcReflow,
+        RailRefresh,
+    }
+
+    fn run_properties_frames_fixture(case: PropertiesFixture) {
+        let cloud_only = case == PropertiesFixture::Cloud;
         const CHILD: &str = "AURORA_WAVE7_PROPERTIES_TEST_CHILD";
         const DONE: &str = "WAVE7_REAL_PROPERTIES_FRAMES_OK";
         if std::env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
             let module = module_path!().split_once("::").unwrap().1;
-            let fixture = if dlc_reflow {
-                "w53_dlc_oversize_and_passive_reflow_keep_exact_child_action"
-            } else if cloud_only {
-                "w105_general_cloud_real_multiframe"
-            } else {
-                "wave7_draw_properties_multiframe"
+            let fixture = match case {
+                PropertiesFixture::DlcReflow => "w53_dlc_oversize_and_passive_reflow_keep_exact_child_action",
+                PropertiesFixture::RailRefresh => "w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced",
+                PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
+                PropertiesFixture::General => "wave7_draw_properties_multiframe",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -14790,6 +14902,10 @@ mod tests {
             }
             app.local.games.clear();
             app.local.libraries.clear();
+            if case == PropertiesFixture::RailRefresh {
+                exercise_properties_rail_refresh(&mut app, id);
+                break;
+            }
             if installed {
                 let library = profile.path().join("fixture-library");
                 let install_dir = library.join("steamapps").join("common").join(name);
@@ -14838,7 +14954,7 @@ mod tests {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { app.local.installations = app.local.games.clone(); }
-            if dlc_reflow && installed {
+            if case == PropertiesFixture::DlcReflow && installed {
                 exercise_dlc_oversize_and_passive_reflow(&mut app, id);
                 println!("{DONE}");
                 return;
@@ -15051,6 +15167,79 @@ mod tests {
             );
         }
         println!("{DONE}");
+    }
+
+    fn exercise_properties_rail_refresh(app: &mut crate::app::SteamApp, id: AppId) {
+        use GamePropertiesTab::*;
+        // The parent starts this fixture in an isolated child, so changing the
+        // actual display language here cannot race other tests.
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for scale in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(id), 0.0);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0));
+                let view = screen.shrink2(vec2(0.0, 45.0));
+                let header = chrome::top_search_id();
+                let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, dir, press| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut applied = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                        focused: true, ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, dir, press);
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut *app, actions: &mut actions,
+                            t: ui::Theme::default(), s: scale, view, pad: 24.0, now, x: false, y: false,
+                            lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        let top = view.top() - bp.scroller("page").pos;
+                        let mut content = menu::clipped_child(ui, view, view);
+                        manage::page(bp, &mut content, &mut f, top, id);
+                        bp.focus.item(ui, header, Rect::from_min_size(pos2(960.0, 0.0), vec2(45.0, 45.0)),
+                            screen, Place::Bar);
+                        let active = bp.manage.property_tab.id();
+                        bp.focus.end(&[active], active);
+                        applied = !actions.is_empty();
+                    });
+                    textures.finish(&mut out);
+                    assert!(!applied, "a rail refresh must not activate a body action");
+                };
+                tick(app, &mut bp, None, false);
+                bp.manage.property_tab = Controller;
+                bp.focus.current = Some(Controller.id());
+                tick(app, &mut bp, None, false);
+                assert!(!bp.focus.exists(Workshop.id()));
+                app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().categories.push(30);
+                restore_properties_scroll(&mut bp, 127.0);
+                tick(app, &mut bp, Some(Dir::Down), true);
+                assert_eq!(bp.focus.current, Some(Workshop.id()));
+                assert_eq!(bp.manage.property_tab, Workshop);
+                assert_eq!(bp.scroller("page").pos, 0.0);
+                assert_eq!(bp.scroller("page").target, 0.0);
+
+                bp.focus.current = Some(header);
+                tick(app, &mut bp, Some(Dir::Down), true);
+                assert_eq!(bp.focus.current, Some(Workshop.id()));
+                assert_eq!(bp.manage.property_tab, Workshop);
+
+                app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().categories.retain(|&n| n != 30);
+                bp.focus.by_pointer = true;
+                restore_properties_scroll(&mut bp, 159.0);
+                tick(app, &mut bp, None, true);
+                assert_eq!(bp.focus.current, Some(General.id()));
+                assert_eq!(bp.manage.property_tab, General);
+                assert!(!bp.focus.by_pointer && bp.focus.moved);
+                assert_eq!(bp.scroller("page").pos, 0.0);
+                assert_eq!(bp.scroller("page").target, 0.0);
+                assert!(!bp.focus.exists(Workshop.id()));
+                tick(app, &mut bp, Some(Dir::Up), false);
+                assert_eq!(bp.focus.current, Some(General.id()));
+            }
+        }
     }
 
     // Exercise the same manage::page entry as the launcher in the existing isolated demo process.
@@ -17963,8 +18152,12 @@ mod tests {
         });
         assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)), "inner picker keeps priority");
         assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(key)).is_some());
-        assert!(take_installed_back_receipt(&ctx, inner_key).is_some());
-        assert!(restore_gear_move_back(&mut bp, &ctx, Some(42)));
+        bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+        assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(42)));
+        assert_eq!(bp.page(), Page::GameManage(app));
+        assert_eq!(bp.focus.current, Some(Id::unique("fixture-inner-picker")));
+        assert!(take_installed_back_receipt(&ctx, inner_key.with("retired")).is_some());
+        assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(42)));
         assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(key)).is_none(), "valid ticket is consumed once");
         assert_eq!(bp.page(), Page::Game(app));
         let menu = bp.game_gear_menu.as_mut().unwrap();
@@ -21884,7 +22077,10 @@ mod tests {
                 let mut active = previous;
                 focus.current = Some(focused);
                 focus.begin(ui, direction, true);
+                let lost_tab = !tabs.contains(&previous);
+                if lost_tab { focus.by_pointer = true; }
                 assert_eq!(reconcile_property_focus(&mut focus, &mut active, tabs, lang, access), blocked);
+                if lost_tab { assert!(!focus.by_pointer && focus.moved); }
                 assert_eq!(active, fallback);
                 assert_eq!(focus.current, Some(fallback.id()));
                 let selection = paint_properties_left_rail(ui, &mut focus, layout, (42, "Fixture"),
@@ -22269,6 +22465,7 @@ mod tests {
             textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(current);
                 focus.begin(ui, dir, false);
+                properties_column_move(&mut focus, GamePropertiesTab::Controller, s, false);
                 selected = paint_properties_left_rail(
                     ui, &mut focus, layout, (440, "Fixture"), GamePropertiesTab::Controller, s, false, (1.0, 1.0), RailProfile::Existing,
                 );
@@ -22281,8 +22478,12 @@ mod tests {
         };
         assert_eq!(frame(&tabs, None, GamePropertiesTab::Controller.id()), None);
         assert_eq!(frame(&tabs, Some(Dir::Down), GamePropertiesTab::Controller.id()), Some(GamePropertiesTab::GameRecording));
-        assert_eq!(frame(&GamePropertiesTab::ALL, None, GamePropertiesTab::Controller.id()), None);
         assert_eq!(frame(&GamePropertiesTab::ALL, Some(Dir::Down), GamePropertiesTab::Controller.id()), Some(GamePropertiesTab::Dlc));
+        assert_eq!(frame(&tabs, Some(Dir::Up), GamePropertiesTab::GameRecording.id()), None);
+        let with_feedback = visible_property_tabs_for_capabilities(false, false, true);
+        assert_eq!(frame(with_feedback, Some(Dir::Down), GamePropertiesTab::Customization.id()),
+            Some(GamePropertiesTab::Feedback));
+        assert_eq!(frame(&tabs, Some(Dir::Up), GamePropertiesTab::General.id()), Some(GamePropertiesTab::General));
     }
 
     #[test]
