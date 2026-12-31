@@ -957,9 +957,20 @@ impl Panel {
         self.pending = Some((rx, task));
     }
 
-    fn manual_reconnect(&mut self, f: &Frame<'_>, ctx: egui::Context) {
+    fn reset_reconnect_backoffs(&mut self) {
+        if self.steam_reserved() {
+            return;
+        }
         self.recovery.on_manual_reconnect();
         loader::reset_connect_backoff();
+        host::reset_recoverable_plugin_backoff();
+    }
+
+    fn manual_reconnect(&mut self, f: &Frame<'_>, ctx: egui::Context) {
+        if self.steam_reserved() {
+            return;
+        }
+        self.reset_reconnect_backoffs();
         self.start(f, ctx.clone());
         ctx.request_repaint();
     }
@@ -8879,6 +8890,204 @@ mod tests {
             std::fs::set_permissions(&qa_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert!(native_modal::validate_qa_p09b_zip_root(&qa_dir).is_none());
             std::fs::set_permissions(&qa_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn manual_reconnect_resets_recoverable_plugin_backoff_preserving_source_health_guard_and_steam_yield() {
+        use super::super::super::focus::{Focus, Place};
+
+        let loader_target = "M30zuDeckyLoaderTarget";
+        let renderer_target = "M30zuDeckyRendererTarget";
+        let sibling = "M30zuDeckySibling";
+        let source_target = "M30zuDeckySourceTarget";
+        let quarantined = "M30zuDeckyQuarantined";
+
+        // Ensure clean starting state for synthetic plugin names.
+        for name in [loader_target, renderer_target, sibling, source_target, quarantined] {
+            host::reset_verified_plugin_backoff(name);
+            let _ = management::clear_plugin_quarantine(name);
+        }
+
+        // Quarantine one plugin through the real HealthGuard path.
+        for _ in 0..health_guard::MAX_CRASHES {
+            let _ = management::record_runtime_crash(quarantined);
+        }
+        assert!(!management::plugin_can_load(quarantined));
+        assert!(management::plugin_is_quarantined(quarantined));
+
+        // Inject recoverable faults + non-recoverable Fault::Source into PLUGIN_RECOVERY.
+        host::record_plugin_fault_for_test(
+            loader_target,
+            host::RuntimeFault::Loader(Failure::Interrupted),
+        );
+        host::record_plugin_fault_for_test(renderer_target, host::RuntimeFault::Renderer);
+        host::record_plugin_fault_for_test(source_target, host::RuntimeFault::Source);
+
+        assert_eq!(
+            host::check_plugin_attach_for_test(loader_target),
+            Err(host::RuntimeFault::Loader(Failure::Busy))
+        );
+        assert_eq!(
+            host::check_plugin_attach_for_test(renderer_target),
+            Err(host::RuntimeFault::Loader(Failure::Busy))
+        );
+        assert_eq!(host::check_plugin_attach_for_test(sibling), Ok(()));
+        assert_eq!(
+            host::check_plugin_attach_for_test(source_target),
+            Err(host::RuntimeFault::Source)
+        );
+
+        // Steam-reserved panel must never bypass YieldedToSteam or clear plugin backoffs.
+        let mut steam_panel = Panel::default();
+        steam_panel.snapshot = Some(Snapshot {
+            local: Inventory {
+                loader_installed: true,
+                plugins: vec![loaded_plugin(loader_target), loaded_plugin(sibling)],
+                ..Default::default()
+            },
+            runtime: Err(Failure::Steam),
+        });
+        let _ = steam_panel.recovery.record_failure(Failure::Steam, Instant::now());
+        assert!(steam_panel.steam_reserved());
+        assert_eq!(
+            steam_panel.recovery.poll(Instant::now()),
+            RecoveryDecision::YieldedToSteam
+        );
+        steam_panel.reset_reconnect_backoffs();
+        assert_eq!(
+            steam_panel.recovery.poll(Instant::now()),
+            RecoveryDecision::YieldedToSteam
+        );
+        assert_eq!(
+            host::check_plugin_attach_for_test(loader_target),
+            Err(host::RuntimeFault::Loader(Failure::Busy))
+        );
+        assert_eq!(
+            host::check_plugin_attach_for_test(renderer_target),
+            Err(host::RuntimeFault::Loader(Failure::Busy))
+        );
+
+        // Verify headless detail view across zh-CN / English and 100% / 142% scales
+        // with a single FrameTextures cache per Context.
+        let detail_plugin = loaded_plugin(loader_target);
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::default();
+                for scale in [1.0_f32, 1.42_f32] {
+                    let viewport = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(380.0 * scale, 640.0 * scale),
+                    );
+                    let mut focus = Focus::default();
+
+                    // Under Failure::Steam, detail view must not offer Reconnect Decky.
+                    let mut out_steam = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, true);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(12.0 * scale),
+                                y: 0.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            assert!(details(&mut rows, &detail_plugin, Err(Failure::Steam), false).is_none());
+                        },
+                    );
+                    textures.finish(&mut out_steam);
+                    assert!(
+                        !out_steam.shapes.iter().any(|shape| matches!(
+                            &shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Reconnect Decky")
+                        )),
+                        "{lang:?} scale={scale}: Steam yield must not render Reconnect Decky"
+                    );
+
+                    // Under Failure::Interrupted, detail view renders Reconnect Decky without clipping.
+                    let mut out_interrupted = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, true);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(12.0 * scale),
+                                y: 0.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            assert!(
+                                details(&mut rows, &detail_plugin, Err(Failure::Interrupted), false)
+                                    .is_none()
+                            );
+                        },
+                    );
+                    textures.finish(&mut out_interrupted);
+                    assert!(
+                        out_interrupted.shapes.iter().any(|shape| matches!(
+                            &shape.shape,
+                            egui::Shape::Text(text)
+                                if text.galley.text() == t!("Reconnect Decky") && !text.galley.elided
+                        )),
+                        "{lang:?} scale={scale}: missing or elided Reconnect Decky CTA"
+                    );
+                }
+            });
+        }
+
+        // Trigger the manual reconnect backoff reset path (used by Host/Detail/Picker Reconnect Decky).
+        let mut panel = Panel::default();
+        panel.snapshot = Some(Snapshot {
+            local: Inventory {
+                loader_installed: true,
+                plugins: vec![
+                    loaded_plugin(loader_target),
+                    loaded_plugin(renderer_target),
+                    loaded_plugin(sibling),
+                    loaded_plugin(source_target),
+                    loaded_plugin(quarantined),
+                ],
+                ..Default::default()
+            },
+            runtime: Err(Failure::Interrupted),
+        });
+        let _ = panel.recovery.record_failure(Failure::Interrupted, Instant::now());
+        panel.reset_reconnect_backoffs();
+
+        assert_eq!(panel.recovery.poll(Instant::now()), RecoveryDecision::Ready);
+        assert_eq!(host::check_plugin_attach_for_test(loader_target), Ok(()));
+        assert_eq!(host::check_plugin_attach_for_test(renderer_target), Ok(()));
+        assert_eq!(host::check_plugin_attach_for_test(sibling), Ok(()));
+        assert_eq!(
+            host::check_plugin_attach_for_test(source_target),
+            Err(host::RuntimeFault::Source)
+        );
+        assert!(!management::plugin_can_load(quarantined));
+        assert!(management::plugin_is_quarantined(quarantined));
+
+        // Clean up global synthetic state.
+        for name in [loader_target, renderer_target, sibling, source_target, quarantined] {
+            host::reset_verified_plugin_backoff(name);
+            let _ = management::clear_plugin_quarantine(name);
         }
     }
 }
