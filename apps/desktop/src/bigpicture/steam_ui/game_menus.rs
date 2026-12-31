@@ -202,10 +202,53 @@ fn family_panel_scope(bp: &BigPicture, state: &client::State, app: AppId) -> Opt
     })
 }
 
+/// A negative-only recovery witness. The owner pool must be trusted and
+/// explicitly borrowed, the preferred copy unverified, and occupancy itself
+/// must already be known. An absent/ambiguous/expired running row still needs
+/// the ordinary availability Retry, not a preference refresh.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FamilyPreferenceRecovery {
+    app: client::family::ScopedValue<AppId>,
+    availability: client::family::FamilyRecheckOffer,
+}
+
+impl FamilyPreferenceRecovery {
+    pub(super) fn current(state: &client::State, app: AppId) -> Option<Self> {
+        use client::family::{Availability, CopySource, CopyUse, Ownership};
+        let (_, group) = client::family::verified_family(state)?;
+        if group.preferred_copy_state(app) != model::PreferredCopyState::Unverified {
+            return None;
+        }
+        let status = client::family::inspect(state, app);
+        if status.source != CopySource::Unknown || status.availability != Availability::Unknown {
+            return None;
+        }
+        // Contradictory raw preferred records and incomplete/duplicate
+        // catalogue rows are rejected by inspect, not promoted to a choice.
+        let Ownership::Borrowed { owners, .. } = status.ownership else { return None };
+        let pool = client::family::copy_occupancy(state, app)?;
+        if owners.is_empty() || !pool.matches_owners(&owners)
+            || pool.in_use_by_others() >= owners.len()
+            || owners.iter().any(|&owner| pool.copy_use(owner) == CopyUse::Unknown)
+        {
+            return None;
+        }
+        let witness = client::family::ScopedValue::new(state, app)?;
+        witness.scope().family_id?;
+        Some(Self {
+            app: witness,
+            availability: client::family::FamilyRecheckOffer::current_availability(state, app)?,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct FamilyReviewIntent {
     scope: FamilyPanelScope,
     frame: u64,
+    viewport: egui::ViewportId,
+    destination_epoch: u64,
+    preference_recovery: Option<FamilyPreferenceRecovery>,
 }
 
 fn family_review_key() -> Id { Id::unique("detail-view-copies-intent") }
@@ -224,13 +267,38 @@ pub(super) fn open_family_copy_review(
     }
     bp.open(Page::GameManage(app), now);
     let Some(scope) = family_panel_scope(bp, state, app) else { return };
-    let intent = FamilyReviewIntent { scope, frame: ui.ctx().cumulative_frame_nr() };
+    let intent = FamilyReviewIntent { scope, frame: ui.ctx().cumulative_frame_nr(),
+        viewport: ui.ctx().viewport_id(), destination_epoch: bp.page_focus_epoch,
+        preference_recovery: None };
+    ui.ctx().data_mut(|d| d.insert_temp(family_review_key(), intent));
+    ui.ctx().request_repaint();
+}
+
+/// This is navigation only. In particular it must not call LoadFamily or
+/// RecheckFamilyCopies; only the existing visible Family Refresh may reread
+/// preferences. Do not reuse the authority of the writable copy review.
+pub(super) fn open_family_preference_recovery(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State, app: AppId,
+    witness: &FamilyPreferenceRecovery, now: f64,
+) {
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        || bp.page() != Page::Game(app) || !ui.is_enabled() || !ui.is_visible()
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !super::super::handoff::focused(ui.ctx())
+        || FamilyPreferenceRecovery::current(state, app).as_ref() != Some(witness)
+    { return; }
+    bp.open(Page::GameManage(app), now);
+    let Some(scope) = family_panel_scope(bp, state, app) else { return };
+    let intent = FamilyReviewIntent { scope, frame: ui.ctx().cumulative_frame_nr(),
+        viewport: ui.ctx().viewport_id(), destination_epoch: bp.page_focus_epoch,
+        preference_recovery: Some(witness.clone()) };
     ui.ctx().data_mut(|d| d.insert_temp(family_review_key(), intent));
     ui.ctx().request_repaint();
 }
 
 fn take_family_review(
-    ctx: &egui::Context, bp: &BigPicture, scope: Option<&FamilyPanelScope>,
+    ctx: &egui::Context, bp: &BigPicture, state: &client::State,
+    scope: Option<&FamilyPanelScope>, preference_surface: bool,
 ) -> bool {
     let intent = ctx.data_mut(|d| {
         let intent = d.get_temp::<FamilyReviewIntent>(family_review_key());
@@ -240,7 +308,12 @@ fn take_family_review(
     let accepted = intent.is_some_and(|intent| {
         scope.is_some_and(|now| *now == intent.scope
             && now.family.as_ref().and_then(|bound| bound.scope().family_id).is_some()
-            && bp.stack.iter().rev().nth(1) == Some(&Page::Game(now.app)))
+            && bp.stack.iter().rev().nth(1) == Some(&Page::Game(now.app))
+            && intent.preference_recovery.as_ref().is_none_or(|witness| {
+                preference_surface && intent.viewport == ctx.viewport_id()
+                    && intent.destination_epoch == bp.page_focus_epoch
+                    && FamilyPreferenceRecovery::current(state, now.app).as_ref() == Some(witness)
+            }))
             && ctx.cumulative_frame_nr().checked_sub(intent.frame).is_some_and(|age| age <= 2)
     });
     ctx.data_mut(|d| {
@@ -10154,6 +10227,14 @@ pub(crate) fn draw_properties(
     // Every return, including soundtrack and modal early exits, must retire
     // old readouts/entrances that this draw did not actually paint.
     let same_page = bp.page() == Page::GameManage(id);
+    // An early return (covered, soundtrack, etc.) must not leave a recovery
+    // handoff available for a later, unrelated presentation.
+    ui.ctx().data_mut(|d| {
+        let key = family_review_key();
+        if d.get_temp::<FamilyReviewIntent>(key)
+            .is_some_and(|intent| intent.preference_recovery.is_some())
+        { d.remove::<FamilyReviewIntent>(key); }
+    });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     observe_gear_move_back(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10369,7 +10450,20 @@ fn draw_properties_inner(
         bp.focus.current = Some(GamePropertiesTab::Privacy.id());
     }
     let family_scope = family_panel_scope(bp, &f.app.state, id);
-    let family_handoff = take_family_review(ui.ctx(), bp, family_scope.as_ref());
+    let preference_surface = steam_launcher && !f.app.demo && !f.app.exiting
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx())
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.osk_open() && !bp.launch_modal_owns_input() && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && !bp.guide_chord_sheet
+        && bp.library_filter_drawer.is_none() && bp.shortcut_picker.is_none()
+        && !bp.manage.confirm_uninstall && bp.manage.cleanup_plan.is_none()
+        && bp.manage.launch.is_none() && !bp.manage.account_privacy.reviewing()
+        && !f.app.overlay.is_visible();
+    let family_handoff = take_family_review(ui.ctx(), bp, &f.app.state,
+        family_scope.as_ref(), preference_surface);
     if family_handoff {
         bp.focus.take_press();
         bp.focus.set_first_page_entry(false);

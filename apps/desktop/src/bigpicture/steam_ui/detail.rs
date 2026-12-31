@@ -1565,7 +1565,18 @@ pub(crate) fn draw(
     // recheck while keeping View copies and personal-license primary intact.
     let family_retry_visit = secondary_scope.and_then(|_|family_availability_visit(bp,ui,f));
     let family_remedy_kind = family_primary_remedy(&model.primary_cta,family.as_ref());
-    let family_retry_offer = (matches!(
+    // A known preference read failure cannot be repaired by occupancy-only
+    // RecheckFamilyCopies. Only on the native route with real Refresh support
+    // and an installed, blocked borrowed Play face, offer local Properties.
+    let preference_witness = (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && family_retry_visit.is_some() && !model.is_soundtrack
+        && matches!(model.primary_cta, PrimaryCtaKind::Play)
+        && family_remedy_kind == Some(FamilyRemedy::NoAction))
+        .then(|| super::game_menus::FamilyPreferenceRecovery::current(&f.app.state, model.app_id))
+        .flatten();
+    let family_preference_recovery = observe_family_preference_binding(
+        ui, secondary_scope, preference_witness.clone());
+    let family_retry_offer = (family_preference_recovery.is_none() && matches!(
             family_remedy_kind,
             Some(FamilyRemedy::NoAction | FamilyRemedy::ReviewCopies)
         )
@@ -1613,6 +1624,7 @@ pub(crate) fn draw(
         recent_playtime: recent_playtime.as_deref(),
         expanded_achievements: expanded_achievements.as_deref(),
         family_availability_retry,
+        family_preference_recovery,
         tab_scope: (secondary_scope.is_some() && bp.menu.is_none() && bp.quick_access.is_none())
             .then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
@@ -1621,7 +1633,11 @@ pub(crate) fn draw(
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
         family_display_deadline: if !f.app.exiting && bp.page() == Page::Game(model.app_id) {
-            family_display_deadline
+            // Unknown preference masks availability in the launch projection,
+            // but its independently verified occupancy still has a deadline.
+            if family_preference_recovery.is_some() {
+                super::super::identity::family_display_deadline(&f.app.state, model.app_id)
+            } else { family_display_deadline }
         } else { None },
         soundtrack: SoundtrackDetailNotice::for_model(
             model,
@@ -1790,6 +1806,21 @@ pub(crate) fn draw(
                 bp.focus.current = Some(detail_play_id(model.app_id));
                 super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
             }
+            Some(DetailAuxiliary::RecoverFamilyPreference(binding))
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).legacy_key)
+                    && row_surface_current && family_preference_recovery == Some(binding)
+                    && family_availability_visit(bp,ui,f) == family_retry_visit
+                    && family_retry_visit.is_some()
+                    && matches!(model.primary_cta, PrimaryCtaKind::Play)
+                    && family_primary_remedy(&model.primary_cta, current_family_detail(ui,&f.app.state,model.app_id).0.as_ref())
+                        == Some(FamilyRemedy::NoAction)
+                    && preference_witness.as_ref().is_some_and(|witness|
+                        super::game_menus::FamilyPreferenceRecovery::current(&f.app.state, model.app_id).as_ref() == Some(witness)) =>
+            {
+                bp.focus.current = Some(detail_play_id(model.app_id));
+                super::game_menus::open_family_preference_recovery(
+                    bp, ui, &f.app.state, model.app_id, preference_witness.as_ref().unwrap(), f.now);
+            }
             Some(DetailAuxiliary::RetryFamilyAvailability)
                 if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).legacy_key)
                     && row_surface_current && family_availability_retry.is_some()
@@ -1919,6 +1950,7 @@ pub(crate) fn draw(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailAuxiliary {
     ReviewFamilyCopies,
+    RecoverFamilyPreference(Id),
     RetryFamilyAvailability,
     RecheckFamilyAvailability(FamilyAvailabilityPaint),
     RetryActivity(Id),
@@ -1986,6 +2018,7 @@ struct DetailNavView<'a> {
     family_display_deadline: Option<Instant>,
     family_review_binding: Option<Id>,
     family_availability_retry: Option<FamilyAvailabilityPaint>,
+    family_preference_recovery: Option<Id>,
 }
 
 // Unlike the primary CTA, a tab never commands the transfer/launch actor.
@@ -3135,6 +3168,14 @@ fn issue_family_availability(bp:&BigPicture,ui:&Ui,f:&Frame<'_>,
         clear_family_availability(ui.ctx());
         return;
     }
+    if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && matches!(cta, PrimaryCtaKind::Play)
+        && family_primary_remedy(cta, detail.as_ref()) == Some(FamilyRemedy::NoAction)
+        && super::game_menus::FamilyPreferenceRecovery::current(&f.app.state, app).is_some()
+    {
+        clear_family_availability(ui.ctx());
+        return;
+    }
     let Some(offer)=client::family::FamilyRecheckOffer::current_availability(&f.app.state,app) else{
         clear_family_availability(ui.ctx());
         return;
@@ -3161,14 +3202,18 @@ fn detail_family_remedy(cta:&PrimaryCtaKind,family:Option<&FamilyDetail>,
 /// unchanged. The opaque ScopedValue compares the existing connection,
 /// family incarnation/role/mutation/catalogue revision and exact app; none
 /// of that private identity is serialized or added to the public label.
-#[derive(Clone, Default)]
-struct FamilyReviewPaintBinding {
-    current: Option<(Id, client::family::ScopedValue<AppId>)>,
+#[derive(Clone)]
+struct FamilyReviewPaintBinding<W = client::family::ScopedValue<AppId>> {
+    current: Option<(Id, W)>,
     turn: u64,
 }
 
-impl FamilyReviewPaintBinding {
-    fn observe(&mut self, view: Option<Id>, witness: Option<client::family::ScopedValue<AppId>>) -> Option<Id> {
+impl<W> Default for FamilyReviewPaintBinding<W> {
+    fn default() -> Self { Self { current: None, turn: 0 } }
+}
+
+impl<W: Eq> FamilyReviewPaintBinding<W> {
+    fn observe(&mut self, view: Option<Id>, witness: Option<W>) -> Option<Id> {
         let next = view.zip(witness);
         if self.current != next {
             self.current = next;
@@ -3185,6 +3230,19 @@ fn observe_family_review_binding(
     ui.ctx().data_mut(|d| {
         let mut state = d.get_temp::<FamilyReviewPaintBinding>(key).unwrap_or_default();
         let binding = state.observe(view, witness);
+        d.insert_temp(key, state);
+        binding
+    })
+}
+
+fn observe_family_preference_binding(
+    ui: &Ui, view: Option<Id>, witness: Option<super::game_menus::FamilyPreferenceRecovery>,
+) -> Option<Id> {
+    let key = Id::unique(("detail-family-preference-presentation", ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|d| {
+        let mut state = d.get_temp::<FamilyReviewPaintBinding<super::game_menus::FamilyPreferenceRecovery>>(key)
+            .unwrap_or_default();
+        let binding = state.observe(view, witness).map(|binding| binding.with("preference-recovery"));
         d.insert_temp(key, state);
         binding
     })
@@ -4039,15 +4097,23 @@ fn draw_inner_observed(
     let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
     let family_anchor = if style.native_rail { layout.play_btn_rect } else { layout.action_row_rect };
-    let remedy = detail_family_remedy(&model.primary_cta,input.family,navigation.family_availability_retry);
+    let preference_recovery = navigation.family_preference_recovery.filter(|_|
+        family_primary_remedy(&model.primary_cta,input.family)==Some(FamilyRemedy::NoAction)
+            && matches!(model.primary_cta,PrimaryCtaKind::Play));
+    // Reuse the neutral, non-launch action-row geometry. A distinct typed
+    // paint/release binding prevents this contact becoming View copies,
+    // occupancy Retry, or Play on a replacement frame.
+    let remedy = if preference_recovery.is_some() { Some(FamilyRemedy::ReviewCopies) }
+        else { detail_family_remedy(&model.primary_cta,input.family,navigation.family_availability_retry) };
     let retry_waiting = remedy==Some(FamilyRemedy::RetryAvailability)
         && navigation.family_availability_retry.is_some_and(FamilyAvailabilityPaint::waiting);
     let scope = input.primary_scope;
     // Unscoped fixtures test only geometry/intents and never reach dispatch.
     let fixture = cfg!(test) && scope.is_none();
     let family_available = match remedy {
-        Some(FamilyRemedy::ReviewCopies) => input.family.is_some_and(|detail| detail.review_available)
-            && (fixture || navigation.family_review_binding.is_some()),
+        Some(FamilyRemedy::ReviewCopies) => preference_recovery.is_some()
+            || (input.family.is_some_and(|detail| detail.review_available)
+                && (fixture || navigation.family_review_binding.is_some())),
         Some(FamilyRemedy::NoAction) => false,
         Some(FamilyRemedy::RetryAvailability) => navigation.family_availability_retry.is_some(),
         _ => true,
@@ -4058,7 +4124,7 @@ fn draw_inner_observed(
     let (blocked_face, reason_in_face) = blocked_reason.map_or((None, false), |reason|
         blocked_family_face(ui.painter(), layout.play_btn_rect, reason, s));
     let note_reason = blocked_reason.or_else(|| input.family.and_then(|detail| {
-        (remedy == Some(FamilyRemedy::RetryAvailability)
+        (remedy == Some(FamilyRemedy::RetryAvailability) || preference_recovery.is_some()
             || !family_evidence_columns_fit(ui.painter(), family_rect, &detail.source, &detail.occupancy, s))
             .then_some(detail.occupancy.as_str())
     }));
@@ -4170,12 +4236,14 @@ fn draw_inner_observed(
             view_scope
         };
         private_ui_id((release_key, view_scope, match remedy {
+            Some(FamilyRemedy::ReviewCopies) if preference_recovery.is_some() => 5u8,
             Some(FamilyRemedy::ReviewCopies) => 1u8,
             Some(FamilyRemedy::ViewStore) => 2,
             Some(FamilyRemedy::NoAction) => 3,
             Some(FamilyRemedy::RetryAvailability) => 4,
             None => 0,
-        }, if remedy == Some(FamilyRemedy::ReviewCopies) { navigation.family_review_binding }
+        }, if let Some(binding) = preference_recovery { Some(binding) }
+        else if remedy == Some(FamilyRemedy::ReviewCopies) { navigation.family_review_binding }
         else if remedy==Some(FamilyRemedy::RetryAvailability) {navigation.family_availability_retry.map(|paint|paint.binding)}
         else {None}))
     });
@@ -4213,6 +4281,7 @@ fn draw_inner_observed(
     } else { ui.add_enabled_ui(enabled, |ui| {
         if let Some(remedy) = remedy {
             let label = match remedy {
+                FamilyRemedy::ReviewCopies if preference_recovery.is_some() => t!("Properties"),
                 FamilyRemedy::ReviewCopies => t!("View copies"),
                 FamilyRemedy::ViewStore => t!("Store Page"),
                 FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
@@ -4247,6 +4316,8 @@ fn draw_inner_observed(
             ui.ctx().data_mut(|d| d.insert_temp(receipt_key, release_key));
         }
         match remedy {
+            Some(FamilyRemedy::ReviewCopies) if preference_recovery.is_some() =>
+                auxiliary = preference_recovery.map(DetailAuxiliary::RecoverFamilyPreference),
             Some(FamilyRemedy::ReviewCopies) => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
             Some(FamilyRemedy::RetryAvailability) => auxiliary = Some(DetailAuxiliary::RetryFamilyAvailability),
             Some(FamilyRemedy::ViewStore) => action = Some(GameDetailAction::OpenStorePage),
@@ -14238,6 +14309,330 @@ mod tests {
         })
     }
 
+
+    #[test]
+    fn w53_family_preference_recovery_requires_exact_current_borrowed_and_known_occupancy() {
+        use client::Event;
+        use model::{FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp, PreferredLendersStatus};
+        use super::super::game_menus::FamilyPreferenceRecovery;
+        let app = 10;
+        let mut state = client::State::default();
+        w16_owned_detail_login(&mut state, app, 41);
+        let mut failed = state.family.as_ref().unwrap().as_ref().unwrap().clone();
+        let group = failed.family.as_mut().unwrap();
+        group.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+        group.shared[0].owners = vec![8, 9];
+        group.preferred_status = PreferredLendersStatus::Unverified;
+        let publish = |state: &mut client::State, family: &model::FamilyStatus| {
+            state.apply(&Event::Family { steam_id: 7, result: Ok(family.clone()) });
+        };
+        let report = |state: &mut client::State, players: Vec<FamilyPlayingMember>| {
+            state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1,
+                apps: vec![FamilyRunningApp { app_id: app, playing_members: players }] });
+        };
+        publish(&mut state, &failed);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "omitted running row is still ordinary Retry");
+        assert!(client::family::FamilyRecheckOffer::current_availability(&state, app).is_some());
+        report(&mut state, vec![FamilyPlayingMember { member: 8, owner: 0 }]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "anonymous occupation is still unknown");
+        report(&mut state, vec![]);
+        let first = FamilyPreferenceRecovery::current(&state, app).expect("failed preference, exact free pool");
+        assert!(FamilyPreferenceRecovery::current(&state, app + 1).is_none());
+        assert!(super::super::super::identity::copy_review_witness(&state, app).is_none(),
+            "read-only recovery is not writable copy review authority");
+        assert!(FamilyPreferenceRecovery::current(&state, app).as_ref() == Some(&first));
+        report(&mut state, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).as_ref() != Some(&first),
+            "replacement occupancy cannot resurrect an old contact");
+        report(&mut state, vec![FamilyPlayingMember { member: 8, owner: 8 },
+            FamilyPlayingMember { member: 9, owner: 9 }]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "real busy remedy retained");
+        report(&mut state, vec![]);
+        let again = FamilyPreferenceRecovery::current(&state, app).unwrap();
+        assert!(again != first, "empty report ABA is a new witness");
+
+        let mut malformed = failed.clone();
+        malformed.family.as_mut().unwrap().preferred.push((app, 77));
+        publish(&mut state, &malformed);
+        report(&mut state, vec![]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "contradictory raw selection");
+        let mut incomplete = failed.clone();
+        incomplete.family.as_mut().unwrap().shared_available = false;
+        publish(&mut state, &incomplete);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "incomplete catalogue");
+        let mut personal = failed.clone();
+        personal.family.as_mut().unwrap().shared[0].owners = vec![7, 8];
+        publish(&mut state, &personal);
+        report(&mut state, vec![]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none(), "personal copy is not recovery");
+        publish(&mut state, &failed);
+        report(&mut state, vec![]);
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_some());
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none());
+        state.apply(&Event::LoggedIn { steam_id: 77, account: "other-fixture".into() });
+        assert!(FamilyPreferenceRecovery::current(&state, app).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_family_detail_retry_routes_unverified_preference_to_real_refresh() {
+        use super::super::super::{Frame, PictureSurface, steam_skin_switch::ActiveSkin};
+        use client::{Command, Event};
+        use model::{FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp, PreferredLendersStatus};
+        const CHILD: &str = "AURORA_W53_M33M_FAMILY_PREF_CHILD";
+        const DONE: &str = "W53_M33M_FAMILY_PREF_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_family_detail_retry_routes_unverified_preference_to_real_refresh");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        app.demo = false;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
+        app.client = client::Client::from_sender(tx);
+        const APP: AppId = 4_000_083;
+        const OWNER: u64 = 7;
+        let play = detail_play_id(APP);
+        let family_row = Id::unique(("family-source", (OWNER, APP)));
+        let refresh = Id::unique(("family-refresh", (OWNER, APP)));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = APP;
+        model.name = "M33M synthetic borrowed fixture".into();
+        model.achievements.clear();
+        model.activities.clear();
+        model.friends_playing.clear();
+        let root = app.local.steam_root.clone();
+        let copy = model::InstalledGame {
+            app_id: APP, name: model.name.clone(), library: root.clone(),
+            install_dir: root.join("steamapps").join("common").join("m33m-family-fixture"),
+            state: model::InstallState::Installed, size_on_disk: 1, last_updated: None,
+            last_update_bytes: None, last_played: None, playtime_minutes: None,
+        };
+        app.local.games = vec![copy.clone()];
+        app.local.installations = vec![copy];
+        let _skin_guard = super::super::super::SteamSkinFrameGuard::enter(true);
+
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(children) => for child in children { collect_text(child, out); },
+                _ => {}
+            }
+        }
+        let mut epoch = 40;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.5_f32] {
+                    epoch += 1;
+                    app.state = client::State::default();
+                    w16_owned_detail_login(&mut app.state, APP, epoch);
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.surface = PictureSurface::Launcher;
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.sync_skin_with_ctx(&ctx);
+                    // A tall synthetic viewport keeps both the native action
+                    // row and the real Properties Family section in clip.
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1600.0));
+                    let view = screen.shrink2(vec2(0.0, 40.0));
+                    bp.open(Page::Game(APP), 1.0 + ctx.cumulative_frame_nr() as f64);
+                    bp.focus.current = Some(play);
+                    let mut failed = app.state.family.as_ref().unwrap().as_ref().unwrap().clone();
+                    let group = failed.family.as_mut().unwrap();
+                    group.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+                    group.shared[0].owners = vec![8, 9];
+                    group.preferred_status = PreferredLendersStatus::Unverified;
+                    let deliver = |app: &mut SteamApp, bp: &mut BigPicture, family: &model::FamilyStatus| {
+                        let event = Event::Family { steam_id: OWNER, result: Ok(family.clone()) };
+                        app.state.apply(&event);
+                        bp.manage.family_event(&event, OWNER);
+                    };
+                    let running = |app: &mut SteamApp, players: Vec<FamilyPlayingMember>| {
+                        app.state.apply(&Event::FamilyRunningApps { steam_id: OWNER, family_id: 1,
+                            apps: vec![FamilyRunningApp { app_id: APP, playing_members: players }] });
+                    };
+                    deliver(&mut app, &mut bp, &failed);
+
+                    // mode 0 = real detail draw, 1 = real Properties entry, 2 =
+                    // the same Properties Family section at a revealed scroll
+                    // position. No fake reducer, RPC, or fabricated hit.
+                    let mut frame = |app: &mut SteamApp, bp: &mut BigPicture, mode: u8,
+                        press: bool, events: Vec<egui::Event>, selected: Option<Id>| {
+                        let now = 2.0 + ctx.cumulative_frame_nr() as f64;
+                        let mut action = None;
+                        let mut actions = Vec::new();
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            focused: true, time: Some(now), events, ..Default::default() }, |ui| {
+                            ui.set_clip_rect(view);
+                            if let Some(id) = selected { bp.focus.current = Some(id); }
+                            bp.recording_fresh_a = press;
+                            bp.focus.begin(ui, None, press);
+                            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24.0, now,
+                                x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                                start: false, stick_scroll: 0.0 };
+                            match mode {
+                                0 => { action = draw(bp, ui, &mut f, view.top(), &model).1; }
+                                1 => {
+                                    if let Page::GameManage(id) = bp.page() {
+                                        super::super::game_menus::draw_properties(bp, ui, &mut f, view.top(), id);
+                                    }
+                                }
+                                _ => {
+                                    let mut y = view.top();
+                                    super::super::super::manage::family_copy_show(bp, ui, &mut f,
+                                        (OWNER, APP), &mut y, view.left()+24.0, view.width()-48.0);
+                                }
+                            }
+                            let pref = bp.preferred.unwrap_or(if mode == 0 { play } else { refresh });
+                            bp.focus.end(&[pref], pref);
+                        });
+                        textures.finish(&mut out);
+                        assert!(actions.is_empty(), "isolated read-only fixture emitted host action");
+                        let mut text = Vec::new();
+                        for clipped in &out.shapes { collect_text(&clipped.shape, &mut text); }
+                        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                        assert!(cmds.iter().all(|c| !matches!(c, Command::Launch { .. }
+                            | Command::LaunchSelected { .. } | Command::LaunchWithoutCloud { .. }
+                            | Command::Install(_) | Command::SetPreferredLender { .. })),
+                            "recovery must not launch/install/select any copy: {cmds:?}");
+                        let reads = cmds.iter().filter(|c| matches!(c, Command::LoadFamily { .. })).count();
+                        let rechecks = cmds.iter().filter(|c| matches!(c, Command::RecheckFamilyCopies(_))).count();
+                        let rect = ctx.read_response(play).map(|response| response.interact_rect);
+                        (action, text, reads, rechecks, rect)
+                    };
+                    let initial = frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    assert_eq!((initial.0, initial.2, initial.3), (None, 0, 0));
+                    assert!(initial.1.iter().any(|t| t == t!("Retry")), "missing occupancy remains Retry");
+                    running(&mut app, vec![]);
+                    let painted = frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    assert!(painted.1.iter().any(|t| t == t!("Properties")), "known preference failure opens Properties");
+                    assert!(painted.1.iter().all(|t| t != t!("Retry")));
+                    assert_eq!(bp.focus.current, Some(play));
+                    let at = painted.4.expect("painted real primary contact").center();
+                    let edge = |pressed| vec![egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton { pos: at, pressed, button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE }];
+                    let down = frame(&mut app, &mut bp, 0, false, edge(true), Some(play));
+                    assert_eq!((down.0, down.2, down.3), (None, 0, 0));
+                    // Retire the old contact: a truly unknown occupancy comes
+                    // back at the identical CTA rectangle, but it isn't the
+                    // old preference operation.
+                    running(&mut app, vec![FamilyPlayingMember { member: 8, owner: 0 }]);
+                    let released = frame(&mut app, &mut bp, 0, false, edge(false), Some(play));
+                    assert_eq!((released.0, released.2, released.3), (None, 0, 0));
+                    assert_eq!(bp.page(), Page::Game(APP));
+                    assert!(released.1.iter().any(|t| t == t!("Retry")));
+                    running(&mut app, vec![]);
+                    frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    let open = frame(&mut app, &mut bp, 0, true, vec![], Some(play));
+                    assert_eq!((open.0, open.2, open.3), (None, 0, 0));
+                    assert_eq!(bp.page(), Page::GameManage(APP));
+                    let arrived = frame(&mut app, &mut bp, 1, true, vec![], None);
+                    assert_eq!((arrived.2, arrived.3), (0, 0), "opening/held A cannot refresh");
+                    assert_eq!(bp.family_copy_panel_key(), Some((OWNER, APP)));
+                    assert!(!super::super::super::manage::family_block_sheet_open(&bp));
+                    assert!(bp.focus.exists(family_row));
+                    assert_eq!(bp.family_copy_panel_key(), Some((OWNER, APP)));
+                    let fresh = frame(&mut app, &mut bp, 2, false, vec![], Some(refresh));
+                    assert!(fresh.1.iter().any(|t| t == t!("Refresh family copies")));
+                    assert_eq!(bp.focus.current, Some(refresh));
+                    assert_eq!((fresh.2, fresh.3), (0, 0));
+                    let explicit = frame(&mut app, &mut bp, 2, true, vec![], Some(refresh));
+                    assert_eq!((explicit.2, explicit.3), (1, 0), "only real Refresh rereads preferences");
+                    let held = frame(&mut app, &mut bp, 2, true, vec![], Some(refresh));
+                    assert_eq!((held.2, held.3), (0, 0), "pending Refresh not repeated");
+
+                    let mut verified = failed.clone();
+                    let group = verified.family.as_mut().unwrap();
+                    group.preferred_status = PreferredLendersStatus::Verified;
+                    // Verified empty is not failure/unknown.
+                    deliver(&mut app, &mut bp, &verified);
+                    running(&mut app, vec![]);
+                    assert_eq!(client::family::verified_family(&app.state).unwrap().1.preferred_copy_state(APP),
+                        model::PreferredCopyState::Absent);
+                    // Let the real Properties host retire the now-replaced
+                    // FamilyPanelScope; never call the subsection with an
+                    // old scope after the catalogue changed.
+                    let neutral = frame(&mut app, &mut bp, 1, false, vec![], Some(refresh));
+                    assert_eq!((neutral.2, neutral.3), (0, 0));
+                    // A later exact owner read is also no longer recovery.
+                    verified.family.as_mut().unwrap().preferred = vec![(APP, 8)];
+                    deliver(&mut app, &mut bp, &verified);
+                    running(&mut app, vec![]);
+                    assert_eq!(client::family::verified_family(&app.state).unwrap().1.preferred_copy_state(APP),
+                        model::PreferredCopyState::Owner(8));
+                    assert!(super::super::game_menus::FamilyPreferenceRecovery::current(&app.state, APP).is_none());
+                    bp.back(3.0 + ctx.cumulative_frame_nr() as f64);
+                    assert_eq!(bp.page(), Page::Game(APP));
+                    let restored = frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    assert_eq!((restored.0, restored.2, restored.3), (None, 0, 0));
+                    assert!(restored.1.iter().all(|t| t != t!("Properties") && t != t!("Retry")));
+
+                    // A held contact from the failed preference cannot be
+                    // applied to the newly verified Play face.
+                    deliver(&mut app, &mut bp, &failed);
+                    running(&mut app, vec![]);
+                    let pre_contact = frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    let at = pre_contact.4.expect("recovery contact").center();
+                    let edge = |pressed| vec![egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton { pos: at, pressed, button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE }];
+                    frame(&mut app, &mut bp, 0, false, edge(true), Some(play));
+                    deliver(&mut app, &mut bp, &verified);
+                    running(&mut app, vec![]);
+                    let stale = frame(&mut app, &mut bp, 0, false, edge(false), Some(play));
+                    assert_eq!((stale.0, stale.2, stale.3), (None, 0, 0));
+                    assert_eq!(bp.page(), Page::Game(APP));
+
+                    // Departure before the handoff can never auto-expand
+                    // another AppID's Properties page.
+                    deliver(&mut app, &mut bp, &failed);
+                    running(&mut app, vec![]);
+                    frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    frame(&mut app, &mut bp, 0, true, vec![], Some(play));
+                    assert_eq!(bp.page(), Page::GameManage(APP));
+                    bp.open(Page::GameManage(APP + 1), 4.0 + ctx.cumulative_frame_nr() as f64);
+                    let other = frame(&mut app, &mut bp, 1, false, vec![], None);
+                    assert_eq!((other.2, other.3), (0, 0));
+                    assert!(bp.family_copy_panel_key().is_none());
+
+                    // A fresh original visit can open again, but disconnect or
+                    // identity replacement before destination paint revokes it.
+                    bp.open(Page::Game(APP), 5.0 + ctx.cumulative_frame_nr() as f64);
+                    frame(&mut app, &mut bp, 0, false, vec![], Some(play));
+                    frame(&mut app, &mut bp, 0, true, vec![], Some(play));
+                    assert_eq!(bp.page(), Page::GameManage(APP));
+                    app.state.apply(&Event::Link(client::Link::Offline));
+                    let disconnected = frame(&mut app, &mut bp, 1, true, vec![], None);
+                    assert_eq!((disconnected.2, disconnected.3), (0, 0));
+                    assert!(bp.family_copy_panel_key().is_none());
+                    assert!(disconnected.1.iter().all(|t| t != t!("Refresh family copies")));
+                }
+            });
+        }
+        println!("{DONE}");
+    }
 
     #[test]
     fn w52_family_availability_detail_retry_uses_real_unknown_gate_without_primary_launch() {
