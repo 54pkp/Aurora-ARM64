@@ -11797,6 +11797,10 @@ impl BigPicture {
         let ppp = ctx.pixels_per_point();
         let zoom = layout_zoom(ctx);
         let committed = self.settings.cached_view_scale_preference(user);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if committed.is_some_and(system::display_ergonomics::ViewScalePreference::is_auto) {
+            self.system.request_current_output_density(ctx);
+        }
         let current_density = self.system.current_output_density();
         let ppi = resolve_root_scale_ppi(
             committed,
@@ -13011,6 +13015,10 @@ impl BigPicture {
             &current_density,
             None,
         );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if root_view_scale.committed.is_some_and(system::display_ergonomics::ViewScalePreference::is_auto) {
+            self.system.request_current_output_density(&ctx);
+        }
         let picture_scale = root_view_scale.picture;
         let s = root_view_scale.page;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -24626,6 +24634,45 @@ mod w53_m29i_touch_readback_tests {
             ppi: f32::NAN,
         });
         assert_eq!(resolve_root_scale_ppi(auto, Some(367.0), &bad_ppi, None, landscape, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn m33j_root_uses_proved_density_only_for_auto_and_matching_viewport() {
+        use system::{DensityOutputTarget, DrmDensityRead};
+
+        let outputs = serde_json::json!([{
+            "id": 15, "name": "DSI-1", "active": true, "power": true,
+            "transform": "90",
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 120000}
+        }]);
+        let observed = DensityOutputTarget::from_outputs(&outputs).unwrap();
+        let proof = observed.readback(&observed, Some(DrmDensityRead {
+            mode: (1080, 1920, 120000), millimeters: (87, 154),
+        }), 1);
+        let missing = observed.readback(&observed, None, 1);
+        assert!(matches!(&proof, Density::Verified(_)));
+        assert_eq!(missing, Density::Unavailable(DensityReason::NoVerifiedEdid));
+
+        let landscape = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mismatched = Rect::from_min_size(egui::Pos2::ZERO, vec2(1910.0, 1080.0));
+        let mut bp = BigPicture { deck_preview: true, ..Default::default() };
+        let auto = V::Auto { restore: 1.25 };
+        let manual = V::Manual(1.25);
+        let mut paint = |mode: V, bounds, density: &Density| {
+            bp.settings.publish_view_scale_config(AccessibilityConfig {
+                ui_view_scale: Some(mode), ui_text_scale_pct: 130, ..Default::default()
+            });
+            let mut paint = bp.root_view_scale_paint_for_output(
+                bounds, 1.0, 1.0, mode.effective_multiplier(), density, None,
+            );
+            let (_, text) = bp.finalize_root_view_scale_paint(&mut paint);
+            assert_eq!(text, 130);
+            assert_eq!(paint.committed, Some(mode));
+            paint.picture
+        };
+        assert!(paint(auto, landscape, &proof) - paint(auto, landscape, &missing) > 0.30);
+        assert_eq!(paint(auto, mismatched, &proof), paint(auto, mismatched, &missing));
+        assert_eq!(paint(manual, landscape, &proof), paint(manual, landscape, &missing));
     }
 
     #[test]

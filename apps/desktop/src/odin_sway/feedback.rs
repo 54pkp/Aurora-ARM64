@@ -1,6 +1,10 @@
 //! Query a single bounded snapshot which the bundled Sway froze when the
 //! Aurora menu was mapped. Never infer scanout from the renderer, GPU or FPS.
 use super::ipc;
+use crate::bigpicture::system::{
+    CurrentOutputDensityReadback, DensityOutputTarget, DrmDensityRead,
+    OutputDensityUnavailableReason, read_current_drm_density,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -586,6 +590,58 @@ struct ScopedDisplayReceipt {
     connection: SocketInstance,
     observation: DisplayObservation,
     direct_expires: Option<std::time::Instant>,
+    density: Option<DensityObservation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DensityObservation {
+    before: Result<DensityOutputTarget, OutputDensityUnavailableReason>,
+    after: Result<DensityOutputTarget, OutputDensityUnavailableReason>,
+    probe: DensityProbe,
+}
+
+impl DensityObservation {
+    fn joined(&self) -> Result<&DensityOutputTarget, OutputDensityUnavailableReason> {
+        let a = self.before.as_ref().map_err(|r| *r)?;
+        let b = self.after.as_ref().map_err(|r| *r)?;
+        if a != b {
+            return Err(OutputDensityUnavailableReason::IdentityOrViewportMismatch);
+        }
+        Ok(a)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DensityProbe {
+    NotRequested,
+    Pending,
+    Read(Option<DrmDensityRead>),
+}
+
+async fn read_density_between_outputs(target: DensityOutputTarget) -> DensityProbe {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return DensityProbe::Pending;
+    }
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    // A timed-out blocking ioctl cannot be killed. The attached permit stays
+    // with that invocation even after timeout, bounding future kernel work.
+    let permit = Permit;
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_current_drm_density(&target)
+    });
+    match timeout(Duration::from_millis(80), job).await {
+        Ok(Ok(read)) => DensityProbe::Read(read),
+        _ => DensityProbe::Pending,
+    }
 }
 
 enum ScopedDisplayQuery {
@@ -671,6 +727,7 @@ struct AcceptedDisplay {
 
 const DISPLAY_TTL: Duration = Duration::from_secs(2);
 const DISPLAY_PENDING_LIMIT: Duration = Duration::from_secs(2);
+const DENSITY_REFRESH: Duration = Duration::from_millis(1550);
 const DISPLAY_RETRY_MIN: Duration = Duration::from_millis(250);
 const DISPLAY_RETRY_MAX: Duration = Duration::from_secs(4);
 
@@ -723,6 +780,15 @@ impl<P: PartialEq> MissingNominalReceipt<P> {
     }
 }
 
+struct CachedOutputDensity {
+    revision: u64,
+    generation: u64,
+    connection: SocketInstance,
+    began: std::time::Instant,
+    target: Option<DensityOutputTarget>,
+    readback: CurrentOutputDensityReadback,
+}
+
 #[derive(Default)]
 struct FeedbackCache {
     scope: Option<DisplayScope>,
@@ -745,6 +811,8 @@ struct FeedbackCache {
     // same bounded shared worker fulfils all requests for this scope.
     nominal_after: Option<std::time::Instant>,
     missing_nominal: Option<MissingNominalReceipt>,
+    output_density: Option<CachedOutputDensity>,
+    density_interest_until: Option<std::time::Instant>,
 }
 
 impl FeedbackCache {
@@ -754,6 +822,7 @@ impl FeedbackCache {
         // Saturation permanently fails closed instead of reusing a revision.
         self.context_revision = self.context_revision.saturating_add(1);
         self.missing_nominal = None;
+        self.output_density = None;
     }
 
     fn observe_scope(&mut self, scope: &DisplayScope, now: std::time::Instant) {
@@ -761,6 +830,7 @@ impl FeedbackCache {
         self.invalidate_context();
         self.scope = Some(scope.clone());
         self.nominal_after = None;
+        self.density_interest_until = None;
         self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.mode_hint = None;
         self.mode_hint_at = None;
@@ -828,6 +898,113 @@ impl FeedbackCache {
         self.next_due = Some(self.next_due.map_or(due, |old| old.min(due)));
     }
 
+    fn request_density(&mut self, scope: &DisplayScope, now: std::time::Instant) {
+        self.observe_scope(scope, now);
+        self.density_interest_until = Some(now + DISPLAY_TTL);
+        self.expedite_density(now);
+    }
+
+    fn expedite_density(&mut self, now: std::time::Instant) {
+        if self.pending.is_some() || self.failures != 0
+            || self.density_interest_until.is_none_or(|until| now >= until)
+        {
+            return;
+        }
+        let due = if let Some(density) = self.output_density.as_ref() {
+            density.began + DENSITY_REFRESH
+        } else if let Some(accepted) = self.accepted.as_ref() {
+            // A first Auto frame may follow an ordinary non-density read.
+            // Preserve existing retry, debounce and minimum request spacing.
+            now.max(accepted.received + DISPLAY_RETRY_MIN)
+        } else {
+            return;
+        };
+        // While Auto is in use, let the shared worker refresh before strict
+        // expiry instead of dropping the page scale on every ordinary refresh.
+        self.next_due = Some(self.next_due.map_or(due, |old| old.min(due)));
+    }
+
+    fn density_due(&self, now: std::time::Instant) -> bool {
+        self.density_interest_until.is_some_and(|until| now < until)
+            && self.output_density.as_ref().is_none_or(|p| now >= p.began + DENSITY_REFRESH)
+    }
+
+    fn record_density<P: PartialEq>(
+        &mut self,
+        ticket: &DisplayTicket,
+        receipt: &ScopedDisplayReceipt,
+        watch: Option<&DisplayWatch<P>>,
+    ) {
+        use CurrentOutputDensityReadback::Unavailable;
+        use OutputDensityUnavailableReason::Pending;
+        if watch.is_none_or(|w| *w.retired.borrow() || w.connection != receipt.connection) {
+            self.output_density = None;
+            return;
+        }
+        let Some(density) = receipt.density.as_ref() else {
+            self.output_density = None;
+            return;
+        };
+        let generation = self.observed_generation;
+        let revision = self.context_revision;
+        let (target, readback) = match density.joined() {
+            Err(reason) => (None, Unavailable(reason)),
+            Ok(target) => (Some(target.clone()), match density.probe {
+                DensityProbe::NotRequested => {
+                    if self.output_density.as_ref().is_some_and(|p|
+                        p.revision != revision || p.generation != generation || p.target.as_ref() != Some(target))
+                    {
+                        self.output_density = None;
+                    }
+                    // A normal display query neither ages nor refreshes DRM proof.
+                    return;
+                }
+                DensityProbe::Pending => Unavailable(Pending),
+                DensityProbe::Read(data) => {
+                    // joined() already certified that both compositor witnesses
+                    // are exactly the same (including full transform).
+                    target.readback(target, data, generation)
+                }
+            }),
+        };
+        self.output_density = Some(CachedOutputDensity {
+            revision, generation, connection: receipt.connection.clone(),
+            began: ticket.began, target, readback,
+        });
+    }
+
+    fn density_with_watch<P: PartialEq>(
+        &self,
+        scope: &DisplayScope,
+        now: std::time::Instant,
+        watch: Option<&DisplayWatch<P>>,
+    ) -> CurrentOutputDensityReadback {
+        use CurrentOutputDensityReadback::Unavailable;
+        use OutputDensityUnavailableReason::*;
+        if scope.connection.is_none() {
+            return Unavailable(MissingProvider);
+        }
+        if self.scope.as_ref() != Some(scope) || self.context_revision == u64::MAX
+            || watch.is_none_or(|w| *w.retired.borrow())
+            || self.mode_hint_at.is_some_and(|at| now.checked_duration_since(at).is_none_or(|age| age >= DISPLAY_TTL))
+        {
+            return Unavailable(Pending);
+        }
+        if let Some(p) = self.output_density.as_ref()
+            && p.revision == self.context_revision && p.generation == self.observed_generation
+            && watch.is_some_and(|w| w.connection == p.connection)
+            && now.checked_duration_since(p.began).is_some_and(|age| age < DISPLAY_TTL)
+        {
+            return p.readback.clone();
+        }
+        let Some(after) = now.checked_sub(DISPLAY_TTL) else { return Unavailable(Pending); };
+        match self.nominal_status(scope, after, now) {
+            NominalOutputReadback::NoUniqueOutput => Unavailable(AmbiguousTopology),
+            NominalOutputReadback::MissingMode => Unavailable(IdentityOrViewportMismatch),
+            _ => Unavailable(Pending),
+        }
+    }
+
     fn begin(&mut self, scope: &DisplayScope, now: std::time::Instant) -> Option<DisplayTicket> {
         self.observe_scope(scope, now);
         // External selector observations expire when that view closes; stale
@@ -865,6 +1042,7 @@ impl FeedbackCache {
     fn failed(&mut self, now: std::time::Instant) {
         self.accepted = None;
         self.missing_nominal = None;
+        self.output_density = None;
         self.failures = self.failures.saturating_add(1);
         let exponent = self.failures.saturating_sub(1).min(4);
         let delay = (DISPLAY_RETRY_MIN * (1u32 << exponent)).min(DISPLAY_RETRY_MAX);
@@ -924,6 +1102,7 @@ impl FeedbackCache {
             self.observed_generation = next;
             self.last_target = Some(target);
         }
+        self.record_density(ticket, &receipt, ticket.watch.as_ref());
         let next_expiry = receipt.direct_expires.into_iter().chain(receipt.observation.dsi.map(|(_, e)| e)).min();
         let next_due = next_expiry.map_or(now + DISPLAY_TTL, |expires|
             expires.min(now + DISPLAY_TTL).max(now + DISPLAY_RETRY_MIN));
@@ -934,6 +1113,7 @@ impl FeedbackCache {
         // A query already underway at view entry may finish successfully
         // for other consumers, but cannot satisfy the newer QAM floor.
         self.expedite_nominal_after(now);
+        self.expedite_density(now);
     }
 
     fn finish_missing_nominal(&mut self, ticket: &DisplayTicket, now: std::time::Instant,
@@ -1092,6 +1272,19 @@ pub(crate) fn live_current_output_mode(wake: u64, after: std::time::Instant) -> 
     if scope.connection.is_none() { return NominalOutputReadback::NoManagedChannel; }
     let Ok(cache) = DISPLAY_FEEDBACK.try_lock() else { return NominalOutputReadback::Waiting; };
     cache.nominal_status(&scope, after, std::time::Instant::now())
+}
+
+/// Fast passive Auto density read. The only physical reads are bounded on
+/// the existing authenticated Sway worker; a busy broker never blocks paint.
+pub(crate) fn live_current_output_density(wake: u64) -> CurrentOutputDensityReadback {
+    use CurrentOutputDensityReadback::Unavailable;
+    use OutputDensityUnavailableReason::{MissingProvider, Pending};
+    let Some(scope) = display_scope(wake) else { return Unavailable(MissingProvider); };
+    if scope.connection.is_none() {
+        return Unavailable(MissingProvider);
+    }
+    let Ok(cache) = DISPLAY_FEEDBACK.try_lock() else { return Unavailable(Pending); };
+    cache.density_with_watch(&scope, std::time::Instant::now(), cache.watch.as_ref())
 }
 
 /// Passive exact *observed* output/context revision for the native Night
@@ -1290,6 +1483,7 @@ async fn watch_display_events(repaint: egui::Context) {
 
 struct DisplayWork {
     ticket: DisplayTicket,
+    density: bool,
     repaint: egui::Context,
 }
 static DISPLAY_WORKER: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<DisplayWork>>> =
@@ -1315,7 +1509,7 @@ fn deliver_display_work(work: DisplayWork) -> Result<(), DisplayWork> {
                         let receipt = async {
                             let request = Request::detect(false)?;
                             if work.ticket.scope.connection.as_ref() != Some(&request.display_connection()) { return None; }
-                            request.read_scoped_display(&work.ticket).await
+                            request.read_scoped_display(&work.ticket, work.density).await
                         }.await;
                         let now = std::time::Instant::now();
                         if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
@@ -1446,30 +1640,53 @@ pub(crate) async fn read_or_select_managed_hdr(
 }
 
 pub(crate) fn schedule_display_feedback(ctx: &egui::Context, wake: u64) {
-    schedule_display_feedback_inner(ctx, wake, None);
+    schedule_display_feedback_inner(ctx, wake, None, false);
+}
+
+/// The Auto launcher only expresses read interest; this does not open a
+/// second Sway connection or issue output commands on the render thread.
+pub(crate) fn schedule_output_density_feedback(ctx: &egui::Context, wake: u64) {
+    schedule_display_feedback_inner(ctx, wake, None, true);
 }
 
 /// Same worker and bounded mailbox, with a view's minimum query-start stamp.
 /// A blocked cache/mailbox follows the existing retry path, not a second query.
 pub(crate) fn schedule_nominal_output_feedback(ctx: &egui::Context, wake: u64, after: std::time::Instant) {
-    schedule_display_feedback_inner(ctx, wake, Some(after));
+    schedule_display_feedback_inner(ctx, wake, Some(after), false);
 }
 
-fn schedule_display_feedback_inner(ctx: &egui::Context, wake: u64, after: Option<std::time::Instant>) {
+fn schedule_display_feedback_inner(
+    ctx: &egui::Context,
+    wake: u64,
+    after: Option<std::time::Instant>,
+    density_interest: bool,
+) {
     let Some(scope) = display_scope(wake) else { return; };
-    if after.is_some() && scope.connection.is_none() { return; }
+    if (after.is_some() || density_interest) && scope.connection.is_none() { return; }
     let now = std::time::Instant::now();
-    let ticket = if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
-        if let Some(after) = after { cache.request_nominal_after(&scope, after, now); }
-        let ticket = cache.begin(&scope, now);
-        let delay = cache.pending.as_ref().map(|p| (p.began + DISPLAY_PENDING_LIMIT).saturating_duration_since(now))
-            .or_else(|| cache.next_due.map(|due| due.saturating_duration_since(now)))
-            .unwrap_or(DISPLAY_RETRY_MIN).max(Duration::from_millis(16));
-        ctx.request_repaint_after(delay);
-        ticket
-    } else { ctx.request_repaint_after(DISPLAY_RETRY_MIN); None };
-    if let Some(ticket) = ticket {
-        if let Err(work) = deliver_display_work(DisplayWork { ticket, repaint: ctx.clone() }) {
+    // egui repaint can enter user callbacks. Do not ask under the cache lock.
+    let (work, delay) = {
+        if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
+            if let Some(after) = after { cache.request_nominal_after(&scope, after, now); }
+            if density_interest { cache.request_density(&scope, now); }
+            let work = cache.begin(&scope, now).map(|ticket| {
+                let density = cache.density_due(now);
+                DisplayWork { ticket, density, repaint: ctx.clone() }
+            });
+            let base = cache.pending.as_ref().map(|p| (p.began + DISPLAY_PENDING_LIMIT).saturating_duration_since(now))
+                .or_else(|| cache.next_due.map(|due| due.saturating_duration_since(now)))
+                .unwrap_or(DISPLAY_RETRY_MIN);
+            let expiry = cache.output_density.as_ref().map(|p| p.began + DISPLAY_TTL)
+                .filter(|&expires| density_interest && now < expires);
+            let delay = expiry.map_or(base, |at| base.min(at.saturating_duration_since(now)));
+            (work, delay.max(Duration::from_millis(16)))
+        } else {
+            (None, DISPLAY_RETRY_MIN)
+        }
+    };
+    ctx.request_repaint_after(delay);
+    if let Some(work) = work {
+        if let Err(work) = deliver_display_work(work) {
             if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
                 cache.finish(&work.ticket, std::time::Instant::now(), None);
             }
@@ -1658,7 +1875,9 @@ impl Request {
         DisplayConnection { socket: self.socket.clone(), pid: self.pid }
     }
 
-    async fn read_scoped_display(self, ticket: &DisplayTicket) -> Option<ScopedDisplayQuery> {
+    async fn read_scoped_display(
+        self, ticket: &DisplayTicket, request_density: bool,
+    ) -> Option<ScopedDisplayQuery> {
         if self.demo { return None; }
         let watch = ticket.watch.as_ref()?;
         let peer = super::recording_scope::ManagedPeer::current()?;
@@ -1678,12 +1897,24 @@ impl Request {
                 || !watch.confirm_query_endpoint(&peer, &instance) { return None; }
             let before = ipc::outputs(&mut socket).await.ok()?;
             let before_ns = monotonic_ns()?;
+            let density_before = DensityOutputTarget::from_outputs(&before);
+            let probe = if request_density && before_ns >= ticket.floor_ns
+                && !*watch.retired.borrow()
+                && let Ok(ref target) = density_before
+            {
+                read_density_between_outputs(target.clone()).await
+            } else {
+                DensityProbe::NotRequested
+            };
             let after = ipc::outputs(&mut socket).await.ok()?;
             let after_ns = monotonic_ns()?;
             if let Some((observation, direct_expires)) = timed_display_observation(&before, &after,
                 before_ns, after_ns, ticket.floor_ns, std::time::Instant::now()) {
                 Some(ScopedDisplayQuery::Observed(ScopedDisplayReceipt {
                     connection: instance.clone(), observation, direct_expires,
+                    density: Some(DensityObservation {
+                        before: density_before, after: DensityOutputTarget::from_outputs(&after), probe,
+                    }),
                 }))
             } else {
                 let reason = joined_missing_nominal_mode(&before, &after, before_ns, after_ns, ticket.floor_ns)?;
@@ -1770,8 +2001,133 @@ mod tests {
 
     fn fixture_receipt(data: &Value, inode: u64) -> ScopedDisplayReceipt {
         ScopedDisplayReceipt { connection: SocketInstance { dev: 1, inode, ctime: 2, ctime_ns: 3 },
-            observation: display_observation(data).unwrap(), direct_expires: None }
+            observation: display_observation(data).unwrap(), direct_expires: None, density: None }
     }
+
+    fn density_fixture_receipt(
+        before: &Value, after: &Value, probe: DensityProbe, inode: u64,
+    ) -> ScopedDisplayReceipt {
+        let mut receipt = fixture_receipt(after, inode);
+        receipt.density = Some(DensityObservation {
+            before: DensityOutputTarget::from_outputs(before),
+            after: DensityOutputTarget::from_outputs(after),
+            probe,
+        });
+        receipt
+    }
+
+    fn density_fixture_output() -> Value {
+        let mut data = fixture_output("DSI-1", Some(false), 1920, 120_000);
+        data[0]["transform"] = json!("normal");
+        data
+    }
+
+    fn density_fixture_probe() -> DensityProbe {
+        DensityProbe::Read(Some(DrmDensityRead {
+            mode: (1920, 1080, 120_000), millimeters: (154, 87),
+        }))
+    }
+
+    #[test]
+    fn m33j_broker_density_is_within_ttl_and_retires_on_replug_or_wake() {
+        use CurrentOutputDensityReadback::{Unavailable, Verified};
+        use OutputDensityUnavailableReason::Pending;
+
+        let now = std::time::Instant::now();
+        let done = now + Duration::from_millis(40);
+        let scope = fixture_scope(7, 41);
+        let wake = fixture_scope(8, 41);
+        let data = density_fixture_output();
+        let first = density_fixture_receipt(&data, &data, density_fixture_probe(), 10);
+        let (watch, _signal) = DisplayWatch::acknowledged(41u32, first.connection.clone(), 0);
+        let mut cache = FeedbackCache::default();
+        cache.request_density(&scope, now);
+        let ticket = cache.begin(&scope, now).unwrap();
+        assert!(cache.density_due(now));
+        cache.finish(&ticket, done, Some(first.clone()));
+        // The in-memory emitter fixture intentionally has no real watch or
+        // socket. Supply an explicit synthetic acknowledged endpoint to the
+        // same production publication and read barriers.
+        assert_eq!(cache.density_with_watch::<u32>(&scope, done, None), Unavailable(Pending));
+        cache.record_density(&ticket, &first, Some(&watch));
+        let Verified(density) = cache.density_with_watch(&scope, done, Some(&watch)) else {
+            panic!("authenticated matching endpoint should publish density");
+        };
+        assert_eq!(density.output.output_node, Some(17));
+        let (different_socket, _signal) = DisplayWatch::acknowledged(
+            41u32, SocketInstance { inode: 11, ..first.connection.clone() }, 0,
+        );
+        assert_eq!(cache.density_with_watch(&scope, done, Some(&different_socket)), Unavailable(Pending));
+        assert_eq!(cache.density_with_watch(&wake, done, Some(&watch)), Unavailable(Pending));
+        assert_eq!(cache.density_with_watch(&scope, now + DISPLAY_TTL, Some(&watch)), Unavailable(Pending));
+
+        let refresh = now + DENSITY_REFRESH;
+        cache.request_density(&scope, refresh);
+        let old = cache.begin(&scope, refresh).unwrap();
+        assert!(cache.density_due(refresh));
+        assert_eq!(cache.density_with_watch(&scope, refresh, Some(&watch)), Verified(density.clone()));
+        watch.retired.send_replace(true);
+        assert_eq!(cache.density_with_watch(&scope, refresh, Some(&watch)), Unavailable(Pending));
+        cache.retire_output(None, refresh);
+        cache.finish(&old, refresh, Some(first));
+        assert!(cache.output_density.is_none());
+
+        // Same connector, node and pixels, but a new output-watch epoch.
+        let retry = refresh + DISPLAY_RETRY_MIN;
+        let second = density_fixture_receipt(&data, &data, density_fixture_probe(), 10);
+        let (renewed, _signal) = DisplayWatch::acknowledged(41u32, second.connection.clone(), 1);
+        let new = cache.begin(&scope, retry).unwrap();
+        cache.finish(&new, retry, Some(second.clone()));
+        cache.record_density(&new, &second, Some(&renewed));
+        let Verified(after) = cache.density_with_watch(&scope, retry, Some(&renewed)) else {
+            panic!("a new acknowledged epoch with fresh proof should recover");
+        };
+        assert!(after.output.generation > density.output.generation);
+        assert_eq!(after.output.output_node, density.output.output_node);
+        cache.observe_scope(&wake, retry);
+        assert_eq!(cache.density_with_watch(&wake, retry, Some(&renewed)), Unavailable(Pending));
+    }
+
+    #[test]
+    fn m33j_broker_density_retires_on_missing_dimensions_or_transform_mismatch() {
+        use CurrentOutputDensityReadback::{Unavailable, Verified};
+        use OutputDensityUnavailableReason::{IdentityOrViewportMismatch, NoVerifiedEdid, Pending};
+
+        let now = std::time::Instant::now();
+        let scope = fixture_scope(7, 41);
+        let data = density_fixture_output();
+        let mut changed = data.clone();
+        changed[0]["transform"] = json!("flipped");
+        let first = density_fixture_receipt(&data, &data, density_fixture_probe(), 10);
+        let (watch, _signal) = DisplayWatch::acknowledged(41u32, first.connection.clone(), 0);
+        let mut cache = FeedbackCache::default();
+        let ticket = cache.begin(&scope, now).unwrap();
+        assert!(!cache.density_due(now));
+        cache.finish(&ticket, now, Some(first.clone()));
+        cache.record_density(&ticket, &first, Some(&watch));
+        assert!(matches!(cache.density_with_watch(&scope, now, Some(&watch)), Verified(_)));
+
+        // An ordinary query with identical full identity must not renew an
+        // older DRM proof. A transform change must retire it immediately.
+        let later = now + Duration::from_millis(400);
+        let ordinary = density_fixture_receipt(&data, &data, DensityProbe::NotRequested, 10);
+        cache.record_density(&ticket, &ordinary, Some(&watch));
+        assert!(matches!(cache.density_with_watch(&scope, later, Some(&watch)), Verified(_)));
+        let other_transform = density_fixture_receipt(&changed, &changed, DensityProbe::NotRequested, 10);
+        cache.record_density(&ticket, &other_transform, Some(&watch));
+        assert_eq!(cache.density_with_watch(&scope, later, Some(&watch)), Unavailable(Pending));
+
+        for (after, probe, expected) in [
+            (&changed, density_fixture_probe(), IdentityOrViewportMismatch),
+            (&data, DensityProbe::Read(None), NoVerifiedEdid),
+            (&data, DensityProbe::Pending, Pending),
+        ] {
+            let failed = density_fixture_receipt(&data, after, probe, 10);
+            cache.record_density(&ticket, &failed, Some(&watch));
+            assert_eq!(cache.density_with_watch(&scope, later, Some(&watch)), Unavailable(expected));
+        }
+    }
+
 
     fn live_fixture(activation: u64, seq: u32, at: u64, direct: Option<bool>) -> Value {
         let mut output = fixture_output("DSI-1", Some(false), 1920, 60000);
@@ -2989,6 +3345,7 @@ mod tests {
                     connection: sock.clone(),
                     observation,
                     direct_expires: Some(now + Duration::from_secs(1)),
+                    density: None,
                 },
             });
         };

@@ -5917,10 +5917,40 @@ impl SystemMonitor {
     pub fn display_ppi(&self) -> Option<f32> {
         super::HARDWARE.get().and_then(|h| h.display_ppi_readback.ppi())
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn output_density_wake(&self) -> Option<u64> {
+        use crate::odin_resume::recovery::global_wake_epoch;
+        let wake = global_wake_epoch();
+        let state = self.shared.0.try_lock().ok()?;
+        (!state.shutdown && state.current() && wake == global_wake_epoch()).then_some(wake)
+    }
+
+    /// Called only while the launcher or one of its modals uses Auto.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn request_current_output_density(&self, ctx: &egui::Context) {
+        if let Some(wake) = self.output_density_wake() {
+            crate::odin_sway::feedback::schedule_output_density_feedback(ctx, wake);
+        } else {
+            // A busy/retiring system monitor cannot drive a slow frame.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
     pub fn current_output_density(&self) -> super::CurrentOutputDensityReadback {
-        super::CurrentOutputDensityReadback::Unavailable(
-            super::OutputDensityUnavailableReason::MissingProvider,
-        )
+        use super::{CurrentOutputDensityReadback as Readback, OutputDensityUnavailableReason as Reason};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Some(wake) = self.output_density_wake() else {
+                return Readback::Unavailable(Reason::Pending);
+            };
+            let value = crate::odin_sway::feedback::live_current_output_density(wake);
+            if self.output_density_wake() != Some(wake) {
+                return Readback::Unavailable(Reason::Pending);
+            }
+            value
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Readback::Unavailable(Reason::MissingProvider)
     }
     pub fn mark_touchscreen(&mut self) {
         RUNTIME_TOUCHSCREEN.store(true, Ordering::Relaxed);
