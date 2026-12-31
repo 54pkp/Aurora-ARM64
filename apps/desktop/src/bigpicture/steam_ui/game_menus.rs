@@ -3917,6 +3917,9 @@ struct PropertiesDropdownSession {
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
+    // Visual-only exact parent catalogue witness; never a save permission.
+    resolution_parent: Option<Id>,
+    resolution_return_pending: bool,
     language_review: Option<game_language::PreferenceReview>,
 }
 
@@ -3930,6 +3933,8 @@ struct PropertiesDropdownInput {
     // contact, never an activation edge or a stale logical option.
     retained_compat_row: Option<usize>,
     compat_wait_enter_up: bool,
+    // Separate from checked preference: an exact returning More row.
+    resolution_return_focus: Option<(Id, usize)>,
 }
 
 impl PropertiesDropdownSession {
@@ -3940,8 +3945,37 @@ impl PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
                 steam_input_review: None, steam_input_pending: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                resolution_parent: None, resolution_return_pending: false,
                 language_review: None,
             })
+    }
+
+    fn enter_resolution_more(&mut self, parent: Id) {
+        self.resolution_more = true;
+        self.resolution_parent = Some(parent);
+        self.resolution_return_pending = false;
+        self.input = PropertiesDropdownInput::default();
+    }
+
+    fn return_resolution_more(&mut self) -> bool {
+        if self.kind != PropertiesDropdownKind::Resolution { return false; }
+        // Duplicate Back before the returning parent actually paints belongs
+        // to the same edge, not the containing Properties page.
+        if self.resolution_return_pending { return true; }
+        if !self.resolution_more || self.resolution_parent.is_none() { return false; }
+        self.resolution_more = false;
+        self.resolution_return_pending = true;
+        self.input = PropertiesDropdownInput::default();
+        true
+    }
+
+    fn finish_resolution_return_paint(&mut self, retained: bool) {
+        if retained { self.resolution_return_pending = false; }
+    }
+
+    fn resolution_parent_current(&self, live: Option<Id>) -> bool {
+        (!self.resolution_more && !self.resolution_return_pending)
+            || self.resolution_parent.is_some() && self.resolution_parent == live
     }
 
     fn preference_current(&self, live_key: Option<Id>) -> bool {
@@ -4330,7 +4364,8 @@ fn show_properties_adaptive_picker_impl(
 ) -> SpDropdownOutcome {
     let frame = ui.ctx().cumulative_frame_nr();
     let (down, pressed, released) = properties_dropdown_pointer(ui);
-    let (touch, enter_active) = if compat.is_some() {
+    let (touch, enter_active) = if compat.is_some()
+        || input.resolution_return_focus.is_some() || input.compat_wait_enter_up {
         ui.input(|i| (
             i.any_touches() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })),
             i.key_down(egui::Key::Enter) || i.key_released(egui::Key::Enter),
@@ -4343,7 +4378,11 @@ fn show_properties_adaptive_picker_impl(
     input.compat_wait_enter_up = enter_active && (reset || input.compat_wait_enter_up);
     let row_id = |i: usize| id.with(i);
     let cancel = options.len();
-    let fallback = row_id(selected.filter(|&i| i < cancel).unwrap_or(0));
+    let return_focus = input.resolution_return_focus
+        .filter(|(owner, i)| *owner == id && *i < cancel).map(|(_, i)| i);
+    if return_focus.is_none() { input.resolution_return_focus = None; }
+    // Focus is independent of the actual checked value passed to the painter.
+    let fallback = row_id(return_focus.or(selected.filter(|&i| i < cancel)).unwrap_or(0));
     // A vertical option stack has no horizontal neighbor. Generic focus
     // geometry may fall back to another row; keep the real source at the
     // boundary rather than allowing a lateral move or A to select it.
@@ -4356,6 +4395,7 @@ fn show_properties_adaptive_picker_impl(
     }
     let prior = (0..=cancel).find(|&i| focus.current == Some(row_id(i)));
     let ready = ready && !reset && !input.compat_wait_enter_up && prior.is_some();
+    if ready { input.resolution_return_focus = None; }
     let retain = compat.and_then(|(_, row)| row).filter(|&i| {
         !ready && i < cancel && Some(i) == prior && focus.last_dir.is_none() && !focus.moved
     });
@@ -4398,6 +4438,15 @@ fn show_properties_adaptive_picker_impl(
         input.consume_primary_release(frame);
     }
     match outcome {
+        // ROOT already consumed the same Escape/Back before this fresh
+        // parent paint. The shared painter can still see its raw Escape.
+        SpDropdownOutcome::Cancelled if return_focus.is_some() && !ready => {
+            input.block_activation(frame);
+            focus.current = Some(fallback);
+            focus.by_pointer = false;
+            ui.ctx().request_repaint();
+            SpDropdownOutcome::Open
+        }
         SpDropdownOutcome::Selected(i)
             if properties_dropdown_choice_deliberate(ready, navigating, i, controller, pointer) =>
         {
@@ -4792,11 +4841,22 @@ fn dismiss_ordinary_properties_dropdown_on_back(
     let scope = properties_back_scope(bp, viewer);
     let frame = ctx.cumulative_frame_nr();
     let sheet = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key()));
-    let Some(sheet) = sheet.filter(|sheet| sheet.current(scope, frame)) else { return false };
+    let Some(mut sheet) = sheet.filter(|sheet| sheet.current(scope, frame)) else { return false };
     let Some(back) = sheet.back.map(|old| PropertiesPickerReturn {
         closed_frame: sheet.last_frame, ..old
     }).filter(|old| old.current_parent(scope, bp.page_focus_epoch, ctx.viewport_id(), frame))
         else { return false };
+    if sheet.return_resolution_more() {
+        // Do not reopen or restore an unverified parent here. The live
+        // Properties painter revalidates login, viewport, preference and
+        // the full live mode catalogue before painting its parent list.
+        ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.set_first_page_entry(false);
+        ctx.request_repaint();
+        return true;
+    }
     retire_properties_dropdown(ctx);
     return_properties_picker_on_back(bp, ctx, back);
     true
@@ -5860,6 +5920,95 @@ fn w50_resolution_picker_navigation_is_not_a_preference_even_at_cancel_boundary(
     assert_eq!(resolution_picker_choice(&more, more.len()+1, Some(false)), None);
 }
 
+#[test]
+fn w53_resolution_picker_more_back_restores_real_parent_more_row_before_next_back() {
+    use egui::{Event, Key, Modifiers};
+    use super::gap5_geometry::Menu;
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 360.));
+    for (scale, selected) in [(1., Some("Native")), (1.42, Some("Default")),
+        (1.5, Some("1920x1080")), (1.42, Some("1680x1050")), (1.5, Some("legacy-mode")), (1.0, None)] {
+        let output = Some((1920,1080));
+        let (main, more) = resolution_picker_groups(selected, output, output);
+        assert!(!more.is_empty());
+        let mut captions: Vec<_> = main.iter().map(|mode| property_resolution_caption(mode, output, output)).collect();
+        captions.push(t!("More options").into());
+        let labels: Vec<_> = captions.iter().map(String::as_str).collect();
+        let chosen = main.iter().position(|&m| m == selected.unwrap_or("Default"));
+        assert_ne!(chosen, Some(main.len()), "More is never the checked value");
+        let more_row = main.len();
+        let parent_witness = Id::new(("synthetic-resolution-parent", &main, &more, selected));
+        let picker_id = parent_witness.with("picker");
+        for route in 0..3 {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let app = 42;
+            let owner = 7;
+            bp.open(Page::Game(app), 0.5);
+            bp.open(Page::GameManage(app), 1.0);
+            bp.manage.property_tab = GamePropertiesTab::General;
+            let scope = properties_back_scope(&bp, Some(owner)).unwrap();
+            let frame = ctx.cumulative_frame_nr();
+            // Construct only a synthetic existing Resolution sheet; production
+            // creation remains Linux-only.
+            let mut sheet = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::Language, frame).unwrap();
+            sheet.kind = PropertiesDropdownKind::Resolution;
+            sheet.preference_key = Some(Id::new("synthetic-current-preference"));
+            sheet.back = Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, sheet.kind.origin(app)));
+            sheet.enter_resolution_more(parent_witness);
+            ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
+            assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(8)));
+            if route == 0 {
+                assert!(consume_properties_physical_back(&mut bp, &ctx, Some(owner)));
+            } else if route == 1 {
+                assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
+            } else {
+                assert_eq!(resolution_picker_choice(&more, more.len(), Some(false)),
+                    Some(ResolutionPickerChoice::Navigate(false)));
+                assert!(sheet.return_resolution_more());
+                ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
+            }
+            assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
+                "duplicate before real parent paint is still the same Back");
+            let mut returning = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())).unwrap();
+            assert!(!returning.resolution_more && returning.resolution_return_pending);
+            assert!(returning.resolution_parent_current(Some(parent_witness)));
+            assert!(!returning.resolution_parent_current(None));
+            assert!(!returning.resolution_parent_current(Some(parent_witness.with("changed output"))));
+            assert_eq!(returning.preference_key, sheet.preference_key);
+            returning.finish_resolution_return_paint(false);
+            assert!(returning.resolution_return_pending);
+            let events = if route == 1 { vec![Event::Key {
+                key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }] } else { vec![] };
+            let mut outcome = None;
+            let mut row = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
+                returning.last_frame = ui.ctx().cumulative_frame_nr();
+                returning.input.resolution_return_focus = Some((picker_id, more_row));
+                bp.focus.begin(ui, None, true); // inherited A is not a choice
+                outcome = Some(show_properties_adaptive_picker(ui, &mut bp.focus, screen, picker_id,
+                    Menu::Resolution, &labels, chosen, scale, t!("Maximum game resolution"), &mut returning.input));
+                row = ui.ctx().read_response(picker_id.with(more_row)).map(|r| r.interact_rect);
+                returning.finish_resolution_return_paint(!ui.ctx().will_discard());
+            });
+            textures.finish(&mut out);
+            assert_eq!(outcome, Some(SpDropdownOutcome::Open));
+            assert_eq!(bp.focus.current, Some(picker_id.with(more_row)));
+            assert!(row.is_some_and(|r| r.is_positive() && screen.intersect(r).is_positive()),
+                "the More control belongs to the actual returning picker");
+            assert!(!returning.resolution_return_pending);
+            ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), returning));
+            assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
+                "next independent Back closes the ordinary parent list");
+            assert!(ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())).is_none());
+            assert_eq!(bp.page(), Page::GameManage(app));
+            assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
+                "no stale sheet is reopened");
+        }
+    }
+}
 #[test]
 fn w50_resolution_picker_groups_only_actual_supported_modes_and_retains_legacy_choice() {
     let (main, more) = resolution_picker_groups(Some("1680x1050"), Some((1920,1080)), None);
@@ -11147,18 +11296,25 @@ fn draw_properties_inner(
                 id, dropdown_owner, Some(epoch), bp.page_focus_epoch, bp.page_since.to_bits()))));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let resolution_output = None;
+        let mut resolution_parent = None;
         let (choices, resolution_more_item) = if resolution_cfg.is_some() && steam_launcher {
             let (main, more) = resolution_picker_groups(resolution_value, resolution_output, inherited_resolution);
+            resolution_parent = (!more.is_empty()).then(|| Id::new((
+                "properties-resolution-parent", sheet.preference_key, resolution_output, inherited_resolution,
+                resolution_cfg.as_ref().map(display_preference_value), &main, &more,
+                t!("More options"), t!("Back"),
+            )));
             if sheet.resolution_more && !more.is_empty() { (more, Some(false)) }
-            else {
-                if sheet.resolution_more {
-                    sheet.resolution_more = false;
-                    sheet.input = PropertiesDropdownInput::default();
-                }
-                (main, (!more.is_empty()).then_some(true))
-            }
+            else { (main, (!more.is_empty()).then_some(true)) }
         } else if resolution_cfg.is_some() { (resolution_choices(resolution_value), None) }
         else { (Vec::new(), None) };
+        if dd_kind == PropertiesDropdownKind::Resolution && !sheet.resolution_parent_current(resolution_parent) {
+            // An output/catalogue/readback change cannot restore an old
+            // dropdown or feed an old edge into the replacement.
+            retire_properties_dropdown(ui.ctx());
+            queue_properties_picker_return(bp, ui.ctx(), sheet.scope, f.app.state.launch_epoch, dd_kind.origin(id));
+            return parent_extent;
+        }
         let mut resolution_labels = choices.iter().map(|mode|
             property_resolution_caption(mode, inherited_resolution, resolution_output)).collect::<Vec<_>>();
         if let Some(enter) = resolution_more_item {
@@ -11310,8 +11466,14 @@ fn draw_properties_inner(
             } else { SpDropdownOutcome::Open }
         } else if let Some(menu) = adaptive_menu {
             sheet.last_frame = frame;
+            let picker_id = signature.with(("properties-picker", sheet.opened_frame));
+            if sheet.resolution_return_pending && resolution_more_item == Some(true) {
+                sheet.input.resolution_return_focus = Some((picker_id, choices.len()));
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+            }
             show_properties_adaptive_picker(
-                ui, &mut bp.focus, orig_view, signature.with(("properties-picker", sheet.opened_frame)),
+                ui, &mut bp.focus, orig_view, picker_id,
                 menu, &options, (selected < options.len()).then_some(selected), s, dd_title, &mut sheet.input,
             )
         } else {
@@ -11359,6 +11521,9 @@ fn draw_properties_inner(
                 other => other,
             }
         };
+        // A retained pass must actually paint its new parent before a later B
+        // can leave the entire dropdown. Discarded passes keep the fence.
+        sheet.finish_resolution_return_paint(ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard());
         let mut dismiss = false;
         let mut open_language_review = false;
         match outcome {
@@ -11416,9 +11581,15 @@ fn draw_properties_inner(
                     PropertiesDropdownKind::Resolution => {
                         match resolution_picker_choice(&choices, idx, resolution_more_item) {
                             Some(ResolutionPickerChoice::Navigate(enter)) => {
-                                sheet.resolution_more = enter;
-                                sheet.input = PropertiesDropdownInput::default();
+                                if !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0 {
+                                    if enter {
+                                        if let Some(parent) = resolution_parent { sheet.enter_resolution_more(parent); }
+                                    } else {
+                                        sheet.return_resolution_more();
+                                    }
+                                }
                                 bp.focus.take_press();
+                                bp.focus.retire_drawer_pointer_for_repaint();
                                 ui.ctx().request_repaint();
                                 keep_open = true;
                             }
@@ -11499,6 +11670,16 @@ fn draw_properties_inner(
             }
             // A stale first/changed-view A or pointer release is not a choice.
             SpDropdownOutcome::Selected(_) => {}
+            SpDropdownOutcome::Cancelled
+                if dd_kind == PropertiesDropdownKind::Resolution
+                    && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    && sheet.return_resolution_more() =>
+            {
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+                ui.ctx().request_repaint();
+            }
             SpDropdownOutcome::Cancelled => dismiss = true,
         }
         if dismiss {
@@ -19898,6 +20079,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
+                resolution_parent: None, resolution_return_pending: false,
                 language_review: (kind == PropertiesDropdownKind::Language).then(||
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
