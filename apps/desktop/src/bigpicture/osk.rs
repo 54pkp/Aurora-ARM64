@@ -443,6 +443,94 @@ struct HoldState {
     extended_base: Option<char>,
     started_at: f64,
     long_fired: bool,
+    symbol_pointer: Option<SymbolPointerWitness>,
+}
+
+// The normal Steam number/symbol face has no accent popup. A late
+// release must be authorized by the original still-live contact, not by
+// egui's short-click classification (which can expire during a dropped frame).
+#[derive(Clone, Copy)]
+struct SymbolPointerWitness {
+    view: NativeExtendedView,
+    rect: Rect,
+    layer: egui::LayerId,
+    frame: u64,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+impl SymbolPointerWitness {
+    fn begin(view: NativeExtendedView, ui: &Ui, rect: Rect, frame: u64) -> Option<Self> {
+        use egui::{Event, TouchPhase};
+        if !emoji_contact_within(ui, rect, true) { return None; }
+        let touch = ui.input(|i| {
+            let mut touch = None;
+            for event in &i.raw.events {
+                if let Event::Touch { device_id, id, phase, pos, .. } = *event {
+                    if phase != TouchPhase::Start || touch.is_some() || !rect.contains(pos) {
+                        return None;
+                    }
+                    touch = Some((device_id, id));
+                }
+            }
+            Some(touch)
+        })?;
+        let pos = ui.input(|i| i.pointer.press_origin())?;
+        if !rect.contains(pos) || !view.surface_clip.contains(pos)
+            || ui.ctx().layer_id_at(pos).is_some_and(|layer| layer != ui.layer_id()) {
+            return None;
+        }
+        Some(Self { view, rect, layer: ui.layer_id(), frame, touch })
+    }
+
+    // A genuinely unpainted interval does not advance the egui frame counter.
+    // A skipped overlay (occlusion/visit) does, and cannot lend a release.
+    fn advance(&mut self, view: NativeExtendedView, ui: &Ui, rect: Rect,
+        frame: u64, pressed: bool, down: bool, released: bool) -> bool {
+        use egui::{Event, PointerButton, TouchPhase};
+        if self.view != view || self.rect != rect || self.layer != ui.layer_id() {
+            return false;
+        }
+        if self.frame == frame { return down && !released; }
+        if self.frame.checked_add(1) != Some(frame) || pressed || down == released
+            || !emoji_contact_within(ui, rect, false) {
+            return false;
+        }
+        let pos = ui.input(|i| {
+            let mut end = None;
+            let mut native_end = false;
+            for event in &i.raw.events {
+                match *event {
+                    Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, .. } => {
+                        if end.replace(pos).is_some() || !rect.contains(pos) { return None; }
+                    }
+                    Event::Touch { device_id, id, phase, pos, .. } => {
+                        if self.touch != Some((device_id, id)) || native_end || !rect.contains(pos) {
+                            return None;
+                        }
+                        match phase {
+                            TouchPhase::Move if !released || end.is_none() => {}
+                            TouchPhase::End if released => native_end = true,
+                            _ => return None,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if released {
+                if self.touch.is_some() && !native_end { return None; }
+                end
+            } else if end.is_none() {
+                i.pointer.interact_pos()
+            } else { None }
+        });
+        let Some(pos) = pos else { return false; };
+        if !rect.contains(pos) || !view.surface_clip.contains(pos)
+            || ui.ctx().layer_id_at(pos).is_some_and(|layer| layer != self.layer) {
+            return false;
+        }
+        self.frame = frame;
+        true
+    }
 }
 
 // A sampled release can arrive before the UI draws, even if another sample
@@ -8276,14 +8364,57 @@ fn draw_panel(
 
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = native_extended_rejected;
+    // Restrict the new late-release behavior to the ordinary, owner-bound
+    // Steam dual-character face; leave accent/emoji/controller/pad holds alone.
+    let symbol_scope = native_view.filter(|_| !state.preview_only
+        && !state.symbols && !emoji_mode && !in_steam_extra);
+    let symbol_view = symbol_scope.filter(|_| native_armed && !stale_pointer
+        && !popup_at_start && !modifier_transition);
+    let mut symbol_release = false;
+    if let Some(hold) = state.pointer_hold.as_mut()
+        && let Some(witness) = hold.symbol_pointer.as_mut()
+    {
+        let current = caps.iter().find(|cap| cap.id == hold.id
+            && cap.extended_base.is_none()
+            && matches!((cap.op, cap.secondary_op, hold.primary, hold.secondary),
+                (KeyOp::Action(OverlayAction::Char(a)), Some(KeyOp::Action(OverlayAction::Char(b))),
+                 KeyOp::Action(OverlayAction::Char(c)), KeyOp::Action(OverlayAction::Char(d)))
+                 if a == c && b == d));
+        let live = symbol_view.zip(current).is_some_and(|(view, cap)| {
+            cap_scope.live(cap.rect)
+                && (released || pointer_down_cap == Some(hold.id))
+                && witness.advance(view, &panel_ui, cap.rect, native_frame, pressed, down, released)
+        });
+        if !live {
+            state.pointer_hold = None;
+            state.ignore_pointer_release |= down;
+            pointer_down_cap = None;
+            suppress_pointer_click = true;
+            retired_hold = true;
+            if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+        } else {
+            symbol_release = released;
+        }
+    }
     if let Some(down_id) = pointer_down_cap {
         let same = state.pointer_hold.as_ref().is_some_and(|h| h.id == down_id);
         if !same {
+            let mut rejected_symbol = false;
             state.pointer_hold = caps
                 .iter()
                 .find(|c| c.id == down_id)
                 .and_then(|c| {
                     let sec = c.secondary_op.or_else(|| c.extended_base.map(|_| c.op))?;
+                    let symbol_pointer = if symbol_scope.is_some()
+                        && c.extended_base.is_none()
+                        && matches!((c.op, sec), (KeyOp::Action(OverlayAction::Char(_)),
+                            KeyOp::Action(OverlayAction::Char(_))))
+                    {
+                        let capture = symbol_view.filter(|_| pressed && !released && down)
+                            .and_then(|view| SymbolPointerWitness::begin(view, &panel_ui, c.rect, native_frame));
+                        if capture.is_none() { rejected_symbol = true; return None; }
+                        capture
+                    } else { None };
                     Some(HoldState {
                         id: c.id,
                         primary: c.op,
@@ -8291,8 +8422,16 @@ fn draw_panel(
                         extended_base: c.extended_base,
                         started_at: now,
                         long_fired: false,
+                        symbol_pointer,
                     })
                 });
+            if rejected_symbol {
+                state.ignore_pointer_release |= down;
+                pointer_down_cap = None;
+                suppress_pointer_click = true;
+                retired_hold = true;
+                if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+            }
         }
         let mut open_ext_from_pointer: Option<(Id, Rect, char)> = None;
         if let Some(hold) = state.pointer_hold.as_mut() {
@@ -8302,7 +8441,7 @@ fn draw_panel(
                 LONG_PRESS_SECS
             };
             let elapsed = now - hold.started_at;
-            if !hold.long_fired && elapsed >= threshold {
+            if !hold.long_fired && now >= hold.started_at + threshold {
                 hold.long_fired = true;
                 if let Some(base_ch) = hold.extended_base
                     && let Some(cap) = caps.iter().find(|c| c.id == hold.id)
@@ -8323,6 +8462,14 @@ fn draw_panel(
     } else if let Some(hold) = state.pointer_hold.take() {
         if hold.long_fired {
             suppress_pointer_click = true;
+        } else if symbol_release && now.is_finite()
+            && now >= hold.started_at + LONG_PRESS_SECS {
+            // The original press is still proven on this exact current face.
+            // Dispatch the same secondary op as a retained threshold frame;
+            // suppress even a simultaneous egui-generated primary click.
+            operations.push((hold.id, hold.secondary));
+            suppress_pointer_click = true;
+            feedback(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
         }
     }
 
@@ -8359,6 +8506,7 @@ fn draw_panel(
                     extended_base: cap.extended_base,
                     started_at: now,
                     long_fired: false,
+                    symbol_pointer: None,
                 });
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(threshold));
             } else {
@@ -8497,6 +8645,7 @@ fn draw_panel(
                 extended_base: None,
                 started_at: now,
                 long_fired: false,
+                symbol_pointer: None,
             }));
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS_SECS));
         } else {
@@ -10178,6 +10327,7 @@ mod tests {
             extended_base: Some('a'),
             started_at: 1.0,
             long_fired: false,
+            symbol_pointer: None,
         };
         state.confirm_hold = Some(hold);
         state.pointer_hold = Some(hold);
@@ -10497,7 +10647,7 @@ mod tests {
                 assert!(state.last_caps.iter().any(|(key, _)| *key == id), "release must originate on a real cap");
                 Some(PadPress {
                     value: HoldState {
-                        id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
+                        id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None, symbol_pointer: None,
                     },
                     released: true, trail: None,
                 })
@@ -17848,6 +17998,169 @@ mod tests {
             Rect::from_min_max(Pos2::ZERO, pos2(50.0, 40.0)), &[a, b]).unwrap();
         assert_eq!(strip.variant(a.center()), Some(0));
         assert_eq!(strip.variant(b.center()), None, "a partly clipped pill is not a live choice");
+    }
+
+    #[test]
+    fn w53_steam_symbol_touch_late_release_matches_retained_threshold_frame() {
+        use OskInputLanguage::EnUsQwerty;
+        use egui::TouchPhase;
+        let number = Id::unique(("bp-osk-k", 0usize, 1usize));
+        let shift = Id::unique(("bp-osk-k", 3usize, 0usize));
+        for scale in [1.0_f32, 1.42, 1.5] {
+            for shift_taps in 0..=2 {
+                // 0: short; 1: release at boundary; 2: late release; 3: retained threshold.
+                for mode in 0..=3 {
+                    let ctx = m5_steam_context();
+                    let mut state = w41_steam_fixture();
+                    state.apply_preferences(OskPreferences {
+                        enabled_languages: vec![EnUsQwerty],
+                        scale_pct: (scale * 100.0).round() as u8,
+                        ..Default::default()
+                    });
+                    state.allow_pinyin(false);
+                    state.sync_target(Id::unique("symbol-late-owner"), "");
+                    let frame = |state: &mut OskState, now, events| {
+                        w41_steam_synthetic_frame(&ctx, state, scale, now, events, OskInput::default()).0
+                    };
+                    assert!(frame(&mut state, 1.0, vec![]).is_empty());
+                    assert!(frame(&mut state, 1.1, vec![]).is_empty());
+                    let mut at = 1.2;
+                    for _ in 0..shift_taps {
+                        let pos = w41_cap_rect(&state, shift).center();
+                        assert!(frame(&mut state, at, w18_osk_pointer_edge(pos, true)).is_empty());
+                        assert!(frame(&mut state, at+0.08, w18_osk_pointer_edge(pos, false)).is_empty());
+                        assert!(frame(&mut state, at+0.15, vec![]).is_empty());
+                        at += 0.25;
+                    }
+                    assert_eq!(state.steam_shift_visual(), match shift_taps {
+                        0 => SteamOskShiftVisual::Idle,
+                        1 => SteamOskShiftVisual::OneShot,
+                        _ => SteamOskShiftVisual::Locked,
+                    });
+                    let pos = w41_cap_rect(&state, number).center();
+                    assert!(frame(&mut state, at, w52_native_extended_edge(pos, 7, TouchPhase::Start)).is_empty());
+                    assert!(state.pointer_hold.is_some_and(|hold| hold.symbol_pointer.is_some()),
+                        "actual painter must capture the dual-character press");
+                    let mut actions = Vec::new();
+                    let mut draft = String::new();
+                    let mut emit = |state: &mut OskState, batch: Vec<OverlayAction>| {
+                        for action in batch {
+                            actions.push(action);
+                            apply_overlay_action(state, &mut draft, action, None, false);
+                        }
+                    };
+                    if mode == 3 {
+                        let batch = frame(&mut state, at + LONG_PRESS_SECS, vec![]);
+                        assert_eq!(batch.len(), 1, "retained threshold frame must fire once");
+                        emit(&mut state, batch);
+                        assert!(frame(&mut state, at + 0.6, vec![]).is_empty(), "never repeat");
+                    }
+                    let release_at = match mode { 0 => at+0.15, 1 => at+LONG_PRESS_SECS, _ => at+0.8 };
+                    let batch = frame(&mut state, release_at, w52_native_extended_edge(pos, 7, TouchPhase::End));
+                    if mode == 3 { assert!(batch.is_empty(), "release cannot replay the fired secondary"); }
+                    emit(&mut state, batch);
+                    let expected = if (mode == 0) == (shift_taps == 0) { '1' } else { '!' };
+                    assert_eq!(actions, [OverlayAction::Char(expected)],
+                        "mode={mode} Shift={shift_taps} scale={scale}");
+                    assert_eq!(draft, expected.to_string());
+                    assert_eq!(state.steam_shift_visual(), if shift_taps == 2 {
+                        SteamOskShiftVisual::Locked
+                    } else { SteamOskShiftVisual::Idle });
+                    assert!(frame(&mut state, release_at+0.1, vec![]).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_steam_symbol_touch_late_release_rejects_retired_contact_and_face() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr};
+        use egui::{Event, TouchPhase};
+        let number = Id::unique(("bp-osk-k", 0usize, 1usize));
+        for retirement in 0..=10 {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            state.apply_preferences(OskPreferences { enabled_languages: vec![En, Fr],
+                current_layout: Some(En), ..Default::default() });
+            state.allow_pinyin(false);
+            state.sync_target(Id::unique("symbol-original-owner"), "");
+            let frame = |state: &mut OskState, scale, now, events, input| {
+                w41_steam_synthetic_frame(&ctx, state, scale, now, events, input).0
+            };
+            let idle = OskInput::default();
+            assert!(frame(&mut state, 1.0, 1.0, vec![], idle).is_empty());
+            assert!(frame(&mut state, 1.0, 1.1, vec![], idle).is_empty());
+            let pos = w41_cap_rect(&state, number).center();
+            assert!(frame(&mut state, 1.0, 1.2, w52_native_extended_edge(pos, 7, TouchPhase::Start), idle).is_empty());
+            assert!(state.pointer_hold.is_some_and(|hold| hold.symbol_pointer.is_some()));
+            let mut scale = 1.0;
+            let mut release_finger = 7;
+            match retirement {
+                0 => {
+                    assert_eq!(frame(&mut state, scale, 1.3, vec![], OskInput {back:true,..idle}),
+                        [OverlayAction::Hide]);
+                }
+                1 => {
+                    state.focus.current = Some(SteamExtraPage::Symbols.entry_id());
+                    assert!(frame(&mut state, scale, 1.3, vec![], OskInput {confirm:true,..idle}).is_empty());
+                    assert_eq!(state.steam_extra_page, SteamExtraPage::Symbols);
+                }
+                2 => {
+                    state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 0usize)));
+                    assert!(frame(&mut state, scale, 1.3, vec![], OskInput {confirm:true,..idle}).is_empty());
+                    assert_ne!(state.current_language(), En);
+                }
+                3 => {
+                    state.sync_target(Id::unique("symbol-other-owner"), "");
+                    assert!(frame(&mut state, scale, 1.3, vec![], idle).is_empty());
+                }
+                4 => {
+                    let previous = w41_cap_rect(&state, number);
+                    scale = 1.5;
+                    state.apply_preferences(OskPreferences { enabled_languages: vec![En, Fr],
+                        current_layout: Some(En), scale_pct: 150, ..Default::default() });
+                    assert!(frame(&mut state, scale, 1.3, vec![], idle).is_empty());
+                    assert_ne!(w41_cap_rect(&state, number), previous, "real geometry changed");
+                }
+                5 => {
+                    assert!(frame(&mut state, scale, 1.3, vec![Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 12.0),
+                        modifiers: egui::Modifiers::NONE,
+                    }], idle).is_empty());
+                }
+                6 => {
+                    let mut out = ctx.run_ui(egui::RawInput{time:Some(1.3),..Default::default()}, |_|{});
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                }
+                7 => { release_finger = 8; }
+                8 => {
+                    assert!(frame(&mut state, scale, 1.3, vec![
+                        Event::PointerMoved(pos2(0.0,0.0)), Event::PointerMoved(pos),
+                    ], idle).is_empty());
+                }
+                9 => {
+                    // The actual overlay is covered/disabled while the finger is still held.
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),
+                        time:Some(1.3),..Default::default()}, |ui| {
+                        ui.disable();
+                        actions.extend(draw_overlay(&mut state, ui, &Theme::default(),
+                            scale, screen, 1.3, "Done", idle));
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    assert!(actions.is_empty());
+                }
+                _ => {
+                    assert!(frame(&mut state, scale, 1.3, w52_native_extended_edge(pos, 7,
+                        TouchPhase::Cancel), idle).is_empty());
+                }
+            }
+            let released = frame(&mut state, scale, 2.0,
+                w52_native_extended_edge(pos, release_finger, TouchPhase::End), idle);
+            assert!(released.is_empty(), "retirement {retirement} cannot type: {released:?}");
+            assert!(frame(&mut state, scale, 2.1, vec![], idle).is_empty());
+        }
     }
 
     #[test]
