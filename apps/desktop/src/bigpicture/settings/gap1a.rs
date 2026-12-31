@@ -1324,6 +1324,8 @@ pub(super) mod rail {
                 bp.focus.current = Some(first_id);
                 let mut run_pass = |dir: Option<Dir>, visible_clip: Rect| {
                     let mut effect = focus_reader::Effect::None;
+                    let mut current_focus = None;
+                    let mut visible_focus = None;
                     let mut out = reader_ctx.run_ui(
                         egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
                         |ui| {
@@ -1343,23 +1345,27 @@ pub(super) mod rail {
                                 partial, clip_partial, hit.focused, true, allowed,
                             );
                             bp.focus.end(&[first_id], first_id);
+                            current_focus = bp.focus.current;
+                            visible_focus = bp.focus.reader_visible_focus(ui.ctx());
                             let _ = focus_reader::select_public(
-                                ui.ctx(), Some(scope), bp.focus.current,
-                                bp.focus.reader_visible_focus(ui.ctx()),
+                                ui.ctx(), Some(scope), current_focus, visible_focus,
                             );
                             effect = focus_reader::end(ui.ctx(), true);
                         },
                     );
                     crate::test_textures::finish_frame(&reader_ctx, &mut out);
-                    effect
+                    (effect, current_focus, visible_focus)
                 };
-                assert_eq!(run_pass(None, clip), focus_reader::Effect::None);
+                assert_eq!(run_pass(None, clip), (focus_reader::Effect::None, Some(first_id), Some(first_id)));
                 // D-pad lands on clipped neighbor: logical focus moves, no speech.
-                assert_eq!(run_pass(Some(Dir::Down), clip), focus_reader::Effect::None);
-                assert_eq!(bp.focus.current, Some(target_id));
-                assert!(bp.focus.reader_visible_focus(&reader_ctx).is_none());
+                let (clipped_effect, clipped_focus, clipped_visible) = run_pass(Some(Dir::Down), clip);
+                assert_eq!(clipped_effect, focus_reader::Effect::None);
+                assert_eq!(clipped_focus, Some(target_id));
+                assert!(clipped_visible.is_none());
                 // After full reveal, only admitted categories announce.
-                let revealed = run_pass(None, all);
+                let (revealed, revealed_focus, revealed_visible) = run_pass(None, all);
+                assert_eq!(revealed_focus, Some(target_id));
+                assert_eq!(revealed_visible, Some(target_id));
                 match expected_after_reveal {
                     Some(label) => assert_eq!(revealed, focus_reader::Effect::Speak(label.to_owned())),
                     None => assert_eq!(revealed, focus_reader::Effect::None),
@@ -1429,9 +1435,10 @@ pub(super) mod rail {
                                 }
                                 let frame_nr = ui.ctx().cumulative_frame_nr();
                                 let pass_nr = ui.ctx().cumulative_pass_nr();
+                                let map_key = Id::new(("w50-reader-accessibility-labels", ui.ctx().viewport_id()));
                                 ui.ctx().data_mut(|d| {
                                     d.insert_temp(
-                                        Id::new(("w50-reader-accessibility-labels", ui.ctx().viewport_id())),
+                                        map_key,
                                         (frame_nr, pass_nr, vec![(body_target.0, body_target.1.to_owned())]),
                                     );
                                 });
@@ -1445,8 +1452,9 @@ pub(super) mod rail {
                                 }
 
                                 let (nav_top, nav_view) = launcher_rail_view(nav_clip, nav_h, layout.rail_scale);
+                                let active_section = bp.settings.section;
                                 let sc = bp.scroller("nav");
-                                if let Some(slot) = slots.iter().find(|slot| slot.entry.section() == Some(bp.settings.section)) {
+                                if let Some(slot) = slots.iter().find(|slot| slot.entry.section() == Some(active_section)) {
                                     sc.reveal(slot.top, slot.top + slot.height, nav_view, 16.0 * s);
                                     sc.clamp(extent + 40.0 * s, nav_view);
                                     sc.pos = sc.target;

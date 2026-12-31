@@ -7073,7 +7073,7 @@ mod w25_bt_forget_tests {
             bp.settings.bt_cache = Some((next, snap1));
             let mut final_out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
-                publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: refreshed_rows }, false);
+                publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: refreshed_rows.clone() }, false);
             });
             textures.finish(&mut final_out);
 
@@ -12583,9 +12583,9 @@ mod w41_network_settings_tests {
             assert!(network_details_open(bp));
             draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
         });
+        textures.finish(&mut output);
         let mut text = Vec::new();
         output.shapes.iter().for_each(|shape| collect(&shape.shape, &mut text));
-        textures.finish(&mut output);
         text
     }
 
@@ -12596,7 +12596,7 @@ mod w41_network_settings_tests {
             crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                settings_paint::publish_native_text_scale(&ctx, pct);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -12699,7 +12699,7 @@ mod w41_network_settings_tests {
             crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
                 let ctx = egui::Context::default();
                 ::ui::install_fonts(&ctx);
-                settings_paint::publish_native_text_scale(&ctx, pct);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -13918,7 +13918,8 @@ mod wave8_settings_tests {
             let frame=ctx.cumulative_frame_nr();
             let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(rows.clone()),
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
-                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
+                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
+                connected_press_current: false};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
         });
         textures.finish(&mut out);
