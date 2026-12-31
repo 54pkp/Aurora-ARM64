@@ -291,11 +291,23 @@ async fn read(conn: Connection, scope: Scope) -> Result<Vec<NotificationPreferen
     rows(reply.preferences).ok_or(ReadUnavailable)
 }
 
-async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreference>) -> Result<(), NotificationPreferencesError> {
+/// Same first-poll issue boundary as the email actor. No await between
+/// the current authority guard and the real SET call.
+fn begin_issue(connected: bool, observing: bool, send: &AtomicBool, issued: &AtomicBool)
+    -> Result<(), NotificationPreferencesError>
+{
+    use NotificationPreferencesError::{NotCurrent, StaleSnapshot};
+    if !connected || !observing { return Err(NotCurrent); }
+    if !send.load(Ordering::Acquire) { return Err(StaleSnapshot); }
+    issued.store(true, Ordering::Release);
+    Ok(())
+}
+
+async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreference>,
+    send: &AtomicBool, issued: &AtomicBool, view: &watch::Sender<NotificationPreferencesState>)
+    -> Result<(), NotificationPreferencesError>
+{
     use NotificationPreferencesError::WriteUnconfirmed;
-    if !scope.uses(&conn) {
-        return Err(WriteUnconfirmed);
-    }
     let request = CSteamNotificationSetPreferencesRequest {
         preferences: updated.into_iter()
             .map(|p| SteamNotificationPreference {
@@ -304,6 +316,7 @@ async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreferen
             })
             .collect(),
     };
+    begin_issue(scope.uses(&conn), !view.is_closed(), send, issued)?;
     let packet = conn.call_packet(SET, &request).await.map_err(|_| WriteUnconfirmed)?;
     if packet.header.eresult != Some(eresult::OK) || !scope.accepts_sender(&packet) || packet.body.len() > MAX_WIRE {
         return Err(WriteUnconfirmed);
@@ -325,10 +338,19 @@ struct PendingWrite {
     before: Arc<[NotificationPreference]>,
     edit: TargetEdit,
     expected_mask: u32,
+    issued: Arc<AtomicBool>,
     reply: oneshot::Sender<NotificationPreferenceResult>,
 }
 
 impl PendingWrite {
+    fn retirement_error(&self, before_issue: NotificationPreferencesError) -> NotificationPreferencesError {
+        if self.issued.load(Ordering::Acquire) {
+            NotificationPreferencesError::WriteUnconfirmed
+        } else {
+            before_issue
+        }
+    }
+
     /// Re-read before SET so a later account/service update cannot silently
     /// reuse a previously rendered mask. The service has no atomic revision.
     fn read_for_write(&self, current: &[NotificationPreference]) -> Option<Vec<NotificationPreference>> {
@@ -378,9 +400,10 @@ impl Gate {
         self.current = None;
         self.job = None;
         self.dirty = false;
-        self.finish_write(Err(NotCurrent));
+        let reason = self.write.as_ref().map_or(NotCurrent, |pending| pending.retirement_error(NotCurrent));
+        self.finish_write(Err(reason));
         if let Some(view) = self.view.take() {
-            view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
+            view.send_replace(NotificationPreferencesState::Unavailable(reason));
         }
     }
 
@@ -440,7 +463,7 @@ impl Gate {
                     let _ = reply.send(Err(StaleSnapshot));
                     return;
                 };
-                self.write = Some(PendingWrite { before: current.rows.clone(), edit, expected_mask, reply });
+                self.write = Some(PendingWrite { before: current.rows.clone(), edit, expected_mask, issued: Arc::new(AtomicBool::new(false)), reply });
                 self.invalidate();
                 self.start_read(scope, conn, true);
             }
@@ -467,7 +490,7 @@ impl Gate {
     }
 
     pub(super) fn complete(&mut self, done: JobResult, live: Option<Scope>, conn: &Connection) {
-        use NotificationPreferencesError::{ReadbackMismatch, StaleSnapshot, WriteUnconfirmed};
+        use NotificationPreferencesError::{ReadbackMismatch, WriteUnconfirmed};
         let done = match done {
             JobResult::Email(next) => {
                 self.email.complete(next, live.filter(|scope| scope.uses(conn)));
@@ -483,42 +506,28 @@ impl Gate {
         match done {
             JobResult::Email(_) => unreachable!("email completed separately"),
             JobResult::Preflight(rows) => {
-                let changed = rows.as_ref().ok()
-                    .filter(|_| self.observing() && !self.dirty)
-                    .and_then(|current| self.write.as_ref()?.read_for_write(current));
-                if let (Some(changed), Some(view)) = (changed, self.view.clone()) {
+                if let Some((changed, view, issued)) = self.complete_preflight(scope, rows) {
                     let conn = conn.clone();
                     let send = Arc::new(AtomicBool::new(true));
                     self.unsent_write = Some(send.clone());
                     self.job = Some(Box::pin(async move {
-                        let sent = if send.load(Ordering::Acquire) && !view.is_closed() {
-                            write(conn, scope, changed).await
-                        } else {
-                            Err(WriteUnconfirmed)
-                        };
-                        JobResult::Write(sent)
+                        JobResult::Write(write(conn, scope, changed, &send, &issued, &view).await)
                     }));
-                } else {
-                    self.finish_write(Err(StaleSnapshot));
-                    if self.dirty {
-                        self.refresh_if_observed(scope, conn);
-                    } else {
-                        self.publish(scope, rows);
-                    }
+                } else if self.dirty {
+                    self.refresh_if_observed(scope, conn);
                 }
             }
             JobResult::Write(result) => {
-                self.unsent_write = None;
-                if result.is_err() {
-                    self.finish_write(Err(WriteUnconfirmed));
-                }
+                self.complete_write(result);
                 // The SET response has no preferences. Do not echo local
                 // requested values as applied or ever resend this write.
                 self.refresh_if_observed(scope, conn);
             }
             JobResult::Read(rows) => {
                 if self.dirty {
-                    self.finish_write(Err(WriteUnconfirmed));
+                    let reason = self.write.as_ref().map_or(WriteUnconfirmed, |pending|
+                        pending.retirement_error(NotificationPreferencesError::StaleSnapshot));
+                    self.finish_write(Err(reason));
                     self.refresh_if_observed(scope, conn);
                     return;
                 }
@@ -533,6 +542,42 @@ impl Gate {
                     self.finish_write(outcome);
                 }
             }
+        }
+    }
+
+    /// The authoritative preflight result determines the reply; a
+    /// superseding push or closed visit cannot authorize a SET.
+    fn complete_preflight(&mut self, scope: Scope,
+        rows: Result<Vec<NotificationPreference>, NotificationPreferencesError>)
+        -> Option<(Vec<NotificationPreference>, watch::Sender<NotificationPreferencesState>, Arc<AtomicBool>)>
+    {
+        use NotificationPreferencesError::{NotCurrent, StaleSnapshot};
+        let admitted = if !self.observing() {
+            Err(NotCurrent)
+        } else {
+            match &rows {
+                Err(reason) => Err(*reason),
+                Ok(_) if self.dirty => Err(StaleSnapshot),
+                Ok(current) => self.write.as_ref().and_then(|pending|
+                    pending.read_for_write(current).map(|changed| (changed, pending.issued.clone())))
+                    .ok_or(StaleSnapshot),
+            }
+        };
+        match admitted {
+            Ok((changed, issued)) => Some((changed, self.view.as_ref()?.clone(), issued)),
+            Err(reason) => {
+                self.finish_write(Err(reason));
+                if !self.dirty && self.observing() { self.publish(scope, rows); }
+                None
+            }
+        }
+    }
+
+    fn complete_write(&mut self, result: Result<(), NotificationPreferencesError>) {
+        self.unsent_write = None;
+        if let Err(reason) = result {
+            let reason = self.write.as_ref().map_or(reason, |pending| pending.retirement_error(reason));
+            self.finish_write(Err(reason));
         }
     }
 
@@ -843,7 +888,7 @@ mod tests {
         let (reply, _reply) = oneshot::channel();
         gate.write = Some(PendingWrite { before: policy(9).into(),
             edit: TargetEdit { notification_type: 6, target_bit: 8, enabled: false },
-            expected_mask: 1, reply });
+            expected_mask: 1, issued: Arc::new(AtomicBool::new(false)), reply });
         gate.invalidate();
         assert!(!queued.is_current(7, 2), "queued or already painted proof retires");
         let during_edit = pushed(102, 6, Some(9));
@@ -882,7 +927,7 @@ mod tests {
         let before: Arc<[NotificationPreference]> = rows(vec![wire(Some(3), Some(0x8000_0002)), wire(Some(9), Some(8))]).unwrap().into();
         let edit = TargetEdit { notification_type: 3, target_bit: 2, enabled: false };
         let (reply, rx) = oneshot::channel();
-        let pending = PendingWrite { before: before.clone(), edit, expected_mask: edit.changed_mask(&before).unwrap(), reply };
+        let pending = PendingWrite { before: before.clone(), edit, expected_mask: edit.changed_mask(&before).unwrap(), issued: Arc::new(AtomicBool::new(false)), reply };
         let expected = pending.read_for_write(&before).unwrap();
         assert_eq!(expected[0].notification_targets, 0x8000_0000);
         assert_eq!(expected[1], before[1]);
@@ -912,6 +957,103 @@ mod tests {
         assert_eq!(edit(base, 0x10, true), None);
         assert_eq!(edit(base, 0x8000_0000, false), None);
         assert_eq!(edit(base, 0, true), None);
+    }
+
+    #[test]
+    fn w53_delivery_write_issue_boundary_distinguishes_preflight_error_unsent_and_issued_disconnect() {
+        use NotificationPreferencesError::{NotCurrent, ReadUnavailable, StaleSnapshot, WriteUnconfirmed};
+        let scope = Scope::new(7, 2, 1, true).unwrap();
+        let before = || rows(vec![wire(Some(4), Some(0x8000_0000)), wire(Some(9), Some(0))]).unwrap();
+        // The real preflight and completion handlers accept synthetic
+        // service outcomes, not any connection, account, or packet send.
+        let fixture = || {
+            let mut gate = Gate::default();
+            let (view, watch) = watch::channel(NotificationPreferencesState::Loading);
+            gate.scope = Some(scope);
+            gate.view = Some(view);
+            let old = gate.publish(scope, Ok(before())).unwrap();
+            let (request, reply) = NotificationPreferencesRequest::set(&old, 4, 8, true).unwrap();
+            let Some(Intent::Set { snapshot, edit, reply: tx }) = request.take() else { panic!("single write") };
+            let expected_mask = edit.changed_mask(&snapshot.rows).unwrap();
+            gate.write = Some(PendingWrite { before: snapshot.rows, edit, expected_mask,
+                issued: Arc::new(AtomicBool::new(false)), reply: tx });
+            gate.invalidate();
+            assert!(!old.is_current(7, 2));
+            (gate, watch, reply)
+        };
+        let (mut gate, watch, reply) = fixture();
+        assert!(gate.complete_preflight(scope, Err(ReadUnavailable)).is_none());
+        assert!(matches!(reply.blocking_recv(), Ok(Err(ReadUnavailable))));
+        assert!(matches!(&*watch.borrow(), NotificationPreferencesState::Unavailable(ReadUnavailable)));
+        assert!(gate.write.is_none() && gate.current.is_none());
+
+        // A real read failure still remains a read failure if a push
+        // superseded it; the caller will refresh the observing view.
+        let (mut gate, _watch, reply) = fixture();
+        gate.dirty = true;
+        assert!(gate.complete_preflight(scope, Err(ReadUnavailable)).is_none());
+        assert!(matches!(reply.blocking_recv(), Ok(Err(ReadUnavailable))));
+        assert!(gate.current.is_none());
+
+        // Changed complete preflight, or a successful but superseded read,
+        // is stale, not an issued write.
+        for dirty in [false, true] {
+            let (mut gate, _watch, reply) = fixture();
+            gate.dirty = dirty;
+            let observed = if dirty { before() } else { vec![] };
+            assert!(gate.complete_preflight(scope, Ok(observed)).is_none());
+            assert!(matches!(reply.blocking_recv(), Ok(Err(StaleSnapshot))));
+        }
+        let (mut gate, watch, reply) = fixture();
+        drop(watch);
+        assert!(gate.complete_preflight(scope, Ok(before())).is_none());
+        assert!(matches!(reply.blocking_recv(), Ok(Err(NotCurrent))));
+        assert!(gate.current.is_none());
+
+        for (connected, observing, revoked, expected) in [
+            (true, true, true, StaleSnapshot),
+            (false, true, false, NotCurrent),
+            (true, false, false, NotCurrent),
+        ] {
+            let (mut gate, watch, reply) = fixture();
+            let (changed, _view, issued) = gate.complete_preflight(scope, Ok(before())).unwrap();
+            assert_eq!(changed[0].notification_targets, 0x8000_0009);
+            assert_eq!(changed[1], before()[1]); // untouched other row
+            let send = Arc::new(AtomicBool::new(true));
+            gate.unsent_write = Some(send.clone());
+            if revoked {
+                gate.invalidate(); // same production PreferencesUpdated revocation
+                gate.dirty = true;
+            }
+            if !observing { drop(watch); }
+            let result = begin_issue(connected, observing, &send, &issued);
+            assert_eq!(result, Err(expected));
+            assert!(!issued.load(Ordering::Acquire));
+            gate.complete_write(result);
+            assert!(matches!(reply.blocking_recv(), Ok(Err(actual)) if actual == expected));
+            assert!(gate.write.is_none());
+        }
+
+        // A retired preflight, or a SET future never polled, is NotCurrent.
+        // Once the actual issue guard succeeds, retirement is WriteUnconfirmed
+        // even after the ACK (same pending write still awaits fresh readback).
+        for (poll, ack) in [(false, false), (true, false), (true, true)] {
+            let (mut gate, watch, reply) = fixture();
+            let (_, _, issued) = gate.complete_preflight(scope, Ok(before())).unwrap();
+            let send = Arc::new(AtomicBool::new(true));
+            gate.unsent_write = Some(send.clone());
+            if poll { assert_eq!(begin_issue(true, true, &send, &issued), Ok(())); }
+            if ack { gate.complete_write(Ok(())); }
+            gate.retire_delivery();
+            let expected = if poll { WriteUnconfirmed } else { NotCurrent };
+            assert!(matches!(reply.blocking_recv(), Ok(Err(actual)) if actual == expected));
+            assert!(matches!(&*watch.borrow(), NotificationPreferencesState::Unavailable(actual) if *actual == expected));
+            assert!(gate.write.is_none() && gate.job.is_none() && gate.current.is_none());
+        }
+
+        let (mut gate, _watch, reply) = fixture();
+        gate.retire_delivery(); // disconnect before even receiving preflight
+        assert!(matches!(reply.blocking_recv(), Ok(Err(NotCurrent))));
     }
 
     #[test]
