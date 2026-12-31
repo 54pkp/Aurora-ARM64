@@ -554,8 +554,11 @@ fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
     };
     let title_h = p.layout(t!("Display colors").into(), font.clone(), Color32::WHITE, width).size().y + gap;
     let title = Rect::from_min_size(pos2(left, area.top() + gap), vec2(width, title_h));
-    let chart_label_height = [t!("Reference mapping"), t!("Adjusted mapping")].into_iter().map(|label|
-        p.layout(label.into(), font.clone(), Color32::WHITE, (width * 0.84).max(1.0)).size().y).sum::<f32>();
+    // Reserve both variants so loss of evidence does not resize the chart.
+    let label_height = |label: &str|
+        p.layout(label.into(), font.clone(), Color32::WHITE, (width * 0.84).max(1.0)).size().y;
+    let chart_label_height = label_height(t!("Reference mapping"))
+        + label_height(t!("Adjusted mapping")).max(label_height(t!("Not confirmed")));
     let chart = Rect::from_min_size(pos2(left, title.bottom() + gap), vec2(width,
         (area.height() * 0.48).max(86.0 * unit).max((chart_label_height + 60.0 * unit) / 0.84)));
     let reason_h = reason.map_or(0.0, |text| p.layout(text.into(), font.clone(), Color32::WHITE, width).size().y + gap);
@@ -611,34 +614,39 @@ fn paint_chart(ui: &mut Ui, rect: Rect, params: &color_pass::DisplayColorParams,
     let inset = (rect.width().min(rect.height()) * 0.08).max(1.0);
     let inner = rect.shrink(inset);
     if !inner.is_positive() { return; }
-    // Separate labeled neutral grayscale reference and *modeled* adjusted
-    // grayscale. Use exactly the color swatch CTM, including accessibility.
-    let labels = [t!("Reference mapping"), t!("Adjusted mapping")].map(|text|
+    // A missing model is not an identity transform. Leave the reference
+    // intact and show the unavailable state inside the chart, where a short
+    // viewport can see it without scrolling to the readout below.
+    let comparison = if model_allowed { t!("Adjusted mapping") } else { t!("Not confirmed") };
+    let labels = [t!("Reference mapping"), comparison].map(|text|
         p.layout(text.into(), font.clone(), Color32::WHITE, inner.width()));
     let gap = (inset * 0.14).max(1.0);
     let available = inner.height() - labels.iter().map(|g| g.size().y).sum::<f32>() - gap*4.0;
     if available <= 0.0 { return; }
     let gray_h = available * 0.20;
-    let ctm = if model_allowed { color_pass::compute_ctm_3x3(params) } else { color_pass::IDENTITY_CTM };
+    let ctm = model_allowed.then(|| color_pass::compute_ctm_3x3(params));
     let mut y = inner.top();
     for (row, label) in labels.into_iter().enumerate() {
         let h = label.size().y;
         p.galley(pos2(inner.left(), y), label, Color32::WHITE);
+        // Without a confirmed model the second label is the entire adjustment
+        // placeholder: neither modeled grayscale nor adjusted swatches exist.
+        if row == 1 && ctm.is_none() { return; }
         y += h + gap;
         let gray = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), gray_h));
         for i in 0..8 {
             let cell = Rect::from_min_max(pos2(gray.left() + gray.width()*i as f32/8., gray.top()),
                 pos2(gray.left() + gray.width()*(i+1) as f32/8., gray.bottom()));
             let neutral = (i*255/7) as u8;
-            let [r,g,b] = if row == 0 { [neutral;3] } else {
-                color_pass::apply_ctm_to_srgb(&ctm, [neutral;3])
-            };
+            let [r,g,b] = if let (1, Some(ctm)) = (row, &ctm) {
+                color_pass::apply_ctm_to_srgb(ctm, [neutral;3])
+            } else { [neutral;3] };
             p.rect_filled(cell, 0.0, Color32::from_rgb(r,g,b));
         }
         y = gray.bottom() + gap;
     }
     let colors = Rect::from_min_max(pos2(inner.left(), y), inner.max);
-    color_pass::paint_color_preview_swatches(ui, colors, params, !model_allowed);
+    color_pass::paint_color_preview_swatches(ui, colors, params, false);
 }
 
 pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) {
@@ -2949,7 +2957,16 @@ mod tests {
                         && r.fill != Color32::TRANSPARENT => Some((r.rect,r.fill,(*s).clone())),
                     _ => None,
                 }).collect::<Vec<_>>();
-                assert_eq!(rects.len(),22, "8 reference + 8 modeled gray + 6 colored cells");
+                let labels = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if chart.contains(t.pos) => {
+                        assert!(!t.galley.elided, "chart label is not truncated");
+                        assert!(chart.expand(0.5).contains_rect(t.visual_bounding_rect()));
+                        assert!(s.clip_rect.expand(0.5).contains_rect(t.visual_bounding_rect()),
+                            "chart label is visible without scrolling to the readout");
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>();
                 let fills = rects.iter().map(|(_,c,_)| *c).collect::<Vec<_>>();
                 let meshes = ctx.tessellate(rects.into_iter().map(|(_,_,s)| s).collect(), output.pixels_per_point);
                 let colors = meshes.into_iter().flat_map(|p| match p.primitive {
@@ -2957,21 +2974,40 @@ mod tests {
                     _ => vec![],
                 }).collect::<Vec<_>>();
                 assert!(!colors.is_empty());
-                (fills, colors)
+                (fills, colors, labels)
+            };
+            let assert_unconfirmed = |painted: &(Vec<Color32>, Vec<Color32>, Vec<String>)| {
+                assert_eq!(painted.2, [t!("Reference mapping"), t!("Not confirmed")]);
+                assert_eq!(painted.0.len(), 8, "only the eight reference cells may be painted");
             };
             let mut last = None;
-            for (temp,vibrance,scale) in [(4000,1.2,100),(9300,0.8,150)] {
+            for (temp,vibrance,scale,lang) in [
+                (4000,1.2,100,i18n::Lang::English),
+                (9300,0.8,150,i18n::Lang::SimplifiedChinese),
+            ] {
+                i18n::set_language(lang);
                 bp.settings.accessibility_cfg.ui_text_scale_pct = scale;
                 let mut disk = DisplayColorPersist::default();
                 disk.color_settings.set_temperature_k(temp);
                 disk.color_settings.set_vibrancy(vibrance);
                 let mut output_state = 0; // known same SDR, confirmed HDR, explicit unknown
+                let mut chart_view = None;
+                let mut read_fails = false;
                 macro_rules! tick { ($open:expr,$events:expr) => {{
                     let read = disk;
                     let (actions, output) = color_fixture_output(ctx,&mut textures,app,bp,$events, |bp,ui,f| {
+                        if let Some((width, height, scale)) = chart_view {
+                            f.view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+                            f.s = scale;
+                            // The observer stays at the top during reflow;
+                            // exercise Back auto-reveal in its dedicated fixture.
+                            f.stick_scroll = -0.01;
+                        }
                         if $open { open(bp,f,ui.ctx()); }
                         draw_with_observation(bp,ui,f, |_,_,_,job| match job.work {
-                            SdrWork::Read => assert!(job.reply.set(job.perform(||Ok(read), |_,_|panic!("read wrote"))).is_ok()),
+                            SdrWork::Read => assert!(job.reply.set(job.perform(
+                                || if read_fails { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(read) },
+                                |_,_|panic!("read wrote"))).is_ok()),
                             SdrWork::Save {..} => jobs.push(job),
                         }, |bp,f,ctx| {
                             let (mut w, mut reason) = witness(bp,f,ctx);
@@ -2988,9 +3024,12 @@ mod tests {
                     });
                     (actions,sample(output))
                 }}; }
-                let _ = tick!(true,vec![]);
+                let (_,initial) = tick!(true,vec![]);
+                assert_unconfirmed(&initial);
                 for _ in 0..4 { let _=tick!(false,vec![]); }
                 let (_,original)=tick!(false,vec![]);
+                assert_eq!(original.2, [t!("Reference mapping"), t!("Adjusted mapping")]);
+                assert_eq!(original.0.len(), 22, "8 reference + 8 modeled gray + 6 colored cells");
                 assert_ne!(&original.0[..8],&original.0[8..16], "temperature changes actual modeled gray");
                 if let Some(previous) = last.take() { assert_ne!(previous,original.0); }
                 last = Some(original.0.clone());
@@ -3010,21 +3049,39 @@ mod tests {
                     assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings.sanitized());
                 }
                 assert!(!ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap().witness.editable);
-                // Explicit output loss is not the Save input gate. It retires
-                // the old model and takes the neutral chart on both paths.
-                for state in [1,2] {
+                // Explicit output loss is not the Save input gate. Retire
+                // the old model without painting synthetic identity samples,
+                // even in a short viewport at automatic/manual-like scales.
+                for (state, scale) in [(1, 1.42), (2, 1.50)] {
+                    chart_view = Some((420.0, 300.0, scale));
                     output_state=state;
                     let (_,neutral)=tick!(false,vec![]);
-                    assert_eq!(&neutral.0[..8], &neutral.0[8..16]);
-                    assert_ne!(neutral.0,original.0);
+                    assert_unconfirmed(&neutral);
+                    assert_eq!(neutral.0.as_slice(), &original.0[..8]);
                     assert!(!ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap().witness.editable);
                 }
                 assert!(pending.revoked.load(std::sync::atomic::Ordering::Acquire));
                 assert!(pending.reply.set(pending.perform(||Ok(disk),|_,_|Err(std::io::ErrorKind::WouldBlock.into()))).is_ok());
                 output_state=0;
+                chart_view = None;
                 for _ in 0..5 { let _=tick!(false,vec![]); }
+                // Return the observer to the top after Back reflow.
+                let scroll = bp.scroller("rows");
+                scroll.pos = 0.0;
+                scroll.target = 0.0;
+                let (_, recovered) = tick!(false,vec![]);
+                assert_eq!(recovered, original, "confirmed output restores the actual comparison");
                 assert!(jobs.is_empty(),"no replay on recovery");
                 assert_eq!(bp.settings.color_edit_witness().settings,disk.color_settings.sanitized());
+                close(bp,ctx);
+
+                chart_view = Some((420.0, 300.0, 1.50));
+                read_fails = true;
+                let _ = tick!(true,vec![]);
+                let (actions, failed_read) = tick!(false,vec![]);
+                assert_unconfirmed(&failed_read);
+                assert_eq!(failed_read.0.as_slice(), &original.0[..8]);
+                assert!(actions.is_empty() && jobs.is_empty(), "failed read cannot dispatch a write");
                 close(bp,ctx);
             }
         });
