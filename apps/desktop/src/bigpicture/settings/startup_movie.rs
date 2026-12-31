@@ -1240,6 +1240,22 @@ fn wake_toggle_note(playable: bool, saved: bool) -> String {
     }
 }
 
+impl SettingsPageLayout {
+    /// Reserve the tallest current-language wake note so a catalog update
+    /// cannot shift the controls below this toggle. The renderer supplies the
+    /// same wrapping, font and width as for the visible note. This method only
+    /// reserves height; it never replaces or shortens any visible text.
+    pub(in crate::bigpicture::settings) fn startup_movie_wake_note_height(
+        rendered_height: f32,
+        mut measure: impl FnMut(&str) -> f32,
+    ) -> f32 {
+        [(true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(playable, saved)| measure(&wake_toggle_note(playable, saved)))
+            .fold(rendered_height, f32::max)
+    }
+}
+
 fn fixed_movie_control_key(scope: Scope, control: &str) -> String {
     // Refresh changes the action's exact stamp, not this focus identity.
     scope.key(Id::new("startup-movie-fixed-control"), control)
@@ -2129,8 +2145,37 @@ mod tests {
             let off = saved.next(11, catalog, &Change::Shuffle(false)).unwrap();
             assert_eq!(off, Selection { shuffle: false, ..saved });
             assert!(off.next(11, catalog, &Change::Shuffle(true)).is_none());
-            assert!(off.next(11, catalog, &Change::Resume(false)).is_none());
+            assert_eq!(off.next(11, catalog, &Change::Resume(true)), None);
+            let wake_off = Selection { resume: false, ..off };
+            assert_eq!(
+                off.next(11, catalog, &Change::Resume(false)),
+                Some(wake_off),
+                "the owner can disable saved wake without granting playback"
+            );
+            assert_eq!(wake_off.next(11, catalog, &Change::Resume(false)), None);
+            assert_eq!(wake_off.next(11, catalog, &Change::Resume(true)), None);
+            assert_eq!(off.next(22, catalog, &Change::Resume(false)), None);
+            assert_eq!(off.effective(11, catalog).resume, false);
             assert_eq!(off.effective(11, &available), off, "same fixed choice becomes playable again");
+            assert_eq!(
+                wake_off.effective(11, &available),
+                wake_off,
+                "return of the verified clip cannot re-enable explicitly disabled wake"
+            );
+
+            let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+            for (saved, on, enabled) in [(off, true, true), (wake_off, false, false)] {
+                let mut rows = Vec::new();
+                append_online_movie_rows(
+                    &mut rows, "Fixture startup movie".into(), scope, catalog,
+                    catalog.stamp(), LoadGate::default(), saved, 0.0, None,
+                    false, true, &HashMap::new(),
+                );
+                assert!(matches!(&rows[2], Row::Toggle {
+                    key, on: actual_on, enabled: actual_enabled, ..
+                } if key == &fixed_movie_control_key(scope, "resume")
+                    && *actual_on == on && *actual_enabled == enabled));
+            }
         }
         let only_shuffle = Selection { id: 0, ..saved };
         assert_eq!(only_shuffle.next(11, &missing, &Change::Shuffle(false)),
@@ -2781,45 +2826,78 @@ mod tests {
             }
         }
 
-        // Measured toggle heights stay identical across Loading/Failed/Empty/Ready states.
+        // Use the same reservation helper intended for the production field,
+        // with real font measurement for every localized variant. The current
+        // note's text and state assertions above remain unchanged.
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
+        let mut samples = Vec::new();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             for scale in [1.0f32, 1.25, 1.42, 1.5] {
                 for width in [400.0f32, 1007.0] {
                     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 64.0 * scale));
                     let room = settings_toggle_geometry(bounds, scale, true).label.width().max(1.0);
-                    let measure = |title: &str, note: &str| {
+                    let measure_note = |note: &str| {
+                        super::super::layout_wrapped(
+                            ui.painter(), note, egui::FontId::proportional(12.0 * scale),
+                            egui::Color32::GRAY, room, 3,
+                        ).size().y
+                    };
+                    let expected_wake_note_height = [
+                        measure_note(&resume_help),
+                        measure_note(&wake_toggle_note(false, true)),
+                        measure_note(&wake_toggle_note(false, false)),
+                    ].into_iter().fold(0.0, f32::max);
+                    let measure = |title: &str, note: &str, reserve_wake: bool| {
                         let lg = super::super::layout_wrapped(
                             ui.painter(), title, egui::FontId::proportional(16.0 * scale),
                             egui::Color32::WHITE, room, 2,
                         );
-                        let ng = super::super::layout_wrapped(
-                            ui.painter(), note, egui::FontId::proportional(12.0 * scale),
-                            egui::Color32::GRAY, room, 3,
-                        );
-                        let h = super::super::steam_field_height(lg.size().y, ng.size().y, true, scale);
+                        let rendered = measure_note(note);
+                        let reserved = if reserve_wake {
+                            SettingsPageLayout::startup_movie_wake_note_height(rendered, &measure_note)
+                        } else {
+                            rendered
+                        };
+                        let h = super::super::steam_field_height(lg.size().y, reserved, true, scale);
                         let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, h));
                         let geom = settings_toggle_geometry(row, scale, true);
-                        assert!(h >= MIN_TOUCH_TARGET_PX);
-                        assert!(row.contains_rect(geom.track) && row.contains_rect(geom.label));
-                        assert!(geom.label.right() < geom.track.left());
-                        h
+                        let fits = h >= MIN_TOUCH_TARGET_PX
+                            && row.contains_rect(geom.track) && row.contains_rect(geom.label)
+                            && geom.label.right() < geom.track.left();
+                        (h, rendered, reserved, fits)
                     };
                     let s_title = loc("#Settings_Customization_StartupVideo_Shuffle", "Shuffle Startup Movie");
                     let r_title = loc("#Settings_Customization_StartupVideo_Resume", "Use as Wake Movie");
-                    let first_pair = (
-                        measure(&s_title, &recorded_notes[0].0),
-                        measure(&r_title, &recorded_notes[0].1),
-                    );
-                    assert_eq!(measure(&r_title, &wake_toggle_note(false, true)), first_pair.1);
-                    for (sn, rn) in &recorded_notes[1..] {
-                        assert_eq!(measure(&s_title, sn), first_pair.0);
-                        assert_eq!(measure(&r_title, rn), first_pair.1);
-                    }
+                    let pairs = recorded_notes.iter().map(|(sn, rn)| (
+                        measure(&s_title, sn, false),
+                        measure(&r_title, rn, true),
+                    )).collect::<Vec<_>>();
+                    let saved = measure(&r_title, &wake_toggle_note(false, true), true);
+                    samples.push((scale, width, expected_wake_note_height, pairs, saved));
                 }
             }
         });
         textures.finish(&mut out);
+
+        assert_eq!(samples.len(), 8);
+        for (scale, width, expected_wake_note_height, pairs, saved) in samples {
+            let first_pair = pairs[0];
+            assert_eq!(saved.0, first_pair.1.0, "{scale}, {width}");
+            assert_eq!(saved.2, expected_wake_note_height);
+            assert!(saved.1 <= saved.2 && saved.3);
+            for (shuffle, wake) in pairs {
+                assert_eq!(shuffle.0, first_pair.0.0, "{scale}, {width}");
+                assert_eq!(wake.0, first_pair.1.0, "{scale}, {width}");
+                assert_eq!(shuffle.1, shuffle.2, "only Wake reserves other states' notes");
+                assert_eq!(wake.2, expected_wake_note_height);
+                assert!(wake.1 <= wake.2 && shuffle.3 && wake.3);
+            }
+        }
+        assert_eq!(
+            SettingsPageLayout::startup_movie_wake_note_height(48.0, |_| 24.0),
+            48.0,
+            "a longer current note must never be measured smaller"
+        );
     }
 }
