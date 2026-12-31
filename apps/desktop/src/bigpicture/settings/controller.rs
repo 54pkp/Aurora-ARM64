@@ -591,13 +591,39 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     rows
 }
 
+fn held_repeat_row(raw: u8) -> Row {
+    let repeat = crate::bigpicture::input::effective_repeat_level(raw);
+    choice(
+        "ctrl-repeat",
+        t!("Held button repeat"),
+        t!("How fast the selection moves while you hold a direction."),
+        speed_name(repeat).to_string(),
+        repeat == 0,
+        repeat == 2,
+        menu_step((0u8..3).map(speed_name), Some(repeat as usize), |_, f, _, change| {
+            let stored = &mut f.app.prefs.bigpicture_repeat;
+            let current = crate::bigpicture::input::effective_repeat_level(*stored) as usize;
+            // Merely displaying the fallback, a cancelled or invalid pick,
+            // and a directional boundary are not preference migrations.
+            match change {
+                ChoiceChange::Pick(i) if i < 3 => *stored = i as u8,
+                ChoiceChange::Step(delta) if delta != 0 => {
+                    let next = change.index(3, current);
+                    if next != current { *stored = next as u8; }
+                }
+                _ => {}
+            }
+        }),
+    )
+}
+
 // Keep presentation independent of hardware discovery. Both skins build the
 // same actionable rows from one observed snapshot, including when no pad is attached.
 fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bool,
     p: &crate::app::Prefs, cfg: &client::ControllerSettings, devices: &client::DetectionSnapshot,
     owner: Option<pad_details::DevicePreferenceScope>,
 ) -> Vec<Row> {
-    let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
+    let (swap, stick) = (p.bigpicture_swap_ab, p.bigpicture_stick.min(2));
     let hints = p.bigpicture_hints;
     let cal = cfg.calibration.clamped();
     let mut out = vec![
@@ -631,18 +657,7 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             swap,
             act(|_, f, _| f.app.prefs.bigpicture_swap_ab = !f.app.prefs.bigpicture_swap_ab),
         ),
-        choice(
-            "ctrl-repeat",
-            t!("Held button repeat"),
-            t!("How fast the selection moves while you hold a direction."),
-            speed_name(repeat).to_string(),
-            repeat == 0,
-            repeat == 2,
-            menu_step((0u8..3).map(speed_name), Some(repeat as usize), |_, f, _, change| {
-                let cur = f.app.prefs.bigpicture_repeat.min(2) as usize;
-                f.app.prefs.bigpicture_repeat = change.index(3, cur) as u8;
-            }),
-        ),
+        held_repeat_row(p.bigpicture_repeat),
         choice(
             "ctrl-stick",
             t!("Stick sensitivity"),
@@ -2575,6 +2590,140 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[test]
+    fn w53_legacy_repeat_row_projects_only_the_effective_tier() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for raw in [0u8, 1, 2, 3, 255] {
+                    let expected = if raw <= 2 { raw } else { 1 };
+                    let Row::Choice { value, at_start, at_end, step, .. } = held_repeat_row(raw)
+                        else { unreachable!() };
+                    assert_eq!(value, speed_name(expected));
+                    assert_eq!((at_start, at_end), (expected == 0, expected == 2));
+                    let menu = step.menu.unwrap();
+                    assert_eq!(menu.selected, Some(expected as usize));
+                    assert_eq!(menu.entries.iter().map(|entry| entry.1.as_str()).collect::<Vec<_>>(),
+                        [speed_name(0), speed_name(1), speed_name(2)]);
+                }
+            });
+        }
+    }
+
+    // The full root reads platform-specific capability fields unrelated to the
+    // repeat tier. Use the existing isolated Windows demo host here; the
+    // row projection and fake-clock input regressions stay cross-platform.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn w53_legacy_repeat_tier_native_row_and_explicit_choice_match_runtime() {
+        super::super::tests::with_slim_settings_host(|ctx, app| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(ctx);
+            let id = controller_calibration_row_id("ctrl-repeat");
+            assert_eq!(crate::app::Prefs::default().bigpicture_repeat, 1);
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                crate::builtin::with_language(lang, || {
+                    for (scale, width) in [(1.42, 440.0), (1.42 * 1.5, 620.0)] {
+                        for raw in [0u8, 1, 2, 3, 255] {
+                            let expected = if raw <= 2 { raw } else { 1 };
+                            let mut bp = fixture_page();
+                            bp.active = true;
+                            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                            bp.sync_skin_with_ctx(ctx);
+                            gap18_inventory::enter(&mut bp);
+                            app.prefs.bigpicture_repeat = raw;
+                            let project = |bp: &mut BigPicture, prefs: &crate::app::Prefs, pads: Vec<client::DetectedController>| {
+                                let devices = client::DetectionSnapshot { controllers: pads, ..Default::default() };
+                                let rows = controller_root_rows(bp, ctx, true, prefs, &Default::default(), &devices, None);
+                                gap18_inventory::project(settings_rows_for_skin(bp, rows, true), true)
+                                    .into_iter().find(|row| matches!(row, Row::Choice { key, .. } if key == "ctrl-repeat"))
+                                    .expect("actual Advanced controller row")
+                            };
+                            let check_row = |row: &Row| {
+                                let Row::Choice { value, at_start, at_end, step, .. } = row else { unreachable!() };
+                                assert_eq!(value, speed_name(expected));
+                                assert_eq!((*at_start, *at_end), (expected == 0, expected == 2));
+                                let menu = step.menu.as_ref().unwrap();
+                                assert_eq!(menu.selected, Some(expected as usize));
+                                assert_eq!(menu.entries.iter().map(|entry| entry.1.as_str()).collect::<Vec<_>>(),
+                                    [speed_name(0), speed_name(1), speed_name(2)]);
+                            };
+                            let row = project(&mut bp, &app.prefs, vec![fixture_pad("fixture-a")]);
+                            check_row(&row);
+                            // Changing the synthetic connected controller must not affect global repeat.
+                            check_row(&project(&mut bp, &app.prefs, vec![fixture_pad("fixture-b")]));
+                            check_row(&project(&mut bp, &app.prefs, vec![]));
+                            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 48.0, 360.0));
+                            let area = screen.shrink2(vec2(18.0, 18.0));
+                            bp.focus.current = Some(id);
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                                ..Default::default() }, |ui| {
+                                let readout = held_repeat_row(app.prefs.bigpicture_repeat);
+                                let mut actions = Vec::new();
+                                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view: screen, pad: 24.0, now: 1.0,
+                                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                                bp.focus.begin(ui, None, false);
+                                let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                                    header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                                    launcher_page_scale: Some(scale), reference: None, gap_style: None, gap_group: None,
+                                    gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                                    gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                                    visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: true,
+                                    security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                                    skin_overlay: false, dir: None };
+                                let body = W21BodyInput { native: true, active: true, scrolling: false,
+                                    direction: None, clip: area.intersect(ui.clip_rect()), reveal: std::cell::Cell::new(None) };
+                                let painted = pass.render(&mut bp, ui, &mut f, vec![readout], &body);
+                                assert_eq!(painted.rendered_rows.iter().map(|r| r.0).collect::<Vec<_>>(), [id]);
+                                assert!(painted.picked.is_none() && painted.picked_step.is_none());
+                                bp.focus.end(&[], nav_id(CONTROLLER));
+                                assert!(actions.is_empty());
+                            });
+                            textures.finish(&mut out);
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                if t.galley.text().contains(speed_name(expected)) && !t.galley.elided)),
+                                "real row must paint the effective value in both languages/scales");
+                            assert_eq!(app.prefs.bigpicture_repeat, raw, "idle paint never rewrites raw preference");
+
+                            let Row::Choice { label, value, step, .. } = row else { unreachable!() };
+                            let origin = ListedChoiceOrigin { section: CONTROLLER, row: id, title: label,
+                                value, options: step.menu.as_ref().unwrap().clone() };
+                            bp.settings.listed_dropdown.route_row(ctx, origin, step, true);
+                            let (opened, _) = bp.settings.listed_dropdown.opened.as_ref().unwrap();
+                            assert_eq!(opened.options.selected, Some(expected as usize));
+                            assert_eq!(bp.settings.listed_dropdown.close(ctx), Some((CONTROLLER, id)));
+                            assert_eq!(app.prefs.bigpicture_repeat, raw, "Cancel must not dispatch a preference edit");
+                            assert!(gap18_inventory::back(&mut bp));
+                            assert_eq!(app.prefs.bigpicture_repeat, raw, "Back must preserve the raw legacy tier");
+                            gap18_inventory::enter(&mut bp);
+                            let edit = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, change| {
+                                let Row::Choice { step, .. } = held_repeat_row(app.prefs.bigpicture_repeat)
+                                    else { unreachable!() };
+                                let mut actions = Vec::new();
+                                let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view: screen, pad: 24.0, now: 2.0,
+                                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                                (step.run)(bp, &mut f, ctx, change);
+                                assert!(actions.is_empty());
+                            };
+                            edit(&mut bp, app, ChoiceChange::Pick(99));
+                            edit(&mut bp, app, ChoiceChange::Step(0));
+                            assert_eq!(app.prefs.bigpicture_repeat, raw);
+                            edit(&mut bp, app, ChoiceChange::Step(-1));
+                            assert_eq!(app.prefs.bigpicture_repeat, expected.saturating_sub(1));
+                            app.prefs.bigpicture_repeat = raw;
+                            edit(&mut bp, app, ChoiceChange::Step(1));
+                            assert_eq!(app.prefs.bigpicture_repeat, (expected + 1).min(2));
+                            app.prefs.bigpicture_repeat = raw;
+                            edit(&mut bp, app, ChoiceChange::Pick(2));
+                            assert_eq!(app.prefs.bigpicture_repeat, 2, "only an explicit Fast choice persists Fast");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[cfg(target_os = "windows")]
