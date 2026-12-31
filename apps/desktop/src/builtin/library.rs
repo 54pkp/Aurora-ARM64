@@ -14871,14 +14871,17 @@ mod themed_library_tests {
         assert!(matches!(setup_state(&dl_ctx, 42, true), Setup::Downloading(_)));
 
         // Terminal IntegrityVerifyOutcome toast formatting covers all four terminal outcomes.
-        let ok_report = local::manage::VerifyReport { files: 12, ok: 12, ..Default::default() };
-        let bad_report = local::manage::VerifyReport {
-            files: 12,
-            ok: 10,
-            missing: vec!["a.pak".into()],
-            corrupt: vec!["b.pak".into()],
-            ..Default::default()
-        };
+        let mut ok_report = local::manage::VerifyReport::default();
+        ok_report.files = 12;
+        ok_report.ok = 12;
+        let mut incomplete_report = ok_report.clone();
+        incomplete_report.unchecked_depots.push(42);
+
+        let mut bad_report = local::manage::VerifyReport::default();
+        bad_report.files = 12;
+        bad_report.ok = 10;
+        bad_report.missing.push("a.pak".into());
+        bad_report.corrupt.push("b.pak".into());
         assert_eq!(
             integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::Passed { report: ok_report }),
             t!("{name}: all {n} files are OK.", name = "TUNIC", n = 12)
@@ -14886,6 +14889,13 @@ mod themed_library_tests {
         assert_eq!(
             integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::NeedsReview { report: bad_report }),
             t!("Could not verify {n} files for {name}. Check the installation folder before updating.", n = 2, name = "TUNIC")
+        );
+        assert_eq!(
+            integrity_verify_terminal_toast_message(
+                "TUNIC",
+                &client::IntegrityVerifyOutcome::NeedsReview { report: incomplete_report },
+            ),
+            t!("Verification of {name} was incomplete. Check the storage device and file lists, then retry.", name = "TUNIC")
         );
         assert_eq!(
             integrity_verify_terminal_toast_message("TUNIC", &client::IntegrityVerifyOutcome::Cancelled),

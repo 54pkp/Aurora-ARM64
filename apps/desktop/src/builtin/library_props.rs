@@ -4198,21 +4198,20 @@ mod cloud_quota_tests {
         assert!(cancel_req.cancel_ticket.is_none());
         assert!(!cancel_req.cancel_enabled);
 
-        let passed = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Passed {
-            report: local::manage::VerifyReport { files: 10, ok: 10, ..Default::default() },
-        });
+        let mut report = local::manage::VerifyReport::default();
+        report.files = 10;
+        report.ok = 10;
+        let passed = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::Passed { report });
         assert!(passed.status.contains(t!("Verification completed")) && passed.status.contains("10/10"));
         assert!(passed.fraction.is_none() && passed.manual_review_report.is_none());
 
-        let needs_review = project_desktop_scoped_verify::<u64>(DesktopVerifyStage::NeedsReview {
-            report: local::manage::VerifyReport {
-                files: 10,
-                ok: 8,
-                missing: vec!["a.pak".into()],
-                corrupt: vec!["b.pak".into()],
-                ..Default::default()
-            },
-        });
+        let mut report = local::manage::VerifyReport::default();
+        report.files = 10;
+        report.ok = 8;
+        report.missing.push("a.pak".into());
+        report.corrupt.push("b.pak".into());
+        let needs_review =
+            project_desktop_scoped_verify::<u64>(DesktopVerifyStage::NeedsReview { report });
         assert!(needs_review.status.contains(t!("Review required")));
         assert!(needs_review.manual_review_report.is_some());
 
