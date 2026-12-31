@@ -9490,7 +9490,15 @@ fn community_choose_metadata_copy(row: &client::CommunityLayout,
 // This is a geometry-only witness: no action or query can be admitted by it.
 // It expires on a missed frame, different viewport/scale, logical row or an
 // intervening scroll; the existing LiveBrowse tail input gate owns commands.
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq)]
+struct CommunityTailGeometryIdentity {
+    login: (u64, u64),
+    device: Option<CommunityDevice>,
+    query: client::CommunityQuery,
+    show_all: bool,
+}
+
+#[derive(Clone)]
 struct CommunityTailPaintAnchor {
     frame: u64,
     phase: u8,
@@ -9498,6 +9506,48 @@ struct CommunityTailPaintAnchor {
     row: Rect,
     scale: u32,
     offset: f32,
+    target: f32,
+    identity: CommunityTailGeometryIdentity,
+    // Set only after the actual tail's ordinary request was accepted.
+    accepted_continuation: bool,
+    activation_ready: bool,
+    premeasure: Option<(Rect, f32)>,
+}
+
+// The one-frame displayed fence is never an activation grant. Only an accepted
+// continuation from the exact immediately preceding fully presented tail may
+// use geometry on that fence; an ordinary initial view cannot borrow it.
+fn community_tail_geometry_admitted(ready: bool, first_view_fence: bool, accepted: bool,
+    neutral_pointer: bool, adjacent: bool, exact: bool, stable_scroll: bool, phase_changed: bool) -> bool {
+    adjacent && exact && stable_scroll && phase_changed
+        && (ready || (first_view_fence && accepted && neutral_pointer))
+}
+
+fn community_tail_first_view_fence(first_view: bool, r5_ready: bool, moved: bool,
+    device_transition: bool, contact_retired: bool) -> bool {
+    first_view && r5_ready && !moved && !device_transition && !contact_retired
+}
+
+#[test]
+fn m38m_tail_first_view_geometry_does_not_admit_activation() {
+    let allowed = |ready, fence, accepted, pointer, adjacent, exact, scroll, phase|
+        community_tail_geometry_admitted(ready, fence, accepted, pointer, adjacent, exact, scroll, phase);
+    assert!(allowed(false,true,true,true,true,true,true,true));
+    assert!(allowed(true,false,false,true,true,true,true,true)); // ordinary later paint
+    assert!(!allowed(false,true,false,true,true,true,true,true)); // real first view / no accepted tail
+    assert!(!allowed(false,false,true,true,true,true,true,true)); // different readiness blocker
+    assert!(!allowed(false,true,true,false,true,true,true,true)); // active pointer/contact
+    assert!(!allowed(false,true,true,true,false,true,true,true)); // frame gap
+    assert!(!allowed(false,true,true,true,true,false,true,true)); // scope/login/device/sort/revision/clip
+    assert!(!allowed(false,true,true,true,true,true,false,true)); // pending scroll/changed offset
+    assert!(!allowed(false,true,true,true,true,true,true,false)); // no phase transition
+    assert!(!allowed(true,false,false,true,true,true,false,true)); // never overwrite pending target
+    assert!(community_tail_first_view_fence(true,true,false,false,false));
+    assert!(!community_tail_first_view_fence(false,true,false,false,false));
+    assert!(!community_tail_first_view_fence(true,false,false,false,false));
+    assert!(!community_tail_first_view_fence(true,true,true,false,false));
+    assert!(!community_tail_first_view_fence(true,true,false,true,false));
+    assert!(!community_tail_first_view_fence(true,true,false,false,true));
 }
 
 fn community_tail_anchor_phase(tail: community_browse::CommunityTail) -> u8 {
@@ -9545,6 +9595,7 @@ fn draw_steam_choose_config(
     id: AppId,
     top: f32,
     ready: bool,
+    first_view_fence: bool,
     saved: &BindingChoice,
     evidence: &ChooserEvidence,
     device: Option<CommunityDevice>,
@@ -9610,8 +9661,10 @@ fn draw_steam_choose_config(
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community"), t!("Official Layouts")];
     let editing = picker.catalog_search.editing();
-    let ready = ready && !editing && restored.is_none() && template_restored.is_none()
+    let same_chooser_turn = !editing && restored.is_none() && template_restored.is_none()
         && personal_restored.is_none() && remote_return.is_none() && official_return.is_none();
+    let ready = ready && same_chooser_turn;
+    let first_view_fence = first_view_fence && same_chooser_turn;
     let return_template = picker.return_template.take();
     // Ignore bumper or release edges belonging to the retired preview.
     if restored.is_none() && personal_restored.is_none() && remote_return.is_none() && official_return.is_none() {
@@ -9637,7 +9690,10 @@ fn draw_steam_choose_config(
         if read.poll() { ui.ctx().request_repaint(); }
         else if read.result.is_none() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); }
     }
-    if active_tab != 3 || !read_allowed || picker.live_community.as_ref().is_some_and(|live| !live.current(f, scope) || live.query != remote_query) {
+    let retire_live = active_tab != 3 || !read_allowed
+        || picker.live_community.as_ref().is_some_and(|live| !live.current(f, scope) || live.query != remote_query);
+    let retained_live = !retire_live && picker.live_community.is_some();
+    if retire_live {
         picker.live_community = None;
     }
     if active_tab == 3 && picker.live_community.is_none() && (picker.catalog_search.community_requested || remote_query != client::CommunityQuery::default())
@@ -9667,12 +9723,27 @@ fn draw_steam_choose_config(
     // prefix and translate the current layout before registering any rows.
     // A fully visible, focused, immediately preceding tail paint in this
     // same scope is required. Deliberate user scrolling remains independent.
-    if active_tab == 3 && read_allowed && ready && !editing && !bp.focus.moved
-        && !f.x && f.stick_scroll == 0.0
+    let geometry_identity = CommunityTailGeometryIdentity {
+        login: catalog_login(f), device: device.clone(), query: remote_query.clone(),
+        show_all: picker.catalog_search.show_all,
+    };
+    let (no_scroll, neutral_pointer) = ui.input(|input| (
+        input.smooth_scroll_delta == egui::Vec2::ZERO
+            && !input.events.iter().any(|event| matches!(event, egui::Event::MouseWheel { .. })),
+        !input.pointer.primary_down() && !input.pointer.primary_pressed()
+            && !input.pointer.primary_released()
+            && !input.events.iter().any(|event| matches!(event, egui::Event::PointerMoved(_)
+                | egui::Event::PointerButton { .. } | egui::Event::Touch { .. })),
+    ));
+    let geometry_surface = retained_live && active_tab == 3 && read_allowed && same_chooser_turn
+        && !bp.focus.moved && bp.game_gear_menu.is_none() && !bp.is_lock_screen_active()
+        && !crate::bigpicture::settings::settings_dropdown_visible(bp)
+        && !f.x && !f.lb && !f.rb && f.stick_scroll == 0.0 && no_scroll
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && ui.input(|input| input.smooth_scroll_delta == egui::Vec2::ZERO)
-        && f.app.state.online() && f.app.state.launch_epoch != 0
-        && let Some(page) = &remote_page
+        && f.app.state.online() && f.app.state.launch_epoch != 0;
+    let mut continuation_geometry = false;
+    let mut premeasure = None;
+    if geometry_surface && (ready || first_view_fence) && let Some(page) = &remote_page
     {
         use crate::builtin::settings::NativeCommunityStatus as Status;
         let (status, first) = community_browse::live_query_state(remote_page.as_ref(),
@@ -9684,13 +9755,17 @@ fn draw_steam_choose_config(
                 picker.epoch, picker.catalog_search.revision));
             let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
             let frame = ui.ctx().cumulative_frame_nr();
-            let offset = bp.scroller("page").pos;
+            let (offset, target) = { let scroll = bp.scroller("page"); (scroll.pos, scroll.target) };
             let old = ui.ctx().data(|data| data.get_temp::<CommunityTailPaintAnchor>(key));
             if bp.focus.current == Some(rid) && old.is_some_and(|old|
-                old.frame.checked_add(1) == Some(frame) && old.phase != community_tail_anchor_phase(tail)
-                && old.clip == hit_clip && old.scale == cs.to_bits() && old.offset == offset
-                && old.clip.contains_rect(old.row))
+                community_tail_geometry_admitted(ready, first_view_fence, old.accepted_continuation,
+                    neutral_pointer, old.frame.checked_add(1) == Some(frame),
+                    old.clip == hit_clip && old.scale == cs.to_bits() && old.identity == geometry_identity
+                        && old.clip.contains_rect(old.row),
+                    old.offset == offset && old.target == target && offset == target,
+                    old.phase != community_tail_anchor_phase(tail)))
             {
+                continuation_geometry = true;
                 let sort_label = match picker.catalog_search.community_sort {
                     client::CommunitySort::Votes => t!("Most popular"),
                     client::CommunitySort::Recent => t!("Most recent"),
@@ -9714,6 +9789,7 @@ fn draw_steam_choose_config(
                 }
                 let (label, note) = tail.copy();
                 let row = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, label, note, None);
+                premeasure = Some((row, offset));
                 if row.left() >= hit_clip.left() && row.right() <= hit_clip.right()
                     && let Some(next) = community_tail_anchor_offset(row.top(), row.bottom(),
                         hit_clip.top(), hit_clip.bottom(), offset, 4.0*cs)
@@ -9797,6 +9873,7 @@ fn draw_steam_choose_config(
     let mut activated_catalog: Option<Item> = None;
     let mut activated_personal = false;
     let mut query_remote = None;
+    let mut query_remote_from_tail = None;
     let mut sort_changed = false;
     let mut activated_remote = None;
     let mut official_retry = false;
@@ -9947,15 +10024,20 @@ fn draw_steam_choose_config(
                             bp.focus.hide_ring();
                             selectable_card_focus |= available;
                         }
-                        if hit.focused && hit_clip.contains_rect(rr) && read_allowed && ready
-                            && !toggle_all && !sort_changed && picker.choose_tab == active_tab
-                            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
-                            let anchor = CommunityTailPaintAnchor {
-                                frame: ui.ctx().cumulative_frame_nr(), phase: community_tail_anchor_phase(tail),
-                                row: rr, clip: hit_clip, scale: cs.to_bits(), offset: bp.scroller("page").pos,
-                            };
-                            let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
-                            ui.ctx().data_mut(|data| data.insert_temp(key, anchor));
+                        if hit.focused && hit_clip.contains_rect(rr) && geometry_surface
+                            && (ready || continuation_geometry)
+                            && !toggle_all && !sort_changed && picker.choose_tab == active_tab {
+                            let (offset, target) = { let scroll = bp.scroller("page"); (scroll.pos, scroll.target) };
+                            if offset == target {
+                                let anchor = CommunityTailPaintAnchor {
+                                    frame: ui.ctx().cumulative_frame_nr(), phase: community_tail_anchor_phase(tail),
+                                    row: rr, clip: hit_clip, scale: cs.to_bits(), offset, target,
+                                    identity: geometry_identity.clone(), accepted_continuation: false,
+                                    activation_ready: ready, premeasure,
+                                };
+                                let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
+                                ui.ctx().data_mut(|data| data.insert_temp(key, anchor));
+                            }
                         }
                         if let Some(live) = picker.live_community.as_mut() {
                             if live.tail_changed(ui, rid, tail) && continuation && hit.focused && read_allowed && ready {
@@ -9969,6 +10051,7 @@ fn draw_steam_choose_config(
                                 can_activate && !bp.focus.moved, &hit)
                             {
                                 query_remote = Some(false);
+                                query_remote_from_tail = Some(rid);
                             }
                         }
                         hit.focused
@@ -10307,7 +10390,20 @@ fn draw_steam_choose_config(
         if picker.choose_tab == 3 && active_tab == 3 && read_allowed && !bp.focus.moved && ready {
             if picker.live_community.is_none() { picker.live_community = Some(community_browse::LiveBrowse::new(f, scope, remote_query)); }
             if let Some(live) = &mut picker.live_community {
-                let _ = live.request(f, scope, first);
+                let accepted = live.request(f, scope, first);
+                if accepted && !first && let Some(rid) = query_remote_from_tail {
+                    let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    // Only annotate the actual full current paint. A rejected
+                    // request, head refresh, or retired pointer cannot forge it.
+                    ui.ctx().data_mut(|data| {
+                        if let Some(mut anchor) = data.get_temp::<CommunityTailPaintAnchor>(key)
+                            .filter(|anchor| anchor.frame == frame && anchor.activation_ready) {
+                            anchor.accepted_continuation = true;
+                            data.insert_temp(key, anchor);
+                        }
+                    });
+                }
             }
             picker.displayed = None;
             ui.ctx().request_repaint();
@@ -12741,6 +12837,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let mut ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
+    let first_view_geometry = community_tail_first_view_fence(first_view_frame, r5_ready,
+        bp.focus.moved, picker.device_transition_frame == Some(input_frame), picker.review_contact_retired);
     // A pointer held across a reviewed set/record transition must drain
     // through its release, including frames beyond the first-view fence.
     if picker.review_contact_retired {
@@ -14140,8 +14238,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     if f.is_steam_skin() && picker.view == View::Templates {
         let device = community_browse::current_device(&picker);
+        let first_view_fence = first_view_geometry && !bp.focus.moved
+            && picker.r5_editor_blocked_frame != Some(input_frame) && !picker.review_contact_retired;
         let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready,
-            &saved, &chooser_evidence, device);
+            first_view_fence, &saved, &chooser_evidence, device);
         picker.poll();
         bp.bg_want = Some(id);
         bp.settings.layout = picker;
@@ -16118,6 +16218,7 @@ mod tests {
             chooser_height: f32,
             chooser_offset: f32,
             couple_chooser_scroll: bool,
+            last_paint_frame: u64,
             visible_galleys: Vec<(String, bool, Rect)>,
             textures: crate::test_textures::FrameTextures,
         }
@@ -16219,7 +16320,8 @@ mod tests {
                 picker.catalog_search.set_query(TERMS.into());
                 Self { ctx, app, bp, commands, scale, lang, device: d, saved: BindingChoice::Auto,
                     evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
-                    chooser_height: 0.0, chooser_offset: 0.0, couple_chooser_scroll: false, visible_galleys: Vec::new(),
+                    chooser_height: 0.0, chooser_offset: 0.0, couple_chooser_scroll: false, last_paint_frame: 0,
+                    visible_galleys: Vec::new(),
                     textures: crate::test_textures::FrameTextures::default() }
             }
             fn owner(&self) -> model::SteamId { self.app.state.steam_id }
@@ -16239,7 +16341,8 @@ mod tests {
             fn paint_frame(&mut self, edges: Edges) -> Vec<String> {
                 assert_eq!(i18n::language(), self.lang, "replay language changed before paint");
                 let Self { ctx, app, bp, scale, device, saved, evidence, review_width, chooser_width,
-                    chooser_height, chooser_offset, couple_chooser_scroll, visible_galleys: drawn, textures, .. } = self;
+                    chooser_height, chooser_offset, couple_chooser_scroll, last_paint_frame,
+                    visible_galleys: drawn, textures, .. } = self;
                 // Wide enough that the Auto cap, if present, exceeds all
                 // three multipliers; exercise the requested logical scales.
                 let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { *chooser_width };
@@ -16247,6 +16350,7 @@ mod tests {
                 let now = 5.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
                     events: edges.events, focused: true, ..Default::default() }, |ui| {
+                    *last_paint_frame = ui.ctx().cumulative_frame_nr();
                     let mut actions = Vec::new();
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                         s: *scale, view, pad: 24.0, now, x: edges.compatibility, y: false,
@@ -16272,8 +16376,29 @@ mod tests {
                                 assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
                             }
                             let offset = if *couple_chooser_scroll { bp.scroller("page").pos } else { *chooser_offset };
+                            let input_frame = ui.ctx().cumulative_frame_nr();
+                            let first_view = picker.displayed.replace(picker.epoch) != Some(picker.epoch);
+                            let r5_ready = picker.r5_editor_navigation_ready(input_frame);
+                            if !r5_ready { bp.focus.take_press(); bp.focus.moved = true; }
+                            let device_transition = picker.device_transition_frame == Some(input_frame);
+                            let mut ready = r5_ready && !first_view && !bp.focus.moved && !device_transition;
+                            let first_view_geometry = community_tail_first_view_fence(first_view, r5_ready,
+                                bp.focus.moved, device_transition, picker.review_contact_retired);
+                            if picker.review_contact_retired {
+                                let (blocked, retired) = ui.input(|i|community_browse::review_contact_fence(
+                                    picker.review_contact_retired, i.pointer.primary_down(),
+                                    i.pointer.primary_pressed(), i.pointer.primary_released()));
+                                picker.review_contact_retired = retired;
+                                if blocked {
+                                    ready = false;
+                                    bp.focus.take_press();
+                                    bp.focus.retire_drawer_pointer_for_repaint();
+                                }
+                            }
+                            let first_view_fence = first_view_geometry && !bp.focus.moved
+                                && picker.r5_editor_blocked_frame != Some(input_frame) && !picker.review_contact_retired;
                             *chooser_height = draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME,
-                                32.0 - offset, true, saved, evidence, Some(device.clone()));
+                                32.0 - offset, ready, first_view_fence, saved, evidence, Some(device.clone()));
                             if *couple_chooser_scroll { *chooser_offset = bp.scroller("page").pos; }
                         }
                         View::CachedCommunity if picker.remote_review.is_some() => {
@@ -16429,6 +16554,7 @@ mod tests {
             }
         }
 
+        let actual_first_fence_shift = std::cell::Cell::new(false);
         for (lang, heading) in [(i18n::Lang::English, "Choose Layout"),
             (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
             for scale in [1.0, 1.42, 1.5] {
@@ -16569,18 +16695,42 @@ mod tests {
                             Id::unique(("bp-community-next", tail.owner(), GAME, tail.bp.page_since.to_bits(),
                                 p.epoch, p.catalog_search.revision))
                         };
-                        let more = tail.ctx.read_response(id).unwrap().interact_rect.center();
                         tail.bp.focus.current = Some(id);
+                        tail.frame(Edges::default());
+                        let anchor_key = id.with(("continuation-paint-anchor", tail.ctx.viewport_id()));
+                        let full = tail.ctx.data(|data| data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("complete focused More row before request");
+                        // Put the actual full row next to the clip edge, so
+                        // even a small genuine metadata height increase needs
+                        // a current-paint correction (no fabricated rect).
+                        let offset = (full.offset + full.row.bottom() - full.clip.bottom() + 1.0).max(0.0);
+                        { let scroll = tail.bp.scroller("page"); scroll.pos = offset; scroll.target = offset; }
+                        tail.frame(Edges::default());
+                        let more = tail.ctx.read_response(id).unwrap().interact_rect.center();
                         tail.frame(Edges { confirm: true, ..Default::default() });
+                        assert_eq!(tail.bp.settings.layout.displayed,None,"actual request clears displayed");
+                        let accepted = tail.ctx.data(|data| data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("actual full tail request witness");
+                        assert!(accepted.accepted_continuation && accepted.activation_ready);
                         let failed_key = tail.next_query(&cursor, &visit);
                         assert_ne!(failed_key, key);
                         tail.frame(Edges::default());
                         assert!(tail.sees_visible(t!("Loading…")));
                         assert_eq!(tail.bp.focus.current, Some(id), "waiting holds the same logical stop");
                         assert_eq!(tail.chooser_offset, tail.bp.scroller("page").pos);
-                        let anchor_key = id.with(("continuation-paint-anchor", tail.ctx.viewport_id()));
                         let painted = tail.ctx.data(|data| data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
                             .expect("actual focused waiting tail paint geometry");
+                        assert!(!painted.activation_ready && !painted.accepted_continuation,
+                            "first view geometry is not activation-ready or another request");
+                        let (measured, before) = painted.premeasure.expect("actual current premeasure on displayed fence");
+                        let expected = community_tail_anchor_offset(measured.top(),measured.bottom(),
+                            painted.clip.top(),painted.clip.bottom(),before,4.0*f32::from_bits(painted.scale))
+                            .unwrap_or(before);
+                        assert_eq!(painted.offset,expected,"only the exact measured current geometry may scroll");
+                        actual_first_fence_shift.set(actual_first_fence_shift.get() || expected != before);
+                        assert_eq!(accepted.frame.checked_add(1),Some(painted.frame));
+                        assert!((painted.row.top()-(measured.top()-(expected-before))).abs()<0.1);
+                        assert!(tail.commands.try_recv().is_err(),"first-view painting issued no extra request");
                         assert_eq!(painted.phase,1);
                         assert_eq!(painted.offset,tail.chooser_offset);
                         let (_, _, loading_ink) = tail.visible_galleys.iter()
@@ -16608,12 +16758,21 @@ mod tests {
                         tail.frame(touch(retry, true));
                         assert!(tail.commands.try_recv().is_err(), "fresh down is not an action until release");
                         tail.frame(touch(retry, false));
+                        assert_eq!(tail.bp.settings.layout.displayed,None,"actual Retry clears displayed");
+                        let retry_request = tail.ctx.data(|data|data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("actual focused Retry request witness");
+                        assert!(retry_request.accepted_continuation && retry_request.activation_ready);
                         let retried_key = tail.next_query(&cursor, &visit);
                         assert_ne!(retried_key, failed_key);
 
                         tail.page(failed_key, remote_row(71066, "M35K late failed page", "controller_xboxone"));
                         let waiting = tail.frame(Edges::default());
                         assert!(tail.sees_visible(t!("Loading…")) && !sees(&waiting, "M35K late failed page"));
+                        let retry_wait = tail.ctx.data(|data|data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("Retry to Waiting on actual first-view paint");
+                        assert!(!retry_wait.activation_ready && retry_wait.premeasure.is_some()
+                            && retry_wait.clip.contains_rect(retry_wait.row));
+                        assert!(tail.commands.try_recv().is_err(),"late result and activation fence issued no request");
                         tail.page_result(retried_key, Ok(client::CommunityPage {
                             items: vec![last_original, remote_row(71030, "M35K appended row", "controller_xboxone")],
                             next: None,
@@ -16632,6 +16791,106 @@ mod tests {
                         assert!(!tail.sees_visible(t!("Retry")) && !tail.sees_visible(t!("Load more")));
                         tail.frame(Edges { confirm: true, ..Default::default() });
                         assert!(tail.commands.try_recv().is_err(), "completed tail is not an action");
+                    }
+
+                    // Each inverse starts with an actual accepted More and a
+                    // full focused current row, not a manually seeded ticket.
+                    if lang == i18n::Lang::English && scale == 1.5 {
+                        for interruption in ["target", "offset", "pointer", "modal", "gap",
+                            "epoch", "device", "login", "sort", "revision", "visit"] {
+                            let mut n = Replay::new(scale,lang);
+                            n.chooser_width = 680.0;
+                            n.frame(Edges::default());
+                            let (key, visit_token) = n.query(client::CommunitySort::Votes);
+                            let query = client::CommunityQuery::new(TERMS,client::CommunitySort::Votes);
+                            let cursor = client::CommunityCursor::m35k_desktop_fixture_next(GAME,query).unwrap();
+                            let rows = (0..30).map(|i|remote_row(72000+i,
+                                &format!("M38M inverse row {i:02}"),"controller_xboxone")).collect();
+                            n.page_result(key, Ok(client::CommunityPage { items: rows, next: Some(cursor.clone()) }));
+                            n.frame(Edges::default());
+                            n.seek_chooser_tail();
+                            n.frame(Edges::default());
+                            let id = {
+                                let p = &n.bp.settings.layout;
+                                Id::unique(("bp-community-next", n.owner(), GAME,n.bp.page_since.to_bits(),
+                                    p.epoch,p.catalog_search.revision))
+                            };
+                            n.bp.focus.current=Some(id);
+                            n.frame(Edges::default());
+                            let more=n.ctx.read_response(id).unwrap().interact_rect.center();
+                            n.frame(Edges {confirm:true,..Default::default()});
+                            let _old=n.next_query(&cursor,&visit_token);
+                            let anchor_key=id.with(("continuation-paint-anchor",n.ctx.viewport_id()));
+                            let accepted=n.ctx.data(|data|data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                                .expect("inverse must start with actual accepted full tail");
+                            assert!(accepted.accepted_continuation && accepted.clip.contains_rect(accepted.row));
+                            assert_eq!(n.bp.settings.layout.displayed,None);
+                            let mut edges=Edges::default();
+                            match interruption {
+                                "target" => n.bp.scroller("page").target += 17.0,
+                                "offset" => {
+                                    let scroll=n.bp.scroller("page");
+                                    scroll.pos+=17.0;
+                                    scroll.target=scroll.pos;
+                                }
+                                "pointer" => edges=touch(more,true),
+                                "modal" => n.bp.launch_dialog=true,
+                                "gap" => {
+                                    let mut out=n.ctx.run_ui(egui::RawInput {
+                                        screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(680.0,1152.0))),
+                                        ..Default::default()
+                                    },|_|{});
+                                    n.textures.finish(&mut out);
+                                }
+                                "epoch" => n.bp.settings.layout.switch(View::Templates),
+                                "device" => {
+                                    let replacement=device(true);
+                                    assert!(n.bp.settings.layout.sync_device_roster(1,Some(roster(&replacement))));
+                                    n.device=replacement;
+                                }
+                                "login" => n.app.state.launch_epoch+=1,
+                                "sort" => {
+                                    let p=&mut n.bp.settings.layout;
+                                    p.catalog_search.community_sort=client::CommunitySort::Recent;
+                                    p.catalog_search.revision=p.catalog_search.revision.wrapping_add(1);
+                                }
+                                "revision" => {
+                                    let p=&mut n.bp.settings.layout;
+                                    p.catalog_search.revision=p.catalog_search.revision.wrapping_add(1);
+                                }
+                                "visit" => n.bp.page_since+=1.0,
+                                _ => unreachable!(),
+                            }
+                            let (offset,target)={let scroll=n.bp.scroller("page");(scroll.pos,scroll.target)};
+                            n.paint_frame(edges);
+                            let frame=n.last_paint_frame;
+                            let next_key={
+                                let p=&n.bp.settings.layout;
+                                Id::unique(("bp-community-next",n.owner(),GAME,n.bp.page_since.to_bits(),
+                                    p.epoch,p.catalog_search.revision)).with(("continuation-paint-anchor",n.ctx.viewport_id()))
+                            };
+                            for key in [anchor_key,next_key] {
+                                let current=n.ctx.data(|data|data.get_temp::<CommunityTailPaintAnchor>(key));
+                                assert!(current.is_none_or(|a|a.frame!=frame),
+                                    "{interruption}: retired displayed fence may not publish an anchor");
+                            }
+                            if matches!(interruption,"target"|"offset"|"pointer"|"gap") {
+                                let scroll=n.bp.scroller("page");
+                                assert_eq!((scroll.pos,scroll.target),(offset,target),
+                                    "{interruption}: no override of user's scroll");
+                            }
+                            // A changed catalog/owner/visit can legitimately
+                            // ask for its first page; never a continuation.
+                            while let Ok(command)=n.commands.try_recv() {
+                                assert!(matches!(command,client::Command::QueryControllerLayoutsScoped{cursor:None,..}),
+                                    "{interruption}: old input acquired another continuation or side effect");
+                                assert!(matches!(interruption,"login"|"sort"|"visit"|"epoch"|"device"));
+                            }
+                            if interruption=="pointer" {
+                                n.paint_frame(touch(more,false));
+                                assert!(n.commands.try_recv().is_err(),"old press/release during waiting is inert");
+                            }
+                        }
                     }
 
                     // Fresh chooser: empty/whitespace query and an all-incompatible
@@ -16816,6 +17075,7 @@ mod tests {
                 });
             }
         }
+        assert!(actual_first_fence_shift.get(),"matrix must exercise a real displaced row corrected on the displayed fence");
         println!("{DONE}");
     }
 
