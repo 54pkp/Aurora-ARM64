@@ -5598,6 +5598,33 @@ impl BigPicture {
     }
 }
 
+impl BigPicture {
+    /// The passive performance display uses committed Accessibility text size,
+    /// not the live Settings preview or the independent output/view multiplier.
+    pub(crate) fn committed_perf_hud_text_factor(&mut self) -> f32 {
+        self.settings.ensure_accessibility_loaded().ui_text_scale_factor()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_perf_hud_accessibility(&mut self, text_pct: u8, automatic: bool) {
+        use system::display_ergonomics::ViewScalePreference;
+        let mut cfg = system::accessibility::AccessibilityConfig::default();
+        cfg.set_ui_text_scale_pct(text_pct);
+        cfg.ui_view_scale = Some(if automatic {
+            ViewScalePreference::Auto { restore: 1.3 }
+        } else {
+            ViewScalePreference::Manual(1.2)
+        });
+        self.settings.set_accessibility_for_test(cfg);
+    }
+}
+
+/// Publish just the text readback for this pass of the destination context.
+/// A game Hook has its own context and must not borrow the ROOT footer.
+pub(crate) fn publish_passive_hud_text_factor(ctx: &egui::Context, factor: f32) {
+    level_hud::publish_native_passive_text_factor(ctx, factor);
+}
+
 /// 06 calls this on trusted native foreground/output observations and on loss,
 /// including ordinary frames when the QAM is closed. A profile is only level
 /// intent; only the present provider may write its first presentation receipt.
