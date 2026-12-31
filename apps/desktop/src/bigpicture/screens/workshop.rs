@@ -1653,7 +1653,9 @@ impl History {
         let mut fresh = Self { owner, language: self.language, next_req: self.next_req, ..Default::default() };
         if owner != 0 && owner == self.owner {
             if keep_intent {
-                fresh.catalog_app = self.catalog_app;
+                // Initialize the retained catalog like a fresh visit: its cursors start at
+                // page one, without a shown page. Only reconnect may restore accepted pages.
+                fresh.reset_catalog_for_app(self.catalog_app);
                 fresh.active_tab = self.active_tab;
                 fresh.dependency_filter = self.dependency_filter;
                 fresh.sort = self.sort;
@@ -8411,6 +8413,13 @@ mod tests {
         assert_eq!(bp.workshop.sub_page, 1);
         bp.workshop.sub_page = 4;
         let before_login = search_test_request(&mut bp.workshop, tab, true, false, 4, "different");
+        // Neither the superseded page-one reply nor a duplicate accepted reply can
+        // display stale rows or steal the new epoch's ticket.
+        for stale in [changed, before_epoch] {
+            bp.workshop.event(&search_test_result(stale, 999));
+        }
+        assert!(bp.workshop.sub_receipt.loading() && bp.workshop.sub_receipt.shown_page().is_none());
+        assert!(bp.workshop.sub_items.is_empty() && bp.workshop.sub_resume_page.is_none());
         bp.workshop.event(&search_test_result(before_login, 409));
         assert_eq!(bp.workshop.sub_resume_page, Some(4));
         bp.workshop.event(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
