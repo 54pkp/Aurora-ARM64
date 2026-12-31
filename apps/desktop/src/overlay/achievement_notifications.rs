@@ -973,20 +973,25 @@ mod tests {
         use crate::app::{ReplayFeedbackKey, Toast};
         use crate::bigpicture::perf_hud_layout::{PerfHudSnapshot, PerfOverlayLevel};
         use crate::builtin::settings::FpsCorner;
-        use crate::bigpicture::steam_skin_overlay::{TOAST_HEIGHT, TOAST_MARGIN};
+        use crate::bigpicture::steam_skin_overlay::{COLOR_PANEL_BG, TOAST_HEIGHT, TOAST_MARGIN};
         use egui::{FontDefinitions, FontFamily, Shape};
         use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
 
         fn card(out: &egui::FullOutput, label: &str) -> Option<Rect> {
-            let ink = out.shapes.iter().find_map(|s| match &s.shape {
+            card_in(&out.shapes, label)
+        }
+        fn card_in(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+            let ink = shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.job.text == label => {
                     let ink = s.shape.visual_bounding_rect().intersect(s.clip_rect);
                     ink.is_positive().then_some(ink)
                 }
                 _ => None,
             })?;
-            out.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Rect(r) if (r.rect.height() - TOAST_HEIGHT).abs() < 0.1
+            // The same-size blurred shadow is submitted first and four points lower.
+            // These samples are before exit fade: require the real opaque card face.
+            shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == COLOR_PANEL_BG && (r.rect.height() - TOAST_HEIGHT).abs() < 0.1
                     && r.rect.contains(ink.center()) => Some(r.rect.intersect(s.clip_rect)),
                 _ => None,
             })
@@ -1112,6 +1117,20 @@ mod tests {
                         assert!(p.is_none());
                         let saved = card(&out, replay_names[1]).expect("saved receipt remains visible");
                         assert!((saved.top() - TOAST_MARGIN).abs() < 1.0, "Off releases the original corner immediately");
+
+                        let without_faces: Vec<_> = out.shapes.iter().filter(|s|
+                            !matches!(&s.shape, Shape::Rect(r) if r.fill == COLOR_PANEL_BG)).cloned().collect();
+                        assert!(without_faces.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                            if r.blur_width > 0.0 && r.rect.contains(saved.center()))));
+                        assert!(card_in(&without_faces, replay_names[1]).is_none(),
+                            "shadow, border and label alone are not a painted card face");
+                        let (p, _, again) = frame(&mut notices, now, h, fps, obs, &typed);
+                        assert!(card(&again, replay_names[1]).expect("restored HUD")
+                            .top() >= p.expect("current pass reclaims the corner").bottom());
+                        let (p, _, again) = frame(&mut notices, now, h, PerfOverlayLevel::Off, obs, &typed);
+                        assert!(p.is_none());
+                        assert_eq!(card(&again, replay_names[1]), Some(saved),
+                            "repeated On/Off cannot retain the old panel's reservation");
 
                         // A new renderer cannot paint an old surface's offer even if the launch is unchanged.
                         let fresh = "Fresh output receipt";
