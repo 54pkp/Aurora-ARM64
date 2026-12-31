@@ -615,21 +615,25 @@ impl Library {
     // Steam Home currently has a legacy Vec + loading bool model. Obtain the
     // exact same-frame read set (not every cached game's error) without
     // assigning a false empty feed or leaking a previous account's projection.
-    // Return (scope_valid, pending, failed, exhausted, (app, index, gid)).
-    pub(crate) fn home_news_observation(&self, state: &client::State) -> (bool, bool, bool, bool, Vec<(AppId, usize, String)>) {
-        if !self.live_news_scope(state) { return (false, false, false, false, Vec::new()); }
-        let Some(ctx) = &self.egui else { return (false, false, false, false, Vec::new()); };
+    // Return (scope_valid, pending, failed, exhausted, verified cards, origin_absent).
+    // The last bit answers only the optional return bookmark's exact AppID/GID.
+    pub(crate) fn home_news_observation(&self, state: &client::State, return_origin: Option<(AppId, &str)>)
+        -> (bool, bool, bool, bool, Vec<(AppId, usize, String)>, bool)
+    {
+        if !self.live_news_scope(state) { return (false, false, false, false, Vec::new(), false); }
+        let Some(ctx) = &self.egui else { return (false, false, false, false, Vec::new(), false); };
         let reads = ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id()));
         let Some(reads) = reads.filter(|reads| reads.frame == ctx.cumulative_frame_nr()
             && reads.language == self.news_language
             && reads.scope.as_ref().is_some_and(|(owner, cc)|
                 *owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))) else {
-            return (true, false, false, false, Vec::new());
+            return (true, false, false, false, Vec::new(), false);
         };
         let mut pending = false;
         let mut failed = false;
         let mut exhausted = false;
         let mut articles = Vec::new();
+        let mut origin_absent = false;
         for (app, read) in reads.rows {
             // If a replacement or hard expiry crossed the model/input gap,
             // the existing card cannot authorize a click at its old ordinal.
@@ -640,11 +644,28 @@ impl Library {
                 pending = true; ctx.request_repaint(); continue;
             }
             if let Some(events) = live.current() {
+                let origin_gid = return_origin.filter(|(source, _)| *source == app)
+                    .map(|(_, gid)| gid);
+                let mut complete_ids = true;
                 for (index, event) in events.iter().enumerate() {
                     // Only current authoritative GIDs qualify, not retained stale bytes.
                     if !event.gid.is_empty() && events.iter().filter(|e| e.gid == event.gid).count() == 1 {
                         articles.push((app, index, event.gid.clone()));
+                        if origin_gid.is_some() {
+                            complete_ids &= event.gid.len() <= 128
+                                && event.gid.trim() == event.gid
+                                && !event.gid.chars().any(char::is_control);
+                        }
+                    } else {
+                        complete_ids = false;
                     }
+                }
+                // A successful empty publication is evidence, unlike no row in
+                // this frame, a conflicting snapshot, or a failed/pending read.
+                if let Some(gid) = origin_gid
+                    && !gid.is_empty() && complete_ids
+                {
+                    origin_absent = !events.iter().any(|event| event.gid == gid);
                 }
             } else if live.failed() {
                 failed = true;
@@ -653,7 +674,7 @@ impl Library {
                 pending = true;
             }
         }
-        (true, pending, failed, exhausted, articles)
+        (true, pending, failed, exhausted, articles, origin_absent)
     }
 
     /// Detail uses its existing single-app scheduler only while online.
@@ -1420,11 +1441,40 @@ fn news_home_observation_separates_empty_failed_and_scope_changes() {
     // Not in the current Home query: a failed unrelated Detail must not leak.
     lib.events.insert(13, Arc::new(Mutex::new(EventState::exhausted())));
     assert!(lib.events(11).unwrap().is_empty());
-    assert_eq!(lib.home_news_observation(&state), (true, false, false, false, vec![]));
+    assert_eq!(lib.home_news_observation(&state, Some((11, "old"))), (true, false, false, false, vec![], true));
     assert!(lib.events(12).is_none());
-    assert_eq!(lib.home_news_observation(&state), (true, false, true, true, vec![]));
+    assert_eq!(lib.home_news_observation(&state, Some((11, "old"))), (true, false, true, true, vec![], true));
+    for source in [12, 13, 14] {
+        assert_eq!(lib.home_news_observation(&state, Some((source, "old"))),
+            (true, false, true, true, vec![], false), "failed and unread sources are not negative evidence");
+    }
+    lib.events.insert(14, Arc::new(Mutex::new(EventState::default())));
+    assert!(lib.events(14).is_none());
+    assert_eq!(lib.home_news_observation(&state, Some((11, "old"))), (true, true, true, true, vec![], true));
+    assert!(!lib.home_news_observation(&state, Some((14, "old"))).5);
+    let now = news_unix_now();
+    lib.events.insert(15, Arc::new(Mutex::new(EventState::ready(vec![
+        sample_news_event("old", "Current origin", now),
+    ]))));
+    assert!(lib.events(15).is_some());
+    let current = lib.home_news_observation(&state, Some((15, "old")));
+    assert!(!current.5);
+    assert_eq!(current.4, vec![(15, 0, "old".to_owned())]);
+    assert!(lib.home_news_observation(&state, Some((15, "other"))).5);
+    lib.events.insert(15, Arc::new(Mutex::new(EventState::ready(vec![]))));
+    assert!(!lib.home_news_observation(&state, Some((15, "old"))).5, "late replacement is not this frame's evidence");
+    assert!(lib.events(15).is_none(), "same-frame conflicting reads cannot publish");
+    assert!(!lib.home_news_observation(&state, Some((15, "old"))).5);
+    lib.events.insert(16, Arc::new(Mutex::new(EventState::ready(vec![
+        sample_news_event("old", "Duplicate one", now),
+        sample_news_event("old", "Duplicate two", now),
+    ]))));
+    assert!(lib.events(16).is_some());
+    assert!(!lib.home_news_observation(&state, Some((16, "old"))).5, "a filtered duplicate is not a missing GID");
     state.steam_id += 1;
-    assert!(!lib.home_news_observation(&state).0);
+    let other_owner = lib.home_news_observation(&state, Some((11, "old")));
+    assert!(!other_owner.0);
+    assert!(!other_owner.5);
     assert!(!lib.retry_home_news(&state));
     state.steam_id -= 1;
     state.country = "US".into();
@@ -1949,13 +1999,13 @@ fn w53_news_offline_switch_retires_scope_and_cross_account_cache() {
     assert_eq!(lib.current_players(440), None);
     assert_eq!(lib.current_players(0), None);
     assert!(lib.events(440).is_none());
-    let (valid, _, _, _, articles) = lib.home_news_observation(&state);
+    let (valid, _, _, _, articles, _) = lib.home_news_observation(&state, None);
     assert!(valid && articles.iter().any(|(app, _, gid)| *app == 553420 && gid == "gid-a"));
 
     // Transitioning offline immediately invalidates live scope and Home observation.
     state.link = client::Link::Offline;
     assert!(!lib.live_news_scope(&state));
-    assert_eq!(lib.home_news_observation(&state), (false, false, false, false, vec![]));
+    assert_eq!(lib.home_news_observation(&state, Some((553420, "old"))), (false, false, false, false, vec![], false));
 
     // Retiring the active scope clears cached news, player counts, reader, and pending requests
     // so an offline or switched account cannot observe Account A's cached data.

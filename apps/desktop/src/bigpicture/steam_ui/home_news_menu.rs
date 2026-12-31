@@ -414,6 +414,17 @@ pub(in crate::bigpicture) fn seal_article(ctx: &egui::Context, visit: u64, app: 
     });
 }
 
+// Request negative evidence only for a sealed bookmark in the matching
+// return visit; the UI still rechecks login, country, focus, and geometry.
+pub(super) fn article_return_origin(bp: &BigPicture, ctx: &egui::Context, owner_launch: (SteamId, u64))
+    -> Option<(AppId, String)>
+{
+    let key = article_return_id(ctx);
+    let r = ctx.data(|d| d.get_temp::<ArticleReturn>(key))?;
+    (r.sealed && r.owner_launch == owner_launch
+        && bp.returned_from_home_news(r.home_visit.wrapping_add(1))).then_some((r.key.0, r.key.1))
+}
+
 pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>, model: &HomeModel,
     rail: NewsRail, row_top: f32, clip: Rect) -> bool {
     let ctx = ui.ctx();
@@ -459,14 +470,26 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     let origin_ready = r.old.get(r.order).copied().flatten().is_some_and(|origin| {
         ids.iter().filter(|id| **id == Some(origin)).count() == 1
     });
-    if !live.scope_valid || ((live.pending || model.news_loading) && !origin_ready) {
-        // A not-yet-bound localized read can report no pending work on
-        // its first frame. Hold this same-session receipt, never issue a
-        // speculative substitute before the real scope is observable.
+    let origin_absent = live.missing_return_origin.as_ref().is_some_and(|(app, gid)|
+        *app == r.key.0 && gid == &r.key.1);
+    if !live.scope_valid || !live.online || (!origin_ready && !origin_absent) {
+        // Aggregate pending/failed (or no card) does not say what happened to
+        // this app. Retain the same-visit receipt until the original is proven.
         ctx.data_mut(|d| d.insert_temp(key, r));
         return false;
     }
-    let Some(i) = article_return_index(&r.old, &ids, r.order) else { return false; };
+    let Some(i) = article_return_index(&r.old, &ids, r.order) else {
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    };
+    if !origin_ready && (live.pending || live.failed || model.news_loading)
+        && !r.old.contains(&ids[i])
+    {
+        // A partial feed can restore a verified old neighbor, not a new
+        // ordinal substitute that would preempt an unobserved old neighbor.
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    }
     let target = news_card_id(Some(live), &model.news[i]);
     let stride = rail.card_w + rail.gap;
     if !stride.is_finite() || stride <= 0.0 { return false; }
@@ -480,12 +503,24 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     }
     let Some(dy) = article_return_gap(r.gap_y * home.scale, rail.img_h + rail.meta_h, body.height()) else { return false; };
     let x = i as f32 * stride - dx;
-    let y = bp.scroller("page").pos + row_top - body.top() - dy;
+    let page_pos = bp.scroller("page").pos;
+    let y = page_pos + row_top - body.top() - dy;
     if !x.is_finite() || !y.is_finite() { return false; }
+    let content_w = (model.news.len() as f32 * stride - rail.gap).max(0.0);
+    if !content_w.is_finite() { return false; }
+    let restored_x = x.clamp(0.0, (content_w - rail.width).max(0.0));
+    let restored_rect = Rect::from_min_size(
+        pos2(rail.left + i as f32 * stride - restored_x, row_top + page_pos - y.max(0.0)),
+        egui::vec2(rail.card_w, rail.img_h + rail.meta_h),
+    );
+    let rail_clip = Rect::from_min_max(pos2(rail.left, body.top()), pos2(rail.left + rail.width, body.bottom()));
+    if !restored_rect.is_finite() || !restored_rect.intersect(body).intersect(rail_clip).is_positive() {
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    }
     let rail_scroll = bp.scroller("steam-home-news");
-    rail_scroll.pos = x.max(0.0);
-    rail_scroll.target = rail_scroll.pos;
-    rail_scroll.clamp((model.news.len() as f32 * stride - rail.gap).max(0.0), rail.width);
+    rail_scroll.pos = restored_x;
+    rail_scroll.target = restored_x;
     let page = bp.scroller("page");
     page.pos = y.max(0.0);
     page.target = page.pos;
@@ -563,6 +598,7 @@ mod article_return_tests {
                 scope_valid: true, online: true, pending, failed: false, exhausted: false,
                 owner: 42, login_epoch: 9, country: "us".into(), language,
                 articles: news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
+                missing_return_origin: None,
             };
             let old = observation(&model.news, "english", false);
             let old_id = news_card_id(Some(&old), &model.news[1]);
@@ -631,14 +667,22 @@ mod article_return_tests {
             }
 
             if !withdrawn { model.news.push(card(4, "opened")); }
-            let mut current = observation(&model.news, "french", false);
+            let mut current = observation(&model.news, "french", withdrawn);
+            if withdrawn {
+                current.missing_return_origin = Some((7, "opened".into()));
+            }
             if new_login { current.login_epoch += 1; }
             let target = news_card_id(Some(&current), model.news.last().unwrap());
             assert_ne!(old_id, target, "focus is still bound to the live language");
             if !new_login {
                 // Even a ready, reordered feed can have a fully clipped
                 // first paint during a viewport/layout transition.
-                let empty_clip = Rect::from_min_max(close_view.min, close_view.min);
+                let empty_clip = if withdrawn {
+                    // Positive body clip, but none of the rail can be visible.
+                    Rect::from_min_max(pos2(close_rail.left + close_rail.width + 1.0, 0.0), close_view.max)
+                } else {
+                    Rect::from_min_max(close_view.min, close_view.min)
+                };
                 let before = bp.scroller("page").pos;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(close_view), focused: true, ..Default::default()
@@ -1284,7 +1328,7 @@ mod tests {
         persist_edit(root.path(), &Hidden::empty(scope.owner), &Edit::Hide(key.clone())).unwrap();
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: scope.owner, login_epoch: scope.login, country: scope.country.clone(),
-            language: scope.language, articles: vec![(a.app_id, a.post_index, a.gid.clone())] };
+            language: scope.language, articles: vec![(a.app_id, a.post_index, a.gid.clone())], missing_return_origin: None };
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
@@ -1377,7 +1421,7 @@ mod tests {
     fn w52_news_exact_witness_rejects_duplicate_and_stale_ordinal() {
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: "english",
-            articles: vec![(7, 1, "fixture-a".into())] };
+            articles: vec![(7, 1, "fixture-a".into())], missing_return_origin: None };
         let mut card = HomeNewsCard { app_id: 7, post_index: 1, gid: "fixture-a".into(), title: "fixture".into(),
             summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: vec![] };
         let key = card_key(&live, &card).unwrap();
@@ -1438,7 +1482,7 @@ mod tests {
             country: "us".into(), language: "english" };
         let live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: "english",
-            articles: vec![(7, 1, "fixture-visible".into()), (7, 2, "fixture-hidden".into())] };
+            articles: vec![(7, 1, "fixture-visible".into()), (7, 2, "fixture-hidden".into())], missing_return_origin: None };
         let card = |post_index, gid: &str| HomeNewsCard {
             app_id: 7, post_index, gid: gid.into(), title: "fixture".into(),
             summary: String::new(), source_label: String::new(), date_label: String::new(), image_urls: vec![],
@@ -1541,7 +1585,7 @@ mod tests {
                 let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
                     exhausted: false, owner: scope.owner, login_epoch: scope.login,
                     country: scope.country.clone(), language: scope.language,
-                    articles: vec![(7, 1, "a".into()), (7, 2, "older".into())] };
+                    articles: vec![(7, 1, "a".into()), (7, 2, "older".into())], missing_return_origin: None };
                 let target = news_card_id(Some(&live), &a);
                 let menu_focus = target.with(("news-context-row", 0usize));
                 let menu_id = state_id(&ctx);

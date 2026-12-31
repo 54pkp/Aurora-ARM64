@@ -526,6 +526,7 @@ struct HomeNewsLive {
     country: String,
     language: &'static str,
     articles: Vec<(AppId, usize, String)>,
+    missing_return_origin: Option<(AppId, String)>,
 }
 
 fn home_news_live_id() -> Id { Id::unique("bp-home-live-news-observation") }
@@ -2495,13 +2496,16 @@ pub(crate) fn draw(
             cc => cc.to_ascii_lowercase(),
         };
         let language = i18n::language().steam_name();
+        let origin = (model.active_tab == HomeTab::WhatsNew).then(||
+            news_menu::article_return_origin(bp, ui.ctx(), (owner, f.app.state.launch_epoch))).flatten();
         let observation = super::super::screens::with_library(f.app, f.actions, |lib, ctx|
-            lib.home_news_observation(ctx.state));
+            lib.home_news_observation(ctx.state, origin.as_ref().map(|(app, gid)| (*app, gid.as_str()))));
         let available = observation.is_some();
-        let (scope_valid, pending, failed, exhausted, articles) =
-            observation.unwrap_or((false, false, false, false, Vec::new()));
+        let (scope_valid, pending, failed, exhausted, articles, origin_absent) =
+            observation.unwrap_or((false, false, false, false, Vec::new(), false));
         Some(HomeNewsLive { scope_valid, online, pending: pending || (!scope_valid && online && allowed && available),
-            failed, exhausted, owner, login_epoch, country, language, articles })
+            failed, exhausted, owner, login_epoch, country, language, articles,
+            missing_return_origin: origin.filter(|_| origin_absent) })
     } else { None };
     // The old upstream model can contain the previous slot until the end-of-
     // frame flush. No old-owner or unbound cards may be painted or activated.
@@ -8375,13 +8379,16 @@ mod tests {
         }).collect();
         HomeNewsLive {
             scope_valid: true, online: true, pending: false, failed: false, exhausted: false,
-            owner: 1, login_epoch: 1, country: "us".into(), language: "english", articles,
+            owner: 1, login_epoch: 1, country: "us".into(), language: "english", articles, missing_return_origin: None,
         }
     }
 
     #[test]
     fn w52_home_article_return_reordered_or_removed_card_uses_real_scrollers() {
-        for removed in [false, true] {
+        for (removed, peer_pending, peer_failed) in [
+            (false, false, false), (true, false, false),
+            (false, true, false), (true, true, false), (true, false, true),
+        ] {
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             let view = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 650.0));
@@ -8395,6 +8402,7 @@ mod tests {
                 let mut card = model.news[0].clone();
                 card.post_index = n;
                 card.gid = format!("synthetic-news-{n}");
+                card.app_id += 100 + n as AppId;
                 model.news.push(card);
             }
             let live = w25_news_fixture(&mut model);
@@ -8415,13 +8423,28 @@ mod tests {
                 model.news.swap(0, 1);
             }
             for (i, card) in model.news.iter_mut().enumerate() { card.post_index = i; }
-            let live = w25_news_fixture(&mut model);
+            let mut live = w25_news_fixture(&mut model);
+            live.pending = peer_pending;
+            live.failed = peer_failed;
+            model.news_loading = peer_pending;
             let returned_visit = if removed { 24 } else { 22 };
             bp.page_focus_epoch = returned_visit;
             bp.home_news_back = Some((21, returned_visit));
             bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
             bp.scroller("page").pos = 40.0;
             bp.scroller("page").target = 40.0;
+            if removed {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                    begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
+                    assert!(!news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip),
+                        "a missing card without a same-frame origin witness does not prove removal");
+                    assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+                    assert_eq!(bp.scroller("page").pos, 40.0);
+                    assert_eq!(bp.scroller("steam-home-news").pos, 0.0);
+                });
+                textures.finish(&mut out);
+                live.missing_return_origin = Some((origin.app_id, origin.gid.clone()));
+            }
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
                 begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
                 assert!(news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip));
@@ -8814,7 +8837,7 @@ mod tests {
             source_label: "Real source".into(), date_label: String::new(), image_urls: Vec::new() };
         let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
             exhausted: false, owner: 1, login_epoch: 1, country: "us".into(), language: "english",
-            articles: vec![(42, 3, "gid-a".into())] };
+            articles: vec![(42, 3, "gid-a".into())], missing_return_origin: None };
         let first = news_card_id(Some(&live), &card);
         let mut reordered = card.clone();
         reordered.post_index = 0;
@@ -11139,7 +11162,8 @@ mod tests {
                         bp.menu = (step == 3).then(|| crate::bigpicture::menu::Menu::new(1.0));
                         let live = HomeNewsLive { scope_valid: true, online: step != 8, pending: false, failed: false,
                             exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: lang.steam_name(),
-                            articles: model.news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect() };
+                            articles: model.news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
+                            missing_return_origin: None };
                         let mut action = None;
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                             time: Some(step as f64), focused: true, ..Default::default() }, |ui| {
