@@ -17089,6 +17089,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w53_property_virtual_policy_save_returns_exact_initiating_row() {
+        use super::super::compat_feedback::discovery_probe::{Origin, Probe, Read};
         use crate::bigpicture::settings::game_input::{SyntheticPolicy, face_layout_label};
         use client::pads::emulation::FaceButtonLayout;
         const CHILD: &str = "AURORA_W53_CONTROLLER_PROPERTIES_ONLY";
@@ -17124,8 +17125,9 @@ mod tests {
                 assert!(app.demo);
                 // All projection data and both installed-copy identities are synthetic.
                 // Replace the transport as well; no command can leave this test.
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 app.client = client::Client::from_sender(tx);
+                let probe = Probe::install(&ctx, rx);
                 app.demo = false;
                 app.state.phase = client::state::Phase::LoggedIn;
                 app.state.steam_id = 42;
@@ -17159,9 +17161,37 @@ mod tests {
                 crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 bp.switch_tab(crate::bigpicture::Tab::Library, 0.0, false);
                 bp.open(Page::Game(APP), 0.2);
-                let open_controller = |bp: &mut BigPicture, id: AppId, now: f64| {
+                // On a genuine first read, negative expectations must reject the *same*
+                // queued command without consuming it. Do not inject a second actor message.
+                fn check_policy_frame(
+                    expected: Option<Read>, mut check: impl FnMut(Option<Read>) -> Result<(), &'static str>,
+                ) -> Result<(), &'static str> {
+                    if let Some(read) = expected {
+                        if check(Some(Read { visit: read.visit.wrapping_sub(1), ..read })).is_ok() {
+                            return Err("a retired policy visit was accepted");
+                        }
+                        if check(Some(Read { origin: Origin::Recover, ..read })).is_ok() {
+                            return Err("an unrequested same-visit recovery was accepted");
+                        }
+                    }
+                    check(expected)
+                }
+
+                // Direct synthetic login has no Library LoggedIn event. Keep its queue empty;
+                // only a source-witnessed READ on a prescribed visible first frame may follow.
+                probe.check(None).expect("policy setup must send no actor commands");
+                let login = app.qam_identity_epochs().0;
+                let viewport = ctx.viewport_id();
+                assert_ne!(login, 0);
+                assert_eq!(viewport, egui::ViewportId::ROOT);
+                let next_first = std::cell::Cell::new(None::<(AppId, u64)>);
+                let open_controller = |bp: &mut BigPicture, id: AppId, now: f64, first: bool| {
+                    assert!(next_first.get().is_none(), "previous discovery frame was never drawn");
+                    let visit = bp.page_focus_epoch.wrapping_add(1);
                     let before = mailbox.counts();
                     bp.open(Page::GameManage(id), now);
+                    assert_eq!(bp.page_focus_epoch, visit, "even a same-app push starts a fresh visit");
+                    if first { next_first.set(Some((id, visit))); }
                     // The first real draw normally initializes Manage for this
                     // app. Do its existing IO-free bootstrap before selecting
                     // Controller; don't fabricate app_id or paint another tab.
@@ -17174,7 +17204,7 @@ mod tests {
                     assert_eq!(mailbox.counts(), before, "tab selection alone cannot start a policy job");
                 };
                 assert_eq!(mailbox.counts(), (0, 0));
-                open_controller(&mut bp, APP, 0.4);
+                open_controller(&mut bp, APP, 0.4, true);
                 let target = Id::unique(("properties-controller-target", APP));
                 let face = Id::unique(("properties-controller-face", APP));
                 // Negative entry only: briefly hide this exact synthetic
@@ -17183,6 +17213,9 @@ mod tests {
                 let frame_shapes = std::cell::RefCell::new(Vec::new());
                 let mut tick = |bp: &mut BigPicture, id: Option<AppId>, scroll: f32, dir: Option<Dir>,
                     a: bool, cover: bool, events: Vec<egui::Event>| {
+                    probe.check(None).expect("no actor commands between policy frames");
+                    let expected_first = next_first.take();
+                    let mut frame = 0;
                     let originals = if omit_copy.get() {
                         let originals = (app.local.games.clone(), app.local.installations.clone());
                         app.local.games.retain(|game| Some(game.app_id) != id);
@@ -17192,6 +17225,7 @@ mod tests {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                         focused: true, events, ..Default::default() }, |ui| {
+                        frame = ui.ctx().cumulative_frame_nr();
                         crate::bigpicture::qa_state::begin_explicit_labels(true);
                         bp.focus.begin(ui, dir, a);
                         if let Some(id) = id {
@@ -17209,6 +17243,17 @@ mod tests {
                         bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
                     });
                     textures.finish(&mut out);
+                    let expected = expected_first.map(|(app, visit)| {
+                        assert_eq!(id, Some(app), "discovery must belong to the designated page");
+                        assert_eq!(bp.page_focus_epoch, visit);
+                        Read { origin: Origin::First, app, owner: 42, login, launch: 1, visit, viewport, frame }
+                    });
+                    // The shared probe witnesses the exact Open sender at queue slots 0 -> 1.
+                    // A feedback write, stale release, second/wrong-origin send or residue fails.
+                    if let Err(reason) = check_policy_frame(expected, |read| probe.check(read)) {
+                        panic!("policy actor frame {frame}: first={} body={} covered={cover} missing={}: {reason}",
+                            expected.is_some(), id.is_some(), omit_copy.get());
+                    }
                     if let Some((games, copies)) = originals {
                         app.local.games = games;
                         app.local.installations = copies;
@@ -17351,7 +17396,7 @@ mod tests {
                             assert!(mailbox.reply(false));
                         }
                         _ => {
-                            open_controller(&mut bp, OTHER, 6.0);
+                            open_controller(&mut bp, OTHER, 6.0, true);
                             assert!(mailbox.reply(false));
                             let labels = load_entry(&mut bp, &mut tick, OTHER, true);
                             assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
@@ -17359,7 +17404,9 @@ mod tests {
                         }
                     }
                     if retire < 2 { assert!(!mailbox.reply(false), "retired visit cannot accept late result"); }
-                    open_controller(&mut bp, APP, 8.0 + f64::from(retire));
+                    // Navigation retires discovery even when reopening the same app after
+                    // cover or a policy-device change; no same-visit Recover is authorized.
+                    open_controller(&mut bp, APP, 8.0 + f64::from(retire), true);
                     let labels = load_entry(&mut bp, &mut tick, APP, false);
                     assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
                     assert_eq!(mailbox.counts().0, before.0 + 1);
@@ -17369,7 +17416,9 @@ mod tests {
                 // permission. Exercise a new visit with a covered real body,
                 // then a new visit with its original synthetic copy missing.
                 for (index, missing, cover) in [(0, false, true), (1, true, false)] {
-                    open_controller(&mut bp, OTHER, 13.0 + f64::from(index));
+                    // A covered body cannot start any discovery. A clear owned-game visit
+                    // without an installed copy still qualifies for feedback, NOT policy IO.
+                    open_controller(&mut bp, OTHER, 13.0 + f64::from(index), !cover);
                     let before = mailbox.counts();
                     omit_copy.set(missing);
                     let _ = tick(&mut bp, Some(OTHER), 0.0, None, true, cover, vec![]);
@@ -17380,7 +17429,10 @@ mod tests {
                     assert!(!mailbox.reply(true), "no unauthorized pending job");
                     let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
                 }
-                assert!(rx.try_recv().is_err(), "there must be no real transport command");
+                assert!(next_first.get().is_none());
+                // First APP, four APP reopens, switched OTHER, and clear missing-copy OTHER.
+                assert_eq!(probe.verified_counts(), (7, 0), "every read has exactly one prescribed first frame");
+                assert!(probe.check(None).is_ok(), "there must be no real transport command");
             });
         }
         println!("{DONE}");
