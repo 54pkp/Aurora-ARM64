@@ -38,7 +38,7 @@ mod command_editor;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
     PersonalDevice, PersonalOrigin, PersonalContent, PersonalTemplate};
 use client::{BindingChoice, LayoutDocument};
-use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Pos2, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use super::controller_view::{EffectiveRearView,ResolvedGyroViewDocument,SavedGyroView};
@@ -705,13 +705,45 @@ impl PersonalCollisionCard {
 /// Exact stored identity, not a title, row index or merely the same active
 /// controller document. Only explicit selection/review actions reread the
 /// bounded scoped personal catalog; no passive repaint performs this read.
+// A revision alone cannot identify the record if a conflicting receipt
+// reuses the same scoped ID. Match the complete current row exactly once.
+fn personal_exact_index(scope: &PersonalScope, rows: &[PersonalTemplate], record: &PersonalTemplate) -> Option<usize> {
+    if &record.scope != scope || record.id == 0 || record.revision == 0 { return None; }
+    let mut matches = rows.iter().enumerate().filter(|(_, row)| row.scope == *scope && row.id == record.id);
+    let (index, current) = matches.next()?;
+    (current == record && matches.next().is_none()).then_some(index)
+}
+
+fn personal_detail_labels(scope: &PersonalScope, rows: &[PersonalTemplate], record: &PersonalTemplate)
+    -> Option<(String, Option<String>)>
+{
+    let index = personal_exact_index(scope, rows, record)?;
+    let (title, badge) = personal_card_labels(scope, rows).into_iter().nth(index)?;
+    Some(match badge {
+        Some(badge) => (title, Some(badge)),
+        None => (format!("{} · {} {}", personal_title(record), t!("Version"), record.revision), None),
+    })
+}
+
+fn paint_personal_detail_labels(p: &egui::Painter, origin: Pos2, width: f32, scale: f32,
+    ink: egui::Color32, title: &str, badge: Option<&str>) -> f32
+{
+    let mut y = origin.y;
+    for line in std::iter::once(title).chain(badge) {
+        let galley = cfg_paint::summary_text(p, line, width.max(1.0), 18.0 * scale, ink);
+        let height = galley.size().y;
+        p.galley(pos2(origin.x, y), galley, ink);
+        y += height + 10.0 * scale;
+    }
+    y
+}
+
 fn personal_record_current_with(scope: &PersonalScope, record: &PersonalTemplate,
     read: impl FnOnce() -> Result<Vec<PersonalTemplate>, templates::PersonalFailure>) -> bool
 {
     if &record.scope != scope { return false; }
     let Ok(rows) = read() else { return false; };
-    let mut matches = rows.iter().filter(|row| row.scope == *scope && row.id == record.id);
-    matches.next() == Some(record) && matches.next().is_none()
+    personal_exact_index(scope, &rows, record).is_some()
 }
 
 fn personal_action_ready(ui: &Ui, f: &Frame, ready: bool, hit: &Hit, rect: Rect) -> bool {
@@ -4765,6 +4797,69 @@ impl PersonalRecordOpener {
         self.scope == row.scope && self.id == row.id && self.revision == row.revision
     }
 }
+// Only a detail-to-list Back starts this one-shot catalog read. The
+// existing initial/manual Refresh path stays separate. Retiring a turn drops
+// its receiver, so a late result cannot populate a later presentation.
+const PERSONAL_RETURN_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+struct PersonalReturnCatalog {
+    record: PersonalTemplate,
+    proof: Option<std::sync::Arc<PersonalProof>>,
+    epoch: u64,
+    requested: std::time::Instant,
+    receiver: Option<std::sync::mpsc::Receiver<Option<Vec<PersonalTemplate>>>>,
+}
+
+enum PersonalReturnPoll {
+    Pending,
+    Ready(Option<Vec<PersonalTemplate>>),
+}
+
+impl PersonalReturnCatalog {
+    fn new(record: PersonalTemplate, proof: Option<std::sync::Arc<PersonalProof>>, epoch: u64) -> Self {
+        Self { record, proof, epoch, requested: std::time::Instant::now(), receiver: None }
+    }
+
+    fn current(&self, proof: &PersonalProof, epoch: u64) -> bool {
+        self.epoch == epoch && self.record.scope == proof.scope
+            && self.proof.as_deref() == Some(proof)
+    }
+
+    fn restore_from(&self, scope: &PersonalScope, rows: &[PersonalTemplate],
+        anchor: &PersonalRecordOpener) -> bool
+    {
+        anchor.matches(&self.record) && personal_exact_index(scope, rows, &self.record).is_some()
+    }
+
+    fn poll(&mut self, proof: &PersonalProof, epoch: u64, ctx: &egui::Context) -> PersonalReturnPoll {
+        if !self.current(proof, epoch) || self.requested.elapsed() >= PERSONAL_RETURN_READ_LIMIT {
+            return PersonalReturnPoll::Ready(None);
+        }
+        if let Some(receiver) = &self.receiver {
+            use std::sync::mpsc::TryRecvError;
+            return match receiver.try_recv() {
+                Ok(rows) => PersonalReturnPoll::Ready(rows),
+                Err(TryRecvError::Empty) => PersonalReturnPoll::Pending,
+                Err(TryRecvError::Disconnected) => PersonalReturnPoll::Ready(None),
+            };
+        }
+        let scope = proof.scope.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        if std::thread::Builder::new().name("controller-personal-return".into()).spawn(move || {
+            // Same scoped read used by Select/Refresh; never open a
+            // replacement scope or invoke a writer from this worker.
+            let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                templates::personal_templates(&scope).ok())).ok().flatten();
+            let _ = sender.send(rows);
+            repaint.request_repaint();
+        }).is_err() {
+            return PersonalReturnPoll::Ready(None);
+        }
+        self.receiver = Some(receiver);
+        PersonalReturnPoll::Pending
+    }
+}
+
 struct PersonalReview {
     proof: PersonalProof,
     record: PersonalTemplate,
@@ -4898,6 +4993,8 @@ pub(in crate::bigpicture) struct Picker {
     return_personal_catalog: Option<PersonalCatalogOpener>,
     personal_record_opener: Option<PersonalRecordOpener>,
     return_personal_record: Option<PersonalRecordOpener>,
+    personal_return_catalog: Option<PersonalReturnCatalog>,
+    personal_return_drain: bool,
     personal_review: Option<PersonalReview>,
     return_personal_detail: Option<PersonalRecordOpener>,
     steam_section: ControllerBindingSection,
@@ -5687,6 +5784,8 @@ impl Picker {
         self.return_personal_catalog = None;
         self.personal_record_opener = None;
         self.return_personal_record = None;
+        self.personal_return_catalog = None;
+        self.personal_return_drain = false;
         self.return_personal_detail = None;
         self.personal_review = None;
         self.personal_rename = None;
@@ -5705,8 +5804,34 @@ impl Picker {
         self.personal_record_opener = None;
         self.return_personal_record = None;
         self.return_personal_detail = None;
+        self.personal_return_catalog = None;
+        self.personal_return_drain = false;
         self.notice = Some(Notice::ControllerSaveFailed);
         self.switch(View::PersonalTemplates);
+    }
+
+    fn personal_return_input_ready(&mut self, neutral: bool, actual: bool) -> bool {
+        if !self.personal_return_drain { return true; }
+        if self.personal_return_catalog.is_none() && neutral && actual {
+            self.personal_return_drain = false;
+        }
+        // The neutral/release arrival frame is itself never actionable.
+        false
+    }
+
+    fn finish_personal_return(&mut self, scope: &PersonalScope, rows: Option<Vec<PersonalTemplate>>) -> bool {
+        let pending = self.personal_return_catalog.take();
+        let rows = rows.filter(|_| pending.as_ref().is_some_and(|turn|
+            turn.epoch == self.epoch && turn.record.scope == *scope));
+        let exact = pending.as_ref().is_some_and(|turn|
+            self.return_personal_record.as_ref().is_some_and(|anchor|
+                rows.as_ref().is_some_and(|catalog| turn.restore_from(scope, catalog, anchor))));
+        self.personal_rows = rows;
+        self.personal_rows_checked = true;
+        if !exact {
+            self.return_personal_record = None;
+        }
+        exact
     }
 
     fn cancel_personal_review(&mut self) {
@@ -5754,6 +5879,8 @@ impl Picker {
         if let Some(job) = self.template_readback_job.as_mut() { job.retired = true; }
         self.personal_display_turn = None;
         self.personal_projection_visible = false;
+        self.personal_return_catalog = None;
+        self.personal_return_drain = false;
         if view != self.view {
             self.personal_display_key = None;
             self.personal_review = None;
@@ -6027,11 +6154,19 @@ impl Picker {
                 self.displayed = None;
             } else if self.personal_delete || self.personal_confirm {
                 self.cancel_personal_review();
-            } else if self.personal_record.take().is_some() {
+            } else if let Some(record) = self.personal_record.take() {
                 self.summary_set=0;
                 let opener = self.personal_record_opener.take();
+                let proof = self.personal_proof.clone();
+                self.notice = None;
                 self.switch(View::PersonalTemplates);
                 self.return_personal_record = opener;
+                self.personal_rows = None;
+                // The return owns its own bounded read, not the ordinary
+                // synchronous initial/manual Refresh path.
+                self.personal_rows_checked = true;
+                self.personal_return_catalog = Some(PersonalReturnCatalog::new(record, proof, self.epoch));
+                self.personal_return_drain = true;
             } else if self.personal_catalog_opener.is_none()
                 && self.editor_catalog_origin.as_ref().is_some_and(|origin|
                     origin.button == EditorCatalogButton::SavedLayouts)
@@ -12508,6 +12643,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         ui.ctx().request_repaint();
         return Some(0.0);
     }
+    if picker.view == View::PersonalTemplates && picker.personal_return_drain
+        && !picker.personal_return_input_ready(command_editor::raw_neutral(ui, pad_neutral).0,
+            ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard())
+    {
+        // Back is still handled by Picker::back, but old A/keyboard/contact
+        // releases cannot activate even when the new catalog arrives.
+        ready = false;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+    }
     let wants_personal_proof = matches!(picker.view, View::KeyBinding(..))
         || (picker.view == View::CachedCommunity && picker.remote_review.is_none() && picker.official_review.is_none());
     if first_view_frame && wants_personal_proof && picker.personal_proof.is_none() {
@@ -15170,28 +15316,63 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             View::PersonalTemplates => {
                 note(ui, f, &mut y, t!("Saving this snapshot does not change the game's current controller bindings."));
-                if matches!(picker.notice, Some(Notice::PersonalRenamed(id, revision))
-                    if picker.personal_record.as_ref().is_some_and(|r| r.id == id && r.revision == revision))
-                {
-                    note(ui, f, &mut y, t!("Saved"));
-                } else if matches!(picker.notice, Some(Notice::TemplateApplied)) {
-                    note(ui, f, &mut y, t!("Layout snapshot saved. The game's current controller bindings were not changed."));
-                } else if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
+                if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
                 }
                 // The cached proof is a shallow Arc for passive drawing only.
                 // Waiting for a bounded refresh never consumes return anchors.
                 let proof = personal_ready.then(||picker.personal_proof.clone()).flatten();
+                // A failed/expired new source must never reveal or restore
+                // the old catalog. The waiting turn is bounded independently.
+                if picker.personal_return_catalog.as_ref().is_some_and(|pending|
+                    pending.requested.elapsed() >= PERSONAL_RETURN_READ_LIMIT)
+                    && proof.is_none()
+                {
+                    picker.personal_return_catalog = None;
+                    picker.return_personal_record = None;
+                    picker.personal_rows = None;
+                    picker.personal_rows_checked = true;
+                    bp.focus.current = None;
+                    bp.preferred = None;
+                    let scroll = bp.scroller("page");
+                    y += scroll.pos;
+                    *scroll = Default::default();
+                }
                 if personal_checking {
                     note(ui,f,&mut y,t!("Checking layout"));
                 }else if let Some(proof) = proof {
+                    if let Some(pending) = picker.personal_return_catalog.as_mut() {
+                        match pending.poll(&proof, picker.epoch, ui.ctx()) {
+                            PersonalReturnPoll::Pending => {
+                                note(ui, f, &mut y, t!("Checking layout"));
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+                            }
+                            PersonalReturnPoll::Ready(rows) => {
+                                let exact = picker.finish_personal_return(&proof.scope, rows);
+                                if !exact {
+                                    picker.return_personal_record = None;
+                                    bp.focus.current = None;
+                                    bp.preferred = None;
+                                    let scroller = bp.scroller("page");
+                                    y += scroller.pos;
+                                    *scroller = Default::default();
+                                    if picker.personal_rows.is_some() {
+                                        restore_template_focus(bp, key(2));
+                                    }
+                                }
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
                     if !picker.personal_rows_checked {
                         picker.personal_rows_checked=true;
                         if picker.personal_rows.is_none(){
                             picker.personal_rows = templates::personal_templates(&proof.scope).ok();
                         }
                     }
-                    if picker.personal_rename.is_some() {
+                    if picker.personal_return_catalog.is_some() {
+                        // Pending frame has no stale cards or actionable rows.
+                    } else if picker.personal_rename.is_some() {
                         personal_save::draw_rename(&mut picker, &proof, bp, ui, f, &mut y, step, &rect, &key,
                             ready, input.as_ref(), wake);
                     } else if let Some(rows) = picker.personal_rows.as_ref() {
@@ -15200,17 +15381,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             Delete(PersonalTemplate), CancelConfirm, Refresh }
                         let mut action = None;
                         if let Some(record) = picker.personal_record.clone() {
-                            if !rows.contains(&record) {
-                                picker.personal_record = None;
-                                picker.personal_delete = false;
-                                picker.personal_confirm = false;
-                                picker.personal_review = None;
-                                picker.return_personal_detail = None;
-                                picker.personal_record_opener = None;
-                                picker.notice = Some(Notice::ControllerSaveFailed);
-                                picker.switch(View::PersonalTemplates);
-                            } else {
-                                note(ui, f, &mut y, &format!("{} · {} {}", personal_title(&record), t!("Version"), record.revision));
+                            if let Some((title, badge)) = personal_detail_labels(&proof.scope, rows, &record) {
+                                if matches!(picker.notice, Some(Notice::PersonalRenamed(id, revision))
+                                    if id == record.id && revision == record.revision)
+                                {
+                                    note(ui, f, &mut y, t!("Saved"));
+                                } else if matches!(picker.notice, Some(Notice::TemplateApplied)) {
+                                    note(ui, f, &mut y, t!("Layout snapshot saved. The game's current controller bindings were not changed."));
+                                }
+                                y = paint_personal_detail_labels(ui.painter(), pos2(left, y), width, s,
+                                    f.t.text_dim, &title, badge.as_deref());
                                 if picker.personal_delete {
                                     note(ui, f, &mut y, t!("Delete"));
                                     let row = rect(y);
@@ -15328,6 +15508,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         action = Some(Action::AskDelete);
                                     }
                                 }
+                            } else {
+                                picker.reject_personal_record();
                             }
                         } else {
                             let returned = picker.return_personal_record.take().filter(|anchor|
@@ -15403,8 +15585,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
                             }else{match action {
                                 Action::Select(record) => {
-                                    let exact = personal_record_current_with(&proof.scope, &record,
-                                        || templates::personal_templates(&proof.scope));
+                                    let current_rows = (record.scope == proof.scope)
+                                        .then(|| templates::personal_templates(&proof.scope).ok()).flatten()
+                                        .filter(|rows| personal_exact_index(&proof.scope, rows, &record).is_some());
+                                    let exact = current_rows.is_some();
                                     if personal_guard(input.as_ref(), wake, || (exact
                                         && personal_template_surface(bp,ui,f,scope)
                                         && proof.current(bp,f,picker.native_endpoint.as_ref())).then_some(())).is_none() {
@@ -15415,7 +15599,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                             scope: record.scope.clone(), id: record.id, revision: record.revision,
                                             scroll: bp.scroller("page").pos.max(0.0),
                                         });
+                                        picker.notice = None;
                                         picker.personal_record = Some(record);
+                                        picker.personal_rows = current_rows;
                                         picker.switch(View::PersonalTemplates);
                                     }
                                 }
@@ -15551,6 +15737,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                 } else {
                     picker.return_personal_record = None;
+                    picker.personal_return_catalog = None;
                     picker.return_personal_detail = None;
                     picker.personal_review = None;
                     note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved."));
@@ -16572,6 +16759,174 @@ mod tests {
         assert_eq!(catalog.scroll,240.0);
         assert_eq!(picker.choose_tab,1);
         assert!(picker.selection.preview.is_none());
+    }
+
+    #[test]
+    fn m35s_personal_detail_back_waits_for_exact_fresh_catalog_and_drops_old_anchor() {
+        let doc = LayoutDocument::parse(r#""controller_mappings" { "title" "Synthetic shared" "controller_type" "controller_xboxone" }"#).unwrap();
+        let visit = Visit { owner: model::account_to_steam_id(9), game: 2, opened: 3 };
+        let proof = PersonalProof {
+            visit, scope: PersonalScope { owner: visit.owner, app: visit.game, device: PersonalDevice {
+                id: "synthetic-layout".into(), backend: "SDL3".into(), vendor: 1, product: 2 } },
+            choice: BindingChoice::Auto, revision: 7, document: doc.clone(), endpoint: None,
+            live_scope: serde_json::json!({"device":{"id":"synthetic-layout"}}),
+            actor_login: 7, ui_login: 8, preferences: 2, root: PathBuf::new(),
+        };
+        let record = PersonalTemplate { id: 11, revision: 3, scope: proof.scope.clone(),
+            origin: proof.origin(), content: PersonalContent::Document(doc.write()) };
+        let mut other = record.clone(); other.id = 22;
+        let mut renamed = record.clone(); renamed.revision += 1;
+        renamed.content = PersonalContent::Document(
+            r#""controller_mappings" { "title" "Synthetic renamed" "controller_type" "controller_xboxone" }"#.into());
+        let mut same_revision_changed = record.clone();
+        same_revision_changed.content = renamed.content.clone();
+        let mut newer = record.clone(); newer.revision += 1;
+        let mut foreign = record.clone(); foreign.scope.app += 1;
+        let ctx = egui::Context::default();
+        let new_picker = || Picker {
+            view: View::PersonalTemplates, personal_record: Some(record.clone()),
+            personal_proof: Some(std::sync::Arc::new(proof.clone())),
+            personal_rows: Some(vec![record.clone(), other.clone()]), personal_rows_checked: true,
+            personal_record_opener: Some(PersonalRecordOpener {
+                scope: proof.scope.clone(), id: record.id, revision: record.revision, scroll: 153.0,
+            }), ..Picker::default()
+        };
+        let cases = [
+            (Some(vec![other.clone(),record.clone()]), true),
+            (Some(vec![renamed,other.clone()]), false),
+            (Some(vec![newer.clone(),other.clone()]), false),
+            (Some(vec![same_revision_changed,other.clone()]), false),
+            (Some(vec![other.clone()]), false),
+            (Some(vec![record.clone(),newer,other.clone()]), false),
+            (Some(vec![foreign,other.clone()]), false),
+            (None,false),
+        ];
+        for (rows, restore) in cases {
+            let mut picker = new_picker();
+            assert!(picker.back());
+            assert!(picker.personal_rows.is_none() && picker.personal_rows_checked);
+            assert!(picker.personal_record.is_none() && picker.personal_return_drain);
+            let epoch = picker.epoch;
+            let (send, receive) = mpsc::channel();
+            picker.personal_return_catalog.as_mut().unwrap().receiver = Some(receive);
+            // This exercises the production poll path, never a real catalog.
+            assert!(matches!(picker.personal_return_catalog.as_mut().unwrap().poll(&proof, epoch, &ctx),
+                PersonalReturnPoll::Pending));
+            assert!(picker.back()); // duplicate Back waits for this presentation
+            assert!(picker.return_personal_record.is_some() && picker.personal_rows.is_none());
+            assert!(picker.personal_return_drain);
+            assert!(!picker.personal_return_input_ready(true,true)); // even neutral cannot open old waiting rows
+            assert!(send.send(rows.clone()).is_ok());
+            let PersonalReturnPoll::Ready(result) = picker.personal_return_catalog.as_mut().unwrap().poll(&proof, epoch, &ctx)
+                else { panic!("synthetic reply should resolve") };
+            assert_eq!(picker.finish_personal_return(&proof.scope, result), restore);
+            assert!(picker.personal_return_catalog.is_none());
+            assert!(picker.personal_rows == rows);
+            assert_eq!(picker.return_personal_record.as_ref().map(|a| a.scroll), restore.then_some(153.0));
+            assert!(picker.personal_return_drain && picker.selection.preview.is_none());
+            assert!(!picker.personal_return_input_ready(false,true));
+            assert!(!picker.personal_return_input_ready(true,false));
+            assert!(!picker.personal_return_input_ready(true,true)); // retire release on real neutral frame
+            assert!(picker.personal_return_input_ready(false,true));
+            assert!(picker.selection.preview.is_none());
+        }
+        let mut picker = new_picker();
+        assert!(picker.back());
+        let epoch = picker.epoch;
+        let (send, receive) = mpsc::channel();
+        send.send(Some(vec![record.clone()])).unwrap();
+        picker.personal_return_catalog.as_mut().unwrap().receiver = Some(receive);
+        let mut stale = proof.clone(); stale.preferences += 1;
+        assert!(matches!(picker.personal_return_catalog.as_mut().unwrap().poll(&stale, epoch, &ctx),
+            PersonalReturnPoll::Ready(None)));
+        assert!(!picker.finish_personal_return(&stale.scope, None));
+        assert!(picker.personal_rows.is_none() && picker.return_personal_record.is_none());
+        let mut picker = new_picker();
+        assert!(picker.back());
+        let epoch = picker.epoch;
+        let pending = picker.personal_return_catalog.as_mut().unwrap();
+        pending.requested = std::time::Instant::now() - PERSONAL_RETURN_READ_LIMIT;
+        let (send, receive) = mpsc::channel();
+        send.send(Some(vec![record.clone()])).unwrap();
+        pending.receiver = Some(receive);
+        assert!(matches!(pending.poll(&proof, epoch, &ctx), PersonalReturnPoll::Ready(None)));
+        assert!(!picker.finish_personal_return(&proof.scope, None));
+        assert!(picker.personal_rows.is_none() && picker.return_personal_record.is_none());
+    }
+
+    #[test]
+    fn m35s_personal_detail_uses_exact_current_collision_labels_on_native_narrow_frames() {
+        let scope = PersonalScope { owner: model::account_to_steam_id(9), app: 42,
+            device: PersonalDevice { id: "synthetic-collision".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let tpl = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let zh = i18n::tr_for_language(i18n::Lang::SimplifiedChinese, tpl.name_en());
+        let source = LayoutDocument::parse(r#""controller_mappings" { "title" "Synthetic base" "controller_type" "controller_xboxone" }"#).unwrap();
+        let origin = PersonalOrigin { choice: BindingChoice::Auto, revision: 7, document: source.write() };
+        let preview = PersonalTemplate { id: 80001, revision: 3, scope: scope.clone(), origin: origin.clone(),
+            content: PersonalContent::Preview(GameControllerLayout::for_app(scope.app, tpl)) };
+        let old = PersonalTemplate { id: 80002, revision: 3, scope: scope.clone(), origin,
+            content: PersonalContent::Document(source.write()) };
+        let mut saved = old.clone(); saved.revision += 1;
+        saved.content = PersonalContent::Document(
+            format!(r#""controller_mappings" {{ "title" "{zh}" "controller_type" "controller_xboxone" }}"#));
+        let mut second = saved.clone(); second.id = 80003;
+        let ctx = egui::Context::default();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+                let rows = vec![preview.clone(), saved.clone(), second.clone()];
+                assert!(personal_detail_labels(&scope, &rows, &old).is_none());
+                assert!(personal_detail_labels(&scope, &[preview.clone()], &saved).is_none());
+                assert!(personal_detail_labels(&scope, &[saved.clone(),old.clone()], &saved).is_none());
+                let (caption, badge) = personal_detail_labels(&scope, &rows, &saved).unwrap();
+                let badge = badge.unwrap();
+                assert_eq!(caption, zh);
+                assert!(badge.contains(t!("Controller Layout")) && badge.ends_with("#2"));
+                let (_, second_badge) = personal_detail_labels(&scope, &rows, &second).unwrap();
+                assert!(second_badge.unwrap().ends_with("#3"));
+                let (preview_caption, preview_badge) = personal_detail_labels(&scope, &rows, &preview).unwrap();
+                if lang == i18n::Lang::SimplifiedChinese {
+                    assert_eq!(preview_caption, zh);
+                    let preview_badge=preview_badge.unwrap();
+                    assert!(preview_badge.contains(t!("Preview")) && preview_badge.ends_with("#1"));
+                    assert_ne!(preview_badge, badge);
+                } else {
+                    assert!(preview_caption.contains(tpl.name_en()));
+                    assert!(preview_badge.is_none());
+                }
+                assert!(!badge.contains("80002") && !badge.contains("synthetic-collision"));
+                let mut long_saved = saved.clone();
+                let long_title = format!("{zh} {}", "LongSyntheticName".repeat(4));
+                long_saved.content = PersonalContent::Document(
+                    format!(r#""controller_mappings" {{ "title" "{long_title}" "controller_type" "controller_xboxone" }}"#));
+                let mut long_other = long_saved.clone(); long_other.id = 80004;
+                let long_rows = vec![long_saved.clone(),long_other];
+                let (long_caption,long_badge) = personal_detail_labels(&scope,&long_rows,&long_saved).unwrap();
+                let long_badge=long_badge.unwrap();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+                for preference in [ViewScalePreference::Manual(1.0), ViewScalePreference::Manual(1.5), ViewScalePreference::Auto { restore: 1.0 }] {
+                    let frame = crate::bigpicture::picture_scale(screen, 1.0, 1.0, Some(215.0), preference.effective_multiplier(), false);
+                    let scale = controller_scale_for_preference(screen, screen, frame, 1.0, true, Some(preference));
+                    let area = Rect::from_min_size(pos2(12.0, 12.0), vec2(175.0, 900.0));
+                    for (caption,badge) in [(&caption,&badge),(&long_caption,&long_badge)] {
+                        // Paint the same production summary for independently
+                        // localized exact records across real successive frames.
+                        let mut bottom = 0.0;
+                        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            bottom = paint_personal_detail_labels(ui.painter(), area.min, area.width(), scale,
+                                egui::Color32::WHITE, caption, Some(badge));
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        assert!(bottom > area.top() && bottom <= area.bottom());
+                        for label in [caption, badge] {
+                            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                                if text.galley.job.text == *label && area.expand(1.0).contains_rect(text.visual_bounding_rect()))),
+                                "{lang:?} {scale} {label}");
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
