@@ -102,6 +102,97 @@ fn plan_window(policy: &ThrottlePolicy) -> Option<(u16, u16)> {
         .then(|| (w.start.minutes_since_midnight(), w.end.minutes_since_midnight()))
 }
 
+/// A precommit refusal may reserve just the next actual window. Neither a
+/// restored clock, preference edit, later day nor a second refusal can mint
+/// a new reservation for an already-spent reconnect attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldReopening {
+    revision: u64,
+    refused_at: i64,
+    opening: deferred_time::Opening,
+    closing: deferred_time::Opening,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldReopeningPhase { Waiting, Open, Expired }
+
+impl HeldReopening {
+    pub(crate) fn next(policy: &ThrottlePolicy, revision: u64, now: i64,
+        offset_at: impl Fn(i64) -> Option<i32>) -> Option<Self> {
+        let window = plan_window(policy)?;
+        let opening = deferred_time::Opening::next(now, window, &offset_at)?;
+        let closing = deferred_time::Opening::next(opening.unix, (window.1, window.0), &offset_at)?;
+        Some(Self { revision, refused_at: now, opening, closing })
+    }
+
+    pub(crate) fn phase(self, policy: &ThrottlePolicy, revision: u64, now: i64,
+        offset_at: impl Fn(i64) -> Option<i32>) -> HeldReopeningPhase {
+        use HeldReopeningPhase::*;
+        let Some(window) = plan_window(policy).filter(|_| revision == self.revision) else { return Expired };
+        if now < self.refused_at || now >= self.closing.unix { return Expired; }
+        if now < self.opening.unix && self.opening.current(now, window, &offset_at) { return Waiting; }
+        // Re-derive as a comparison only, never extend the original interval.
+        // This also covers an offset transition during the original closed or
+        // open interval, where Opening::current alone intentionally expires
+        // a deferred discovery booking at the changed offset.
+        if deferred_time::Opening::next(self.refused_at, window, &offset_at) != Some(self.opening)
+            || deferred_time::Opening::next(self.opening.unix, (window.1, window.0), &offset_at) != Some(self.closing) {
+            return Expired;
+        }
+        let Some(offset) = offset_at(now).filter(|o| (-86_400..86_400).contains(o)) else { return Expired };
+        let Some(seconds) = now.checked_add(i64::from(offset)).map(|s| s.rem_euclid(86_400)) else { return Expired };
+        let clock = LocalClockTime::new((seconds / 3600) as u8, ((seconds / 60) % 60) as u8);
+        match (now < self.opening.unix, allows(policy, || Some(clock))) {
+            (true, false) => Waiting,
+            (false, true) => Open,
+            _ => Expired,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn current_phase(self) -> HeldReopeningPhase {
+        let (policy, revision) = super::automatic_plan_policy();
+        refresh_local_zone().and_then(|()| unix_now())
+            .map_or(HeldReopeningPhase::Expired, |now| self.phase(&policy, revision, now, offset_at))
+    }
+}
+
+// A single civil-time witness is used for both the admission decision and
+// the reservation. Callers keep the existing policy read lock through write.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn reconnect_admission_at<T>(
+    policy: &ThrottlePolicy, revision: u64, reopening: Option<HeldReopening>,
+    now: Option<i64>, offset_at: impl Fn(i64) -> Option<i32>, write: impl FnOnce() -> T,
+) -> Result<T, crate::HeldReconnectOutcome> {
+    use crate::HeldReconnectOutcome as Outcome;
+    if !policy.auto_updates_enabled { return Err(Outcome::Settled); }
+    if let Some(reopening) = reopening {
+        return if now.is_some_and(|now| reopening.phase(policy, revision, now, &offset_at) == HeldReopeningPhase::Open) {
+            Ok(write())
+        } else { Err(Outcome::Settled) };
+    }
+    if policy.allowed_window.is_none() { return Ok(write()); }
+    let clock = now.and_then(|unix| {
+        let offset = offset_at(unix)?;
+        if !(-86_400..86_400).contains(&offset) { return None; }
+        let seconds = unix.checked_add(i64::from(offset))?.rem_euclid(86_400);
+        Some(LocalClockTime::new((seconds / 3600) as u8, ((seconds / 60) % 60) as u8))
+    });
+    if allows(policy, || clock) { return Ok(write()); }
+    // An unreadable/invalid clock is not proof of an actual closed interval.
+    if clock.is_none() { return Err(Outcome::Settled); }
+    let reopening = now.and_then(|now| HeldReopening::next(policy, revision, now, &offset_at));
+    Err(reopening.map_or(Outcome::Settled, Outcome::WindowNotCommitted))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn reconnect_admission<T>(policy: &ThrottlePolicy, revision: u64,
+    reopening: Option<HeldReopening>, write: impl FnOnce() -> T,
+) -> Result<T, crate::HeldReconnectOutcome> {
+    let now = if policy.allowed_window.is_some() { refresh_local_zone().and_then(|()| unix_now()) } else { None };
+    reconnect_admission_at(policy, revision, reopening, now, offset_at, write)
+}
+
 struct Booking {
     opening: deferred_time::Opening,
     revision: u64,
@@ -432,6 +523,44 @@ mod tests {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
         }
+    }
+
+    #[test]
+    fn m31t_reconnect_reopening_is_half_open_revision_bound_and_dst_aware() {
+        use crate::HeldReconnectOutcome::{Settled, WindowNotCommitted};
+        use HeldReopeningPhase::*;
+        const H: i64 = 3600;
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let writes = Cell::new(0);
+        let write = || writes.set(writes.get() + 1);
+        assert!(reconnect_admission_at(&policy, 11, None, Some(30 * H - 1), |_| Some(0), write).is_ok());
+        let Err(WindowNotCommitted(next)) = reconnect_admission_at(&policy, 11, None, Some(30 * H), |_| Some(0), write) else { panic!() };
+        assert_eq!(writes.get(), 1);
+        assert_eq!(next.phase(&policy, 11, 46 * H - 1, |_| Some(0)), Waiting);
+        assert_eq!(next.phase(&policy, 11, 46 * H, |_| Some(0)), Open);
+        assert_eq!(next.phase(&policy, 11, 48 * H, |_| Some(0)), Open);
+        assert_eq!(next.phase(&policy, 11, 54 * H, |_| Some(0)), Expired);
+        assert!(matches!(reconnect_admission_at(&policy, 11, Some(next), Some(70 * H), |_| Some(0), write), Err(Settled)));
+        assert!(matches!(reconnect_admission_at(&policy, 12, Some(next), Some(46 * H), |_| Some(0), write), Err(Settled)));
+        assert!(matches!(reconnect_admission_at(&policy, 11, None, None, |_| Some(0), write), Err(Settled)));
+        let disabled = ThrottlePolicy { auto_updates_enabled: false, ..policy };
+        assert!(matches!(reconnect_admission_at(&disabled, 11, None, Some(30 * H), |_| Some(0), write), Err(Settled)));
+        assert_eq!(writes.get(), 1);
+        assert!(reconnect_admission_at(&policy, 11, Some(next), Some(46 * H), |_| Some(0), write).is_ok());
+        assert_eq!(writes.get(), 2);
+        // Fall back at the local opening: use the first real eligible instant.
+        let fold = |unix| Some(if unix < 46 * H - 1800 { 3600 } else { 0 });
+        let next = HeldReopening::next(&policy, 11, 30 * H, fold).unwrap();
+        assert_eq!(next.phase(&policy, 11, 45 * H, fold), Open);
+        assert_eq!(next.phase(&policy, 11, 45 * H + 1800, fold), Expired);
+        // A known forward jump in the CLOSED period does not abandon the
+        // original real opening, nor a known jump during the admitted period.
+        let spring = |unix| Some(if unix < 36 * H { 0 } else { 3600 });
+        let shifted = HeldReopening::next(&policy, 11, 30 * H, spring).unwrap();
+        assert_eq!(shifted.phase(&policy, 11, 40 * H, spring), Waiting);
+        assert_eq!(shifted.phase(&policy, 11, 45 * H, spring), Open);
+        assert_eq!(shifted.phase(&policy, 11, 53 * H, spring), Expired);
+        assert_eq!(shifted.phase(&policy, 11, 45 * H, |_| Some(0)), Expired);
     }
 
     #[test]

@@ -1136,6 +1136,34 @@ impl Queue {
             impl FnOnce(&Target, AppId) -> Result<(), StorageError>,
         ),
     ) -> bool {
+        self.resolve_with_admission(key, visit, action, ready, queue, (review, check),
+            super::odin::allows_network_recovery)
+    }
+
+    // Production session passes its own exact gate so the third (pre-volume)
+    // check can return a correlated closed-window outcome. Other callers
+    // preserve the original policy and storage checks.
+    pub(crate) fn resolve_for_session(
+        &mut self, key: u64, visit: u64, action: Action, ready: bool,
+        queue: &mut VecDeque<InstallRequest>, allow_network: impl FnOnce() -> bool,
+    ) -> bool {
+        self.resolve_with_admission(key, visit, action, ready, queue,
+            (Target::review, Target::check), allow_network)
+    }
+
+    fn resolve_with_admission(
+        &mut self,
+        key: u64,
+        visit: u64,
+        action: Action,
+        ready: bool,
+        queue: &mut VecDeque<InstallRequest>,
+        (review, check): (
+            impl FnOnce(&InstallRequest) -> Result<Target, StorageError>,
+            impl FnOnce(&Target, AppId) -> Result<(), StorageError>,
+        ),
+        allow_network: impl FnOnce() -> bool,
+    ) -> bool {
         if self.visit() != visit { return false; }
         if let Some(skip) = self.dismissed.values_mut().find(|s| s.ticket == key) {
             let id = skip.app_id;
@@ -1159,11 +1187,12 @@ impl Queue {
         if action == Action::Confirm && let Some(i) = self.rows.iter().position(|r| r.reconnect_ticket() == Some(key)) {
             let req = &self.rows[i].request;
             let id = req.app_id;
-            if !ready || !self.catalog_ready || !super::odin::allows_network_recovery() || self.unreadable || self.damaged || self.unsaved
+            if !ready || !self.catalog_ready || self.unreadable || self.damaged || self.unsaved
                 || self.rows.iter().filter(|r| r.request.app_id == id).count() != 1
                 || self.worker.is_some() || !queue.is_empty() || !self.allowed(req, frozen(req), false, self.catalog_ready) {
                 return false;
             }
+            if !allow_network() { return false; }
             if let Err(reason) = Target::check_reconnect(req) {
                 let row = &mut self.rows[i];
                 row.reason = Reason::Storage(reason.to_string());

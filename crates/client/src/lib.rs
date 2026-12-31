@@ -171,6 +171,277 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+// A fresh Online event after an observed loss for the SAME account is the
+// authority for a bounded sweep. Ordinary startup, ticks and error strings
+// never grant it. Only tickets from the observed batch can be consumed.
+#[derive(Default)]
+pub struct ReconnectSweep {
+    last: Option<(u64, crate::Link)>,
+    offline: Option<u64>,
+    online: Option<u64>,
+    generation: Option<u64>,
+    in_flight: Option<(model::AppId, u64)>,
+    pending: std::collections::VecDeque<u64>,
+    issued: std::collections::BTreeSet<u64>,
+    // Both sets are subsets of the already bounded, issued reconnect batch.
+    // An ordinary HeldDownloads snapshot never settles an issue.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    awaiting: std::collections::BTreeMap<u64, HeldReconnectAttempt>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    deferred: std::collections::BTreeMap<u64, HeldReconnectAttempt>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    last_check: Option<std::time::Instant>,
+}
+
+impl ReconnectSweep {
+    pub fn link(&mut self, owner: u64, link: crate::Link, worker: Option<(model::AppId, u64)>,
+        generation: Option<u64>, snapshot: impl IntoIterator<Item = u64>) {
+        use crate::Link;
+        let previous = self.last.filter(|(id, _)| *id == owner).map(|(_, link)| link);
+        match (previous, link) {
+            (Some(Link::Online), Link::Reconnecting { .. }) if owner != 0 => {
+                *self = Self { offline: Some(owner), in_flight: worker, ..Self::default() };
+            }
+            (Some(Link::Reconnecting { .. }), Link::Online)
+                if owner != 0 && self.offline == Some(owner) && generation.is_some() => {
+                self.offline = None;
+                self.online = Some(owner);
+                self.generation = generation;
+                for key in snapshot { self.remember(key); }
+            }
+            (Some(Link::Reconnecting { .. }), Link::Reconnecting { .. })
+            | (Some(Link::Online), Link::Online) if owner != 0 => {}
+            _ => *self = Self::default(),
+        }
+        self.last = (owner != 0).then_some((owner, link));
+    }
+
+    pub fn late(&mut self, worker: Option<(model::AppId, u64)>,
+        lookup: impl FnOnce((model::AppId, u64)) -> Option<u64>) {
+        if let Some(original) = self.in_flight {
+            if let Some(key) = lookup(original) {
+                self.remember(key);
+                self.in_flight = None;
+            } else if worker != Some(original) {
+                self.in_flight = None;
+            }
+        }
+    }
+
+    fn remember(&mut self, ticket: u64) {
+        if !self.issued.contains(&ticket) && !self.pending.contains(&ticket) { self.pending.push_back(ticket); }
+    }
+
+    pub fn logged_in(&mut self, owner:u64, generation:Option<u64>) {
+        if owner==0 || self.last!=Some((owner,crate::Link::Online)) || self.online!=Some(owner)
+            || self.generation.is_none() || self.generation!=generation { *self=Self::default(); }
+    }
+
+    fn next_ticket(&mut self, admitted:impl Fn(u64)->bool)->Option<u64> {
+        while let Some(ticket)=self.pending.pop_front() {
+            if admitted(ticket)&&self.issued.insert(ticket){return Some(ticket);}
+        }
+        None
+    }
+}
+
+
+
+/// A sweep issues only a capability already present in its observed offline/online
+/// batch. Its retry additionally carries the actor's next real half-open interval.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldReconnectAttempt {
+    owner: SteamId,
+    login: u64,
+    generation: u64,
+    visit: u64,
+    ticket: u64,
+    reopening: Option<download::HeldReopening>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldReconnectOutcome {
+    /// Includes successful commits and non-window failures. Neither can retry.
+    Settled,
+    WindowNotCommitted(download::HeldReopening),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReconnectSweep {
+    pub fn last_owner(&self) -> Option<SteamId> { self.last.map(|(id, _)| id) }
+
+    pub fn active(&self) -> Option<(SteamId, u64)> { Some((self.online?, self.generation?)) }
+
+    pub fn may_poll(&mut self, now: std::time::Instant) -> bool {
+        if self.pending.is_empty() && self.deferred.is_empty() {
+            if self.in_flight.is_none() && self.awaiting.is_empty() {
+                self.online = None;
+                self.generation = None;
+            }
+            return false;
+        }
+        if self.last_check.is_some_and(|t| now.saturating_duration_since(t).as_secs() < 5) { return false; }
+        self.last_check = Some(now);
+        true
+    }
+
+    pub fn prune_issues(&mut self, owner: SteamId, login: u64, visit: u64, valid: impl Fn(u64) -> bool) {
+        let batch = self.active();
+        let current = |a: &HeldReconnectAttempt| batch == Some((a.owner, a.generation))
+            && (a.owner, a.login, a.visit) == (owner, login, visit) && valid(a.ticket);
+        self.awaiting.retain(|_, a| current(a));
+        self.deferred.retain(|_, a| current(a));
+    }
+
+    pub fn receive(&mut self, issue: HeldReconnectAttempt, result: HeldReconnectOutcome) {
+        if self.active() != Some((issue.owner, issue.generation))
+            || self.awaiting.get(&issue.ticket) != Some(&issue) { return; }
+        self.awaiting.remove(&issue.ticket);
+        if let (None, HeldReconnectOutcome::WindowNotCommitted(window)) = (issue.reopening, result) {
+            self.deferred.insert(issue.ticket, HeldReconnectAttempt { reopening: Some(window), ..issue });
+        }
+    }
+
+    pub fn issue(&mut self, owner: SteamId, login: u64, visit: u64, valid: impl Fn(u64) -> bool,
+        phase: impl Fn(download::HeldReopening) -> download::HeldReopeningPhase) -> Option<HeldReconnectAttempt> {
+        let (batch_owner, generation) = self.active()?;
+        if batch_owner != owner || owner == 0 || login == 0 { return None; }
+        self.prune_issues(owner, login, visit, &valid);
+        let mut replay = None;
+        self.deferred.retain(|_, a| match a.reopening.map(&phase) {
+            Some(download::HeldReopeningPhase::Waiting) => true,
+            Some(download::HeldReopeningPhase::Open) if replay.is_none() => { replay = Some(*a); false }
+            Some(download::HeldReopeningPhase::Open) => true,
+            _ => false,
+        });
+        let issue = replay.or_else(|| self.next_ticket(valid).map(|ticket|
+            HeldReconnectAttempt { owner, login, generation, visit, ticket, reopening: None }))?;
+        self.awaiting.insert(issue.ticket, issue);
+        Some(issue)
+    }
+}
+
+#[cfg(test)]
+mod reconnect_sweep_origin_tests {
+    use super::*;
+    #[test]
+    fn wave33_network_sweep_requires_an_observed_same_account_edge_and_deduplicates() {
+        let mut sweep = ReconnectSweep::default();
+        use crate::Link;
+        let loss = Link::Reconnecting { attempt: 1, retry_in: 2 };
+        sweep.link(9, Link::Online, None, None, []);
+        assert_eq!(sweep.online, None); // Ordinary startup must not resume held content.
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, loss, None, None, []); // Keep the original worker.
+        sweep.link(8, Link::Online, None, Some(51), [13]);
+        assert_eq!(sweep.online, None);
+        sweep.link(9, Link::Online, None, None, []);
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, Link::Online, None, Some(52), [7, 7]);
+        sweep.link(9, Link::Online, None, Some(52), [99]); // No second snapshot.
+        assert_eq!(sweep.generation, Some(52));
+        assert_eq!(sweep.in_flight, Some((17, 31)));
+        sweep.remember(7); sweep.remember(9); sweep.remember(7);
+        assert_eq!(sweep.pending.into_iter().collect::<Vec<_>>(), vec![7, 9]);
+    }
+
+    #[test]
+    fn w53_reconnect_login_retains_exact_generation_and_ticket_once() {
+        use crate::Link;
+        let loss=Link::Reconnecting{attempt:1,retry_in:2};
+        let mut sweep=ReconnectSweep::default();
+        sweep.link(9,Link::Online,None,None,[]);
+        sweep.link(9,loss,None,None,[]);
+        sweep.link(9,Link::Online,None,Some(71),[5,5,6]);
+        sweep.logged_in(9,Some(71));
+        assert_eq!(sweep.next_ticket(|_|true),Some(5));
+        sweep.remember(5);
+        assert_eq!(sweep.next_ticket(|_|true),Some(6));
+        assert_eq!(sweep.next_ticket(|_|true),None);
+        sweep.logged_in(9,Some(72));
+        assert!(sweep.generation.is_none());
+        sweep.link(9,Link::Online,None,None,[]);
+        sweep.link(9,loss,None,None,[]);
+        sweep.link(9,Link::Online,None,Some(73),[7]);
+        sweep.logged_in(8,Some(73));
+        assert!(sweep.pending.is_empty());
+    }
+
+    #[test]
+    fn m31t_sweep_accepts_only_its_exact_uncommitted_attempt_and_next_interval() {
+        use crate::download::{ScheduleWindow, ThrottlePolicy, schedule};
+        use HeldReconnectOutcome::{Settled, WindowNotCommitted};
+        const H: i64 = 3600;
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let Err(refused @ WindowNotCommitted(_)) = schedule::reconnect_admission_at(
+            &policy, 1, None, Some(30 * H), |_| Some(0), || panic!("closed commit")) else { panic!("missing receipt"); };
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(41, Link::Online, None, None, []);
+        sweep.link(41, Link::Reconnecting { attempt: 1, retry_in: 2 }, None, None, []);
+        sweep.link(41, Link::Online, None, Some(15), [17]);
+        let first = sweep.issue(41, 7, 2, |_| true, |_| panic!()).unwrap();
+        for stale in [
+            HeldReconnectAttempt { owner: 42, ..first },
+            HeldReconnectAttempt { login: 8, ..first },
+            HeldReconnectAttempt { generation: 16, ..first },
+            HeldReconnectAttempt { visit: 3, ..first },
+            HeldReconnectAttempt { ticket: 18, ..first },
+        ] { sweep.receive(stale, refused); }
+        assert!(sweep.issue(41, 7, 2, |_| true, |_| panic!("stale receipt armed")).is_none());
+        sweep.receive(first, refused);
+        sweep.receive(first, refused);
+        assert!(sweep.issue(41, 7, 2, |_| true, |w| w.phase(&policy, 1, 46*H - 1, |_| Some(0))).is_none());
+        let retry = sweep.issue(41, 7, 2, |_| true, |w| w.phase(&policy, 1, 46*H, |_| Some(0))).unwrap();
+        assert_ne!(retry, first);
+        sweep.receive(first, refused);
+        sweep.receive(retry, Settled);
+        sweep.receive(first, refused);
+        assert!(sweep.issue(41, 7, 2, |_| true, |_| panic!("spent receipt armed")).is_none());
+
+        for expired in [false, true] {
+            let mut sweep = ReconnectSweep::default();
+            sweep.link(41, Link::Online, None, None, []);
+            sweep.link(41, Link::Reconnecting { attempt: 2, retry_in: 2 }, None, None, []);
+            sweep.link(41, Link::Online, None, Some(19), [20]);
+            let first = sweep.issue(41, 7, 2, |_| true, |_| panic!()).unwrap();
+            sweep.receive(first, refused);
+            if expired {
+                assert!(sweep.issue(41, 7, 2, |_| true, |w| w.phase(&policy, 1, 70*H, |_| Some(0))).is_none());
+            } else {
+                let retry = sweep.issue(41, 7, 2, |_| true, |w| w.phase(&policy, 1, 46*H, |_| Some(0))).unwrap();
+                sweep.receive(retry, refused); // no second reservation, ever
+            }
+            assert!(sweep.issue(41, 7, 2, |_| true, |_| panic!("expired or second refusal armed")).is_none());
+        }
+    }
+
+    #[test]
+    fn wave44_manual_offline_clears_batch_and_late_worker_admission_is_once_only() {
+        use crate::Link;
+        let loss = Link::Reconnecting { attempt: 1, retry_in: 2 };
+        let mut sweep = ReconnectSweep::default();
+        sweep.link(9, Link::Online, None, None, []);
+        sweep.link(9, loss, Some((17, 31)), None, []);
+        sweep.link(9, Link::Offline, None, None, []);
+        sweep.link(9, loss, None, None, []);
+        sweep.link(9, Link::Online, None, Some(71), [5]);
+        assert!(sweep.pending.is_empty() && sweep.generation.is_none());
+        sweep.link(9, loss, Some((17, 32)), None, []);
+        sweep.link(9, Link::Online, None, Some(72), [5]);
+        sweep.late(Some((17, 32)), |_| None);
+        sweep.late(None, |original| (original == (17, 32)).then_some(6));
+        sweep.late(None, |_| panic!("a late capability is admitted once"));
+        assert_eq!(sweep.pending.iter().copied().collect::<Vec<_>>(), [5, 6]);
+        sweep.link(9, loss, Some((17, 33)), None, []);
+        sweep.link(9, Link::Online, None, Some(73), []);
+        sweep.late(Some((17, 34)), |original| (original == (17, 34)).then_some(9));
+        assert!(sweep.pending.is_empty() && sweep.in_flight.is_none());
+    }
+
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChatRecipient {
     Friend(SteamId),
@@ -1888,6 +2159,8 @@ pub enum Command {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldDownload { ticket: u64, visit: u64, action: download::held::Action },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ReconnectHeldDownload(HeldReconnectAttempt),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     RetryQueueSave,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     GameDownloadPause { job: u64, game: AppId, playing: bool },
@@ -2431,6 +2704,8 @@ impl std::fmt::Debug for Command {
             Command::CancelFrozenDlc { app_id, ticket, .. } => f.debug_tuple("CancelFrozenDlc").field(app_id).field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::AutoInstall(req, _) => f.debug_tuple("AutoInstall").field(&req.app_id).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::ReconnectHeldDownload(issue) => f.debug_tuple("ReconnectHeldDownload").field(&issue.ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::HeldDownload { ticket, action, .. } => f.debug_tuple("HeldDownload").field(ticket).field(action).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3359,6 +3634,8 @@ pub enum Event {
     DownloadQueue(Vec<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldDownloads { owner: SteamId, state: download::held::Queue },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    HeldReconnectResult { issue: HeldReconnectAttempt, result: HeldReconnectOutcome },
     DownloadFinished { app_id: AppId, result: Result<String, DownloadFinishError> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopMutationResult { ticket: WorkshopMutationTicket, result: Result<(), String> },
