@@ -2432,6 +2432,9 @@ fn w53_compat_clipped_touch_reveals_before_selecting_exact_build() {
         assert_eq!(bp.focus.current,Some(source));
     }
 }
+// Only Linux exposes the Compatibility catalogue; the shared reflow and
+// non-Linux stale-origin tests still exercise the other platform paths.
+#[cfg(target_os = "linux")]
 #[test]
 fn w52_compatibility_native_tool_list_contains_only_presented_catalogue_rows_and_returns_exact_source() {
     use crate::bigpicture::Press;
