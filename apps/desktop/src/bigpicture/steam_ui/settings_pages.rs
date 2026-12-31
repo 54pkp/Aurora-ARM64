@@ -9930,6 +9930,55 @@ mod row_renderer {
                             continue;
                         }
 
+                        if steam_skin && steam_launcher && section == KEYBOARD && key == quick_chat::SWAP_KEY {
+                            // Keep the same logical row even without a readback, but never
+                            // register a live pointer target or confirm a stale action.
+                            let pad = steam_skin_settings::settings_field_inset(width, row_scale);
+                            let inset = pad + 32.0 * row_scale;
+                            let label_room = (width - inset - pad - 8.0 * row_scale).max(1.0);
+                            let title = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room,
+                                settings_text_rows(steam_skin, 2));
+                            let r = column.next(&mut y, field_height(title.size().y, 0.0, false), row_gap);
+                            let clip = row_clip.intersect(q.clip_rect());
+                            let source = quick_chat::swap_read_scope(bp, f, child.ctx()).filter(|_| !skin_overlay
+                                && body_input.active && child.is_enabled() && child.is_visible() && clip.contains_rect(r));
+                            let id = Id::unique(("bp-set-row", section, key.as_str()));
+                            let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                            let index = rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            let hit = body_input.focus_item(&mut bp.focus, &child, id, r,
+                                if source.is_some() { clip } else { Rect::NOTHING });
+                            if hit.focused {
+                                bp.settings.last_row_index = Some(index);
+                                reveal = Some(bounds);
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
+                            let ink = if source.is_none() { steam_skin_settings::COLOR_SETTING_SECONDARY }
+                                else if hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
+                            let visible = r.intersect(clip);
+                            if visible.is_positive() {
+                                q.with_clip_rect(visible).add(egui::Shape::galley_with_override_text_color(
+                                    pos2(r.left() + inset, r.center().y - title.size().y * 0.5), title, ink));
+                                crate::shell::protect_visible_form_field(child.ctx(), Some(visible), None);
+                                if source.is_some() {
+                                    paint::qa_record_control(&q, visible, &label);
+                                    if hit.focused { crate::shell::protect_visible_settings_target(child.ctx(), visible); }
+                                }
+                                let inert = source.is_none().then(|| child.interact(visible, id, egui::Sense::hover()));
+                                if let Some(response) = hit.response.as_ref().or(inert.as_ref()) {
+                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, source.is_some(), &label));
+                                }
+                            }
+                            // The Settings presentation lease requires a full, neutral paint
+                            // of this exact scope before accepting Enter/A or a new contact.
+                            let activation = body_input.activate_hotkey_card(&child, id, &hit, r, r, clip, source);
+                            if source.is_some() && activation != Activation::None {
+                                route_settings_action(&mut picked, f.actions, true, None, act);
+                                body_input.confirm(child.ctx(), activation);
+                            }
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==KEYBOARD && quick_chat::is_field_key(&key) {
                             let h=quick_chat_host::row_height(control_scale,field_label_font.size);
                             let r=column.next(&mut y,h,row_gap);
