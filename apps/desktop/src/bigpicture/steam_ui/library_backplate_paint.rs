@@ -1403,7 +1403,6 @@ impl RecentBadgeState {
 
 /// Explicit Deck metadata for the live Library, independent of SteamOS proof.
 /// Kept out of RecentBadgeState, also used by the standalone headless painter.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryDeckMark {
     Verified,
