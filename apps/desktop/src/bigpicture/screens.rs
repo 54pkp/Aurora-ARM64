@@ -17418,6 +17418,124 @@ mod m30zp_screens_anchor_tests {
         });
     }
 
+    #[test]
+    fn w53_offline_queue_move_to_top_uses_current_link_and_retires_old_contacts() {
+        isolated("w53_offline_queue_move_to_top_uses_current_link_and_retires_old_contacts", |ctx, app, commands| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            login(&mut app.state, OWNER, 9);
+            let (first, later) = (21u32, 31u32);
+            let queue = [first, later];
+            app.state.apply(&client::Event::DownloadQueue(queue.to_vec()));
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || for scale in [1.0, 1.42, 1.5] {
+                    for width in [800.0, 1353.5] {
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+                        let view = Rect::from_min_max(pos2(0.0, 64.0), pos2(width, 680.0));
+                        let row_key = Id::unique(("bp-re5-dl-queue", OWNER, later));
+                        let layout = re5_download_row_layout(24.0, width - 48.0, 220.0, scale);
+                        let pos = layout.action.center();
+                        let down = |pressed| egui::Event::PointerButton {
+                            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE
+                        };
+                        let mut bp = BigPicture::default();
+                        bp.active = true;
+                        bp.switch_tab(Tab::Downloads, 0.0, true);
+                        bp.focus.current = Some(row_key);
+                        let mut row_frame = |bp: &mut BigPicture, link: client::Link,
+                                             manual: bool, focused: bool, press: bool,
+                                             events: Vec<egui::Event>| {
+                            // A synthetic current observed link, same already-published
+                            // queue, same owner and visit; no network or worker command.
+                            if app.state.link != link {
+                                app.state.apply(&client::Event::Link(link));
+                            }
+                            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+                            let mut result = None;
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                                time: Some(now), focused, events, ..Default::default() }, |ui| {
+                                ui.set_clip_rect(view);
+                                bp.focus.begin(ui, None, press);
+                                bp.recording_fresh_a = press;
+                                let mut actions = Vec::new();
+                                let f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view, pad: 24.0, now, x:false, y:false, lb:false, rb:false,
+                                    lt:false, rt:false, start:false, stick_scroll:0.0 };
+                                let promote = re5_queue_promote_only(&f.app.state, manual);
+                                let row = re5_download_pending_row(&f, later, 1, queue.len(), false, promote);
+                                let scope = Id::new((OWNER, 9u64, &queue, manual,
+                                    re5_download_authority_revision(&f.app.state)));
+                                let frame = ui.ctx().cumulative_frame_nr();
+                                let key = re5_action_frame_key(ui);
+                                let ready = focused && re5_download_commands_ready(bp, ui, &f);
+                                ui.data_mut(|d| d.insert_temp(key, Re5DownloadActionFrame { frame, scope, settled: ready }));
+                                let (activated, _) = re5_download_row(bp, ui, layout, &row, scale, ready, false);
+                                let footer = re5_download_footer_primary(&row, ready, false);
+                                let menu = Re5DownloadMenu { target: row.key, opened: 1, last_seen: frame };
+                                let lease = Re5LowerMenuLease::capture(Id::new((OWNER, 9u64, bp.page_focus_epoch)), scope, menu, &row);
+                                result = Some((row, footer, lease, activated, actions.is_empty()));
+                            });
+                            textures.finish(&mut out);
+                            result.unwrap()
+                        };
+                        let (online, online_footer, online_lease, active, empty) =
+                            row_frame(&mut bp, client::Link::Online, false, true, false, vec![]);
+                        let original = i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now");
+                        assert!(!online.promote_only && !active && empty);
+                        assert_eq!(online.primary.as_ref().unwrap().1, original);
+                        assert_eq!(online_footer.as_ref(), online.primary.as_ref().map(|(_, label)| label));
+                        assert_eq!(w35_move_ids(&queue, 1, 0), Some((later, first)));
+                        // Open an online physical press, then publish offline with
+                        // the same owner/queue/rect: release is stale, not reorder.
+                        let _ = row_frame(&mut bp, client::Link::Online, false, true, false,
+                            vec![egui::Event::PointerMoved(pos), down(true)]);
+                        let (offline, offline_footer, offline_lease, active, empty) =
+                            row_frame(&mut bp, client::Link::Offline, false, true, false, vec![down(false)]);
+                        assert!(!active && empty);
+                        let (act, label) = offline.primary.as_ref().unwrap();
+                        assert!(offline.promote_only);
+                        assert_eq!(*act, Re5DownloadAction::Move(1,0));
+                        assert_eq!(label.as_str(), t!("Move to top"));
+                        assert_eq!(offline_footer.as_ref(), Some(label));
+                        assert!(!online_lease.permits(&offline_lease));
+                        let menu = re5_download_menu_entries(&offline, false);
+                        let same: Vec<_> = menu.iter().filter(|(a, _)| *a == Some(*act)).collect();
+                        assert_eq!(same.len(), 1);
+                        assert_eq!(same[0].1, label.as_str());
+                        assert!(!menu.iter().any(|(_, caption)| *caption == original.as_str()));
+                        // Same native checked move remains offered and may be
+                        // proposed by a fresh actual A while disconnected.
+                        bp.focus.current = Some(row_key);
+                        let _ = row_frame(&mut bp, client::Link::Offline, false, true, false, vec![]);
+                        assert!(row_frame(&mut bp, client::Link::Offline, false, true, true, vec![]).3);
+                        assert!(!row_frame(&mut bp, client::Link::Offline, false, true, false, vec![]).3);
+                        let _ = row_frame(&mut bp, client::Link::Offline, false, true, false,
+                            vec![egui::Event::PointerMoved(pos), down(true)]);
+                        assert!(row_frame(&mut bp, client::Link::Offline, false, true, false, vec![down(false)]).3);
+                        // Focus loss and link restoration both retire an old
+                        // contact, even though the intended action enum is equal.
+                        for link_after in [client::Link::Online, client::Link::Offline] {
+                            let _ = row_frame(&mut bp, client::Link::Offline, false, true, false, vec![]);
+                            let _ = row_frame(&mut bp, client::Link::Offline, false, true, false,
+                                vec![egui::Event::PointerMoved(pos), down(true)]);
+                            assert!(!row_frame(&mut bp, link_after, false, link_after != client::Link::Offline,
+                                false, vec![down(false)]).3);
+                        }
+                        let (manual, _, _, _, _) =
+                            row_frame(&mut bp, client::Link::Online, true, true, false, vec![]);
+                        assert!(manual.promote_only);
+                        assert_eq!(manual.primary.as_ref().unwrap().1.as_str(), t!("Move to top"));
+                        let (retry, _, _, _, _) =
+                            row_frame(&mut bp, client::Link::Reconnecting { attempt: 1, retry_in: 3 }, false, true, false, vec![]);
+                        assert!(retry.promote_only); // no claim that reconnect has started a worker
+                    }
+                });
+            }
+            assert_eq!(app.state.download_queue, queue);
+            assert!(commands.try_recv().is_err(), "all frames only proposed the original checked reorder");
+        });
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn m30zb_mixed_title_sort_follows_display_and_keeps_typed_ties() {
@@ -25355,7 +25473,18 @@ fn re5_mini_transfer_percent(d: &model::DownloadStatus) -> Option<u8> {
 }
 
 fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
-    re5_paused_transfer(d).then(|| re5_mini_transfer_percent(d)).flatten()
+    if !re5_paused_transfer(d) { return None; }
+    // A completed, measured wire axis is not completion of the same worker's
+    // local install. Only this exact known-complete case may use its measured
+    // incomplete disk axis; an unknown or invalid wire total cannot borrow it.
+    // The existing checking/preparation/unknown behavior remains unchanged.
+    if d.phase == model::DownloadPhase::Downloading
+        && d.download_total > 0 && d.downloaded == d.download_total
+    {
+        return download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+            .and_then(|(_, percent)| (percent < 100).then_some(percent));
+    }
+    re5_mini_transfer_percent(d)
 }
 
 fn re5_download_wait_status(activity: Option<client::download::TransferActivity>) -> Option<&'static str> {
@@ -26631,8 +26760,16 @@ fn re5_queue_manual_pause(
         .then(|| (app, job, std::mem::discriminant(&sample.phase)))
 }
 
+// The native checked reorder action changes queue order even when the
+// connection is not online. Do not promise a worker will start immediately;
+// this changes only the offered wording/icon, not the actor's link policy.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn re5_queue_promote_only(state: &client::State, manual_block: bool) -> bool {
+    manual_block || !state.online()
+}
+
 fn re5_download_pending_row(
-    f: &Frame, id: AppId, n: usize, queue_len: usize, next: bool, manual_block: bool,
+    f: &Frame, id: AppId, n: usize, queue_len: usize, next: bool, promote_only: bool,
 ) -> Re5DownloadRow {
     let status_opt = f.app.state.downloads.get(&id);
     let (done, total) = status_opt.map(model::DownloadStatus::shown).unwrap_or((0, 0));
@@ -26652,16 +26789,16 @@ fn re5_download_pending_row(
     }
     if n > 0 {
         let action = Re5DownloadAction::Move(n, 0);
-        let label = if manual_block { t!("Move to top").to_owned() }
+        let label = if promote_only { t!("Move to top").to_owned() }
             else { i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now") };
-        if manual_block {
+        if promote_only {
             // For the second row Move up is the same action. Give the menu
             // only the truthful primary caption, as on the plate and footer.
             row.options.push((action, label.clone()));
             row.promote_only = true;
         }
         row.primary = Some((action, label));
-        if n > 1 || !manual_block {
+        if n > 1 || !promote_only {
             row.option(Re5DownloadAction::Move(n, n - 1), t!("Move up"));
         }
     }
@@ -26931,9 +27068,9 @@ fn steam_downloads(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let manual_pause = re5_queue_manual_pause(&f.app.state, native.as_ref());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let manual_block = manual_pause.is_some();
+    let promote_only = re5_queue_promote_only(&f.app.state, manual_pause.is_some());
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let manual_block = false;
+    let promote_only = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let queue = native.as_ref().map_or(&[][..], |lease| lease.upcoming.as_slice());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -27263,7 +27400,7 @@ fn steam_downloads(
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
                 bar.fraction, f.now, frame, disk_motion);
         }
-        if ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d)) {
+        if ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(bar_source)) {
             // Paint only within the Options shell when the inline legend cannot
             // show every rate. The row's existing owner/job lease still gates
             // the exact current hero; no readout entry can activate a command.
@@ -27334,7 +27471,7 @@ fn steam_downloads(
         // Filter the rendered app, not the original queue index used by commands.
         if top_id == Some(id) { continue; }
         let next = upcoming.is_empty() && active_download.is_some();
-        upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next, manual_block));
+        upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next, promote_only));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
@@ -28882,6 +29019,13 @@ mod re5_download_tests {
         assert_eq!(new.eta_seconds, None);
         assert!((net.unwrap().fraction - 0.1).abs() < 0.0001);
         assert_eq!(disk.unwrap().percent, 2);
+        let full_wire = TransferReadback { network: TransferAmount { done: 100, total: Some(100) },
+            disk: TransferAmount { done: 200, total: Some(400) }, ..paused };
+        let (held, drawn, (net, disk, _)) = render(full_wire, Some((12, 5)));
+        assert_eq!(drawn, None);
+        assert!(net.is_none() && disk.is_none());
+        assert_eq!((held.network_bps, held.disk_bps, held.eta_seconds), (0, 0, None));
+        assert_eq!(re5_paused_head_percent(&project_native_transfer(31, held).unwrap()), Some(50));
     }
 
     #[test]
@@ -29263,11 +29407,135 @@ mod re5_download_tests {
             assert_eq!(re5_paused_head_percent(&paused), (phase != Checking).then_some(21));
             assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase == Preparing).then_some(2));
             assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, disk_total: 0, ..paused.clone() }), None);
+            let wire_complete = DownloadStatus { downloaded: 100, download_total: 100,
+                disk_done: 200, disk_total: 400, ..paused.clone() };
+            assert_eq!(re5_paused_head_percent(&wire_complete), (phase == Downloading).then_some(50));
+            if phase == Downloading {
+                for unknown in [
+                    DownloadStatus { download_total: 0, ..wire_complete.clone() },
+                    DownloadStatus { downloaded: 101, ..wire_complete.clone() },
+                    DownloadStatus { disk_total: 0, ..wire_complete.clone() },
+                    DownloadStatus { disk_done: 401, ..wire_complete.clone() },
+                    DownloadStatus { disk_done: 400, ..wire_complete.clone() },
+                ] {
+                    assert_eq!(re5_paused_head_percent(&unknown), None);
+                }
+            }
             for ineligible in [DownloadStatus { paused: false, ..paused.clone() },
                 DownloadStatus { phase: Verifying, ..paused.clone() }, DownloadStatus { phase: Queued, ..paused.clone() },
                 DownloadStatus { error: Some("failed".into()), ..paused }] {
                 assert_eq!(re5_paused_head_percent(&ineligible), None);
             }
+        }
+    }
+
+    #[test]
+    fn w53_paused_completed_wire_paints_only_measured_unfinished_disk_mini() {
+        use client::download::{transfer_readback, TransferActivity};
+        use model::{DownloadPhase, DownloadStatus};
+        use super::super::steam_skin_views as ssv;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut raw = DownloadStatus { app_id: 31, phase: DownloadPhase::Downloading,
+            downloaded: 100, download_total: 100, disk_done: 200, disk_total: 400,
+            speed: 26, disk_speed: 41, ..Default::default() };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for scale in [1.0, 1.42, 1.5] {
+                for width in [800.0, 1353.5] {
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
+                    let top = Rect::from_min_size(pos2(0.0, 60.0), vec2(width, 240.0 * scale));
+                    let mut paint = |raw: Option<&DownloadStatus>, rates: Option<(u64,u64)>| {
+                        let sample = raw.map(|d| transfer_readback(d, true, None));
+                        let qualified = sample.map(|r| qualify_top_rates(r, rates));
+                        let shown = raw.zip(qualified.as_ref()).and_then(|(d, (m, _))| project_queue_worker(d.app_id, *m, Some(d)));
+                        let mut layout = None;
+                        let mut mini = None;
+                        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                            if let Some(d) = shown.as_ref() {
+                                let (m, drawn) = qualified.unwrap();
+                                let (net_bar, disk_bar, fallback_status) = re5_download_observed_bars(d, Some(m.phase));
+                                let data = ssv::ActiveTopSectionData {
+                                    net_rate_text: drawn.map_or_else(|| "?".into(), |(n, _)| n.to_string()),
+                                    peak_rate_text: "?".into(),
+                                    disk_rate_text: drawn.map_or_else(|| "?".into(), |(_, d)| d.to_string()),
+                                    throttle_text: None, net_bar, disk_bar, fallback_status,
+                                    eta_text: m.eta_seconds.map(|n| format!("ETA {n}")),
+                                    paused: d.paused,
+                                };
+                                let l = ssv::layout_downloads_active_top_section(top, data.net_bar.is_some(), data.disk_bar.is_some(), false, true, scale);
+                                mini = re5_paused_head_percent(d);
+                                ssv::paint_downloads_top_progress(ui.painter(), &l, &data, false, scale, None, mini);
+                                layout = Some(l);
+                            } else {
+                                paint_re5_download_top_base(ui.painter(), top, Re5DownloadTop::Empty, scale, lang);
+                            }
+                        });
+                        textures.finish(&mut out);
+                        (qualified, layout, mini, out.shapes)
+                    };
+                    raw.paused = false;
+                    let (active, layout, percent, shapes) = paint(Some(&raw), Some((0,41)));
+                    assert_eq!(active.unwrap().1, Some((0,41)));
+                    let layout = layout.unwrap();
+                    assert!(percent.is_none() && layout.net_bar.is_some() && layout.disk_bar.is_some());
+                    let disk_rect = layout.disk_bar.unwrap().bar_rect;
+                    let has_disk_half = |shapes: &[egui::epaint::ClippedShape], bar: Rect| shapes.iter().any(|c| {
+                        let egui::Shape::Rect(r) = &c.shape else { return false; };
+                        r.fill == ssv::STEAM_DOWNLOAD_DISK_GREEN && (r.rect.min - bar.min).length() < 0.01
+                            && (r.rect.width() - bar.width()*0.5).abs() < 0.01
+                    });
+                    assert!(has_disk_half(&shapes, disk_rect));
+
+                    raw.paused = true;
+                    let (sample, layout, percent, shapes) = paint(Some(&raw), Some((26,41)));
+                    let (sample, drawn) = sample.unwrap();
+                    assert!(matches!(sample.phase, TransferActivity::Paused(_)) && drawn.is_none());
+                    assert_eq!((sample.network.done, sample.disk.done, sample.network_bps, sample.disk_bps, sample.eta_seconds), (100,200,0,0,None));
+                    let layout = layout.unwrap();
+                    assert!(layout.net_bar.is_none() && layout.disk_bar.is_none());
+                    assert_eq!(percent, Some(50));
+                    assert!(!shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+                        if r.fill == ssv::STEAM_DOWNLOAD_DISK_GREEN || r.fill == ssv::STEAM_DOWNLOAD_NET_BLUE)));
+                    let band = layout.fallback_status_rect;
+                    let track = Rect::from_min_size(pos2((band.right() - 217.0*scale).max(band.left()), band.center().y + 6.0*scale),
+                        vec2(band.width().min(217.0*scale), (4.0*scale).max(2.0)));
+                    let count = |fraction: f32| shapes.iter().filter(|c| {
+                        let egui::Shape::Rect(r) = &c.shape else { return false; };
+                        (r.rect.min - track.min).length() < 0.01 && (r.rect.height() - track.height()).abs() < 0.01
+                            && (r.rect.width() - track.width()*fraction).abs() < 0.01
+                    }).count();
+                    assert_eq!((count(1.0),count(0.5)), (1,1), "exactly one mini track and its measured half-fill");
+                    let pct = i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &["50"]);
+                    assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.job.text == pct)));
+                    assert!(!shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+                        if t.galley.job.text.starts_with("ETA ") || t.galley.job.text == t!("Writing to disk"))));
+                    raw.paused = false;
+                    let (resumed, layout, percent, shapes) = paint(Some(&raw), Some((0,0)));
+                    assert!(resumed.unwrap().1.is_none() && percent.is_none());
+                    assert!(has_disk_half(&shapes, layout.unwrap().disk_bar.unwrap().bar_rect));
+                    let (fresh, layout, percent, shapes) = paint(Some(&raw), Some((0,41)));
+                    assert_eq!(fresh.unwrap().1, Some((0,41)));
+                    assert!(percent.is_none() && has_disk_half(&shapes, layout.unwrap().disk_bar.unwrap().bar_rect));
+                    // A changed worker or empty hero cannot borrow the last
+                    // worker's paused half-fill, even with the old rate pair.
+                    let replacement = DownloadStatus { app_id: 99, paused:true, downloaded:5, download_total:20,
+                        disk_done:9, disk_total:100, ..raw.clone() };
+                    assert_eq!(paint(Some(&replacement), Some((26,41))).2, Some(25));
+                    let unknown = DownloadStatus { paused:true, disk_total:0, ..raw.clone() };
+                    assert!(paint(Some(&unknown), None).2.is_none());
+                    let checking = DownloadStatus { paused:true, phase:DownloadPhase::Checking, ..raw.clone() };
+                    assert!(paint(Some(&checking), None).2.is_none());
+                    let (_, empty, pct, shapes) = paint(None, None);
+                    assert!(empty.is_none() && pct.is_none());
+                    assert!(!shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &["50"])
+                            || t.galley.job.text == i18n::steam_loc_args("#DisplayStatus_Percent_Fmt", "%1$s%", &["25"]))));
+                    assert!(!shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+                        if (r.rect.min - track.min).length() < 0.01 && (r.rect.height() - track.height()).abs() < 0.01)));
+                }
+            });
         }
     }
 
