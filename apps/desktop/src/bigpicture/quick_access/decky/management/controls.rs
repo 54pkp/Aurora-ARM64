@@ -1845,10 +1845,14 @@ fn refresh_landing_registers_focus_geometry_without_pointer_or_pad_activation() 
             assert!(rows.focus.focused().is_some());
         });
         textures.finish(&mut out);
-        (activated, ctx.read_response(target).is_some())
+        (activated, crate::test_textures::last_pass_widget(&ctx, target).is_some())
     };
     // No clickable/touch rect is registered on the transition despite focus;
     // A is discarded. A deliberate new A works on the active destination.
+    assert_eq!(paint(false), (false, false));
+    assert_eq!(paint(true), (true, true));
+    // Re-enter the transition immediately after the same id was clickable.
+    // Neither the old hit box nor a repeated A may leak through the fence.
     assert_eq!(paint(false), (false, false));
     assert_eq!(paint(true), (true, true));
 }

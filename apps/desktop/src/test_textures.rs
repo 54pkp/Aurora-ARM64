@@ -53,6 +53,15 @@ pub(crate) fn finish_frame(ctx: &egui::Context, output: &mut FullOutput) {
     textures.finish(output);
 }
 
+/// Inspect the widget registered by the last completed pass of this viewport.
+/// Call after run_ui and texture consumption, before starting another frame.
+/// At end_pass egui swaps the pass buffers. Its read_response may still find
+/// the older buffer first for a reused id, even if this pass removed the row.
+/// For a widget in a pass still being drawn, capture this_pass inside run_ui.
+pub(crate) fn last_pass_widget(ctx: &egui::Context, id: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|v| v.prev_pass.widgets.get(id).copied())
+}
+
 /// Read a detached snapshot of an already resident image for assertions after
 /// finish_frame. This never initializes another cache or exposes its mutex.
 /// The egui data lock is released before the cache lock is acquired.
@@ -244,6 +253,32 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 240.))),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn last_pass_widget_tracks_reused_ids_and_drops_missing_rows_immediately() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let id = egui::Id::unique("last-pass-action");
+        let mut paint = |row: Option<(f32, bool)>| {
+            let mut output = ctx.run_ui(raw_input(), |ui| {
+                if let Some((height, enabled)) = row {
+                    if !enabled {
+                        ui.disable();
+                    }
+                    let rect = Rect::from_min_size(pos2(16., 16.), vec2(120., height));
+                    let _ = ui.interact(rect, id, egui::Sense::click());
+                }
+            });
+            textures.finish(&mut output);
+            last_pass_widget(&ctx, id).map(|w| (w.rect.height(), w.interact_rect.height(), w.enabled))
+        };
+
+        assert_eq!(paint(Some((96., false))), Some((96., 96., false)));
+        assert_eq!(paint(Some((44., true))), Some((44., 44., true)));
+        assert_eq!(paint(None), None);
+        assert_eq!(paint(Some((72., true))), Some((72., 72., true)));
+        assert_eq!(paint(Some((36., false))), Some((36., 36., false)));
     }
 
     fn paint_generated(ui: &mut egui::Ui, id: TextureId) {
