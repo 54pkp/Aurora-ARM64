@@ -37357,6 +37357,22 @@ mod w22_chat_osk_tests {
     }
 
     #[test]
+    fn m36v_ordinary_picker_gap_requires_actual_parent_geometry() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 500.0));
+        for scale in [1.0, 1.42, 1.5] {
+            let hidden = Rect::from_min_size(pos2(10.0, 100.0), vec2(700.0, 8.0 * scale));
+            assert!(ordinary_picker_hides_history(hidden, view, view, 158.0 * scale, scale));
+            assert!(!ordinary_picker_hides_history(hidden, view, view, 0.0, scale));
+            assert!(!ordinary_picker_hides_history(hidden, view, view, 10.0 * scale, scale));
+            assert!(!ordinary_picker_hides_history(hidden, view, view, f32::NAN, scale));
+            let visible = Rect::from_min_size(hidden.min, vec2(700.0, 60.0 * scale));
+            assert!(!ordinary_picker_hides_history(visible, view, view, 158.0 * scale, scale));
+            let clipped = Rect::from_min_size(hidden.min, vec2(700.0, 10.0 * scale));
+            assert!(!ordinary_picker_hides_history(hidden, clipped, view, 158.0 * scale, scale));
+        }
+    }
+
+    #[test]
     fn w22_chat_b_closes_only_keyboard_and_releases_reservation() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
         let ctx = steam_context(true);
@@ -37377,6 +37393,17 @@ mod w22_chat_osk_tests {
         assert!(bp.page() == page && !bp.chat_keys);
         assert_eq!(chat_composer_input_bottom(&ctx, screen, 1030.0, 1.794, None), 1030.0);
     }
+}
+
+// The parent would have been drawable without this actual measured ordinary
+// tray, but its reserved height now takes the history below its paint cutoff.
+fn ordinary_picker_hides_history(area: Rect, clip: Rect, view: Rect, height: f32, scale: f32) -> bool {
+    if !height.is_finite() || height <= 0.0 || !scale.is_finite() || scale <= 0.0
+        || area.height() >= 40.0 * scale { return false; }
+    let mut uncovered = area;
+    uncovered.max.y += height;
+    let visible = uncovered.intersect(clip).intersect(view);
+    uncovered.is_positive() && visible.is_positive() && visible.height() >= 40.0 * scale
 }
 
 fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: ChatTarget) -> f32 {
@@ -37999,6 +38026,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         stack_bottom -= bar_h + 10.0 * s;
     }
     stack_bottom -= chat_emoticons::draw_draft_preview(ui, f, left, right, stack_bottom, &bp.drafts.text, steam_skin);
+    let mut ordinary_picker_h = 0.0;
+    let mut ordinary_picker_reopened = false;
+    let mut ordinary_picker_invalidated = false;
     if bp.chat_emoticon_picker && bp.drafts.quick_chat_open() {
         // No phrase is sent to Focus/reader/QA metadata or formatted for logs.
         // Only the visible private painter below receives the current slots.
@@ -38014,15 +38044,39 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.osk.cancel_confirm();
         }
     } else if bp.chat_emoticon_picker && !quick_was_open {
-        stack_bottom -= chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
+        ordinary_picker_reopened = bp.focus.current == Some(chat_emoticons::first_item_id());
+        let height = chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
+        stack_bottom -= height;
+        // A tray retired because its own layout is invalid is not an exact
+        // user Close/Back returning to the old covered reader.
+        ordinary_picker_invalidated = !height.is_finite() || height <= 0.0;
+        if bp.chat_emoticon_picker && !bp.drafts.quick_chat_open() {
+            ordinary_picker_h = height;
+        }
     }
 
     // The history fills the rest and scrolls; newest at the bottom.
     let mut area = Rect::from_min_max(pos2(left, head_bottom), pos2(right, stack_bottom - 6.0 * s));
     if area.is_positive() && chat_invites::shortcut(bp, ui, f, target, &mut area) {
+        chat_history::picker_history_gap(bp, ui, f, target, false, false);
         return f.view.height();
     }
+    let picker_reader_surface = chat_interactive && connected && !quick_was_open
+        && !bp.drafts.quick_chat_open() && !bp.chat_keys && !bp.osk_open()
+        && pending_url.is_none() && !f.app.exiting && !bp.osk.composing()
+        && bp.drafts.accepts_picker_owner(&f.app.state);
     if area.height() < 40.0 * s {
+        // Prove the actual ordinary tray, not merely a boolean overlay or
+        // an already-too-short viewport, removed the last drawable parent.
+        let would_paint = ordinary_picker_hides_history(area, ui.clip_rect(), f.view, ordinary_picker_h, s);
+        let explicit = bp.chat_nudge != 0.0 || (area.is_positive() && ui.rect_contains_pointer(area)
+            && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
+        let idle = if would_paint && picker_reader_surface && !bp.chat_follow && !explicit {
+            let sc = bp.scroller(&format!("chat-{target:?}"));
+            sc.pos.is_finite() && sc.target.is_finite() && (sc.target - sc.pos).abs() <= 0.5
+        } else { false };
+        chat_history::picker_history_gap(bp, ui, f, target,
+            would_paint && picker_reader_surface && idle, ordinary_picker_reopened);
         return f.view.height();
     }
     let me = f.app.state.steam_id;
@@ -38215,7 +38269,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     };
     let explicit_scroll = wheel != 0.0 || nudge != 0.0;
     let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
-        follow || explicit_scroll || motion, explicit_scroll);
+        follow || explicit_scroll || motion, explicit_scroll,
+        picker_reader_surface && !bp.chat_emoticon_picker
+            && !ordinary_picker_invalidated && !ordinary_picker_reopened);
     let sc = bp.scroller(&key);
     if let Some(offset) = prepend {
         sc.pos = offset;
@@ -38245,9 +38301,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     sc.step(ui);
     let pos = sc.pos;
     let edges = (sc.target <= 0.5, sc.target >= max - 0.5);
+    let settled = pos.is_finite() && sc.target.is_finite() && (sc.target - pos).abs() <= 0.5;
     bp.chat_follow = follow;
     bp.chat_edges = edges;
-    chat_history::record_prepend(bp, ui, f, target, area, pos, follow, max > 1.0);
+    chat_history::record_prepend(bp, ui, f, target, area, pos, follow, max > 1.0,
+        picker_reader_surface && !explicit_scroll && settled);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn
