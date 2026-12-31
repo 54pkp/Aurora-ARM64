@@ -686,7 +686,9 @@ pub(super) fn show(
         return true;
     }
     let st = &f.app.state;
-    let download = st.downloads.get(&id);
+    // Use the same identity check as progress::show. A stale receipt for
+    // another app must not publish Retry under the selected game's key.
+    let download = st.downloads.get(&id).filter(|status| status.app_id == id);
     let queued = st.download_queue.contains(&id);
     let held = st.download_held(id);
     let transfer_worker = crate::builtin::downloads::held_ui::worker_active(st, id);
@@ -1710,10 +1712,28 @@ fn run_retry_handoff_fixture() {
         (progress_acted, retry_acted, trailing_activated, remaining_press, dl_exists, repaint)
     };
 
+    // The map key alone cannot identify a transfer. Neither row should
+    // be registered until the receipt itself belongs to this game.
+    app.state.downloads.insert(
+        id,
+        DownloadStatus {
+            app_id: id + 1,
+            phase: DownloadPhase::Failed,
+            error: Some("HTTP 503 Service Unavailable".into()),
+            ..Default::default()
+        },
+    );
+    let (progress_acted, retry_acted, _, _, dl_exists, _) =
+        run_manage_frame(&ctx, &mut textures, &mut app, &mut bp, false, 1.9);
+    assert!(!progress_acted && !retry_acted && !dl_exists);
+    assert!(ctx.data(|data| data.get_temp::<Id>(focus_key)).is_none(),
+        "a mismatched failure must not register a retry target");
+
     // Frame 1: settled non-cancelled failure paints both Open Downloads and Retry.
     app.state.downloads.insert(
         id,
         DownloadStatus {
+            app_id: id,
             phase: DownloadPhase::Failed,
             error: Some("HTTP 503 Service Unavailable".into()),
             ..Default::default()
@@ -1733,6 +1753,7 @@ fn run_retry_handoff_fixture() {
     app.state.downloads.insert(
         id,
         DownloadStatus {
+            app_id: id,
             phase: DownloadPhase::Failed,
             error: Some("Download canceled.".into()),
             ..Default::default()
@@ -1757,6 +1778,7 @@ fn run_retry_handoff_fixture() {
     app.state.downloads.insert(
         id,
         DownloadStatus {
+            app_id: id,
             phase: DownloadPhase::Failed,
             error: Some("HTTP 503 Service Unavailable".into()),
             ..Default::default()
@@ -1791,6 +1813,7 @@ fn run_retry_handoff_fixture() {
     app.state.downloads.insert(
         id,
         DownloadStatus {
+            app_id: id,
             phase: DownloadPhase::Failed,
             error: Some("Download canceled.".into()),
             ..Default::default()
