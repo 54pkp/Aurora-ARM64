@@ -199,6 +199,8 @@ enum OpenArticlePhase {
     InFlight,
     AutomaticRetry,
     Exhausted(u64),
+    // A locale admission may retry a cold request without authorizing any body.
+    ColdExhausted(Option<u64>),
     Missing,
     Stale,
     Ready,
@@ -213,11 +215,15 @@ impl OpenArticleRead {
     fn status(phase: OpenArticlePhase) -> Self { Self { phase, article: None } }
 
     pub(crate) fn retry_generation(&self) -> Option<u64> {
-        match self.phase { OpenArticlePhase::Exhausted(generation) => Some(generation), _ => None }
+        match self.phase {
+            OpenArticlePhase::Exhausted(generation) => Some(generation),
+            OpenArticlePhase::ColdExhausted(generation) => generation,
+            _ => None,
+        }
     }
 
     pub(crate) fn retire_body(&self) -> bool {
-        matches!(self.phase, OpenArticlePhase::Missing | OpenArticlePhase::Stale)
+        matches!(self.phase, OpenArticlePhase::Missing | OpenArticlePhase::Stale | OpenArticlePhase::ColdExhausted(_))
     }
 
     pub(crate) fn labels(&self) -> (&'static str, &'static str) {
@@ -226,7 +232,8 @@ impl OpenArticleRead {
             OpenArticlePhase::Queued => (t!("Queued"), ""),
             OpenArticlePhase::InFlight => (t!("Loading…"), ""),
             OpenArticlePhase::AutomaticRetry => (t!("Couldn't load news"), t!("Retrying automatically…")),
-            OpenArticlePhase::Exhausted(_) => (t!("Couldn't load news"), t!("Check back later.")),
+            OpenArticlePhase::Exhausted(_) | OpenArticlePhase::ColdExhausted(_) =>
+                (t!("Couldn't load news"), t!("Check back later.")),
             OpenArticlePhase::Missing => (t!("Article unavailable"), t!("Check back later.")),
             OpenArticlePhase::Stale => (t!("Article unavailable"), t!("Open the article again.")),
             OpenArticlePhase::Ready => (t!("Article unavailable"), ""),
@@ -257,14 +264,25 @@ impl EventState {
 
     fn localized_open_article_read(&self, gid: &str) -> OpenArticleRead {
         if self.last.is_some() { return self.open_article_read(gid); }
-        // A new locale cannot have an old GID witness. Report progress
-        // only; neither a body nor a manual Retry can use this state.
+        // A cold locale has no body witness. Only a live, accepted
+        // locale admission can use the terminal generation to retry metadata.
         OpenArticleRead::status(match self.phase {
             EventPhase::Queued(_) => OpenArticlePhase::Queued,
             EventPhase::InFlight(_) => OpenArticlePhase::InFlight,
             EventPhase::Failed { retry_at: Some(_), .. } => OpenArticlePhase::AutomaticRetry,
+            EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS, generation, retry_at: None } =>
+                OpenArticlePhase::ColdExhausted(Some(generation)),
             _ => OpenArticlePhase::Stale,
         })
+    }
+
+    fn retry_cold_locale(&mut self, generation: u64) -> bool {
+        if self.last.is_some() || !matches!(self.phase,
+            EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS, generation: failed, retry_at: None } if failed == generation) {
+            return false;
+        }
+        self.phase = EventPhase::Queued(1);
+        true
     }
 
     fn retry_open_article(&mut self, gid: &str, generation: u64) -> bool {
@@ -369,6 +387,34 @@ struct NewsRequests {
 fn news_requests_id() -> egui::Id { egui::Id::unique("aurora.library.news.requests") }
 fn news_scope_id() -> egui::Id { egui::Id::unique("aurora.library.news.account-region") }
 fn reader_anchor_id() -> egui::Id { egui::Id::unique("aurora.library.news.reader-gid") }
+fn locale_admission_id() -> egui::Id { egui::Id::unique("aurora.library.news.locale-admission") }
+
+// The active NewsVisit is the only strong holder of this permission. The
+// provider remembers the precise target slot and live scope, never a body.
+#[derive(Clone)]
+struct LocaleNewsAdmission {
+    ticket: std::sync::Weak<()>,
+    visit: egui::Id,
+    owner: u64,
+    login_epoch: u64,
+    country: String,
+    language: &'static str,
+    app: AppId,
+    gid: String,
+    slot: std::sync::Weak<Mutex<EventState>>,
+    cold_retried: bool,
+}
+
+impl LocaleNewsAdmission {
+    fn matches(&self, state: &client::State, language: &'static str, app: AppId,
+               gid: &str, visit: egui::Id, ticket: &Arc<()>, slot: &EventsSlot) -> bool {
+        self.ticket.ptr_eq(&Arc::downgrade(ticket)) && self.visit == visit
+            && self.owner == state.steam_id && self.login_epoch == state.launch_epoch
+            && self.country == state.country && self.language == language
+            && self.app == app && self.gid == gid
+            && self.slot.ptr_eq(&Arc::downgrade(slot))
+    }
+}
 
 fn same_news_snapshot(a: &EventState, b: &EventState) -> bool {
     match (a.current(), b.current()) {
@@ -487,6 +533,7 @@ impl Library {
             ctx.data_mut(|d| {
                 d.remove::<(AppId, usize, String)>(reader_anchor_id());
                 d.remove::<NewsFrameReads>(news_reads_id());
+                d.remove::<LocaleNewsAdmission>(locale_admission_id());
                 d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.clear();
             });
             ctx.request_repaint();
@@ -618,6 +665,7 @@ impl Library {
             let had = d.remove_temp::<(u64, String)>(news_scope_id()).is_some();
             d.remove::<(AppId, usize, String)>(reader_anchor_id());
             d.remove::<NewsFrameReads>(news_reads_id());
+            d.remove::<LocaleNewsAdmission>(locale_admission_id());
             d.remove_temp::<NewsRequests>(news_requests_id());
             had
         }));
@@ -785,40 +833,71 @@ impl Library {
     // only its existing app slot. No other Home/Detail read can authorize its
     // error or retry, and a missing/evicted slot must not silently start over.
     // The page separately binds login epoch, owner, country, locale and visit.
-    pub(crate) fn begin_open_news_locale(&mut self, state: &client::State, app: AppId, gid: &str) -> bool {
-        if !state.online() || !self.live_news_account(state) || app == 0 || gid.trim().is_empty() {
-            return false;
+    pub(crate) fn begin_open_news_locale(&mut self, state: &client::State, app: AppId, gid: &str,
+        visit: egui::Id, language: &'static str) -> Option<Arc<()>> {
+        if !state.online() || !self.live_news_account(state) || state.launch_epoch == 0
+            || app == 0 || gid.trim().is_empty() || language != i18n::language().steam_name() {
+            return None;
         }
         // The active reader has vouched for the original GID, not for any
         // localized body. Observe exactly this existing provider's app; it
         // detaches the previous language and queues through the normal limit.
         self.observe_news(app);
-        true
+        if !self.live_news_scope(state) { return None; }
+        let slot = self.events.get(&app)?;
+        let ctx = self.egui.as_ref()?;
+        let ticket = Arc::new(());
+        let admission = LocaleNewsAdmission {
+            ticket: Arc::downgrade(&ticket), visit, owner: state.steam_id, login_epoch: state.launch_epoch,
+            country: state.country.clone(), language, app, gid: gid.to_owned(),
+            slot: Arc::downgrade(slot), cold_retried: false,
+        };
+        ctx.data_mut(|d| d.insert_temp(locale_admission_id(), admission));
+        Some(ticket)
+    }
+
+    fn current_locale_admission(&self, state: &client::State, app: AppId, gid: &str,
+        visit: egui::Id, ticket: &Arc<()>, slot: &EventsSlot) -> Option<LocaleNewsAdmission> {
+        if !self.live_news_scope(state) { return None; }
+        self.egui.as_ref()?.data(|d| d.get_temp::<LocaleNewsAdmission>(locale_admission_id()))
+            .filter(|admission| admission.matches(state, self.news_language, app, gid, visit, ticket, slot))
     }
 
     pub(crate) fn read_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str) -> OpenArticleRead {
-        self.read_open_news_article_inner(state, app, gid, false)
+        self.read_open_news_article_inner(state, app, gid, None)
     }
 
-    pub(crate) fn read_localized_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str) -> OpenArticleRead {
-        self.read_open_news_article_inner(state, app, gid, true)
+    pub(crate) fn read_localized_open_news_article(&mut self, state: &client::State, app: AppId,
+        gid: &str, visit: egui::Id, ticket: &Arc<()>) -> OpenArticleRead {
+        self.read_open_news_article_inner(state, app, gid, Some((visit, ticket)))
     }
 
-    fn read_open_news_article_inner(&mut self, state: &client::State, app: AppId, gid: &str, locale_handoff: bool) -> OpenArticleRead {
+    fn read_open_news_article_inner(&mut self, state: &client::State, app: AppId, gid: &str,
+        locale_handoff: Option<(egui::Id, &Arc<()>)>) -> OpenArticleRead {
         if !state.online() || !self.live_news_scope(state) || app == 0 || gid.trim().is_empty() {
             return OpenArticleRead::status(OpenArticlePhase::Stale);
         }
         let Some(slot) = self.events.get(&app).cloned() else {
             return OpenArticleRead::status(OpenArticlePhase::Stale);
         };
+        let admission = if let Some((visit, ticket)) = locale_handoff {
+            let Some(admitted) = self.current_locale_admission(state, app, gid, visit, ticket, &slot) else {
+                return OpenArticleRead::status(OpenArticlePhase::Stale);
+            };
+            Some(admitted)
+        } else { None };
         let Ok(mut current) = slot.try_lock() else {
             if let Some(ctx) = &self.egui { ctx.request_repaint_after(Duration::from_millis(16)); }
             return OpenArticleRead::status(OpenArticlePhase::Checking);
         };
         let (now, unix) = (Instant::now(), news_unix_now());
         current.advance(now, unix);
-        let read = if locale_handoff { current.localized_open_article_read(gid) }
-            else { current.open_article_read(gid) };
+        let read = if let Some(admission) = admission {
+            let read = current.localized_open_article_read(gid);
+            if admission.cold_retried && matches!(read.phase, OpenArticlePhase::ColdExhausted(_)) {
+                OpenArticleRead::status(OpenArticlePhase::ColdExhausted(None))
+            } else { read }
+        } else { current.open_article_read(gid) };
         let queued = read.phase == OpenArticlePhase::Queued;
         let wake = current.next_wake(now, unix);
         drop(current);
@@ -839,6 +918,35 @@ impl Library {
         current.advance(Instant::now(), news_unix_now());
         if !current.retry_open_article(gid, generation) { return false; }
         drop(current);
+        self.queue_news(app, &slot);
+        true
+    }
+
+    // A cold locale retry belongs to a single accepted visit and the exact
+    // failed generation. It spends one new ordinary attempt budget; it does
+    // not create an article witness, another slot, or a direct network request.
+    pub(crate) fn retry_localized_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str,
+        visit: egui::Id, ticket: &Arc<()>, generation: u64) -> bool {
+        let Some(slot) = self.events.get(&app).cloned() else { return false; };
+        let Some(mut admission) = self.current_locale_admission(state, app, gid, visit, ticket, &slot) else {
+            return false;
+        };
+        let Ok(mut current) = slot.try_lock() else { return false; };
+        current.advance(Instant::now(), news_unix_now());
+        let cold = current.last.is_none();
+        let accepted = if cold {
+            !admission.cold_retried && current.retry_cold_locale(generation)
+        } else {
+            current.retry_open_article(gid, generation)
+        };
+        if !accepted { return false; }
+        drop(current);
+        if cold {
+            admission.cold_retried = true;
+            if let Some(ctx) = &self.egui {
+                ctx.data_mut(|d| d.insert_temp(locale_admission_id(), admission));
+            }
+        }
         self.queue_news(app, &slot);
         true
     }
@@ -909,6 +1017,7 @@ impl Library {
             ctx.data_mut(|d| {
                 d.remove::<(AppId, usize, String)>(reader_anchor_id());
                 d.remove::<NewsFrameReads>(news_reads_id());
+                d.remove::<LocaleNewsAdmission>(locale_admission_id());
             });
             self.events.clear();
             self.players.clear();
@@ -1773,6 +1882,209 @@ fn w52_open_news_article_retry_does_not_touch_unrelated_or_stale_slots() {
     assert_eq!(queued.events.len(), 1);
     assert_eq!(queued.events[0].0, 11);
     assert!(Arc::ptr_eq(&queued.events[0].1, &lib.events[&11]));
+}
+
+#[cfg(test)]
+impl Library {
+    pub(crate) fn m36v_news_locale_fixture(ctx: &egui::Context, state: &client::State) -> Self {
+        let mut lib = Self { egui: Some(ctx.clone()), ..Default::default() };
+        lib.bind_news_language(i18n::language().steam_name());
+        ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, news_country(&state.country).to_owned())));
+        let unix = news_unix_now();
+        let mut exact = sample_news_event("exact", "Original synthetic article", unix);
+        exact.summary = "Original synthetic body".into();
+        lib.events.insert(11, Arc::new(Mutex::new(EventState::ready(vec![
+            sample_news_event("ordinal-zero", "Synthetic ordinal zero", unix),
+            sample_news_event("ordinal-one", "Synthetic ordinal one", unix),
+            exact,
+        ]))));
+        lib
+    }
+
+    // Simulate only the admitted queue/worker phase transitions with no runtime
+    // or network. The same slot and begin/finish/advance production methods
+    // produce real failure generations; the synthetic sink consumes only it.
+    pub(crate) fn m36v_test_news_queue(&self) -> Vec<AppId> {
+        self.egui.as_ref().and_then(|ctx| ctx.data(|d| d.get_temp::<NewsRequests>(news_requests_id())))
+            .map_or_else(Vec::new, |jobs| jobs.events.iter().map(|(app, _)| *app).collect())
+    }
+
+    pub(crate) fn m36v_test_news_fail(&mut self, app: AppId) -> u64 {
+        let slot = self.events.get(&app).unwrap().clone();
+        self.egui.as_ref().unwrap().data_mut(|d| {
+            let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+            jobs.events.retain(|(id, queued)| !(*id == app && Arc::ptr_eq(queued, &slot)));
+        });
+        let mut current = slot.lock().unwrap();
+        let now = Instant::now();
+        let mut generation = 0;
+        for attempt in 1..=MAX_NEWS_ATTEMPTS {
+            let request = current.begin().unwrap();
+            assert_eq!(request.attempt, attempt);
+            generation = request.generation;
+            current.finish(request, None, now, news_unix_now());
+            if attempt < MAX_NEWS_ATTEMPTS {
+                assert!(current.advance(now + Duration::from_secs(16), news_unix_now()));
+            }
+        }
+        assert!(current.last.is_none() && current.retryable());
+        generation
+    }
+
+    pub(crate) fn m36v_test_news_finish(&mut self, app: AppId, mode: u8) {
+        let slot = self.events.get(&app).unwrap().clone();
+        self.egui.as_ref().unwrap().data_mut(|d| {
+            let jobs = d.get_temp_mut_or_default::<NewsRequests>(news_requests_id());
+            jobs.events.retain(|(id, queued)| !(*id == app && Arc::ptr_eq(queued, &slot)));
+        });
+        let unix = news_unix_now();
+        // The same ordinal now points at a different event; only exact GID
+        // in the current app can release its body. A peer app cannot do so.
+        self.events.insert(12, Arc::new(Mutex::new(EventState::ready(vec![
+            sample_news_event("exact", "Wrong app synthetic article", unix),
+        ]))));
+        let events = match mode {
+            0 => {
+                let mut exact = sample_news_event("exact", "Localized synthetic article", unix);
+                exact.summary = "Localized synthetic body".into();
+                vec![exact, sample_news_event("other", "Synthetic middle", unix),
+                     sample_news_event("replacement", "Wrong ordinal synthetic", unix)]
+            }
+            1 => vec![],
+            2 => vec![sample_news_event("replacement", "Missing exact synthetic", unix)],
+            _ => vec![sample_news_event("exact", "Duplicate A", unix),
+                      sample_news_event("exact", "Duplicate B", unix)],
+        };
+        let mut current = slot.lock().unwrap();
+        let request = current.begin().unwrap();
+        current.finish(request, Some(EventRead { events, verified: true, ..Default::default() }), Instant::now(), unix);
+    }
+}
+
+#[test]
+fn w53_m36v_cold_locale_retry_requires_exact_live_admission_and_terminal_slot_generation() {
+    let ctx = egui::Context::default();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 76561198000000001, account: "fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 76561198000000001, epoch: 9 });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.country = "FR".into();
+    let language = i18n::language().steam_name();
+    let mut lib = Library::m36v_news_locale_fixture(&ctx, &state);
+    let opposite = if language == "english" { "french" } else { "english" };
+    lib.bind_news_language(opposite);
+    let visit = egui::Id::new("current-locale-visit");
+    let wrong_visit = egui::Id::new("retired-locale-visit");
+    let stranger = Arc::new(());
+    assert_eq!(lib.read_localized_open_news_article(&state, 11, "exact", visit, &stranger).phase, OpenArticlePhase::Stale);
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &stranger, 1));
+    assert!(lib.begin_open_news_locale(&state, 11, "exact", visit, opposite).is_none());
+    let ticket = lib.begin_open_news_locale(&state, 11, "exact", visit, language).unwrap();
+    assert_eq!(lib.m36v_test_news_queue(), vec![11]);
+    let read = lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket);
+    assert_eq!(read.phase, OpenArticlePhase::Queued);
+    assert!(read.article.is_none() && read.retry_generation().is_none());
+    // Real in-flight/backoff states must not offer or spend a retry.
+    let slot = lib.events[&11].clone();
+    let now = Instant::now();
+    let request = slot.lock().unwrap().begin().unwrap();
+    assert_eq!(lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket).phase, OpenArticlePhase::InFlight);
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, request.generation));
+    slot.lock().unwrap().finish(request, None, now, news_unix_now());
+    assert_eq!(lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket).phase, OpenArticlePhase::AutomaticRetry);
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, request.generation));
+    let generation = {
+        let mut current = slot.lock().unwrap();
+        let mut last_generation = request.generation;
+        for attempt in 2..=MAX_NEWS_ATTEMPTS {
+            assert!(current.advance(now + Duration::from_secs(16), news_unix_now()));
+            let next = current.begin().unwrap();
+            assert_eq!(next.attempt, attempt);
+            last_generation = next.generation;
+            current.finish(next, None, now, news_unix_now());
+        }
+        last_generation
+    };
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.clear());
+    let read = lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket);
+    assert_eq!(read.phase, OpenArticlePhase::ColdExhausted(Some(generation)));
+    assert!(read.article.is_none());
+    assert_eq!(read.retry_generation(), Some(generation));
+    assert_eq!(lib.read_open_news_article(&state, 11, "exact").phase, OpenArticlePhase::Stale);
+    assert!(!lib.retry_open_news_article(&state, 11, "exact", generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", wrong_visit, &ticket, generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "other", visit, &ticket, generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 12, "exact", visit, &ticket, generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, request.generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &stranger, generation));
+    state.launch_epoch += 1;
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    state.launch_epoch -= 1;
+    state.steam_id += 1;
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    state.steam_id -= 1;
+    state.country = "US".into();
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    state.country = "FR".into();
+    state.link = client::Link::Offline;
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    state.link = client::Link::Online;
+    assert!(lib.m36v_test_news_queue().is_empty());
+    assert!(lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+    assert_eq!(lib.m36v_test_news_queue(), vec![11]);
+    assert!(matches!(slot.lock().unwrap().phase, EventPhase::Queued(1)));
+    let second = lib.m36v_test_news_fail(11);
+    let read = lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket);
+    assert_eq!(read.phase, OpenArticlePhase::ColdExhausted(None));
+    assert!(read.article.is_none() && read.retry_generation().is_none());
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, second));
+    assert!(lib.m36v_test_news_queue().is_empty());
+    let replacement = Arc::new(Mutex::new(slot.lock().unwrap().clone()));
+    lib.events.insert(11, replacement);
+    assert_eq!(lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket).phase, OpenArticlePhase::Stale);
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, second));
+    lib.bind_news_language(opposite);
+    lib.bind_news_language(language);
+    assert_eq!(lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket).phase, OpenArticlePhase::Stale);
+    assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+}
+
+#[test]
+fn w53_m36v_cold_locale_retry_only_releases_unique_verified_current_gid() {
+    let ctx = egui::Context::default();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 76561198000000001, account: "fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner: 76561198000000001, epoch: 9 });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.country = "FR".into();
+    let language = i18n::language().steam_name();
+    let opposite = if language == "english" { "french" } else { "english" };
+    for mode in 0..4 {
+        let mut lib = Library::m36v_news_locale_fixture(&ctx, &state);
+        lib.bind_news_language(opposite);
+        let visit = egui::Id::new(("locale-fixture", mode));
+        let ticket = lib.begin_open_news_locale(&state, 11, "exact", visit, language).unwrap();
+        let generation = lib.m36v_test_news_fail(11);
+        assert!(lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+        assert_eq!(lib.m36v_test_news_queue(), vec![11]);
+        lib.m36v_test_news_finish(11, mode);
+        let read = lib.read_localized_open_news_article(&state, 11, "exact", visit, &ticket);
+        assert!(read.retry_generation().is_none());
+        if mode == 0 {
+            let (ordinal, article) = read.article.expect("verified exact GID, never old ordinal or other app");
+            assert_eq!((ordinal, article.gid.as_str(), article.title.as_str()),
+                (0, "exact", "Localized synthetic article"));
+        } else {
+            assert_eq!(read.phase, OpenArticlePhase::Missing);
+            assert!(read.article.is_none());
+        }
+        assert!(!lib.retry_localized_open_news_article(&state, 11, "exact", visit, &ticket, generation));
+        assert!(lib.m36v_test_news_queue().is_empty());
+        let weak = Arc::downgrade(&ticket);
+        drop(ticket);
+        assert!(weak.upgrade().is_none(), "provider admission must not keep a retired visit alive");
+    }
 }
 
 #[test]

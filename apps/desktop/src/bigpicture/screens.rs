@@ -6567,7 +6567,9 @@ pub(super) struct NewsVisit {
     // The card projection is capped, but a still-observed GID can move
     // outside it while a child page is open. Keep only this visit's body.
     published: Option<std::sync::Arc<store::events::GameEvent>>,
-    locale_handoff: bool,
+    // Strong ticket only for the accepted current locale; dropping the visit
+    // retires its provider's weak, no-body retry admission.
+    locale_handoff: Option<std::sync::Arc<()>>,
 }
 
 impl NewsVisit {
@@ -6629,7 +6631,7 @@ fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: u
     };
     if !valid_origin { return; }
     let from_home = bp.page() == Page::Tab(Tab::Home);
-    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None, locale_handoff: false }, f.now);
+    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None, locale_handoff: None }, f.now);
     if from_home && bp.page() == Page::News(app, index)
         && bp.news_visit().is_some_and(|ticket| ticket.gid == gid) {
         super::steam_ui::home::news_menu::seal_article(ui.ctx(), bp.page_focus_epoch, app, index, gid);
@@ -6879,7 +6881,7 @@ mod w20_news_visits {
     }
 
     fn ticket(gid: &str) -> NewsVisit {
-        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: false }
+        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: None }
     }
 
     fn article(gid: &str, title: &str) -> store::events::GameEvent {
@@ -6989,7 +6991,7 @@ mod w20_news_visits {
         let french = NewsScope { language: "french", ..scope() };
         bp.sync_news_scope(Some(&french));
         assert!(bp.news_visit().unwrap().can_relocalize(&french));
-        finish_news_locale_begin(&mut bp, &french, false);
+        finish_news_locale_begin(&mut bp, &french, None);
         assert!(bp.news_visit().is_none());
         bp.sync_news_scope(Some(&scope()));
         assert!(bp.news_visit().is_none());
@@ -7890,12 +7892,12 @@ impl NewsLocaleWait {
     }
 }
 
-fn finish_news_locale_begin(bp: &mut BigPicture, scope: &NewsScope, accepted: bool) {
-    if accepted {
+fn finish_news_locale_begin(bp: &mut BigPicture, scope: &NewsScope, accepted: Option<std::sync::Arc<()>>) {
+    if let Some(ticket) = accepted {
         if let Some(visit) = bp.news_visit_mut() {
             visit.scope = scope.clone();
             visit.published = None;
-            visit.locale_handoff = true;
+            visit.locale_handoff = Some(ticket);
         }
     } else {
         // The provider rejected this exact reader scope. A later repaint or
@@ -7963,7 +7965,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             .filter(|(key, _)| *key == visit_id).map(|(_, wait)| wait).unwrap_or_default();
         let attempt = active && wait.due(f.now);
         let result = if attempt {
-            with_library(f.app, f.actions, |lib, ctx| lib.begin_open_news_locale(ctx.state, id, &gid))
+            with_library(f.app, f.actions, |lib, ctx| lib.begin_open_news_locale(ctx.state, id, &gid, visit_id, scope.language))
         } else { None };
         if let Some(accepted) = result {
             ui.ctx().data_mut(|d| d.remove::<(Id, NewsLocaleWait)>(wait_store));
@@ -8018,10 +8020,13 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let retry_epoch = bp.page_focus_epoch;
     // The current single-app raw publication proves the exact GID afresh, even
     // when it moved outside the capped card list. No ordinal or old-body fallback.
-    let locale_handoff = visit.locale_handoff;
+    let locale_ticket = visit.locale_handoff.clone();
+    let locale_handoff = locale_ticket.is_some();
+    let locale_visit_id = private_ui_id(("bp-news-locale", bp.page_state_key(), id, index, &gid, &visit.scope));
     let mut read = with_library(f.app, f.actions, |lib, ctx| {
-        if locale_handoff { lib.read_localized_open_news_article(ctx.state, id, &gid) }
-        else { lib.read_open_news_article(ctx.state, id, &gid) }
+        if let Some(ticket) = locale_ticket.as_ref() {
+            lib.read_localized_open_news_article(ctx.state, id, &gid, locale_visit_id, ticket)
+        } else { lib.read_open_news_article(ctx.state, id, &gid) }
     });
     let event = read.as_mut().and_then(|read| read.article.take()).and_then(|(ordinal, event)| {
         let witness = [(id, ordinal, event.gid.clone())];
@@ -8036,7 +8041,12 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let (title, reason) = read.as_ref().map_or((t!("Article unavailable"), t!("Open the article again.")),
             |read| read.labels());
         let generation = read.as_ref().and_then(|read| read.retry_generation());
-        let retry_id = generation.map(|generation| status_visit.with((retry_epoch, generation)));
+        // A reaccepted locale on the same route cannot reuse an old offer.
+        let retry_id = generation.map(|generation| {
+            if let Some(ticket) = locale_ticket.as_ref() {
+                status_visit.with((retry_epoch, "locale-admission", std::sync::Arc::as_ptr(ticket) as usize, generation))
+            } else { status_visit.with((retry_epoch, generation)) }
+        });
         let (previous, original_focus) = if active {
             let scroll = bp.scroller("page");
             let (scroll_pos, scroll_target) = (scroll.pos, scroll.target);
@@ -8080,11 +8090,21 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 && bp.page() == Page::News(id, index) && bp.page_focus_epoch == retry_epoch
                 && news_scope(f.app) == scope
                 && bp.news_visit().is_some_and(|visit| visit.app == id && visit.index == index
-                    && visit.gid == gid && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)));
+                    && visit.gid == gid && scope.as_ref().is_some_and(|scope| visit.in_scope(scope))
+                    && match (&visit.locale_handoff, &locale_ticket) {
+                        (Some(current), Some(painted)) => std::sync::Arc::ptr_eq(current, painted),
+                        (None, None) => true,
+                        _ => false,
+                    });
             if may_retry {
                 super::mark_reader_frame(ui.ctx(), "news-retry");
-                with_library(f.app, f.actions, |lib, ctx|
-                    lib.retry_open_news_article(ctx.state, id, &gid, generation));
+                with_library(f.app, f.actions, |lib, ctx| {
+                    if let Some(ticket) = locale_ticket.as_ref() {
+                        lib.retry_localized_open_news_article(ctx.state, id, &gid, locale_visit_id, ticket, generation)
+                    } else {
+                        lib.retry_open_news_article(ctx.state, id, &gid, generation)
+                    }
+                });
                 ui.ctx().request_repaint();
             } else {
                 ui.ctx().data_mut(|d| d.insert_temp(news_retry_offer_store(), offer));
@@ -8109,7 +8129,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     if let Some(visit) = bp.news_visit_mut() {
         visit.published = Some(std::sync::Arc::clone(&event));
-        visit.locale_handoff = false;
+        visit.locale_handoff = None;
     }
     bp.bg_want = Some(id);
 
@@ -19257,6 +19277,177 @@ mod m30zp_screens_anchor_tests {
         });
         textures.finish(&mut out);
         result.unwrap()
+    }
+
+    #[test]
+    fn w53_m36v_news_locale_retry_real_home_detail_entries_and_fresh_offer() {
+        isolated("w53_m36v_news_locale_retry_real_home_detail_entries_and_fresh_offer", |ctx, app, commands| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            login(&mut app.state, OWNER, 9);
+            app.state.country = "FR".into();
+            app.state.apps = Some([(11, model::OwnedApp {
+                app_id: 11, kind: "game".into(), name: "Synthetic game".into(), ..Default::default()
+            })].into_iter().collect());
+            publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+            for (from_home, from, to, scale) in [
+                (true, i18n::Lang::English, i18n::Lang::SimplifiedChinese, 1.0),
+                (false, i18n::Lang::SimplifiedChinese, i18n::Lang::English, 1.5),
+            ] {
+                for mode in 0..6 {
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    let origin = if from_home { Page::Tab(Tab::Home) } else { Page::Game(11) };
+                    if !from_home { bp.open(origin, 0.0); }
+                    let origin_focus = Id::new(("fixture-news-origin", from_home, mode));
+                    bp.focus.current = Some(origin_focus);
+                    let mut frame = |app: &mut SteamApp, bp: &mut BigPicture, press: bool,
+                        open: bool| {
+                        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+                        let view = Rect::from_min_max(pos2(0., 64.), pos2(1920., 1028.));
+                        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+                        let mut actions = Vec::new();
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                        }, |ui| {
+                            ui.set_clip_rect(view);
+                            bp.preferred = None;
+                            bp.focus.begin(ui, None, press);
+                            bp.recording_fresh_a = press;
+                            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24., now, x: false, y: false, lb: false, rb: false,
+                                lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                            if open {
+                                // Real provider's original verified card and
+                                // the actual Home/Detail action handler.
+                                let source = with_library(f.app, f.actions, |lib, env|
+                                    lib.read_open_news_article(env.state, 11, "exact").article).flatten();
+                                if let Some((ordinal, event)) = source {
+                                    if from_home {
+                                        record_home_news_intent(ui.ctx(), 11, ordinal, &event.gid);
+                                    } else {
+                                        record_detail_news_intent(ui.ctx(), 11, &[(11, ordinal, event)]);
+                                    }
+                                    open_news_from_intent(bp, ui, &f, 11, ordinal,
+                                        if from_home { news_intent_id() } else { detail_news_intent_id() });
+                                }
+                            } else {
+                                bp.news_body_unavailable = false;
+                                news_page(bp, ui, &mut f, view.top(), 11, 2);
+                            }
+                        });
+                        textures.finish(&mut out);
+                        assert!(actions.is_empty(), "synthetic reader must not issue external actions");
+                        out.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    };
+                    let contains = |text: &[String], needle: &str| text.iter().any(|s| s.contains(needle));
+                    let queue = |app: &mut SteamApp| with_library(app, &mut Vec::new(), |lib, _|
+                        lib.m36v_test_news_queue()).unwrap();
+
+                    crate::builtin::with_language(from, || {
+                        app.registry = extensions::Registry::default();
+                        let library = Library::m36v_news_locale_fixture(ctx, &app.state);
+                        app.registry.register(library);
+                        frame(app, &mut bp, true, true);
+                        assert_eq!(bp.page(), Page::News(11, 2));
+                        assert_eq!(bp.news_visit().unwrap().gid, "exact");
+                        let text = frame(app, &mut bp, false, false);
+                        assert!(contains(&text, "Original synthetic article"));
+                        assert!(contains(&text, "Original synthetic body"));
+                        assert!(queue(app).is_empty());
+                    });
+                    let same_visit = bp.page_state_key();
+                    crate::builtin::with_language(to, || {
+                        let scope = news_scope(app).unwrap();
+                        bp.sync_news_scope(Some(&scope));
+                        let text = frame(app, &mut bp, false, false);
+                        assert!(!contains(&text, "Original synthetic article"));
+                        assert!(!contains(&text, "Original synthetic body"));
+                        assert_eq!(bp.page_state_key(), same_visit);
+                        assert!(bp.news_visit().unwrap().locale_handoff.is_some());
+                        assert!(bp.news_visit().unwrap().published.is_none());
+                        assert_eq!(queue(app), vec![11]);
+                        with_library(app, &mut Vec::new(), |lib, _| lib.m36v_test_news_fail(11)).unwrap();
+                        assert!(queue(app).is_empty());
+
+                        // First terminal frame cannot consume a preexisting
+                        // A, even when the real Retry is freshly focused.
+                        let text = frame(app, &mut bp, true, false);
+                        assert!(contains(&text, t!("Couldn't load news")));
+                        assert!(!contains(&text, "Original synthetic article"));
+                        assert!(!contains(&text, "Original synthetic body"));
+                        assert!(bp.news_visit().unwrap().published.is_none());
+                        assert!(queue(app).is_empty());
+                        let offer = ctx.data(|d| d.get_temp::<NewsRetryOffer>(news_retry_offer_store())).unwrap();
+                        assert!(offer.rect.is_positive());
+                        let text = frame(app, &mut bp, false, false);
+                        assert!(contains(&text, t!("Retry")));
+                        assert_eq!(bp.focus.current, Some(offer.id), "actual retry focus must remain current");
+                        assert!(queue(app).is_empty());
+
+                        if mode == 4 {
+                            let retired = Arc::downgrade(bp.news_visit().unwrap().locale_handoff.as_ref().unwrap());
+                            bp.back(4.0);
+                            assert_eq!(bp.page(), origin);
+                            assert!(bp.news_visit().is_none() && retired.upgrade().is_none());
+                            assert!(queue(app).is_empty());
+                            return;
+                        }
+                        if mode == 5 { return; }
+
+                        frame(app, &mut bp, true, false);
+                        assert_eq!(queue(app), vec![11], "one fresh A queues only the exact AppID");
+                        frame(app, &mut bp, true, false);
+                        assert_eq!(queue(app), vec![11], "same held/replayed activation cannot duplicate the queue");
+                        assert!(bp.news_visit().unwrap().published.is_none());
+
+                        with_library(app, &mut Vec::new(), |lib, _| lib.m36v_test_news_finish(11, mode)).unwrap();
+                        let text = frame(app, &mut bp, false, false);
+                        assert!(!contains(&text, "Original synthetic article"));
+                        assert!(!contains(&text, "Original synthetic body"));
+                        assert!(!contains(&text, "Wrong app synthetic article"));
+                        assert!(!contains(&text, "Wrong ordinal synthetic"));
+                        if mode == 0 {
+                            assert!(contains(&text, "Localized synthetic article"));
+                            assert!(contains(&text, "Localized synthetic body"));
+                            let visit = bp.news_visit().unwrap();
+                            assert_eq!(visit.published.as_ref().unwrap().gid, "exact");
+                            assert!(visit.locale_handoff.is_none());
+                        } else {
+                            assert!(bp.news_visit().unwrap().published.is_none());
+                            assert!(!contains(&text, "Localized synthetic body"));
+                            assert!(ctx.data(|d| d.get_temp::<NewsRetryOffer>(news_retry_offer_store())).is_none());
+                        }
+                        assert!(queue(app).is_empty());
+                        bp.back(5.0);
+                        assert_eq!(bp.page(), origin);
+                        assert!(bp.news_visit().is_none());
+                    });
+                    if mode == 5 {
+                        // A second language switch replaces the actual admission
+                        // and previously painted offer; it cannot spend the old A.
+                        let retired = Arc::downgrade(bp.news_visit().unwrap().locale_handoff.as_ref().unwrap());
+                        crate::builtin::with_language(from, || {
+                            let scope = news_scope(app).unwrap();
+                            bp.sync_news_scope(Some(&scope));
+                            frame(app, &mut bp, true, false);
+                            assert!(retired.upgrade().is_none());
+                            assert_eq!(queue(app), vec![11], "only new locale's normal initial request");
+                            with_library(app, &mut Vec::new(), |lib, _| lib.m36v_test_news_fail(11)).unwrap();
+                            frame(app, &mut bp, true, false);
+                            assert!(queue(app).is_empty(), "old locale retry activation cannot follow the new failure");
+                            bp.back(6.0);
+                            assert_eq!(bp.page(), origin);
+                            assert!(bp.news_visit().is_none());
+                        });
+                    }
+                    assert!(commands.try_recv().is_err(), "no real client operation");
+                }
+            }
+        });
     }
 
     fn publish_inbox(state: &mut client::State, refresh: u64, data: model::Notifications, ticket: &Arc<()>) {
