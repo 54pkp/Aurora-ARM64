@@ -59,6 +59,7 @@ REASONS = {
     "wrong-context-finish": "finish_frame receives a different egui Context than the one that produced this frame; pass the producing Context or its clone",
     "mixed-frame-cache": "same egui Context is consumed by independent texture caches (or one cache is shared across distinct Contexts); keep one cache per Context",
     "unconsumed-clone": "FullOutput/TexturesDelta is cloned before the original frame is consumed, leaving an unconsumed texture delta",
+    "unguarded-frame-path": "one reachable arm can leave the frame without a texture consumer; finish it on both paths or before branching",
     "panic-before-finish": "may panic or exit before FullOutput's TexturesDelta is guarded (epaint Drop double-panics and aborts); finish the frame first or move raw texture assertions into with_frame",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
@@ -197,6 +198,24 @@ class Syntax:
                 pending_fn = ""
         if stack:
             raise ValueError(f"line {tokens[stack[-1]].line}: unclosed delimiter")
+
+        # A closure directly bound to a local that is never mentioned again
+        # cannot run. Do not infer whether a called, passed or returned closure
+        # executes (e.g. catch_unwind or a drop guard can run it).
+        self.unused_closures: dict[int, int] = {}
+        for bar, token in enumerate(self.t):
+            if token not in {"|", "||"}:
+                continue
+            eq = bar - 1 - int(self.at(bar - 1) == "move")
+            binding = eq - 1
+            if self.at(eq) != "=" or not self.declaration(binding) or not IDENT.fullmatch(self.at(binding)):
+                continue
+            limit = self.scope_end(bar)
+            end = self._skip_closure(bar, limit)
+            if end is not None and self.at(end) == ";":
+                name = self.at(binding)
+                if name == "_" or name not in self.t[end + 1:limit]:
+                    self.unused_closures[bar] = end
 
     def at(self, i: int) -> str:
         return self.t[i] if 0 <= i < len(self.t) else ""
@@ -565,6 +584,7 @@ class Syntax:
         path: str = "",
         reported_forgets: set[int] | None = None,
         seen_clones: set[int] | None = None,
+        omit_arm: int = -1,
     ) -> tuple[bool, bool, bool, int | None]:
         """Return (consumer/transfer, shapes, bare-clear, explicit-drop position).
 
@@ -581,7 +601,12 @@ class Syntax:
         if seen_clones is None:
             seen_clones = set()
         for i in range(end, limit):
-            if i < shadow_end or self.at(i) != name or self.at(i - 1) in {".", "::"}:
+            if i < shadow_end:
+                continue
+            if i == omit_arm or i in self.unused_closures:
+                shadow_end = self.pair[i] + 1 if i == omit_arm else self.unused_closures[i]
+                continue
+            if self.at(i) != name or self.at(i - 1) in {".", "::"}:
                 continue
             if self.declaration(i):
                 if self.parent[i] == scope:
@@ -700,6 +725,7 @@ class Syntax:
                             alias, i, i + 2, depth + 1,
                             clone_findings=clone_findings, path=path,
                             reported_forgets=reported_forgets, seen_clones=seen_clones,
+                            omit_arm=omit_arm,
                         )
                         handled |= used
                         shapes |= alias_shapes
@@ -716,7 +742,8 @@ class Syntax:
         if parens is None:
             return None
         call, call_op, call_close = parens
-        if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(call_op)):
+        # macro!(...) / macro_rules! name {...}, not the brace of if !flag.
+        if any(self.at(a - 1) == "!" or self.seq(a - 3, "macro_rules", "!") for a in self.ancestors(call_op)):
             return None
         var = self.at(pos)
         if call == "finish_frame":
@@ -745,6 +772,8 @@ class Syntax:
         parts: set[str] = set()
         shadow_end = -1
         for j in range(scan_start, limit):
+            if j >= shadow_end and j in self.unused_closures:
+                shadow_end = self.unused_closures[j]
             if j < shadow_end or self.at(j) != name or self.at(j - 1) in {".", "::"}:
                 continue
             if self.declaration(j):
@@ -765,6 +794,8 @@ class Syntax:
             ):
                 continue
             call = self.call_name(j)
+            if self.seq(j + 1, ".", "shapes"):
+                continue  # let _ = &out.shapes is not a discard of the frame.
             if self.wildcard(j) or call in DISCARD_CALLS:
                 return None
             if self.seq(j + 1, ".", "drop_without_applying_deltas", "("):
@@ -864,6 +895,56 @@ class Syntax:
                 return p
         return end
 
+    def missing_guard_arm(self, name: str, start: int, scan_start: int, call_op: int,
+                          names: set[str], path: str) -> Finding | None:
+        """Recheck without the arm containing the first guard; keep all other transfers.
+
+        Deliberately handle only simple run-time if predicates, not constant
+        folding, irrefutable patterns, or proofs based on prior delta inspection.
+        Neither a guard on the other arm nor a later fallback is lost.
+        """
+        for arm in self.ancestors(call_op):
+            if arm < scan_start:
+                break  # The frame itself was produced inside this block.
+            if self.at(arm) != "{":
+                continue
+            other = self.at(arm - 1) == "else" and self.at(arm - 2) == "}"
+            then = self.pair[arm - 2] if other else arm
+            head = self.statement_start(then)
+            head += int(self.at(head) == "else")
+            if self.at(head) != "if":
+                continue
+            lo = head + 1 + int(self.at(head + 1) == "!")
+            # A flag, field, or predicate call; do not guess the feasibility
+            # of constant/compound comparisons or tests on the output itself.
+            cond = [self.at(k) for k in self.siblings(lo, then)]
+            if cond[-1:] == ["("]:
+                cond.pop()
+            if (not cond or len(cond) % 2 == 0 or cond[-1].isupper()
+                    or any(not IDENT.fullmatch(w) if i % 2 == 0 else w not in {".", "::"}
+                           for i, w in enumerate(cond))
+                    or any(w in names or w in {"true", "false", "!"} for w in self.t[lo:then])):
+                continue
+            # Explicitly non-returning alternative does not drop this local.
+            opposite = then if other else self.pair[then] + 2
+            if (other or self.seq(opposite - 1, "else", "{")) and any(
+                w in {"loop", "abort", "exit", "unreachable_unchecked"}
+                for w in self.t[opposite + 1:self.pair[opposite]]
+            ):
+                continue
+            if any(self.at(i) in names and self.seq(i + 1, ".", "textures_delta")
+                   for i in range(scan_start, head)):
+                continue  # The predicate may encode a previously checked empty delta.
+            handled, _, cleared, _ = self.local_usage(name, start, scan_start, omit_arm=arm)
+            if not (handled or cleared):
+                f = self.evidence(head, then, "unguarded-frame-path", path, head)
+                missing = "true" if other else "false"
+                guard = self.evidence(call_op - 1, self.pair[call_op] + 1, f.code, path)
+                sig = hashlib.sha256(f"{f.signature}:{guard.signature}:{missing}".encode("ascii")).hexdigest()
+                return Finding(f.path, f.line, f.code, sig,
+                               f"`{name}` has no evident consumer on the {missing} path")
+        return None
+
     def pre_finish_panics(
         self, name: str, start: int, scan_start: int, path: str, reported: set[int]
     ) -> list[Finding]:
@@ -880,10 +961,11 @@ class Syntax:
                 break
             anc = par
         guard_limit = self.statement_start(anc)
+        missing = self.missing_guard_arm(name, start, scan_start, call_op, names, path)
+        results: list[Finding] = [missing] if missing else []
         if guard_limit <= scan_start:
-            return []
+            return results
 
-        results: list[Finding] = []
 
         def touches_raw_delta(lo: int, hi: int) -> str | None:
             for m in range(lo, hi - 2):
@@ -982,6 +1064,20 @@ class Syntax:
                         emit(k, self.statement_start(k), call_close + 1, f".{w}()")
                     k = call_close + 1
                     continue
+                if w == name and self.parent[k] == scope and self.seq(k + 1, ".", "shapes", "["):
+                    # Direct let RHS on the producer's straight-line path only:
+                    # no guarded branches, short-circuit expressions, unrelated
+                    # indexing, safe .get/.first, or accesses after the guard.
+                    stmt = self.statement_start(k)
+                    lhs = self.t[stmt:k]
+                    index = self.at(k + 4)
+                    if (self.pair[k + 3] == k + 5 and (IDENT.fullmatch(index) or re.fullmatch(r"\d\w*", index))
+                            and lhs[:1] == ["let"] and "=" in lhs
+                            and lhs[lhs.index("=") + 1:] in ([], ["&"], ["&", "mut"])
+                            and not self.rebound(name, scan_start, k) and not stmt_hit and k not in reported):
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, k, self.pair[k + 3] + 1, f"index into {name}.shapes")
                 if w == "return" and self.at(k - 1) not in {".", "::"}:
                     if not stmt_hit and k not in reported:
                         reported.add(k)
