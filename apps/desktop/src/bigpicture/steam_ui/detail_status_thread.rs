@@ -67,6 +67,7 @@ struct Reader {
     origin: Origin,
     visit: DetailFriendThreadVisit,
     parent_scroll: Scroller,
+    parent_gap: Option<f32>,
     parent_key: String,
     scale: f32,
     last_focus: Option<Id>,
@@ -164,6 +165,58 @@ fn put_parked(ctx: &Context, parked: ParkedReply) {
 type Stored = Arc<Mutex<Reader>>;
 fn key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-visit", ctx.viewport_id())) }
 fn back_key(ctx: &Context) -> Id { Id::unique(("detail-friend-thread-back-fence", ctx.viewport_id())) }
+// Only a current accepted opener supplies a measured bookmark. It never
+// stores a response, input edge, or capability and is local to this viewport.
+#[derive(Clone, Copy)]
+struct OpenGap { intent: DetailNavIntent, snapshot: u64, frame: u64, gap: f32 }
+#[derive(Clone, Copy)]
+struct ReturnGap { origin: Origin, frame: u64, gap: f32 }
+
+fn gap_key(ctx: &Context, returning: bool) -> Id {
+    Id::unique(("detail-friend-thread-opener-gap", ctx.viewport_id(), returning))
+}
+
+fn measured_gap(rect: Rect, clip: Rect, scale: f32) -> Option<f32> {
+    let valid = |rect: Rect| rect.is_positive()
+        && [rect.left(), rect.top(), rect.right(), rect.bottom()].into_iter().all(f32::is_finite);
+    (valid(rect) && valid(clip) && scale.is_finite() && scale > 0.0)
+        .then(|| (rect.top() - clip.top()) / scale).filter(|gap| gap.is_finite())
+}
+
+fn correct_return_gap(bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, snapshot: u64,
+    rect: Rect, clip: Rect, scale: f32, interactive: bool) -> bool
+{
+    let ctx = ui.ctx();
+    if !real_pass(ctx) { return false; }
+    let key = gap_key(ctx, true);
+    let Some(anchor) = ctx.data(|d| d.get_temp::<ReturnGap>(key)) else { return false; };
+    if anchor.origin.nav != intent.scope || intent.target != DetailNavTarget::Comments(anchor.origin.target) {
+        return false;
+    }
+    // Matching the row consumes the one-shot bookmark, even if the live
+    // snapshot changed or this pass cannot safely correct its geometry.
+    ctx.data_mut(|d| d.remove::<ReturnGap>(key));
+    if !interactive || anchor.origin.snapshot != snapshot
+        || bp.focus.current != Some(anchor.origin.focus())
+    { return false; }
+    let Some(gap) = measured_gap(rect, clip, scale) else { return false; };
+    let desired = (anchor.gap * scale).clamp(0.0, (clip.height() - rect.height()).max(0.0));
+    let scroll = bp.scroller("page");
+    let pos = scroll.pos + (gap * scale - desired);
+    if !pos.is_finite() { return false; }
+    // The root clamps against the real content extent after painting. The
+    // next frame uses these corrected coordinates; this frame must not also
+    // reveal or activate the old geometry.
+    scroll.pos = pos.max(0.0);
+    scroll.target = scroll.pos;
+    bp.focus.moved = false;
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.recording_fresh_a = false;
+    ctx.request_repaint();
+    true
+}
+
 fn saved(ctx: &Context) -> Option<Stored> {
     let key = key(ctx);
     ctx.data(|d| d.get_temp::<Stored>(key))
@@ -199,8 +252,10 @@ pub(super) fn opener(bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, snap
     let height = (44.0 * s).max(crate::bigpicture::paint::MIN_HIT_TARGET_PX).max(galley.size().y + 16.0 * s);
     let rect = Rect::from_min_size(area.min, vec2(area.width(), height));
     let id = intent.scope.focus_id(intent.target);
-    let visible = interactive && detail_secondary_hit_rect(rect).is_positive()
-        && clip.intersect(ui.clip_rect()).contains_rect(detail_secondary_hit_rect(rect));
+    let viewport = clip.intersect(ui.clip_rect());
+    let correcting = correct_return_gap(bp, ui, intent, snapshot, rect, viewport, s, interactive);
+    let visible = interactive && !correcting && detail_secondary_hit_rect(rect).is_positive()
+        && viewport.contains_rect(detail_secondary_hit_rect(rect));
     let controller = detail_secondary_controller(bp, id);
     let hit = bp.focus.item(ui, id, rect, if visible { clip } else { Rect::NOTHING }, Place::Page);
     if let Some(response) = &hit.response {
@@ -208,6 +263,12 @@ pub(super) fn opener(bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, snap
     }
     let accepted = observe_detail_gesture(ui, ("detail-comments", id), Some(Id::new((intent.scope, intent.target, snapshot))),
         rect, clip, &hit, visible, controller);
+    if accepted && real_pass(ui.ctx()) && let Some(gap) = measured_gap(rect, viewport, s) {
+        let ctx = ui.ctx();
+        let key = gap_key(ctx, false);
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(key, OpenGap { intent, snapshot, frame, gap }));
+    }
     if rect.intersects(clip) {
         let p = ui.painter().with_clip_rect(clip.intersect(rect));
         let ink = super::paint_detail_activity_event_surface(&p, rect, hit.focused, hit.glow);
@@ -247,6 +308,12 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
     let park=parked_key(ctx);
     ctx.data_mut(|d|d.get_temp_mut_or_default::<Vec<ParkedReply>>(park)
         .retain(|p|p.origin.same_thread(origin)));
+    let gap_slot = gap_key(ctx, false);
+    let parent_gap = ctx.data(|d| d.get_temp::<OpenGap>(gap_slot)).filter(|mark|
+        mark.frame == origin.opened && mark.snapshot == snapshot
+            && mark.intent.scope == nav && mark.intent.target == DetailNavTarget::Comments(target))
+        .map(|mark| mark.gap);
+    ctx.data_mut(|d| d.remove::<OpenGap>(gap_slot));
     let parent_scroll = *bp.scroller("page");
     let parent_key = bp.page_state_key();
     *bp.scroller("page") = Scroller::default();
@@ -255,7 +322,7 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
     bp.focus.by_pointer = false;
     let key = key(ctx);
     ctx.data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
-        origin, visit, parent_scroll, parent_key, scale: f.s, last_focus: None, first_draw: true,
+        origin, visit, parent_scroll, parent_gap, parent_key, scale: f.s, last_focus: None, first_draw: true,
         resume_pending: true, editor_scroll: None,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions: Actions::default(), intent: None, suspended: None,
@@ -366,6 +433,14 @@ impl Reader {
         }).or_else(|| self.suspended.take());
         self.fail(Stage::Unknown);
         self.suspended = suspended;
+    }
+
+    fn lose_visibility(&mut self, stage: Stage, scroll: Scroller) {
+        if stage == Stage::Unknown && may_suspend_draft(&self.actions) {
+            self.suspend_for_readback((scroll, self.scale));
+        } else {
+            self.fail(stage);
+        }
     }
 
     fn begin(&mut self, f: &Frame, ctx: &Context, older: bool) {
@@ -678,6 +753,25 @@ pub(super) fn owns_page(bp: &BigPicture, ctx: &Context) -> bool {
 pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
     let ctx = ui.ctx();
     if !real_pass(ctx) { return None; }
+    let gap_slot = gap_key(ctx, true);
+    if let Some(anchor) = ctx.data(|d| d.get_temp::<ReturnGap>(gap_slot)) {
+        let frame = ctx.cumulative_frame_nr();
+        let input = f.stick_scroll != 0.0 || f.lb || f.rb || f.start || bp.focus.last_dir.is_some()
+            || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
+                || i.pointer.any_pressed() || i.pointer.any_released()
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y != 0.0))
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true,
+                    key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
+                        | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, .. })));
+        if input || !active_surface(bp, ui, f) || !anchor.origin.same_page(bp, f.app)
+            || bp.focus.current != Some(anchor.origin.focus()) || frame.saturating_sub(anchor.frame) > 1
+            || !anchor.origin.source(&f.app.state).is_some_and(|post|
+                DetailFriendThreadVisit::source_revision(&f.app.state, post, anchor.origin.nav.language)
+                    == Some(anchor.origin.snapshot))
+        {
+            ctx.data_mut(|d| d.remove::<ReturnGap>(gap_slot));
+        }
+    }
     // Navigation/logout/source replacement must retire hidden drafts too.
     let park=parked_key(ctx);
     let family=HomeFriendThreadVisit::verified_home_family(&f.app.state);
@@ -708,6 +802,7 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
         bp.focus.by_pointer = false;
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
+        bp.focus.moved = true;
         bp.recording_fresh_a = false;
         f.lb = false; f.rb = false; f.start = false;
     } else if reader.origin.owner_current(f.app) && current_source(&reader, f.app)
@@ -773,6 +868,13 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
         put_parked(ctx,parked);
     }
     let restore = reader.restore(bp, app, Some(scale));
+    let gap_slot = gap_key(ctx, true);
+    let anchor = reader.parent_gap.filter(|_| restore == reader.origin.focus())
+        .map(|gap| ReturnGap { origin: reader.origin, frame, gap });
+    ctx.data_mut(|d| {
+        d.remove::<ReturnGap>(gap_slot);
+        if let Some(anchor) = anchor { d.insert_temp(gap_slot, anchor); }
+    });
     reader.fail(Stage::Unavailable);
     let slot = key(ctx);
     let fence = BackFence { nav: reader.origin.nav, frame, keyboard: from_keys };
@@ -838,7 +940,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         // the old receipt. Unavailable source stays disabled until Back.
         let stage = if active && current_source(&reader, f.app) { Stage::Unknown } else { Stage::Unavailable };
         if real_pass(ctx) {
-            reader.fail(stage);
+            reader.lose_visibility(stage, *bp.scroller("page"));
             if active && (was_editing || reader.actions.retired_focus(screen, bp.focus.current, false)) {
                 reader.editor_scroll = None;
                 bp.focus.take_press();
@@ -1431,6 +1533,7 @@ mod tests {
             origin,
             visit,
             parent_scroll: Scroller::default(),
+            parent_gap: None,
             parent_key: String::new(),
             scale,
             last_focus: None,
@@ -1452,6 +1555,126 @@ mod tests {
         let slot = key(ctx);
         ctx.data_mut(|d| d.insert_temp(slot, Arc::clone(&stored)));
         (stored, Some(cursor))
+    }
+
+    #[test]
+    fn w53_detail_thread_return_remeasures_exact_comment_gap_after_parent_reflow() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let clip = view.with_min_y(80.0);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    for (manual, stale) in [(false, false), (true, false), (false, true)] {
+                        let ctx = Context::default();
+                        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        let (mut app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, scale);
+                        let intent = DetailNavIntent { scope: origin.nav,
+                            target: DetailNavTarget::Comments(origin.target) };
+                        let focus = origin.focus();
+                        let original_pos = 140.0 * scale;
+                        let original_gap = 120.0 * scale;
+                        let reflow = 86.0 * scale;
+                        let mut input = RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                        bp.scroller("page").pos = original_pos;
+                        bp.scroller("page").target = original_pos;
+                        for (frame, fresh) in [false, true].into_iter().enumerate() {
+                            let mut opened = false;
+                            let mut actions = Vec::new();
+                            let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24.0, now: 0.1 * frame as f64, x: false, y: false,
+                                lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                            let mut out = ctx.run_ui(input.clone(), |ui| {
+                                ui.set_clip_rect(clip);
+                                bp.focus.current = Some(focus);
+                                bp.focus.by_pointer = false;
+                                bp.recording_fresh_a = fresh;
+                                bp.focus.begin(ui, None, fresh);
+                                let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap), vec2(320.0, 1.0));
+                                opened = opener(&mut bp, ui, intent, origin.snapshot, rect, clip, scale, true).1;
+                                if opened { open(&mut bp, ui, &f, origin.nav, origin.target, origin.snapshot); }
+                                bp.focus.end(&[focus], focus);
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(opened, fresh);
+                        }
+                        let stored = saved(&ctx).expect("the accepted Comments row opens its real reader");
+                        let gap = stored.lock().unwrap().parent_gap.expect("measured opener gap");
+                        assert!((gap - 120.0).abs() < 0.01);
+                        let result = consume_back(&mut bp, &ctx, &app, false, scale);
+                        assert!(matches!(result, Some(FriendOverflowBack::Collapsed(id)) if id == focus));
+                        bp.focus.current = Some(focus);
+
+                        let mut opened = false;
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: if manual { 12.0 } else { 0.0 } };
+                        let mut out = ctx.run_ui(input.clone(), |ui| {
+                            ui.set_clip_rect(clip);
+                            bp.focus.begin(ui, None, false);
+                            let _ = retire_elsewhere(&mut bp, ui, &mut f);
+                            let rect = Rect::from_min_size(pos2(24.0, clip.top() + original_gap + reflow),
+                                vec2(320.0, 1.0));
+                            let snapshot = if stale { origin.snapshot.wrapping_add(1) } else { origin.snapshot };
+                            opened = opener(&mut bp, ui, intent, snapshot, rect, clip, scale, true).1;
+                            bp.focus.end(&[focus], focus);
+                        });
+                        textures.finish(&mut out);
+                        assert!(!opened);
+                        let scroll = *bp.scroller("page");
+                        let adjustment = if manual || stale { 0.0 } else { reflow };
+                        assert!((scroll.pos - original_pos - adjustment).abs() < 0.01);
+                        assert!((scroll.target - scroll.pos).abs() < 0.01);
+                        let slot = gap_key(&ctx, true);
+                        assert!(ctx.data(|d| d.get_temp::<ReturnGap>(slot)).is_none());
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_detail_thread_visibility_gap_keeps_only_local_draft_for_verified_retry() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    let ctx = Context::default();
+                    let (app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, scale);
+                    let draft = "本地草稿 · local draft";
+                    let (stored, cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+                    let mut reader = stored.lock().unwrap();
+                    reader.stage = Stage::LoadingOlder;
+                    let scroll = bp.scroller("page");
+                    scroll.pos = 110.0 * scale;
+                    scroll.target = scroll.pos;
+                    // This is the branch taken after the real visible lease
+                    // refuses renewal but the source is still current. No
+                    // engine/network request is needed to exercise the branch.
+                    reader.lose_visibility(Stage::Unknown, *scroll);
+                    let saved = reader.suspended.as_ref().expect("same-source unsent draft");
+                    assert_eq!(saved.text, draft);
+                    assert_eq!(saved.cursor, cursor);
+                    assert_eq!(saved.scroll.0.pos, scroll.pos);
+                    assert_eq!(saved.scroll.1, scale);
+                    assert!(reader.actions.draft.is_empty() && reader.access.is_none() && reader.pending.is_none());
+                    assert_eq!(reader.stage, Stage::Unknown);
+                    assert!(!may_restore_suspended_reply(Some(true), false, false));
+                    assert!(!may_restore_suspended_reply(Some(true), true, true));
+                    assert!(may_restore_suspended_reply(Some(true), true, false));
+                    reader.lose_visibility(Stage::Unavailable, *scroll);
+                    assert!(reader.suspended.is_none());
+
+                    reader.stage = Stage::LoadingOlder;
+                    reader.actions.draft = draft.into();
+                    reader.actions.sending = true;
+                    reader.lose_visibility(Stage::Unknown, *scroll);
+                    assert!(reader.suspended.is_none() && reader.actions.draft.is_empty());
+                }
+            });
+        }
     }
 
     #[test]
