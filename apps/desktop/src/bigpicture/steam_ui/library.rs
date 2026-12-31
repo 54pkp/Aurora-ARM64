@@ -4174,11 +4174,63 @@ pub(crate) fn take_root_edit_receipt(bp:&BigPicture,ui:&Ui,scope:FilterScope,key
         && p.stamp==stamp && Some(p.focus)==bp.focus.current)
 }
 
+type CardTouchId = (egui::TouchDeviceId, egui::TouchId);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardPointerSource { Mouse, Touch(CardTouchId) }
+
+// Only populated for the ordinary Installed grid. The native and projected
+// edges are evidence for *one* egui click, never independent activations.
+// Native End can differ from the last pointer position without any Move.
+#[derive(Default)]
+struct InstalledTouchFrame {
+    contact: Option<CardTouchId>,
+    bounds: Option<Rect>,
+    start: bool,
+    end: bool,
+    invalid: bool,
+}
+
+impl InstalledTouchFrame {
+    fn observe(&mut self, event: &egui::Event) {
+        let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return };
+        let contact = (*device_id, *id);
+        self.invalid |= !pos.is_finite() || self.end
+            || self.contact.is_some_and(|old| old != contact)
+            || (*phase == egui::TouchPhase::Start && self.contact.is_some())
+            || *phase == egui::TouchPhase::Cancel;
+        self.contact = Some(contact);
+        let sample = Rect::from_min_max(*pos, *pos);
+        self.bounds = Some(self.bounds.map_or(sample, |bounds| bounds.union(sample)));
+        self.start |= *phase == egui::TouchPhase::Start;
+        self.end |= *phase == egui::TouchPhase::End;
+    }
+
+    fn source_on_press(&self, rect: Rect) -> Option<CardPointerSource> {
+        if self.invalid { return None; }
+        match self.contact {
+            None => Some(CardPointerSource::Mouse),
+            Some(id) if self.start && self.bounds.is_some_and(|r| rect.contains_rect(r)) =>
+                Some(CardPointerSource::Touch(id)),
+            Some(_) => None,
+        }
+    }
+
+    fn still_on(&self, source: CardPointerSource, rect: Rect) -> bool {
+        !self.invalid && self.contact.is_none_or(|id| source == CardPointerSource::Touch(id)
+            && self.bounds.is_some_and(|r| rect.contains_rect(r)))
+    }
+
+    fn released_on(&self, source: CardPointerSource, rect: Rect) -> bool {
+        self.still_on(source, rect) && (source == CardPointerSource::Mouse || self.end)
+    }
+}
+
 #[derive(Clone, Default)]
 struct CardPaintHistory {
     previous: CardPaintFrame,
     current: CardPaintFrame,
-    pointer: Option<(Id, Rect)>,
+    pointer: Option<(Id, Rect, CardPointerSource)>,
     consumed: Option<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     root_contact:Option<(Id,Rect,crate::bigpicture::RecordingContactDown)>,
@@ -4207,7 +4259,7 @@ impl CardPaintHistory {
 
     fn visible(&mut self, key: Id, rect: Rect, fully_settled: bool) -> bool {
         if !fully_settled {
-            if self.pointer.is_some_and(|(id, _)| id == key) {
+            if self.pointer.is_some_and(|(id, _, _)| id == key) {
                 self.pointer = None;
             }
             return false;
@@ -4230,6 +4282,7 @@ pub(super) struct LibraryCardActivation {
     release: Option<Pos2>,
     down: bool,
     pointer_busy: bool,
+    native: InstalledTouchFrame,
     paint: CardPaintHistory,
     installed_copies: Option<std::sync::Arc<InstalledCardCopies>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4275,12 +4328,15 @@ impl LibraryCardActivation {
         ));
         let frame = ui.ctx().cumulative_frame_nr();
         let mut history = ui.data(|d| d.get_temp::<CardPaintHistory>(key)).unwrap_or_default();
+        let repeated_pass = history.current.epoch == Some((frame, scope));
         history.begin(frame, scope);
 
-        let (press, release, down, pointer_busy, wheel, ambiguous) = ui.input(|i| {
+        let (press, release, down, pointer_busy, wheel, ambiguous, mut native) = ui.input(|i| {
+            let mut native = InstalledTouchFrame::default();
             let (mut press, mut release) = (None, None);
             let mut ambiguous = false;
             for event in &i.raw.events {
+                if installed_capsules { native.observe(event); }
                 if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = event {
                     if *pressed {
                         ambiguous |= press.replace(*pos).is_some() || release.is_some();
@@ -4291,12 +4347,12 @@ impl LibraryCardActivation {
             }
             let down = i.pointer.primary_down();
             let busy = down || i.pointer.primary_pressed() || i.pointer.primary_released()
-                || press.is_some() || release.is_some();
+                || press.is_some() || release.is_some() || native.contact.is_some();
             let wheel = library_vertical_wheel_active(i);
             if ambiguous {
-                (None, None, down, busy, wheel, true)
+                (None, None, down, busy, wheel, true, native)
             } else {
-                (press, release, down, busy, wheel, false)
+                (press, release, down, busy, wheel, false, native)
             }
         });
         let manual = input.stick_scroll != 0.0 || (wheel && ui.rect_contains_pointer(input.view));
@@ -4308,13 +4364,20 @@ impl LibraryCardActivation {
             && super::super::handoff::focused(ui.ctx()) && bp.library_filter_drawer.is_none()
             && input.returned_collection.is_none();
         let resting = scrolling < 0.5 && !manual && !paging;
-        if !active || !resting || ambiguous || press.is_some() {
+        // A second down cannot re-label a held native touch as a mouse click.
+        // Reprocessing the same physical frame on a retained layout pass
+        // is not a second down; Focus still owns once-per-frame arbitration.
+        if installed_capsules && !repeated_pass && history.pointer.is_some() && (native.start || press.is_some()) {
+            native.invalid = true;
+        }
+        if !active || !resting || ambiguous || press.is_some() || native.start
+            || history.pointer.is_some_and(|(_, rect, source)| !native.still_on(source, rect)) {
             history.pointer = None;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !active || !resting || ambiguous {history.root_contact=None;}
         Self { key, frame, owner: model.filter_scope.map(|scope| scope.owner), active, manual,
-            paging, resting, press, release, down, pointer_busy, paint: history, installed_copies,
+            paging, resting, press, release, down, pointer_busy, native, paint: history, installed_copies,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             root_edit:matches!(source,"collections"|"responsive-collections"),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4378,7 +4441,7 @@ impl LibraryCardActivation {
                     // Equal AppID, focus ID, count and geometry do not prove
                     // the same live manifest copy in both actual frames.
                     self.paint.previous.complete.remove(&id);
-                    if self.paint.pointer.is_some_and(|(old, _)| old == id) {
+                    if self.paint.pointer.is_some_and(|(old, _, _)| old == id) {
                         self.paint.pointer = None;
                     }
                 }
@@ -4415,15 +4478,17 @@ impl LibraryCardActivation {
 
         if ready && self.press.is_some_and(|p| visible.contains(p))
             && hit.response.as_ref().is_some_and(|r| r.enabled())
+            && let Some(source) = self.native.source_on_press(visible)
         {
-            self.paint.pointer = Some((id, rect));
+            self.paint.pointer = Some((id, rect, source));
         }
         if !hit.activated {
             return false;
         }
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
         let pointer = self.release.is_some_and(|p| visible.contains(p))
-            && self.paint.pointer == Some((id, rect))
+            && self.paint.pointer.is_some_and(|(old, shown, source)|
+                old == id && shown == rect && self.native.released_on(source, visible))
             && hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let controller = !clicked && !self.pointer_busy && hit.focused;
         if ready && (pointer || controller) && self.paint.consumed != Some(self.frame) {
@@ -4462,7 +4527,7 @@ impl LibraryCardActivation {
             // Retire the old paint/press even when the new filter has exactly
             // the same count and rectangle. Do not carry its pointer capture.
             self.paint.previous.complete.remove(&id);
-            if self.paint.pointer.is_some_and(|(old, _)| old == id) {
+            if self.paint.pointer.is_some_and(|(old, _, _)| old == id) {
                 self.paint.pointer = None;
             }
         }
@@ -4482,8 +4547,8 @@ impl LibraryCardActivation {
             ui.data_mut(|d| d.insert_temp(self.key, self.paint));
             return;
         }
-        if self.release.is_some() || !self.down
-            || self.paint.pointer.is_some_and(|(id, rect)| self.paint.current.complete.get(&id) != Some(&rect))
+        if self.release.is_some() || self.native.end || !self.down
+            || self.paint.pointer.is_some_and(|(id, rect, _)| self.paint.current.complete.get(&id) != Some(&rect))
         {
             self.paint.pointer = None;
         }
@@ -16123,6 +16188,47 @@ mod tests {
             let partial=Rect::from_min_max(view.min,pos2(view.right(),rect.center().y));
             assert_eq!(frame(&mut bp,&model,&all,false,vec![],partial).0,None);
             assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(tap,false)],view).0,None);
+
+            // Actual egui-winit shape: no intermediate Move; the projected
+            // primary up still points at the start even when the finger ends outside.
+            let touch=|device,contact,phase,pos| Event::Touch {
+                device_id:egui::TouchDeviceId(device), id:egui::TouchId(contact), phase, pos, force:None,
+            };
+            let start=|| vec![Event::PointerMoved(tap),pointer(tap,true),touch(1,7,egui::TouchPhase::Start,tap)];
+            let end=|device,contact,pos| vec![pointer(tap,false),touch(device,contact,egui::TouchPhase::End,pos)];
+            let outside=pos2(rect.right()+1.0,tap.y);
+            assert!(!rect.contains(outside));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view),(None,Some(rect)));
+            assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,end(1,7,outside),view).0,None,
+                "the native endpoint, not just the projected up, must be on the card");
+            assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,end(1,7,tap),view).0,Some(LibraryAction::OpenGame(b.app_id)));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            let mut same_frame=start();
+            same_frame.extend(end(1,7,tap));
+            assert_eq!(frame(&mut bp,&model,&all,false,same_frame,view).0,Some(LibraryAction::OpenGame(b.app_id)));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            for (device,contact) in [(2,7),(1,8)] {
+                assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+                assert_eq!(frame(&mut bp,&model,&all,false,end(device,contact,tap),view).0,None);
+                // Clean up the physical owner without replaying its already drained primary up.
+                assert_eq!(frame(&mut bp,&model,&all,false,vec![touch(1,7,egui::TouchPhase::End,tap)],view).0,None);
+            }
+            assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],partial).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,end(1,7,tap),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&replaced,false,end(1,7,tap),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,start(),view).0,None);
+            bp.page_focus_epoch+=1;
+            assert_eq!(frame(&mut bp,&model,&all,false,end(1,7,tap),view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            bp.focus.current=Some(id);
+            assert_eq!(frame(&mut bp,&model,&all,true,vec![],view).0,Some(LibraryAction::OpenGame(b.app_id)));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
         }
     }
 
