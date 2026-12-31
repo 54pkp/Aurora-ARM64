@@ -1490,6 +1490,125 @@ impl ReviewLifetime {
     }
 }
 
+struct NativeReviewCopy {
+    title: std::sync::Arc<egui::Galley>,
+    description: std::sync::Arc<egui::Galley>,
+    info: [std::sync::Arc<egui::Galley>; 3],
+    notice: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl NativeReviewCopy {
+    fn measure(ui: &Ui, width: f32, s: f32, text_s: f32, lines: [&str; 5], notice: Option<&str>) -> Self {
+        use super::steam_ui::modals::zoo::ZooTypeStyle as Style;
+
+        let wrap = |text, style: Style, width| {
+            let mut job = style.layout_job(text, width, text_s);
+            job.wrap.max_rows = usize::MAX;
+            job.wrap.break_anywhere = true;
+            ui.painter().layout_job(job)
+        };
+        let info_w = (width - 24.0 * s).max(1.0);
+        Self {
+            title: wrap(lines[0], Style::HeadingEmphasis, width),
+            description: wrap(lines[1], Style::BodySmall, width),
+            info: [
+                wrap(lines[2], Style::BodySmall, info_w),
+                wrap(lines[3], Style::BodyEmphasis, info_w),
+                wrap(lines[4], Style::Caption, info_w),
+            ],
+            notice: notice.map(|text| wrap(text, Style::BodySmall, width)),
+        }
+    }
+
+    fn info_height(&self, s: f32) -> f32 {
+        self.info.iter().map(|line| line.size().y).sum::<f32>() + 36.0 * s
+    }
+
+    fn height(&self, s: f32) -> f32 {
+        self.title.size().y + self.description.size().y + self.info_height(s) + 24.0 * s
+            + self.notice.as_ref().map_or(0.0, |line| line.size().y + 12.0 * s)
+    }
+
+    fn paint(&self, ui: &mut Ui, aperture: Rect, id: Id, s: f32, active: bool, stick: f32) -> f32 {
+        use super::steam_ui::modals::zoo;
+        if !aperture.is_positive() {
+            return 0.0;
+        }
+        let width = (aperture.width() - 16.0 * s).max(1.0);
+        let mut body_ui = ui.new_child(egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(aperture)
+            .layout(egui::Layout::top_down(egui::Align::Min)));
+        body_ui.set_clip_rect(aperture);
+        egui::ScrollArea::vertical()
+            .id_salt("language-review-copy")
+            .max_width(aperture.width())
+            .max_height(aperture.height())
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .scroll_source(if active { egui::scroll_area::ScrollSource::ALL } else { egui::scroll_area::ScrollSource::NONE })
+            .show(&mut body_ui, |ui| {
+                if active && stick.is_finite() && stick != 0.0 {
+                    ui.scroll_with_delta_animation(vec2(0.0, -stick), egui::style::ScrollAnimation::none());
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(width, self.height(s)), egui::Sense::hover());
+                let p = ui.painter().with_clip_rect(aperture.intersect(ui.clip_rect()));
+                let mut y = rect.top();
+                let text = |left, y: &mut f32, line: &std::sync::Arc<egui::Galley>, gap| {
+                    p.galley(pos2(left, *y), line.clone(), SpPalette::GREYNEUTRAL_12);
+                    *y += line.size().y + gap;
+                };
+                text(rect.left(), &mut y, &self.title, 12.0 * s);
+                if let Some(notice) = &self.notice {
+                    text(rect.left(), &mut y, notice, 12.0 * s);
+                }
+                text(rect.left(), &mut y, &self.description, 12.0 * s);
+                let info = Rect::from_min_size(pos2(rect.left(), y), vec2(width, self.info_height(s)));
+                zoo::paint_field_card(&p, info, false, s);
+                let mut iy = y + 12.0 * s;
+                for line in &self.info {
+                    text(info.left() + 12.0 * s, &mut iy, line, 6.0 * s);
+                }
+            })
+            .state.offset.y
+    }
+}
+
+struct NativeReviewAperture {
+    clip: Rect,
+    body: Rect,
+    cancel: Option<Rect>,
+    apply: Option<Rect>,
+}
+
+fn native_language_review_aperture(card: Rect, view: Rect, pad: f32, button_h: f32, s: f32, offers_download: bool) -> NativeReviewAperture {
+    use super::steam_ui::modals::zoo;
+    let clip = card.intersect(view);
+    let min_hit = paint::MIN_HIT_TARGET_PX;
+    // Always give the complete Cancel hit priority over decorative padding
+    // and explanatory copy. The body never paints in the footer.
+    let pad_x = pad.min(((clip.width() - min_hit) * 0.5).max(0.0));
+    let pad_y = pad.min(((clip.height() - button_h - 16.0 * s) * 0.25).max(0.0));
+    let left = clip.left() + pad_x;
+    let top = clip.top() + pad_y;
+    let width = (clip.width() - 2.0 * pad_x).max(0.0);
+    let bottom = (clip.bottom() - pad_y).max(top);
+    let has_footer = clip.is_positive() && width >= min_hit && bottom - top >= button_h;
+    let footer_top = if has_footer { bottom - button_h } else { bottom };
+    let body_bottom = if has_footer { (footer_top - 8.0 * s).max(top) } else { bottom };
+    let body = Rect::from_min_size(pos2(left, top), vec2(width, body_bottom - top));
+    let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(width * 0.2);
+    let half = (width - gap) * 0.5;
+    let has_apply = has_footer && offers_download && half >= min_hit && body.height() >= 32.0 * s;
+    let button = |x, w| Rect::from_min_size(pos2(x, footer_top), vec2(w, button_h));
+    NativeReviewAperture {
+        clip,
+        body,
+        cancel: has_footer.then(|| button(left, if has_apply { half } else { width })),
+        apply: has_apply.then(|| button(left + half + gap, half)),
+    }
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
     use super::steam_ui::modals::{confirm_card_width, zoo};
 
@@ -1547,91 +1666,86 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
     );
     let rows = review.with((&title, eligible, ui_stamp));
+    if steam_skin {
+        let view = f.view.intersect(ui.clip_rect());
+        if !view.is_positive() {
+            bp.focus.take_press();
+            return f.view.height();
+        }
+        let card_w = confirm_card_width(view, s).max(paint::MIN_HIT_TARGET_PX.min(view.width()));
+        let pad = (24.0 * s).min(card_w * 0.08);
+        let text_s = s * f32::from(ui_stamp.1) / 100.0;
+        let btn_h = (zoo::BUTTON_HEIGHT_CSS * s + (text_s - s).max(0.0) * 24.0)
+            .max(paint::MIN_HIT_TARGET_PX);
+        let max_h = (view.height() - 32.0 * s).max(btn_h).min(view.height());
+        let max_card = Rect::from_center_size(view.center(), vec2(card_w, max_h));
+        let max_layout = native_language_review_aperture(max_card, view, pad, btn_h, s, eligible);
+        let offers_download = max_layout.apply.is_some();
+        let notice = if !eligible { Some(blocked_review_notice(online, hold)) }
+            else if !offers_download { Some(t!("Unavailable")) } else { None };
+        let heading = t!("Update {game}?", game = title.as_str());
+        let copy = NativeReviewCopy::measure(ui, (max_layout.body.width() - 16.0 * s).max(1.0), s, text_s, [
+            &heading,
+            t!("The download may include game updates as well as language files. Your library, platform and branch will stay the same."),
+            &old_line, &new, &lib_line,
+        ], notice);
+        let card_h = (copy.height(s) + 2.0 * pad + 8.0 * s + btn_h)
+            .max(if offers_download { 32.0 * s + 2.0 * pad + 8.0 * s + btn_h } else { btn_h })
+            .min(max_h);
+        let card = Rect::from_center_size(view.center(), vec2(card_w, card_h));
+        let identity = rows.with((
+            card.left().to_bits(), card.top().to_bits(), card.width().to_bits(), card.height().to_bits(),
+            view.left().to_bits(), view.top().to_bits(), view.right().to_bits(), view.bottom().to_bits(),
+            btn_h.to_bits(), offers_download,
+        ));
+        let (can_act, _) = readiness(bp, ui, visit, identity, false);
+        let active = ui.is_enabled() && super::handoff::focused(ui.ctx()) && bp.menu.is_none()
+            && bp.quick_access.is_none() && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open();
+        let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(ui, view, card, s, active, identity, true, 1.0);
+        let layout = native_language_review_aperture(card, view, pad, btn_h, s, offers_download);
+        let stick = if ui.ctx().current_pass_index() == 0 { f.stick_scroll } else { 0.0 };
+        copy.paint(ui, layout.body, identity, s, active, stick);
+        let can_act = can_act && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+        let cancel = Id::unique(("language-cancel", id)).with(identity);
+        bp.preferred = layout.cancel.map(|_| cancel);
+        if !can_act && active {
+            bp.focus.current = bp.preferred;
+        }
+        let cancel_clicked = layout.cancel.is_some_and(|rect| {
+            let hit = zoo::zoo_focus_button(
+                ui, &mut bp.focus, cancel, rect, layout.clip, Some(icons::X), t!("Cancel"),
+                zoo::ZooButtonState::Idle, false, true, s,
+            );
+            let pointer = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            // Controller/keyboard Cancel can still preempt Apply. A pointer
+            // release needs the same retired-on-change entrance witness as
+            // the other pointer targets, including after an overlay returns.
+            hit.activated && (!pointer || entrance.confirmation_allowed())
+        });
+        let apply_ready = can_act && entrance.confirmation_allowed() && layout.apply.is_some();
+        let apply = layout.apply.is_some_and(|rect| {
+            let accept = Id::unique(("language-accept", id, &update.language, update.target_build)).with(identity);
+            let already_focused = bp.focus.current == Some(accept);
+            let hit = zoo::zoo_focus_button(
+                ui, &mut bp.focus, accept, rect, layout.clip, Some(icons::DOWNLOAD), t!("Download update"),
+                zoo::ZooButtonState::PrimaryBlue, false, true, s,
+            );
+            let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            presented_apply(apply_ready, rect, layout.clip, hit.activated, bp.focus.moved, already_focused, clicked)
+        });
+        if !apply_ready { bp.focus.take_press(); }
+        let outside = chrome.dismissed_outside && entrance.confirmation_allowed();
+        let action = review_action((cancel_clicked || outside) && !bp.focus.moved && can_act, apply);
+        finish_review(bp, f, &update, action);
+        return f.view.height();
+    }
+
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
     if !can_act && ui.is_enabled() && super::handoff::focused(ui.ctx())
         && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog {
         bp.focus.current = Some(cancel);
-    }
-
-    if steam_skin {
-        let view = f.view.intersect(ui.clip_rect());
-        let card_w = confirm_card_width(f.view, s);
-        let pad = (24.0 * s).min(card_w * 0.08);
-        let inner_w = (card_w - 2.0 * pad).max(1.0);
-        let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
-        let card_h = (pad * 2.0 + 38.0 * s + 52.0 * s + 116.0 * s + 20.0 * s + btn_h + if eligible { 0.0 } else { 44.0 * s })
-            .min((f.view.height() - 32.0 * s).max(240.0 * s));
-        let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-        // A new review starts the real entrance even before legacy row
-        // readiness. Its identity also changes on title/target/eligibility or
-        // settled geometry changes, preventing clicks through stale rows.
-        let active = ui.is_enabled() && super::handoff::focused(ui.ctx())
-            && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog;
-        let identity = rows.with((card.left().to_bits(), card.top().to_bits(),
-            card.width().to_bits(), card.height().to_bits(), btn_h.to_bits()));
-        let (card,chrome,entrance)=zoo::paint_d01_entrance_gated(ui,view,card,s,active,identity,true,1.0);
-        let apply_ready = can_act && entrance.confirmation_allowed() && ui.ctx().current_pass_index() == 0;
-        let cx = card.left() + pad;
-        let mut cy = card.top() + pad;
-        zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, &t!("Update {game}?", game = title.as_str()), true, s);
-        paragraph_at(
-            ui, f, cx, &mut cy, inner_w,
-            t!("The download may include game updates as well as language files. Your library, platform and branch will stay the same."),
-        );
-        let info_h = 98.0 * s;
-        let info_card = Rect::from_min_size(pos2(cx, cy), vec2(inner_w, info_h));
-        zoo::paint_field_card(ui.painter(), info_card, false, s);
-        let ix = info_card.left() + 14.0 * s;
-        let iw = (info_card.width() - 28.0 * s).max(1.0);
-        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 12.0 * s), Align2::LEFT_TOP, &old_line, zoo::ZooTypeStyle::BodySmall, iw, s);
-        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 40.0 * s), Align2::LEFT_TOP, &new, zoo::ZooTypeStyle::BodyEmphasis, iw, s);
-        zoo::paint_zoo_line(ui.painter(), pos2(ix, info_card.top() + 68.0 * s), Align2::LEFT_TOP, &lib_line, zoo::ZooTypeStyle::Caption, iw, s);
-        cy = info_card.bottom() + 14.0 * s;
-
-        let btn_y = (card.bottom() - pad - btn_h).max(cy + 6.0 * s);
-        if !eligible {
-            paragraph_at(ui, f, cx, &mut cy, inner_w, blocked_review_notice(online, hold));
-            let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(inner_w, btn_h));
-            let cancel_hit = zoo::zoo_focus_button(
-                ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
-                zoo::ZooButtonState::Idle, false, true, s,
-            );
-            let cancel = (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act;
-            bp.focus.take_press();
-            if cancel { bp.back(f.now); }
-            return f.view.height();
-        }
-        let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(inner_w * 0.2);
-        let bw = ((inner_w - gap) * 0.5).max(1.0);
-        let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(bw, btn_h));
-        let accept_r = Rect::from_min_size(pos2(cx + bw + gap, btn_y), vec2(bw, btn_h));
-        let cancel_hit = zoo::zoo_focus_button(
-            ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
-            zoo::ZooButtonState::Idle, false, true, s,
-        );
-        let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
-        let already_focused = bp.focus.current == Some(accept);
-        let accept_hit = zoo::zoo_focus_button(
-            ui, &mut bp.focus, accept, accept_r, view, Some(icons::DOWNLOAD), t!("Download update"),
-            zoo::ZooButtonState::PrimaryBlue, false, true, s,
-        );
-        let accept_clicked = accept_hit
-            .response
-            .as_ref()
-            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        let apply = presented_apply(apply_ready, accept_r, card.intersect(view),
-            accept_hit.activated, bp.focus.moved, already_focused, accept_clicked);
-        // Register/consume both hit paths even when the entrance is blocked;
-        // the unconsumed affirmative cannot leak into the next page/frame.
-        if !apply_ready { bp.focus.take_press(); }
-        let action = review_action(
-            (cancel_hit.activated || chrome.dismissed_outside) && !bp.focus.moved && can_act,
-            apply,
-        );
-        finish_review(bp, f, &update, action);
-        return f.view.height();
     }
 
     let left = f.view.left() + f.pad;
@@ -1692,6 +1806,83 @@ mod tests {
     use super::*;
     use crate::builtin::library::Library;
     use std::fs;
+
+    #[test]
+    fn w53_language_native_review_scrolls_long_copy_without_covering_cancel() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 260.0));
+        let view = screen.shrink(12.0);
+        let card = view.shrink2(vec2(32.0, 4.0));
+        let id = Id::new("language-review-short");
+        let s = 1.5;
+        let title = "Long title / 很长的已安装游戏标题 ".repeat(20);
+        let library = "D:/synthetic game library/安装路径/".repeat(20);
+        let notice = "The verified installation changed. 已核实的安装已变更。".repeat(10);
+        let mut frame = |time, events| {
+            let mut geometry = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+            }, |ui| {
+                let layout = native_language_review_aperture(card, view, 30.0, 64.0, s, false);
+                let copy = NativeReviewCopy::measure(ui, layout.body.width() - 16.0 * s, s, 2.25,
+                    [&title, "Language confirmed only after an explicit action.", "Current: English",
+                        "Next: 中文", &library], Some(&notice));
+                let offset = copy.paint(ui, layout.body, id, s, true, 0.0);
+                geometry = Some((layout, copy.height(s), offset));
+            });
+            textures.finish(&mut out);
+            let (layout, content, offset) = geometry.expect("native review painted");
+            let cancel = layout.cancel.expect("Cancel fits");
+            assert!(layout.clip.contains_rect(cancel));
+            assert!(view.contains_rect(cancel));
+            assert!(!layout.body.intersect(cancel).is_positive());
+            assert!(layout.apply.is_none());
+            assert!(content > layout.body.height() * 2.0);
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(_))));
+            for shape in out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(_))) {
+                assert!(layout.body.contains_rect(shape.clip_rect));
+                assert!(!shape.clip_rect.intersect(cancel).is_positive());
+            }
+            (layout.body.center(), cancel, offset)
+        };
+        let (point, initial_cancel, initial_offset) = frame(1.0, vec![]);
+        assert_eq!(initial_offset, 0.0);
+        frame(1.016, vec![egui::Event::PointerMoved(point)]);
+        frame(1.032, vec![
+            egui::Event::PointerMoved(point),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -260.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE },
+        ]);
+        let (_, stable_cancel, scrolled) = frame(1.096, vec![]);
+        assert_eq!(initial_cancel, stable_cancel);
+        assert!(scrolled > 0.0, "the real body ScrollArea owns the scroll");
+    }
+
+    #[test]
+    fn w53_language_native_review_limited_aperture_keeps_only_full_cancel() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 320.0));
+        let wide = native_language_review_aperture(view.shrink(32.0), view, 30.0, 64.0, 1.5, true);
+        let accept = wide.apply.expect("normal viewport provides both buttons");
+        assert!(wide.clip.contains_rect(accept));
+        assert!(presented_apply(true, accept, wide.clip, true, false, true, false));
+        assert!(!presented_apply(false, accept, wide.clip, true, false, true, true));
+        assert_eq!(review_action(true, true), Some(ReviewAction::Cancel));
+
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(96.0, 93.0));
+        let layout = native_language_review_aperture(view, narrow, 30.0, 64.0, 1.5, true);
+        let cancel = layout.cancel.expect("the last real complete button is Cancel");
+        assert!(layout.clip.contains_rect(cancel));
+        assert!(narrow.contains_rect(cancel));
+        assert!(cancel.height() >= paint::MIN_HIT_TARGET_PX);
+        assert!(layout.apply.is_none());
+        assert!(!layout.body.intersect(cancel).is_positive());
+
+        let clipped = Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 34.0));
+        let preview = native_language_review_aperture(view, clipped, 30.0, 64.0, 1.5, true);
+        assert!(preview.cancel.is_none() && preview.apply.is_none(), "no partial hit targets");
+    }
 
     #[test]
     fn w112_language_d01_consumes_early_a_and_cancel_beats_apply() {
