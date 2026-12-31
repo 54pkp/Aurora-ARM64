@@ -4781,20 +4781,20 @@ impl DpadRows {
         let presets = || mappings.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset"))
             .filter_map(|(_, v)| v.as_obj());
         let base = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
-        let preset = if let Some(name) = selected {
-            let mut matching = presets().filter(|p| p.str("name") == Some(name));
-            matching.next().filter(|_| matching.next().is_none())
-        } else {
-            base
-        };
-        let Some(preset) = preset else { return out; };
-        out.base_editable = base.is_some_and(|b| std::ptr::eq(b, preset));
+        // Read behavior and commands from the same exact base preset. The
+        // legacy startup can differ from the original id-zero edit target.
+        let startup = doc.effective_legacy_startup_key();
+        let Some(name) = selected.or(startup) else { return out; };
+        let mut matching = presets().filter(|p| p.str("name") == Some(name));
+        let Some(preset) = matching.next().filter(|_| matching.next().is_none()) else { return out; };
+        let Some(legacy) = doc.legacy_map_for_set(Some(name), &[]) else { return out; };
         let links = preset.obj("group_source_bindings");
         let mut groups = links.into_iter().flat_map(|l| l.iter()).filter_map(|(id, value)| {
             let mut tokens = value.as_str()?.split_whitespace();
             (tokens.next()? == "dpad" && tokens.next()? == "active").then_some(id)
         });
-        let group = groups.next().filter(|_| groups.next().is_none()).and_then(|id| {
+        let linked_group = groups.next();
+        let group = linked_group.filter(|_| groups.next().is_none()).and_then(|id| {
             let mut matching = mappings.iter().filter_map(|(k, v)| {
                 let group = v.as_obj()?;
                 (k.eq_ignore_ascii_case("group") && group.str("id") == Some(id)).then_some(group)
@@ -4805,32 +4805,41 @@ impl DpadRows {
         out.behavior = group.and_then(|g| g.str("mode")).filter(|s| !s.trim().is_empty())
             .map(|mode| mode.trim().chars().filter(|c| !c.is_control()).take(48).collect::<String>())
             .filter(|mode| !mode.is_empty()).unwrap_or_else(|| t!("D-Pad behavior not declared").into());
-        let (_, sets) = client::parse_vdf_summary(&doc.write());
-        let set = preset.str("name").and_then(|name| {
-            let mut selectable = sets.iter().filter(|s| !s.is_layer && s.name == name);
-            let selected = selectable.next()?;
-            selectable.next().is_none().then_some(selected)
-        });
-        let legacy = doc.legacy_map();
+        // Neither summary nor legacy projection certifies an ambiguous group
+        // (both collect groups by ID). Do not show their commands in that case.
+        if linked_group.is_some() && group.is_none() { return out; }
+        // The existing editor still edits the legacy default. Exposing the
+        // selected set's readback never makes a different set editable.
+        out.base_editable = startup == Some(name) && base.is_some_and(|b| std::ptr::eq(b, preset));
+        let Some(group) = group else { return out; };
+        let group_action = group.obj("gameactions").is_some();
         for (i, key) in DPAD_KEYS.into_iter().enumerate() {
-            let (source, input) = key.steam();
-            let direct: Vec<_> = set.into_iter().flat_map(|s| &s.bindings).filter(|(src, input_name, _)|
-                src == source && input_name == input).flat_map(|(_, _, names)| names).cloned().collect();
-            let group_action = group.is_some_and(|g| g.obj("gameactions").is_some());
-            out.native[i] = !direct.is_empty() || group_action;
-            // A legacy map is the base preset, never evidence for another set.
-            let mapped: Vec<_> = if out.base_editable {
-                legacy.0.get(&key).into_iter().flatten().map(|v| v.display_label()).collect()
-            } else {
-                Vec::new()
-            };
-            let mut labels = direct;
-            labels.extend(mapped);
+            let (_, input) = key.steam();
+            let mut labels = Vec::new();
+            // The generic summary contains ordinary captions too. Only a
+            // typed native command in this exact group can block legacy edits.
+            let commands = group.obj("inputs").and_then(|inputs| inputs.obj(input))
+                .and_then(|input| input.obj("activators")).into_iter().flat_map(|acts| acts.iter())
+                .filter_map(|(_, act)| act.as_obj()?.obj("bindings"))
+                .flat_map(|bindings| bindings.iter()).filter_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("binding").then(|| value.as_str()).flatten()
+                });
+            for command in commands {
+                if let Some(client::Output::Native(_, action)) = client::Output::parse(command)
+                    && !labels.contains(&action) {
+                    labels.push(action);
+                }
+            }
+            out.native[i] = group_action || !labels.is_empty();
+            labels.extend(legacy.0.get(&key).into_iter().flatten().map(|output| match output {
+                client::Output::Unassigned => t!("Unbound").into(),
+                other => other.display_label(),
+            }));
             if !labels.is_empty() {
                 out.bindings[i] = labels.join(", ");
             } else if group_action {
                 out.bindings[i] = t!("Game action (native Steam Input)").into();
-            } else if group.is_some_and(|g| g.obj("inputs").is_some_and(|inputs| inputs.obj(input).is_none())) {
+            } else if group.obj("inputs").is_some_and(|inputs| inputs.get(input).is_none()) {
                 out.bindings[i] = t!("Unbound").into();
             }
         }
@@ -16407,6 +16416,93 @@ mod tests {
             assert!(native_saved_program(&shown,Some(&changed_base),source).is_none());
         }
     }
+
+    fn w53_dpad_caption_document() -> LayoutDocument {
+        LayoutDocument::parse(r#""controller_mappings" {
+            "actions" { "Walk" { "title" "Shared label" } "Drive" { "title" "Shared label" } }
+            "group" { "id" "10" "mode" "dpad" "inputs" {
+                "dpad_north" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "xinput_button Y"
+                } } } }
+            } }
+            "group" { "id" "11" "mode" "four_buttons" "inputs" {
+                "dpad_north" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "xinput_button X"
+                } } } }
+                "dpad_south" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "game_action Drive horn"
+                } } } }
+                "dpad_west" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "unassigned"
+                } } } }
+            } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings" { "10" "dpad active" } }
+            "preset" { "id" "1" "name" "Drive" "group_source_bindings" { "11" "dpad active" } }
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn w53_dpad_caption_reads_exact_selected_preset_independently_of_legacy_edit() {
+        let mut doc = w53_dpad_caption_document();
+        let default = DpadRows::read(Some(&doc));
+        assert_eq!(default.behavior, "dpad");
+        assert_eq!(default.bindings[0], "Pad: Y");
+        assert!(default.base_editable);
+
+        let drive = DpadRows::read_named(Some(&doc), Some("Drive"));
+        assert_eq!(drive.behavior, "four_buttons");
+        assert_eq!(drive.bindings[0], "Pad: X");
+        assert!(drive.bindings[1].to_ascii_lowercase().contains("horn"));
+        assert_eq!(drive.native, [false, true, false, false]);
+        assert_eq!(drive.bindings[2], t!("Unbound"));
+        assert_eq!(drive.bindings[3], t!("Unbound"));
+        assert!(!drive.base_editable);
+
+        doc.set_legacy_startup_set(Some("Drive")).unwrap();
+        let original = doc.write();
+        let fallback = DpadRows::read(Some(&doc));
+        assert_eq!(fallback.behavior, "four_buttons");
+        assert_eq!(fallback.bindings, drive.bindings);
+        assert!(!fallback.base_editable);
+
+        let walk = DpadRows::read_named(Some(&doc), Some("Walk"));
+        assert_eq!(walk.behavior, "dpad");
+        assert_eq!(walk.bindings[0], "Pad: Y");
+        assert!(!walk.base_editable);
+        assert_eq!(doc.write(), original);
+    }
+
+    #[test]
+    fn w53_dpad_caption_refuses_missing_or_ambiguous_identity_and_group() {
+        let doc = w53_dpad_caption_document();
+        let check = |doc: &LayoutDocument, selected| {
+            let rows = DpadRows::read_named(Some(doc), Some(selected));
+            assert!(rows.bindings.iter().all(|label| label == t!("Unknown")));
+            assert_eq!(rows.native, [false; 4]);
+            assert!(!rows.base_editable);
+        };
+        check(&doc, "Shared label");
+        check(&doc, "removed");
+
+        let ambiguous_name = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" { "id" "0" "name" "Same" }
+            "preset" { "id" "1" "name" "Same" }
+        }"#).unwrap();
+        check(&ambiguous_name, "Same");
+
+        for groups in [
+            "",
+            r#""group" { "id" "1" "mode" "dpad" } "group" { "id" "1" "mode" "four_buttons" }"#,
+        ] {
+            let raw = format!(r#""controller_mappings" {{ {groups}
+                "preset" {{ "id" "0" "name" "Base" "group_source_bindings" {{ "1" "dpad active" }} }}
+            }}"#);
+            let mut invalid = LayoutDocument::parse(&raw).unwrap();
+            invalid.set_binding(DPAD_KEYS[0], &client::Output::Pad(client::Control::A));
+            check(&invalid, "Base");
+        }
+    }
+
 
     #[test]
     fn w50_dpad_mode_and_face_commands_follow_exact_selected_set() {
