@@ -576,6 +576,7 @@ pub(super) struct Host {
     launch_options: LaunchOptionsInbox,
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
+    steam_fallback: Option<SteamFallbackTextureCache>,
     reviews: VecDeque<Review>,
     focused_review: Option<u64>,
     // Native review IDs already queued when the owner selected session trust.
@@ -674,12 +675,14 @@ impl Drop for Host {
 }
 
 const LOADING_STEP_INTERVAL: Duration = Duration::from_millis(120);
-const STEAM_FALLBACK_TEX_CTX_KEY: &str = "decky-host-steam-fallback-tex";
 const STEAM_LAST_TOAST_CTX_KEY: &str = "decky-host-steam-last-toast";
 
-#[derive(Clone)]
+// One Host visit owns both the loading pixels and the actual GPU texture.
+// No Context-global cache or cloned handle can outlive a retired visit.
 struct SteamFallbackTextureCache {
     key: (u8, [usize; 2]),
+    ctx: egui::Context,
+    presentation: super::renderer::presentation::ViewPresentation,
     texture: TextureHandle,
 }
 
@@ -1140,6 +1143,7 @@ impl Host {
             launch_options,
             frames,
             image: None,
+            steam_fallback: None,
             reviews: VecDeque::default(),
             focused_review: None,
             session_sweep: None,
@@ -1288,8 +1292,8 @@ impl Host {
         self.editor.cancel();
         self.keys.clear();
         self.image = None;
+        self.steam_fallback = None;
         self.ctx.data_mut(|d| {
-            d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
             d.remove_temp::<Option<&'static str>>(egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY));
         });
         self.reviews.clear();
@@ -1312,6 +1316,7 @@ impl Host {
         self.always_render && self.failure.is_none() && !self.fixture && self.loopback_view.is_none()
     }
     pub(super) fn pause(&mut self) {
+        self.steam_fallback = None;
         self.back_pressure_until = None;
         self.launch_options.retire();
         if self.loopback_view.take().is_some() {
@@ -1525,12 +1530,22 @@ impl Host {
         v.get("domAckAttempt").is_some() || v.get("domAccepted").is_some()
     }
 
+    // Same admission for preflight input ownership and real keyboard opens.
+    // A terminating batch is retired wholesale by update(), and an Ask owns
+    // the native review instead of a draft that would immediately be revoked.
+    fn keyboard_open_allowed(&self, now: Instant) -> bool {
+        !self.is_terminated() && !self.read_only && !self.paused && !self.hide_pending
+            && !self.events.is_closed()
+            && self.reviews.is_empty() && self.focused_review.is_none()
+            && self.loopback_view.is_none()
+            && self.gesture.is_some_and(|t| now.saturating_duration_since(t) <= KEYBOARD_GESTURE_WINDOW)
+            && !self.pending_notices.iter().any(|notice|
+                matches!(notice, Notice::Ask(_) | Notice::Back | Notice::Failure(_)))
+    }
+
     pub(super) fn has_pending_keyboard_notice(&mut self) -> bool {
-        if self.failure.is_some() {
+        if self.is_terminated() || self.snapshot_events() || !self.keyboard_open_allowed(Instant::now()) {
             return false;
-        }
-        while let Ok(ev) = self.events.try_recv() {
-            self.pending_notices.push_back(ev);
         }
         self.pending_notices
             .iter()
@@ -1732,12 +1747,10 @@ impl Host {
             }
             return;
         }
-        if v["cancel"] == true
-            || (!self.read_only
-                && self.reviews.is_empty()
-                && self.gesture.take().is_some_and(|t| t.elapsed() <= KEYBOARD_GESTURE_WINDOW))
-        {
+        let now = Instant::now();
+        if v["cancel"] == true || self.keyboard_open_allowed(now) {
             if v["cancel"] != true {
+                self.gesture = None;
                 self.gesture_origin = None;
             }
             let was_open = self.editing();
@@ -1751,6 +1764,9 @@ impl Host {
                 self.keys.clear();
             }
         } else if let Some(id) = v["id"].as_u64() {
+            if self.gesture.is_some_and(|t| now.saturating_duration_since(t) > KEYBOARD_GESTURE_WINDOW) {
+                self.gesture = None;
+            }
             if self.gesture.is_none() {
                 self.gesture_origin = None;
             }
@@ -1867,6 +1883,7 @@ impl Host {
                     return self.take_recovery_focus();
                 }
                 Notice::Ask(r) => {
+                    self.steam_fallback = None;
                     // A native sheet takes the page's pointer immediately,
                     // even if it expires before the next canvas paint.
                     self.cancel_touch();
@@ -1922,9 +1939,7 @@ impl Host {
             } else {
                 self.image = Some(ctx.load_texture("decky-panel", frame, TextureOptions::LINEAR))
             }
-            ctx.data_mut(|d| {
-                d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
-            });
+            self.steam_fallback = None;
             if self.probe_changed == Some(false) {
                 self.probe_changed = Some(true);
             }
@@ -2417,40 +2432,41 @@ impl Host {
         None
     }
 
-    fn ensure_steam_fallback_texture(&self, ctx: &egui::Context) -> Option<TextureHandle> {
+    fn ensure_steam_fallback_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
         let step = ((self.started_at.elapsed().as_millis() / LOADING_STEP_INTERVAL.as_millis()) % 8) as u8;
         let size = [self.size[0].max(1) as usize, self.size[1].max(1) as usize];
         let key = (step, size);
-        let cache_id = egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY);
-        let cached = ctx
-            .data(|d| d.get_temp::<Option<SteamFallbackTextureCache>>(cache_id))
-            .flatten();
-        if let Some(hit) = cached.as_ref()
-            && hit.key == key
+        // A Host may be painted through another Context (e.g. detached
+        // viewport/fixture). Never reuse a TextureId across texture managers.
+        if self.steam_fallback.as_ref().is_some_and(|cached|
+            !Arc::ptr_eq(&cached.ctx.tex_manager(), &ctx.tex_manager()))
         {
-            return Some(hit.texture.clone());
+            self.steam_fallback = None;
+        }
+        if let Some(cache) = self.steam_fallback.as_mut() {
+            if cache.key != key {
+                for _ in 0..((step + 8 - cache.key.0) % 8) {
+                    cache.presentation.advance_loading();
+                }
+                // Keep ViewPresentation's existing pixel allocation across
+                // steps; egui needs an owned snapshot for its queued upload.
+                let image = cache.presentation.fallback_image_for_skin(size, true)?.clone();
+                cache.texture.set(image, TextureOptions::LINEAR);
+                cache.key = key;
+            }
+            return Some(cache.texture.id());
         }
         let mut presentation = super::renderer::presentation::ViewPresentation::new();
         for _ in 0..step {
             presentation.advance_loading();
         }
-        let img = presentation.fallback_image_for_skin(size, true)?.clone();
-        let texture = if let Some(mut prev) = cached {
-            prev.texture.set(img, TextureOptions::LINEAR);
-            prev.texture
-        } else {
-            ctx.load_texture("decky-panel-fallback", img, TextureOptions::LINEAR)
-        };
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                cache_id,
-                Some(SteamFallbackTextureCache {
-                    key,
-                    texture: texture.clone(),
-                }),
-            );
+        let image = presentation.fallback_image_for_skin(size, true)?.clone();
+        let texture = ctx.load_texture("decky-panel-fallback", image, TextureOptions::LINEAR);
+        let id = texture.id();
+        self.steam_fallback = Some(SteamFallbackTextureCache {
+            key, ctx: ctx.clone(), presentation, texture,
         });
-        Some(texture)
+        Some(id)
     }
 
     fn begin_telemetry_poll(&mut self, now: Instant, frame: u64, changed: bool) -> bool {
@@ -2621,6 +2637,12 @@ impl Host {
     }
 
     fn paint_prepared_rows(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin, active_return: bool) -> Option<Navigation> {
+        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
+        if !steam_skin || !self.reviews.is_empty() || self.loopback_view.is_some()
+            || self.failure.is_some() || self.image.is_some()
+        {
+            self.steam_fallback = None;
+        }
         if rows.active && self.launch_options_view_live()
             && self.launch_options.active_pass == Some(self.ctx.cumulative_pass_nr())
         {
@@ -2635,7 +2657,6 @@ impl Host {
             }
             return self.review(rows, plugin);
         }
-        let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
         let now = Instant::now();
         let back_pressure = rows.active.then(|| self.back_pressure_notice(now)).flatten();
         if back_pressure.is_some() && let Some(until) = self.back_pressure_until {
@@ -2714,7 +2735,7 @@ impl Host {
                     let ctx = body.ui.ctx().clone();
                     if let Some(fallback) = self.ensure_steam_fallback_texture(&ctx) {
                         body.ui.painter().image(
-                            fallback.id(),
+                            fallback,
                             rect,
                             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
                             Color32::WHITE,
@@ -3026,6 +3047,7 @@ mod tests {
             launch_options: LaunchOptionsInbox::new(None).1,
             frames: Arc::default(),
             image: None,
+            steam_fallback: None,
             reviews: VecDeque::new(),
             focused_review: None,
             session_sweep: None,
@@ -5658,6 +5680,66 @@ mod tests {
     }
 
     #[test]
+    fn w53_decky_keyboard_preflight_matches_actual_open_admission() {
+        fn review() -> Review {
+            Review {
+                id: 9, method: "fixture.read".into(), args: "[]".into(),
+                until: Instant::now() + Duration::from_secs(30),
+                persistent: false, kind: ReviewKind::Request,
+            }
+        }
+        for blocked in ["read-only", "no-gesture", "expired", "paused", "review",
+            "queued-ask", "back-before", "back-after", "failure", "loopback", "allow"] {
+            let (mut host, events, mut actions) = harness();
+            let ctx = host.ctx.clone();
+            host.gesture = Some(Instant::now());
+            let mut keep_loopback = None;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            match blocked {
+                "read-only" => host.read_only = true,
+                "no-gesture" => host.gesture = None,
+                "expired" => host.gesture = Instant::now().checked_sub(
+                    KEYBOARD_GESTURE_WINDOW + Duration::from_millis(50)),
+                "paused" => host.paused = true,
+                "review" => host.reviews.push_back(review()),
+                "queued-ask" => assert!(events.try_send(Notice::Ask(review())).is_ok()),
+                "back-before" => assert!(events.try_send(Notice::Back).is_ok()),
+                "loopback" => {
+                    let target = LoopbackTarget::parse("http://localhost:9090/fixture").unwrap();
+                    let (view, commands, notices, frames) =
+                        LoopbackWebView::test_harness(rt.handle().clone(), target, [640, 400]);
+                    host.loopback_view = Some(view);
+                    keep_loopback = Some((commands, notices, frames));
+                }
+                _ => {}
+            }
+            assert!(events.try_send(Notice::Keyboard(json!({"type":"keyboard","id":41,"value":"",
+                "secret":false,"inputType":"text","selectionStart":0,"selectionEnd":0,"maxLength":-1}))).is_ok());
+            match blocked {
+                "back-after" => assert!(events.try_send(Notice::Back).is_ok()),
+                "failure" => assert!(events.try_send(Notice::Failure(Fault::Renderer)).is_ok()),
+                _ => {}
+            }
+            let original_gesture = host.gesture;
+            assert_eq!(host.has_pending_keyboard_notice(), blocked == "allow", "{blocked}");
+            assert_eq!(host.gesture, original_gesture, "preflight must not consume gesture: {blocked}");
+            let _ = host.update(&ctx);
+            assert_eq!(host.editing(), blocked == "allow", "actual admission: {blocked}");
+            if blocked == "allow" {
+                assert!(host.gesture.is_none());
+            } else if matches!(blocked, "back-before" | "back-after" | "failure") {
+                assert!(actions.try_recv().is_err(), "terminated batch must not emit keyboard replies");
+            } else {
+                assert!(matches!(actions.try_recv(), Ok(Action::Page(v))
+                    if v["action"] == "input" && v["data"]["id"] == 41 && v["data"]["cancel"] == true));
+            }
+            assert!(host.take_web_close_reason().is_none(), "denied open cannot produce a close");
+            drop(host);
+            drop(keep_loopback);
+        }
+    }
+
+    #[test]
     fn modal_autofocus_keyboard_respects_2500ms_gesture_window() {
         let (mut h, _events, mut input) = harness();
         let req = |id| {
@@ -5986,24 +6068,159 @@ mod tests {
         // fallback texture instead of bare "Opening plugin…" text.
         host.bridge = None;
         host.image = None;
-        ctx.data_mut(|d| {
-            d.remove_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY));
-        });
+        host.steam_fallback = None;
         let (_, _, _, loading_texts, loading_shapes) = run(&mut host, 0.0, false);
         assert!(
             !loading_texts.iter().any(|t| t == t!("Opening plugin…")),
             "Steam loading state must render borderless fallback canvas instead of bare text"
         );
         assert!(
-            ctx.data(|d| d.get_temp::<Option<SteamFallbackTextureCache>>(egui::Id::unique(STEAM_FALLBACK_TEX_CTX_KEY)))
-                .flatten()
-                .is_some(),
+            host.steam_fallback.is_some(),
             "fallback texture must be created from ViewPresentation"
         );
+        let fallback_id = host.steam_fallback.as_ref().unwrap().texture.id();
         assert!(
-            loading_shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(_))),
-            "Steam loading state must paint the fallback texture mesh"
+            loading_shapes.iter().any(|s| fallback_shape_uses_texture(&s.shape, fallback_id)),
+            "Steam loading state must paint this Host's fallback texture, not an unrelated mesh"
         );
+    }
+
+    fn fallback_shape_uses_texture(shape: &egui::Shape, id: egui::TextureId) -> bool {
+        match shape {
+            egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id),
+            egui::Shape::Mesh(mesh) => mesh.texture_id == id,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| fallback_shape_uses_texture(s, id)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn w53_decky_fallback_texture_is_retired_by_host_transitions() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use super::super::inventory::Status;
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let plugin = Plugin { name: "Fixture".into(), version: Some("1".into()), api_version: Some(1),
+            root: false, status: Status::Loaded, loaded_version: Some("1".into()) };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for s in [1.0, 1.42, 1.50] {
+                    for exit in ["skin", "ask", "loopback", "frame", "drop"] {
+                        // Deliberately NOT the Context stored in Host::ctx.
+                        // Dropping must retire the actual paint manager's texture.
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 720.0));
+                        let skin_key = egui::Id::unique("aurora_active_skin");
+                        ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::SteamGameMode));
+                        let (host, events, _actions) = harness();
+                        let mut owner = Some(host);
+                        let mut replacement_channels = None;
+                        let mut loopback_channels = None;
+                        let mut focus = Focus::default();
+                        focus.current = Some(qa_id("decky-back"));
+
+                        let mut draw = |host: &mut Host, retired: Option<egui::TextureId>| {
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport),
+                                ..Default::default() }, |ui| {
+                                focus.begin_drawer(ui, None, false, |_| false, false);
+                                let mut rows = DrawerRows { ui, theme: &Theme::default(), focus: &mut focus,
+                                    clip: viewport, span: viewport.x_range().shrink(16.0), y: 6.0, s,
+                                    active: true, place: Place::Page, open_style: true };
+                                let _ = host.prepare_show(rows.ui.ctx(), &plugin);
+                                let _ = host.show_prepared(&mut rows, &plugin);
+                                focus.end(&[qa_id("decky-back")],qa_id("decky-back"));
+                            });
+                            let live = textures.with_frame(&mut out, |frame, output| {
+                                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                                let raw_contains = |id| output.shapes.iter()
+                                    .any(|shape| fallback_shape_uses_texture(&shape.shape, id));
+                                let tess_contains = |id| meshes.iter().any(|primitive|
+                                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(m)
+                                        if m.texture_id == id && !m.indices.is_empty()));
+                                if let Some(id) = retired {
+                                    assert!(output.textures_delta.free.contains(&id), "retirement missing: {exit}");
+                                    assert!(!raw_contains(id) && !tess_contains(id), "stale texture drawn: {exit}");
+                                }
+                                host.steam_fallback.as_mut().map(|cache| {
+                                    let id = cache.texture.id();
+                                    assert!(raw_contains(id) && tess_contains(id), "fallback missing: {exit}");
+                                    assert_ne!(retired, Some(id), "cross-visit texture reused: {exit}");
+                                    let resident = frame.image(id).unwrap();
+                                    let image = cache.presentation.fallback_image_for_skin(cache.key.1, true).unwrap();
+                                    assert_eq!(resident, image, "uploaded image differs from real presentation");
+                                    assert_eq!(image.pixels[0], super::super::renderer::presentation::STEAM_CANVAS_BG);
+                                    (id, image.pixels.as_ptr() as usize)
+                                })
+                            });
+                            if let Some(id) = retired {
+                                assert!(textures.image(id).is_none(), "retired GPU texture remains resident");
+                            }
+                            live
+                        };
+                        let (fallback, allocation) = draw(owner.as_mut().unwrap(), None).unwrap();
+                        owner.as_mut().unwrap().started_at = Instant::now() - LOADING_STEP_INTERVAL * 3;
+                        let (next, next_allocation) = draw(owner.as_mut().unwrap(), None).unwrap();
+                        assert_eq!(next, fallback);
+                        assert_eq!(next_allocation, allocation, "ViewPresentation must reuse its pixel allocation");
+
+                        match exit {
+                            "skin" => ctx.data_mut(|d| d.insert_temp(skin_key, ActiveSkin::AuroraDefault)),
+                            "ask" => assert!(events.try_send(Notice::Ask(Review {
+                                id: 5, method: "fixture.read".into(), args: "[]".into(),
+                                until: Instant::now() + Duration::from_secs(30),
+                                persistent: false, kind: ReviewKind::Request,
+                            })).is_ok()),
+                            "frame" => {
+                                let host = owner.as_mut().unwrap();
+                                *host.frames.lock().unwrap() = Some(ColorImage::filled([4, 4], Color32::BLACK));
+                            }
+                            "loopback" => {
+                                let host = owner.as_mut().unwrap();
+                                host.pause(); // same retirement entry used by open_loopback_webview
+                                let target = LoopbackTarget::parse("http://localhost:9090/fixture").unwrap();
+                                let (view, commands, notices, frames) =
+                                    LoopbackWebView::test_harness(rt.handle().clone(), target, [640, 400]);
+                                host.loopback_view = Some(view);
+                                loopback_channels = Some((commands, notices, frames));
+                            }
+                            "drop" => {
+                                drop(owner.take());
+                                let (replacement, events, actions) = harness();
+                                owner = Some(replacement);
+                                replacement_channels = Some((events, actions));
+                            }
+                            _ => unreachable!(),
+                        }
+                        let after = draw(owner.as_mut().unwrap(), Some(fallback));
+                        assert_eq!(after.is_some(), exit == "drop", "{exit}");
+                        if exit == "frame" {
+                            assert!(owner.as_ref().unwrap().image.is_some());
+                        }
+
+                        // Teardown also frees a replacement loading texture (or
+                        // the first live frame) on the same paint Context.
+                        let final_id = after.map(|a| a.0)
+                            .or_else(|| owner.as_ref().unwrap().image.as_ref().map(TextureHandle::id));
+                        drop(owner.take());
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport),
+                            ..Default::default() }, |_| {});
+                        textures.with_frame(&mut out, |_, output| {
+                            if let Some(id) = final_id {
+                                assert!(output.textures_delta.free.contains(&id));
+                                assert!(!output.shapes.iter().any(|shape| fallback_shape_uses_texture(&shape.shape, id)));
+                            }
+                        });
+                        if let Some(id) = final_id {
+                            assert!(textures.image(id).is_none());
+                        }
+                        drop(replacement_channels);
+                        drop(loopback_channels);
+                    }
+                }
+            });
+        }
     }
 
     #[test]
