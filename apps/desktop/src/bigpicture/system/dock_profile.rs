@@ -2059,7 +2059,16 @@ fn show_observed_dock_plan(
     outputs: Option<&serde_json::Value>,
 ) {
     let mut observed = dock.clone();
-    let current = probes.iter().find_map(|probe| {
+    let active_external = match &dock.active_plan.mode_state {
+        DockMode::Docked { connector_id }
+            if connector_id == &dock.active_plan.connector_id
+                && is_external_connector_name(connector_id) =>
+        {
+            Some(connector_id.as_str())
+        }
+        _ => None,
+    };
+    let verified_mode = |probe: &ExternalDisplayProbe| -> Option<DisplayMode> {
         if !probe.connected || !is_external_connector_name(&probe.connector_id) {
             return None;
         }
@@ -2077,8 +2086,20 @@ fn show_observed_dock_plan(
         {
             return None;
         }
-        Some((probe, observed_legacy_mode(mode)?))
-    });
+        observed_legacy_mode(mode)
+    };
+    let current = active_external
+        .and_then(|connector| {
+            probes
+                .iter()
+                .filter(|probe| probe.connector_id == connector)
+                .find_map(|probe| verified_mode(probe).map(|mode| (probe, mode)))
+        })
+        .or_else(|| {
+            probes
+                .iter()
+                .find_map(|probe| verified_mode(probe).map(|mode| (probe, mode)))
+        });
     observed.reconcile_hotplug(
         current
             .map(|(probe, _)| std::slice::from_ref(probe))
@@ -3384,6 +3405,118 @@ mod tests {
         // Order flips again -> stays pinned to DP-1 without spurious plan change.
         assert!(machine.reconcile_hotplug(&[dp, hdmi]).is_none());
         assert_eq!(machine.active_plan().connector_id, "DP-1");
+    }
+
+    #[test]
+    fn w53_observed_multi_external_pins_active_connector_and_falls_back_cleanly() {
+        use serde_json::json;
+        let mut dock = DockStateMachine::with_defaults();
+        let hdmi = json!({
+            "name": "HDMI-A-1", "active": true, "power": true, "hdr": true,
+            "current_mode": {"width": 1920, "height": 1080, "refresh": 59940},
+            "modes": [
+                {"width": 1920, "height": 1080, "refresh": 59940},
+                {"width": 3840, "height": 2160, "refresh": 60000}
+            ]
+        });
+        let dp = json!({
+            "name": "DP-1", "active": true, "power": true,
+            "current_mode": {"width": 2560, "height": 1440, "refresh": 120000},
+            "modes": [{"width": 2560, "height": 1440, "refresh": 120000}]
+        });
+        let panel = json!({
+            "name": "DSI-1", "active": true, "power": true,
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 59940},
+            "modes": [{"width": 1080, "height": 1920, "refresh": 59940}]
+        });
+        let probes_of = |outputs: &serde_json::Value| {
+            parse_sway_get_outputs_external(&outputs.to_string())
+        };
+
+        // Dock on HDMI-A-1 first with a saved 4K preference + custom scaling/audio.
+        let initial_outputs = json!([hdmi, panel]);
+        dock.reconcile_hotplug(&probes_of(&initial_outputs));
+        dock.set_active_scaling(ScalingMode::Fit);
+        dock.set_preferred_audio_sink("52");
+        dock.saved_profiles
+            .get_mut("HDMI-A-1")
+            .expect("saved HDMI-A-1 profile")
+            .display_mode = DisplayMode::new(3840, 2160, 60);
+        let saved = dock.saved_profiles.clone();
+        let handheld = dock.handheld_plan.clone();
+
+        // Second external display DP-1 appears ahead of HDMI-A-1 (BTreeMap order).
+        // Read-only observation must stay pinned to HDMI-A-1 with its live Sway mode
+        // (1080p@60, not the saved 4K preference) and must not mutate saved_profiles.
+        let both_outputs = json!([dp, hdmi, panel]);
+        let both_probes = probes_of(&both_outputs);
+        assert_eq!(
+            both_probes.iter().map(|p| p.connector_id.as_str()).collect::<Vec<_>>(),
+            vec!["DP-1", "HDMI-A-1"]
+        );
+        show_observed_dock_plan(&mut dock, &both_probes, Some(&both_outputs));
+        assert_eq!(
+            dock.active_plan.mode_state,
+            DockMode::Docked { connector_id: "HDMI-A-1".into() }
+        );
+        assert_eq!(dock.active_plan.connector_id, "HDMI-A-1");
+        assert_eq!(dock.active_plan.display_mode, DisplayMode::new(1920, 1080, 60));
+        assert_eq!(dock.active_plan.scaling, ScalingMode::Fit);
+        assert_eq!(dock.active_plan.audio_sink, "52");
+        assert!(dock.active_plan.auto_hdr_preserved);
+        assert_eq!(dock.saved_profiles, saved);
+
+        // When HDMI-A-1 becomes inactive, unpowered, stale-mode, ambiguous, or
+        // disconnected while DP-1 remains live, fall back to DP-1 without mutating saved_profiles.
+        let mut hdmi_inactive = hdmi.clone();
+        hdmi_inactive["active"] = false.into();
+        let mut hdmi_unpowered = hdmi.clone();
+        hdmi_unpowered["power"] = false.into();
+        let mut hdmi_stale = hdmi.clone();
+        hdmi_stale["modes"] = json!([{"width": 1920, "height": 1080, "refresh": 60000}]);
+        let mut hdmi_disconnected_probes = both_probes.clone();
+        hdmi_disconnected_probes[1].connected = false;
+
+        for (outputs, probes) in [
+            (json!([dp, hdmi_inactive, panel]), &both_probes),
+            (json!([dp, hdmi_unpowered, panel]), &both_probes),
+            (json!([dp, hdmi_stale, panel]), &both_probes),
+            (json!([dp, hdmi, {"name": "HDMI-A-1", "active": false}, panel]), &both_probes),
+            (json!([dp, panel]), &both_probes),
+            (both_outputs.clone(), &hdmi_disconnected_probes),
+        ] {
+            let mut probe_dock = dock.clone();
+            show_observed_dock_plan(&mut probe_dock, probes, Some(&outputs));
+            assert_eq!(
+                probe_dock.active_plan.mode_state,
+                DockMode::Docked { connector_id: "DP-1".into() }
+            );
+            assert_eq!(probe_dock.active_plan.connector_id, "DP-1");
+            assert_eq!(
+                probe_dock.active_plan.display_mode,
+                DisplayMode::new(2560, 1440, 120)
+            );
+            assert_eq!(probe_dock.saved_profiles, saved);
+        }
+
+        // When both external outputs are inactive/unpowered, fall back to Handheld (DSI-1)
+        // with the observed native panel rate and untouched saved_profiles/handheld_plan.
+        let mut dp_inactive = dp.clone();
+        dp_inactive["active"] = false.into();
+        let mut dp_unpowered = dp.clone();
+        dp_unpowered["power"] = false.into();
+        for outputs in [
+            json!([dp_inactive, hdmi_inactive, panel]),
+            json!([dp_unpowered, hdmi_unpowered, panel]),
+        ] {
+            let mut probe_dock = dock.clone();
+            show_observed_dock_plan(&mut probe_dock, &both_probes, Some(&outputs));
+            assert_eq!(probe_dock.active_plan.mode_state, DockMode::Handheld);
+            assert_eq!(probe_dock.active_plan.connector_id, HANDHELD_CONNECTOR);
+            assert_eq!(probe_dock.active_plan.display_mode.refresh_hz, 60);
+            assert_eq!(probe_dock.handheld_plan, handheld);
+            assert_eq!(probe_dock.saved_profiles, saved);
+        }
     }
 
     #[test]
