@@ -1076,12 +1076,12 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
         }
         let active_cursor = member_choice.filter(|cursor| cursor.row == id && hit.focused);
         let member_aperture = active_cursor.and_then(|_| row.member_aperture(p.clip_rect()));
-        let readable = member_aperture.is_some_and(|a| a.readable);
+        let readable = member_aperture.as_ref().is_some_and(|a| a.readable);
         let admitted = active_cursor.is_none_or(|cursor| readable &&
             previous_presentation.is_some_and(|w| w.accepted(cursor, viewport, frame)));
 
         if input_owner && hit.focused && (previous_reveal == Some(id) || hit.activated && !admitted) {
-            if let Some(body) = member_aperture {
+            if let Some(body) = member_aperture.as_ref() {
                 if !body.readable && let Some(target) = body.reveal {
                     reveal_member_body(bp, ui, target, p.clip_rect());
                     // An off-screen A may also request ordinary row reveal.
