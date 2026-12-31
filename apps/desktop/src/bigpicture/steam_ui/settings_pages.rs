@@ -10794,6 +10794,30 @@ mod page_session {
                     && receipt.app != 0 && self.page() == Page::GameManage(receipt.app))
         }
 
+        /// The actual category hit, including pointer focus, is the boundary:
+        /// retire unissued consent before the new body or its first Back edge.
+        pub(in crate::bigpicture) fn hit_settings_category(&mut self, ui: &Ui,
+            id: Id, row: Rect, clip: Rect, section: usize,
+        ) -> (crate::bigpicture::focus::Hit, bool) {
+            let hit = self.focus.item(ui, id, row, clip, crate::bigpicture::focus::Place::Bar);
+            let changed = hit.focused && self.settings.section != section;
+            if changed {
+                crate::bigpicture::quick_access::steam_offline_switch::retire_settings_draft();
+                self.settings.section = section;
+            }
+            (hit, changed)
+        }
+
+        pub(in crate::bigpicture) fn offline_review_root(&self) -> bool {
+            matches!(self.page(), Page::Settings)
+                && !self.activate_product.is_open() && !settings_dropdown_open(self)
+                && (!self.is_steam_skin() || listed_dropdown_root(self))
+                && !storage_details_open(self) && !network_details_open(self)
+                && self.settings.bluetooth_overview_parent.is_none() && !controller_calibration_active(self)
+                && self.settings.input_test.is_none() && self.settings.bt_pair_modal.is_none()
+                && self.settings.eject_confirm.is_none() && !self.settings.steam_theme_nav.is_open()
+        }
+
         /// Pre-input ownership for the ordinary Settings body only. The cue
         /// still requires a current-pass acceptance after this owner's draw.
         pub(in crate::bigpicture) fn w21_settings_body_confirm_scope(&self) -> bool {
@@ -10866,6 +10890,8 @@ mod page_session {
 
         /// Open on this section (previews, Quick Access shortcuts).
         pub fn open_at(&mut self, section: usize) {
+            // Explicit new root visit, even when reopening the same section.
+            crate::bigpicture::quick_access::steam_offline_switch::retire_settings_draft();
             self.retire_chat_filter_visit();
             self.section_initialized = true;
             self.reset_themes_navigation();

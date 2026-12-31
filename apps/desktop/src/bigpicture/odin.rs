@@ -3413,11 +3413,9 @@ impl Drawer {
                 {
                     publish_native_replay_gate(ui.ctx(), view, Some(notice.key), notice_now, false);
                 }
-                // Preserve the original short compositor-paced budget, but let
-                // the QAM painter decide whether pixels are still animating.
-                let fast_native_motion = !instant_menus && self.drawer_opened_at
-                    .is_some_and(|at| (0.0..0.35).contains(&(now - at)));
-                let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen, fast_native_motion);
+                // The real Ready slot paces this host. The painter alone owns the
+                // live open/close/reverse phase and merged instant-motion policy.
+                let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
                 quick_access::perf_profile::finish_native_refresh_retry_frame(ui.ctx(),
                     sound_front && drawer_focus && !shielded
                         && paint.as_ref().is_some_and(|p| p.can_publish(ui.ctx(), bp)));

@@ -1769,9 +1769,8 @@ pub(super) mod rail {
             } else {
                 nav_clip
             };
-            let hit = bp.focus.item(&nav_child, id, r, hit_clip, Place::Bar);
-            if hit.focused && bp.settings.section != i {
-                bp.settings.section = i;
+            let (hit, changed) = bp.hit_settings_category(&nav_child, id, r, hit_clip, i);
+            if changed {
                 bp.settings.reset_themes_navigation();
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;

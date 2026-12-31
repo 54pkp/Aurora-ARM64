@@ -80,7 +80,7 @@ mod lobby_invites;
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
 
-pub(crate) use steam_offline_switch::{observe_offline_choice, retire_offline_choice};
+pub(crate) use steam_offline_switch::{desktop_online_action, issue_desktop_online, DesktopOnlineAction, observe_offline_choice, retire_offline_choice};
 
 // The three surfaces share the draft and exact GoOnline actor receipt.
 // Link remains the actual displayed state, not proof of a particular attempt.
@@ -525,9 +525,16 @@ pub(super) mod steam_offline_switch {
                 return None;
             }
             if now <= r.opened || self.pending.is_some() { return None; }
+            self.admit(scope.login.clone(), r.offline, sent_at)
+        }
+
+        // One operation sequencer, whether the explicit input was on the
+        // desktop page or a reviewed Big Picture action.
+        fn admit(&mut self, login: Login, offline: bool, sent_at: Instant) -> Option<u64> {
+            if self.pending.is_some() { return None; }
             let id = self.last_request.checked_add(1)?;
             let deadline = sent_at.checked_add(REQUEST_TIMEOUT)?;
-            let request = Request { login: scope.login.clone(), id, offline: r.offline };
+            let request = Request { login, id, offline };
             self.last_request = id;
             self.review = None;
             self.unconfirmed = None;
@@ -573,6 +580,55 @@ pub(super) mod steam_offline_switch {
         SWITCH.with(|slot| {
             slot.borrow().connection_activity(login.as_ref(), f.app.state.link, Instant::now())
         })
+    }
+
+    #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+    pub(crate) enum DesktopOnlineAction { Connect, Waiting, Account(u64) }
+
+    fn desktop_face(tx: &mut Transition, live: &Login, now: Instant) -> DesktopOnlineAction {
+        let _ = tx.observe(Some(live), Some(true), now);
+        if let Some((request, GoOnlineResult::AuthenticationRequired)) =
+            tx.current_online_failure(live, Some(true))
+        {
+            DesktopOnlineAction::Account(request.id)
+        } else if tx.pending.is_some() {
+            DesktopOnlineAction::Waiting
+        } else {
+            DesktopOnlineAction::Connect
+        }
+    }
+
+    pub(crate) fn desktop_online_action(app: &crate::app::SteamApp) -> Option<DesktopOnlineAction> {
+        if app.demo || app.exiting || app.state.link != client::Link::Offline { return None; }
+        let live = Login::from_state(&app.state, app.qam_identity_epochs().0)?;
+        Some(SWITCH.with(|slot| desktop_face(&mut slot.borrow_mut(), &live, Instant::now())))
+    }
+
+    pub(crate) fn issue_desktop_online(app: &crate::app::SteamApp, ctx: &egui::Context) {
+        if desktop_online_action(app) != Some(DesktopOnlineAction::Connect) { return; }
+        let Some(live) = Login::from_state(&app.state, app.qam_identity_epochs().0) else { return; };
+        let ticket = SWITCH.with(|slot| {
+            let mut tx = slot.borrow_mut();
+            tx.admit(live, false, Instant::now())?;
+            Some(tx.pending.as_ref()?.request.online_ticket())
+        });
+        if let Some(ticket) = ticket {
+            send_online_ticket(app, ctx, ticket);
+            ctx.request_repaint_after(REQUEST_TIMEOUT);
+        }
+    }
+
+    fn send_online_ticket(app: &crate::app::SteamApp, ctx: &egui::Context, ticket: GoOnlineTicket) {
+        let wake = ctx.clone();
+        let reply = app.client.try_go_online(ticket, move || wake.request_repaint());
+        SWITCH.with(|slot| {
+            let mut switch = slot.borrow_mut();
+            if let Some(p) = switch.pending.as_mut().filter(|p| p.request.online_ticket() == ticket) {
+                if reply.is_none() { p.terminal = Some(GoOnlineResult::Replaced); }
+                p.reply = reply;
+            }
+        });
+        ctx.request_repaint();
     }
 
     /// Non-consuming witness for the QAM row and its activation. No auth
@@ -689,15 +745,7 @@ pub(super) mod steam_offline_switch {
                     SWITCH.with(|slot| slot.borrow_mut().reject_offline_enqueue(ticket));
                 }
             } else {
-                let wake = ctx.clone();
-                let reply = f.app.client.try_go_online(ticket, move || wake.request_repaint());
-                SWITCH.with(|slot| {
-                    let mut switch = slot.borrow_mut();
-                    if let Some(p) = switch.pending.as_mut().filter(|p| p.request.online_ticket() == ticket) {
-                        if reply.is_none() { p.terminal = Some(GoOnlineResult::Replaced); }
-                        p.reply = reply;
-                    }
-                });
+                send_online_ticket(f.app, ctx, ticket);
             }
             ctx.request_repaint_after(REQUEST_TIMEOUT);
             true
@@ -718,6 +766,15 @@ pub(super) mod steam_offline_switch {
         })
     }
 
+    pub(crate) fn retire_settings_draft() {
+        SWITCH.with(|slot| {
+            let mut tx = slot.borrow_mut();
+            if tx.review.as_ref().is_some_and(|r| matches!(r.scope.surface, Surface::Account | Surface::Internet)) {
+                tx.review = None;
+            }
+        });
+    }
+
     /// To be called by Settings' existing Back coordinator before the root
     /// body/rail fallback, never when a higher-priority modal owns the input.
     pub(crate) fn cancel_settings_review(bp: &mut BigPicture) -> bool {
@@ -731,7 +788,16 @@ pub(super) mod steam_offline_switch {
             Some(Surface::Internet) => (Surface::Internet, settings::INTERNET, "net-offline-mode"),
             _ => return false,
         };
-        if cancel_surface(surface) {
+        let field = match surface {
+            Surface::Account => ["acct-offline-cancel", "acct-offline-confirm"],
+            Surface::Internet => ["net-offline-cancel", "net-offline-confirm"],
+            Surface::QuickAccess => return false,
+        };
+        let visible_root = bp.active && bp.offline_review_root() && bp.settings.is_section(page)
+            && !bp.is_lock_screen_active() && scope_input(bp, surface)
+            && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+            && field.iter().any(|id| bp.focus.current == Some(Id::unique(("bp-set-row", page, *id))));
+        if cancel_surface(surface) && visible_root {
             bp.focus.current = Some(Id::unique(("bp-set-row", page, key)));
             true
         } else {
@@ -780,6 +846,7 @@ pub(super) mod steam_offline_switch {
             ] {
                 let mut bp = BigPicture { active: true, ..Default::default() };
                 bp.open(Page::Settings, 1.0);
+                bp.settings.open_at(page);
                 let s = scope(&state(7, Link::Online, 1), surface, bp.page_focus_epoch, bp.entered_at.to_bits());
                 SWITCH.with(|slot| {
                     *slot.borrow_mut() = Transition { review: Some(Review {
@@ -797,6 +864,92 @@ pub(super) mod steam_offline_switch {
                     *tx = Transition::default();
                 });
             }
+        }
+
+        #[test]
+        fn w53_offline_review_category_exit_retires_before_back_and_reentry() {
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.open(Page::Settings, 1.0);
+            bp.settings.open_at(settings::INTERNET);
+            let st = state(7, Link::Offline, 9);
+            let sc = scope(&st, Surface::Internet, bp.page_focus_epoch, bp.entered_at.to_bits());
+            SWITCH.with(|slot| {
+                let mut tx = slot.borrow_mut();
+                *tx = Transition::default();
+                assert!(tx.arm(sc.clone(), Some(true), 1.0));
+            });
+            bp.focus.current = Some(Id::unique(("bp-set-row", settings::INTERNET, "net-offline-confirm")));
+            let ctx = egui::Context::default();
+            let row = Rect::from_min_size(pos2(12.0, 14.0), vec2(150.0, 42.0));
+            let rail = Id::unique(("bp-set-nav", settings::BLUETOOTH));
+            let edge = |pressed| egui::Event::PointerButton { pos: row.center(),
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            // Exercise the same registered rail widget and atomic category
+            // boundary as the launcher, not an assignment to a fixture field.
+            let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase, pos: row.center(), force: None };
+            for events in [vec![], vec![egui::Event::PointerMoved(row.center()),
+                touch(egui::TouchPhase::Start), edge(true)], vec![touch(egui::TouchPhase::End), edge(false)]] {
+                let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(
+                    Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 280.0))), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    bp.hit_settings_category(ui, rail, row, ui.clip_rect(), settings::BLUETOOTH);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            assert!(bp.settings.is_section(settings::BLUETOOTH));
+            let rail_focus = bp.focus.current;
+            assert!(!cancel_settings_review(&mut bp));
+            assert_eq!(bp.focus.current, rail_focus);
+            bp.settings.open_at(settings::INTERNET);
+            SWITCH.with(|slot| {
+                let mut tx = slot.borrow_mut();
+                assert_eq!(tx.take(&sc, Some(true), 1.1, Instant::now(), true), None);
+                let id = issue(&mut tx, &sc, Link::Offline, Instant::now());
+                assert_eq!(id, 1, "only a fresh confirm can issue a command");
+            });
+            bp.settings.open_at(settings::ACCOUNT);
+            assert!(!cancel_settings_review(&mut bp));
+            SWITCH.with(|slot| {
+                let mut tx = slot.borrow_mut();
+                assert_eq!(tx.pending.as_ref().map(|p| p.request.id), Some(1));
+                let other = state(9, Link::Offline, 10);
+                let live = Login::from_state(&other, 2).unwrap();
+                tx.observe(Some(&live), Some(true), Instant::now());
+                assert!(tx.pending.is_none());
+                *tx = Transition::default();
+            });
+        }
+
+        #[test]
+        fn w53_desktop_offline_page_keeps_auth_required_and_leaves_cached_library_available() {
+            let mut st = state(7, Link::Offline, 30);
+            let live = Login::from_state(&st, 2).unwrap();
+            let mut tx = Transition::default();
+            let now = Instant::now();
+            assert_eq!(desktop_face(&mut tx, &live, now), DesktopOnlineAction::Connect);
+            let id = tx.admit(live.clone(), false, now).unwrap();
+            assert_eq!(desktop_face(&mut tx, &live, now), DesktopOnlineAction::Waiting);
+            assert!(tx.admit(live.clone(), false, now).is_none());
+            let p = tx.pending.as_mut().unwrap();
+            let ticket = p.request.online_ticket();
+            let (send, recv) = tokio::sync::oneshot::channel();
+            p.reply = Some(recv);
+            send.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+            let account = DesktopOnlineAction::Account(id);
+            assert_eq!(desktop_face(&mut tx, &live, now), account);
+            // Leaving for Library does not cancel or retry a readback.
+            assert_eq!(desktop_face(&mut tx, &live, now), account);
+            assert_eq!(tx.last_request, id);
+            assert!(tx.pending.is_none());
+            st.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            st.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+            st.apply(&Event::Link(Link::Offline));
+            let relog = Login::from_state(&st, 3).unwrap();
+            assert_eq!(desktop_face(&mut tx, &relog, now), DesktopOnlineAction::Connect);
+            let b = state(8, Link::Offline, 32);
+            assert_eq!(desktop_face(&mut tx, &Login::from_state(&b, 4).unwrap(), now),
+                DesktopOnlineAction::Connect);
         }
 
         #[test]
@@ -6800,6 +6953,43 @@ fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Durat
 }
 
 #[test]
+fn m29zi_native_qam_long_dwell_close_and_reverse_use_ready_slot() {
+    let mut drawer = QuickAccess::new(1.0, Section::Notifications);
+    drawer.steam_mode = true;
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let wake = |drawer: &QuickAccess, t: f64, instant| {
+        drawer.position(t, instant).and_then(|(_, moving)| qam_drawer_wake_delay(moving, true))
+    };
+    let now = 2.0;
+    assert_eq!(wake(&drawer, now, false), None, "long dwell has no timer");
+    drawer.input(&[(Press::B, false)], now);
+    assert!(drawer.is_closing());
+    let first = now + 1.0 / 120.0;
+    assert_eq!(wake(&drawer, first, false), Some(Duration::ZERO));
+    let at_first = drawer.position(first, false).unwrap().0;
+    let late = first + 0.050;
+    let before = drawer.position(late, false).unwrap().0;
+    assert!(before < at_first);
+    drawer.input(&[(Press::QuickAccess, false)], late);
+    assert!(!drawer.is_closing());
+    assert_eq!(drawer.section, Section::Notifications);
+    let (reverse, moving) = drawer.position(late, false).unwrap();
+    assert_eq!(before, reverse);
+    assert!(moving);
+    assert_eq!(wake(&drawer, late, false), Some(Duration::ZERO));
+    let next = drawer.position(late + 1.0 / 120.0, false).unwrap().0;
+    assert!(next > reverse);
+    for ppp in [1.0, 1.42, 1.5] {
+        let layout = |fraction| rail::compute_calibrated_qam_layout(screen, 1.0, ppp, 100, false, fraction, true).0;
+        assert_eq!(layout(before).panel_rect, layout(reverse).panel_rect);
+    }
+    assert_eq!(wake(&drawer, late, true), None);
+    assert_eq!(wake(&drawer, late + 1.0, false), None);
+    assert_eq!(qam_drawer_wake_delay(true, false), Some(Duration::from_millis(16)),
+        "non-native surfaces keep their own schedule");
+}
+
+#[test]
 fn w52_qam_reversal_preserves_native_tab_and_fences_old_input() {
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
@@ -8401,9 +8591,9 @@ pub(super) fn show(
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn show_with_native_paint(
-    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, fast_native_motion: bool,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
 ) -> Option<NativeQamPaint> {
-    show_with_geometry(bp, ui, f, screen, None, fast_native_motion)
+    show_with_geometry(bp, ui, f, screen, None, true)
 }
 
 fn show_with_geometry(
