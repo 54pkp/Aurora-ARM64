@@ -1989,20 +1989,24 @@ fn qam_night_mode_supported() -> bool {
 // The displayed manual preference is not the physical tint. Keep the old
 // write path, but retire a previously pressed QAM control if the real color
 // receipt, wake, configuration or effective clock state changes.
-fn qam_night_interaction(
+fn qam_night_frame(
     cfg: NightModeConfig, revision: u64, wake: u64, time: Option<super::system::display_ergonomics::NightWallTime>,
     supported: bool,
-) -> Option<quick_settings::NightInteraction> {
-    if !supported || current_wake_epoch() != wake { return None; }
+) -> (Option<quick_settings::NightInteraction>, Option<(u64, u64)>) {
+    if !supported || current_wake_epoch() != wake { return (None, None); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let output = crate::odin_sway::feedback::live_night_sdr_identity(wake)?;
+        let Some(output) = crate::odin_sway::feedback::live_night_sdr_identity(wake) else {
+            return (None, None);
+        };
         let activation = super::system::display_ergonomics::NightWallTime::interaction_morning();
-        let interaction = quick_settings::NightInteraction::observed(cfg, revision, wake, output, time, activation)?;
-        (current_wake_epoch() == wake).then_some(interaction)
+        let interaction = quick_settings::NightInteraction::observed(cfg, revision, wake, output, time, activation);
+        // The current broker publication can also fence paint geometry. It has
+        // no relation to whether the Night clock admits an interaction.
+        if current_wake_epoch() == wake { (interaction, Some(output)) } else { (None, None) }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = (cfg, revision, time); None }
+    { let _ = (cfg, revision, time); (None, None) }
 }
 
 fn apply_qam_night_mode(
@@ -4892,6 +4896,219 @@ fn w52_qam_audio_recall_keeps_direction_and_exact_identity() {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QamAdaptivePaintScope {
+    owner: (u64, u64, u64, u64),
+    drawer: u64,
+    page: u64,
+    playing_revision: u64,
+    output: (u64, u64),
+    panel_route: u64,
+}
+
+// Paint continuity for the same stock settings body, not an ambient session,
+// input target, or permission. In particular it stores no reading, reason,
+// sampled level, mode token, or gesture. A local slide reversal preserves the
+// body but still retires its input visit in reverse_close().
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct QamAdaptiveRowPaint {
+    last: Option<(QamAdaptivePaintScope, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamAdaptiveRowPaint {
+    fn for_frame(
+        &mut self, scope: Option<QamAdaptivePaintScope>, frame: u64, retained: bool,
+        live: Option<(quick_settings::AdaptiveBrightnessControl, bool)>,
+    ) -> Option<quick_settings::AdaptiveBrightnessControl> {
+        if let Some((view, proven)) = live {
+            if retained {
+                self.last = scope.filter(|_| proven).map(|scope| (scope, frame));
+            }
+            // Preserve all existing same-frame readback and disabled reasons.
+            // An actual unavailable result retires the witness, rather than
+            // overriding that result with the earlier capability.
+            return Some(view);
+        }
+        let same = scope.filter(|scope| self.last.is_some_and(|(previous, last)| {
+            previous == *scope && frame.checked_sub(last).is_some_and(|age| age <= 1)
+        }));
+        if retained {
+            self.last = same.map(|scope| (scope, frame));
+        }
+        same.map(|_| quick_settings::AdaptiveBrightnessControl {
+            on: None, token: (0, false), output: None,
+            disabled: Some(t!("Readback unavailable").into()),
+        })
+    }
+}
+
+#[cfg(test)]
+fn m34v_adaptive_paint_fixture() -> QamAdaptivePaintScope {
+    QamAdaptivePaintScope { owner: (11, 21, 31, 41), drawer: 51, page: 61,
+        playing_revision: 63, output: (7, 8), panel_route: 71 }
+}
+
+#[test]
+fn w53_m34v_adaptive_paint_revokes_on_identity_loss_or_current_unavailability() {
+    let scope = m34v_adaptive_paint_fixture();
+    let ready = || (quick_settings::AdaptiveBrightnessControl {
+        on: Some(true), token: (3, true), output: Some(7), disabled: None,
+    }, true);
+    let mut paint = QamAdaptiveRowPaint::default();
+    assert!(paint.for_frame(Some(scope), 1, true, None).is_none(),
+        "a first visit has no previous paint to reclaim");
+    assert_eq!(paint.for_frame(Some(scope), 2, true, Some(ready())).unwrap().on, Some(true));
+    let unknown = paint.for_frame(Some(scope), 3, true, None).unwrap();
+    assert_eq!((unknown.on, unknown.output, unknown.token), (None, None, (0, false)));
+    assert_eq!(unknown.disabled.as_deref(), Some(t!("Readback unavailable")));
+    assert!(paint.for_frame(Some(scope), 5, true, None).is_none(), "a paint gap retires the witness");
+
+    let changed = [
+        None,
+        Some(QamAdaptivePaintScope { owner: (99, 21, 31, 41), ..scope }),
+        Some(QamAdaptivePaintScope { owner: (11, 99, 31, 41), ..scope }),
+        Some(QamAdaptivePaintScope { owner: (11, 21, 99, 41), ..scope }),
+        Some(QamAdaptivePaintScope { owner: (11, 21, 31, 99), ..scope }),
+        Some(QamAdaptivePaintScope { drawer: 99, ..scope }),
+        Some(QamAdaptivePaintScope { page: 99, ..scope }),
+        Some(QamAdaptivePaintScope { playing_revision: 99, ..scope }),
+        Some(QamAdaptivePaintScope { output: (99, 8), ..scope }),
+        Some(QamAdaptivePaintScope { output: (7, 99), ..scope }),
+        Some(QamAdaptivePaintScope { panel_route: 99, ..scope }),
+    ];
+    for other in changed {
+        let mut paint = QamAdaptiveRowPaint::default();
+        paint.for_frame(Some(scope), 10, true, Some(ready())).unwrap();
+        assert!(paint.for_frame(other, 11, true, None).is_none());
+        assert!(paint.for_frame(Some(scope), 12, true, None).is_none(), "no resurrection");
+    }
+
+    let no_sensor = t!("Ambient light sensor not found");
+    paint.for_frame(Some(scope), 20, true, Some(ready())).unwrap();
+    let unavailable = quick_settings::AdaptiveBrightnessControl {
+        on: None, token: (4, false), output: Some(7), disabled: Some(no_sensor.into()),
+    };
+    let shown = paint.for_frame(Some(scope), 21, true, Some((unavailable, false))).unwrap();
+    assert_eq!(shown.disabled.as_deref(), Some(no_sensor), "use only the current real reason");
+    assert!(paint.for_frame(Some(scope), 22, true, None).is_none());
+    paint.for_frame(Some(scope), 23, false, Some(ready())).unwrap();
+    assert!(paint.for_frame(Some(scope), 24, true, None).is_none(),
+        "the discarded paint cannot establish proof");
+}
+
+#[test]
+fn w53_m34v_adaptive_blocked_row_keeps_real_paint_without_touch_or_focus_transfer() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use quick_settings::{AdaptiveBrightnessControl, QuickSettingsAvailability, QuickSettingsDragScope,
+        QuickSettingsDragTargets, QuickSettingsSectionIntent, QuickSettingsSectionsModel};
+
+    let id = qa_id("adaptive-brightness");
+    let volume = qa_id("volume");
+    let model = QuickSettingsSectionsModel {
+        brightness_pct: Some(48), can_set_brightness: true, volume_pct: Some(52),
+        volume_muted: false, can_set_volume: true, microphone_pct: None,
+        airplane_mode: Some(false), wifi_enabled: Some(false), bluetooth_enabled: Some(false),
+        night_mode: Some(false), auto_scale_ui: Some(false),
+    };
+    let scope = m34v_adaptive_paint_fixture();
+    let confirmed = |on| (AdaptiveBrightnessControl {
+        on: Some(on), token: (3, on), output: Some(7), disabled: None,
+    }, true);
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (width, auto, pct) in [(280.0, true, 100), (280.0, false, 150),
+                (480.0, true, 150), (480.0, false, 100)] {
+                let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 1380.0));
+                let (_, scale) = rail::LauncherQamFrame { full, body: full, picture_scale: 1.42, auto_view: auto }
+                    .layout(1.0, pct, false, 1.0);
+                let pane = Rect::from_min_size(pos2(400.0, 30.0), vec2(width, 1290.0));
+                let ctx = egui::Context::default();
+                ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut row_paint = QamAdaptiveRowPaint::default();
+                let mut time = 1.0;
+                let mut frame = |live: Option<(AdaptiveBrightnessControl, bool)>, active, opacity,
+                    selected, confirm, events, target: Option<Rect>| {
+                    time += 0.03;
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(full),
+                        time: Some(time), events, ..Default::default() }, |ui| {
+                        let mut body = clipped_child(ui, pane, pane);
+                        body.set_opacity(opacity);
+                        let accepts = qam_body_input_active(&mut body, active, !active);
+                        focus.current = Some(selected);
+                        focus.by_pointer = false;
+                        focus.begin_drawer(&body, None, confirm, |_| false, false);
+                        let adaptive = row_paint.for_frame(Some(scope), ctx.cumulative_frame_nr(),
+                            !ctx.will_discard(), live.clone());
+                        let drag_scope = accepts.then_some(QuickSettingsDragScope {
+                            account: 11, login: 31, launch_epoch: 21, game: None, launch_revision: 0,
+                            drawer: 51, visit: 1, page_visit: 61, configure: None, viewport: ctx.viewport_id(),
+                            pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: pane,
+                        });
+                        let (_, intent) = quick_settings::draw_scoped_quick_settings_sections(
+                            &body, &mut focus, None, 0, pane, pane, pane.top(), scale, accepts, false,
+                            Place::Page, &model, QuickSettingsAvailability { adaptive: adaptive.as_ref(),
+                                ..Default::default() }, QuickSettingsDragTargets {
+                                    scope: drag_scope, volume: Some(12), ..Default::default()
+                                },
+                        );
+                        result = Some((intent, focus.exists(id), focus.focused().map(|(r, _)| r)));
+                        focus.end(&[volume], volume);
+                    });
+                    textures.finish(&mut out);
+                    let (intent, registered, focused) = result.expect("real Quick Settings draw");
+                    let caption = t!("Enable Adaptive Brightness");
+                    let reason = format!("{caption}: {}", t!("Readback unavailable"));
+                    let has_text = |label: &str| out.shapes.iter().any(|shape|
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label));
+                    let target = target.or_else(|| registered.then_some(focused).flatten());
+                    let thumb = target.is_some_and(|rect| out.shapes.iter().any(|shape|
+                        matches!(&shape.shape, egui::Shape::Circle(circle)
+                            if rect.expand(0.01).contains(circle.center))));
+                    (intent, registered, focused, has_text(caption), has_text(reason.as_str()), thumb)
+                };
+                let a = frame(Some(confirmed(true)), true, 1.0, id, false, Vec::new(), None);
+                let pill = a.2.expect("live adaptive focus face");
+                assert_eq!((a.0, a.1, a.3, a.4, a.5), (None, true, true, false, true));
+
+                let pos = pill.center();
+                let touch = |press| vec![
+                    Event::PointerMoved(pos),
+                    Event::Touch { device_id: TouchDeviceId(8), id: TouchId(1),
+                        phase: if press { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: press,
+                        modifiers: Modifiers::NONE },
+                ];
+                assert_eq!(frame(Some(confirmed(true)), true, 1.0, id, false, touch(true), Some(pill)).0, None);
+
+                let faded = frame(None, false, 0.68, id, true, Vec::new(), Some(pill));
+                assert_eq!((faded.0, faded.1, faded.2, faded.3, faded.4, faded.5),
+                    (None, false, None, true, true, false));
+
+                let restored = frame(Some(confirmed(false)), true, 1.0, id, false, touch(false), Some(pill));
+                assert_eq!((restored.0, restored.1, restored.2, restored.3, restored.4, restored.5),
+                    (None, true, Some(pill), true, false, true), "an old touch cannot toggle on recovery");
+                let neutral = frame(Some(confirmed(false)), true, 1.0, id, false, Vec::new(), Some(pill));
+                assert_eq!(neutral.0, None);
+                assert_eq!(frame(Some(confirmed(false)), true, 1.0, id, true, Vec::new(), Some(pill)).0,
+                    Some(QuickSettingsSectionIntent::ToggleAdaptiveBrightness));
+
+                // The noninteractive paint remains a separate visual row; the
+                // real slider below is still registered to Volume, not the switch.
+                let below = frame(None, true, 1.0, volume, false, Vec::new(), Some(pill));
+                assert_eq!((below.0, below.1, below.3, below.4, below.5), (None, false, true, true, false));
+                assert!(below.2.expect("neighbor is registered as Volume").top() > pill.bottom());
+            }
+        });
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn ambient_qam_frame_key() -> Id { Id::unique("ambient-qam-settings-presented") }
 
@@ -4970,6 +5187,8 @@ pub struct QuickAccess {
     qam_output: QamOutputUi,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_radio: QamRadioUi,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    adaptive_row_paint: QamAdaptiveRowPaint,
     opened: f64,
     slide: DrawerOpen,
     closing: Option<f64>,
@@ -5120,6 +5339,8 @@ impl QuickAccess {
             qam_output: QamOutputUi::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             qam_radio: QamRadioUi::default(),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            adaptive_row_paint: QamAdaptiveRowPaint::default(),
             opened: now,
             slide: DrawerOpen::new(now),
             closing: None,
@@ -5746,6 +5967,8 @@ impl QuickAccess {
     }
 
     fn leave_current_section(&mut self) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.adaptive_row_paint = QamAdaptiveRowPaint::default(); }
         // This is a local route change, unlike the first owner observation
         // or a transient focus reset during a native reopening. Those retire
         // only the live reader, not the still-unadmitted ROOT navigation hint.
@@ -5969,6 +6192,8 @@ impl QuickAccess {
     // The layer may call input once per key before the next paint. An A
     // accompanying navigation must not reach a row that was not yet shown.
     pub(super) fn resume_after_voice(&mut self) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        { self.adaptive_row_paint = QamAdaptiveRowPaint::default(); }
         self.visit = self.visit.saturating_add(1);
         self.rail_presentation.retire();
         self.stop.0 = None;
@@ -8946,6 +9171,10 @@ fn show_with_geometry(
         .then(|| voice::View::current(&f.app.state)).flatten();
     drawer.sync_voice_view(voice_view);
     drawer.reconcile_steam_rail();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !steam_skin || drawer.section != Section::System || drawer.help_active || drawer.voice_active {
+        drawer.adaptive_row_paint = QamAdaptiveRowPaint::default();
+    }
     if !steam_skin || drawer.section != Section::Performance || drawer.help_active || drawer.closing.is_some() {
         input::paint_qam_fps_pad(ui.ctx(), None);
     }
@@ -10060,6 +10289,8 @@ fn show_with_geometry(
                         &mut drawer.qam_output,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.qam_radio,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        &mut drawer.adaptive_row_paint,
                         drawer.instance, drawer.visit, login,
                         input_clear, native_recalling,
                         &mut system_action_admitted,
@@ -16167,6 +16398,8 @@ fn steam_quick_settings_rows(
     qam_output: &mut QamOutputUi,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_radio: &mut QamRadioUi,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    adaptive_row_paint: &mut QamAdaptiveRowPaint,
     drawer_instance: u64,
     drawer_visit: u64,
     login: u64,
@@ -16186,6 +16419,7 @@ fn steam_quick_settings_rows(
     let ctx = rows.ui.ctx().clone();
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     if controls.game_audio_open(){
+        *adaptive_row_paint = QamAdaptiveRowPaint::default();
         let game_instance=f.app.qam_identity_epochs().1;
         let game_scope=host_controls::game_audio_scope_for(bp, f, &ctx, drawer_instance,
             drawer_visit, login, viewport, audio_ready && input_clear && !navigation_only);
@@ -16263,7 +16497,8 @@ fn steam_quick_settings_rows(
         *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher, night_wake,
     );
     let night_manual = night_known.then(|| night_mode.manual_active_at(night_time.filter(|_| current_wake_epoch() == night_wake))).flatten();
-    let night_interaction = qam_night_interaction(*night_mode, night_revision, night_wake, night_time, night_known && night_supported);
+    let night_frame = qam_night_frame(*night_mode, night_revision, night_wake, night_time, night_known && night_supported);
+    let night_interaction = night_frame.0;
     // Readback/guard has a typed reason, not a claim that every bypass is HDR.
     // No plan preparation for a caption. The actual edit path rechecks it.
     let night_mode_disabled = night_output_disabled.or_else(|| {
@@ -16431,15 +16666,44 @@ fn steam_quick_settings_rows(
         && !f.app.login.cancelling && f.app.login.signing_in.is_none()
         && native_qam_uncovered(bp, &ctx);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let adaptive = ambient.map(|(_, output, view)| quick_settings::AdaptiveBrightnessControl {
-        on: (view.on || view.enabled).then_some(view.on),
-        token: view.mode_token,
-        output: output.generation(),
-        disabled: if view.enabled { None } else {
-            BigPicture::ambient_brightness_reason(view.sample, output, view.pending, view.unconfirmed,
-                view.panel_proven, view.panel_observed, view.enabled)
-        },
-    });
+    let backlight_endpoint = super::system::display_ergonomics::handheld_backlight_endpoint(sys);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let adaptive = {
+        use super::system::display_ergonomics::AmbientLightView;
+
+        // Reuse the existing Night Mode broker observation and backlight
+        // endpoint, never another ambient, output, or device read. The
+        // matching broker generation/revision is only a paint invalidator.
+        let scope = (bp.active && !bp.in_game() && bp.playback == super::Playback::Idle
+            && f.app.state.playing.is_none() && f.app.state.launching.is_none()
+            && !bp.is_lock_screen_active() && !bp.pin_modal_open()
+            && !f.app.resume.as_ref().is_some_and(|r| r.has_pending())
+            && login != 0 && current_wake_epoch() == night_wake
+            && ctx.viewport_id() == egui::ViewportId::ROOT && night_output_disabled.is_none())
+            .then(|| super::signed_recording_owner(f.app))
+            .flatten().zip(night_frame.1).zip(backlight_endpoint.as_ref())
+            .filter(|(_, (route, _))| *route != 0)
+            .map(|((account, output), (panel_route, _))| QamAdaptivePaintScope {
+                owner: (account, f.app.state.launch_epoch, login, night_wake),
+                drawer: drawer_instance, page: bp.page_focus_epoch,
+                playing_revision: f.app.state.playing_revision, output, panel_route: *panel_route,
+            });
+        let live = ambient.map(|(owner, output, view)| {
+            let generation = output.generation();
+            let proven = scope.is_some_and(|scope| scope.owner == owner && generation == Some(scope.output.0))
+                && view.panel_proven && matches!(view.sample, AmbientLightView::Observed(_));
+            (quick_settings::AdaptiveBrightnessControl {
+                on: (view.on || view.enabled).then_some(view.on),
+                token: view.mode_token,
+                output: generation,
+                disabled: if view.enabled { None } else {
+                    BigPicture::ambient_brightness_reason(view.sample, output, view.pending, view.unconfirmed,
+                        view.panel_proven, view.panel_observed, view.enabled)
+                },
+            }, proven)
+        });
+        adaptive_row_paint.for_frame(scope, ctx.cumulative_frame_nr(), !ctx.will_discard(), live)
+    };
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
         audio_navigation_available,
@@ -16494,8 +16758,7 @@ fn steam_quick_settings_rows(
     let drag = QuickSettingsDragTargets {
         scope: drag_scope,
         brightness: observe_qam_endpoint(&ctx, "backlight",
-            super::system::display_ergonomics::handheld_backlight_endpoint(sys)
-                .map(|key| (key, ambient.map(|(_, _, view)| view.mode_token))).as_ref()),
+            backlight_endpoint.map(|key| (key, ambient.map(|(_, _, view)| view.mode_token))).as_ref()),
         volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
         microphone: observe_qam_endpoint(&ctx, "microphone", mic_drag_endpoint.as_ref()),
     };
@@ -16923,7 +17186,7 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent::ToggleNightMode => {
             let live = bp.settings.color_edit_witness();
             let live_time = bp.settings.qam_night_wall_time(&ctx, live.night_mode, night_wake);
-            let live_interaction = qam_night_interaction(live.night_mode, live.revision(),
+            let (live_interaction, _) = qam_night_frame(live.night_mode, live.revision(),
                 night_wake, live_time, night_supported);
             if night_mode_disabled.is_none() && night_interaction.is_some()
                 && night_interaction == live_interaction
