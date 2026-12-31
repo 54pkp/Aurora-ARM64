@@ -485,13 +485,14 @@ impl Picker {
         &mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32, wanted: Option<ReadFocus>,
     ) {
         self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
-        // An explicit refresh can adopt a current background inspection
-        // instead of issuing a second concurrent scan.
-        let read = self.pending.take().map(|mut pending| {
-            pending.recheck = false;
-            pending
-        }).unwrap_or_else(|| Self::start_read(f, ctx, app, false));
-        self.begin_read(read);
+        self.refresh_with(wanted, || Self::start_read(f, ctx, app, false));
+    }
+
+    fn refresh_with(&mut self, wanted: Option<ReadFocus>, start: impl FnOnce() -> PendingRead) {
+        // Even with unchanged preferences, the old scan may have read before
+        // the update. Drop its receiver before starting the new witness/timeout.
+        self.pending = None;
+        self.begin_read(start());
         self.read_focus = wanted;
     }
 
@@ -745,9 +746,6 @@ impl Picker {
                             ReadFocus::Clear { saved }
                         }),
                     };
-                    // Never restore focus from a passive probe that could
-                    // have inspected the carrier before the rejected edit.
-                    self.pending = None;
                     self.refresh(f, rows.ui.ctx(), app, Some(wanted));
                 }
             }
@@ -949,6 +947,101 @@ mod tests {
         assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
         assert!(picker.snapshot.is_none());
         assert_eq!(picker.take_read_focus(target.app), Some(picker.row_id("wine-version-refresh")));
+
+        let (_fresh_tx, fresh_rx) = mpsc::channel();
+        let refresh_at = now + WITNESS_LIFETIME;
+        picker.refresh_with(Some(ReadFocus::Refresh), || {
+            PendingRead::foreground(fresh_rx, refresh_at, 8)
+        });
+        assert_eq!(picker.poll_read(refresh_at, 8), Some(READ_TIMEOUT));
+        assert!(!picker.read_failed);
+        assert_eq!(picker.target.as_ref(), Some(&target));
+        assert_eq!(picker.unverified_saved.as_deref(), Some("11.0"));
+        assert!(picker.take_read_focus(target.app).is_none());
+    }
+
+    #[test]
+    fn w53_wine_picker_explicit_refresh_discards_in_flight_recheck_and_reads_post_update_state() {
+        // The preview root is process-wide. Run only this exact test in a clean
+        // test process, with no host selected, so the real snapshot reader never
+        // consults an installed carrier or a user's profile.
+        const CHILD: &str = "AURORA_W53_WINE_REFRESH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(module_path!(),
+                "::w53_wine_picker_explicit_refresh_discards_in_flight_recheck_and_reads_post_update_state");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1, "--test-threads=1"])
+                .env(CHILD, "1")
+                .env_remove("AURORA_ODIN_SESSION")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+            .unwrap().expect("isolated private profile");
+        let config = client::store::config_dir_for_read();
+        assert_eq!(config, profile.path());
+        let app = 31;
+        let path = client::runtime_config::config_path_in(&config, app);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+
+        for (old_revision, live_revision) in [(7, 8), (8, 8)] {
+            std::fs::write(&path, br#"{"wine_version":"11.0"}"#).unwrap();
+            let old = wine_version_snapshot(app).unwrap();
+            assert!(old.host.is_none());
+            assert_eq!(old.current.as_deref(), Some("11.0"));
+
+            let before = Instant::now();
+            let refresh_at = before + RECHECK_AFTER + Duration::from_millis(500);
+            let (old_tx, old_rx) = mpsc::channel();
+            let mut picker = Picker {
+                open: true,
+                preferences: Some(old_revision),
+                checked_at: Some(before),
+                snapshot: Some(old.clone()),
+                pending: Some(PendingRead {
+                    rx: old_rx, started: before + RECHECK_AFTER,
+                    preferences: old_revision, recheck: true,
+                }),
+                write_notice: Some(WriteNotice::Saved),
+                ..Default::default()
+            };
+            let stale_row = picker.row_id("wine-version-select");
+            std::fs::write(&path, br#"{"wine_version":"12.1"}"#).unwrap();
+
+            let (fresh_tx, fresh_rx) = mpsc::channel();
+            picker.refresh_with(Some(ReadFocus::Refresh), || {
+                // The old worker completed after the click, but its snapshot
+                // came from before the update (even at the same revision).
+                assert!(old_tx.send(Ok(ReadReceipt {
+                    snapshot: old, checked_at: refresh_at,
+                })).is_err());
+                PendingRead::foreground(fresh_rx, refresh_at, live_revision)
+            });
+            assert_eq!(picker.unverified_saved.as_deref(), Some("11.0"));
+            assert!(picker.snapshot.is_none());
+            assert_ne!(picker.row_id("wine-version-select"), stale_row);
+            assert_eq!(picker.write_notice, None);
+            assert_eq!(picker.poll_read(refresh_at, live_revision), Some(READ_TIMEOUT));
+            assert!(!picker.read_failed);
+            assert!(picker.take_read_focus(app).is_none());
+
+            fresh_tx.send(Ok(ReadReceipt {
+                snapshot: wine_version_snapshot(app).unwrap(), checked_at: refresh_at,
+            })).unwrap();
+            assert_eq!(picker.poll_read(refresh_at, live_revision), None);
+            assert_eq!(picker.snapshot.as_ref().unwrap().current.as_deref(), Some("12.1"));
+            assert_eq!(picker.checked_at, Some(refresh_at));
+            assert_eq!(picker.preferences, Some(live_revision));
+            assert!(!picker.read_failed);
+            assert!(picker.unverified_saved.is_none());
+            assert_eq!(picker.take_read_focus(app), Some(picker.row_id("wine-version-refresh")));
+            assert!(picker.take_read_focus(app).is_none());
+        }
     }
 
     #[test]
