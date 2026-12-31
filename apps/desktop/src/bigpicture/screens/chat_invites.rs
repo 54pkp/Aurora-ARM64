@@ -991,6 +991,44 @@ struct ManageState {
     entry_tap: super::chat_emoticons::VisibleTap,
 }
 impl ManageState {
+    fn existing_result(&self, identity: Option<GroupInviteLogin>, place: GroupManagePlace, kind: ManageKind) -> bool {
+        self.form.as_ref().is_some_and(|form| identity == Some(form.login)
+            && form.place == place && form.kind == kind && matches!(form.phase, ManagePhase::Result(..)))
+    }
+
+    fn unresolved_note(&self, identity: Option<GroupInviteLogin>) -> Option<&'static str> {
+        let form = self.form.as_ref().filter(|form| identity == Some(form.login))?;
+        match form.phase {
+            ManagePhase::Pending(..) => Some(t!("Request pending")),
+            ManagePhase::Result(_, ManageOutcome::Unknown) =>
+                Some(t!("Outcome unknown. Recheck groups; do not repeat the write.")),
+            _ => None,
+        }
+    }
+
+    // A new editor must not silently replace the one exact uncertain write
+    // receipt. This is checked both when drawing and when accepting entry;
+    // only the existing result's original place and kind may reopen it.
+    fn open_entry(&mut self, identity: Option<GroupInviteLogin>, login: Option<GroupInviteLogin>,
+        place: GroupManagePlace, kind: ManageKind, permitted: bool, visit: u64, frame: u64) -> bool {
+        if self.existing_result(identity, place, kind) {
+            if let Some(form) = self.form.as_mut() {
+                form.visit = visit;
+                form.reset(frame);
+                self.open = true;
+                return true;
+            }
+        }
+        if self.unresolved_note(identity).is_some() || !permitted { return false; }
+        let Some(login) = login.filter(|id| Some(*id) == identity) else { return false; };
+        self.form = Some(ManageForm {kind,login,place,visit,name:String::new(),
+            selected:vec![],picker: Default::default(), keyboard: None,phase:ManagePhase::Edit,first:frame,armed:None,
+            armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:manage_entry(place,kind),
+            status:None,refreshed_unknown:false});
+        self.open = true;
+        true
+    }
+
     fn reset_entry(&mut self) {
         self.entry_paint = None;
         self.entry_tap = super::chat_emoticons::VisibleTap::default();
@@ -1071,8 +1109,19 @@ pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>)
         if changed { invites.store(bp,ui); ui.ctx().request_repaint(); }
     }
     if let Some(mut state) = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())) {
+        let identity = GroupInviteLogin::identity(f);
+        if !state.open && state.form.as_ref().is_some_and(|form| identity != Some(form.login)) {
+            // Clear closed receipts at the same actual identity boundary even
+            // when the replacement account is not visiting a management page.
+            if let Some(form) = state.form.as_mut() { form.retire(); }
+            state.form = None;
+            state.frame = None;
+            state.entry_scope = None;
+            state.reset_entry();
+            ui.ctx().data_mut(|d| d.insert_temp(manage_key(), state));
+            return;
+        }
         if state.open && let Some(form) = state.form.as_mut() {
-            let identity = GroupInviteLogin::identity(f);
             let session_ok = if matches!(form.phase, ManagePhase::Result(..)) {
                 identity == Some(form.login)
             } else {
@@ -1268,43 +1317,38 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
         GroupManagePlace::Voice(g)=>vec![ManageKind::Voice(g)],
     };
     if !state.open {
+        let mut showed_unresolved_note = false;
         for kind in kinds {
             let group_permitted = login.is_some_and(|l|manage_permitted(&f.app.state,l,kind));
             let waiting_roster = matches!(kind, ManageKind::Invite(_))
                 && !f.app.state.friend_request_roster_ready();
             let permitted = group_permitted && !waiting_roster;
-            let existing=state.form.as_ref().is_some_and(|form|
-                identity == Some(form.login) && form.place==place && form.kind==kind
-                && matches!(form.phase,ManagePhase::Result(..)));
+            let existing = state.existing_result(identity, place, kind);
+            let blocked_receipt = (!existing).then(|| state.unresolved_note(identity)).flatten();
             let entry=manage_entry(place,kind);
             let hit=manage_row(bp,ui,f,entry,left,&mut y,width,s,
                 if existing {t!("Review previous group request")} else {kind_label(kind)},None,
-                active && (permitted || existing));
-            if !permitted && !existing {
+                active && (existing || (permitted && blocked_receipt.is_none())));
+            if let Some(note) = blocked_receipt {
+                // No destination, member, draft or receipt details on another
+                // group or tab; only the existing fixed action guidance.
+                if !showed_unresolved_note {
+                    manage_note(ui,f,left,&mut y,width,s,note);
+                    showed_unresolved_note = true;
+                }
+            } else if !permitted && !existing {
                 let reason = if group_permitted && waiting_roster {
                     client::chat_delivery::PeerRestriction::UnknownRelationship.label()
                 } else { t!("Unavailable: current group permission or login required") };
                 manage_note(ui,f,left,&mut y,width,s,reason);
             }
-            if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission {
-                if existing {
-                    if let Some(form)=state.form.as_mut() {
-                        form.visit=bp.page_focus_epoch;
-                        form.reset(frame);
-                        state.open=true;
-                    }
-                } else if permitted && let Some(login)=login {
-                    state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
-                        selected:vec![],picker: Default::default(), keyboard: None,phase:ManagePhase::Edit,first:frame,armed:None,
-                        armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
-                    state.open=true;
-                }
-                if state.open {
-                    state.reset_entry();
-                    if let Some(form)=state.form.as_ref() {bp.preferred=Some(form.key("cancel",0));}
-                    ui.ctx().request_repaint();
-                    break;
-                }
+            if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission
+                && state.open_entry(identity,login,place,kind,permitted,bp.page_focus_epoch,frame)
+            {
+                state.reset_entry();
+                if let Some(form)=state.form.as_ref() {bp.preferred=Some(form.key("cancel",0));}
+                ui.ctx().request_repaint();
+                break;
             }
         }
         if !state.open {
@@ -3644,6 +3688,31 @@ mod tests {
     }
 
     #[test]
+    fn m34j_group_manage_unknown_result_cannot_be_replaced_by_another_entry() {
+        let (_,login,_)=group_ticket_fixture();
+        let place = GroupManagePlace::Group(3);
+        let kind = ManageKind::Invite(3);
+        let intent = ManageIntent::Invite { group: 3, friend: 2 };
+        let mut state = ManageState::default();
+        assert!(state.open_entry(Some(login), Some(login), place, kind, true, 5, 1));
+        state.form.as_mut().unwrap().phase = ManagePhase::Result(intent.clone(), ManageOutcome::Unknown);
+        state.open = false;
+        for (other, action) in [(place, ManageKind::Voice(3)),
+            (GroupManagePlace::Voice(3), ManageKind::Voice(3)),
+            (GroupManagePlace::Group(4), ManageKind::Invite(4)),
+            (GroupManagePlace::Roster, ManageKind::Create)] {
+            assert!(!state.open_entry(Some(login), Some(login), other, action, true, 6, 2));
+            assert!(!state.open);
+            assert!(matches!(&state.form.as_ref().unwrap().phase,
+                ManagePhase::Result(saved, ManageOutcome::Unknown) if saved == &intent));
+        }
+        assert!(state.open_entry(Some(login), None, place, kind, false, 7, 3),
+            "exact prior receipt is reviewable offline");
+        assert_eq!(state.form.as_ref().unwrap().visit, 7);
+        assert!(state.open);
+    }
+
+    #[test]
     fn w32_group_management_draft_reconfirmation_and_cancel_do_not_dispatch() {
         let (_,login,_tickets)=group_ticket_fixture();
         let mut form=ManageForm{kind:ManageKind::Voice(3),login,place:GroupManagePlace::Group(3),visit:5,
@@ -4945,6 +5014,7 @@ mod tests {
         assert!(GroupInviteLogin::from_app(&app).is_none());
 
         let mut now = 1.0;
+        let painted_place = std::cell::Cell::new(place);
         let mut run_frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, pressed: bool, reconcile: bool| {
             now += 0.02;
             let mut actions = Vec::new();
@@ -4978,7 +5048,7 @@ mod tests {
                         stick_scroll: 0.0,
                     };
                     retire_group_surfaces(bp, ui, &f);
-                    let (_, expanded) = group_management(bp, ui, &mut f, place, 24.0, 24.0, 560.0, 1.0, true);
+                    let (_, expanded) = group_management(bp, ui, &mut f, painted_place.get(), 24.0, 24.0, 560.0, 1.0, true);
                     let entry_enabled = bp.focus.exists(entry);
                     let refresh_enabled = bp.focus.exists(refresh_id);
                     let open_enabled = bp.focus.exists(open_id);
@@ -5096,6 +5166,115 @@ mod tests {
         assert!(!state.open && state.form.is_some());
         assert_eq!(focus_after, Some(entry));
         assert_eq!(preferred_after, Some(entry));
+
+        // 6. An uncertain already handed-off invite receipt must survive
+        // attempts to open Voice, Create, or another group's editor.
+        // The sender is only an in-memory fixture; no invitation is sent.
+        app.state.link = client::Link::Online;
+        let group_place = GroupManagePlace::Group(created_gid);
+        let invite_kind = ManageKind::Invite(created_gid);
+        let invite_entry = manage_entry(group_place, invite_kind);
+        let voice_entry = manage_entry(group_place, ManageKind::Voice(created_gid));
+        assert!(manage_permitted(&app.state, login, ManageKind::Voice(created_gid)));
+        assert!(manage_permitted(&app.state, login, ManageKind::Create));
+        let intent = ManageIntent::Invite { group: created_gid, friend: owner + 8 };
+        let receipt = manage_outcome(&intent, client::GroupReceipt::Unknown("synthetic"));
+        let invite_form = ManageForm { kind: invite_kind, place: group_place, return_focus: invite_entry,
+            phase: ManagePhase::Result(intent.clone(), receipt),
+            ..make_result_form(bp.page_focus_epoch, ManageOutcome::Unknown) };
+        ctx.data_mut(|d| d.insert_temp(manage_key(), ManageState {
+            form: Some(invite_form), open: false, ..Default::default()
+        }));
+        painted_place.set(group_place);
+        bp.stack = vec![Page::Group(created_gid)];
+        bp.page_focus_epoch += 1;
+        for pressed in [false, true] {
+            bp.focus.current = Some(voice_entry);
+            let (_, expanded, _, _, _, state, texts) = run_frame(&mut bp, &mut app, pressed, false);
+            assert!(!expanded && !state.open);
+            assert!(!bp.focus.exists(voice_entry));
+            assert!(bp.focus.exists(invite_entry));
+            assert!(texts.iter().any(|text| text.as_str() == t!("Outcome unknown. Recheck groups; do not repeat the write.")));
+            assert!(state.existing_result(Some(login), group_place, invite_kind));
+            assert!(matches!(&state.form.as_ref().unwrap().phase,
+                ManagePhase::Result(saved, ManageOutcome::Unknown) if saved == &intent));
+        }
+        // The actual roster Create row remains unavailable; another group
+        // cannot show the original receipt's details or override its form.
+        painted_place.set(place);
+        bp.stack.clear();
+        bp.page_focus_epoch += 1;
+        for pressed in [false, true] {
+            bp.focus.current = Some(entry);
+            let (_, expanded, (entry_en, _, _, _), _, _, state, texts) = run_frame(&mut bp, &mut app, pressed, false);
+            assert!(!expanded && !entry_en && !state.open);
+            assert!(state.existing_result(Some(login), group_place, invite_kind));
+            assert!(!texts.iter().any(|text| text.as_str() == t!("Review previous group request")));
+        }
+        let other_gid = created_gid + 1;
+        app.state.chat_groups.insert(other_gid, model::ChatGroup { id: other_gid, my_rank: 50, ..Default::default() });
+        let other_place = GroupManagePlace::Group(other_gid);
+        assert!(manage_permitted(&app.state, login, ManageKind::Voice(other_gid)));
+        painted_place.set(other_place);
+        bp.stack = vec![Page::Group(other_gid)];
+        bp.page_focus_epoch += 1;
+        for pressed in [false, true] {
+            let other = manage_entry(other_place, ManageKind::Voice(other_gid));
+            bp.focus.current = Some(other);
+            let (_, expanded, _, _, _, state, texts) = run_frame(&mut bp, &mut app, pressed, false);
+            assert!(!expanded && !state.open && !bp.focus.exists(other));
+            assert!(state.existing_result(Some(login), group_place, invite_kind));
+            assert!(!texts.iter().any(|text| text.as_str() == t!("Review previous group request")));
+        }
+        // Return to the exact original entry to see the same Unknown receipt,
+        // acknowledge only after the existing explicit checked-result gate.
+        painted_place.set(group_place);
+        bp.stack = vec![Page::Group(created_gid)];
+        bp.page_focus_epoch += 1;
+        bp.focus.current = Some(invite_entry);
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, false, false);
+        assert!(!expanded && state.existing_result(Some(login),group_place,invite_kind));
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, true, false);
+        assert!(expanded && state.open);
+        let mut checked = state;
+        let form = checked.form.as_mut().unwrap();
+        let ack = form.key("ack-unknown", 0);
+        bp.focus.current = Some(ack);
+        let (_, _, _, _, _, state, _) = run_frame(&mut bp, &mut app, false, false);
+        assert!(state.open && !bp.focus.exists(ack));
+        checked = state;
+        // Seed only the existing explicit local checked-result state; no
+        // transport refresh or invitation is issued by this fixture.
+        checked.form.as_mut().unwrap().refreshed_unknown = true;
+        ctx.data_mut(|d| d.insert_temp(manage_key(), checked));
+        bp.focus.current = Some(ack);
+        let _ = run_frame(&mut bp, &mut app, false, false);
+        bp.focus.current = Some(ack);
+        let (_, _, _, _, _, state, _) = run_frame(&mut bp, &mut app, true, false);
+        assert!(!state.open && state.form.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+        // With no unresolved receipt, a fresh permitted editor can open.
+        painted_place.set(place);
+        bp.stack.clear();
+        bp.page_focus_epoch += 1;
+        bp.focus.current = Some(entry);
+        let _ = run_frame(&mut bp, &mut app, false, false);
+        let (_, expanded, _, _, _, state, _) = run_frame(&mut bp, &mut app, true, false);
+        assert!(expanded && matches!(state.form.as_ref().map(|f| &f.phase), Some(ManagePhase::Edit)));
+        let draft_cancel = state.form.as_ref().unwrap().key("cancel", 0);
+        bp.focus.current = Some(draft_cancel);
+        let _ = run_frame(&mut bp, &mut app, false, false);
+        let (_, _, _, _, _, state, _) = run_frame(&mut bp, &mut app, true, false);
+        assert!(!state.open && state.form.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+        // Preserve the previous identity-retirement regression with the
+        // original exact roster receipt and offline same identity.
+        let last_frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(manage_key(), ManageState {
+            form: Some(make_result_form(bp.page_focus_epoch, ManageOutcome::Unknown)),
+            frame: Some(last_frame), open: false, ..Default::default()
+        }));
+        app.state.link = client::Link::Offline;
 
         // Identity mismatch (launch_epoch bump) clears closed state.form offline.
         app.state.launch_epoch += 1;
