@@ -81,6 +81,7 @@ impl Inbox {
 
     pub(crate) fn failed_launch_offer(&self, scope: crate::LaunchScope) -> Option<crate::CloudFailureTicket> {
         let g = self.lock();
+        if g.runtime.strong_count() == 0 { return None; }
         let (ticket, revision) = g.failed_launch.as_ref()?;
         (g.account == Some(scope.owner) && *revision == g.revision && ticket.scope == scope)
             .then(|| ticket.clone())
@@ -107,6 +108,7 @@ impl Inbox {
             g.root = root.map(std::path::Path::to_owned);
             g.root_floor = g.revision;
             if let Some(runtime) = g.runtime.upgrade() && let Ok(mut summary) = runtime.lock() {
+                summary.root_generation = summary.root_generation.wrapping_add(1);
                 summary.active.clear();
                 summary.conflicts.clear();
                 summary.backups = crate::cloud::BackupInventory::Unchecked;
@@ -134,6 +136,18 @@ pub(super) struct Policy {
     uploads: HashMap<AppId, Permit>,
     skipped: HashSet<AppId>,
     exits: HashMap<AppId, Permit>,
+}
+
+impl Drop for Policy {
+    fn drop(&mut self) {
+        let mut g = self.inbox.lock();
+        if self.owns_login(&g) {
+            if let Some((ticket, _)) = g.failed_launch.take() {
+                ticket.retire();
+            }
+            g.grants.clear();
+        }
+    }
 }
 
 pub(super) struct Permit {
@@ -739,8 +753,10 @@ mod tests {
         let q = Inbox::default();
         let p = q.login(17);
         let view = CloudRuntimeView(Arc::downgrade(&p._runtime));
+        assert_eq!(view.snapshot().unwrap().root_generation, 0);
         let card = Some(Path::new("card-a"));
         assert_ne!(q.issue_at(Some(17), true, &[], card), 0);
+        assert_eq!(view.snapshot().unwrap().root_generation, 1);
         {
             let mut summary = p._runtime.lock().unwrap();
             summary.backups = BackupInventory::Verified(2);
@@ -749,14 +765,63 @@ mod tests {
         assert_eq!(q.issue_at(Some(99), true, &[], None), 0);
         assert_ne!(q.issue_at(Some(17), false, &[41], card), 0);
         let same = view.snapshot().unwrap();
+        assert_eq!(same.root_generation, 1);
         assert_eq!(same.backups, BackupInventory::Verified(2));
         assert_eq!(same.backup_apps, [41].into());
+        let mut expected_gen = 1u64;
         for root in [Some(Path::new("card-b")), card, None] {
             assert_ne!(q.issue_at(Some(17), true, &[], root), 0);
+            expected_gen += 1;
             let changed = view.snapshot().unwrap();
+            assert_eq!(changed.root_generation, expected_gen);
             assert_eq!(changed.backups, BackupInventory::Unchecked);
             assert!(changed.backup_apps.is_empty());
         }
+    }
+
+    #[test]
+    fn w53_m30zj_policy_drop_retires_failed_launch_offer_and_grants() {
+        use crate::{LaunchPhase, LaunchScope};
+        let scope = LaunchScope { owner: 17, login_epoch: 2, app_id: 7, turn: 3, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 4, phase: LaunchPhase::Prepare, ..scope };
+
+        let inbox = Inbox::default();
+        let mut policy = inbox.login(scope.owner);
+        let rev = inbox.issue(Some(scope.owner), true, &[]);
+        assert!(policy.apply(rev, true, vec![]));
+        let permit = policy.permit(scope.app_id).unwrap();
+        assert!(permit.valid());
+        let ticket = policy.offer_failed_launch(scope).unwrap();
+        assert!(inbox.failed_launch_offer(scope).is_some_and(|cur| cur.same(&ticket)));
+        drop(policy);
+        assert!(inbox.failed_launch_offer(scope).is_none());
+        assert!(!permit.valid());
+        assert!(!ticket.advance(0, 1));
+        assert!(!ticket.admitted_for(&next));
+
+        // Defense-in-depth: even if a stale entry remained after runtime drop,
+        // failed_launch_offer refuses it once g.runtime.strong_count() == 0.
+        {
+            let mut g = inbox.lock();
+            let rev = g.revision;
+            g.failed_launch = Some((crate::CloudFailureTicket::new(scope), rev));
+        }
+        assert!(inbox.failed_launch_offer(scope).is_none());
+
+        // Dropping a superseded Policy must not disturb the successor login.
+        let inbox = Inbox::default();
+        let mut old_policy = inbox.login(scope.owner);
+        let old_rev = inbox.issue(Some(scope.owner), true, &[]);
+        assert!(old_policy.apply(old_rev, true, vec![]));
+        let mut new_policy = inbox.login(scope.owner);
+        let new_rev = inbox.issue(Some(scope.owner), true, &[]);
+        assert!(new_policy.apply(new_rev, true, vec![]));
+        let live_permit = new_policy.permit(scope.app_id).unwrap();
+        let live_ticket = new_policy.offer_failed_launch(scope).unwrap();
+        drop(old_policy);
+        assert!(live_permit.valid());
+        assert!(inbox.failed_launch_offer(scope).is_some_and(|cur| cur.same(&live_ticket)));
+        assert!(new_policy.failed_launch_current(&live_ticket, new_rev));
     }
 
     #[test]

@@ -430,6 +430,10 @@ impl Player {
             .is_some_and(|s| s.active(self.sh.epoch())))
     }
 
+    pub fn local_decode_epoch(&self) -> Option<u64> {
+        self.sh.local.as_ref().filter(|c| c.live()).map(|_| self.sh.epoch())
+    }
+
     /// An explicit UI action after its own publication/view check. The old
     /// frame must really be submitted and still current. Restart at the
     /// immutable selection start; the new epoch needs its own submitted
@@ -546,7 +550,9 @@ fn read_verified_managed(mut file: File, len: u64, seal: FileSeal, bounds: Selec
 
 // Decode timestamps use the AAC track clock and its edit/codec delay.
 // Intersect each verified packet separately instead of treating a track's
-// extent (or the video's duration) as continuous sound.
+// extent (or the video's duration) as continuous sound. Match local_playback's
+// 48 kHz stereo PCM contract and whole-sample rational clipping so a sub-sample
+// edge or unsupported shape is never advertised as playable sound.
 fn selection_audio_overlaps(
     movie: &mp4::Movie,
     bytes_len: usize,
@@ -556,18 +562,19 @@ fn selection_audio_overlaps(
 ) -> bool {
     let mut audio = movie.tracks.iter().filter(|t| t.is_audio());
     let Some(track) = audio.next() else { return false };
-    let mp4::Codec::Aac { rate, .. } = &track.codec else { return false };
-    if audio.next().is_some() || track.samples.is_empty() || track.timescale == 0
+    let mp4::Codec::Aac { rate, channels, .. } = &track.codec else { return false };
+    if *rate != crate::local_playback::SELECTION_PCM_RATE
+        || *channels != crate::local_playback::SELECTION_PCM_CHANNELS
+        || audio.next().is_some() || track.samples.is_empty() || track.timescale == 0
         || track.duration == 0 || bounds.start_us < 0 || bounds.start_us >= bounds.end_us
-        || (matroska && *rate == 0)
     {
         return false;
     }
 
     const US: i128 = 1_000_000;
+    const MATROSKA_AAC_MAX_SAMPLES: i128 = 1024;
+    let pcm_rate = i128::from(crate::local_playback::SELECTION_PCM_RATE);
     let scale = i128::from(track.timescale);
-    let from = i128::from(bounds.start_us) * scale;
-    let until = i128::from(bounds.end_us) * scale;
     let mut overlaps = false;
     for (i, sample) in track.samples.iter().enumerate() {
         if (i % 1024 == 0 && !live()) || sample.duration == 0 || sample.size == 0
@@ -580,17 +587,28 @@ fn selection_audio_overlaps(
         let Some(pts) = sample.dts.checked_add(sample.cts).and_then(|pts| pts.checked_sub(track.delay))
         else { return false };
         let Some(end) = pts.checked_add(i64::from(sample.duration)) else { return false };
-        let (dts, pts, end) = (i128::from(dts) * US, i128::from(pts) * US, i128::from(end) * US);
-        if [dts, pts, end].into_iter().any(|time| i64::try_from(time / scale).is_err()) {
+        let (dts_us, pts_us, end_us) = (
+            i128::from(dts) * US / scale,
+            i128::from(pts) * US / scale,
+            i128::from(end) * US / scale,
+        );
+        let (Ok(_), Ok(pts_us), Ok(_)) = (
+            i64::try_from(dts_us),
+            i64::try_from(pts_us),
+            i64::try_from(end_us),
+        ) else {
             return false;
-        }
+        };
         // The Matroska parser admits one 1024-sample AAC-LC access unit per
         // block; a duration inferred from the next block may include silence.
         // Cap that span without rounding. MP4 retains its per-sample table.
-        let reaches_start = !matroska || pts >= from
-            || (from - pts).checked_mul(i128::from(*rate))
-                .is_some_and(|elapsed| elapsed < 1024 * US * scale);
-        overlaps |= pts < until && from < end && reaches_start;
+        let declared_frames = (i128::from(sample.duration) * pcm_rate) / scale;
+        let frames = if matroska {
+            declared_frames.min(MATROSKA_AAC_MAX_SAMPLES)
+        } else {
+            declared_frames
+        };
+        overlaps |= crate::local_playback::selection_pcm_overlaps_whole_sample(bounds, pts_us, frames);
         // Do not short circuit on an overlap: malformed later metadata keeps
         // the optional sound unavailable, without invalidating the picture.
     }
@@ -736,17 +754,106 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
 mod selection_contract {
     use super::*;
 
-    fn synthetic_aac_movie(scale: u32, delay: i64, packets: &[(i64, i64, u32)]) -> mp4::Movie {
+    fn synthetic_aac_movie_with_format(
+        scale: u32,
+        delay: i64,
+        rate: u32,
+        channels: u16,
+        packets: &[(i64, i64, u32)],
+    ) -> mp4::Movie {
         let mut video = mp4::Track::local_index(1, 1_000,
             mp4::Codec::H264 { nal_len: 4, sps: vec![], pps: vec![] }, 16, 16).unwrap();
         video.duration = 10_000;
         let mut audio = mp4::Track::local_index(2, scale,
-            mp4::Codec::Aac { config: vec![0x11, 0x90], channels: 2, rate: 48_000 }, 0, 0).unwrap();
+            mp4::Codec::Aac { config: vec![0x11, 0x90], channels, rate }, 0, 0).unwrap();
         audio.delay = delay;
         audio.duration = u64::from(scale) * 2;
         audio.samples.extend(packets.iter().enumerate().map(|(offset, &(dts, cts, duration))|
             mp4::Sample { offset, size: 1, dts, cts, duration, key: true }));
         mp4::Movie { tracks: vec![video, audio] }
+    }
+
+    fn synthetic_aac_movie(scale: u32, delay: i64, packets: &[(i64, i64, u32)]) -> mp4::Movie {
+        synthetic_aac_movie_with_format(scale, delay, 48_000, 2, packets)
+    }
+
+    #[test]
+    fn w53_m30ze_selection_audio_overlaps_requires_48khz_stereo_and_whole_sample_boundary() {
+        use crate::local_playback::{pcm_shape_valid, selection_pcm_slice};
+
+        let bounds = SelectionBounds::new_ms(1, 2).unwrap(); // [1_000, 2_000) us = 48 stereo frames
+
+        // Non-48kHz and non-stereo tracks are rejected just like pcm_shape_valid.
+        for (rate, channels, expected) in [
+            (44_100, 2, false),
+            (48_000, 1, false),
+            (48_000, 6, false),
+            (0, 2, false),
+            (48_000, 0, false),
+            (48_000, 2, true),
+        ] {
+            assert_eq!(pcm_shape_valid(rate, u32::from(channels), 2048, true), expected);
+            let movie = synthetic_aac_movie_with_format(1_000_000, 0, rate, channels, &[(1_000, 0, 21_333)]);
+            for matroska in [false, true] {
+                assert_eq!(selection_audio_overlaps(&movie, 1, bounds, matroska, || true), expected);
+            }
+        }
+
+        // Start-boundary 10us / 20us sub-sample overlap rejected; 21us whole-sample boundary accepted.
+        for (duration, frames, expected) in [
+            (1_010_u32, 48_usize, false),
+            (1_020_u32, 48_usize, false),
+            (1_021_u32, 49_usize, true),
+        ] {
+            assert_eq!(selection_pcm_slice(bounds, 0, frames).is_some(), expected);
+            let movie = synthetic_aac_movie(1_000_000, 0, &[(0, 0, duration)]);
+            for matroska in [false, true] {
+                assert_eq!(selection_audio_overlaps(&movie, 1, bounds, matroska, || true), expected);
+            }
+        }
+
+        // End-boundary 10us / 20us sub-sample overlap rejected; 21us whole-sample boundary accepted.
+        for (pts, expected) in [
+            (1_990_i64, false),
+            (1_980_i64, false),
+            (1_979_i64, true),
+        ] {
+            assert_eq!(selection_pcm_slice(bounds, pts, 1023).is_some(), expected);
+            let movie = synthetic_aac_movie(1_000_000, 0, &[(pts, 0, 21_333)]);
+            for matroska in [false, true] {
+                assert_eq!(selection_audio_overlaps(&movie, 1, bounds, matroska, || true), expected);
+            }
+        }
+
+        // Matroska 1024-sample access-unit cap rejects sub-sample tail overlap even when
+        // inferred block duration spans a later gap, and accepts a whole 1024th sample.
+        let mkv_bounds = SelectionBounds::new_ms(22, 23).unwrap();
+        for (pts, expected) in [
+            (677_i64, false),
+            (687_i64, false),
+            (688_i64, true),
+        ] {
+            assert_eq!(selection_pcm_slice(mkv_bounds, pts, 1024).is_some(), expected);
+            let movie = synthetic_aac_movie(1_000_000, 0, &[(pts, 0, 2_000_000)]);
+            assert_eq!(selection_audio_overlaps(&movie, 1, mkv_bounds, true, || true), expected);
+        }
+
+        // 48kHz native timescale aligns with times() microsecond truncation and selection_pcm_slice.
+        for (dts, duration, expected) in [
+            (47_i64, 2_u32, false),
+            (48_i64, 1_u32, true),
+            (95_i64, 1_u32, true),
+            (96_i64, 1_u32, false),
+        ] {
+            let pts_us = (i128::from(dts) * 1_000_000 / 48_000) as i64;
+            assert_eq!(selection_pcm_slice(bounds, pts_us, duration as usize).is_some(), expected);
+            let movie = synthetic_aac_movie(48_000, 0, &[(dts, 0, duration)]);
+            assert_eq!(selection_audio_overlaps(&movie, 1, bounds, false, || true), expected);
+        }
+
+        // Full-track validation still runs after a valid whole-sample overlap.
+        let malformed = synthetic_aac_movie(1_000_000, 0, &[(1_000, 0, 21_333), (2_000, 0, 0)]);
+        assert!(!selection_audio_overlaps(&malformed, 2, bounds, false, || true));
     }
 
     #[test]

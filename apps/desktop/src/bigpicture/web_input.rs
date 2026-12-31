@@ -372,6 +372,7 @@ impl Draft {
     {
         self.osk.sync_prefs(ui.ctx());
         let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, s, &self.osk);
+        let popup_before = self.osk.has_extended_popup();
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Done"), input);
         let Some(keyboard) = osk::painted_keyboard_rect(ui.ctx()) else {
             self.preview_tap = PreviewTap::default();
@@ -434,7 +435,9 @@ impl Draft {
             revision: Id::new((&self.value, self.osk.caret, self.anchor)),
         };
         let (competed, at) = self.preview_tap.release(
-            ui.ctx(), hit, allow_tap && actions.is_empty() && !self.osk.composing(),
+            ui.ctx(), hit,
+            allow_tap && actions.is_empty() && !self.osk.composing()
+                && !popup_before && !self.osk.has_extended_popup(),
         );
         if let Some(at) = at {
             // Invert the same galley, scroll and scalar/cluster coordinates
@@ -2148,5 +2151,216 @@ mod tests {
             Some(json!({"id": 43, "cancel": true}))
         );
         assert!(!editor.is_open());
+    }
+
+    #[test]
+    fn w53_osk_popup_layers_above_foreground_draft_and_blocks_preview_tap() {
+        use super::super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
+        use super::super::steam_skin_switch::{ActiveSkin, publish_active_skin};
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let key_e = Id::unique(("bp-osk-k", 1usize, 3usize));
+        let fg_cover_color = egui::Color32::from_rgb(35, 38, 46);
+        let pointer_edge = |pos: egui::Pos2, pressed: bool| {
+            vec![egui::Event::PointerMoved(pos), w53_web_preview_edge(pos, pressed)]
+        };
+        let mut now = 1.0_f64;
+
+        let mut run_frame = |editor: &mut WebInput, scale: f32, dt: f64, events: Vec<egui::Event>, paint_fg_cover: bool| {
+            now += dt;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut pending = Some(Vec::<Press>::new());
+            let mut commit = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                if let Some(mut keys) = pending.take() {
+                    let focus = Some(editor.generation);
+                    commit = editor.frame(ui, screen, scale, &theme, now, &mut keys, focus, true);
+                    assert!(keys.is_empty());
+                }
+                if paint_fg_cover {
+                    let cover_layer = egui::LayerId::new(
+                        egui::Order::Foreground,
+                        Id::unique("w53-foreground-draft-cover"),
+                    );
+                    ui.ctx().layer_painter(cover_layer).rect_filled(screen, 0.0, fg_cover_color);
+                }
+            });
+            textures.finish(&mut out);
+            (commit, out)
+        };
+
+        for skin in [ActiveSkin::AuroraDefault, ActiveSkin::SteamGameMode] {
+            for scale in [1.0_f32, 1.5_f32] {
+                for lang in [EN, ZH] {
+                    publish_active_skin(&ctx, skin);
+                    let prefs = OskPreferences {
+                        position: OskPositionMode::DockBottom,
+                        overlay_position: Some(OskPositionMode::DockBottom),
+                        scale_pct: 100,
+                        theme: OskThemePreset::SteamDeckDefault,
+                        current_layout: None,
+                        enabled_languages: vec![
+                            OskInputLanguage::ZhCnPinyin,
+                            OskInputLanguage::EnUsQwerty,
+                        ],
+                        ..Default::default()
+                    };
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_osk_prefs"), prefs));
+
+                    let mut editor = WebInput::default();
+                    let initial = "alpha beta gamma";
+                    let initial_chars = initial.chars().count();
+                    let req = json!({
+                        "type": "keyboard",
+                        "secret": false,
+                        "value": initial,
+                        "selectionStart": initial_chars,
+                        "selectionEnd": initial_chars,
+                    });
+                    assert!(editor.open_with_ui_language(1, &req, lang));
+                    assert_eq!(
+                        editor.draft.as_deref().unwrap().osk.qa_language(),
+                        if lang == ZH { "ZhCnPinyin" } else { "EnUsQwerty" }
+                    );
+
+                    // Settle opening frames and arm both OSK hits and preview_tap.
+                    for _ in 0..3 {
+                        assert!(run_frame(&mut editor, scale, 0.3, vec![], false).0.is_none());
+                    }
+                    assert!(editor.draft.as_deref().unwrap().preview_tap.presented.is_some());
+                    let e_rect = ctx.read_response(key_e).expect("key 'e' must be painted").rect;
+                    let e_pos = e_rect.center();
+
+                    // Real pointer long-press on 'e' opens extended_popup.
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(e_pos, true), false).0.is_none());
+                    assert!(run_frame(&mut editor, scale, 0.5, vec![], false).0.is_none());
+                    assert!(editor.draft.as_deref().unwrap().osk.has_extended_popup());
+                    let (commit, open_out) =
+                        run_frame(&mut editor, scale, 0.1, pointer_edge(e_pos, false), true);
+                    assert!(commit.is_none());
+                    assert!(editor.draft.as_deref().unwrap().osk.has_extended_popup());
+
+                    // Extended popup rect and variant glyph must paint strictly above
+                    // both web-input-preview and a competing Order::Foreground dialog.
+                    let preview_clip = open_out.shapes.iter().rev()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == initial => Some(s.clip_rect),
+                            _ => None,
+                        })
+                        .expect("web-input-preview text must paint on Foreground");
+                    let preview_last = open_out.shapes.iter().enumerate()
+                        .filter_map(|(i, s)| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == initial => Some(i),
+                            egui::Shape::LineSegment { .. } if s.clip_rect == preview_clip => Some(i),
+                            egui::Shape::Rect(r) if r.fill == theme.bg && r.rect == s.clip_rect
+                                && r.rect.contains_rect(preview_clip) => Some(i),
+                            _ => None,
+                        })
+                        .max()
+                        .expect("web-input-preview must paint on Foreground");
+                    let fg_cover_idx = open_out.shapes.iter().enumerate()
+                        .filter_map(|(i, s)| match &s.shape {
+                            egui::Shape::Rect(r) if r.rect == screen && r.fill == fg_cover_color => Some(i),
+                            _ => None,
+                        })
+                        .max()
+                        .expect("competing Foreground cover must paint");
+                    let (popup_glyph_idx, glyph_center) = open_out.shapes.iter().enumerate()
+                        .find_map(|(i, s)| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == "é" => {
+                                Some((i, text.galley.rect.translate(text.pos.to_vec2()).center()))
+                            }
+                            _ => None,
+                        })
+                        .expect("extended popup variant glyph 'é' must paint");
+                    let (popup_rect_idx, pill_rect) = open_out.shapes[..popup_glyph_idx].iter().enumerate().rev()
+                        .find_map(|(i, s)| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.fill != egui::Color32::TRANSPARENT && r.rect.contains(glyph_center) =>
+                            {
+                                Some((i, r.rect))
+                            }
+                            _ => None,
+                        })
+                        .expect("extended popup variant pill rect must paint before its glyph");
+                    assert!(
+                        popup_rect_idx > preview_last && popup_glyph_idx > preview_last,
+                        "popup rect ({popup_rect_idx}) and glyph ({popup_glyph_idx}) must layer above web-input-preview ({preview_last}) for {skin:?} scale={scale} lang={lang:?}"
+                    );
+                    assert!(
+                        popup_rect_idx > fg_cover_idx && popup_glyph_idx > fg_cover_idx,
+                        "popup rect ({popup_rect_idx}) and glyph ({popup_glyph_idx}) must layer above Foreground dialog ({fg_cover_idx}) for {skin:?} scale={scale} lang={lang:?}"
+                    );
+
+                    // Clicking the 'é' pill selects only the variant and does not move web_input caret.
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(pill_rect.center(), true), false).0.is_none());
+                    assert!(editor.draft.as_deref().unwrap().preview_tap.down.is_none());
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(pill_rect.center(), false), false).0.is_none());
+                    let expected_after = format!("{initial}é");
+                    {
+                        let draft = editor.draft.as_deref().unwrap();
+                        assert!(!draft.osk.has_extended_popup());
+                        assert_eq!(draft.value, expected_after);
+                        assert_eq!(draft.osk.caret, initial_chars + 1);
+                    }
+
+                    // Once closed, the Tooltip popup layer emits no variant glyphs.
+                    let (commit, closed_out) = run_frame(&mut editor, scale, 0.1, vec![], false);
+                    assert!(commit.is_none());
+                    assert!(
+                        !closed_out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.job.text == "é")),
+                        "closed popup must not leave Tooltip shapes behind"
+                    );
+
+                    // Reopen extended_popup: tapping inside web-input-preview dismisses popup
+                    // without moving the web_input caret (fenced by has_extended_popup).
+                    assert!(editor.draft.as_deref_mut().unwrap().osk.open_extended_popup(key_e, e_rect, 'e'));
+                    let (commit, reopen_out) = run_frame(&mut editor, scale, 0.1, vec![], false);
+                    assert!(commit.is_none());
+                    assert!(editor.draft.as_deref().unwrap().osk.has_extended_popup());
+                    let open_preview_clip = reopen_out.shapes.iter().rev()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == expected_after => Some(s.clip_rect),
+                            _ => None,
+                        })
+                        .expect("reopened web-input-preview text must paint");
+                    let preview_pos = pos2(open_preview_clip.left() + 8.0, open_preview_clip.center().y);
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(preview_pos, true), false).0.is_none());
+                    assert!(
+                        editor.draft.as_deref().unwrap().preview_tap.down.is_none(),
+                        "preview tap must stay fenced while extended popup is open"
+                    );
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(preview_pos, false), false).0.is_none());
+                    {
+                        let draft = editor.draft.as_deref().unwrap();
+                        assert!(!draft.osk.has_extended_popup());
+                        assert_eq!(draft.value, expected_after);
+                        assert_eq!(draft.osk.caret, initial_chars + 1);
+                    }
+
+                    // After dismissal, a fresh tap on web-input-preview moves caret normally again.
+                    assert!(run_frame(&mut editor, scale, 0.1, vec![], false).0.is_none());
+                    let fresh_hit = editor.draft.as_deref().unwrap().preview_tap.presented
+                        .expect("preview tap must re-arm after popup closes").1;
+                    let fresh_pos = pos2(fresh_hit.clip.left() + 8.0, fresh_hit.clip.center().y);
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(fresh_pos, true), false).0.is_none());
+                    assert!(run_frame(&mut editor, scale, 0.1, pointer_edge(fresh_pos, false), false).0.is_none());
+                    assert!(
+                        editor.draft.as_deref().unwrap().osk.caret < initial_chars + 1,
+                        "fresh preview tap after popup dismissal must move caret"
+                    );
+                }
+            }
+        }
     }
 }

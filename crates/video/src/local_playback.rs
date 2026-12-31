@@ -1496,11 +1496,13 @@ fn selection_silent(sh: &Shared, epoch: u64, failed: bool) {
     sh.repaint();
 }
 
-const PCM_RATE: i128 = 48_000;
+pub(crate) const SELECTION_PCM_RATE: u32 = 48_000;
+pub(crate) const SELECTION_PCM_CHANNELS: u16 = 2;
+const PCM_RATE: i128 = SELECTION_PCM_RATE as i128;
 const MICROS: i128 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PcmSlice {
+pub(crate) struct PcmSlice {
     begin: usize, // complete stereo frames, not scalar samples
     end: usize,
     first: i64, // output frame index relative to the authorized start
@@ -1516,25 +1518,43 @@ fn selection_sample_limit(bounds: crate::native_file::SelectionBounds) -> Option
     (count > 0).then_some(count)
 }
 
-/// Exact rational time, without floating point/nearest-rounding permission.
-/// Admit the whole [sample onset, next onset) inside [a,b), then round its
-/// output-grid destination UP and cap again so queued frames cannot straddle b.
-fn selection_pcm_slice(bounds: crate::native_file::SelectionBounds, pts_us: i64, frames: usize) -> Option<PcmSlice> {
-    let n = i128::try_from(frames).ok()?;
+fn selection_pcm_window(
+    bounds: crate::native_file::SelectionBounds,
+    pts_us: i64,
+    frames: i128,
+) -> Option<(i128, i128, i128)> {
+    if frames <= 0 { return None; }
     let a = (i128::from(bounds.start_us) - i128::from(pts_us)) * PCM_RATE;
     let b = (i128::from(bounds.end_us) - i128::from(pts_us)) * PCM_RATE;
-    let begin = ceil_div(a, MICROS).clamp(0, n);
-    let end = b.div_euclid(MICROS).clamp(0, n);
+    let begin = ceil_div(a, MICROS).clamp(0, frames);
+    let end = b.div_euclid(MICROS).clamp(0, frames);
     let first = ceil_div(begin * MICROS - a, MICROS).max(0);
     let limit = i128::from(selection_sample_limit(bounds)?);
     let len = (end - begin).min(limit - first);
-    if len <= 0 { return None; }
+    (len > 0).then_some((begin, len, first))
+}
+
+pub(crate) fn selection_pcm_overlaps_whole_sample(
+    bounds: crate::native_file::SelectionBounds,
+    pts_us: i64,
+    frames: i128,
+) -> bool {
+    selection_pcm_window(bounds, pts_us, frames).is_some()
+}
+
+/// Exact rational time, without floating point/nearest-rounding permission.
+/// Admit the whole [sample onset, next onset) inside [a,b), then round its
+/// output-grid destination UP and cap again so queued frames cannot straddle b.
+pub(crate) fn selection_pcm_slice(bounds: crate::native_file::SelectionBounds, pts_us: i64, frames: usize) -> Option<PcmSlice> {
+    let n = i128::try_from(frames).ok()?;
+    let (begin, len, first) = selection_pcm_window(bounds, pts_us, n)?;
     Some(PcmSlice { begin: usize::try_from(begin).ok()?,
         end: usize::try_from(begin + len).ok()?, first: i64::try_from(first).ok()? })
 }
 
-fn pcm_shape_valid(rate:u32,channels:u32,scalar_count:usize,finite:bool)->bool {
-    rate==48_000 && channels==2 && scalar_count%2==0 && scalar_count<=2*48_000 && finite
+pub(crate) fn pcm_shape_valid(rate:u32,channels:u32,scalar_count:usize,finite:bool)->bool {
+    rate==SELECTION_PCM_RATE && channels==u32::from(SELECTION_PCM_CHANNELS)
+        && scalar_count%2==0 && scalar_count<=2*SELECTION_PCM_RATE as usize && finite
 }
 
 fn required_audio_pts(pts:Option<i64>)->Result<i64,&'static str> {

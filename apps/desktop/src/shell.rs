@@ -838,9 +838,39 @@ enum BellKey {
     Notice(u64),
 }
 
+const BELL_VISIBLE_WINDOW: usize = 40;
+
 fn bell_notice_key(data: &model::Notifications, id: u64) -> Option<BellKey> {
     (id != 0 && data.items.iter().filter(|other| other.id == id).take(2).count() == 1)
         .then_some(BellKey::Notice(id))
+}
+
+fn bell_visible_order<'a>(data: &'a model::Notifications) -> Vec<&'a model::Notification> {
+    let mut indexed: Vec<(usize, &'a model::Notification)> = data.items.iter().enumerate().collect();
+    indexed.sort_by(|(idx_a, a), (idx_b, b)| b.time.cmp(&a.time).then_with(|| idx_a.cmp(idx_b)));
+    indexed.into_iter().map(|(_, n)| n).collect()
+}
+
+fn bell_visible_items<'a>(data: &'a model::Notifications, limit: usize) -> Vec<&'a model::Notification> {
+    bell_visible_order(data).into_iter().take(limit).collect()
+}
+
+fn bell_unread_cohort_visible(data: &model::Notifications, limit: usize) -> bool {
+    if limit == 0 || data.items.is_empty() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(data.items.len());
+    for item in &data.items {
+        if item.id == 0 || !seen.insert(item.id) {
+            return false;
+        }
+    }
+    let ordered = bell_visible_order(data);
+    if ordered.iter().skip(limit).any(|n| !n.read) {
+        return false;
+    }
+    let visible_unread = ordered.iter().take(limit).filter(|n| !n.read).count();
+    visible_unread > 0 && usize::try_from(data.unread).ok() == Some(visible_unread)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1041,13 +1071,15 @@ fn notifications_popup_inner(
     let row_ids = cache.with(frame.visit());
     let mut read_request: Option<Option<u64>> = None;
     let mut open = None;
+    let visible_items = bell_visible_items(data, BELL_VISIBLE_WINDOW);
+    let cohort_visible = bell_unread_cohort_visible(data, BELL_VISIBLE_WINDOW);
     let shown = egui::Popup::from_toggle_button_response(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(380.0).show(|ui| {
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Notifications"), 16.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let status = app.state.notification_read_status(None);
-                    if notification_read_ready(status) {
+                    if notification_read_ready(status) && cohort_visible {
                         let label = if status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
                         let link = ui.push_id(row_ids.with(BellKey::MarkAll), |ui| ui.link(w::text(label, 12.5, t.accent))).inner;
                         let link = if status == Read::Failed { link.on_hover_text(t!("Readback unavailable")) } else { link };
@@ -1091,7 +1123,7 @@ fn notifications_popup_inner(
             }
             egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                 let private = app.prefs.hide_chat_previews;
-                for (idx, n) in data.items.iter().take(40).enumerate() {
+                for (idx, &n) in visible_items.iter().enumerate() {
                     let key = bell_notice_key(data, n.id);
                     let (icon, text) = notification_preview_text(&app.state, n, private);
                     // Up to two lines of text, then authoritative read status/time.
@@ -5662,6 +5694,91 @@ mod tests {
             assert!(!notification_read_after_open(false, status));
             assert_eq!(notification_read_after_open(true, status), ready);
         }
+    }
+
+    #[test]
+    fn w53_desktop_bell_mark_all_requires_all_unread_in_visible_window() {
+        let notice = |id: u64, time: u64, read: bool| model::Notification {
+            id,
+            time,
+            read,
+            ..Default::default()
+        };
+        let inbox = |items: Vec<model::Notification>, unread: u32| model::Notifications {
+            items,
+            unread,
+            ..Default::default()
+        };
+
+        // 1) All unread within the 40-item visible window (even with >40 total items when overflow is read).
+        let mut within_items: Vec<_> = (1..=45)
+            .map(|i| notice(i, 1_000 - i, i > 40 || i % 2 == 0))
+            .collect();
+        let within_unread = within_items.iter().filter(|n| !n.read).count() as u32;
+        assert!(within_unread > 0);
+        let within = inbox(within_items.clone(), within_unread);
+        assert!(bell_unread_cohort_visible(&within, BELL_VISIBLE_WINDOW));
+        assert_eq!(bell_visible_items(&within, BELL_VISIBLE_WINDOW).len(), 40);
+
+        // 2) An unread notification outside the 40-item visible window blocks Mark all as read.
+        within_items[40].read = false; // 41st newest item (rank 40, outside 0..40)
+        let outside = inbox(within_items, within_unread + 1);
+        assert!(!bell_unread_cohort_visible(&outside, BELL_VISIBLE_WINDOW));
+
+        // 3) Unsorted / late-arriving high-timestamp unread at raw index >= 40 is pinned to top of visible window.
+        let mut unsorted_items: Vec<_> = (1..=44)
+            .map(|i| notice(i, 100 + i, true))
+            .collect();
+        unsorted_items.push(notice(999, 5_000, false)); // raw index 44, newest timestamp
+        // Equal-timestamp stability check: raw index 45 vs 46 both have time 4_000.
+        unsorted_items.push(notice(801, 4_000, false));
+        unsorted_items.push(notice(802, 4_000, true));
+        let unsorted = inbox(unsorted_items, 2);
+        let visible = bell_visible_items(&unsorted, BELL_VISIBLE_WINDOW);
+        assert_eq!(visible.len(), 40);
+        assert_eq!(visible[0].id, 999);
+        assert_eq!(visible[1].id, 801);
+        assert_eq!(visible[2].id, 802);
+        assert!(bell_unread_cohort_visible(&unsorted, BELL_VISIBLE_WINDOW));
+
+        // 4) Duplicate ID (even inside the 40-item window) blocks Mark all as read and single-row key.
+        let dup = inbox(vec![notice(42, 500, false), notice(42, 400, true)], 1);
+        assert!(!bell_unread_cohort_visible(&dup, BELL_VISIBLE_WINDOW));
+        assert_eq!(bell_notice_key(&dup, 42), None);
+
+        // 5) Zero ID (unread or read) blocks Mark all as read and single-row key.
+        let zero_unread = inbox(vec![notice(0, 500, false), notice(7, 400, true)], 1);
+        assert!(!bell_unread_cohort_visible(&zero_unread, BELL_VISIBLE_WINDOW));
+        assert_eq!(bell_notice_key(&zero_unread, 0), None);
+        let zero_read = inbox(vec![notice(7, 500, false), notice(0, 400, true)], 1);
+        assert!(!bell_unread_cohort_visible(&zero_read, BELL_VISIBLE_WINDOW));
+
+        // 6) Declared unread count mismatch or empty/all-read inbox cannot enable Mark all as read.
+        let count_mismatch = inbox(vec![notice(7, 500, false)], 2);
+        assert!(!bell_unread_cohort_visible(&count_mismatch, BELL_VISIBLE_WINDOW));
+        let all_read = inbox(vec![notice(7, 500, true)], 0);
+        assert!(!bell_unread_cohort_visible(&all_read, BELL_VISIBLE_WINDOW));
+        assert!(!bell_unread_cohort_visible(&model::Notifications::default(), BELL_VISIBLE_WINDOW));
+
+        // 7) BellFrame two-frame witness continues to guard BellKey::MarkAll alongside cohort visibility.
+        let ticket = std::sync::Arc::new(());
+        let scope = BellScope { owner: 7, epoch: 12, refresh: 81, ticket: Some(std::sync::Arc::downgrade(&ticket)) };
+        let rect = Rect::from_min_size(egui::pos2(240.0, 12.0), vec2(120.0, 22.0));
+        let clip = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 240.0));
+        let at = rect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (down, early) = bell_contact_edges(&[pointer(true)], rect, None, true);
+        assert!(down.is_some() && !early);
+        let witness = BellRowWitness { key: BellKey::MarkAll, rect, clip, focused: false, down };
+        let history = BellHistory { frame: 20, visit: 18, scope: scope.clone(), rows: vec![witness], open_failed: None };
+        assert!(history.continues(21, &scope, false));
+        assert!(witness.continues(BellKey::MarkAll, rect, clip));
+        assert_eq!(bell_contact_edges(&[pointer(false)], rect, witness.down, true), (None, true));
     }
 
     #[test]

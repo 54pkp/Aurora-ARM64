@@ -313,6 +313,20 @@ fn audio_output(v: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|x| !x.trim().is_empty()))
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndLatch {
+    NaturalEof,
+    PausedSeekEof,
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlaybackEnd {
+    None,
+    Eof,
+    PausedSeekEof,
+}
+
 // One event latch belongs to one private socket and one fixed stdin entry.
 // Never infer EOF from a process exit, a property going absent, or a reply ID.
 #[derive(Default)]
@@ -320,8 +334,9 @@ struct PlaybackEvents {
     entry: Option<u64>,
     saw_start: bool,
     playing_at: Option<ClockStamp>,
-    end: Option<bool>,
-    end_at:Option<ClockStamp>,
+    paused_seek_at: Option<ClockStamp>,
+    end: Option<EndLatch>,
+    end_at: Option<ClockStamp>,
 }
 impl PlaybackEvents {
     fn observe(&mut self, msg: &Value, now: impl Into<ClockStamp>) {
@@ -333,25 +348,29 @@ impl PlaybackEvents {
         match msg.get("event").and_then(Value::as_str) {
             Some("start-file") => {
                 if self.saw_start {
-                    self.end = Some(false);
+                    self.end = Some(EndLatch::Invalid);
                 }
                 self.saw_start = true;
                 self.bind_entry(entry());
             }
             Some("end-file") => {
                 self.end_at=Some(now);
-                self.end = Some(
-                    self.end.is_none()
-                        && self.entry.is_some()
-                        && self.entry == entry()
-                        && msg.get("reason").and_then(Value::as_str) == Some("eof")
-                        && msg.get("file_error").is_none_or(Value::is_null)
-                        && self.playing_at.is_some_and(|at| {
-                            now.fresh_since(at)
-                        }),
-                );
+                let valid_eof = self.end.is_none()
+                    && self.entry.is_some()
+                    && self.entry == entry()
+                    && msg.get("reason").and_then(Value::as_str) == Some("eof")
+                    && msg.get("file_error").is_none_or(Value::is_null);
+                self.end = Some(if !valid_eof {
+                    EndLatch::Invalid
+                } else if self.playing_at.is_some_and(|at| now.fresh_since(at)) {
+                    EndLatch::NaturalEof
+                } else if self.paused_seek_at.is_some_and(|at| now.fresh_since(at)) {
+                    EndLatch::PausedSeekEof
+                } else {
+                    EndLatch::Invalid
+                });
             }
-            Some("shutdown" | "queue-overflow") => self.end = Some(false),
+            Some("shutdown" | "queue-overflow") => self.end = Some(EndLatch::Invalid),
             _ => {}
         }
     }
@@ -375,7 +394,7 @@ impl PlaybackEvents {
 
     fn bind_entry(&mut self, entry: Option<u64>) {
         if entry.is_none() || self.end.is_some() || self.entry.is_some_and(|id| Some(id) != entry) {
-            self.end = Some(false);
+            self.end = Some(EndLatch::Invalid);
         } else {
             self.entry = entry;
         }
@@ -383,22 +402,58 @@ impl PlaybackEvents {
 
     fn note_readback(&mut self, paused: Option<bool>, now: impl Into<ClockStamp>) {
         match paused {
-            Some(false) => self.playing_at = Some(now.into()),
-            Some(true) => self.playing_at = None,
+            Some(false) => {
+                self.playing_at = Some(now.into());
+                self.paused_seek_at = None;
+            }
+            Some(true) => {
+                self.playing_at = None;
+                self.paused_seek_at = None;
+            }
             // An EOF can remove path/output during the successive RPCs;
             // let the prior authenticated, short-lived readback age out.
             None => {}
         }
     }
 
-    fn end_current(&self,now:ClockStamp)->io::Result<bool>{
-        if self.end==Some(true)&&!self.end_at.is_some_and(|at|now.fresh_since(at)){return Err(denied());}
-        self.end()
+    fn arm_paused_seek(&mut self, now: ClockStamp) {
+        self.playing_at = None;
+        self.paused_seek_at = Some(now);
     }
+
+    fn end_state(&self, now: ClockStamp) -> io::Result<PlaybackEnd> {
+        match self.end {
+            None => Ok(PlaybackEnd::None),
+            Some(EndLatch::Invalid) => Err(denied()),
+            Some(EndLatch::NaturalEof) => {
+                if self.end_at.is_some_and(|at| now.fresh_since(at)) {
+                    Ok(PlaybackEnd::Eof)
+                } else {
+                    Err(denied())
+                }
+            }
+            Some(EndLatch::PausedSeekEof) => {
+                if self.end_at.is_some_and(|at| now.fresh_since(at)) {
+                    Ok(PlaybackEnd::PausedSeekEof)
+                } else {
+                    Err(denied())
+                }
+            }
+        }
+    }
+
+    fn end_current(&self, now: ClockStamp) -> io::Result<bool> {
+        match self.end_state(now)? {
+            PlaybackEnd::None => Ok(false),
+            PlaybackEnd::Eof => Ok(true),
+            PlaybackEnd::PausedSeekEof => Err(denied()),
+        }
+    }
+    #[cfg(test)]
     fn end(&self) -> io::Result<bool> {
         match self.end {
-            Some(true) => Ok(true),
-            Some(false) => Err(denied()),
+            Some(EndLatch::NaturalEof) => Ok(true),
+            Some(EndLatch::PausedSeekEof | EndLatch::Invalid) => Err(denied()),
             None => Ok(false),
         }
     }
@@ -407,6 +462,15 @@ impl PlaybackEvents {
 enum PlaybackRead {
     State(Option<(bool,ClockValues,PlayerMix)>),
     Eof,
+    PausedSeekEof,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SeekOutcome {
+    Accepted(u64),
+    NotAccepted,
+    Eof,
+    PausedEof,
 }
 
 fn rpc_exchange<S: Read + Write>(
@@ -435,12 +499,209 @@ fn rpc_exchange<S: Read + Write>(
     Err(denied())
 }
 
+fn get_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents, name: &str,
+) -> io::Result<Value> {
+    Ok(rpc_exchange(ipc, serial, events, json!(["get_property", name]))?
+        .unwrap_or(Value::Null))
+}
+
 fn pause_peer<S: Read + Write>(
     ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents, on: bool,
 ) -> io::Result<bool> {
     // Neither acceptance nor refusal re-arms EOF. Require unpaused readback.
     events.playing_at = None;
+    events.paused_seek_at = None;
     Ok(rpc_exchange(ipc, serial, events, json!(["set_property", "pause", on]))?.is_some())
+}
+
+fn set_mixer_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>,
+    serial: &mut u64,
+    events: &mut PlaybackEvents,
+    property: &'static str,
+    value: Value,
+) -> io::Result<bool> {
+    // Only per-player software properties, never ao-volume, ao-mute or a device endpoint.
+    if !matches!(property, "volume" | "mute") {
+        return Err(denied());
+    }
+    let reply = rpc_exchange(ipc, serial, events, json!(["set_property", property, value]));
+    if matches!(events.end_state(ClockStamp::now())?, PlaybackEnd::Eof) {
+        return Ok(false);
+    }
+    Ok(reply?.is_some())
+}
+
+fn mixer_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents,
+) -> io::Result<PlayerMix> {
+    let volume = get_peer(ipc, serial, events, "volume")?
+        .as_f64()
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        .map(|v| v.round() as u8);
+    Ok(PlayerMix { volume, muted: get_peer(ipc, serial, events, "mute")?.as_bool() })
+}
+
+fn clock_values_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents,
+) -> io::Result<ClockValues> {
+    let position = milliseconds(&get_peer(ipc, serial, events, "time-pos")?);
+    let duration = milliseconds(&get_peer(ipc, serial, events, "duration")?);
+    let seekable = get_peer(ipc, serial, events, "seekable")?.as_bool() == Some(true);
+    Ok(ClockValues::new(position, duration, seekable))
+}
+
+fn readback_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents,
+) -> io::Result<Option<(bool, ClockValues, PlayerMix)>> {
+    let began = ClockStamp::now();
+    let path = get_peer(ipc, serial, events, "path")?;
+    if path.as_str() != Some("fd://0") {
+        // A disappearing path can be part of normal teardown. Another
+        // path is never evidence for this player's pinned entry.
+        if !path.is_null() {
+            events.playing_at = None;
+            events.paused_seek_at = None;
+            if events.end.is_some() {
+                events.end = Some(EndLatch::Invalid);
+                return Err(denied());
+            }
+        }
+        return Ok(None);
+    }
+    let ao = get_peer(ipc, serial, events, "current-ao")?;
+    if ao.as_str() != Some("pipewire") {
+        if !ao.is_null() {
+            events.playing_at = None;
+            events.paused_seek_at = None;
+            if events.end.is_some() {
+                events.end = Some(EndLatch::Invalid);
+                return Err(denied());
+            }
+        }
+        return Ok(None);
+    }
+    if !audio_output(&get_peer(ipc, serial, events, "audio-out-params")?) {
+        return Ok(None);
+    }
+    let Some(paused) = get_peer(ipc, serial, events, "pause")?.as_bool() else {
+        return Ok(None);
+    };
+    let values = clock_values_peer(ipc, serial, events)?;
+    let mix = mixer_peer(ipc, serial, events)?;
+    Ok(ClockStamp::now().fresh_since(began).then_some((paused, values, mix)))
+}
+
+fn truth_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents,
+) -> io::Result<PlaybackRead> {
+    match events.end_state(ClockStamp::now())? {
+        PlaybackEnd::Eof => return Ok(PlaybackRead::Eof),
+        PlaybackEnd::PausedSeekEof => return Ok(PlaybackRead::PausedSeekEof),
+        PlaybackEnd::None => {}
+    }
+    let read = readback_peer(ipc, serial, events);
+    // The final metadata RPC may lose its reply after a positively
+    // authenticated EOF. Classify that exact current event first.
+    match events.end_state(ClockStamp::now())? {
+        PlaybackEnd::Eof => return Ok(PlaybackRead::Eof),
+        PlaybackEnd::PausedSeekEof => return Ok(PlaybackRead::PausedSeekEof),
+        PlaybackEnd::None => {}
+    }
+    let read = read?;
+    events.note_readback(read.map(|(paused, _, _)| paused), ClockStamp::now());
+    Ok(PlaybackRead::State(read))
+}
+
+fn seek_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>,
+    serial: &mut u64,
+    events: &mut PlaybackEvents,
+    target: u64,
+    was_paused: bool,
+    live: impl FnOnce(ClockValues) -> bool,
+) -> io::Result<SeekOutcome> {
+    // The property RPCs may take long enough to retire the current press or hit EOF.
+    // Classify authenticated EOF before deciding whether to seek or reject.
+    match events.end_state(ClockStamp::now())? {
+        PlaybackEnd::Eof => return Ok(SeekOutcome::Eof),
+        PlaybackEnd::PausedSeekEof => return Ok(SeekOutcome::PausedEof),
+        PlaybackEnd::None => {}
+    }
+    let clock = clock_values_peer(ipc, serial, events);
+    match events.end_state(ClockStamp::now())? {
+        PlaybackEnd::Eof => return Ok(SeekOutcome::Eof),
+        PlaybackEnd::PausedSeekEof => return Ok(SeekOutcome::PausedEof),
+        PlaybackEnd::None => {}
+    }
+    let clock = clock?;
+    let Some(origin) = clock.position_ms else {
+        return Ok(SeekOutcome::NotAccepted);
+    };
+    if !clock.admits(target) || !live(clock) {
+        return Ok(SeekOutcome::NotAccepted);
+    }
+    if was_paused {
+        events.arm_paused_seek(ClockStamp::now());
+    }
+    // This reply authenticates the request, never its resulting position.
+    let reply = rpc_exchange(ipc, serial, events, json!(["seek", target as f64 / 1000.0, "absolute+exact"]));
+    match events.end_state(ClockStamp::now())? {
+        PlaybackEnd::Eof => return Ok(SeekOutcome::Eof),
+        PlaybackEnd::PausedSeekEof => return Ok(SeekOutcome::PausedEof),
+        PlaybackEnd::None => {}
+    }
+    if reply?.is_some() {
+        Ok(SeekOutcome::Accepted(origin))
+    } else {
+        if was_paused {
+            events.paused_seek_at = None;
+        }
+        Ok(SeekOutcome::NotAccepted)
+    }
+}
+
+fn apply_player_setting_peer<S: Read + Write>(
+    ipc: &mut BufReader<S>,
+    serial: &mut u64,
+    events: &mut PlaybackEvents,
+    change: SettingChange,
+    plan: &mut PlaybackPlan,
+    intent: PlaybackIntent,
+    idx: usize,
+    settings_for: impl FnOnce(PlayerMix) -> PlayerSettings,
+    can_write: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<PlaybackEnd> {
+    match truth_peer(ipc, serial, events)? {
+        PlaybackRead::Eof => Ok(PlaybackEnd::Eof),
+        PlaybackRead::PausedSeekEof => Ok(PlaybackEnd::PausedSeekEof),
+        PlaybackRead::State(None) => Ok(PlaybackEnd::None),
+        PlaybackRead::State(Some((_, _, mix))) => {
+            if can_write()? && change.admits(settings_for(mix)) {
+                match change {
+                    // An unsupported setting does not justify killing a still
+                    // valid session. Next poll reports the real old/new value.
+                    SettingChange::Volume { to, .. } => {
+                        let _accepted = set_mixer_peer(ipc, serial, events, "volume", json!(to))?;
+                    }
+                    SettingChange::Mute { from } => {
+                        let _accepted = set_mixer_peer(ipc, serial, events, "mute", json!(!from))?;
+                    }
+                    SettingChange::Repeat { from } => {
+                        plan.repeat = from.next(intent == PlaybackIntent::Album);
+                    }
+                    SettingChange::Shuffle { from } => {
+                        use std::hash::BuildHasher;
+                        let random = std::collections::hash_map::RandomState::new();
+                        plan.set_shuffle(idx, !from, |entry| random.hash_one(entry));
+                    }
+                }
+                return events.end_state(ClockStamp::now());
+            }
+            Ok(PlaybackEnd::None)
+        }
+    }
 }
 
 struct Player {
@@ -516,7 +777,7 @@ impl Player {
         let child = Process(cmd.spawn()?);
         drop(peer);
         Revoker::arm(s, token, &child.0)?;
-        let end = Instant::now() + Duration::from_secs(3);
+        let started = ClockStamp::now();
         // Allow cold player startup on slower handhelds; only this worker waits.
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_millis(140)))?;
@@ -527,7 +788,10 @@ impl Player {
             events: PlaybackEvents::default(),
         };
         loop {
-            if !live() || Instant::now() >= end || player.child.0.try_wait()?.is_some() {
+            if !live()
+                || !ClockStamp::now().within(started, Duration::from_secs(3))
+                || player.child.0.try_wait()?.is_some()
+            {
                 return Err(denied());
             }
             if player.get("path")?.as_str() == Some("fd://0") {
@@ -578,13 +842,8 @@ impl Player {
         self.child.0.wait().map(|_| ())
     }
 
-    fn rpc(&mut self, command: Value) -> io::Result<Option<Value>> {
-        rpc_exchange(&mut self.ipc, &mut self.serial, &mut self.events, command)
-    }
     fn get(&mut self, name: &str) -> io::Result<Value> {
-        Ok(self
-            .rpc(json!(["get_property", name]))?
-            .unwrap_or(Value::Null))
+        get_peer(&mut self.ipc, &mut self.serial, &mut self.events, name)
     }
     fn pause(&mut self, on: bool) -> io::Result<bool> {
         pause_peer(&mut self.ipc, &mut self.serial, &mut self.events, on)
@@ -593,83 +852,21 @@ impl Player {
         if self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        if self.events.end_current(ClockStamp::now())? {
-            return Ok(PlaybackRead::Eof);
-        }
-        let read = self.readback();
-        // The final metadata RPC may lose its reply after a positively
-        // authenticated EOF. Classify that exact current event first.
-        if self.events.end_current(ClockStamp::now())? {
-            return Ok(PlaybackRead::Eof);
-        }
-        let read=read?;
-        if self.child.0.try_wait()?.is_some() {
+        let read = truth_peer(&mut self.ipc, &mut self.serial, &mut self.events)?;
+        if matches!(read, PlaybackRead::State(_)) && self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        self.events.note_readback(read.map(|(paused,_,_)|paused), ClockStamp::now());
-        Ok(PlaybackRead::State(read))
+        Ok(read)
     }
 
     fn set_mixer(&mut self, property: &'static str, value: Value) -> io::Result<bool> {
-        // Only per-player software properties, never ao-volume, ao-mute or a device endpoint.
-        if !matches!(property, "volume" | "mute") { return Err(denied()); }
-        Ok(self.rpc(json!(["set_property", property, value]))?.is_some())
+        set_mixer_peer(&mut self.ipc, &mut self.serial, &mut self.events, property, value)
     }
     fn mixer(&mut self) -> io::Result<PlayerMix> {
-        let volume = self.get("volume")?.as_f64().filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-            .map(|v| v.round() as u8);
-        Ok(PlayerMix { volume, muted: self.get("mute")?.as_bool() })
+        mixer_peer(&mut self.ipc, &mut self.serial, &mut self.events)
     }
-    fn readback(&mut self) -> io::Result<Option<(bool,ClockValues,PlayerMix)>> {
-        let began = ClockStamp::now();
-        let path = self.get("path")?;
-        if path.as_str() != Some("fd://0") {
-            // A disappearing path can be part of normal teardown. Another
-            // path is never evidence for this player's pinned entry.
-            if !path.is_null() {
-                self.events.playing_at = None;
-                if self.events.end.is_some() {
-                    return Err(denied());
-                }
-            }
-            return Ok(None);
-        }
-        let ao = self.get("current-ao")?;
-        if ao.as_str() != Some("pipewire") {
-            if !ao.is_null() {
-                self.events.playing_at = None;
-                if self.events.end.is_some() {
-                    return Err(denied());
-                }
-            }
-            return Ok(None);
-        }
-        if !audio_output(&self.get("audio-out-params")?) {
-            return Ok(None);
-        }
-        let Some(paused)=self.get("pause")?.as_bool() else{return Ok(None);};
-        let values=self.clock_values()?;
-        let mix = self.mixer()?;
-        Ok(ClockStamp::now().fresh_since(began).then_some((paused,values,mix)))
-    }
-    fn clock_values(&mut self)->io::Result<ClockValues>{
-        let position=milliseconds(&self.get("time-pos")?);
-        let duration=milliseconds(&self.get("duration")?);
-        let seekable=self.get("seekable")?.as_bool()==Some(true);
-        Ok(ClockValues::new(position,duration,seekable))
-    }
-    fn seek(&mut self, target: u64, live: impl FnOnce(ClockValues) -> bool) -> io::Result<Option<u64>> {
-        // The property RPCs may take long enough to retire the current press.
-        // Recheck the exact actor ticket only after those reads, before seeking.
-        if self.events.end_current(ClockStamp::now())? { return Ok(None); }
-        let clock = self.clock_values()?;
-        let Some(origin) = clock.position_ms else { return Ok(None); };
-        if !clock.admits(target) || self.events.end_current(ClockStamp::now())? || !live(clock) {
-            return Ok(None);
-        }
-        self.events.playing_at = None;
-        // This reply authenticates the request, never its resulting position.
-        Ok(self.rpc(json!(["seek",target as f64/1000.0,"absolute+exact"]))?.map(|_| origin))
+    fn seek(&mut self, target: u64, was_paused: bool, live: impl FnOnce(ClockValues) -> bool) -> io::Result<SeekOutcome> {
+        seek_peer(&mut self.ipc, &mut self.serial, &mut self.events, target, was_paused, live)
     }
 }
 fn milliseconds(value:&Value)->Option<u64>{
@@ -733,7 +930,7 @@ impl Playing {
         let (tracks, idx) = presented_queue(tracks, shown, rel, intent)?;
         let album = Album { dir, tracks };
         let plan = PlaybackPlan::new(album.tracks.len());
-        Self::select(s, token, g.clone(), album, idx, intent, false, plan, PlayerMix::default())
+        Self::select(s, token, g.clone(), album, idx, intent, false, false, plan, PlayerMix::default())
     }
     fn select(
         s: &Shared,
@@ -743,13 +940,14 @@ impl Playing {
         idx: usize,
         intent: PlaybackIntent,
         after_eof: bool,
+        start_paused: bool,
         plan: PlaybackPlan,
         mix: PlayerMix,
     ) -> io::Result<Self> {
         let live = || {
             if after_eof {
                 s.lock().is_ok_and(|slot| {
-                    slot.as_ref().is_some_and(|a| a.album_end_is_current(token, &grant, Instant::now()))
+                    slot.as_ref().is_some_and(|a| a.album_end_is_current(token, &grant, ClockStamp::now()))
                 })
             } else {
                 current(s, token)
@@ -762,7 +960,7 @@ impl Playing {
         let f = album.file(&grant.root, track)?;
         let generation = next_id().ok_or_else(denied)?;
         let before_spawn = || album.verify_source(&grant.root, track).is_ok();
-        let player = Player::start(f, track.format, s, token, mix, false, live, before_spawn)?;
+        let player = Player::start(f, track.format, s, token, mix, start_paused, live, before_spawn)?;
         Ok(Self {
             token,
             grant,
@@ -782,7 +980,7 @@ impl Playing {
             let mut slot = s.lock().map_err(|_| denied())?;
             if !slot.as_mut().is_some_and(|a| {
                 a.latest_generation==Some(self.generation)
-                    && a.claim_album_end(self.token, &self.grant, Instant::now())
+                    && a.claim_album_end(self.token, &self.grant, ClockStamp::now())
             }) {
                 return Ok(None);
             }
@@ -791,7 +989,23 @@ impl Playing {
         // The outgoing entry and the immediate successor must still belong
         // to this pinned list. select revalidates the next file; no skip/rescan.
         self.album.verify_source(&self.grant.root, &self.album.tracks[self.idx])?;
-        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, self.plan, self.mix).map(Some)
+        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true, false, self.plan, self.mix).map(Some)
+    }
+
+    // Paused seek past the last frame under --keep-open=no ends only the old
+    // child. Keep the session alive paused on the same track without advancing.
+    fn reload_paused_after_seek_eof(self, s: &Shared, ticket: Option<PendingTransport>) -> io::Result<Self> {
+        {
+            let mut slot = s.lock().map_err(|_| denied())?;
+            if !slot.as_mut().is_some_and(|a| {
+                a.claim_paused_seek_reload(self.token, &self.grant, self.generation, ticket, ClockStamp::now())
+            }) {
+                return Err(denied());
+            }
+        }
+        self.player.retire_for_handoff()?;
+        self.album.verify_source(&self.grant.root, &self.album.tracks[self.idx])?;
+        Self::select(s, self.token, self.grant, self.album, self.idx, self.intent, true, true, self.plan, self.mix)
     }
 
     fn settings(&self, mix: PlayerMix) -> PlayerSettings {
@@ -813,8 +1027,12 @@ impl Playing {
         self.verify_source()?;
         let read = match truth {
             PlaybackRead::State(read) => read,
+            PlaybackRead::PausedSeekEof => {
+                return self.reload_paused_after_seek_eof(s, None).map(Some);
+            }
             PlaybackRead::Eof => {
                 let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
+                    a.retire_started_for_eof(self.token, &self.grant, self.generation);
                     a.defer_album_end_for_skip(self.token, &self.grant, self.generation, ClockStamp::now())
                 });
                 if defer {
@@ -847,9 +1065,7 @@ impl Playing {
         }
         if let Some((_,_,mix)) = read {
             self.mix = mix;
-            if a.clock.as_ref().is_some_and(|c| c.generation == self.generation && c.seen == seen) {
-                a.settings = Some((self.generation, self.settings(mix), seen));
-            }
+            a.worker_settings_readback(self.token, &self.grant, self.generation, self.settings(mix), seen);
             self.since = Instant::now();
         } else if a.latest_generation == Some(self.generation) && a.pending.is_none() {
             a.output_unknown = Some((self.generation, seen));
@@ -898,7 +1114,7 @@ impl Playing {
                 if !accepted {
                     let mut slot = s.lock().map_err(|_| denied())?;
                     let matching = slot.as_mut().is_some_and(|a| {
-                        a.reject_toggle(this.token, &this.grant, ticket, Instant::now())
+                        a.reject_toggle(this.token, &this.grant, ticket, ClockStamp::now())
                     });
                     if !matching { return Err(denied()); }
                 }
@@ -908,44 +1124,79 @@ impl Playing {
             Transport::Player(change) => {
                 // Re-read the pinned child and output, then recheck the exact pending
                 // command and original grant. A queue receipt cannot change a mode.
-                let PlaybackRead::State(Some((_,_,mix))) = this.player.truth()? else { return Ok(this); };
-                this.verify_source()?;
-                let live = s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a|
-                    a.transport_write_current(this.token, &this.grant, ticket, ClockStamp::now())));
-                if live && change.admits(this.settings(mix)) {
-                    match change {
-                        // An unsupported setting does not justify killing a still
-                        // valid session. Next poll reports the real old/new value.
-                        SettingChange::Volume { to, .. } => { let _accepted = this.player.set_mixer("volume", json!(to))?; }
-                        SettingChange::Mute { from } => { let _accepted = this.player.set_mixer("mute", json!(!from))?; }
-                        SettingChange::Repeat { from } => this.plan.repeat = from.next(this.intent == PlaybackIntent::Album),
-                        SettingChange::Shuffle { from } => {
-                            use std::hash::BuildHasher;
-                            let random = std::collections::hash_map::RandomState::new();
-                            this.plan.set_shuffle(this.idx, !from, |idx| random.hash_one(idx));
-                        }
+                let repeat = this.plan.repeat;
+                let shuffle = this.plan.shuffle;
+                let album_mode = this.intent == PlaybackIntent::Album;
+                let can_shuffle = album_mode && this.plan.order.len() > 1;
+                let end = {
+                    let track = this.album.tracks.get(this.idx).ok_or_else(denied)?;
+                    let Player { child, ipc, serial, events } = &mut this.player;
+                    if child.0.try_wait()?.is_some() {
+                        return Err(denied());
                     }
+                    apply_player_setting_peer(
+                        ipc,
+                        serial,
+                        events,
+                        change,
+                        &mut this.plan,
+                        this.intent,
+                        this.idx,
+                        |mix| PlayerSettings { mix, repeat, shuffle, album: album_mode, can_shuffle },
+                        || {
+                            if child.0.try_wait()?.is_some() {
+                                return Err(denied());
+                            }
+                            this.album.verify_source(&this.grant.root, track)?;
+                            Ok(s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a| {
+                                a.transport_write_current(this.token, &this.grant, ticket, ClockStamp::now())
+                            })))
+                        },
+                    )?
+                };
+                match end {
+                    PlaybackEnd::Eof => {
+                        let mut slot = s.lock().map_err(|_| denied())?;
+                        if let Some(a) = slot.as_mut() {
+                            a.retire_ticket(this.token, &this.grant, ticket);
+                        }
+                        Ok(this)
+                    }
+                    PlaybackEnd::PausedSeekEof => this.reload_paused_after_seek_eof(s, Some(ticket)),
+                    PlaybackEnd::None => Ok(this),
                 }
-                Ok(this)
             }
             Transport::Seek(target) => {
                 let token = this.token;
-                let grant = &this.grant;
-                let album = &this.album;
-                let track = album.tracks.get(this.idx).ok_or_else(denied)?;
-                let origin = this.player.seek(target, |clock| {
-                    album.verify_source(&grant.root, track).is_ok()
-                        && s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a| {
-                            a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
-                        }))
-                })?;
-                if let Some(origin) = origin {
-                    let mut slot = s.lock().map_err(|_| denied())?;
-                    if let Some(a) = slot.as_mut() {
-                        a.note_seek_accepted(token, grant, ticket, origin);
+                let outcome = {
+                    let grant = &this.grant;
+                    let album = &this.album;
+                    let track = album.tracks.get(this.idx).ok_or_else(denied)?;
+                    this.player.seek(target, was_paused, |clock| {
+                        album.verify_source(&grant.root, track).is_ok()
+                            && s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a| {
+                                a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
+                            }))
+                    })?
+                };
+                match outcome {
+                    SeekOutcome::Accepted(origin) => {
+                        let mut slot = s.lock().map_err(|_| denied())?;
+                        if let Some(a) = slot.as_mut() {
+                            a.note_seek_accepted(token, &this.grant, ticket, origin);
+                        }
+                        Ok(this)
                     }
+                    SeekOutcome::Eof => {
+                        let mut slot = s.lock().map_err(|_| denied())?;
+                        if let Some(a) = slot.as_mut() {
+                            a.retire_ticket(token, &this.grant, ticket);
+                        }
+                        Ok(this)
+                    }
+                    SeekOutcome::PausedEof => this.reload_paused_after_seek_eof(s, Some(ticket)),
+                    SeekOutcome::NotAccepted => Ok(this),
                 }
-                Ok(this)
             }
             Transport::Stop => Err(denied()),
         }
@@ -975,7 +1226,7 @@ impl Playing {
             // A fresh peer readback will release only this exact refused action.
             let mut slot = s.lock().map_err(|_| denied())?;
             let retained = slot.as_mut().is_some_and(|a|
-                a.reject_skip_preflight(token, &self.grant, ticket, Instant::now()));
+                a.reject_skip_preflight(token, &self.grant, ticket, ClockStamp::now()));
             drop(slot);
             return if retained { Ok(self) } else { Err(denied()) };
         };
@@ -1458,5 +1709,313 @@ mod tests {
         fs::remove_file(&track).unwrap();
         fs::write(&track, b"other").unwrap();
         assert!(a.file(&album, &a.tracks[0]).is_err());
+    }
+
+    #[test]
+    fn m30zb_seek_and_player_eof_race_and_paused_end_seek() {
+        struct FakePeer {
+            replies: io::Cursor<Vec<u8>>,
+            requests: Vec<u8>,
+        }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let peer = |lines: &[&str]| {
+            let mut body = lines.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            BufReader::new(FakePeer {
+                replies: io::Cursor::new(body.into_bytes()),
+                requests: Vec::new(),
+            })
+        };
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let path = Path::new("disc-1/track.flac");
+        let make_active = |paused| {
+            let mut active = Active::new(grant.clone(), 5);
+            let now = active.grant_seen_at;
+            let view = Snapshot {
+                app_id: 4, title: "Fixture".into(), paused,
+                can_next: true, can_previous: true, generation: 6,
+            };
+            let values = ClockValues::new(Some(59_500), Some(60_000), true);
+            assert!(active.worker_clock_readback(5, &grant, 6, Some(view), path, Some(values), now));
+            let settings = PlayerSettings {
+                mix: PlayerMix { volume: Some(40), muted: Some(false) },
+                repeat: RepeatMode::Off,
+                shuffle: false,
+                album: true,
+                can_shuffle: true,
+            };
+            assert!(active.worker_settings_readback(5, &grant, 6, settings, now));
+            active
+        };
+        let start_ticket = |active: &mut Active, action: Transport| {
+            let now = active.grant_seen_at;
+            active.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: now, started_at: None,
+            });
+            assert!(active.begin_pending_at(6, action, now));
+            active.pending.unwrap()
+        };
+        let readback_lines = |base: u64, paused: bool| {
+            [
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":\"fd://0\"}}", base + 1),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":\"pipewire\"}}", base + 2),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":{{\"format\":\"s16\",\"samplerate\":48000,\"channel-count\":2}}}}", base + 3),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":{paused}}}", base + 4),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":59.5}}", base + 5),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":60.0}}", base + 6),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":true}}", base + 7),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":40.0}}", base + 8),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":false}}", base + 9),
+            ]
+        };
+        let eof_event = "{\"event\":\"end-file\",\"playlist_entry_id\":7,\"reason\":\"eof\"}";
+
+        // 1a. Transport::Player hits natural EOF during truth_peer: retires ticket so advance claims EOF.
+        let mut active = make_active(false);
+        let ticket = start_ticket(&mut active, Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }));
+        let mut ipc = peer(&[
+            eof_event,
+            "{\"request_id\":1,\"error\":\"property unavailable\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), ClockStamp::now());
+        let mut plan = PlaybackPlan::new(2);
+        let end = apply_player_setting_peer(
+            &mut ipc, &mut serial, &mut events,
+            SettingChange::Repeat { from: RepeatMode::Off },
+            &mut plan, PlaybackIntent::Album, 0,
+            |mix| PlayerSettings { mix, repeat: RepeatMode::Off, shuffle: false, album: true, can_shuffle: true },
+            || Ok(true),
+        ).unwrap();
+        assert_eq!(end, PlaybackEnd::Eof);
+        assert_eq!(plan.repeat, RepeatMode::Off);
+        assert!(!String::from_utf8_lossy(&ipc.get_ref().requests).contains("set_property"));
+        assert!(active.retire_ticket(5, &grant, ticket));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+
+        // 1b. Transport::Player(Volume) hits natural EOF during set_mixer_peer (even with lost reply).
+        let mut active = make_active(false);
+        let ticket = start_ticket(&mut active, Transport::Player(SettingChange::Volume { from: 40, to: 50 }));
+        let mut lines = readback_lines(0, false).to_vec();
+        lines.push(eof_event.to_string());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut ipc = peer(&refs);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        let mut plan = PlaybackPlan::new(2);
+        let end = apply_player_setting_peer(
+            &mut ipc, &mut serial, &mut events,
+            SettingChange::Volume { from: 40, to: 50 },
+            &mut plan, PlaybackIntent::Album, 0,
+            |mix| PlayerSettings { mix, repeat: RepeatMode::Off, shuffle: false, album: true, can_shuffle: true },
+            || Ok(true),
+        ).unwrap();
+        assert_eq!(end, PlaybackEnd::Eof);
+        assert!(String::from_utf8_lossy(&ipc.get_ref().requests).contains("\"volume\",50"));
+        assert!(active.retire_ticket(5, &grant, ticket));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+
+        // 1c. Transport::Player(Repeat) applies in cmd, then immediately following truth_peer hits EOF.
+        let mut active = make_active(false);
+        let _ticket = start_ticket(&mut active, Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }));
+        let mut lines = readback_lines(0, false).to_vec();
+        lines.push(eof_event.to_string());
+        lines.push("{\"request_id\":10,\"error\":\"property unavailable\"}".to_string());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut ipc = peer(&refs);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        let mut plan = PlaybackPlan::new(2);
+        let end = apply_player_setting_peer(
+            &mut ipc, &mut serial, &mut events,
+            SettingChange::Repeat { from: RepeatMode::Off },
+            &mut plan, PlaybackIntent::Album, 1,
+            |mix| PlayerSettings { mix, repeat: RepeatMode::Off, shuffle: false, album: true, can_shuffle: true },
+            || Ok(true),
+        ).unwrap();
+        assert_eq!(end, PlaybackEnd::None);
+        assert_eq!(plan.repeat, RepeatMode::All);
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::Eof));
+        assert!(active.retire_started_for_eof(5, &grant, 6));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+        assert_eq!(plan.after(PlaybackIntent::Album, 1), Some(0));
+
+        // 2a. Playing Seek hits natural EOF during preflight clock_values_peer.
+        let mut active = make_active(false);
+        let ticket = start_ticket(&mut active, Transport::Seek(30_000));
+        let mut ipc = peer(&[
+            eof_event,
+            "{\"request_id\":1,\"error\":\"property unavailable\"}",
+            "{\"request_id\":2,\"error\":\"property unavailable\"}",
+            "{\"request_id\":3,\"error\":\"property unavailable\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), ClockStamp::now());
+        let outcome = seek_peer(&mut ipc, &mut serial, &mut events, 30_000, false, |_| true).unwrap();
+        assert_eq!(outcome, SeekOutcome::Eof);
+        assert!(!String::from_utf8_lossy(&ipc.get_ref().requests).contains("\"seek\""));
+        assert!(active.retire_ticket(5, &grant, ticket));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+
+        // 2b. Playing end-of-track Seek (duration - 1ms) crossing last frame preserves playing_at
+        // and classifies end-file(reason:eof) as legitimate EOF instead of Err(denied()).
+        let mut active = make_active(false);
+        let ticket = start_ticket(&mut active, Transport::Seek(59_999));
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            eof_event,
+            "{\"request_id\":4,\"error\":\"success\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), ClockStamp::now());
+        let outcome = seek_peer(&mut ipc, &mut serial, &mut events, 59_999, false, |_| true).unwrap();
+        assert_eq!(outcome, SeekOutcome::Eof);
+        assert!(String::from_utf8_lossy(&ipc.get_ref().requests).contains("\"seek\",59.999"));
+        assert!(events.playing_at.is_some());
+        assert!(active.retire_ticket(5, &grant, ticket));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+
+        // 2c. Playing end-of-track Seek succeeds, then EOF arrives on immediately following truth_peer.
+        let mut active = make_active(false);
+        let ticket = start_ticket(&mut active, Transport::Seek(59_999));
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            "{\"request_id\":4,\"error\":\"success\"}",
+            eof_event,
+            "{\"request_id\":5,\"error\":\"property unavailable\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), ClockStamp::now());
+        let outcome = seek_peer(&mut ipc, &mut serial, &mut events, 59_999, false, |_| true).unwrap();
+        assert_eq!(outcome, SeekOutcome::Accepted(59_500));
+        active.note_seek_accepted(5, &grant, ticket, 59_500);
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::Eof));
+        assert!(active.retire_started_for_eof(5, &grant, 6));
+        assert!(active.claim_album_end(5, &grant, ClockStamp::now()));
+
+        // 3a. Paused end-of-track Seek (duration - 1ms) crossing last frame during seek RPC:
+        // must NOT fail with Err(denied()) and must NOT classify as auto-advance PlaybackEnd::Eof.
+        let mut active = make_active(true);
+        let ticket = start_ticket(&mut active, Transport::Seek(59_999));
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            eof_event,
+            "{\"request_id\":4,\"error\":\"success\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(true), ClockStamp::now());
+        let outcome = seek_peer(&mut ipc, &mut serial, &mut events, 59_999, true, |_| true).unwrap();
+        assert_eq!(outcome, SeekOutcome::PausedEof);
+        assert!(events.playing_at.is_none());
+        assert!(events.end().is_err(), "paused end-seek must never classify as auto-advance EOF");
+        assert!(active.claim_paused_seek_reload(5, &grant, 6, Some(ticket), ClockStamp::now()));
+        assert!(active.pending.is_none());
+
+        // 3b. Paused end-of-track Seek succeeds, then end-file arrives on immediately following truth_peer.
+        let mut active = make_active(true);
+        let ticket = start_ticket(&mut active, Transport::Seek(59_999));
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            "{\"request_id\":4,\"error\":\"success\"}",
+            eof_event,
+            "{\"request_id\":5,\"error\":\"property unavailable\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(true), ClockStamp::now());
+        let outcome = seek_peer(&mut ipc, &mut serial, &mut events, 59_999, true, |_| true).unwrap();
+        assert_eq!(outcome, SeekOutcome::Accepted(59_500));
+        active.note_seek_accepted(5, &grant, ticket, 59_500);
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::PausedSeekEof));
+        assert!(active.claim_paused_seek_reload(5, &grant, 6, None, ClockStamp::now()));
+        assert!(active.pending.is_none());
+
+        // 3c. Normal paused seek followed by paused readback disarms paused_seek_at so later
+        // unsolicited end-file while paused still fails closed.
+        let mut lines = vec![
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}".to_string(),
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}".to_string(),
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}".to_string(),
+            "{\"request_id\":4,\"error\":\"success\"}".to_string(),
+        ];
+        lines.extend(readback_lines(4, true));
+        lines.push(eof_event.to_string());
+        lines.push("{\"request_id\":14,\"error\":\"property unavailable\"}".to_string());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut ipc = peer(&refs);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(true), ClockStamp::now());
+        assert_eq!(seek_peer(&mut ipc, &mut serial, &mut events, 30_000, true, |_| true).unwrap(), SeekOutcome::Accepted(59_500));
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::State(Some((true, _, _)))));
+        assert!(events.paused_seek_at.is_none());
+        assert!(truth_peer(&mut ipc, &mut serial, &mut events).is_err());
+
+        // 3d. Refused paused seek disarms paused_seek_at, and error end-file during paused seek fails closed.
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            "{\"request_id\":4,\"error\":\"property error\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(true), ClockStamp::now());
+        assert_eq!(seek_peer(&mut ipc, &mut serial, &mut events, 59_999, true, |_| true).unwrap(), SeekOutcome::NotAccepted);
+        assert!(events.paused_seek_at.is_none());
+
+        let mut ipc = peer(&[
+            "{\"request_id\":1,\"error\":\"success\",\"data\":59.5}",
+            "{\"request_id\":2,\"error\":\"success\",\"data\":60.0}",
+            "{\"request_id\":3,\"error\":\"success\",\"data\":true}",
+            "{\"event\":\"end-file\",\"playlist_entry_id\":7,\"reason\":\"error\"}",
+            "{\"request_id\":4,\"error\":\"success\"}",
+        ]);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(true), ClockStamp::now());
+        assert!(seek_peer(&mut ipc, &mut serial, &mut events, 59_999, true, |_| true).is_err());
     }
 }

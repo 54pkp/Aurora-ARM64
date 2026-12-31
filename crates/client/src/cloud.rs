@@ -658,6 +658,7 @@ pub enum BackupInventory { #[default] Unchecked, Scanning, Verified(usize), Unav
 pub struct CloudRuntimeSummary {
     pub owner: model::SteamId,
     pub online: bool,
+    pub root_generation: u64,
     pub active: std::collections::BTreeSet<AppId>,
     pub conflicts: std::collections::BTreeSet<AppId>,
     // Compatibility projection: None is not zero. The full paired readout
@@ -741,29 +742,58 @@ impl CloudRuntimeView {
         }
     }
 
-    /// Explicit background verification of Aurora's local rollback manifests;
-    /// never open live saves, official Steam settings or contact Steam.
-    pub fn refresh_backups(&self, done: impl FnOnce() + Send + 'static) {
+    fn backup_root_current(&self, owner: model::SteamId, root_generation: u64) -> bool {
+        self.0.upgrade()
+            .and_then(|cell| cell.lock().ok().map(|s| s.owner == owner && s.root_generation == root_generation))
+            .unwrap_or(false)
+    }
+
+    fn finish_backup_refresh(
+        &self,
+        owner: model::SteamId,
+        root_generation: u64,
+        result: Result<(usize, std::collections::BTreeSet<AppId>), String>,
+    ) {
+        if let Some(cell) = self.0.upgrade() && let Ok(mut s) = cell.lock()
+            && s.owner == owner && s.root_generation == root_generation
+        {
+            s.backup_apps.clear();
+            s.backups = match result {
+                Ok((count, ids)) => { s.backup_apps = ids; BackupInventory::Verified(count) }
+                Err(_) => BackupInventory::Unavailable,
+            };
+        }
+    }
+
+    fn refresh_backups_with<F, D>(&self, scan: F, done: D)
+    where
+        F: FnOnce(model::SteamId, &dyn Fn() -> bool) -> Result<(usize, std::collections::BTreeSet<AppId>), String> + Send + 'static,
+        D: FnOnce() + Send + 'static,
+    {
         let Some(cell) = self.0.upgrade() else { return };
-        let owner = {
+        let (owner, root_generation) = {
             let Ok(mut s) = cell.lock() else { return };
             if s.owner == 0 || s.backups == BackupInventory::Scanning { return }
             s.backups = BackupInventory::Scanning;
-            s.owner
+            (s.owner, s.root_generation)
         };
         let target = self.clone();
         if std::thread::Builder::new().name("cloud-backup-inventory".into()).spawn(move || {
-            let result = verified_backups(owner, || target.0.strong_count() != 0);
-            if let Some(cell) = target.0.upgrade() && let Ok(mut s) = cell.lock()
-                && s.owner == owner {
-                s.backup_apps.clear();
-                s.backups = match result {
-                    Ok((count, ids)) => { s.backup_apps = ids; BackupInventory::Verified(count) }
-                    Err(_) => BackupInventory::Unavailable,
-                };
-            }
+            let active = || target.backup_root_current(owner, root_generation);
+            let result = scan(owner, &active);
+            target.finish_backup_refresh(owner, root_generation, result);
             done();
-        }).is_err() && let Ok(mut s) = cell.lock() { s.backups = BackupInventory::Unavailable; }
+        }).is_err() && let Ok(mut s) = cell.lock()
+            && s.owner == owner && s.root_generation == root_generation
+        {
+            s.backups = BackupInventory::Unavailable;
+        }
+    }
+
+    /// Explicit background verification of Aurora's local rollback manifests;
+    /// never open live saves, official Steam settings or contact Steam.
+    pub fn refresh_backups(&self, done: impl FnOnce() + Send + 'static) {
+        self.refresh_backups_with(|owner, active| verified_backups(owner, || active()), done);
     }
 }
 
@@ -813,6 +843,77 @@ mod runtime_summary_tests {
         drop(cell);
         assert!(view.snapshot().is_none());
     }
+
+    #[test]
+    fn w53_m30zj_backup_refresh_discards_stale_root_generation_and_accepts_current() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cell = Arc::new(Mutex::new(CloudRuntimeSummary { owner: 7, root_generation: 1, ..Default::default() }));
+        let view = CloudRuntimeView(Arc::downgrade(&cell));
+
+        // Start a background scan on generation 1 and pause it mid-flight.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (active_after_change_tx, active_after_change_rx) = mpsc::channel();
+        view.refresh_backups_with(
+            move |owner, active| {
+                assert_eq!(owner, 7);
+                assert!(active(), "scan should see its own root generation as current before switch");
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                active_after_change_tx.send(active()).unwrap();
+                // Simulate a late completion returning old-root backup inventory.
+                Ok((3, [41, 73].into_iter().collect()))
+            },
+            move || { let _ = done_tx.send(()); },
+        );
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(view.snapshot().unwrap().backups, BackupInventory::Scanning);
+
+        // Storage root rotates while the old scan is still in flight.
+        {
+            let mut s = cell.lock().unwrap();
+            s.root_generation = s.root_generation.wrapping_add(1);
+            s.backups = BackupInventory::Unchecked;
+            s.backup_apps.clear();
+        }
+        resume_tx.send(()).unwrap();
+        assert!(!active_after_change_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "in-flight active() witness must become false as soon as root_generation advances");
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let after_stale = view.snapshot().unwrap();
+        assert_eq!(after_stale.root_generation, 2);
+        assert_eq!(after_stale.backups, BackupInventory::Unchecked,
+            "late old-root result must not overwrite the reset new root");
+        assert!(after_stale.backup_apps.is_empty());
+
+        // A fresh scan on generation 2 publishes normally.
+        let (done2_tx, done2_rx) = mpsc::channel();
+        view.refresh_backups_with(
+            move |owner, active| {
+                assert_eq!(owner, 7);
+                assert!(active());
+                Ok((1, [99].into_iter().collect()))
+            },
+            move || { let _ = done2_tx.send(()); },
+        );
+        done2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let fresh = view.snapshot().unwrap();
+        assert_eq!(fresh.root_generation, 2);
+        assert_eq!(fresh.backups, BackupInventory::Verified(1));
+        assert_eq!(fresh.backup_apps, [99].into_iter().collect());
+
+        // Late writes for an older generation or wrong owner are discarded.
+        view.finish_backup_refresh(7, 1, Err("stale error".into()));
+        view.finish_backup_refresh(8, 2, Ok((9, [1].into_iter().collect())));
+        let preserved = view.snapshot().unwrap();
+        assert_eq!(preserved.backups, BackupInventory::Verified(1));
+        assert_eq!(preserved.backup_apps, [99].into_iter().collect());
+    }
 }
 
 fn verified_backups(owner: u64, active: impl Fn() -> bool) -> Result<(usize, std::collections::BTreeSet<AppId>), String> {
@@ -826,6 +927,7 @@ fn verified_backups(owner: u64, active: impl Fn() -> bool) -> Result<(usize, std
     let mut count = 0;
     let mut ids = std::collections::BTreeSet::new();
     for app in std::fs::read_dir(&root).map_err(|e| e.to_string())? {
+        if !active() { return Err("Login changed".into()) }
         let app = app.map_err(|e| e.to_string())?;
         let Ok(id) = app.file_name().to_string_lossy().parse::<u32>() else { continue };
         let meta = std::fs::symlink_metadata(app.path()).map_err(|e| e.to_string())?;
