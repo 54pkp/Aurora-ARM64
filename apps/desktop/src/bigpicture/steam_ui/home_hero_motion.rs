@@ -21,6 +21,9 @@ const FADE: f64 = 0.300;
 // the existing low cadence for the much longer CSS-style slow push.
 const SWITCH_FRAME: Duration = Duration::from_nanos(8_333_333);
 const PAN_FRAME: Duration = Duration::from_millis(33);
+// After a neutral-focus hold, a gap this long cannot be a normal visible
+// fade or pan step (even the slower cadence would have drawn 30 frames).
+const NEUTRAL_RESUME_GAP: f64 = 1.0;
 
 fn repaint_delay(fade: bool, pan_elapsed: Option<f64>, clip_due: Option<Duration>) -> Option<Duration> {
     let pan = pan_elapsed.filter(|&elapsed| elapsed < 2.0 * PERIOD)
@@ -215,6 +218,7 @@ struct Scene {
     raw_time: Option<f64>,
     boundary: Option<MotionBoundary>,
     paused_at: Option<f64>,
+    neutral_resume_pending: bool,
     sampled_motion: bool,
     preference: MotionPreference,
     direction: i8,
@@ -417,6 +421,26 @@ impl Scene {
             .or_else(|| cards.iter().position(|card| card.app_id != 0))
     }
 
+    fn reanchor_neutral_resume_gap(&mut self, now: f64, hold: bool, same_visible_resident: bool) {
+        if !same_visible_resident || !now.is_finite() {
+            self.neutral_resume_pending = false;
+        } else if self.neutral_resume_pending && !hold && self.paused_at.is_none()
+            && let Some(previous) = self.raw_time
+        {
+            let gap = now - previous;
+            if gap > NEUTRAL_RESUME_GAP {
+                // Absorb the gap once in the raw observer. The first return
+                // already consumed the pause, so the logical clock below
+                // would otherwise finish a blend/push that never presented.
+                self.raw_time = Some(now);
+            } else if gap > 0.0 {
+                // Only a real advancing sample ends recovery. Repeated pass
+                // timestamps and old samples do not retire the witness.
+                self.neutral_resume_pending = false;
+            }
+        }
+    }
+
     fn clock_scoped(&mut self, now: f64, hold: bool, boundary: MotionBoundary) -> f64 {
         if self.boundary.replace(boundary).is_some_and(|prior| prior != boundary) {
             // No Home paint is guaranteed during a real sleep or a monitor
@@ -499,6 +523,7 @@ impl Scene {
         let affected = |a: &Art| a.app == app && (a._owner.is_some() || gap15::is_registered_hero_source(&a.uri));
         if self.active.as_ref().is_some_and(affected) {
             self.active = None;
+            self.neutral_resume_pending = false;
             self.focus_away_at = None;
             self.clip_reanchor = false;
         }
@@ -522,6 +547,7 @@ impl Scene {
             && (a._owner.is_none() || custom::is_current_frame(ctx, a.app, &a.uri, a.texture.id));
         if self.active.as_ref().is_some_and(|a| !valid(a)) {
             self.active = None;
+            self.neutral_resume_pending = false;
             self.focus_away_at = None;
             self.clip_reanchor = false;
         }
@@ -768,6 +794,7 @@ impl Scene {
                 }
             }
             if changed_source {
+                self.neutral_resume_pending = false;
                 // Same-app artwork replacement is not a carousel switch.
                 // Give its first frame a fresh clock without restarting any
                 // already-admitted cross-fade or treating a resize as new art.
@@ -795,6 +822,7 @@ impl Scene {
             }
             self.active = None;
             self.inactive = None;
+            self.neutral_resume_pending = false;
             self.focus_away_at = None;
             self.clip_reanchor = false;
         }
@@ -1051,6 +1079,11 @@ pub(super) fn paint(
         scene.raw_time = now.is_finite().then_some(now);
     }
     let raw_now = now;
+    let same_visible_resident = owns_surface && animate && !window_refocused
+        && scene.boundary == Some(boundary)
+        && scene.selection.is_some_and(|(selected, _)| selected == app)
+        && scene.active.as_ref().is_some_and(|art| art.app == app);
+    scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_resident);
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -1265,14 +1298,14 @@ pub(super) fn paint(
             }
         }
     }
+    let painted_selected = painted_active && active.is_some_and(|art| art.app == app);
     if moving {
         // Only the admitted, actually painted foreground composition supplies
         // a deadline. A pending/warm neighbor, occluded surface or neutral
         // focus cannot keep the Hero's rendering loop alive.
         let fade = outgoing.is_some() && show_active && (painted_active || painted_outgoing);
-        let selected = painted_active && active.is_some_and(|art| art.app == app);
-        let pan = selected.then(|| scene.active_elapsed(now));
-        let clip = selected.then_some(clip_due).flatten();
+        let pan = painted_selected.then(|| scene.active_elapsed(now));
+        let clip = painted_selected.then_some(clip_due).flatten();
         if let Some(delay) = repaint_delay(fade, pan, clip) {
             ctx.request_repaint_after(delay);
         }
@@ -1317,6 +1350,12 @@ pub(super) fn paint(
             scene.warm_probe = None;
         }
         scene.preloaded = None;
+    }
+    if hold && same_visible_resident && painted_selected {
+        // A neutral focus on a still-visible Home may hold the admitted art.
+        // Hidden, covered, reduced/static, and different-source paths never
+        // acquire this extra return guard.
+        scene.neutral_resume_pending = true;
     }
     ui.ctx().data_mut(|d| d.insert_temp(key(), scene));
     uri
@@ -1991,6 +2030,150 @@ mod tests {
             let (_, delay) = m23_cadence_still_frame(&ctx, &mut textures, &cards, 1, 91., true, true, false);
             assert_eq!(delay, Duration::MAX);
         }
+    }
+
+    #[test]
+    fn m35s_home_hero_neutral_return_keeps_painted_push_and_blend_after_stall() {
+        use super::super::{
+            BigPicture, GlyphFamily, HomeBackdropStyle, HomeDrawInput, HomeTab, home_big_art_stage_height,
+            tests::sample_home_model,
+        };
+
+        type Layer = (egui::TextureId, Vec<egui::epaint::Vertex>);
+
+        fn collect_hero_layers(
+            shape: &egui::Shape,
+            ids: [Option<egui::TextureId>; 2],
+            layers: &mut Vec<Layer>,
+        ) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_hero_layers(child, ids, layers);
+                    }
+                }
+                egui::Shape::Mesh(mesh) if ids.contains(&Some(mesh.texture_id)) => {
+                    layers.push((mesh.texture_id, mesh.vertices.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        for blend in [false, true] {
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+            let view = Rect::from_min_max(egui::pos2(0.0, 60.0), egui::pos2(1920.0, 1020.0));
+            let model = sample_home_model(HomeTab::WhatsNew);
+            let a = &model.carousel[1];
+            let b = &model.carousel[0];
+            let art_size = vec2(view.width(), home_big_art_stage_height(screen.height(), 1.5));
+            let loader = std::sync::Arc::new(StillFixture::default());
+            for card in [a, b] {
+                loader.set(&home_hero_uri(&model::art::hero(card.app_id), art_size, 1.0), true);
+            }
+            ctx.add_image_loader(loader);
+            crate::image_cache::install_bounded_texture_loader(&ctx);
+
+            let mut sample = |focus, time| {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(focus);
+                    bp.focus.begin(ui, None, false);
+                    super::super::draw_inner_with_art(&mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.5, now: time,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: false, odin_recents: true,
+                    }, &model, HomeBackdropStyle::Live, None, None);
+                });
+                textures.with_frame(&mut output, |frame, output| {
+                    assert_eq!(bp.focus.current, Some(focus), "actual final Home focus");
+                    let scene = ctx.data(|d| d.get_temp::<Scene>(key())).expect("painted Home");
+                    let ids = [scene.inactive.as_ref(), scene.active.as_ref()]
+                        .map(|art| art.map(|art| art.texture.id));
+                    let mut layers = Vec::new();
+                    for shape in &output.shapes {
+                        collect_hero_layers(&shape.shape, ids, &mut layers);
+                    }
+                    assert!(layers.iter().all(|(id, _)| frame.image(*id).is_some()),
+                        "real Hero textures are resident before retirement");
+                    (scene, layers, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+                })
+            };
+
+            let a_focus = a.focus_id;
+            let first_focus = if blend { b.focus_id } else { a_focus };
+            assert_eq!(sample(first_focus, 8.0).1.len(), 1);
+            sample(a_focus, 8.125);
+            let at = if blend { 8.25 } else { 9.5 };
+            let (before, initial, _) = sample(a_focus, at);
+            let tab = HomeTab::WhatsNew.id();
+            let (held, held_layers, _) = sample(tab, at + 0.125);
+            assert_eq!(held_layers, initial);
+            let (returned, resumed, _) = sample(a_focus, 100.0);
+            assert_eq!(resumed, held_layers);
+            assert_eq!(held.sample_time, before.sample_time);
+            assert_eq!(returned.sample_time, held.sample_time);
+
+            let (stalled, after_gap, delay) = sample(a_focus, 160.0);
+            assert_eq!(stalled.scope, before.scope);
+            assert!(stalled.boundary == before.boundary, "no native wake/refocus");
+            assert_eq!(stalled.raw_time, Some(160.0));
+            assert_eq!(stalled.sample_time, returned.sample_time);
+            assert_eq!(after_gap, resumed, "no CSS/texture or blend pose jump");
+
+            // Software rendering/Eco keeps the real path static. The focused
+            // clock test below also exercises the animated policy there.
+            if power_saver() {
+                assert_eq!(after_gap.len(), 1);
+                assert!(!stalled.neutral_resume_pending);
+                assert_eq!(sample(a_focus, 160.0625).1, after_gap);
+                continue;
+            }
+
+            assert_eq!(after_gap.len(), if blend { 2 } else { 1 });
+            assert!(delay <= if blend { SWITCH_FRAME } else { PAN_FRAME });
+            let (fresh, next, _) = sample(a_focus, 160.0625);
+            assert_eq!(fresh.sample_time, stalled.sample_time.map(|t| t + 0.0625));
+            assert_eq!(next.len(), after_gap.len());
+            assert_ne!(next, after_gap, "normal frames resume the existing motion");
+            if blend {
+                let opacity = |layer: &Layer| layer.1.iter().map(|v| v.color.a()).max();
+                assert!(opacity(&next[1]) > opacity(&after_gap[1]));
+                let settled = sample(a_focus, 160.1875).1;
+                assert_eq!(settled.len(), 1);
+                assert_eq!(settled[0].0, next[1].0);
+                assert_eq!(opacity(&settled[0]), Some(255));
+            }
+        }
+    }
+
+    #[test]
+    fn m35s_hero_neutral_resume_ignores_repeated_stalls_until_a_fresh_step() {
+        let mut scene = Scene::default();
+        assert_eq!(scene.clock(10.0, false), 10.0);
+        assert_eq!(scene.clock(10.125, false), 10.125);
+        assert_eq!(scene.clock(11.0, true), 10.125);
+        scene.neutral_resume_pending = true;
+        let mut sample = |now, same_resident| {
+            scene.reanchor_neutral_resume_gap(now, false, same_resident);
+            scene.clock(now, false)
+        };
+        assert_eq!(sample(100.0, true), 10.125, "existing pause return");
+        assert_eq!(sample(100.0, true), 10.125, "same-time redraw is not a step");
+        assert_eq!(sample(99.0, true), 10.125, "an old sample cannot disarm");
+        assert_eq!(sample(160.0, true), 10.125);
+        assert_eq!(sample(220.0, true), 10.125, "absorb another long gap with no backlog");
+        assert_eq!(sample(220.125, true), 10.25);
+        assert_eq!(sample(220.25, true), 10.375);
+        assert!(!scene.neutral_resume_pending);
+        scene.neutral_resume_pending = true;
+        scene.reanchor_neutral_resume_gap(251.0, false, false);
+        assert!(!scene.neutral_resume_pending, "a different visible owner cannot inherit");
+        assert_eq!(scene.raw_time, Some(220.25), "the guard does not reanchor a new owner");
     }
 
     #[test]
