@@ -1591,6 +1591,28 @@ struct MenuParentScope {
     viewport: egui::ViewportId,
 }
 
+/// Visual-only bookmark, never a confirmation or retained input gesture.
+#[derive(Clone, PartialEq)]
+struct PowerReturnScope {
+    parent: MenuParentScope,
+    identity: MenuReviewIdentity,
+    geometry: [Rect; 3],
+    scales: [f32; 3],
+    text_pct: u8,
+    appearance: (bool, bool, Option<f32>),
+    rows: Vec<steam_ui::modals::PowerModalRowSpec>,
+    notes: Vec<String>,
+    client_ready: [bool; 2],
+}
+
+struct PowerReturnScroll {
+    scope: PowerReturnScope,
+    child: View,
+    opener: Id,
+    pos: f32,
+    target: f32,
+}
+
 #[derive(Clone,Copy)]
 struct RootReopenBookmark {
     scope:MenuParentScope,
@@ -1607,6 +1629,7 @@ pub struct Menu {
     lifecycle_stamp: Option<(u64, u64, u64)>,
     running_origin: Option<RunningCardScope>,
     running_pane_scroll: Option<RunningPaneScroll>,
+    power_return_scroll: Option<PowerReturnScroll>,
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
@@ -1698,6 +1721,7 @@ impl Menu {
             native_pad_poisoned: false,
             running_origin: None,
             running_pane_scroll: None,
+            power_return_scroll: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             game_windows: RunningWindowMenu::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1888,6 +1912,13 @@ impl Menu {
 
     fn set_view(&mut self, view: View) {
         self.root_reopen=None;
+        // Retain only the exact two edges, including the quarantined return.
+        if self.power_return_scroll.as_ref().is_some_and(|b| {
+            !((self.view == View::Power && view == b.child)
+                || (self.view == b.child && view == View::Power))
+        }) {
+            self.power_return_scroll = None;
+        }
         // Internal child actions only borrow the running-pane scroll. Preserve
         // it for the same account/login/app/playing revision and exact child;
         // never use it after a new game or an unrelated parent takes ownership.
@@ -2049,6 +2080,58 @@ impl Menu {
         self.focus.moved = true;
         self.fence_after_back(true);
         true
+    }
+
+    fn capture_power_return(&mut self, scope: PowerReturnScope, child: View, opener: Id) {
+        self.power_return_scroll = None;
+        let exact = match child {
+            View::ConfirmSignOut => opener == menu_id("signout"),
+            View::ConfirmLeave { from_power: true } => opener == menu_id("exit-big-picture"),
+            _ => false,
+        };
+        if self.view == View::Power && self.closing.is_none() && exact
+            && self.guide_power_scope == Some(scope.parent.menu)
+            && scope.identity.account != 0 && scope.identity.login != 0 && scope.identity.logged_in
+            && scope.geometry.iter().all(|r| r.is_finite() && r.is_positive())
+            && scope.scales.iter().all(|s| s.is_finite() && *s > 0.0)
+            && scope.rows.iter().any(|r| r.id == opener && r.enabled)
+            && self.scroll.pos.is_finite() && self.scroll.pos >= 0.0
+            && self.scroll.target.is_finite() && self.scroll.target >= 0.0
+        {
+            self.power_return_scroll = Some(PowerReturnScroll {
+                scope, child, opener, pos: self.scroll.pos,
+                target: self.scroll.root_drawer_bookmark_target(),
+            });
+        }
+    }
+
+    fn invalidate_power_return(&mut self) {
+        if self.power_return_scroll.take().is_some() {
+            self.power_opener = None;
+            if self.view == View::Power {
+                self.scroll = Scroller::default();
+                self.focus.current = Some(menu_id("power-cancel"));
+                self.power_focus_touched = true;
+            }
+        }
+    }
+
+    fn restore_power_return(&mut self, live: &PowerReturnScope) {
+        let Some(saved) = self.power_return_scroll.take() else { return; };
+        if self.view == View::Power && self.closing.is_none()
+            && self.guide_power_scope == Some(live.parent.menu)
+            && saved.scope == *live && self.focus.current == Some(saved.opener)
+            && live.rows.iter().any(|r| r.id == saved.opener && r.enabled)
+        {
+            self.scroll.pos = saved.pos;
+            self.scroll.target = saved.target;
+            // The actual painter clamps against freshly measured content
+            // BEFORE taking its offset, even on an inactive return frame.
+        } else {
+            self.scroll = Scroller::default();
+            self.focus.current = Some(menu_id("power-cancel"));
+            self.power_focus_touched = true;
+        }
     }
 
     fn prepare_steam_power_focus(&mut self, model: &steam_ui::modals::PowerModalModel, dir: Option<Dir>, press: bool) {
@@ -2429,6 +2512,7 @@ impl Menu {
             return false;
         }
         self.guide_power_scope = None;
+        self.invalidate_power_return();
         self.main_power_opener = None;
         self.cancel_native_pad();
         let _ = self.scroll.cancel_drawer_gesture();
@@ -2489,6 +2573,7 @@ impl Menu {
     }
 
     pub(super) fn blur(&mut self) {
+        self.invalidate_power_return();
         if self.view.confirm_id().is_some() {
             self.leave_to_parent();
         } else {
@@ -4293,6 +4378,12 @@ pub(super) fn show_with_picture_scale(
         power = bp.power.snapshot();
     }
     let live_identity=MenuReviewIdentity::current(bp,f);
+    if menu.power_return_scroll.as_ref().is_some_and(|b| {
+        b.scope.identity != live_identity || !steam_skin || !focused
+            || b.scope.parent != parent_scope
+    }) {
+        menu.invalidate_power_return();
+    }
     let mut retired=false;
     // The generic review identity does not establish that the managed client
     // supervisor is still the one that was reviewed on the opening frame.
@@ -6643,6 +6734,18 @@ fn show_steam_modal(
             let root = steam_ui::modals::launcher_power_root_geometry(
                 ui, screen, f.view, auto, bp.is_steam_skin() && !model.in_game && !high_contrast,
             );
+            let return_scope = PowerReturnScope {
+                parent: menu_parent_scope(bp, f, ui.ctx()),
+                identity: MenuReviewIdentity::current(bp, f),
+                geometry: [screen, ui.clip_rect(), f.view],
+                scales: [s, picture_scale, ui.ctx().pixels_per_point()],
+                text_pct: steam_ui::settings_paint::native_text_scale_pct(ui.ctx()),
+                appearance: (auto, high_contrast,
+                    root.and_then(|_| steam_ui::chrome::root_launcher_geometry_scale(ui.ctx()))),
+                rows: steam_ui::modals::build_power_modal_rows(&model),
+                notes: model.status_notes.clone(), client_ready,
+            };
+            menu.restore_power_return(&return_scope);
             let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client_root(
                 ui,
                 &mut menu.focus,
@@ -6705,6 +6808,19 @@ fn show_steam_modal(
                 PowerModalItemAction::RestartClient => Some(MenuAction::View(View::ConfirmClient { restart: true })),
                 PowerModalItemAction::Back => None,
             });
+            if active && focused && e >= 1.0 && !dismissed
+                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                && let Some(MenuAction::View(child)) = action.as_ref()
+            {
+                let opener = match child {
+                    View::ConfirmSignOut => Some(menu_id("signout")),
+                    View::ConfirmLeave { from_power: true } => Some(menu_id("exit-big-picture")),
+                    _ => None,
+                };
+                if let Some(opener) = opener {
+                    menu.capture_power_return(return_scope, *child, opener);
+                }
+            }
             (action, dismissed)
         }
         View::SystemPower => {
@@ -9383,6 +9499,115 @@ mod power_tests {
         assert!(menu.closing.is_some());
     }
 
+    #[test]
+    fn w53_power_return_restores_first_quarantined_parent_paint_only_for_exact_scope() {
+        use steam_ui::main_menu::MainMenuScope;
+        use steam_ui::modals::{PowerModalModel, build_power_modal_rows, draw_power_modal};
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 360.));
+        let main = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4, account: None };
+        let identity = MenuReviewIdentity {
+            account: 12, login: 3, instance: None, playing: None, revision: 4,
+            download_revision: 0, visit: 9, online: true, logged_in: true, launching: false,
+        };
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true,
+            shutdown_available: true, restart_available: true, show_exit_big_picture: true,
+            show_unavailable_client_lifecycle: true, desktop_switch_available: true,
+            status_notes: Vec::new(),
+        };
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                for (scale, text_pct, strong) in [(1., 100, false), (1.42, 100, false), (1.5, 150, true)] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), strong));
+                    let scope = PowerReturnScope {
+                        parent: MenuParentScope { menu: main, surface: super::super::PictureSurface::Launcher,
+                            viewport: egui::ViewportId::ROOT },
+                        identity, geometry: [screen; 3], scales: [scale, scale, 1.],
+                        text_pct, appearance: (scale == 1.42, strong, None),
+                        rows: build_power_modal_rows(&model), notes: vec![], client_ready: [false; 2],
+                    };
+                    for (child, opener) in [(View::ConfirmSignOut, menu_id("signout")),
+                        (View::ConfirmLeave { from_power: true }, menu_id("exit-big-picture"))] {
+                        let mut menu = Menu::new(0.);
+                        menu.nav_sounds = false;
+                        menu.open_action_view(View::Power, true);
+                        menu.guide_power_scope = Some(main);
+                        menu.focus.current = Some(opener);
+                        let mut frame = |menu: &mut Menu, active: bool| {
+                            let mut outcome = None;
+                            let mut focused = None;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), focused: true, ..Default::default()
+                            }, |ui| {
+                                menu.focus.begin_drawer(ui, None, false, |_| false, false);
+                                outcome = Some(draw_power_modal(ui, &mut menu.focus, &mut menu.scroll,
+                                    screen, scale, scale, 1., 0., active, &model));
+                                focused = menu.focus.focused().map(|(r, _)| r);
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(outcome, Some((None, false)));
+                            (focused, out)
+                        };
+                        // Real painter's reveal prepares the visible opener,
+                        // then the next frame resolves the new scroll offset.
+                        for _ in 0..4 { let _ = frame(&mut menu, true); }
+                        let (rect, _) = frame(&mut menu, true);
+                        let rect = rect.expect("real opener registered");
+                        assert!(screen.contains_rect(rect), "{scale} / {text_pct}");
+                        let offset = menu.scroll.pos;
+                        if text_pct == 150 { assert!(offset > 0., "narrow parent really scrolled"); }
+                        menu.capture_power_return(scope.clone(), child, opener);
+                        assert!(menu.power_return_scroll.is_some());
+                        menu.open_action_view(child, true);
+                        assert_eq!(menu.scroll.pos, 0.);
+                        if child == View::ConfirmSignOut {
+                            menu.input_steam_launcher(&[(Press::B, false)], 1.);
+                        } else {
+                            assert!(menu.leave_to_parent()); // actual MenuAction::Cancel reducer
+                        }
+                        assert!(menu.running_back_wait_for_draw);
+                        menu.restore_power_return(&scope);
+                        assert!(menu.power_return_scroll.is_none());
+                        let (_, first) = frame(&mut menu, false);
+                        assert_eq!(menu.focus.current, Some(opener));
+                        assert!((menu.scroll.pos - offset).abs() < 0.01);
+                        assert!(first.shapes.iter().any(|shape|
+                            matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rect
+                                && shape.clip_rect.contains_rect(rect) && r.fill.a() > 0)),
+                            "first inactive return retains a complete painted row");
+                        menu.scroll.pos = 0.; menu.scroll.target = 0.;
+                        menu.restore_power_return(&scope);
+                        assert_eq!(menu.scroll.pos, 0., "bookmark cannot replay");
+
+                        // Changed owner, geometry, capability and disabled target
+                        // each reject the old offset and choose safe Cancel.
+                        for stale in 0..4 {
+                            menu.focus.current = Some(opener);
+                            menu.scroll.pos = offset; menu.scroll.target = offset;
+                            menu.capture_power_return(scope.clone(), child, opener);
+                            menu.open_action_view(child, true);
+                            assert!(menu.leave_to_parent());
+                            let mut live = scope.clone();
+                            match stale {
+                                0 => live.identity.login += 1,
+                                1 => live.geometry[0] = Rect::from_min_size(pos2(0., 0.), vec2(800., 360.)),
+                                2 => live.client_ready[0] = true,
+                                _ => live.rows.iter_mut().find(|r| r.id == opener).unwrap().enabled = false,
+                            }
+                            menu.restore_power_return(&live);
+                            assert_eq!(menu.scroll.pos, 0.);
+                            assert_eq!(menu.focus.current, Some(menu_id("power-cancel")));
+                            assert!(menu.power_return_scroll.is_none());
+                        }
+                    }
+                }
+            });
+        }
+    }
     #[test]
     fn w53_power_back_fences_each_native_edge_until_actual_parent_paint() {
         use steam_ui::main_menu::MainMenuScope;
