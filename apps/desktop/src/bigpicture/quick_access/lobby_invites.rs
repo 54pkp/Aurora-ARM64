@@ -926,7 +926,7 @@ mod tests{
         let (_, switch_nav, (c20, c21, _, _, _), _) =
             step(&mut picker, &mut focus, &state, &candidates, true, true, false);
         assert_eq!(switch_nav, Some((online_id, 0.0)));
-        assert_eq!(picker.filter, Filter::Online);
+        assert!(picker.filter == Filter::Online, "switching filters must select Online");
         assert!(!c20 && !c21);
         let (_, _, (c20, c21, _, _, _), texts) =
             step(&mut picker, &mut focus, &state, &candidates, false, true, true);

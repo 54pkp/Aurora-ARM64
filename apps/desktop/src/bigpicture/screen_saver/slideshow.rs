@@ -436,10 +436,10 @@ fn w53_saver_shot_loss_restarts_and_nondraw_passes_do_not_skip() {
     let at = now + HOLD;
     assert_eq!(frame(&mut textures, &mut slides, at, &images, true, true, None).0, ShotDraw::Unavailable);
     assert!(textures.image(first).is_none());
-    assert_eq!(slides.cursor.selected, Some(images[0].id));
+    assert!(slides.cursor.selected == Some(images[0].id), "the first shot must stay selected until a visible draw");
     assert_eq!(slides.cursor.due, Some(at));
     assert_eq!(frame(&mut textures, &mut slides, at, &images, false, false, None).0, ShotDraw::Ready);
-    assert_eq!(slides.cursor.selected, Some(images[0].id));
+    assert!(slides.cursor.selected == Some(images[0].id), "the first shot must stay selected until a visible draw");
     assert_eq!(frame(&mut textures, &mut slides, at, &images, true, false, Some(Color32::BLUE)).0, ShotDraw::Drawn);
     for invalid in [&[][..], &duplicate[..], &oversized[..]] {
         assert_eq!(frame(&mut textures, &mut slides, at, invalid, false, false, None).0, ShotDraw::Unavailable);
