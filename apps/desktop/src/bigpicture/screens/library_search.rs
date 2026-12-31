@@ -185,6 +185,30 @@ impl LibraryInstallObservation {
     }
     pub(crate) fn verified(self)->bool {self==Self::Verified}
     pub(crate) fn unresolved(self)->bool {matches!(self,Self::Pending|Self::Unavailable)}
+
+    /// Only passive uncertainty participates in a partial-result notice.
+    /// While work is still in flight say so; after it finishes any failed
+    /// witness keeps the total/absence unknown. A verified row is not lost.
+    pub(crate) fn merge_wait(self, prior: Option<Self>) -> Option<Self> {
+        match (prior, self) {
+            (Some(Self::Pending), _) | (_, Self::Pending) => Some(Self::Pending),
+            (Some(Self::Unavailable), _) | (_, Self::Unavailable) => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m35g_install_wait_never_manufactures_certainty_or_hides_pending() {
+    use LibraryInstallObservation::*;
+    assert_eq!(Verified.merge_wait(None),None);
+    assert_eq!(Absent.merge_wait(None),None);
+    assert_eq!(Unavailable.merge_wait(None),Some(Unavailable));
+    assert_eq!(Pending.merge_wait(Some(Unavailable)),Some(Pending));
+    assert_eq!(Unavailable.merge_wait(Some(Pending)),Some(Pending));
+    assert_eq!(Verified.merge_wait(Some(Pending)),Some(Pending));
+    assert_eq!(Absent.merge_wait(Some(Unavailable)),Some(Unavailable));
 }
 
 /// A zero or missing manifest size is not a verified byte count. Installed
