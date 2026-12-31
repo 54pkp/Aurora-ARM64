@@ -4,6 +4,7 @@ use crate::app::{LibrarySortReadback, LibrarySortUiScope, LibrarySortUiView, Pre
 use crate::bigpicture::{BigPicture, Frame};
 use crate::bigpicture::screens::library_search::LibrarySortMode;
 use crate::bigpicture::steam_ui::library::{CollectionKey, CollectionSort, LibraryTab, ShortcutSort, set_root_collection_sort};
+use i18n::t;
 
 pub(super) enum Choice { Steam(LibrarySortMode), NonSteam(ShortcutSort), Collections(CollectionSort) }
 
