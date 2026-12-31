@@ -17077,12 +17077,35 @@ mod tests {
                 crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
                 bp.switch_tab(crate::bigpicture::Tab::Library, 0.0, false);
                 bp.open(Page::Game(APP), 0.2);
-                bp.open(Page::GameManage(APP), 0.4);
-                bp.manage.property_tab = GamePropertiesTab::Controller;
+                let open_controller = |bp: &mut BigPicture, id: AppId, now: f64| {
+                    let before = mailbox.counts();
+                    bp.open(Page::GameManage(id), now);
+                    // The first real draw normally initializes Manage for this
+                    // app. Do its existing IO-free bootstrap before selecting
+                    // Controller; don't fabricate app_id or paint another tab.
+                    bp.manage.refresh_if_needed(id, None, &[], false);
+                    assert_eq!(bp.page(), Page::GameManage(id));
+                    assert_eq!(bp.manage.app_id, Some(id));
+                    assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+                    assert_eq!(mailbox.counts(), before, "bootstrap does not enter the policy mailbox");
+                    bp.manage.property_tab = GamePropertiesTab::Controller;
+                    assert_eq!(mailbox.counts(), before, "tab selection alone cannot start a policy job");
+                };
+                assert_eq!(mailbox.counts(), (0, 0));
+                open_controller(&mut bp, APP, 0.4);
                 let target = Id::unique(("properties-controller-target", APP));
                 let face = Id::unique(("properties-controller-face", APP));
+                // Negative entry only: briefly hide this exact synthetic
+                // copy from both in-memory projections, never a real path.
+                let omit_copy = std::cell::Cell::new(false);
                 let mut tick = |bp: &mut BigPicture, id: Option<AppId>, scroll: f32, dir: Option<Dir>,
                     a: bool, cover: bool, events: Vec<egui::Event>| {
+                    let originals = if omit_copy.get() {
+                        let originals = (app.local.games.clone(), app.local.installations.clone());
+                        app.local.games.retain(|game| Some(game.app_id) != id);
+                        app.local.installations.retain(|game| Some(game.app_id) != id);
+                        Some(originals)
+                    } else { None };
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                         focused: true, events, ..Default::default() }, |ui| {
@@ -17103,8 +17126,28 @@ mod tests {
                         bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
                     });
                     textures.finish(&mut out);
+                    if let Some((games, copies)) = originals {
+                        app.local.games = games;
+                        app.local.installations = copies;
+                    }
                     assert!(out.textures_delta.is_empty());
                     collect_text_strings(&out.shapes)
+                };
+                let load_entry = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
+                    Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>,
+                    id: AppId, old_a: bool| {
+                    let before = mailbox.counts();
+                    let labels = tick(bp, Some(id), 0.0, None, old_a, false, vec![]);
+                    assert_eq!(bp.page(), Page::GameManage(id));
+                    assert_eq!(bp.manage.app_id, Some(id));
+                    assert_eq!(bp.manage.property_tab, GamePropertiesTab::Controller);
+                    assert_eq!(mailbox.counts(), (before.0, before.1 + 1),
+                        "first eligible Controller frame sends exactly one Load and zero Save for app {id}");
+                    assert!(mailbox.reply(true), "load enters the real mailbox for app {id}");
+                    let _ = tick(bp, Some(id), 0.0, None, false, false, vec![]);
+                    assert_eq!(mailbox.counts(), (before.0, before.1 + 1),
+                        "same current readback cannot start another Load or Save");
+                    labels
                 };
                 let reveal = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
                     Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>, row| {
@@ -17123,9 +17166,7 @@ mod tests {
                     }
                     panic!("synthetic installed copy did not present the real narrow policy row");
                 };
-                let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
-                assert!(mailbox.reply(true), "load enters the real mailbox");
-                let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                let _ = load_entry(&mut bp, &mut tick, APP, false);
                 let (target_scroll, target_rect) = reveal(&mut bp, &mut tick, target);
                 let quiet = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
                     Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>, scroll| {
@@ -17207,23 +17248,34 @@ mod tests {
                             assert!(mailbox.reply(false));
                         }
                         _ => {
-                            bp.open(Page::GameManage(OTHER), 6.0);
-                            bp.manage.property_tab = GamePropertiesTab::Controller;
+                            open_controller(&mut bp, OTHER, 6.0);
                             assert!(mailbox.reply(false));
-                            let labels = tick(&mut bp, Some(OTHER), 0.0, None, true, false, vec![]);
+                            let labels = load_entry(&mut bp, &mut tick, OTHER, true);
                             assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
                             let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
                         }
                     }
                     if retire < 2 { assert!(!mailbox.reply(false), "retired visit cannot accept late result"); }
-                    bp.open(Page::GameManage(APP), 8.0 + f64::from(retire));
-                    bp.manage.property_tab = GamePropertiesTab::Controller;
-                    let labels = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                    open_controller(&mut bp, APP, 8.0 + f64::from(retire));
+                    let labels = load_entry(&mut bp, &mut tick, APP, false);
                     assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
-                    assert!(mailbox.reply(true));
-                    let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
                     assert_eq!(mailbox.counts().0, before.0 + 1);
                     assert_ne!(bp.focus.current, Some(target), "new or uncovered visit cannot revive the old focus bookmark");
+                }
+                // A Controller route does not itself confer a read or write
+                // permission. Exercise a new visit with a covered real body,
+                // then a new visit with its original synthetic copy missing.
+                for (index, missing, cover) in [(0, false, true), (1, true, false)] {
+                    open_controller(&mut bp, OTHER, 13.0 + f64::from(index));
+                    let before = mailbox.counts();
+                    omit_copy.set(missing);
+                    let _ = tick(&mut bp, Some(OTHER), 0.0, None, true, cover, vec![]);
+                    omit_copy.set(false);
+                    assert_eq!(bp.manage.property_tab, GamePropertiesTab::Controller);
+                    assert_eq!(mailbox.counts(), before,
+                        "covered or unproved copy: route exists but no policy Load/Save");
+                    assert!(!mailbox.reply(true), "no unauthorized pending job");
+                    let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
                 }
                 assert!(rx.try_recv().is_err(), "there must be no real transport command");
             });
