@@ -383,7 +383,18 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let valid = current_valid(bp,f,ui);
     let Some(mut visit) = bp.settings.keyboard_preview.visit.take() else { return; };
     let ctx = ui.ctx().clone();
-    if !valid || !screen.is_positive() || !screen.is_finite() { finish(bp,&ctx,visit,false); return; }
+    if !valid { finish(bp, &ctx, visit, false); return; }
+    // The real host's drawer rectangle excludes the footer but can still
+    // start at the top of the screen. Use the retained chrome-safe body for
+    // layout, clipping, contact witnesses, and notice geometry together.
+    let screen = settings_picker_body(screen, f.view)
+        .intersect(ctx.content_rect()).intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    if !screen.is_finite() || !screen.is_positive() {
+        // A legitimate visit whose surface disappeared must not trap input
+        // behind an invisible modal. Return to its still-live opener.
+        finish(bp, &ctx, visit, true);
+        return;
+    }
     let frame = ctx.cumulative_frame_nr();
     let current = super::keyboard_layout_picker::published_prefs(bp, &ctx);
     let first_pass = !ctx.will_discard() && ctx.current_pass_index() == 0;
@@ -406,18 +417,11 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     if first_pass { visit.refresh_snapshot(current); }
     let fresh = visit.fresh(frame) && first_pass && current.is_some();
     let s = primitives::sanitize_scale(f.s);
-    let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     let (reflow, retired) = visit.geometry.observe_surface(&ctx, screen, s, None, contact);
     let stable = fresh && !reflow && !retired;
-    if !screen.is_finite() || !screen.is_positive() {
-        visit.touch = None; visit.painted = None;
-        visit.keys.retire_hits();
-        bp.settings.keyboard_preview.visit = Some(visit);
-        return;
-    }
     let card = Rect::from_center_size(screen.center(), vec2(screen.width()*0.94, screen.height()*0.88));
     let _shell = primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
-    let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
+    let p = ui.painter().with_clip_rect(card.intersect(screen));
     let title = format!("{} · {}",t!("Keyboard theme"),visit.prefs.theme.display_name(i18n::language()));
     // The sample is owned by this visit, never copied from an active field.
     let keyboard = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
@@ -437,7 +441,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     p.with_clip_rect(close).galley(close.center() - back_label.size()*0.5, back_label, Color32::WHITE);
     let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
         i.pointer.primary_down(),i.pointer.primary_released()));
-    let hit = close.is_positive() && card.contains_rect(close) && ui.clip_rect().contains_rect(close);
+    let hit = close.is_positive() && p.clip_rect().contains_rect(close);
     let close_now = visit.touch_close(frame,close,pos,pressed,down,released,stable && hit);
     if close_now { finish(bp,&ctx,visit,true); return; }
     if let Some(painted) = painted {
@@ -504,7 +508,7 @@ mod tests {
     }
 
     impl PreviewHarness {
-        fn new(language: OskInputLanguage, scale: f32) -> Self {
+        fn keyboard_root(language: OskInputLanguage, scale: f32) -> Self {
             let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
             let mut app = crate::app::SteamApp::new(&cc, None);
             app.demo = false;
@@ -532,7 +536,7 @@ mod tests {
                 ..Default::default()
             };
             notifications::publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
-            let mut h = Self {
+            Self {
                 ctx,
                 textures: Default::default(),
                 bp,
@@ -540,7 +544,11 @@ mod tests {
                 now: 1.0,
                 scale,
                 screen: Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale)),
-            };
+            }
+        }
+
+        fn new(language: OskInputLanguage, scale: f32) -> Self {
+            let mut h = Self::keyboard_root(language, scale);
             h.frame(vec![], None, Some(false));
             h.frame(vec![], None, Some(false));
             let id = osk_position_dropdown::theme_preview_focus_id();
@@ -553,6 +561,12 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>, press: Option<Press>, root_confirm: Option<bool>) {
+            self.frame_on_surface(events, press, root_confirm, self.screen, self.screen);
+        }
+
+        fn frame_on_surface(&mut self, events: Vec<egui::Event>, press: Option<Press>,
+            root_confirm: Option<bool>, view: Rect, drawer: Rect,
+        ) -> Vec<egui::epaint::ClippedShape> {
             self.now += 0.15;
             let mut raw = egui::RawInput {
                 screen_rect: Some(self.screen), focused: true, events, time: Some(self.now),
@@ -561,10 +575,13 @@ mod tests {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.scale);
             let mut presses: Vec<_> = press.map(|p| (p, false)).into_iter().collect();
             let mut actions = Vec::new();
+            let mut live_osk = false;
             let mut out = self.ctx.run_ui(raw, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
+                    ui.ctx(), self.bp.settings.accessibility_cfg.ui_text_scale_pct);
                 let mut f = Frame {
                     app: &mut self.app, actions: &mut actions, t: ui::Theme::default(),
-                    s: self.scale, view: self.screen, pad: 24.0, now: self.now,
+                    s: self.scale, view, pad: 24.0, now: self.now,
                     x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
                 };
                 if let Some(confirm) = root_confirm {
@@ -572,16 +589,18 @@ mod tests {
                     let input = capture_settings_dropdown(&mut self.bp, ui.ctx(), &mut presses, true, true);
                     self.bp.focus.begin(ui, None, confirm);
                     page(&mut self.bp, ui, &mut f);
-                    draw_settings_dropdown(&mut self.bp, ui, &mut f, self.screen, &input, |_| {});
+                    draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                     self.bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
                 } else if self.bp.settings.keyboard_preview.is_open() {
-                    capture(&mut self.bp, ui.ctx(), &mut presses, true, true);
-                    draw(&mut self.bp, ui, &f, self.screen);
+                    let input = capture_settings_dropdown(&mut self.bp, ui.ctx(), &mut presses, true, true);
+                    draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                 }
-                assert!(osk::painted_keyboard_rect(ui.ctx()).is_none(), "no live OSK output");
+                live_osk = osk::painted_keyboard_rect(ui.ctx()).is_some();
             });
             self.textures.finish(&mut out);
+            assert!(!live_osk, "no live OSK output");
             assert!(actions.is_empty(), "the local sample may not emit an app action");
+            out.shapes
         }
 
         fn settle(&mut self) {
@@ -682,6 +701,271 @@ mod tests {
         store::disable_for_preview().unwrap();
         case();
         println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_keyboard_theme_preview_safe_body_and_back_after_reflow() {
+        use crate::bigpicture::steam_skin::SpPalette;
+        use crate::shell::painted_keyboard_notice_regions;
+
+        private_preview_fixture(|| {
+            // The incoming modal host rectangle begins at y=0, unlike
+            // Frame.view. This must exercise the real Preview early branch.
+            let surfaces = [
+                (1.0, vec2(1920.0, 1080.0), 80.0, 52.0, 100),
+                (1.42, vec2(1920.0 / 1.42, 1080.0 / 1.42), 62.0, 54.0, 150),
+                (1.5, vec2(800.0, 500.0), 78.0, 50.0, 150),
+                (2.0, vec2(640.0, 360.0), 62.0, 52.0, 150),
+                (1.5, vec2(360.0, 640.0), 66.0, 50.0, 150),
+            ];
+            for (lang, (scale, size, header, footer, text_scale)) in i18n::Lang::ALL.into_iter().zip(surfaces) {
+                i18n::set_language(lang);
+                let mut h = PreviewHarness::new(OskInputLanguage::ZhCnPinyin, 1.0);
+                h.scale = scale;
+                h.bp.settings.accessibility_cfg.ui_text_scale_pct = text_scale;
+                h.screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let drawer = Rect::from_min_max(h.screen.min, pos2(size.x, size.y-footer));
+                let safe = Rect::from_min_max(pos2(0.0, header), drawer.max);
+                assert!(drawer.height() * 0.06 < header, "old card actually encroaches");
+
+                h.frame_on_surface(vec![], None, None, safe, drawer);
+                let shapes = h.frame_on_surface(vec![], None, None, safe, drawer);
+                let card = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6
+                        && r.rect.width() > drawer.width() * 0.90 => Some(r.rect),
+                    _ => None,
+                }).expect("real modal card");
+                assert!(safe.contains_rect(card), "card {card:?} entered real chrome outside {safe:?}");
+                let title = t!("Keyboard theme");
+                let sample = t!("Preview");
+                let back = t!("Back");
+                for text in [title, sample, back] {
+                    assert!(shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text().starts_with(text) =>
+                            safe.contains_rect(shape.clip_rect) && card.contains_rect(shape.clip_rect),
+                        _ => false,
+                    }), "real text/hit clip for {text} must stay in the body");
+                }
+                let painted = h.paint();
+                assert!(safe.contains_rect(painted.panel_rect()) && !painted.hits.is_empty());
+                assert!(painted.hits.iter().all(|hit| card.contains_rect(hit.rect)));
+                let [keys, back_notice, sample_notice, dropdown] = painted_keyboard_notice_regions(&h.ctx);
+                let (keys, back_notice, sample_notice) = (keys.unwrap(), back_notice.unwrap(), sample_notice.unwrap());
+                assert!(dropdown.is_none());
+                assert!([keys, back_notice, sample_notice].into_iter().all(|r| card.contains_rect(r)));
+                assert!(!keys.intersects(back_notice));
+
+                // Real composer/candidate and Emoji paint on a header-safe
+                // surface, rather than a second renderer/slim fake keyboard.
+                if text_scale == 100 {
+                    use osk::ThemePreviewOp;
+                    for op in [ThemePreviewOp::Char('n'), ThemePreviewOp::Char('i')] {
+                        let key = h.hit(op).rect.center();
+                        for pressed in [true, false] {
+                            h.frame_on_surface(PreviewHarness::touch(key, pressed), None, None, safe, drawer);
+                        }
+                        h.frame_on_surface(vec![], None, None, safe, drawer);
+                    }
+                    let candidate = h.paint().hits.iter().find(|hit|
+                        matches!(hit.operation(), ThemePreviewOp::Pick(_))).expect("actual Pinyin candidate");
+                    assert!(card.contains_rect(candidate.rect));
+                    let key = candidate.rect.center();
+                    for pressed in [true, false] {
+                        h.frame_on_surface(PreviewHarness::touch(key, pressed), None, None, safe, drawer);
+                    }
+                    h.frame_on_surface(vec![], None, None, safe, drawer);
+                    assert!(!h.sample().is_empty());
+                    let emoji = h.hit(ThemePreviewOp::OpenEmoji).rect.center();
+                    for pressed in [true, false] {
+                        h.frame_on_surface(PreviewHarness::touch(emoji, pressed), None, None, safe, drawer);
+                    }
+                    h.frame_on_surface(vec![], None, None, safe, drawer);
+                    assert!(h.paint().emoji_page.is_some());
+                    assert!(h.paint().hits.iter().any(|hit|
+                        matches!(hit.operation(), ThemePreviewOp::EmojiText(_)) && card.contains_rect(hit.rect)));
+                    h.frame_on_surface(vec![], Some(Press::B), None, safe, drawer);
+                    h.frame_on_surface(vec![], None, None, safe, drawer);
+                    assert!(h.paint().emoji_page.is_none());
+                }
+
+                // Reflow the host body and actual DPR with an existing
+                // contact held; the old release may not dismiss the Preview.
+                h.frame_on_surface(PreviewHarness::touch(back_notice.center(), true), None, None, safe, drawer);
+                h.scale += 0.125;
+                let reshaped = Rect::from_min_max(safe.min + vec2(0.0, 17.0), safe.max);
+                h.frame_on_surface(PreviewHarness::touch(back_notice.center(), false), None, None, reshaped, drawer);
+                assert!(h.bp.settings.keyboard_preview.is_open(), "old Back contact was retired");
+                h.frame_on_surface(vec![], None, None, reshaped, drawer);
+                let before = h.bp.settings.osk_prefs.clone();
+                let scroll = h.bp.settings.keyboard_preview.visit.as_ref().unwrap().scroll;
+                h.frame_on_surface(vec![], Some(Press::B), None, reshaped, drawer);
+                assert!(!h.bp.settings.keyboard_preview.is_open());
+                assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
+                assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), scroll);
+                assert_eq!(h.bp.settings.osk_prefs, before);
+                assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+
+                if text_scale == 100 {
+                    // Reopen through the real row from a nonzero list offset,
+                    // then prove Escape restores the exact saved offset.
+                    h.scale = scale;
+                    h.frame_on_surface(vec![], None, Some(false), safe, drawer);
+                    let scroller = h.bp.scroller("rows");
+                    (scroller.pos, scroller.target) = (21.0, 21.0);
+                    h.bp.focus.current = Some(osk_position_dropdown::theme_preview_focus_id());
+                    for _ in 0..4 {
+                        h.frame_on_surface(vec![], None, Some(true), safe, drawer);
+                        if h.bp.settings.keyboard_preview.is_open() { break; }
+                        h.frame_on_surface(vec![], None, Some(false), safe, drawer);
+                    }
+                    let origin = h.bp.settings.keyboard_preview.visit.as_ref().expect("reopen from scrolled Keyboard").scroll;
+                    assert!(origin.0 > 0.0);
+                    h.frame_on_surface(vec![], None, None, safe, drawer);
+                    h.frame_on_surface(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                        pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                    }], None, None, safe, drawer);
+                    assert!(!h.bp.settings.keyboard_preview.is_open());
+                    assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
+                    assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), origin);
+                }
+            }
+
+            let mut h = PreviewHarness::new(OskInputLanguage::EnUsQwerty, 1.0);
+            let screen = h.screen;
+            let empty = Rect::from_min_max(screen.max, screen.max);
+            h.frame_on_surface(vec![], None, None, empty, screen);
+            assert!(!h.bp.settings.keyboard_preview.is_open(), "empty safe body must return, not trap Back");
+            assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
+            assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
+        });
+    }
+
+    /// Actual root row rendering, capture, and final paint gates. The only
+    /// substituted parts are the wake observer and the two preference writers.
+    fn position_frame(h: &mut PreviewHarness, wake: u64, press: Option<Press>, events: Vec<egui::Event>)
+        -> (Vec<egui::epaint::ClippedShape>, usize)
+    {
+        use crate::bigpicture::osk_prefs::{OskPositionMode, OskPositionSurface};
+        h.now += 0.16;
+        let mut raw = egui::RawInput { screen_rect: Some(h.screen), focused: true, events, time: Some(h.now),
+            ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(h.scale);
+        let mut actions = Vec::new();
+        let mut writes = 0;
+        let mut out = osk_position_dropdown::with_position_wake_epoch(wake, || h.ctx.run_ui(raw, |ui| {
+            let mut presses: Vec<_> = press.map(|p| (p,false)).into_iter().collect();
+            let input = capture_settings_dropdown(&mut h.bp, ui.ctx(), &mut presses, true, true);
+            h.bp.settings.hw_probe = Some((std::time::Instant::now(), HardwareProbeSnapshot::default()));
+            if input.blocks_background {
+                h.bp.focus.pause_frame();
+            } else {
+                let dir = presses.iter().find_map(|&(p,_)| if let Press::Move(d) = p { Some(d) } else { None });
+                h.bp.focus.begin(ui, dir, presses.iter().any(|&(p,_)| p == Press::A));
+            }
+            let mut f = Frame { app: &mut h.app, actions: &mut actions, t: ui::Theme::default(),
+                s: h.scale, view: h.screen, pad: 24.0, now: h.now,
+                x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+            page(&mut h.bp, ui, &mut f);
+            if h.bp.settings.listed_dropdown.is_open() {
+                if let Some((_real_writer, index)) = resolve_listed_dropdown_choice(
+                    &mut h.bp, ui, h.screen, h.scale, &input, None)
+                    && let Some(&mode) = OskPositionMode::ALL.get(index)
+                    && h.bp.settings.osk_prefs.set_position_for(OskPositionSurface::GameOverlay, mode)
+                {
+                    writes += 1;
+                    notifications::publish_osk_prefs(ui.ctx(), &h.bp.settings.osk_prefs);
+                }
+            } else {
+                resolve_osk_position_dropdown(&mut h.bp, ui, h.screen, h.scale, &input, |_| writes += 1);
+            }
+            h.bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+        }));
+        h.textures.finish(&mut out);
+        assert!(actions.is_empty());
+        (out.shapes, writes)
+    }
+
+    #[test]
+    fn w53_keyboard_position_wake_retires_desktop_and_overlay_review() {
+        use crate::bigpicture::osk_prefs::{OskPositionMode as Mode, OskPositionSurface};
+
+        private_preview_fixture(|| {
+            for (lang, scale) in i18n::Lang::ALL.into_iter().zip([1.0, 1.42, 1.5, 1.0, 1.5]) {
+                i18n::set_language(lang);
+                let mut h = PreviewHarness::keyboard_root(OskInputLanguage::EnUsQwerty, scale);
+                h.bp.settings.accessibility_cfg.ui_text_scale_pct = if scale > 1.0 { 150 } else { 100 };
+                for surface in [OskPositionSurface::Desktop, OskPositionSurface::GameOverlay] {
+                    h.bp.settings.osk_prefs.position = Mode::DockBottom;
+                    h.bp.settings.osk_prefs.overlay_position = Some(Mode::DockBottom);
+                    notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                    let before = h.bp.settings.osk_prefs.clone();
+                    let key = if surface == OskPositionSurface::Desktop {
+                        osk_position_dropdown::ROW_KEY
+                    } else { osk_position_dropdown::OVERLAY_ROW_KEY };
+                    let row = Id::unique(("bp-set-row", KEYBOARD, key));
+                    let open = |h: &mut PreviewHarness, wake| {
+                        h.bp.focus.current = Some(row);
+                        for _ in 0..8 {
+                            if settings_dropdown_open(&h.bp) { break; }
+                            assert_eq!(position_frame(h, wake, Some(Press::A), vec![]).1, 0);
+                            position_frame(h, wake, None, vec![]);
+                        }
+                        assert!(settings_dropdown_open(&h.bp), "actual {key} opened");
+                    };
+                    for _ in 0..2 { position_frame(&mut h, 20, None, vec![]); }
+                    open(&mut h, 20);
+                    position_frame(&mut h, 20, None, vec![]);
+                    let (shapes, writes) = position_frame(&mut h, 20, Some(Press::Move(Dir::Down)), vec![]);
+                    assert_eq!(writes, 0);
+                    let top = shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == Mode::DockTop.display_name(lang) =>
+                            Some(t.visual_bounding_rect().center()),
+                        _ => None,
+                    }).expect("actual alternate painted option");
+                    assert_eq!(position_frame(&mut h, 20, None, PreviewHarness::touch(top, true)).1, 0);
+
+                    // Same root, paint, prefs and viewport; only the observer
+                    // generation changed. Release and the waking A cannot save.
+                    assert_eq!(position_frame(&mut h, 21, Some(Press::A), PreviewHarness::touch(top, false)).1, 0);
+                    assert!(!settings_dropdown_open(&h.bp));
+                    assert_eq!(h.bp.settings.last_focus, Some(row));
+                    assert_eq!(h.bp.settings.osk_prefs, before);
+                    position_frame(&mut h, 21, None, vec![]);
+
+                    // Fresh interactions can open, escape, and open again.
+                    open(&mut h, 21);
+                    assert_eq!(position_frame(&mut h, 21, Some(Press::B), vec![]).1, 0);
+                    assert!(!settings_dropdown_open(&h.bp));
+                    assert_eq!(h.bp.settings.last_focus, Some(row));
+                    let (shapes, _) = position_frame(&mut h, 21, None, vec![]);
+                    // Capture the real painted current selector and hold
+                    // the root contact across a second wake before opening.
+                    let root = h.ctx.read_response(row).expect("active resumed position row").rect;
+                    let selector = shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == Mode::DockBottom.display_name(lang) => {
+                            let center = t.visual_bounding_rect().center();
+                            (root.contains(center) && shape.clip_rect.contains(center)).then_some(center)
+                        }
+                        _ => None,
+                    }).expect("actual current-position control");
+                    assert_eq!(position_frame(&mut h, 21, None, PreviewHarness::touch(selector, true)).1, 0);
+                    assert_eq!(position_frame(&mut h, 22, None, PreviewHarness::touch(selector, false)).1, 0);
+                    assert!(!settings_dropdown_open(&h.bp), "stale root gesture must not reopen");
+                    assert_eq!(h.bp.settings.osk_prefs, before);
+                    position_frame(&mut h, 22, None, vec![]);
+                    open(&mut h, 22);
+                    position_frame(&mut h, 22, Some(Press::Move(Dir::Down)), vec![]);
+                    position_frame(&mut h, 22, None, vec![]);
+                    assert_eq!(position_frame(&mut h, 22, Some(Press::A), vec![]).1, 1);
+                    assert_eq!(h.bp.settings.osk_prefs.position_for(surface), Mode::DockTop);
+                    let other = if surface == OskPositionSurface::Desktop {
+                        OskPositionSurface::GameOverlay
+                    } else { OskPositionSurface::Desktop };
+                    assert_eq!(h.bp.settings.osk_prefs.position_for(other), Mode::DockBottom);
+                    assert!(!settings_dropdown_open(&h.bp));
+                }
+            }
+        });
     }
 
     #[test]

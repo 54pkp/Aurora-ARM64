@@ -947,11 +947,21 @@ pub(super) fn restore_osk_position_row_focus(bp: &mut BigPicture) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn try_open_osk_position_row(
     bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
 ) -> bool {
+    let visit = osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx);
+    open_painted_osk_position_row(bp, ctx, key, visible, activated, visit)
+}
+
+fn open_painted_osk_position_row(
+    bp: &mut BigPicture, ctx: &egui::Context, key: &str, visible: bool, activated: bool,
+    visit: osk_position_dropdown::PositionPrefsVisit,
+) -> bool {
     if key != osk_position_dropdown::ROW_KEY || !visible || !activated
         || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+        || visit != osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx)
     {
         return false;
     }
@@ -961,7 +971,7 @@ pub(super) fn try_open_osk_position_row(
     }
     osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx).publish(ctx);
     let live = bp.settings.osk_prefs.position;
-    if !bp.settings.osk_position_dropdown.open(ctx, true, live) {
+    if !bp.settings.osk_position_dropdown.open_position(ctx, live, visit) {
         return false;
     }
     restore_osk_position_row_focus(bp);
@@ -1390,6 +1400,7 @@ pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
 #[derive(Default)]
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
+    position_visit: Option<osk_position_dropdown::PositionPrefsVisit>,
     keyboard_layout: Option<keyboard_layout_picker::LayoutDraft>,
     wishlist_categories: Option<wishlist_category_picker::Picker>,
     pub(super) fresh: Option<(u64, StepAct)>,
@@ -1638,6 +1649,7 @@ impl ListedDropdown {
         } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
+        self.position_visit = None;
         self.reader_language_owner = None;
         self.reader_language_paint = None;
         self.night_draft_hour = None;
@@ -2143,6 +2155,15 @@ pub(super) fn route_listed_setting_row(
     bp: &mut BigPicture, ctx: &egui::Context, id: Id, title: &str, value: &str,
     visible: bool, activated: bool, step: StepAct,
 ) {
+    route_listed_setting_row_with_position(bp, ctx, id, title, value, visible, activated, step, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_listed_setting_row_with_position(
+    bp: &mut BigPicture, ctx: &egui::Context, id: Id, title: &str, value: &str,
+    visible: bool, activated: bool, step: StepAct,
+    position_visit: Option<osk_position_dropdown::PositionPrefsVisit>,
+) {
     let section = bp.settings.section;
     if !download_region_route_ready(&mut bp.settings.listed_dropdown,ctx,section,id,step.menu.as_ref()) {
         return;
@@ -2152,6 +2173,12 @@ pub(super) fn route_listed_setting_row(
     }
     let open = activated && !settings_dropdown_open(bp)
         && !settings_dropdown_closed_this_frame(bp, ctx) && crate::bigpicture::handoff::focused(ctx);
+    let overlay = is_osk_overlay_position(section, id);
+    if open && overlay && (position_visit != Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx))
+        || ctx.viewport_id() != egui::ViewportId::ROOT)
+    {
+        return;
+    }
     if !open && !bp.settings.listed_dropdown.is_open() {
         return;
     }
@@ -2164,6 +2191,7 @@ pub(super) fn route_listed_setting_row(
     };
     bp.settings.listed_dropdown.route_row(ctx, origin, step, open);
     if open {
+        if overlay { bp.settings.listed_dropdown.position_visit = position_visit; }
         restore_listed_choice(bp, section, id);
     }
 }
@@ -4137,6 +4165,41 @@ pub(in crate::bigpicture) struct SettingsDropdownFrame {
     pub(super) raw_move: bool,
 }
 
+fn is_osk_overlay_position(section: usize, row: Id) -> bool {
+    section == KEYBOARD && row == Id::unique(("bp-set-row", KEYBOARD, osk_position_dropdown::OVERLAY_ROW_KEY))
+}
+
+/// Retire ownership before the waking frame's A/Enter/touch can reach the
+/// obsolete sheet or the restored root row. Only restore a still-live opener
+/// in the same root; a page/viewport replacement never receives old focus.
+fn retire_stale_osk_position(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
+    let desktop = bp.settings.osk_position_dropdown.is_open();
+    let overlay = bp.settings.listed_dropdown.opened.as_ref()
+        .filter(|(origin, _)| is_osk_overlay_position(origin.section, origin.row))
+        .map(|(origin, _)| origin.row);
+    let (prior, row, root_live) = if desktop {
+        (bp.settings.osk_position_dropdown.position_visit(), osk_position_dropdown::root_focus_id(),
+            osk_position_dropdown_root(bp))
+    } else if let Some(row) = overlay {
+        (bp.settings.listed_dropdown.position_visit, row, listed_dropdown_root(bp) && bp.settings.section == KEYBOARD)
+    } else {
+        return false;
+    };
+    let current = osk_position_dropdown::PositionPrefsVisit::for_root(bp, ctx);
+    if root_live && prior == Some(current) { return false; }
+    if desktop {
+        bp.settings.osk_position_dropdown.cancel(ctx);
+    } else {
+        bp.settings.listed_dropdown.close(ctx);
+    }
+    if root_live && prior.is_some_and(|visit| visit.same_root(current))
+        && (bp.focus.exists(row) || bp.settings.root_row_ids.contains(&row))
+    {
+        restore_listed_choice(bp, KEYBOARD, row);
+    }
+    true
+}
+
 pub(in crate::bigpicture) fn capture_settings_dropdown(
     bp: &mut BigPicture,
     ctx: &egui::Context,
@@ -4184,6 +4247,10 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
         bp.settings.listed_dropdown=ListedDropdown::default();
         bp.settings.listed_dropdown.mode_preview=preview;
         return SettingsDropdownFrame::default();
+    }
+    if retire_stale_osk_position(bp, ctx) {
+        presses.clear();
+        return SettingsDropdownFrame { blocks_background: true, ..Default::default() };
     }
     if bp.settings.listed_dropdown.wishlist_categories.is_some() {
         let frame = wishlist_category_picker::capture(bp, ctx, presses, focused);
@@ -4273,9 +4340,12 @@ pub(super) fn resolve_osk_position_dropdown(
     bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame,
     save: impl FnOnce(&OskPreferences),
 ) {
-    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open() {
+    if !osk_position_dropdown_root(bp) || !bp.settings.osk_position_dropdown.is_open()
+        || retire_stale_osk_position(bp, ui.ctx())
+    {
         return;
     }
+    let position_visit = bp.settings.osk_position_dropdown.position_visit();
     osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ui.ctx()).publish(ui.ctx());
     let live = bp.settings.osk_prefs.position;
     match bp.settings.osk_position_dropdown.draw_with_batch(ui, screen, scale, live, i18n::language(), input.dir, input.confirm, input.raw_move) {
@@ -4284,6 +4354,7 @@ pub(super) fn resolve_osk_position_dropdown(
             let current = bp.settings.osk_prefs.position;
             if osk_position_dropdown_root(bp) && !ui.ctx().will_discard()
                 && ui.ctx().current_pass_index() == 0 && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+                && position_visit == Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ui.ctx()))
                 && let Some(target) = choice.target_for(current)
             {
                 set_osk_position(&mut bp.settings, ui.ctx(), target, save);
@@ -4330,6 +4401,7 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
+    if retire_stale_osk_position(bp, ui.ctx()) { return true; }
     if bp.settings.keyboard_preview.is_open() {
         if keyboard_preview::current_valid(bp, f, ui) { draw_cancel_footer(bp); }
         keyboard_preview::draw(bp, ui, f, screen);
@@ -4359,11 +4431,8 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         } else { None };
         let sheet_screen = settings_picker_body(screen, f.view);
         bp.remember_reader_language_opening(ui.ctx(), f.app);
-        if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, sheet_screen, f.s, input, reference) {
-            restore_listed_choice(bp, section, row);
-            if let Some((step, index)) = pick {
-                (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
-            }
+        if let Some((step, index)) = resolve_listed_dropdown_choice(bp, ui, sheet_screen, f.s, input, reference) {
+            (step.run)(bp, f, ui.ctx(), ChoiceChange::Pick(index));
         }
         return true;
     }
@@ -4380,6 +4449,26 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         f.actions.push(osk_theme_save_warning(error));
         true // The picker still owned this frame on failure.
     })
+}
+
+/// Separate the final admitted action from its external writer. The actual
+/// paint, ownership and wake checks run before production or test dispatch.
+pub(super) fn resolve_listed_dropdown_choice(
+    bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32,
+    input: &SettingsDropdownFrame, reference: Option<f32>,
+) -> Option<(StepAct, usize)> {
+    if retire_stale_osk_position(bp, ui.ctx()) { return None; }
+    let position_visit = bp.settings.listed_dropdown.position_visit;
+    if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, screen, scale, input, reference) {
+        restore_listed_choice(bp, section, row);
+        let position_live = !is_osk_overlay_position(section, row)
+            || position_visit == Some(osk_position_dropdown::PositionPrefsVisit::for_root(bp, ui.ctx()));
+        pick.filter(|_| position_live)
+    } else {
+        // The real resume observer may advance during painting.
+        retire_stale_osk_position(bp, ui.ctx());
+        None
+    }
 }
 
 /// Share the actual full-screen presentation gate with the isolated test
@@ -6693,6 +6782,9 @@ pub(super) fn draw_choice(
         } else {
             settings_dropdown_box(layout.theme_controls(shown), layout.paint_scale, cols)
         };
+        let overlay_position_row = listed_row && is_osk_overlay_position(section, id);
+        let position_visit = (position_row || overlay_position_row)
+            .then(|| osk_position_dropdown::PositionPrefsVisit::for_root(bp, child.ctx()));
         if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
             face.paint(q, selector, clip, hit.focused);
         } else if blocked_download_region {
@@ -6751,6 +6843,13 @@ pub(super) fn draw_choice(
             Activation::None
         } else if download_region {
             download_region_activation(body_input,child,id,&hit,r,selector,bp.page_focus_epoch,step.menu.as_ref())
+        } else if let Some(visit) = position_visit {
+            let clip = row_clip.intersect(child.clip_rect()).intersect(q.clip_rect()).intersect(body_input.clip);
+            let scope = visit.pointer_id(id, child.ctx(), selector, clip, &value);
+            let edge = body_input.activate_scoped(child, id, &hit, r, Some(selector), clip, Some(scope));
+            if selector.is_finite() && selector.is_positive() && clip.contains_rect(selector)
+                && !child.ctx().will_discard() && child.ctx().current_pass_index() == 0
+            { edge } else { Activation::None }
         } else if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
             let font_size = face.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
             let scope = reader_language_pointer_scope(bp.page_focus_epoch, &value, selector, clip,
@@ -6773,11 +6872,11 @@ pub(super) fn draw_choice(
         } else if listed_row {
             // Keep refreshing the already-open picker on its existing
             // origin; the new geometry gate controls opening only.
-            route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, activated, step);
+            route_listed_setting_row_with_position(bp, child.ctx(), id, &label, &value, visible, activated, step, position_visit);
         } else if theme_row {
             try_open_osk_theme_row(bp, child.ctx(), &key, visible, activated);
-        } else if position_row {
-            try_open_osk_position_row(bp, child.ctx(), &key, visible, activated);
+        } else if position_row && let Some(visit) = position_visit {
+            open_painted_osk_position_row(bp, child.ctx(), &key, visible, activated, visit);
         }
         if !was_open && settings_dropdown_open(bp) {
             body_input.confirm(child.ctx(), activation);

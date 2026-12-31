@@ -46,6 +46,54 @@ impl KeyboardPrefsVisit {
     }
 }
 
+pub(super) const OVERLAY_ROW_KEY: &str = "osk-position-overlay";
+
+/// Native Desktop and Overlay position choices share this narrow wake fence.
+/// Other keyboard preferences keep their existing visit and write semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PositionPrefsVisit {
+    root: KeyboardPrefsVisit,
+    wake: u64,
+}
+
+impl PositionPrefsVisit {
+    pub(super) fn for_root(bp: &crate::bigpicture::BigPicture, ctx: &egui::Context) -> Self {
+        Self { root: KeyboardPrefsVisit::for_root(bp, ctx), wake: position_wake_epoch() }
+    }
+
+    pub(super) fn same_root(self, other: Self) -> bool {
+        self.root == other.root
+    }
+
+    pub(super) fn pointer_id(self, id: Id, ctx: &egui::Context, selector: Rect, clip: Rect, value: &str) -> Id {
+        let bits = |r: Rect| [r.min.x, r.min.y, r.max.x, r.max.y].map(f32::to_bits);
+        id.with((self, ctx.pixels_per_point().to_bits(), bits(selector), bits(clip), value))
+    }
+}
+
+fn position_wake_epoch() -> u64 {
+    #[cfg(test)]
+    if let Some(epoch) = TEST_POSITION_WAKE.with(|slot| slot.get()) {
+        return epoch;
+    }
+    super::current_wake_epoch()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POSITION_WAKE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_position_wake_epoch<R>(epoch: u64, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_POSITION_WAKE.with(|slot| slot.set(self.0)); }
+    }
+    let _restore = Restore(TEST_POSITION_WAKE.with(|slot| slot.replace(Some(epoch))));
+    run()
+}
+
 pub(super) fn theme_preview_focus_id() -> Id {
     Id::unique(("bp-set-row", KEYBOARD, THEME_PREVIEW_ROW_KEY))
 }
@@ -143,6 +191,7 @@ struct OpenState<T> {
     value: T,
     frame: u64,
     visit: Option<KeyboardPrefsVisit>,
+    position_wake: u64,
 }
 
 #[derive(Default)]
@@ -165,6 +214,13 @@ impl<T: PickerValue> KeyboardDropdown<T> {
     /// eligible is true only for the real Steam Keyboard settings root,
     /// without a higher-priority overlay. The opening gesture never selects.
     pub(super) fn open(&mut self, ctx: &egui::Context, eligible: bool, live: T) -> bool {
+        let visit = if T::CHECK_KEYBOARD_VISIT { KeyboardPrefsVisit::read(ctx) } else { None };
+        self.open_scoped(ctx, eligible, live, visit, position_wake_epoch())
+    }
+
+    fn open_scoped(&mut self, ctx: &egui::Context, eligible: bool, live: T,
+        visit: Option<KeyboardPrefsVisit>, position_wake: u64,
+    ) -> bool {
         let frame = ctx.cumulative_frame_nr();
         if !eligible || self.is_open() || self.closed_in_frame == Some(frame) {
             return false;
@@ -172,8 +228,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         self.focus = Focus::default();
         self.geometry = Default::default();
         self.opening_context = Some(ctx.clone());
-        let visit = if T::CHECK_KEYBOARD_VISIT { KeyboardPrefsVisit::read(ctx) } else { None };
-        self.opened = Some(OpenState { value: live, frame, visit });
+        self.opened = Some(OpenState { value: live, frame, visit, position_wake });
         ctx.request_repaint();
         true
     }
@@ -247,6 +302,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         let ctx = ui.ctx();
         if (T::CHECK_LEAF_FOCUS && !super::super::handoff::focused(ctx))
             || (T::CHECK_KEYBOARD_VISIT && opened.visit != KeyboardPrefsVisit::read(ctx))
+            || (T::STRICT_POSITION_INPUT && opened.position_wake != position_wake_epoch())
             || ui.input(|input| input.key_pressed(Key::Escape))
             || live != opened.value
         {
@@ -376,6 +432,19 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             set_keyboard_notice_region(ctx, KeyboardNoticeRegion::Dropdown, painted);
         }
         outcome
+    }
+}
+
+impl KeyboardDropdown<OskPositionMode> {
+    pub(super) fn open_position(&mut self, ctx: &egui::Context, live: OskPositionMode,
+        visit: PositionPrefsVisit,
+    ) -> bool {
+        self.open_scoped(ctx, true, live, Some(visit.root), visit.wake)
+    }
+
+    pub(super) fn position_visit(&self) -> Option<PositionPrefsVisit> {
+        let opened = self.opened?;
+        Some(PositionPrefsVisit { root: opened.visit?, wake: opened.position_wake })
     }
 }
 
