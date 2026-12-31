@@ -2811,29 +2811,31 @@ pub(in crate::bigpicture) struct SettingsAudioRequest {
     pub(in crate::bigpicture) edit: SettingsAudioEdit,
 }
 
-// One output write owns one continuous observation interval. A later
-// matching sample cannot revive a receipt after contrary target or mute evidence.
+// One device write owns one continuous observation interval. A matching sample
+// cannot revive a receipt after contrary route, target or output mute evidence.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
-pub(in crate::bigpicture) struct SettingsOutputReceiptFence {
+pub(in crate::bigpicture) struct SettingsDeviceReceiptFence {
     revoked: bool,
     selected: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl SettingsOutputReceiptFence {
+impl SettingsDeviceReceiptFence {
     pub(in crate::bigpicture) fn observe(
         &mut self, request: &SettingsAudioRequest,
-        before: &SettingsAudioSnapshot, after: &SettingsAudioSnapshot,
+        before: &SettingsAudioSnapshot, after: &SettingsAudioSnapshot, routes_continuous: bool,
     ) -> bool {
+        if !routes_continuous { self.revoked = true; }
         if self.revoked { return false; }
-        if request.target.kind != SettingsAudioKind::Output { return true; }
         use SettingsAudioEdit::*;
-        let compatible = match &request.edit {
-            Gain { muted, .. } => after.matching(&request.target).is_some_and(|row|
+        let compatible = match (request.target.kind, &request.edit) {
+            (SettingsAudioKind::Input, Gain { .. } | Mute { .. }) =>
+                after.matching(&request.target).is_some() && after.matches_level_target(&request.target),
+            (SettingsAudioKind::Output, Gain { muted, .. }) => after.matching(&request.target).is_some_and(|row|
                 after.matches_level_target(&request.target) && row.volume.is_some()
                     && row.mute == Some(*muted)),
-            Route { previous } | Pin { previous, .. } => {
+            (SettingsAudioKind::Output, Route { previous } | Pin { previous, .. }) => {
                 let same_mute = before.matching(&request.target).and_then(|row| row.mute)
                     .is_some_and(|mute| after.matching(&request.target)
                         .is_some_and(|row| row.mute == Some(mute)));
@@ -3126,10 +3128,10 @@ mod w13_settings_audio_receipts {
         let mut unmuted = applied.clone();
         unmuted.nodes[0].mute = Some(false);
         for incompatible in [speaker.clone(), absent, replaced, unmuted] {
-            let mut fence = SettingsOutputReceiptFence::default();
-            assert!(fence.observe(&request, &origin, &origin));
-            assert!(!fence.observe(&request, &origin, &incompatible));
-            assert!(!fence.observe(&request, &origin, &applied));
+            let mut fence = SettingsDeviceReceiptFence::default();
+            assert!(fence.observe(&request, &origin, &origin, true));
+            assert!(!fence.observe(&request, &origin, &incompatible, true));
+            assert!(!fence.observe(&request, &origin, &applied, true));
         }
         let retry = SettingsAudioRequest {
             target: speaker.nodes[1].target.clone(),
@@ -3138,9 +3140,9 @@ mod w13_settings_audio_receipts {
         assert_eq!(retry.command_if_fresh(&speaker).unwrap(), ["set-sink-volume", "42", "40%"]);
         let mut recovered = speaker.clone();
         recovered.nodes[1].volume = Some(40);
-        let mut fresh = SettingsOutputReceiptFence::default();
-        assert!(fresh.observe(&retry, &speaker, &speaker));
-        assert!(fresh.observe(&retry, &speaker, &recovered) && retry.confirmed(&recovered));
+        let mut fresh = SettingsDeviceReceiptFence::default();
+        assert!(fresh.observe(&retry, &speaker, &speaker, true));
+        assert!(fresh.observe(&retry, &speaker, &recovered, true) && retry.confirmed(&recovered));
         assert_eq!(recovered.nodes[1].mute, Some(true));
     }
 
@@ -3155,11 +3157,11 @@ mod w13_settings_audio_receipts {
         let mut speaker = origin.clone();
         speaker.nodes[0].is_default = false;
         speaker.nodes[1].is_default = true;
-        let mut normal = SettingsOutputReceiptFence::default();
-        assert!(normal.observe(&request, &origin, &origin));
-        assert!(normal.observe(&request, &origin, &speaker) && request.confirmed(&speaker));
-        assert!(!normal.observe(&request, &origin, &origin));
-        assert!(!normal.observe(&request, &origin, &speaker));
+        let mut normal = SettingsDeviceReceiptFence::default();
+        assert!(normal.observe(&request, &origin, &origin, true));
+        assert!(normal.observe(&request, &origin, &speaker, true) && request.confirmed(&speaker));
+        assert!(!normal.observe(&request, &origin, &origin, true));
+        assert!(!normal.observe(&request, &origin, &speaker, true));
         let mut missing = origin.clone();
         missing.nodes[0].is_default = false;
         let mut third = origin.clone();
@@ -3172,19 +3174,19 @@ mod w13_settings_audio_receipts {
         let mut changed_mute = speaker.clone();
         changed_mute.nodes[1].mute = Some(false);
         for incompatible in [missing, third, changed_mute] {
-            let mut fence = SettingsOutputReceiptFence::default();
-            assert!(fence.observe(&request, &origin, &origin));
-            assert!(!fence.observe(&request, &origin, &incompatible));
-            assert!(!fence.observe(&request, &origin, &speaker));
+            let mut fence = SettingsDeviceReceiptFence::default();
+            assert!(fence.observe(&request, &origin, &origin, true));
+            assert!(!fence.observe(&request, &origin, &incompatible, true));
+            assert!(!fence.observe(&request, &origin, &speaker, true));
         }
         let retry = SettingsAudioRequest {
             target: origin.nodes[0].target.clone(),
             edit: SettingsAudioEdit::Route { previous: Some(speaker.nodes[1].target.clone()) },
         };
         assert_eq!(retry.command_if_fresh(&speaker).unwrap(), ["set-default-sink", "sink_a"]);
-        let mut fresh = SettingsOutputReceiptFence::default();
-        assert!(fresh.observe(&retry, &speaker, &speaker));
-        assert!(fresh.observe(&retry, &speaker, &origin) && retry.confirmed(&origin));
+        let mut fresh = SettingsDeviceReceiptFence::default();
+        assert!(fresh.observe(&retry, &speaker, &speaker, true));
+        assert!(fresh.observe(&retry, &speaker, &origin, true) && retry.confirmed(&origin));
         assert_eq!(origin.nodes[0].mute, Some(true));
     }
 
