@@ -108,6 +108,34 @@ pub(super) fn paint_trigger_axis(p: &Painter, card: Rect, s: f32, axis: &str, av
     }
 }
 
+/// Keep the familiar whole-percent caption unless rounding hides the span.
+fn effective_trigger_range_label(start: f32, end: f32) -> String {
+    let rounded_start = format!("{:.0}", start * 100.0);
+    let rounded_end = format!("{:.0}", end * 100.0);
+    if rounded_start != rounded_end {
+        return format!("{rounded_start}–{rounded_end}%");
+    }
+
+    // Scale the original readback values in f64, without adding another
+    // f32 rounding step or changing the validated range used by input.
+    let start = f64::from(start) * 100.0;
+    let end = f64::from(end) * 100.0;
+    let span = end - start;
+    if span >= 0.1 {
+        let tenth_start = format!("{start:.1}");
+        let tenth_end = format!("{end:.1}");
+        if tenth_start != tenth_end {
+            return format!("{tenth_start}–{tenth_end}%");
+        }
+    }
+    if span >= 0.01 {
+        return format!("{start:.2}–{end:.2}%");
+    }
+
+    // Do not invent distinct decimal endpoints for sub-display spans.
+    format!("≈{start:.2}% · Δ<0.01%")
+}
+
 /// Each choice is a complete immutable scoped CAS proposal. Two physical
 /// triggers cannot silently compete for one virtual analog axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +237,7 @@ impl TriggerField {
         if !self.range_field(){return value;}
         let i=usize::from(self.right());
         match proof.ranges[i].and_then(|r|r.effective(t.triggers()[i])){
-            Some((a,b))=>format!("{value} · {:.0}–{:.0}%",a*100.0,b*100.0),
+            Some((a,b))=>format!("{value} · {}", effective_trigger_range_label(a, b)),
             None=>format!("{value} · {}",t!("Unavailable")),
         }
     }
@@ -337,6 +365,95 @@ mod tests {
         commit_controller_config_at, native_card, cfg_paint::ConfiguratorNavTab, Picker, View, Visit,
         ConfigReview, ReviewKind, BindingChoice, ReviewOrigin};
     use client::pads::NativeCommand;
+
+    #[test]
+    fn w53_trigger_saved_effective_preserves_narrow_physical_spans_on_both_sides() {
+        use client::pads::{NativeTriggerProof, NativeTriggerRange};
+
+        let normal = NativeTriggerRange::from_readback(0.1, 0.9);
+        for right in [false, true] {
+            let side = usize::from(right);
+            let field = TriggerField::Start(right);
+            let mut saved = ScopedAxisTuning::default();
+            saved.trigger_mut(right).start_pct = Some(50);
+            let mut proof = NativeTriggerProof { caps: [true; 2], ranges: [normal; 2] };
+            proof.ranges[side] = NativeTriggerRange::from_readback(0.1, 0.504);
+            assert_eq!(field.saved_effective(saved, proof), "50% · 50.0–50.4%");
+            assert_eq!(
+                TriggerField::Start(!right).saved_effective(saved, proof),
+                format!("{} · 10–90%", t!("Inherit"))
+            );
+
+            let rows = field.checked_choices(saved, proof);
+            let proposed = rows.iter().find(|(_, next)| field.pct(*next) == Some(49))
+                .expect("49% remains a valid one-point edit").1;
+            assert_eq!(field.saved_effective(proposed, proof), "49% · 49–50%");
+            assert_eq!(proposed.triggers()[1 - side], saved.triggers()[1 - side]);
+            assert_eq!(field.pct(saved), Some(50));
+
+            proof.ranges[side] = NativeTriggerRange::from_readback(0.1, 0.5004);
+            assert_eq!(field.saved_effective(saved, proof), "50% · 50.00–50.04%");
+            proof.ranges[side] = NativeTriggerRange::from_readback(
+                0.1, f32::from_bits(0.5_f32.to_bits() + 1),
+            );
+            assert_eq!(field.saved_effective(saved, proof), "50% · ≈50.00% · Δ<0.01%");
+
+            proof.ranges[side] = NativeTriggerRange::from_readback(0.1, 0.5);
+            assert_eq!(field.saved_effective(saved, proof), format!("50% · {}", t!("Unavailable")));
+            proof.ranges[side] = None;
+            assert_eq!(field.saved_effective(saved, proof), format!("50% · {}", t!("Unavailable")));
+        }
+    }
+
+    #[test]
+    fn w53_trigger_fractional_caption_is_visible_in_native_dropdown() {
+        use client::pads::{NativeTriggerProof, NativeTriggerRange};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let field = TriggerField::Start(true);
+        let mut saved = ScopedAxisTuning::default();
+        saved.right_trigger.start_pct = Some(50);
+        let proof = NativeTriggerProof {
+            caps: [true; 2],
+            ranges: [
+                NativeTriggerRange::from_readback(0.1, 0.9),
+                NativeTriggerRange::from_readback(0.1, 0.504),
+            ],
+        };
+        let value = field.saved_effective(saved, proof);
+        for scale in [1.0, 1.42, 1.5] {
+            for title in ["Analog deadzone start", "模拟死区起点"] {
+                let card = Rect::from_min_size(
+                    egui::pos2(20.0, 20.0),
+                    egui::vec2(520.0, cfg_paint::EDITOR_CARD_H_CSS * scale),
+                );
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))),
+                    ..Default::default()
+                }, |ui| {
+                    cfg_paint::paint_standalone_dropdown_row(
+                        ui.painter(), card, scale, true, title, &value,
+                        cfg_paint::ControlVisualState::Focused,
+                    );
+                });
+                textures.finish(&mut out);
+                assert_eq!(value, "50% · 50.0–50.4%");
+                let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == value.as_str() => {
+                        Some((text, shape.clip_rect))
+                    }
+                    _ => None,
+                }).expect("native dropdown must print the actual range");
+                let control = cfg_paint::BindingRowControlLayout::compute(card, scale)
+                    .standalone_dropdown;
+                assert!(!text.galley.elided, "{title} at {scale}");
+                assert!(control.contains_rect(clip), "{title} at {scale}");
+                assert!(clip.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())),
+                    "{title} at {scale}");
+            }
+        }
+    }
 
     #[test]
     fn w52_analog_sparse_readback_real_config_cas() {
