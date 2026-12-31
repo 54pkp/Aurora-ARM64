@@ -4852,11 +4852,23 @@ fn properties_launch_return_opener(
 }
 
 fn restore_properties_picker_opener(focus: &mut Focus, opener: Id) {
+    restore_properties_parent_input(focus, opener, None);
+}
+
+fn restore_properties_parent_input(focus: &mut Focus, opener: Id, live_updates: Option<&Ui>) {
     focus.redirect_direction(opener);
     focus.take_press();
     focus.last_dir = None;
     focus.set_first_page_entry(false);
-    focus.suppress_drawer_pointer();
+    // Cancel clears the child's geometry. On a quiet live Updates return, keep
+    // Focus::begin's own fences: the real wells drawn below seed egui's next
+    // down, but the child's button edge/confirm never belongs to the parent.
+    let neutral = live_updates.is_some_and(|ui| ui.is_enabled() && ui.is_visible() && ui.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+            && !i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) |
+                egui::Event::PointerGone | egui::Event::Touch { .. } | egui::Event::WindowFocused(false)))
+    }));
+    if !neutral { focus.suppress_drawer_pointer(); }
 }
 
 fn properties_dropdown_key() -> Id {
@@ -7452,6 +7464,106 @@ fn m34q_updates_receipt_scope_expires_without_reappearing() {
 #[cfg(test)]
 fn updates_hit_this_pass(ui: &Ui, row: Id) -> Option<Rect> {
     ui.ctx().viewport(|v| v.this_pass.widgets.get(row).copied()).map(|w| w.interact_rect)
+}
+
+#[test]
+fn m39t_return_registers_both_real_update_wells_before_next_tap() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut focus = Focus::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+    let rows = [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads]
+        .map(|kind| kind.origin(900_038_381));
+    let cancel = Id::unique("m39t-original-child");
+    let pointer = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    }];
+    let mut tick = |child_button: Option<Rect>, restore: Option<Id>, suppressed: bool,
+                    block: Option<&str>, press, events| {
+        let mut hits = [None; 2];
+        let mut registered = [false; 2];
+        let mut actions = [false; 2];
+        let mut child_clicked = false;
+        let mut valid_widgets = true;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, events, ..Default::default()
+        }, |ui| {
+            focus.begin(ui, None, press);
+            let panel = menu::clipped_child(ui, view, view);
+            if let Some(rect) = child_button {
+                child_clicked = focus.item(&panel, cancel, rect, view, Place::Page).activated;
+                if child_clicked { focus.clear_page_geometry(); }
+            } else {
+                if suppressed { focus.suppress_drawer_pointer(); }
+                if let Some(opener) = restore {
+                    restore_properties_parent_input(&mut focus, opener, block.is_none().then_some(&panel));
+                }
+                let form = WideBody { top: view.top(), unit: 1.0 };
+                let (activate, bottom) = wide_update_selector(&panel, &mut focus, rows[0], view,
+                    480.0, form.first(), 840.0, "Automatic updates", None, "On launch",
+                    None, block, form);
+                actions[0] = activate;
+                actions[1] = background_update_selector(&panel, &mut focus, rows[1], view,
+                    480.0, bottom + 28.0 * form.unit, 840.0, "Download other updates?",
+                    "Allow", None, block, form).0;
+            }
+            hits = rows.map(|row| updates_hit_this_pass(&panel, row));
+            registered = rows.map(|row| focus.exists(row));
+            let layer = panel.layer_id();
+            valid_widgets = panel.ctx().viewport(|v| rows.iter().all(|&row|
+                v.this_pass.widgets.get(row).is_none_or(|w| w.id == row && w.layer_id == layer
+                    && w.enabled && w.visible && w.rect == w.interact_rect)));
+        });
+        textures.finish(&mut out);
+        assert!(valid_widgets, "live targets must be enabled, unclipped and on the producing layer");
+        let wells = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if (r.fill == Color32::from_rgb(68, 70, 77)
+                || r.fill == SpPalette::FOCUS_BG) && s.clip_rect.contains_rect(r.rect) => Some(r.rect),
+            _ => None,
+        }).collect::<Vec<_>>();
+        (hits, registered, actions, child_clicked, wells)
+    };
+    for i in 0..2 {
+        let (hits, _, _, _, _) = tick(None, None, false, None, false, vec![]);
+        let at = hits[i].expect("live parent").center();
+        let cancel_rect = Rect::from_center_size(at, vec2(50.0, 30.0));
+        // A child owns the down/up at the same screen location as its opener.
+        tick(Some(cancel_rect), None, false, None, false, vec![]);
+        tick(Some(cancel_rect), None, false, None, false, pointer(at, true));
+        let close = tick(Some(cancel_rect), None, false, None, false, pointer(at, false));
+        assert!(close.3);
+        assert_eq!(close.0, [None, None], "no parent targets on the closing pass");
+        let (returned, registered, actions, _, wells) =
+            tick(None, Some(rows[i]), false, None, true, vec![]);
+        assert_eq!(registered, [true; 2]);
+        assert_eq!(actions, [false; 2], "the return cannot reuse A or the child release");
+        assert!(returned.iter().all(|r| r.is_some_and(|r| r.is_positive() && view.contains_rect(r))),
+            "return must physically register both wells; rows={rows:?}, hits={returned:?}, view={view:?}");
+        assert!(!returned[0].unwrap().intersects(returned[1].unwrap()));
+        assert_eq!(wells.as_slice(), &[returned[0].unwrap(), returned[1].unwrap()],
+            "each current hit equals the actual fully painted selector well");
+        // No intervening empty pass: egui must recognize this very next independent tap.
+        let down = tick(None, None, false, None, false, pointer(at, true));
+        assert_eq!(down.2, [false; 2]);
+        let up = tick(None, None, false, None, false, pointer(at, false));
+        assert_eq!(up.2, [i == 0, i == 1]);
+    }
+    // A moved or still-held pointer is not a quiet handoff. It cannot register
+    // a target under the old contact, activate a row, or reopen on late release.
+    let at = tick(None, None, false, None, false, vec![]).0[0].unwrap().center();
+    for events in [vec![egui::Event::PointerMoved(at)], pointer(at, true),
+        vec![], pointer(at, false)] {
+        let guarded = tick(None, Some(rows[0]), false, None, true, events);
+        assert_eq!((guarded.0, guarded.1, guarded.2), ([None; 2], [true; 2], [false; 2]));
+    }
+    // A different owner that already suppressed input cannot be overridden by the return.
+    let covered = tick(None, Some(rows[0]), true, None, true, vec![]);
+    assert_eq!((covered.0, covered.1, covered.2), ([None; 2], [true; 2], [false; 2]));
+    for reason in ["Busy", "Unavailable"] {
+        let blocked = tick(None, Some(rows[1]), false, Some(reason), true, vec![]);
+        assert_eq!((blocked.0, blocked.1, blocked.2), ([None; 2], [false; 2], [false; 2]));
+    }
 }
 
 #[test]
@@ -13613,7 +13725,11 @@ fn draw_properties_inner(
             }
         });
     if let Some(opener) = returning_opener {
-        restore_properties_picker_opener(&mut bp.focus, opener);
+        let live_update_return = reflow_opener.is_none() && returned_opener == Some(opener)
+            && bp.manage.property_tab == GamePropertiesTab::Updates && update_block.is_none()
+            && [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads]
+                .into_iter().any(|kind| kind.origin(id) == opener);
+        restore_properties_parent_input(&mut bp.focus, opener, live_update_return.then_some(&*ui));
     }
     let perf_scope = properties_owner.filter(|_| {
         // The old local-profile diagnostic is not part of native Odin
