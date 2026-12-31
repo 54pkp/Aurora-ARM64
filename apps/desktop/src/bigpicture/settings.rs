@@ -144,7 +144,7 @@ use system::{SystemGroup, WifiModalState};
 use system::{
     BluetoothProbeSnapshot, BtPairModal, ClockDiagSnapshot, ClockProbeReceipt, SettingsAudioReadback,
     EjectConfirmState, HardwareProbeSnapshot, SettingsClockReadback, current_wake_epoch, insert_gap2_clock,
-    recording_slider_input_delta, start_hardware_probe, network_details_open, enter_network_details,
+    recording_slider_input_delta, network_details_open, enter_network_details,
     close_network_details, apply_network_transition_focus, enter_bluetooth_overview,
     close_bluetooth_overview, apply_bluetooth_transition_focus, show_bluetooth_overview, draw_network_details_page,
 };
