@@ -1190,7 +1190,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if returning_picker && page_active {
         fence_picker_input(bp);
     }
-    let can_act = page_active && !returning_picker && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+    let closing_local = matches!(bp.support_local_detail_back,
+        Some((bound, visit, true)) if bound == scope && visit == bp.page_focus_epoch);
+    let can_act = page_active && !returning_picker && !closing_local
+        && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
     if support_row(
         bp,
         ui,
@@ -1247,13 +1250,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         let route = bp.support_local_detail_back.filter(|(owner, visit, _)| {
             *owner == scope && *visit == bp.page_focus_epoch
         });
-        let current_detail = saved_detail
-            .filter(|saved| route.is_some() && saved.current(panel, active_detail, frame));
-        let back_requested = route.is_some_and(|(_, _, closing)| closing);
-        let returning_local = current_detail.filter(|_| back_requested);
-        let opened = current_detail.is_some() && !back_requested;
+        let observed = saved_detail.and_then(|saved| {
+            saved.observe(panel, active_detail, frame, route.map(|(_, _, closing)| closing))
+        });
+        let current_detail = observed.map(|(saved, _)| saved);
+        let returning_local = observed.filter(|(_, returning)| *returning).map(|(saved, _)| saved);
+        let opened = current_detail.is_some_and(|saved| !saved.returned);
         if !opened {
             bp.support_local_detail_back = None;
+        }
+        if let Some(saved) = current_detail {
+            ui.data_mut(|d| d.insert_temp(detail_id, saved));
+        } else if saved_detail.is_some() {
+            ui.data_mut(|d| d.remove::<detail::OpenPanel>(detail_id));
+            if page_active && bp.focus.current == Some(key("local-details-back")) {
+                detail::restore_local_focus(bp, key("back"));
+            }
         }
         if !opened && let Some(label) = &topic {
             line(&mut y, label);
@@ -1265,24 +1277,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             line(&mut y, t!("Launching…"));
         } else {
 
-            if saved_detail.is_some() && !opened {
-                ui.data_mut(|d| d.remove::<detail::OpenPanel>(detail_id));
-                if returning_local.is_some() {
-                    detail::restore_local_focus(bp, key("local-details"));
-                } else if page_active && bp.focus.current == Some(key("local-details-back")) {
-                    detail::restore_local_focus(bp, key("back"));
-                }
+            if returning_local.is_some() {
+                detail::restore_local_focus(bp, key("local-details"));
             }
-            if let Some(mut saved) = current_detail.filter(|_| opened) {
-                saved.last_seen = frame;
-                if let Some((_, raw)) = failure {
-                    line(&mut y, t!("Launch failed"));
-                    if let Some(advice) = detail::launch_advice(raw) {
-                        line(&mut y, advice);
+            if let Some(saved) = current_detail.filter(|_| opened) {
+                if !saved.current(panel, active_detail, frame) {
+                    line(&mut y, t!("Unavailable"));
+                } else {
+                    if let Some((_, raw)) = failure {
+                        line(&mut y, t!("Launch failed"));
+                        if let Some(advice) = detail::launch_advice(raw) {
+                            line(&mut y, advice);
+                        }
                     }
-                }
-                if let Some(issue) = install_issue {
-                    line(&mut y, issue.advice());
+                    if let Some(issue) = install_issue {
+                        line(&mut y, issue.advice());
+                    }
                 }
                 // Both real B and the painted Close return through the same
                 // parent paint; no browser handoff or other action is armed.
@@ -1296,14 +1306,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 } else {
                     bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, false));
                 }
-                ui.data_mut(|d| d.insert_temp(detail_id, saved));
                 return y - top + 20.0 * s;
             }
             line(&mut y, advice(install, found));
             if !bp.in_game() && install.is_some_and(complete_manifest) && found.is_none() {
                 line(&mut y, t!("Scanning…"));
             }
-            if active_detail && (install_issue.is_some() || failure.is_some()) {
+            if active_detail && (install_issue.is_some() || failure.is_some() || current_detail.is_some()) {
                 let opener = key("local-details");
                 let (pressed, row) =
                     detail::control(bp, ui, f, opener, &mut y, icons::INFO, t!("Details"));
@@ -1314,11 +1323,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                         ui.ctx().request_repaint();
                     }
                 } else if pressed && can_act {
-                    let saved = detail::OpenPanel {
-                        panel,
-                        opener_fraction: support_opener_fraction(row, ui.clip_rect()),
-                        last_seen: frame,
-                    };
+                    let saved = detail::OpenPanel::open(
+                        panel, support_opener_fraction(row, ui.clip_rect()), frame,
+                    );
                     ui.data_mut(|d| d.insert_temp(detail_id, saved));
                     bp.support_local_detail_back = Some((scope, bp.page_focus_epoch, false));
                     bp.focus.take_press();
@@ -2095,6 +2102,61 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn w53_m43c_support_detail_b_retires_result_then_restores_exact_picker_chain() {
+        let scope = (7, Some(42));
+        let mut bp = BigPicture::default();
+        bp.open(Page::Support(7, None), 1.0);
+        let picked = picker_row_id(7, 9, CatalogProof::Cached, 42);
+        bp.focus.current = Some(picked);
+        bp.open(Page::Support(scope.0, scope.1), 2.0);
+        let visit = bp.page_focus_epoch;
+        let panel = detail::Panel { scope, epoch: 9, visit,
+            install: Some(detail::InstallIssue::Incomplete), failure: None };
+        let expired = detail::Panel { install: None, ..panel };
+        let open = detail::OpenPanel::open(panel, Some(0.25), 100);
+        bp.support_local_detail_back = Some((scope, visit, false));
+        let close = support_key(scope, "local-details-back");
+        let opener = support_key(scope, "local-details");
+        bp.focus.current = Some(close);
+
+        // Real Back always marks this same detail for one pop by the page.
+        // A second call in the pending batch still cannot pop the game page.
+        bp.back(3.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Support(scope.0, scope.1));
+        let back = bp.support_local_detail_back.take()
+            .map(|(bound, epoch, closing)| bound == scope && epoch == visit && closing);
+        let (retained, returning) = open.observe(expired, true, 101, back).unwrap();
+        assert!(returning && retained.returned && !retained.current(expired, true, 101));
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 154.0));
+        let aperture = Rect::from_min_size(pos2(0.0, 35.0), vec2(260.0, 55.0));
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut observed = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(aperture);
+            bp.focus.begin(ui, None, true);
+            detail::restore_local_focus(&mut bp, opener);
+            let mut y = -30.0;
+            let hit = steam_support_row(&mut bp, ui, screen, 14.0, 1.5, opener, &mut y,
+                icons::INFO, "Details", "");
+            let positioned = retained.opener_fraction.is_some_and(|fraction| {
+                restore_opener_placement(&mut bp, opener, aperture, 220.0, fraction)
+            });
+            observed = Some((hit.focused, hit.activated, positioned));
+        });
+        textures.finish(&mut out);
+        assert_eq!(observed, Some((true, false, true)));
+        assert!(bp.support_pending.is_none());
+        assert_eq!(bp.focus.current, Some(opener));
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Support(7, None));
+        assert_ne!(bp.page_focus_epoch, visit);
+        assert_eq!(bp.focus.current, Some(picked));
     }
 
     #[test]
