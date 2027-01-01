@@ -108,7 +108,10 @@ pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
 /// stay unchanged while one account replaces another at the same headcount.
 /// This snapshot is local presentation evidence, not an admission credential.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct RoomMembership(Vec<u32>);
+pub(super) struct RoomMembership {
+    ticket: model::voice::VoiceRoomTicket,
+    members: Vec<u32>,
+}
 
 impl RoomMembership {
     pub(super) fn read(state: &State, ticket: model::voice::VoiceRoomTicket) -> Option<Self> {
@@ -119,11 +122,13 @@ impl RoomMembership {
         let mut members: Vec<_> = room.members_in_voice.iter().copied().filter(|id| *id != 0).collect();
         members.sort_unstable();
         members.dedup();
-        Some(Self(members))
+        Some(Self { ticket, members })
     }
 
     pub(super) fn current(&self, state: &State, ticket: model::voice::VoiceRoomTicket) -> bool {
-        Self::read(state, ticket).as_ref() == Some(self)
+        // Identical occupants are not transferable consent for a different
+        // channel, a renewed lease, or the same account after reauthentication.
+        self.ticket == ticket && Self::read(state, ticket).as_ref() == Some(self)
     }
 }
 
@@ -757,6 +762,125 @@ mod tests {
             speaker_problem: Some("synthetic speaker issue".into()) });
         state.voice_settings.output_volume = 1.0;
         (state, session)
+    }
+
+    #[test]
+    fn m43c_review_cannot_move_to_another_ticket_with_identical_members() {
+        use model::{ChatGroup, ChatRoomChannel, voice::{VoiceRoomTicket, VoiceSessionScope}};
+
+        let session = VoiceSessionScope { account: 7, epoch: 1 };
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.steam_id = session.account;
+        state.voice_session_scope = Some(session);
+        for group in [22, 23] {
+            let rooms = [8, 9].into_iter().map(|id| ChatRoomChannel {
+                id, voice_allowed: true, members_in_voice: vec![31, 0, 17, 31], ..Default::default()
+            }).collect();
+            state.chat_groups.insert(group, ChatGroup { id: group, rooms, ..Default::default() });
+        }
+        let original = VoiceRoomTicket { session, group: 22, room: 8, lease: 3 };
+        let review = super::RoomMembership::read(&state, original).unwrap();
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice = vec![17, 31];
+        assert!(review.current(&state, original), "same people, reordered and deduplicated");
+        for replacement in [
+            VoiceRoomTicket { group: 23, ..original },
+            VoiceRoomTicket { room: 9, ..original },
+            VoiceRoomTicket { lease: 4, ..original },
+        ] {
+            let fresh = super::RoomMembership::read(&state, replacement).unwrap();
+            assert!(fresh.current(&state, replacement));
+            assert!(!review.current(&state, replacement), "review adopted a new ticket: {replacement:?}");
+        }
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice = vec![17, 32];
+        assert!(!review.current(&state, original), "one member replaced at the same headcount");
+        state.chat_groups.get_mut(&22).unwrap().rooms[0].members_in_voice = vec![17, 31];
+        let renewed = VoiceRoomTicket { session: VoiceSessionScope { epoch: 2, ..session }, ..original };
+        state.voice_session_scope = Some(renewed.session);
+        assert!(super::RoomMembership::read(&state, renewed).unwrap().current(&state, renewed));
+        assert!(!review.current(&state, renewed), "same account after reauthentication");
+        assert!(!review.current(&state, original), "old session retired");
+        state.link = client::Link::Offline;
+        assert!(super::RoomMembership::read(&state, renewed).is_none());
+    }
+
+    #[test]
+    fn m43c_party_handover_preserves_personal_mute_and_gain_not_the_old_name() {
+        use client::{Event, State};
+        use model::{Persona, voice::Participant};
+
+        let (mut state, session) = w52_room_mic_status_fixture();
+        state.account = "synthetic".into();
+        let scope = state.voice_call_scope.unwrap();
+        for id in [31, 32] {
+            state.personas.insert(id, Persona { steam_id: id, name: "Same name".into(), ..Default::default() });
+        }
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "synthetic-out".into()));
+        state.voice_settings.set_volume(31, 0.4);
+        state.voice_settings.people_muted.insert(31);
+        let person = |steam_id, stream_revision| Participant {
+            steam_id, stream_revision, talking: true, ..Default::default()
+        };
+        let call = state.voice.call.as_mut().unwrap();
+        call.speaker_problem = None;
+        call.people = vec![person(31, 3)];
+        let read = |s: &State| super::current_call_media(s, scope,
+            |owner, group, room| owner == session && group == 22 && room == 8);
+        let row = |s: &State| {
+            let rows = read(s).unwrap().party_roster(s, scope);
+            assert_eq!(rows.len(), 1);
+            let row = rows.into_iter().next().unwrap();
+            (row.name, row.activity, row.sound_off)
+        };
+        let idle = i18n::t!("In voice chat");
+        let talking = i18n::t!("Talking");
+        assert_eq!(row(&state), ("Same name".into(), idle, false));
+        // Closing a panel drops a projection, not the call or the user's settings.
+        drop(read(&state).unwrap());
+        assert_eq!(state.voice_call_scope, Some(scope));
+        assert_eq!(row(&state).1, idle);
+        state.voice.call.as_mut().unwrap().people = vec![person(32, 4)];
+        assert_eq!(row(&state), ("Same name".into(), talking, false));
+        assert!(!state.voice_settings.muted_for_me(32));
+        assert_eq!(state.voice_settings.volume_of(32), 1.0);
+        state.voice_settings.set_volume(32, 0.0);
+        assert_eq!(row(&state).1, idle);
+        assert!(!state.voice_settings.muted_for_me(32), "zero gain is not a mute write");
+        state.voice.call.as_mut().unwrap().people = vec![person(31, 5)];
+        assert_eq!(row(&state).1, idle);
+        assert!(state.voice_settings.muted_for_me(31));
+        assert_eq!(state.voice_settings.volume_of(31), 0.4);
+        let stale = read(&state).unwrap();
+        state.apply(&Event::VoiceScope(None));
+        assert!(read(&state).is_none(), "actual call retirement, unlike panel close");
+        assert!(stale.party_roster(&state, scope).is_empty());
+
+        // Another group reuses the same visible room number and member name.
+        // A late output-route receipt for the previous call cannot light it up.
+        let next = model::voice::VoiceCallScope {
+            generation: scope.generation + 1,
+            target: model::voice::CallTarget::Room { group: 23, room: 8 },
+            ..scope
+        };
+        let next_call = state.voice.call.as_mut().unwrap();
+        next_call.target = next.target;
+        next_call.people = vec![person(32, 11)];
+        state.voice_settings.set_volume(32, 1.0);
+        state.apply(&Event::VoiceScope(Some(next)));
+        assert!(read(&state).is_none());
+        assert!(stale.party_roster(&state, next).is_empty());
+        let next_activity = |s: &State| {
+            let media = super::current_call_media(s, next,
+                |owner, group, room| owner == session && group == 23 && room == 8).unwrap();
+            let rows = media.party_roster(s, next);
+            assert_eq!(rows.len(), 1);
+            rows[0].activity
+        };
+        assert_eq!(next_activity(&state), idle);
+        state.voice_settings.readback.output_device.verified_route = Some((next, "synthetic-out".into()));
+        assert_eq!(next_activity(&state), talking);
+        assert!(state.voice_settings.muted_for_me(31));
     }
 
     #[test]
