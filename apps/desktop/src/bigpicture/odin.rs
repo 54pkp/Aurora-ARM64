@@ -3635,13 +3635,11 @@ impl Drawer {
                     let calibrated = bp.menu.is_none() && qam_footer.is_some()
                         || menu::is_steam_skin(ui.ctx()) && bp.menu.is_some() && bp.quick_access.is_none();
                     let footer = if calibrated { footer } else { footer.max(56.0) };
-                    let notices = select_native_notices_for_height(
+                    let painted = paint_native_notice_stack(
                         ui, notice_screen, &app.toasts, notice_now, direct_scanout_toast_suppressed(),
                         &app.prefs.theme, app.prefs.hide_chat_previews, footer, corner, occupied,
-                        critical_rect, steam, merged_rm,
+                        critical_rect, steam, merged_rm, merged_scale_pct,
                     );
-                    let painted = paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
-                        app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                     if let Some(view) = replay_view.filter(|_| native_replay_uncovered(bp))
                         && qa_qam_frontmost(bp, self.keyboard_focus)
                         && let Some((key, until_bits, rect)) = painted
@@ -4811,6 +4809,7 @@ struct ToastOverlay {
     game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
+    last_notice_scale_pct: Option<u8>,
     last_managed_steam_hud_corner: Option<super::perf_hud_layout::HudCorner>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
@@ -5232,6 +5231,7 @@ impl ToastOverlay {
             game_series: Default::default(),
             last_ppp: None,
             last_hud_text_factor: None,
+            last_notice_scale_pct: None,
             last_managed_steam_hud_corner: None,
             last_signature: Vec::new(),
             last_critical: None,
@@ -5343,7 +5343,7 @@ impl ToastOverlay {
     }
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
-        steam: bool, hud_text_factor: f32, reduced: bool, show_hud: bool, show_battery: bool,
+        steam: bool, hud_text_factor: f32, notice_scale_pct: u8, reduced: bool, show_hud: bool, show_battery: bool,
         notice_now: f64, managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool,
         scaler: &game_scaling::Controller, steam_foreground: Option<game_scaling::Scope>) -> bool {
         let mut binding_reset = false;
@@ -5443,6 +5443,9 @@ impl ToastOverlay {
         self.last_corner = Some(corner);
         self.last_critical = critical;
         let has_renderable = !toasts.is_empty();
+        // A settled toast has no animation-driven frames. Remeasure and paint
+        // immediately when the committed text scale changes, without retiming it.
+        self.dirty |= has_renderable && self.last_notice_scale_pct != Some(notice_scale_pct);
         let hud_now = hud.presentation_time(root_now);
         let hud_active = show_hud && hud.alive(hud_now);
         let (hud_changed, hud_delay) = self.hud_timer.poll(hud, hud_now, hud_active, reduced, steam);
@@ -5502,6 +5505,7 @@ impl ToastOverlay {
         self.dirty = false;
         self.last_ppp = Some(target_ppp.to_bits());
         self.last_hud_text_factor = Some(text_factor.to_bits());
+        self.last_notice_scale_pct = Some(notice_scale_pct);
         self.last_managed_steam_hud_corner = managed_corner;
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
@@ -5556,11 +5560,10 @@ impl ToastOverlay {
                     .filter(|draw| draw.sequence != 0);
             }
             if app.overlay.ingame.is_none() {
-                let notices = select_native_notices_for_height(
+                let _ = paint_native_notice_stack(
                     ui, screen, &app.toasts, main_now, suppressed, t, hide_chat, 0.0,
-                    corner, occupied, critical_rect, steam, reduced,
+                    corner, occupied, critical_rect, steam, reduced, notice_scale_pct,
                 );
-                let _ = paint_ingame_toasts_scoped(ui, screen, &notices, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
             }
             if hud_active {
                 use super::steam_skin_switch::ActiveSkin;
@@ -6823,7 +6826,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let closing = tl.closing;
         let hud_text_factor = bp.committed_perf_hud_text_factor();
         let accessibility = bp.settings.ensure_accessibility_loaded();
-        let reduced = super::merged_decky_live_accessibility(&app.prefs, accessibility).0;
+        let (reduced, _, notice_scale_pct) = super::merged_decky_live_accessibility(&app.prefs, accessibility);
         // Mapping may have taken time; a retired or expired worker may not
         // paint the managed HUD or acknowledge its first presentation.
         let paint_foreground = managed_foreground && (foreground_live() || shortcut_live())
@@ -6836,7 +6839,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         let paint_key=managed_key.filter(|_|paint_foreground);
         let paint_probe=managed_probe && paint_foreground;
-        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), hud_text_factor, reduced, show_hud,
+        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), hud_text_factor, notice_scale_pct, reduced, show_hud,
             show_battery, notice_now, paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe,
             &layer.game_scaling, owned.filter(|_| paint_foreground && foreground_live() && !hook_bound)
                 .and_then(|(owner,login,app,rev)| game_scaling::Scope::new(owner,login,app,rev))) {
@@ -7369,9 +7372,9 @@ fn paint_ingame_toasts(
     let reduced = reduced || super::paint::is_reduced_motion_ctx(ui.ctx());
     let refs = select_native_notices_for_height(
         ui, screen, toasts, now, direct_scanout_toast_suppressed(),
-        t, hide_chat_previews, footer, corner, occupied, None, steam, reduced,
+        t, hide_chat_previews, footer, corner, occupied, None, steam, reduced, 100,
     );
-    let _ = paint_ingame_toasts_scoped(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
+    let _ = paint_ingame_toasts_scoped(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced, 100);
 }
 
 #[cfg(test)]
@@ -7383,7 +7386,7 @@ fn paint_ingame_toasts_refs(
 ) {
     let steam = menu::is_steam_skin(ui.ctx());
     let reduced = reduced || super::paint::is_reduced_motion_ctx(ui.ctx());
-    let _ = paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
+    let _ = paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced, 100);
 }
 
 #[derive(Clone, Copy)]
@@ -7455,9 +7458,11 @@ fn measure_ingame_notice_layouts(
     hide_chat_previews: bool,
     inner_w: f32,
     visuals: &NativeNoticeVisuals,
+    text_scale_pct: u8,
 ) -> Vec<IngameNoticeLayout> {
-    let title_font = ui::widgets::font_semibold(15.0);
-    let body_font = ui::widgets::font(13.5);
+    let text_factor = f32::from(text_scale_pct) / 100.0;
+    let title_font = ui::widgets::font_semibold(15.0 * text_factor);
+    let body_font = ui::widgets::font(13.5 * text_factor);
     // Redact before measurement so no private detail enters a galley/cache.
     toasts.iter().map(|&(toast, _)| {
         let (title, body) = notice_copy(toast, hide_chat_previews);
@@ -7506,7 +7511,7 @@ fn select_native_notices_for_height<'a>(
     ui: &egui::Ui, screen: Rect, toasts: &'a [crate::app::Toast], now: f64,
     feedback_only: bool, t: &ui::Theme, hide_chat_previews: bool, footer: f32,
     corner: super::system::notif_rules::ToastCorner, occupied: Option<Rect>,
-    critical: Option<Rect>, steam: bool, reduced: bool,
+    critical: Option<Rect>, steam: bool, reduced: bool, text_scale_pct: u8,
 ) -> Vec<(&'a crate::app::Toast, u32)> {
     let notices = select_visible_native_notices(toasts, now, feedback_only, 4);
     if notices.len() <= 1 {
@@ -7521,7 +7526,7 @@ fn select_native_notices_for_height<'a>(
     let visuals = native_notice_visuals(t, steam);
     let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
     let painter = ui.painter();
-    let layouts = measure_ingame_notice_layouts(painter, &notices, hide_chat_previews, inner_w, &visuals);
+    let layouts = measure_ingame_notice_layouts(painter, &notices, hide_chat_previews, inner_w, &visuals, text_scale_pct);
     if ingame_notice_fit_count(&notices, &layouts, hi - lo, anchor, steam, reduced) == notices.len() {
         return notices;
     }
@@ -7531,7 +7536,7 @@ fn select_native_notices_for_height<'a>(
     for count in (1..notices.len()).rev() {
         let fewer = select_visible_native_notices(toasts, now, feedback_only, count);
         let fewer_layouts = measure_ingame_notice_layouts(
-            painter, &fewer, hide_chat_previews, inner_w, &visuals,
+            painter, &fewer, hide_chat_previews, inner_w, &visuals, text_scale_pct,
         );
         if ingame_notice_fit_count(&fewer, &fewer_layouts, hi - lo, anchor, steam, reduced) == fewer.len() {
             return fewer;
@@ -7540,11 +7545,28 @@ fn select_native_notices_for_height<'a>(
     select_visible_native_notices(toasts, now, feedback_only, 1)
 }
 
+/// Both native hosts use the same current percentage for height selection and
+/// for the glyphs painted in the chosen cards. DPR and HUD sizing are separate.
+#[allow(clippy::too_many_arguments)]
+fn paint_native_notice_stack(
+    ui: &egui::Ui, screen: Rect, toasts: &[crate::app::Toast], now: f64,
+    feedback_only: bool, t: &ui::Theme, hide_chat_previews: bool, footer: f32,
+    corner: super::system::notif_rules::ToastCorner, occupied: Option<Rect>,
+    critical: Option<Rect>, steam: bool, reduced: bool, text_scale_pct: u8,
+) -> Option<(crate::app::ReplayFeedbackKey, u64, Rect)> {
+    let notices = select_native_notices_for_height(
+        ui, screen, toasts, now, feedback_only, t, hide_chat_previews, footer,
+        corner, occupied, critical, steam, reduced, text_scale_pct,
+    );
+    paint_ingame_toasts_scoped(ui, screen, &notices, t, hide_chat_previews, footer,
+        corner, occupied, critical, steam, reduced, text_scale_pct)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts_scoped(
     ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
-    occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool,
+    occupied: Option<Rect>, critical: Option<Rect>, steam: bool, reduced: bool, text_scale_pct: u8,
 ) -> Option<(crate::app::ReplayFeedbackKey, u64, Rect)> {
     use super::system::notif_rules::ToastCorner;
     if toasts.is_empty() {
@@ -7565,7 +7587,7 @@ fn paint_ingame_toasts_scoped(
     let from_top = matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft);
     let mut cursor_y = if from_top { lo } else { hi };
     let painter = ui.painter();
-    let layouts = measure_ingame_notice_layouts(painter, toasts, hide_chat_previews, inner_w, &visuals);
+    let layouts = measure_ingame_notice_layouts(painter, toasts, hide_chat_previews, inner_w, &visuals, text_scale_pct);
 
     for (i, (&(toast, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
         let Some((dx, alpha)) = native_notice_pose(elapsed, anchor, steam, reduced) else { continue };
@@ -7806,7 +7828,7 @@ mod tests {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = paint_ingame_toasts_scoped(ui, screen, &[(item, elapsed)], &theme,
-                    false, 0.0, ToastCorner::TopLeft, None, None, steam, reduced);
+                    false, 0.0, ToastCorner::TopLeft, None, None, steam, reduced, 100);
             });
             textures.finish(&mut out);
             assert_eq!(result.is_some(), expect);
@@ -7819,7 +7841,7 @@ mod tests {
         let mut clipped = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             clipped = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
-                false, 400.0, ToastCorner::BottomLeft, None, None, true, true);
+                false, 400.0, ToastCorner::BottomLeft, None, None, true, true, 100);
         });
         textures.finish(&mut out);
         assert!(clipped.is_none(), "unpainted geometry cannot authorize native navigation");
@@ -7917,12 +7939,12 @@ mod tests {
                     let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, true, false,
+                            ToastCorner::TopRight, None, None, true, false, 100,
                         );
                         picked_two = notices.iter().map(|(t, e)| (t.replay_feedback_key(), t.is_screenshot(), t.until, *e)).collect();
                         hit_two = paint_ingame_toasts_scoped(
                             ui, narrow_two, &notices, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, true, false,
+                            ToastCorner::TopRight, None, None, true, false, 100,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
@@ -7944,12 +7966,12 @@ mod tests {
                     let mut out = ctx.run_ui(raw_frame(narrow_one), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_one, &toasts, now, true, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, true, false,
+                            ToastCorner::TopRight, None, None, true, false, 100,
                         );
                         picked_one = notices.iter().map(|(t, _)| (t.is_screenshot(), t.until)).collect();
                         hit_one = paint_ingame_toasts_scoped(
                             ui, narrow_one, &notices, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, true, false,
+                            ToastCorner::TopRight, None, None, true, false, 100,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
@@ -7962,12 +7984,12 @@ mod tests {
                     let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, false, true,
+                            ToastCorner::TopRight, None, None, false, true, 100,
                         );
                         non_steam_selected_replay = notices.iter().any(|(t, _)| t.replay_feedback_key() == Some(key));
                         non_steam_hit = paint_ingame_toasts_scoped(
                             ui, narrow_two, &notices, &theme, true, 56.0,
-                            ToastCorner::TopRight, None, None, false, true,
+                            ToastCorner::TopRight, None, None, false, true, 100,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
@@ -8087,7 +8109,7 @@ mod tests {
             let moving = notices.iter().map(|t| (t, elapsed)).collect::<Vec<_>>();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let _ = paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
-                    ToastCorner::TopRight, None, None, true, false);
+                    ToastCorner::TopRight, None, None, true, false, 100);
             });
             textures.finish(&mut out);
             let clips = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -8207,7 +8229,7 @@ mod tests {
                 ui::install_fonts(&ctx);
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let _ = paint_ingame_toasts_scoped(ui, screen, &[(&toast, 500)], &theme,
-                        false, 0.0, ToastCorner::TopLeft, None, None, steam, true);
+                        false, 0.0, ToastCorner::TopLeft, None, None, steam, true, 100);
                 });
                 textures.finish(&mut out);
                 let (fill, border, title, body, accent, radius) = if steam {
@@ -8255,6 +8277,101 @@ mod tests {
             if t.galley.job.text == "Nothing should appear")));
         let (lo, hi) = ingame_notice_vertical_bounds(screen, 70.0, 20.0, 260.0, [Some(covers), None, None]);
         assert!(hi - lo < 46.0);
+    }
+
+    #[test]
+    fn m43b_native_toast_text_scale_shapes_and_budgets_same_dpr() {
+        use super::super::system::notif_rules::ToastCorner;
+        use crate::app::Toast;
+
+        let drawer_ctx = Context::default();
+        let passive_ctx = Context::default();
+        let mut drawer_textures = crate::test_textures::FrameTextures::default();
+        let mut passive_textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&drawer_ctx);
+        ui::install_fonts(&passive_ctx);
+        let theme = ui::Theme::default();
+        let copy = "A synthetic notification title requiring real wrapping";
+        let body = "Independent detail about a synthetic event that wraps on a narrow card";
+        let entries = [
+            Toast::feedback_for_test(copy, body, 10.0),
+            Toast::feedback_for_test("Completion", "Second receipt", 10.0),
+            Toast::feedback_for_test("Screenshot", "Third receipt", 10.0),
+            Toast::chat_for_test("PrivateSender", "PrivateBody", 10.0),
+        ];
+        let render = |ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
+                      scale, height, corner, now, private| {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(340.0, height));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+            let focus_id = egui::Id::unique("m43b_toast_focus_witness");
+            let mut witness = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.interact(Rect::from_min_size(screen.min, egui::vec2(8.0, 8.0)),
+                            focus_id, egui::Sense::click()).request_focus();
+                let picked = select_native_notices_for_height(
+                    ui, screen, &entries, now, false, &theme, private, 0.0, corner,
+                    None, None, true, true, scale,
+                );
+                let expected = ingame_notice_frame_geometry(ui, screen, 0.0, corner, None, None)
+                    .map_or(0, |(card_w, _, lo, hi, _)| {
+                        let layouts = measure_ingame_notice_layouts(
+                            ui.painter(), &picked, private, card_w - 38.0,
+                            &native_notice_visuals(&theme, true), scale,
+                        );
+                        ingame_notice_fit_count(&picked, &layouts, hi - lo,
+                            super::super::steam_skin_overlay::policy_toast_anchor(corner), true, true)
+                    });
+                let _ = paint_native_notice_stack(ui, screen, &entries, now, false, &theme,
+                    private, 0.0, corner, None, None, true, true, scale);
+                witness = Some((expected, ui.memory(|m| m.focused()) == Some(focus_id)));
+            });
+            textures.finish(&mut out);
+            assert_eq!(out.pixels_per_point, 1.25);
+            let (expected, focused) = witness.expect("actual native notice paint pass");
+            assert!(focused, "notification painter must not take focus");
+            let fill = native_notice_visuals(&theme, true).fill;
+            let cards = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let text = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    let section = text.galley.job.sections.first()?;
+                    Some((text.galley.job.text.clone(), section.format.font_id.clone(),
+                          text.galley.rows.len(), text.galley.elided))
+                }
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(cards.len(), expected, "height fit and actual painted cards diverged");
+            assert!(cards.iter().all(|r| screen.contains_rect(*r)));
+            (cards, text)
+        };
+        for scale in [100, 150] {
+            let drawer = render(&drawer_ctx, &mut drawer_textures, scale, 460.0,
+                                ToastCorner::TopLeft, 7.0, false);
+            let passive = render(&passive_ctx, &mut passive_textures, scale, 460.0,
+                                 ToastCorner::TopLeft, 7.0, false);
+            assert_eq!(drawer, passive);
+            let font_factor = f32::from(scale) / 100.0;
+            assert!(drawer.1.iter().any(|(t, font, rows, _)| t == copy && *rows > 1
+                && *font == ui::widgets::font_semibold(15.0 * font_factor)));
+            assert!(drawer.1.iter().any(|(t, font, rows, _)| t == body && *rows > 1
+                && *font == ui::widgets::font(13.5 * font_factor)));
+
+            let drawer = render(&drawer_ctx, &mut drawer_textures, scale, 202.0,
+                                ToastCorner::BottomRight, 7.0, true);
+            let passive = render(&passive_ctx, &mut passive_textures, scale, 202.0,
+                                 ToastCorner::BottomRight, 7.0, true);
+            assert_eq!(drawer, passive);
+            assert_eq!(drawer.0.len(), if scale == 100 { 3 } else { 2 });
+            assert!(drawer.0.iter().all(|r| r.right() == 320.0));
+            assert!(drawer.1.iter().all(|(copy, ..)| !copy.contains("Private")));
+        }
+        let expired = render(&passive_ctx, &mut passive_textures, 150, 235.0,
+                             ToastCorner::BottomRight, 10.0, true);
+        assert!(expired.0.is_empty() && expired.1.is_empty());
+        assert!(entries.iter().all(|t| t.until == 10.0));
     }
 
     #[test]
