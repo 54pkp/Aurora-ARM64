@@ -306,17 +306,44 @@ fn thread_geometry(ui: &Ui, p: &egui::Painter, key: MetricKey,
     g
 }
 
+/// Numeric detail-only observer of the same layout the painter will use.
+pub(in crate::bigpicture) struct CommentGeometry<'a> {
+    rows: &'a [FriendThreadComment],
+    metrics: &'a [RowMetric],
+    left: f32,
+    top: f32,
+    width: f32,
+    pub(in crate::bigpicture) bounds: Rect,
+}
+
+impl CommentGeometry<'_> {
+    pub(in crate::bigpicture) fn rows(&self) -> Option<impl Iterator<Item = (u64, Rect)> + '_> {
+        (self.bounds.is_finite() && self.bounds.is_positive() && self.left < self.bounds.right()
+            && self.left + self.width > self.bounds.left()).then(|| self.rows.iter().zip(self.metrics).map(|(row, m)|
+            (row.id, Rect::from_min_size(pos2(self.left, self.top + m.top), vec2(self.width, m.height)))))
+    }
+
+    pub(in crate::bigpicture) fn content_top(&self) -> f32 { self.top }
+}
+
+type CommentReflow<'a> = Option<&'a mut dyn FnMut(&mut BigPicture, &Ui, &CommentGeometry<'_>) -> f32>;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_comment_rows(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, s: f32, bounds: Rect,
     scope: Id, revision: u64, linked: bool, active: bool, rows: &[FriendThreadComment],
     activate: &mut impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
-) -> (f32, Option<Action>) {
+    reflow: CommentReflow<'_>,
+) -> (f32, Option<Action>, f32) {
     let p = ui.painter().with_clip_rect(bounds);
     let step = (bounds.height()*0.45).max(24.0*s);
     let key = MetricKey { scope, revision, count: rows.len(), width: width.to_bits(),
         scale: s.to_bits(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(), read_step: step.to_bits(), linked };
     let g = thread_geometry(ui, &p, key, rows, width, s, step);
+    let shift = reflow.map_or(0.0, |reflow| reflow(bp, ui, &CommentGeometry {
+        rows, metrics: &g.rows, left, top, width, bounds,
+    }));
+    let top = top + shift;
     let (first, end) = if bounds.is_positive() && left <= bounds.right() && left+width >= bounds.left() {
         (g.rows.partition_point(|r| r.after < bounds.top()-top),
          g.rows.partition_point(|r| r.top <= bounds.bottom()-top))
@@ -362,7 +389,7 @@ fn draw_comment_rows(
     // call. Detail's existing contiguous-frame, exact-geometry witness rejects
     // a release after any missing frame (even at the same scroll position).
     passive(bp, &g.stops[stop_at(end)..]);
-    (top+g.height, output)
+    (top+g.height, output, shift)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,7 +449,7 @@ pub(in crate::bigpicture) fn draw_scoped_with_prefix(
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate,None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,8 +458,10 @@ pub(in crate::bigpicture) fn draw_detail_scoped_with_prefix(
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, links_active: bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+    mut reflow: impl FnMut(&mut BigPicture, &Ui, &CommentGeometry<'_>) -> f32,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,links_active,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,links_active,
+        prefix,activate,Some(&mut reflow))
 }
 
 /// Stable *focus* only for Home's exact thread visit. Action admission
@@ -460,7 +489,7 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate,None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +526,7 @@ fn draw_with_prefix(
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, stable_history:bool, detail_links:bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+    reflow: CommentReflow<'_>,
 ) -> (f32, Option<Action>) {
     let s = f.s;
     let width = (f.view.width() - 2.0 * f.pad).min(900.0 * s);
@@ -512,8 +542,8 @@ fn draw_with_prefix(
     reader_stop(bp, ui, id, Rect::from_min_max(header.min, pos2(left + width, header.bottom())));
     bp.preferred = Some(id);
     let mut y = prefix(bp, ui, f, left, width, header.bottom() + 24.0 * s, bounds);
-    let (bottom, mut output) = draw_comment_rows(bp,ui,left,y,width,s,bounds,scope,revision,
-        detail_links && stage.has_verified_content(),active,rows,&mut activate);
+    let (bottom, mut output, shift) = draw_comment_rows(bp,ui,left,y,width,s,bounds,scope,revision,
+        detail_links && stage.has_verified_content(),active,rows,&mut activate,reflow);
     y = bottom;
     let control = if stage.retryable() { Some((Action::Retry, t!("Retry").into())) }
         else if has_next && matches!(stage, Stage::Ready | Stage::Filtered) {
@@ -542,7 +572,7 @@ fn draw_with_prefix(
         if accepted && output.is_none() { output = Some(action); }
         y = rect.bottom();
     }
-    ((y - top + 36.0 * s).max(f.view.height()), output)
+    ((y - top - shift + 36.0 * s).max(f.view.height()), output)
 }
 
 #[cfg(test)]
@@ -663,14 +693,14 @@ pub(in crate::bigpicture::steam_ui) fn replay_bounded_comment_stream(
                 bp.recording_fresh_a=false;
                 bp.focus.begin(ui,direction,false);
                 seen.links.clear();
-                let (bottom, action) = draw_comment_rows(&mut bp,ui,16.0,y,w,s,view,visit,rev,linked,true,data,
+                let (bottom, action, _) = draw_comment_rows(&mut bp,ui,16.0,y,w,s,view,visit,rev,linked,true,data,
                     &mut |_,ui,id,r,clip,hit,enabled,controller| {
                         if enabled && hit.response.is_some() {
                             assert!(clip.contains_rect(r));
                             seen.links.push((id,r));
                         }
                         admit(ui,visit,rev,id,r,clip,hit,enabled,controller)
-                    });
+                    }, None);
                 if action.is_some() { seen.action = action; }
                 seen.height=bottom-y;
                 if let Some(first)=data.first() {
