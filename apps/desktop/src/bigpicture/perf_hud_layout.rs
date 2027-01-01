@@ -95,6 +95,21 @@ impl HudCorner {
     }
 }
 
+/// Per-draw presentation only. A plain corner retains normal metric tones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HudAppearance {
+    pub corner: HudCorner,
+    pub fps_high_contrast: bool,
+}
+
+impl From<HudCorner> for HudAppearance {
+    fn from(corner: HudCorner) -> Self {
+        Self { corner, fps_high_contrast: false }
+    }
+}
+
+pub(crate) const FPS_HIGH_CONTRAST_COLOR: Color32 = Color32::from_rgb(0x4A, 0xFF, 0x4A);
+
 /// Explicit locale selector for HUD labels, independent of the active UI language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum HudLocale {
@@ -138,6 +153,7 @@ pub(crate) enum MetricTone {
     #[default]
     Normal,
     Good,
+    FpsHighContrast,
     Warn,
     Accent,
     Muted,
@@ -148,6 +164,7 @@ impl MetricTone {
         match self {
             Self::Normal => Color32::from_rgb(232, 238, 245),
             Self::Good => Color32::from_rgb(104, 224, 146),
+            Self::FpsHighContrast => FPS_HIGH_CONTRAST_COLOR,
             Self::Warn => Color32::from_rgb(245, 184, 72),
             Self::Accent => Color32::from_rgb(106, 196, 255),
             Self::Muted => Color32::from_rgb(160, 172, 188),
@@ -926,13 +943,13 @@ fn layout_with_pack(
     snapshot: &PerfHudSnapshot,
     pack: PackReadout,
     viewport: Rect,
-    corner: HudCorner,
+    appearance: impl Into<HudAppearance>,
     locale: HudLocale,
     rates: HudRates,
     window_interval_ms: Option<f32>,
 ) -> Option<PerfHudLayout> {
     let scale = (viewport.height() / 1080.0).clamp(0.65, 2.0);
-    layout_with_pack_at_scale(level, snapshot, pack, viewport, corner, locale, rates, window_interval_ms, scale)
+    layout_with_pack_at_scale(level, snapshot, pack, viewport, appearance, locale, rates, window_interval_ms, scale)
 }
 
 fn layout_with_pack_at_scale(
@@ -940,7 +957,7 @@ fn layout_with_pack_at_scale(
     snapshot: &PerfHudSnapshot,
     pack: PackReadout,
     viewport: Rect,
-    corner: HudCorner,
+    appearance: impl Into<HudAppearance>,
     locale: HudLocale,
     rates: HudRates,
     window_interval_ms: Option<f32>,
@@ -958,6 +975,7 @@ fn layout_with_pack_at_scale(
         return None;
     }
 
+    let HudAppearance { corner, fps_high_contrast } = appearance.into();
     let l = labels_for(locale);
     let battery = rates.live_battery.unwrap_or_else(|| HudBatteryValues::from_snapshot(snapshot, pack));
     let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
@@ -972,7 +990,14 @@ fn layout_with_pack_at_scale(
     // intervals. Do not reserve a blank graph at the expense of real units.
     let has_frametime_history = !snapshot.frametime_history.is_empty();
 
-    let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps))
+    // Color only an actual native L1 reading. Generated, missing and other
+    // levels retain their own tones, including when an obstructed HUD reflows.
+    let tone = if fps_high_contrast && level == PerfOverlayLevel::FpsOnly && native_fps.is_some() {
+        MetricTone::FpsHighContrast
+    } else {
+        fps_tone(native_fps)
+    };
+    let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), tone)
         .stable_value_width("<0.001").gameplay_reading();
     let framegen_seg = framegen_fps.map(|fg| {
         // Ordinary output can be counted before a producer observes any
@@ -1509,9 +1534,9 @@ pub(crate) fn paint_perf_hud(
 /// and current paint. Never consume even a same-frame QAM receipt here.
 pub(crate) fn paint_perf_hud_for_managed_game(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
-    corner: HudCorner, launch: (model::AppId, u64),
+    appearance: impl Into<HudAppearance>, launch: (model::AppId, u64),
 ) -> Option<PerfHudLayout> {
-    paint_perf_hud_for_managed_game_avoiding_menu(ctx, level, snapshot, corner, launch, [None; 2])
+    paint_perf_hud_for_managed_game_avoiding_menu(ctx, level, snapshot, appearance, launch, [None; 2])
 }
 
 /// The hook paints its current menu first. Its exact occupied bounds are
@@ -1519,13 +1544,13 @@ pub(crate) fn paint_perf_hud_for_managed_game(
 /// infer them from render-resolution telemetry.
 pub(crate) fn paint_perf_hud_for_managed_game_avoiding_menu(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
-    corner: HudCorner, launch: (model::AppId, u64), menu: [Option<Rect>; 2],
+    appearance: impl Into<HudAppearance>, launch: (model::AppId, u64), menu: [Option<Rect>; 2],
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
     let observed = managed_standalone_observation(ctx, launch);
     let managed = launch.0 != 0 && launch.1 != 0;
     paint_perf_hud_with_observation_and_menu(
-        ctx, level, snapshot, corner, HudLocale::current(), observed, managed, menu,
+        ctx, level, snapshot, appearance, HudLocale::current(), observed, managed, menu,
     )
 }
 
@@ -1664,10 +1689,13 @@ fn paint_perf_hud_with_observation(
 
 fn paint_perf_hud_with_observation_and_menu(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
-    corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
+    appearance: impl Into<HudAppearance>, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
     menu: [Option<Rect>; 2],
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
+    let appearance = appearance.into();
+    let corner = appearance.corner;
+    let appearance = if managed_game { appearance } else { corner.into() };
     let native = native_passive_hud_paint(ctx);
     let rates = HudRates::from_snapshot(snapshot, observed);
     // Managed game snapshots populate temperature but leave utilization empty.
@@ -1724,7 +1752,7 @@ fn paint_perf_hud_with_observation_and_menu(
     let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
     let mut layout = layout_with_pack(
         level, snapshot, snapshot.pack,
-        viewport, corner, locale, rates, estimate,
+        viewport, appearance, locale, rates, estimate,
     )?;
     // Use this paint's passive text receipt or real ROOT chrome, not an old
     // viewport or draft. Viewport/DPR scaling remains independent.
@@ -1742,7 +1770,7 @@ fn paint_perf_hud_with_observation_and_menu(
         // Reuse the same sampled values and never retain a budget across passes.
         layout = reflow_hud_in_free_aperture(
             ctx, viewport, menu, &layout, text_factor, corner, |budget, scale| {
-                layout_with_pack_at_scale(level, snapshot, snapshot.pack, budget, corner, locale,
+                layout_with_pack_at_scale(level, snapshot, snapshot.pack, budget, appearance, locale,
                     rates, estimate, scale)
             },
         )?;

@@ -4810,7 +4810,7 @@ struct ToastOverlay {
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
     last_notice_scale_pct: Option<u8>,
-    last_managed_steam_hud_corner: Option<super::perf_hud_layout::HudCorner>,
+    last_managed_steam_hud_appearance: Option<super::perf_hud_layout::HudAppearance>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
     managed_output: Option<u64>,
@@ -5232,7 +5232,7 @@ impl ToastOverlay {
             last_ppp: None,
             last_hud_text_factor: None,
             last_notice_scale_pct: None,
-            last_managed_steam_hud_corner: None,
+            last_managed_steam_hud_appearance: None,
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
@@ -5489,16 +5489,16 @@ impl ToastOverlay {
         };
         let target_ppp = layer_pixels_per_point(main);
         let text_factor = if steam && (hud_active || managed.is_some()) { hud_text_factor } else { 1.0 };
-        let managed_corner = match managed {
+        let managed_appearance = match managed {
             Some((ManagedHudTarget::Steam(_), level)) => {
-                Some(crate::overlay::managed_hud_corner(level, app.prefs.fps_counter))
+                Some(crate::overlay::managed_hud_appearance(level, app.prefs.fps_counter, app.prefs.fps_high_contrast))
             }
             _ => None,
         };
         // A presentation change needs a new frame, not a new lease or sample epoch.
         self.dirty |= self.last_ppp != Some(target_ppp.to_bits())
             || self.last_hud_text_factor != Some(text_factor.to_bits())
-            || self.last_managed_steam_hud_corner != managed_corner;
+            || self.last_managed_steam_hud_appearance != managed_appearance;
         if !self.slot || !self.dirty {
             return true;
         }
@@ -5506,7 +5506,7 @@ impl ToastOverlay {
         self.last_ppp = Some(target_ppp.to_bits());
         self.last_hud_text_factor = Some(text_factor.to_bits());
         self.last_notice_scale_pct = Some(notice_scale_pct);
-        self.last_managed_steam_hud_corner = managed_corner;
+        self.last_managed_steam_hud_appearance = managed_appearance;
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -5549,7 +5549,7 @@ impl ToastOverlay {
                                 scaler.hud_series_for_paint(&mut self.game_series, scope, layer, wake)
                             });
                             app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt,
-                                battery, temperatures, history.as_ref(), managed_corner.unwrap_or_default())
+                                battery, temperatures, history.as_ref(), managed_appearance.unwrap_or_default())
                         },
                         ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(
                             key, ui.ctx(), battery, temperatures),
