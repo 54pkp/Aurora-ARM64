@@ -260,4 +260,89 @@ mod tests {
             h.join().expect("reader thread should never panic");
         }
     }
+
+    #[test]
+    fn full_cache_keeps_hot_keys_after_concurrent_hits_and_repeated_misses() {
+        use std::sync::{Arc, Barrier};
+
+        let mut cache = ReadCache::<Arc<str>, u8, 4>::default();
+        let hot_a = Arc::<str>::from("hot-a");
+        let hot_b = Arc::<str>::from("hot-b");
+        let absent = Arc::<str>::from("absent");
+        cache.insert(Arc::clone(&hot_a), 1);
+        cache.insert(Arc::clone(&hot_b), 2);
+        cache.insert(Arc::from("cold-a"), 3);
+        cache.insert(Arc::from("cold-b"), 4);
+        let key_owners = || [&hot_a, &hot_b, &absent].map(Arc::strong_count);
+        let owners_before = key_owners();
+
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let (cache, start) = (&cache, &start);
+            for (key, expected) in [(&hot_a, Some(1)), (&hot_b, Some(2)), (&absent, None)] {
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..4096 {
+                        assert_eq!(cache.get(key).copied(), expected);
+                    }
+                });
+            }
+        });
+        assert_eq!(key_owners(), owners_before, "reads retained key owners");
+        let before_misses = cache.clock.load(Relaxed);
+        for _ in 0..4096 {
+            assert!(cache.get("absent").is_none());
+        }
+        assert_eq!(
+            cache.clock.load(Relaxed),
+            before_misses,
+            "misses issued touches"
+        );
+
+        cache.insert(Arc::from("next"), 5);
+        assert!(!cache.contains_key("cold-a"));
+        // A presence probe must not refresh the remaining cold thumbnail.
+        assert!(cache.contains_key("cold-b"));
+        *cache.get_or_default(Arc::from("last")) = 6;
+        assert!(!cache.contains_key("cold-b"));
+        assert_eq!(cache.iter().count(), 4);
+        for (key, value) in [("hot-a", 1), ("hot-b", 2), ("next", 5), ("last", 6)] {
+            assert_eq!(cache.get(key), Some(&value));
+        }
+    }
+
+    #[test]
+    fn late_reads_of_a_cleared_snapshot_do_not_refresh_a_reused_key() {
+        let mut cache = ReadCache::<u32, &str, 2>::default();
+        cache.insert(7, "old");
+        cache.insert(8, "old sibling");
+        for _ in 0..512 {
+            assert_eq!(cache.get(&7), Some(&"old"));
+        }
+        // clear needs exclusive access. The reader that can finish later owns
+        // a snapshot, not a reference into the cache being cleared.
+        let old = cache.clone();
+        std::thread::scope(|scope| {
+            let (release, after_reopen) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                after_reopen.recv().unwrap();
+                for _ in 0..512 {
+                    assert_eq!(old.get(&7), Some(&"old"));
+                }
+            });
+            cache.clear();
+            assert!(cache.is_empty());
+            assert!(cache.get(&7).is_none());
+            cache.insert(7, "new");
+            cache.insert(9, "new sibling");
+            release.send(()).unwrap();
+        });
+
+        // Key 7 was hottest in the old snapshot but coldest in the new cache.
+        cache.insert(10, "incoming");
+        assert!(cache.get(&7).is_none());
+        assert!(cache.get(&8).is_none());
+        assert_eq!(cache.get(&9), Some(&"new sibling"));
+        assert_eq!(cache.get(&10), Some(&"incoming"));
+    }
 }
