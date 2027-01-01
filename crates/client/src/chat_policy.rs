@@ -1,4 +1,4 @@
-//! Explicit current-session chat filtering preference review. No word list,
+//! Explicit current-session chat preference and optional, independently scoped word readback. No
 //! moderation action, raw diagnostic, startup load, or unreviewed write.
 use crate::{State, state::Phase};
 use model::SteamId;
@@ -397,6 +397,170 @@ impl ChatPolicyVisit {
     }
 }
 
+
+/// A private, memory-only readback from one explicit request. The server's
+/// revision is optional; absence is not revision zero. Never derive Debug
+/// over these account-specific strings or place them in global State.
+pub struct TextFilterWords {
+    pub(crate) banned: Vec<String>,
+    pub(crate) clean: Vec<String>,
+    pub(crate) revision: Option<u32>,
+}
+impl TextFilterWords {
+    pub fn banned(&self) -> &[String] { &self.banned }
+    pub fn clean(&self) -> &[String] { &self.clean }
+    pub fn revision(&self) -> Option<u32> { self.revision }
+}
+impl std::fmt::Debug for TextFilterWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextFilterWords(<private>)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextFilterWordsStatus {
+    NotRequested, Pending, Missing, Reported, NotDispatched, Unavailable(ChatPolicyStatus),
+}
+pub(crate) type WordsResult = Result<Option<TextFilterWords>, ChatPolicyStatus>;
+enum WordsDelivery { Received(WordsResult), NotDispatched }
+pub(crate) struct WordsCompletion {
+    ticket: Ticket,
+    connection: u64,
+    observed: Clock,
+    result: WordsDelivery,
+    admission: Option<Admission>,
+}
+pub(crate) type WordsTx = oneshot::Sender<WordsCompletion>;
+
+#[derive(Clone)]
+pub struct TextFilterWordsRequest {
+    pub(crate) ticket: Ticket,
+    pub(crate) connection: u64,
+    pub(crate) started: Clock,
+    pub(crate) wake: Arc<Wake>,
+    owner: Weak<()>,
+    reply: Arc<Mutex<Option<WordsTx>>>,
+}
+impl std::fmt::Debug for TextFilterWordsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextFilterWordsRequest(<scoped read>)")
+    }
+}
+impl TextFilterWordsRequest {
+    pub(crate) fn current(&self, now: Clock) -> bool {
+        self.ticket.scope.valid() && self.ticket.sequence != 0
+            && self.owner.strong_count() != 0 && now.fresh(self.started, REQUEST_TTL)
+    }
+    pub(crate) fn claim(&self) -> Option<WordsTx> { self.reply.lock().ok()?.take() }
+    pub(crate) fn finish(&self, tx: WordsTx, result: WordsResult, admission: Option<Admission>) {
+        self.deliver(tx, WordsDelivery::Received(result), admission);
+    }
+    pub(crate) fn not_dispatched(&self, tx: WordsTx) { self.deliver(tx, WordsDelivery::NotDispatched, None); }
+    fn deliver(&self, tx: WordsTx, result: WordsDelivery, admission: Option<Admission>) {
+        if tx.send(WordsCompletion { ticket: self.ticket, connection: self.connection,
+            observed: Clock::now(), result, admission }).is_ok() { (self.wake)(); }
+    }
+    pub(crate) fn reject(&self, status: ChatPolicyStatus) {
+        if let Some(tx) = self.claim() { self.finish(tx, Err(status), None); }
+    }
+}
+
+struct WordsPending { _owner: Arc<()>, rx: oneshot::Receiver<WordsCompletion>, started: Clock }
+
+/// Explicit read only, separate from the two editable preferences. Opening
+/// or polling this visit never requests words or retries a read.
+pub struct TextFilterWordsVisit {
+    scope: ChatPolicyScope,
+    sequence: u64,
+    connection: Option<u64>,
+    retired: bool,
+    pending: Option<WordsPending>,
+    cached: Option<WordsCompletion>,
+    last: TextFilterWordsStatus,
+}
+impl TextFilterWordsVisit {
+    pub fn new(scope: ChatPolicyScope) -> Option<Self> {
+        scope.valid().then_some(Self { scope, sequence: 0, connection: None, retired: false,
+            pending: None, cached: None, last: TextFilterWordsStatus::NotRequested })
+    }
+    pub fn revoke(&mut self) { self.retired = true; self.clear(ChatPolicyStatus::SessionChanged); }
+    fn clear(&mut self, reason: ChatPolicyStatus) -> TextFilterWordsStatus {
+        self.clear_to(TextFilterWordsStatus::Unavailable(reason))
+    }
+    fn clear_to(&mut self, status: TextFilterWordsStatus) -> TextFilterWordsStatus {
+        self.connection = None;
+        self.pending = None;
+        self.cached = None;
+        self.last = status;
+        self.last
+    }
+    pub fn status(&mut self, state: &State) -> TextFilterWordsStatus {
+        self.status_impl(state, None)
+    }
+    fn status_impl(&mut self, state: &State, sampled: Option<Clock>) -> TextFilterWordsStatus {
+        use TextFilterWordsStatus as W;
+        if self.retired { return W::Unavailable(ChatPolicyStatus::SessionChanged); }
+        if let Err(status) = self.scope.admission(state) {
+            if status == ChatPolicyStatus::SessionChanged { self.retired = true; }
+            return self.clear(status);
+        }
+        // UI witness is the *accepted* attempt floor after LoggedIn/LaunchEpoch.
+        // The in-progress attempt is deliberately cleared on a successful login.
+        let Some(connection) = state.store_preferences_connection()
+            else { return self.clear(ChatPolicyStatus::Expired); };
+        if self.connection.is_some_and(|old| old != connection) {
+            return self.clear(ChatPolicyStatus::Expired);
+        }
+        if let Some(pend) = self.pending.as_mut() {
+            if !sampled.unwrap_or_else(Clock::now).fresh(pend.started, REQUEST_TTL) {
+                return self.clear(ChatPolicyStatus::Failed(ChatPolicyFailure::Timeout));
+            }
+            match pend.rx.try_recv() {
+                Ok(receipt) => { self.cached = Some(receipt); self.pending = None; }
+                Err(oneshot::error::TryRecvError::Empty) => return W::Pending,
+                Err(oneshot::error::TryRecvError::Closed) =>
+                    return self.clear(ChatPolicyStatus::Failed(ChatPolicyFailure::Transport)),
+            }
+        }
+        if let Some(receipt) = &self.cached {
+            if receipt.ticket != (Ticket { scope: self.scope, sequence: self.sequence })
+                || receipt.connection != connection { return self.clear(ChatPolicyStatus::SessionChanged); }
+            match &receipt.result {
+                WordsDelivery::NotDispatched => return self.clear_to(W::NotDispatched),
+                WordsDelivery::Received(Err(status)) => { let reason = *status; return self.clear(reason); }
+                WordsDelivery::Received(Ok(_)) => {}
+            }
+            if !receipt.admission.as_ref().is_some_and(Admission::current)
+                || !sampled.unwrap_or_else(Clock::now).fresh(receipt.observed, READBACK_TTL) { return self.clear(ChatPolicyStatus::Expired); }
+            return if matches!(receipt.result, WordsDelivery::Received(Ok(Some(_)))) { W::Reported } else { W::Missing };
+        }
+        self.last
+    }
+    /// A borrowed value only, after rechecking the current account, login,
+    /// connection, visit, actor generation and bounded receipt lifetime.
+    pub fn words(&mut self, state: &State) -> Option<&TextFilterWords> {
+        if self.status(state) != TextFilterWordsStatus::Reported { return None; }
+        match &self.cached.as_ref()?.result { WordsDelivery::Received(Ok(words)) => words.as_ref(), _ => None }
+    }
+    pub(crate) fn begin(&mut self, state: &State, wake: Arc<Wake>) -> Option<TextFilterWordsRequest> {
+        if self.status(state) == TextFilterWordsStatus::Pending || self.retired
+            || self.scope.admission(state).is_err() { return None; }
+        let connection = state.store_preferences_connection()?;
+        self.sequence = self.sequence.checked_add(1)?;
+        let ticket = Ticket { scope: self.scope, sequence: self.sequence };
+        let started = Clock::now();
+        let owner = Arc::new(());
+        let (tx, rx) = oneshot::channel();
+        let request = TextFilterWordsRequest { ticket, connection, started, wake,
+            owner: Arc::downgrade(&owner), reply: Arc::new(Mutex::new(Some(tx))) };
+        self.connection = Some(connection);
+        self.cached = None;
+        self.pending = Some(WordsPending { _owner: owner, rx, started });
+        self.last = TextFilterWordsStatus::Pending;
+        Some(request)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +577,59 @@ mod tests {
     fn tick(at: Clock, secs: u64) -> Clock {
         Clock { monotonic: at.monotonic + Duration::from_secs(secs), wall: at.wall + Duration::from_secs(secs) }
     }
+    fn authenticated_words_state(scope: ChatPolicyScope) -> State {
+        let mut s = State::default();
+        s.apply(&crate::Event::ConnectingScoped { attempt: 13 });
+        s.apply(&crate::Event::LoggedIn { steam_id: scope.owner, account: "fixture".into() });
+        s.apply(&crate::Event::LaunchEpoch { owner: scope.owner, epoch: scope.login_epoch });
+        s.apply(&crate::Event::Link(crate::Link::Online));
+        assert_eq!(s.connection_attempt, None);
+        assert_eq!(s.store_preferences_connection(), Some(13));
+        s
+    }
+    #[test]
+    fn m42i_words_public_read_and_generic_send_reject_custom_channels() {
+        let scope = ChatPolicyScope::new(7, 9, 11).unwrap();
+        let s = authenticated_words_state(scope);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = crate::Client::from_sender(tx);
+        let mut visit = TextFilterWordsVisit::new(scope).unwrap();
+        assert!(!client.try_read_text_filter_words(&s, &mut visit, || {}));
+        assert_eq!(visit.status(&s), TextFilterWordsStatus::Unavailable(ChatPolicyStatus::Restricted));
+        assert!(rx.try_recv().is_err());
+        let req = visit.begin(&s, Arc::new(|| {})).unwrap();
+        client.send(crate::Command::ReadTextFilterWords(req));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m42i_words_missing_snapshot_expires_and_cancel_does_not_repopulate_new_visit() {
+        use TextFilterWordsStatus as W;
+        let scope = ChatPolicyScope::new(7, 9, 11).unwrap();
+        let s = authenticated_words_state(scope);
+        let wake: Arc<Wake> = Arc::new(|| {});
+        let lane = Lane::default();
+        let mut visit = TextFilterWordsVisit::new(scope).unwrap();
+        let req = visit.begin(&s, wake.clone()).unwrap();
+        let tx = req.claim().unwrap();
+        let permit = lane.admit(&wake).unwrap();
+        let seen = Clock::now();
+        tx.send(WordsCompletion { ticket: req.ticket, connection: 13, observed: seen,
+            result: WordsDelivery::Received(Ok(None)), admission: Some(permit.admission.clone()) }).ok().unwrap();
+        drop(permit);
+        assert_eq!(visit.status(&s), W::Missing);
+        assert!(visit.words(&s).is_none());
+        assert_eq!(visit.status_impl(&s, Some(tick(seen, READBACK_TTL.as_secs()))),
+            W::Unavailable(ChatPolicyStatus::Expired));
+        let late = visit.begin(&s, wake.clone()).unwrap();
+        let tx = late.claim().unwrap();
+        drop(visit);
+        let mut reopened = TextFilterWordsVisit::new(ChatPolicyScope::new(7, 9, 12).unwrap()).unwrap();
+        assert!(!late.current(Clock::now()));
+        late.finish(tx, Ok(None), None);
+        assert_eq!(reopened.status(&s), W::NotRequested);
+    }
+
     fn observed() -> ChatPolicyStatus {
         ChatPolicyStatus::Reported(ChatPolicyValues { text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
             ignore_friends: ChatPolicyField::Value(false) })

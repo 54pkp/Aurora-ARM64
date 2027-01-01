@@ -2217,6 +2217,8 @@ pub enum Command {
     #[doc(hidden)]
     ReadChatPolicy(chat_policy::ChatPolicyRequest),
     #[doc(hidden)]
+    ReadTextFilterWords(chat_policy::TextFilterWordsRequest),
+    #[doc(hidden)]
     ReadBigPictureGroup(session::group_board::Request),
     /// Mark only these explicitly observed notification IDs as read.
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
@@ -2785,6 +2787,7 @@ impl std::fmt::Debug for Command {
             Command::WishlistCategoryNotifications(_) => f.write_str("WishlistCategoryNotifications(<private>)"),
             Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
             Command::ReadChatPolicy(_) => f.write_str("ChatPolicy(<scoped preference>)"),
+            Command::ReadTextFilterWords(_) => f.write_str("TextFilterWords(<scoped read>)"),
             Command::ReadBigPictureGroup(_) => f.write_str("ReadBigPictureGroup(<scoped read>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
@@ -5585,6 +5588,18 @@ impl Client {
         tx.send(session::Queued::new(Command::ReadChatPolicy(request), inbox)).is_ok()
     }
 
+    /// Queue only an explicit read on the engine. A true return means local
+    /// admission, not a server request or readback. Until a transport adapter
+    /// is supplied the session returns NotDispatched, never an empty word list.
+    pub fn try_read_text_filter_words(&self, state: &State, visit: &mut chat_policy::TextFilterWordsVisit,
+        wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(request) = visit.begin(state, Arc::new(wake)) else { return false; };
+        let ClientTx::Engine(tx, inbox) = &self.tx else {
+            request.reject(chat_policy::ChatPolicyStatus::Restricted); return false;
+        };
+        tx.send(session::Queued::new(Command::ReadTextFilterWords(request), inbox)).is_ok()
+    }
+
     /// Explicit second confirmation of a current chat-filter review. This
     /// reuses the same private scoped preference lane; generic send still
     /// cannot admit either reads or edits.
@@ -6005,7 +6020,7 @@ impl Client {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_) | Command::MoveGameReviewed(_)) { return; } // engine-owned reviewed APIs
         if matches!(&cmd, Command::DecideFriendRequest(_) | Command::SetNicknameScoped(_)) { return; }
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::WishlistCategoryNotifications(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::WishlistCategoryNotifications(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadTextFilterWords(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
