@@ -4968,28 +4968,35 @@ impl State {
                         };
                     audio_mixer::route_change::lost_proven_tracks(&prior.streams, current_streams)
                 });
-            if let Some(lost) = lost
-                && lost.any()
+            // An observed gap (including loss of an editable level on the
+            // same proved node) retires this ticket even if its endpoint is
+            // still identifiable. A later complete sample is a new read.
+            if let Some(receipt) = self.qam_mixer_receipt.as_mut()
+                && let QamMixerEndpoint::Track { id, .. } = &receipt.endpoint
+                && (receipt.is_pending() || matches!(receipt.outcome, QamMixerOutcome::Confirmed(_)))
+                && (receipt.endpoint.observe(&mixer).is_none()
+                    || lost.as_ref().is_some_and(|loss| {
+                        loss.unparseable
+                            || id.parse().is_ok_and(|id| loss.lost_ids.contains(&id))
+                    }))
             {
-                // Keep the new sample. Record only the lost stream IDs so
-                // unrelated untouched rows keep their exact route and receipt.
-                self.record_lost_tracks(lost.lost_ids, lost.unparseable);
-            }
-            // An observed gap or reused index permanently retires the exact
-            // old receipt/ticket; a later equal-looking route is a new read.
-            if self.qam_mixer_receipt.as_ref().is_some_and(|receipt| {
-                matches!(receipt.endpoint, QamMixerEndpoint::Track { .. })
-                    && (receipt.is_pending() || matches!(receipt.outcome, QamMixerOutcome::Confirmed(_)))
-                    && receipt.endpoint.observe(&mixer).is_none()
-            }) {
                 for pending in [&self.queued, &self.active, &self.active_fast] {
-                    if let Some(lease) = &pending.track_route_lease {
+                    if pending.qam_mixer_ticket.as_ref().is_some_and(|ticket| {
+                        ticket.receipt.request_id == receipt.request_id
+                            && ticket.receipt.invocation_generation == receipt.invocation_generation
+                    }) && let Some(lease) = &pending.track_route_lease
+                    {
                         lease.store(false, Ordering::Release);
                     }
                 }
-                if let Some(receipt) = &mut self.qam_mixer_receipt {
-                    receipt.outcome = QamMixerOutcome::RejectedStale;
-                }
+                receipt.outcome = QamMixerOutcome::RejectedStale;
+            }
+            if let Some(lost) = lost
+                && lost.any()
+            {
+                // Record only the lost stream IDs. Other rows keep their
+                // route and their current readback.
+                self.record_lost_tracks(lost.lost_ids, lost.unparseable);
             }
             self.report.mixer = Some(mixer);
             self.mixer_at = Some(at);
@@ -8980,6 +8987,78 @@ mod w52_m24f_track_route_tests {
         state.complete_mixer(&read, None, Some(snapshot.clone()), Some(later), None);
         assert_eq!(state.cached_at(later).controls.app_streams, snapshot.streams);
         assert!(state.cached_at(later).controls.qam_mixer_receipt().unwrap().is_rejected_stale());
+    }
+
+    #[test]
+    fn w53_m42b_mixer_lost_level_proof_retires_only_its_ticket_and_ignores_late_readback() {
+        for (lost_gain, initially_confirmed) in [(true, false), (false, false), (true, true)] {
+            let now = Instant::now();
+            let (mut state, scope, original) = state_with_mixer(now);
+            let change = TrackChange::Volume(50);
+            let intent = Intent::mixer_probe_fixture(Publication {
+                owner: Some(scope),
+                backend: original.stream_backend.unwrap(),
+                streams: &original.streams,
+            }, change);
+            let endpoint = QamMixerEndpoint::Track {
+                id: "41".into(),
+                original: original.streams[0].pulse_receipt.unwrap(),
+                app_identity: original.streams[0].app_identity.clone(),
+            };
+            let admitted_rev = state.mixer_track_revision;
+            assert!(state.admit_qam_mixer(
+                MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
+                endpoint, change, (Some(25), Some(false)), now, now,
+            ).accepted_request_id().is_some());
+            let job = state.next_fast();
+            let ticket = job.qam_mixer_ticket.as_ref().unwrap();
+            let read = Job { read_mixer: true, ..Default::default() };
+            let at = |ms| now + Duration::from_millis(ms);
+
+            let mut worker_read = original.clone();
+            worker_read.streams[0].volume_pct = 50;
+            let late_receipt = ticket.report(at(1), true, Some(&worker_read));
+            assert_eq!(late_receipt.confirmed_levels(), Some((Some(50), Some(false))));
+            if initially_confirmed {
+                state.complete_mixer(&job, Some(late_receipt.clone()), Some(worker_read.clone()), Some(at(1)), None);
+                assert_eq!(state.qam_mixer_receipt.as_ref().unwrap().confirmed_levels(), Some((Some(50), Some(false))));
+            }
+
+            // The other same-name stream is not the ticket's endpoint.
+            // A mere value change (and even an unrelated track exit) is not a cutover for #41.
+            let mut peer_change = if initially_confirmed { worker_read.clone() } else { original.clone() };
+            assert_eq!(peer_change.streams[0].app_name, peer_change.streams[1].app_name);
+            peer_change.streams[1].volume_pct = 63;
+            peer_change.streams.pop();
+            state.complete_mixer(&read, None, Some(peer_change.clone()), Some(at(2)), None);
+            assert!(job.track_route_live(ticket));
+            assert!(state.track_continuous_since(admitted_rev, 41));
+            assert!(state.track_continuous_since(admitted_rev, 42));
+            assert!(!state.track_continuous_since(admitted_rev, 43));
+
+            let mut gap = peer_change.clone();
+            let row = gap.streams[0].pulse_receipt.as_mut().unwrap();
+            if lost_gain {
+                row.observed_gain = false;
+            } else {
+                row.observed_mute = None;
+            }
+            assert!(ticket.receipt.endpoint.observe(&gap).is_some(), "identity survives this partial sample");
+            state.complete_mixer(&read, None, Some(gap), Some(at(3)), None);
+            assert!(!job.track_route_live(ticket), "missing observed level must revoke the retired track's lease");
+            assert!(state.qam_mixer_receipt.as_ref().unwrap().is_rejected_stale());
+            assert!(!state.track_continuous_since(admitted_rev, 41));
+            assert!(state.track_continuous_since(admitted_rev, 42));
+
+            let mut recovered = peer_change;
+            recovered.streams[0].volume_pct = 58;
+            state.complete_mixer(&read, None, Some(recovered.clone()), Some(at(4)), None);
+            let mut later = worker_read;
+            later.streams[1].volume_pct = 60;
+            state.complete_mixer(&job, Some(late_receipt), Some(later), Some(at(5)), None);
+            assert!(state.qam_mixer_receipt.as_ref().unwrap().is_rejected_stale());
+            assert_eq!(state.report.mixer.as_ref().unwrap().streams, recovered.streams);
+        }
     }
 
     #[test]
