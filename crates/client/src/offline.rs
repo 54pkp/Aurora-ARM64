@@ -273,6 +273,82 @@ mod account_snapshot_reader_tests {
     }
 
     #[test]
+    fn a_complete_looking_prefix_is_not_an_offline_snapshot_after_a_read_failure() {
+        use std::io::{ErrorKind, Read};
+
+        struct FaultAfterPrefix<'a>(Cursor<&'a [u8]>);
+
+        impl Read for FaultAfterPrefix<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let read = self.0.read(buf)?;
+                if read == 0 {
+                    return Err(ErrorKind::Other.into());
+                }
+                Ok(read)
+            }
+        }
+
+        let wire = serde_json::to_vec(&fixture(OWNER, "sample")).unwrap();
+        for budget in [wire.len(), wire.len() + 1] {
+            let input = FaultAfterPrefix(Cursor::new(wire.as_slice()));
+            assert_eq!(
+                read_account_snapshot(input, budget, 1, OWNER, Some("sample")).unwrap_err(),
+                OfflineUnavailable::CorruptCache,
+            );
+            let exact_owner = read_account_snapshot(
+                wire.as_slice(), budget, 1, OWNER, Some("SAMPLE"),
+            ).unwrap();
+            assert_eq!(exact_owner.saved, 1);
+            assert!(exact_owner.apps.is_empty());
+        }
+    }
+
+    #[test]
+    fn offline_preview_and_empty_history_never_replace_a_live_refresh_receipt() {
+        let mut old = fixture(OWNER, "sample");
+        old.apps.push(OwnedApp { app_id: 42, ..Default::default() });
+        let old_wire = serde_json::to_string(&old).unwrap();
+        let mut refresh = CacheRefresh::default();
+        let abandoned = refresh.begin(true);
+        refresh.disconnected();
+
+        let preview = read_account_snapshot(
+            old_wire.as_bytes(), 4096, 0, OWNER, Some("SAMPLE"),
+        ).unwrap();
+        assert_eq!(preview.saved, 1);
+        assert!(preview.apps.iter().map(|app| app.app_id).eq([42]));
+        let empty_wire = serde_json::to_vec(&fixture(OWNER, "sample")).unwrap();
+        let empty = read_account_snapshot(
+            empty_wire.as_slice(), 4096, 0, OWNER, Some("sample"),
+        ).unwrap();
+        assert!(empty.apps.is_empty());
+        assert!(!can_replace(&empty, &old_wire, false));
+        for bad in [b"".as_slice(), br#"{"steam_id":1,"account":"sample","apps":null,"saved":1}"#] {
+            assert_eq!(
+                read_account_snapshot(bad, 4096, 0, OWNER, Some("sample")).unwrap_err(),
+                OfflineUnavailable::CorruptCache,
+            );
+        }
+
+        let declined = refresh.begin(false);
+        assert!(!refresh.received(declined));
+        let current = refresh.begin(true);
+        assert!(!refresh.received(abandoned));
+        assert!(!refresh.can_publish(true));
+        assert!(refresh.received(current));
+        assert!(!refresh.can_publish(false));
+        assert!(refresh.can_publish(true));
+        assert!(!refresh.received(current));
+        assert!(refresh.can_publish(true));
+        refresh.disconnected();
+        assert!(!refresh.received(current));
+        assert!(!refresh.can_publish(true));
+    }
+
+    #[test]
     fn a_large_valid_historical_library_loads_in_full_without_an_age_gate() {
         let mut source = fixture(OWNER, "test");
         source.apps = (1..=16_384)
