@@ -14983,6 +14983,12 @@ fn detail_operation_receipt(action: MainAction, worker: Option<(AppId,u64)>, int
     Id::new((std::mem::discriminant(&action), worker, integrity))
 }
 
+/// Retain the accepted job and its actual active bit, not transfer progress.
+/// None preserves the existing receipt on platforms/no-snapshot sessions.
+fn detail_move_receipt(key: Id, stamp: Option<(u64, bool)>) -> Id {
+    stamp.map_or(key, |(job, active)| key.with(("detail-current-move", job, active)))
+}
+
 pub(super) fn detail_primary_release_matches(receipt: Option<Id>, current: Id, actionable: bool) -> bool {
     actionable && receipt == Some(current)
 }
@@ -15144,6 +15150,12 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     } else {
         legacy_key
     };
+    // Stamp both Detail variants: the Gear Host consumes the legacy receipt,
+    // while ordinary Detail actions consume the more precise current-copy key.
+    // An accepted and terminal move between consecutive paints must retire both.
+    let move_stamp = Library::detail_move_stamp(state, id);
+    let key = detail_move_receipt(key, move_stamp);
+    let legacy_key = detail_move_receipt(legacy_key, move_stamp);
     DetailPrimaryScope { key, legacy_key, actionable: allowed, family_start, ordinary, cancel_scope }
 }
 
@@ -16016,7 +16028,7 @@ fn gear_host_primary(
 fn gear_host_model(
     bp: &mut BigPicture, f: &mut Frame, id: AppId, copy: Option<&model::InstalledGame>,
 ) -> (super::steam_ui::game_menus::GearHostModel, Option<client::LaunchScope>) {
-    use super::steam_ui::game_menus::{GearHostModel, GearHostReceipt, GearHostState};
+    use super::steam_ui::game_menus::GearHostState;
     let copy = copy.filter(|copy| copy.app_id == id);
     let library = with_library(f.app, f.actions, |lib, cx| (
         lib.detail_action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
@@ -16064,16 +16076,247 @@ fn gear_host_model(
                 && row.library == game.library && row.install_dir == game.install_dir)
                 && matches.next().is_none()
         });
-    let key = detail_primary_scope(bp, f, id).legacy_key.with((phase, primary, show_primary, can_uninstall,
-        cancel.map(client::LaunchScope::turn_key)));
-    (GearHostModel {
+    let legacy_key = detail_primary_scope(bp, f, id).legacy_key;
+    (gear_host_receipt_model(legacy_key, phase, primary, show_primary, can_uninstall, cancel,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        volume), cancel)
+}
+
+// Assembly alone: all host eligibility and storage proof were resolved above.
+// The synthetic renderer can exercise this exact receipt without real I/O.
+fn gear_host_receipt_model(
+    legacy_key: Id,
+    phase: super::steam_ui::game_menus::GearHostState,
+    primary: Option<super::steam_ui::game_menus::GearHostAction>,
+    show_primary: bool, can_uninstall: bool, cancel: Option<client::LaunchScope>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    volume: Option<local::odin_storage::LibraryId>,
+) -> super::steam_ui::game_menus::GearHostModel {
+    use super::steam_ui::game_menus::{GearHostModel, GearHostReceipt};
+    GearHostModel {
         state: phase, primary, show_primary, can_uninstall,
         receipt: GearHostReceipt {
-            key,
+            key: legacy_key.with((phase, primary, show_primary, can_uninstall,
+                cancel.map(client::LaunchScope::turn_key))),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             volume,
         },
-    }, cancel)
+    }
+}
+
+
+#[test]
+fn m39p_detail_move_receipt_preserves_scope_and_retires_unpainted_ticket() {
+    let ordinary = Id::new(("detail/current-copy", 42, 7, 9, 10, 20));
+    let legacy = Id::new(("detail/legacy-copy", 42, 7, 9, 10, 20));
+    for base in [ordinary, legacy] {
+        let before = detail_move_receipt(base, None);
+        let moving = detail_move_receipt(base, Some((11, true)));
+        let ended = detail_move_receipt(base, Some((11, false)));
+        let another = detail_move_receipt(base, Some((12, false)));
+        assert_eq!(before, base);
+        assert_ne!(moving, before);
+        assert_ne!(ended, moving);
+        assert_ne!(ended, before);
+        assert_ne!(another, ended);
+        assert!(!detail_primary_release_matches(Some(before), ended, true));
+        assert!(!detail_primary_release_matches(Some(moving), ended, true));
+        assert!(!detail_primary_release_matches(Some(ended), ended, false));
+        assert!(detail_primary_release_matches(Some(ended), ended, true));
+        assert_ne!(detail_move_receipt(base.with("new copy"), Some((11, false))), ended);
+        assert_ne!(detail_move_receipt(base.with("new login or visit"), Some((11, false))), ended);
+    }
+    assert_ne!(detail_move_receipt(ordinary, Some((11, false))),
+               detail_move_receipt(legacy, Some((11, false))));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m39p_gear_update_touch_retires_move_accepted_cancelled_between_draws() {
+    use client::odin_storage::{MoveSnapshot, MoveTicket, Selection};
+    use local::manage::{MovePhase, Progress};
+    use super::steam_ui::game_menus::{
+        draw_gear_menu, GameGearAction, GameGearMenuModel, GameGearMenuState, GearHostAction as A,
+        GearMenuView,
+    };
+
+    // Fake immutable catalogue/copy/session metadata. Never scan a volume,
+    // create a source path, start a transfer or dispatch a returned action.
+    let volume = |root: &str, mount: u64| -> local::odin_storage::LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root":root,"canonical":root,"boot":"fixture-boot","mount":mount,
+            "unique_mount":mount,"mount_point":"/fixture","device":mount,
+            "root_inode":1,"apps_inode":2,"apps_device":mount
+        })).unwrap()
+    };
+    let copy = |app_id, root: &str| model::InstalledGame {
+        app_id, name: "Same title".into(), library: root.into(),
+        install_dir: std::path::Path::new(root).join("steamapps/common/Title"),
+        size_on_disk: 64, last_updated: None, last_update_bytes: None,
+        last_played: None, playtime_minutes: None, state: model::InstallState::UpdateRequired,
+    };
+    let a = copy(42, "/fixture/P");
+    let q = copy(42, "/fixture/Q");
+    let b = copy(43, "/fixture/B");
+    let ticket = |owner, epoch, job, source: &model::InstalledGame| {
+        MoveTicket::new(owner, epoch, source.app_id, job, Selection::selected(
+            volume(source.library.to_str().unwrap(), 10), volume("/fixture/destination", 20),
+        ).unwrap(), source)
+    };
+    let snap = |ticket: MoveTicket, phase: MovePhase, done_bytes: u64| {
+        let mut s = MoveSnapshot::read(ticket, &Progress::default());
+        s.phase = phase;
+        s.done_bytes = done_bytes;
+        s.total_bytes = 64;
+        s
+    };
+    let mut state = client::State::default();
+    state.steam_id = 7;
+    state.launch_epoch = 9;
+    state.account = "fixture".into();
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+
+    let receipts = |state: &client::State, copy: &model::InstalledGame, visit: u64| {
+        // Frozen non-move proof, varying the same current per-App stamp for
+        // the ordinary Detail and the legacy Gear Host receipt assembly.
+        let scope = (copy.app_id, state.steam_id, state.launch_epoch, visit, &copy.library, &copy.install_dir);
+        let stamp = Library::detail_move_stamp(state, copy.app_id);
+        (detail_move_receipt(Id::new(("ordinary", scope)), stamp),
+         detail_move_receipt(Id::new(("legacy", scope)), stamp))
+    };
+    let model = |state: &client::State, copy: &model::InstalledGame| {
+        let phase = gear_host_state(copy.app_id, true, false, None, None, Some(MainAction::Update));
+        let primary = gear_host_primary(phase, !Library::update_blocked_by_move(state, copy.app_id),
+            Some(MainAction::Update), false, false);
+        let host = gear_host_receipt_model(receipts(state, copy, 20).1, phase, primary, true, false, None,
+            Some(volume(copy.library.to_str().unwrap(), 10)));
+        GameGearMenuModel {
+            detail_gear: false, gap6_keyboard_play: None, host: Some(host), storage: None,
+            app_id: copy.app_id, title: copy.name.clone(), is_soundtrack: false, installed: true,
+            favorite: false, hidden: false, private: Some(false), can_open_controller: true,
+            can_manage_controller_defaults: true, can_reset_controller_defaults: true,
+            can_move_install: true, has_multiple_copies: true, can_manage_local_collections: false,
+            local_collections: vec![], steam_account: state.steam_id,
+            steam_static_rows: vec![], steam_read_only_collections: vec![],
+        }
+    };
+    let before = receipts(&state, &a, 20);
+    let before_q = receipts(&state, &q, 20);
+    let initial = model(&state, &a);
+    assert_eq!(initial.host.as_ref().unwrap().primary, Some(A::Update));
+
+    // The genuine reducer filters unaccepted, stale/foreign and zero-job move
+    // events. Unrelated same-title app B must not change A's receipt.
+    state.apply(&client::Event::MoveProgressScoped(snap(ticket(7,9,70,&a),MovePhase::Copying,4)));
+    for bad in [ticket(7,8,71,&a), ticket(8,9,72,&a), ticket(7,9,0,&a)] {
+        state.apply(&client::Event::MoveAccepted(snap(bad, MovePhase::Preparing, 0)));
+        assert_eq!(receipts(&state, &a, 20), before);
+    }
+    let other = ticket(7,9,73,&b);
+    state.apply(&client::Event::MoveAccepted(snap(other, MovePhase::Preparing, 0)));
+    assert_eq!(receipts(&state, &a, 20), before);
+    let before_b = receipts(&state, &b, 20);
+
+    for scale in [1.0, 1.5] {
+        // New exact retained pair after the preceding loop's terminal.
+        let old = model(&state, &a);
+        let old_keys = receipts(&state, &a, 20);
+        let old_q = receipts(&state, &q, 20);
+        let old_host = old.host.as_ref().unwrap().clone();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.,1080.));
+        let mut gear = GameGearMenuState::new(a.app_id, 0.0);
+        gear.observe_login(state.steam_id, state.launch_epoch);
+        let row = Id::unique(("sp-gear-row", a.app_id, GearMenuView::Root as u8, "host_update", 0usize));
+        gear.focus.current = Some(row);
+        let mut now = 1.0;
+        let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, events| {
+            now += 0.1;
+            let mut result = (None, false);
+            textures.finish(&mut ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events,
+                ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(gear, ui, screen, scale, now, 0.0, model);
+            }));
+            result
+        };
+        assert_eq!(frame(&mut gear, &old, vec![]), (None, false));
+        assert_eq!(frame(&mut gear, &old, vec![]), (None, false));
+        assert_eq!(gear.focus.current, Some(row));
+        let original_rect = gear.focus.focused().expect("actual Update row").0;
+        let pos = original_rect.center();
+        assert!(screen.contains(pos));
+        let touch = |id, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None
+        };
+        let primary = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE
+        };
+        assert_eq!(frame(&mut gear, &old, vec![
+            touch(10, egui::TouchPhase::Start), primary(true)]), (None, false));
+
+        // Accepted and terminal happen entirely between this down and next
+        // retained paint. The active state is examined but deliberately not drawn.
+        let job = if scale == 1.0 { 80 } else { 81 };
+        let moving = ticket(7,9,job,&a);
+        state.apply(&client::Event::MoveAccepted(snap(moving.clone(),MovePhase::Preparing,0)));
+        assert_eq!(Library::detail_move_stamp(&state, 42), Some((job,true)));
+        let active = receipts(&state, &a, 20);
+        assert_ne!(active.0, old_keys.0);
+        assert_ne!(active.1, old_keys.1);
+        assert_ne!(receipts(&state, &q, 20), old_q);
+        assert_eq!(model(&state,&a).host.unwrap().primary, None);
+        assert_eq!(model(&state,&q).host.unwrap().primary, None);
+        state.apply(&client::Event::MoveProgressScoped(snap(moving.clone(),MovePhase::Copying,12)));
+        assert_eq!(receipts(&state,&a,20), active);
+        state.apply(&client::Event::MoveTerminal {
+            snapshot:snap(moving.clone(),MovePhase::Cancelled,12),result:Err("fixture stop".into())
+        });
+        assert_eq!(Library::detail_move_stamp(&state, 42), Some((job,false)));
+        assert!(!Library::update_blocked_by_move(&state,42));
+        let fresh_keys = receipts(&state, &a, 20);
+        let fresh = model(&state,&a);
+        let fresh_host = fresh.host.as_ref().unwrap().clone();
+        assert_eq!(old_host.primary, fresh_host.primary);
+        assert_eq!(fresh_host.primary, Some(A::Update));
+        assert_eq!(old_host.receipt.volume, fresh_host.receipt.volume);
+        assert_ne!(old_host.receipt, fresh_host.receipt);
+        assert_ne!(fresh_keys.0, old_keys.0);
+        assert_ne!(fresh_keys.1, old_keys.1);
+        assert_ne!(fresh_keys.0, active.0);
+        assert_ne!(receipts(&state, &q, 20), old_q);
+        assert_ne!(receipts(&state, &q, 20), fresh_keys);
+        assert_ne!(receipts(&state, &a, 21), fresh_keys);
+        assert_eq!(receipts(&state, &b, 20), before_b);
+        assert!(!detail_primary_release_matches(Some(old_keys.0),fresh_keys.0,true));
+        assert!(!detail_primary_release_matches(Some(old_keys.1),fresh_keys.1,true));
+        assert!(detail_primary_release_matches(Some(fresh_keys.0),fresh_keys.0,true));
+        state.apply(&client::Event::MoveProgressScoped(snap(moving,MovePhase::Copying,25)));
+        assert_eq!(receipts(&state,&a,20), fresh_keys);
+
+        // Same ID, same exact row, still Update; neither an old contact nor
+        // a projected pointer release can emit a queue action here.
+        assert_eq!(frame(&mut gear,&fresh,vec![
+            touch(10,egui::TouchPhase::End), primary(false)]),(None,false));
+        assert_eq!(gear.focus.current, Some(row));
+        assert_eq!(gear.focus.focused().expect("retained current Update").0, original_rect);
+        assert_eq!(frame(&mut gear,&fresh,vec![]),(None,false));
+        assert_eq!(frame(&mut gear,&fresh,vec![
+            touch(11,egui::TouchPhase::Start),primary(true)]),(None,false));
+        assert_eq!(frame(&mut gear,&fresh,vec![
+            touch(11,egui::TouchPhase::End),primary(false)]),
+            (Some(GameGearAction::Host(a.app_id,A::Update,fresh_host.receipt)),true));
+        // Returned actions are only compared, never actually dispatched.
+    }
+    assert_ne!(receipts(&state,&a,20),before);
+    assert_ne!(receipts(&state,&q,20),before_q);
+    state.launch_epoch = 10;
+    assert_eq!(Library::detail_move_stamp(&state,42),None);
 }
 
 #[test]

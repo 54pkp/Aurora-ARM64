@@ -334,6 +334,12 @@ fn project_deferred_update_labels<T>(
 }
 
 impl super::Library {
+    /// Same accepted per-App move identity used by Downloads. A terminal
+    /// ticket remains receipt evidence even if no active move was ever painted.
+    pub(crate) fn detail_move_stamp(state: &client::State, app_id: AppId) -> Option<(u64, bool)> {
+        update_move_identity(state, app_id)
+    }
+
     /// Read-only per-App eligibility for the Downloads projection and the
     /// subsequent screen's single/batch controls. No scan or storage action.
     pub(crate) fn update_blocked_by_move(state: &client::State, app_id: AppId) -> bool {
