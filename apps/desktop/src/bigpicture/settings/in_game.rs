@@ -721,11 +721,33 @@ mod tests {
         }
     }
 
+    // Match the frozen M42E host-replay fixture: the empty future is packed
+    // before construction, and the large initialized state lives in its pinned
+    // heap frame while the real replay is called. No executor or extra stack.
+    #[inline(never)]
+    fn recording_fixture_frame<T, R>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T) -> R,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = R>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value)
+        })
+    }
+
+    fn with_recording_fixture<T, R>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T) -> R) -> R {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut frame = recording_fixture_frame(make, visit);
+        match frame.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("recording fixture has no pending work"),
+        }
+    }
+
     #[test]
     fn w53_m42n_recording_readback_follows_cancel_pending_and_unbind() {
-        use crate::bigpicture::input::menu_chords::{self, Draft, EditScope, MenuChords, Which};
-        use crate::bigpicture::settings::SettingsPageLayout;
-
         const CHILD: &str = "AURORA_M42N_RECORDING_HOTKEY_FIXTURE";
         const DONE: &str = "m42n-recording-hotkey-fixture-done";
         if std::env::var_os(CHILD).is_none() {
@@ -734,7 +756,7 @@ mod tests {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", exact, "--nocapture", "--skip", "--demo",
                     "--skip", "--no-local", "--skip", "--no-auto-login"])
-                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+                .env(CHILD, "1").output().unwrap();
             assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
                 "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
@@ -743,8 +765,19 @@ mod tests {
             .unwrap().expect("private demo profile");
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
-        let mut app = crate::app::SteamApp::new(
-            &eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        with_recording_fixture(
+            || crate::app::SteamApp::new(
+                &eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| run_recording_readback_cases(app, &ctx),
+        );
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn run_recording_readback_cases(app: &mut crate::app::SteamApp, ctx: &egui::Context) {
+        use crate::bigpicture::input::menu_chords::{MenuChords, Which};
+        use crate::bigpicture::settings::SettingsPageLayout;
+
         assert!(app.demo);
         app.demo = false;
         app.state.phase = client::state::Phase::LoggedIn;
@@ -769,7 +802,7 @@ mod tests {
             prefs["bp_menu_chords"] = serde_json::json!({"76561198000000001": pair});
             serde_json::from_value(prefs).unwrap()
         };
-        app.prefs = prefs_with(&app, &committed);
+        app.prefs = prefs_with(app, &committed);
 
         // Read both real screen projections with the same scoped Prefs. The
         // Recording page never owns an edit; an unbound card in an idle visit
@@ -785,11 +818,41 @@ mod tests {
             assert_eq!(hotkey_card_value(app, hotkeys::MANUAL), Some((manual.into(), enabled)));
             assert_eq!(hotkey_card_value(app, hotkeys::RECENT), Some((recent.into(), enabled)));
         };
-        assert_readback(&app, &manual_caption, &recent_caption, true);
+        assert_readback(app, &manual_caption, &recent_caption, true);
 
         // Real modal reducer: start with an unbind draft, then fresh Escape.
         // It must restore the source and retain the original committed pair.
-        let mut bp = BigPicture { active: true, ..Default::default() };
+        with_recording_fixture(
+            || BigPicture { active: true, ..Default::default() },
+            |bp| run_recording_cancel_frames(app, ctx, bp, &committed, &manual_caption, &recent_caption),
+        );
+        assert_readback(app, &manual_caption, &recent_caption, true);
+
+        let mut cleared = committed.clone();
+        cleared.set(Which::Manual, None);
+        let shown = app.prefs.menu_chord_view(Some(scope));
+        assert!(app.prefs.request_menu_chords(scope, shown, cleared.clone()));
+        assert_readback(app, &format!("{} · {}", manual_caption, t!("Pending")),
+            &format!("{} · {}", recent_caption, t!("Pending")), false);
+
+        // Inject the persisted receipt through the actual Prefs wire shape;
+        // never drive the runtime writer, recording manager or any real state.
+        app.prefs = prefs_with(app, &cleared);
+        assert_readback(app, t!("Not bound"), &recent_caption, true);
+        app.exiting = true;
+        assert_eq!(hotkey_card_value(app, hotkeys::MANUAL), Some((t!("Unavailable").into(), false)));
+        let mut rows = Vec::new();
+        SettingsPageLayout::append_recording_bindings(&mut rows, app, Some(owner), true);
+        assert!(rows.is_empty());
+    }
+
+    #[inline(never)]
+    fn run_recording_cancel_frames(
+        app: &mut crate::app::SteamApp, ctx: &egui::Context, bp: &mut BigPicture,
+        committed: &crate::bigpicture::input::menu_chords::MenuChords,
+        manual_caption: &str, recent_caption: &str,
+    ) {
+        use crate::bigpicture::input::menu_chords::{self, Draft, EditScope, Which};
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.open_settings_at(OVERLAY, 1.0);
         let [manual_id, _] = recording_hotkey_rows();
@@ -808,13 +871,13 @@ mod tests {
             }, |ui| {
                 let mut actions = Vec::new();
                 let mut frame = Frame {
-                    app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: 1.42,
+                    app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.42,
                     view, pad: 24.0, now: if cancel { 1.02 } else { 1.0 },
                     x: false, y: false, lt: false, rt: false, lb: false, rb: false,
                     start: false, stick_scroll: 0.0,
                 };
                 if phase == 0 {
-                    let Some(visit) = Visit::current(&bp, &frame, ui.ctx()) else { return };
+                    let Some(visit) = Visit::current(bp, &frame, ui.ctx()) else { return };
                     let mut draft = Draft::new(EditScope { owner: visit.owner, visit: visit.visit,
                         opened: visit.opened, viewport: visit.viewport },
                         Which::Manual, committed.clone(), ui.ctx().cumulative_frame_nr());
@@ -822,42 +885,23 @@ mod tests {
                     menu_chords::store_draft(ui.ctx(), Some(draft));
                     observed.0 = menu_chords::draft(ui.ctx()).is_some();
                 } else if cancel {
-                    hotkeys::row_groups(&mut bp, &mut frame, ui.ctx());
+                    hotkeys::row_groups(bp, &mut frame, ui.ctx());
                     observed.1 = menu_chords::draft(ui.ctx()).is_none();
                     observed.2 = frame.actions.is_empty();
                 } else {
                     live_faces[phase - 2] =
-                        hotkey_card_in_visit(&bp, &frame, ui.ctx(), hotkeys::MANUAL)
+                        hotkey_card_in_visit(bp, &frame, ui.ctx(), hotkeys::MANUAL)
                             .is_some_and(|v| v.0 == manual_caption && v.1 == focused)
-                        && hotkey_card_in_visit(&bp, &frame, ui.ctx(), hotkeys::RECENT)
+                        && hotkey_card_in_visit(bp, &frame, ui.ctx(), hotkeys::RECENT)
                             .is_some_and(|v| v.0 == recent_caption && v.1 == focused)
-                        && hotkey_card_in_visit(&bp, &frame, ui.ctx(), "w50-menu-chord-guide")
+                        && hotkey_card_in_visit(bp, &frame, ui.ctx(), "w50-menu-chord-guide")
                             .is_some_and(|v| v.1); // unrelated card keeps its existing rule
                 }
             });
-            crate::test_textures::finish_frame(&ctx, &mut out);
+            crate::test_textures::finish_frame(ctx, &mut out);
         }
         assert_eq!(observed, (true, true, true));
         assert_eq!(live_faces, [true, true], "only current edit visits enable the saved recording captions");
         assert_eq!(bp.focus.current, Some(manual_id));
-        assert_readback(&app, &manual_caption, &recent_caption, true);
-
-        let mut cleared = committed.clone();
-        cleared.set(Which::Manual, None);
-        let shown = app.prefs.menu_chord_view(Some(scope));
-        assert!(app.prefs.request_menu_chords(scope, shown, cleared.clone()));
-        assert_readback(&app, &format!("{} · {}", manual_caption, t!("Pending")),
-            &format!("{} · {}", recent_caption, t!("Pending")), false);
-
-        // Inject the persisted receipt through the actual Prefs wire shape;
-        // never drive the runtime writer, recording manager or any real state.
-        app.prefs = prefs_with(&app, &cleared);
-        assert_readback(&app, t!("Not bound"), &recent_caption, true);
-        app.exiting = true;
-        assert_eq!(hotkey_card_value(&app, hotkeys::MANUAL), Some((t!("Unavailable").into(), false)));
-        let mut rows = Vec::new();
-        SettingsPageLayout::append_recording_bindings(&mut rows, &app, Some(owner), true);
-        assert!(rows.is_empty());
-        println!("{DONE}");
     }
 }
