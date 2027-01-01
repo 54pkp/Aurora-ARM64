@@ -5,7 +5,7 @@ use crate::{State, StopReviewTicket};
 use model::{AppId, SteamId};
 use std::{
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -180,6 +180,12 @@ pub(crate) struct LobbyWitness {
     context: LobbyContext,
     lobby: u64,
 }
+enum WitnessRead<T> {
+    Current(T),
+    Busy,
+    Retired,
+}
+
 impl LobbyWitness {
     fn current(&self) -> bool {
         self.with_current(|| ()).is_some()
@@ -189,14 +195,30 @@ impl LobbyWitness {
     /// never waits for the seat and must span only synchronous local work,
     /// never a network response. Contention or stale proof fails closed.
     fn with_current<T>(&self, handoff: impl FnOnce() -> T) -> Option<T> {
-        let seat = self.seat.upgrade()?;
-        let state = seat.try_lock().ok()?;
-        if state.retired || state.revision != self.revision
-            || state.confirmed != Some((self.context, self.lobby)) {
-            return None;
+        match self.read_current(handoff) {
+            WitnessRead::Current(result) => Some(result),
+            WitnessRead::Busy | WitnessRead::Retired => None,
         }
-        Some(handoff())
     }
+
+    fn read_current<T>(&self, read: impl FnOnce() -> T) -> WitnessRead<T> {
+        let Some(seat) = self.seat.upgrade() else {
+            return WitnessRead::Retired;
+        };
+        let state = match seat.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return WitnessRead::Busy,
+            Err(TryLockError::Poisoned(_)) => return WitnessRead::Retired,
+        };
+        if state.retired
+            || state.revision != self.revision
+            || state.confirmed != Some((self.context, self.lobby))
+        {
+            return WitnessRead::Retired;
+        }
+        WitnessRead::Current(read())
+    }
+
     pub(crate) fn same_current(&self, current: &Self) -> bool {
         self.seat.ptr_eq(&current.seat)
             && self.revision == current.revision
@@ -371,6 +393,10 @@ impl LobbyInviteRequest {
         let expires = Instant::now() + COMMAND_TTL;
         let pending = LobbyInvitePending {
             scope,
+            confirm_witness: match &phase {
+                Phase::Prepare => None,
+                Phase::Confirm(offer) => Some(offer.witness.clone()),
+            },
             expires,
             admission: admission.clone(),
             permit: Some(permit.clone()),
@@ -408,6 +434,7 @@ impl Work {
 
 pub struct LobbyInvitePending {
     scope: Scope,
+    confirm_witness: Option<LobbyWitness>,
     expires: Instant,
     admission: Arc<Admission>,
     permit: Option<Arc<Permit>>,
@@ -432,7 +459,8 @@ impl LobbyInvitePending {
     pub fn is_finished(&self) -> bool {
         self.finished
     }
-    /// Same visible actor/launch/lobby/recipient only. A retired result is
+    /// Same visible actor/launch/lobby/recipient and, for confirmation, the
+    /// same authoritative lobby revision only. A retired result is
     /// never applied to a newly opened picker. A timeout with no actor
     /// receipt is Unknown, not a promise that nothing was sent.
     pub fn poll_current(&mut self, state: &State) -> Option<LobbyInviteResult> {
@@ -447,7 +475,21 @@ impl LobbyInvitePending {
     }
     fn poll(&mut self) -> Option<LobbyInviteResult> {
         use oneshot::error::TryRecvError;
-        let result = match self.recv.try_recv() {
+        // The projected State can still have the same AppId and lobby ID
+        // after the actor retires or replaces that lobby. Consume a confirm
+        // reply under its original revision, not a freshly sampled proof.
+        let receipt = match &self.confirm_witness {
+            Some(witness) => match witness.read_current(|| self.recv.try_recv()) {
+                WitnessRead::Current(receipt) => receipt,
+                WitnessRead::Busy => Err(TryRecvError::Empty),
+                WitnessRead::Retired => {
+                    self.retire();
+                    return None;
+                }
+            },
+            None => self.recv.try_recv(),
+        };
+        let result = match receipt {
             Ok(LobbyInviteResult::Ready(offer)) if !offer.is_live() => {
                 LobbyInviteResult::Finished(LobbyInviteStatus::Expired)
             }
@@ -837,6 +879,82 @@ mod tests {
                     Some(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted))));
             }
         }
+    }
+
+    #[test]
+    fn m45g_invite_replaced_lobby_retires_late_failure_and_accepts_new_confirmation() {
+        let seat = LobbySeat::default();
+        let snapshot = state();
+        let scope = Scope::from_state(&snapshot, 8).unwrap();
+        let old_proof = proof(&seat);
+        let lane = InviteLane::default();
+        let (review, offer) = ActorReview::new(scope, old_proof.clone());
+        let mut review = Some(review);
+        let (req, mut old_pending) =
+            LobbyInviteRequest::new(&lane, scope, Phase::Confirm(offer), || {}).unwrap();
+        let old_work = req.claim().unwrap();
+        let Phase::Confirm(offer) = &old_work.phase else { panic!("wrong phase") };
+        let status = submit_once(
+            &mut review, offer, &old_proof, || old_work.commit_submission(), || false,
+        );
+        assert_eq!(status, LobbyInviteStatus::TransportFailed);
+
+        // The CM enqueue was already attempted when a self-leave/rejoin
+        // replaced the lobby. Even the exact same projected IDs are stale.
+        seat.revoke_matching(context(), 55);
+        let new_proof = proof(&seat);
+        assert!(scope.current(&snapshot));
+        assert!(!old_proof.same_current(&new_proof));
+        old_work.finish(LobbyInviteResult::Finished(status));
+        assert!(old_pending.poll_current(&snapshot).is_none(), "old failure became visible");
+        assert!(old_pending.is_finished());
+
+        let (review, offer) = ActorReview::new(scope, new_proof.clone());
+        let mut review = Some(review);
+        let (req, mut new_pending) =
+            LobbyInviteRequest::new(&lane, scope, Phase::Confirm(offer), || {}).unwrap();
+        let new_work = req.claim().unwrap();
+        let Phase::Confirm(offer) = &new_work.phase else { panic!("wrong phase") };
+        let submissions = Cell::new(0);
+        let status = submit_once(
+            &mut review, offer, &new_proof, || new_work.commit_submission(), || {
+                submissions.set(submissions.get() + 1);
+                true
+            },
+        );
+        assert_eq!(status, LobbyInviteStatus::TransportSubmitted);
+        assert_eq!(submissions.get(), 1);
+        new_work.finish(LobbyInviteResult::Finished(status));
+        assert!(matches!(new_pending.poll_current(&snapshot),
+            Some(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted))));
+        assert!(new_pending.poll_current(&snapshot).is_none());
+    }
+
+    #[test]
+    fn m45g_invite_reply_waits_on_busy_seat_without_losing_current_failure() {
+        let seat = LobbySeat::default();
+        let snapshot = state();
+        let scope = Scope::from_state(&snapshot, 8).unwrap();
+        let proof = proof(&seat);
+        let lane = InviteLane::default();
+        let (review, offer) = ActorReview::new(scope, proof.clone());
+        let mut review = Some(review);
+        let (req, mut pending) =
+            LobbyInviteRequest::new(&lane, scope, Phase::Confirm(offer), || {}).unwrap();
+        let work = req.claim().unwrap();
+        let Phase::Confirm(offer) = &work.phase else { panic!("wrong phase") };
+        let status = submit_once(
+            &mut review, offer, &proof, || work.commit_submission(), || false,
+        );
+        assert_eq!(status, LobbyInviteStatus::TransportFailed);
+        work.finish(LobbyInviteResult::Finished(status));
+        let guard = seat.0.lock().unwrap();
+        assert!(pending.poll_current(&snapshot).is_none());
+        assert!(!pending.is_finished(), "a busy live seat is not retired");
+        drop(guard);
+        assert!(matches!(pending.poll_current(&snapshot),
+            Some(LobbyInviteResult::Finished(LobbyInviteStatus::TransportFailed))));
+        assert!(pending.is_finished());
     }
 
     #[test]
