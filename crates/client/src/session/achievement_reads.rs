@@ -657,4 +657,86 @@ mod tests {
         assert_eq!(state.achievements.get(&730), Some(&(0, 0)));
         assert!(matches!(state.achievement_list.get(&730), Some(Ok(list)) if list.is_empty()));
     }
+
+    #[test]
+    fn w53_same_game_reopen_fences_older_receipts_before_retry_returns() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let login = super::super::login_events::LoginEvents::new(&output);
+        let mut state = crate::State::default();
+        let mut reads = Reads::default();
+        let reply = |app_id, language: &str, result| Event::Achievements {
+            app_id, language: language.into(), result,
+        };
+        let named = |name: &str| Ok(vec![model::Achievement {
+            name: name.into(), unlocked: true, ..Default::default()
+        }]);
+
+        reads.begin(7, "english", false, &login.events)(localized_fixture("english"));
+        state.apply(&rx.try_recv().unwrap());
+        let older = reads.begin(7, "english", false, &login.events);
+        let other = reads.begin(8, "english", false, &login.events);
+        let reopened = reads.begin(7, "english", false, &login.events);
+        // A can be visited twice with exactly the same app and language.
+        // The previous A must not publish even while the second A is pending.
+        older(reply(7, "english", named("obsolete")));
+        reopened(reply(8, "english", named("wrong game")));
+        reopened(reply(7, "french", named("wrong locale")));
+        assert!(rx.try_recv().is_err(), "older visit or mismatched reply was enqueued");
+
+        other(reply(8, "english", named("other game")));
+        reopened(reply(7, "english", Err("retry needed".into())));
+        state.apply(&rx.try_recv().unwrap());
+        state.apply(&rx.try_recv().unwrap());
+        assert!(state.achievement_refresh_failed.contains(&7));
+        assert!(!state.achievement_refresh_failed.contains(&8));
+        assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows[0].name == "english fixture"));
+
+        let delayed_retry = reads.begin(7, "english", false, &login.events);
+        let current_retry = reads.begin(7, "english", false, &login.events);
+        current_retry(reply(7, "english", Ok(vec![])));
+        delayed_retry(reply(7, "english", Err("obsolete retry".into())));
+        state.apply(&rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err(), "superseded retry published after the empty result");
+        assert!(!state.achievement_refresh_failed.contains(&7));
+        assert_eq!(state.achievements.get(&7), Some(&(0, 0)));
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows.is_empty()));
+        reads.begin(7, "english", false, &login.events)(reply(7, "english", named("restored")));
+        state.apply(&rx.try_recv().unwrap());
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows[0].name == "restored"));
+        assert!(matches!(state.achievement_list.get(&8), Some(Ok(rows)) if rows[0].name == "other game"));
+    }
+
+    #[test]
+    fn w53_login_replacement_blocks_same_game_and_unrequested_old_game_replies() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let reply = |app_id, result| Event::Achievements {
+            app_id, language: "english".into(), result,
+        };
+        let old_login = super::super::login_events::LoginEvents::new(&output);
+        let mut old_reads = Reads::default();
+        let late_same = old_reads.begin(7, "english", false, &old_login.events);
+        let late_other = old_reads.begin(8, "english", false, &old_login.events);
+        drop(old_login);
+
+        // A fresh account has new ordering state and can reuse both identifiers.
+        let new_login = super::super::login_events::LoginEvents::new(&output);
+        let mut new_reads = Reads::default();
+        let same = new_reads.begin(7, "english", false, &new_login.events);
+        late_same(reply(7, Err("previous account".into())));
+        assert!(rx.try_recv().is_err(), "retired account delivered into pending same game");
+        same(localized_fixture("english"));
+        late_other(reply(8, Ok(vec![])));
+        let mut new_state = crate::State::default();
+        new_state.apply(&rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err(), "retired account delivered an unrequested game");
+        assert!(!new_state.achievement_list.contains_key(&8));
+        assert!(!new_state.achievement_refresh_failed.contains(&7));
+        assert_eq!(new_state.achievements.get(&7), Some(&(1, 1)));
+        new_reads.begin(8, "english", false, &new_login.events)(reply(8, Ok(vec![])));
+        new_state.apply(&rx.try_recv().unwrap());
+        assert!(matches!(new_state.achievement_list.get(&8), Some(Ok(rows)) if rows.is_empty()));
+    }
 }

@@ -145,7 +145,10 @@ fn collect_reply(v: &serde_json::Value, found: &mut CellCatalog, cdns: &mut CdnC
         {
             continue;
         }
-        let cell = s.get("cell_id").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
+        // A directory cell must survive conversion intact; truncation can
+        // replace a real region with a different server under the same key.
+        let cell = s.get("cell_id").and_then(|c| c.as_u64())
+            .and_then(|c| u32::try_from(c).ok()).unwrap_or(0);
         let host = s.get("host").and_then(|h| h.as_str()).unwrap_or_default().trim().to_string();
         let raw_vhost = s.get("vhost").and_then(|h| h.as_str()).unwrap_or_default().trim();
         let vhost = if raw_vhost.is_empty() { host.clone() } else { raw_vhost.to_string() };
@@ -471,6 +474,55 @@ mod tests {
         let (initial, empty) = run(vec![reply(vec![])]);
         assert!(initial.is_empty());
         assert!(normalize_regions(empty).is_empty());
+    }
+
+
+    #[test]
+    fn m46t_out_of_range_cell_cannot_publish_a_valid_selection() {
+        use super::*;
+        use futures_util::FutureExt;
+
+        let bad = serde_json::json!({"response":{"servers":[
+            {"type":"SteamCache","cell_id":u64::from(u32::MAX) + 8,"host":"cache2-fra.fixture.invalid"},
+            {"type":"OpenCache","cell_id":u64::MAX,"host":"cache3-ams.fixture.invalid"}
+        ]}});
+        let good = serde_json::json!({"response":{"servers":[
+            {"type":"SteamCache","cell_id":7,"host":"cache1-hgh.fixture.invalid"},
+            {"type":"OpenCache","cell_id":u32::MAX,"host":"cache1-zzz.fixture.invalid"}
+        ]}});
+        let mut early=EarlyCatalog::default();
+        let (mut found,mut cdns)=(CellCatalog::new(),CdnCatalog::new());
+        let mut initial=Vec::new();
+        collect_completed_batch(
+            futures_util::stream::iter([(0,Some(bad)),(1,Some(good))]),
+            &mut early,&mut |rows| initial.push(rows),&mut found,&mut cdns,
+        ).now_or_never().expect("synthetic replies are immediately ready");
+
+        let final_rows=catalog_rows(&found,&cdns);
+        assert_eq!(initial.len(),1);
+        for rows in [&initial[0],&final_rows] {
+            let row=rows.iter().find(|r| r.cell_id==7).expect("expected exact key");
+            assert_eq!((&*row.name,&*row.host),("Hangzhou (HGH)","cache1-hgh.fixture.invalid"));
+            let boundary=rows.iter().find(|r| r.cell_id==u32::MAX).expect("exact u32 boundary");
+            assert_eq!((&*boundary.name,&*boundary.host),("ZZZ","cache1-zzz.fixture.invalid"));
+        }
+    }
+
+    #[test]
+    fn m46t_refreshed_catalog_cannot_recreate_missing_cell_from_wrong_id() {
+        use super::*;
+        let reply=serde_json::json!({"response":{"servers":[
+            {"type":"SteamCache","cell_id":u64::from(u32::MAX) + 12,"host":"cache9-nrt.fixture.invalid"},
+            {"type":"SteamCache","cell_id":12,"host":"cache1-hnd.fixture.invalid"},
+            {"type":"CDN","cell_id":u64::MAX,"host":"edge.fastly.fixture.invalid"}
+        ]}});
+        let (mut found,mut cdns)=(CellCatalog::new(),CdnCatalog::new());
+        collect_reply(&reply,&mut found,&mut cdns);
+        let rows=catalog_rows(&found,&cdns);
+        assert!(rows.iter().all(|r| r.cell_id!=11),"removed saved cell 11 must stay absent");
+        assert_eq!(rows.iter().map(|r| (r.cell_id,r.name.as_str())).collect::<Vec<_>>(),
+            [(12,"Tokyo"),(0,"Fastly (CDN)")]);
+        assert_eq!(rows[1].host,"edge.fastly.fixture.invalid");
     }
 
     #[test]

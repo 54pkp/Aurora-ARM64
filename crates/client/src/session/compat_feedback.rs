@@ -1636,4 +1636,78 @@ mod tests {
             assert!(t.lane.lock().unwrap().is_live()); // new generation only
         }
     }
+
+    #[tokio::test]
+    async fn m46t_feedback_closed_success_cannot_replace_reopened_draft_or_cancel() {
+        let s = page_state(OWNER, 11);
+        let tape = Arc::new(Tape::new(&[FRESH, FRESH, AGREE, AGREE]));
+        let (mut old, opening) = s.open_compatibility_feedback(APP).unwrap();
+        drive(opening, OWNER, 11, true, &tape).await;
+        let review = old.review(&s, APP, Choice::Agree).unwrap();
+        let sent = old.confirm(&s, APP, review).unwrap();
+        drive(sent.clone(), OWNER, 11, true, &tape).await;
+        // Real Work::perform produced a successful reply, but the caller
+        // closes before painting it. A write is never claimed retracted.
+        assert_eq!(old.inbox.len(), 1);
+        assert_eq!(old.withdraw(), Event::Failed(Error::Unverified));
+        assert!(old.inbox.is_empty());
+
+        let (mut reopened, read) = s.open_compatibility_feedback(APP).unwrap();
+        assert_eq!(reopened.poll(&s, APP), Event::Loading);
+        drive(read, OWNER, 11, true, &tape).await;
+        let observed = decode_state(AGREE).unwrap();
+        assert_eq!(reopened.poll(&s, APP), Event::Ready(observed));
+        let choice = Choice::Disagree(Reasons::selected([Reason::Input]));
+        let review = reopened.review(&s, APP, choice).unwrap();
+        drive(sent, OWNER, 11, true, &tape).await;
+        assert!(reopened.poll(&s, APP) == (Event::Reviewing { observed, choice }));
+        assert_eq!(old.poll(&s, APP), Event::Failed(Error::Unverified));
+
+        let queued = reopened.confirm(&s, APP, review).unwrap();
+        assert_eq!(reopened.withdraw(), Event::Cancelled);
+        drive(queued, OWNER, 11, true, &tape).await;
+        assert_eq!(reopened.poll(&s, APP), Event::Cancelled);
+        tape.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read, Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn m46t_feedback_rejection_recheck_requires_new_same_choice_review() {
+        let s = page_state(OWNER, 11);
+        let choice = Choice::Disagree(Reasons::selected([Reason::Legibility]));
+        let mut denied = Tape::new(&[FRESH, FRESH]);
+        denied.write = Err(Error::Rejected(15));
+        let denied = Arc::new(denied);
+        let (mut old, open) = s.open_compatibility_feedback(APP).unwrap();
+        drive(open, OWNER, 11, true, &denied).await;
+        let stale = old.review(&s, APP, choice).unwrap();
+        let approved = old.review(&s, APP, choice).unwrap();
+        let sent = old.confirm(&s, APP, approved).unwrap();
+        drive(sent.clone(), OWNER, 11, true, &denied).await;
+        assert_eq!(old.poll(&s, APP), Event::Failed(Error::Rejected(15)));
+        assert_eq!(old.withdraw(), Event::Failed(Error::Rejected(15)));
+
+        // Same login, app and transport lane. Only a fresh, explicit review
+        // can turn this read-only recheck into a new submission.
+        let mut recovered = Tape::new(&[FRESH, FRESH, DISAGREE]);
+        *recovered.lane.get_mut().unwrap() = denied.lane.lock().unwrap().clone();
+        let recovered = Arc::new(recovered);
+        let (mut reopened, read) = s.open_compatibility_feedback(APP).unwrap();
+        drive(read, OWNER, 11, true, &recovered).await;
+        let observed = decode_state(FRESH).unwrap();
+        assert_eq!(reopened.poll(&s, APP), Event::Ready(observed));
+        recovered.check(&[Call::Read]);
+        let fresh = reopened.review(&s, APP, choice).unwrap();
+        drive(sent, OWNER, 11, true, &denied).await;
+        assert!(reopened.confirm(&s, APP, stale).is_none());
+        assert!(reopened.poll(&s, APP) == (Event::Reviewing { observed, choice }));
+        recovered.check(&[Call::Read]);
+
+        let retry = reopened.confirm(&s, APP, fresh).unwrap();
+        drive(retry.clone(), OWNER, 11, true, &recovered).await;
+        drive(retry, OWNER, 11, true, &recovered).await;
+        assert_eq!(reopened.poll(&s, APP), Event::ConfirmedOpinion(decode_state(DISAGREE).unwrap()));
+        denied.check(&[Call::Read, Call::Read, Call::Set(choice)]);
+        recovered.check(&[Call::Read, Call::Read, Call::Set(choice), Call::Read]);
+    }
+
 }

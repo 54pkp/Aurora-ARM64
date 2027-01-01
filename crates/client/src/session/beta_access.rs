@@ -341,4 +341,28 @@ mod tests {
         assert_eq!(receipt.result, AppBetaResult::SessionChanged);
         assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7,11,42,3));
     }
+
+    #[test]
+    fn w53_m46t_beta_populated_and_empty_results_keep_their_request_identity() {
+        let new_pending = |app_id, request_id| {
+            let (reply, recv) = oneshot::channel();
+            (Pending { owner: 7, epoch: 11, app_id, request_id, secret: Secret(Vec::new()), reply }, recv)
+        };
+        let (old, mut old_recv) = new_pending(42, 10);
+        let (current, mut current_recv) = new_pending(43, 11);
+        // Complete the current response first. An empty success envelope is
+        // not proof of any available branch and cannot reuse the old result.
+        current.complete(decode_metadata(RESPONSE_EMSG, &[0x08, 1]));
+        let receipt = current_recv.try_recv().expect("current application's empty reply");
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7, 11, 43, 11));
+        assert_eq!(receipt.result, AppBetaResult::InvalidResponse);
+
+        let old_packet = [vec![0x08, 1], field(0x22, &field(0x0a, b"fixture-preview"))].concat();
+        old.complete(decode_metadata(RESPONSE_EMSG, &old_packet));
+        let receipt = old_recv.try_recv().expect("late original application reply");
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7, 11, 42, 10));
+        assert_eq!(receipt.result, AppBetaResult::Granted(vec!["fixture-preview".into()]));
+        assert_eq!(current_recv.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
 }

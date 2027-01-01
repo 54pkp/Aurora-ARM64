@@ -606,4 +606,52 @@ mod tests {
             ||live.get(),&original,WishlistCategoryEdit::Flip(9)).await;
         assert_eq!(lost.result,Err(E::WriteUnconfirmed));assert!(lost.rows.is_none());assert_eq!(calls.get(),4);
     }
+
+    #[tokio::test]
+    async fn m46t_category_rename_reorder_delete_cannot_retarget_old_page() {
+        let old=vec![row(7,"same",false),row(9,"same",false),row(11,"third",true)];
+        let mut fresh=vec![old[2].clone(),old[0].clone(),old[1].clone()];
+        fresh[2].name="renamed".into();
+        let calls=Cell::new(0);
+        // Rename and reorder have the same IDs but the old page is stale.
+        let result=run_write(||std::future::ready(Ok(fresh.clone())),
+            |_|{calls.set(calls.get()+1);std::future::ready(Ok(()))},
+            ||true,&old,WishlistCategoryEdit::Flip(9)).await;
+        assert_eq!(result.result,Err(E::StaleSnapshot));
+        assert_eq!(result.rows,Some(fresh.clone()));
+        assert_eq!(calls.get(),0);
+
+        // Deleting the selected category must not flip its successor.
+        let remaining=vec![fresh[0].clone(),fresh[1].clone()];
+        let result=run_write(||std::future::ready(Ok(remaining.clone())),
+            |_|{calls.set(calls.get()+1);std::future::ready(Ok(()))},
+            ||true,&fresh,WishlistCategoryEdit::Flip(9)).await;
+        assert_eq!(result.result,Err(E::StaleSnapshot));
+        assert_eq!(result.rows,Some(remaining.clone()));
+        assert_eq!(calls.get(),0);
+        assert!(changes(&remaining,WishlistCategoryEdit::Flip(9)).is_none());
+
+        // With the new snapshot, even a concurrent pure reorder only
+        // writes the exact intended ID, never the row occupying an old index.
+        let mut reordered=remaining.clone();reordered.reverse();
+        let expected=vec![row(7,"same",true),remaining[0].clone()];
+        let reads=RefCell::new(vec![Ok(reordered),Ok(expected.clone())].into_iter());
+        let result=run_write(||std::future::ready(reads.borrow_mut().next().unwrap()),
+            |delta|{
+                calls.set(calls.get()+1);
+                assert_eq!(delta.len(),1);
+                assert_eq!(delta[0].categoryid,Some(7));
+                assert_eq!(delta[0].notification_opt_in,Some(true));
+                std::future::ready(Ok(()))
+            },||true,&remaining,WishlistCategoryEdit::Flip(7)).await;
+        assert_eq!(result.result,Ok(()));
+        assert_eq!(result.rows,Some(expected));
+        assert_eq!(calls.get(),1);
+
+        // Old per-app responses referencing a deleted group fail closed.
+        let mut survivors=remaining;survivors[0].item_count=1;survivors[1].item_count=1;
+        assert!(prove_membership(&survivors,&[3,29],vec![(3,vec![9]),(29,vec![11])]).is_err());
+        let groups=prove_membership(&survivors,&[3,29],vec![(29,vec![11]),(3,vec![7])]).unwrap();
+        assert_eq!(groups[&7],[3]);assert_eq!(groups[&11],[29]);
+    }
 }

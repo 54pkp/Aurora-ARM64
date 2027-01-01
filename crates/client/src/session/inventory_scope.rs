@@ -174,6 +174,82 @@ mod tests {
     }
 
     #[test]
+    fn m46t_same_owner_quick_switch_isolates_timeout_stale_reply_and_recovery() {
+        use std::cell::RefCell;
+
+        let owner = 7;
+        let state = RefCell::new(crate::State::default());
+        state.borrow_mut().apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.borrow_mut().apply(&Event::Link(Link::Online));
+        let reads = Reads::default();
+        let begin = |app_id, context_id| {
+            reads.begin(ReadKey::Items(owner, app_id, context_id), || {
+                state.borrow_mut().apply(&Event::InventoryReadStarted { steam_id: owner, app_id, context_id });
+            }).unwrap()
+        };
+        let finish = |turn: ReadTurn, app_id, context_id, asset_id, error: Option<&str>| {
+            let items = if asset_id == 0 { Vec::new() } else {
+                vec![model::InventoryItem { asset_id, context_id, amount: 1, ..Default::default() }]
+            };
+            turn.publish(|| state.borrow_mut().apply(&Event::Inventory(model::Inventory {
+                steam_id: owner, app_id, context_id, total: items.len() as u32,
+                items, error: error.map(str::to_owned), ..Default::default()
+            })))
+        };
+        let refreshing = |app_id, context_id| state.borrow().inventory_refreshing(owner, app_id, context_id);
+        let assert_rows = |app_id, context_id, asset_id| {
+            let state = state.borrow();
+            assert!(!state.inventory_refreshing(owner, app_id, context_id));
+            let inv = state.inventories.get(&(owner, app_id, context_id)).unwrap();
+            assert_eq!((inv.steam_id, inv.app_id, inv.context_id), (owner, app_id, context_id));
+            assert!(inv.error.is_none());
+            assert_eq!(inv.total, 1);
+            assert_eq!(inv.items.len(), 1);
+            assert_eq!(inv.items[0].asset_id, asset_id);
+        };
+
+        let stale_a = begin(51, 2);
+        let context_b = begin(51, 8);
+        let game_c = begin(52, 2);
+        let current_a = begin(51, 2);
+        assert!(finish(context_b, 51, 8, 801, None));
+        assert_rows(51, 8, 801);
+
+        assert!(finish(current_a, 51, 2, 0, Some("timeout")));
+        assert!(!refreshing(51, 2));
+        assert_eq!(state.borrow().inventories.get(&(owner, 51, 2)).unwrap().error.as_deref(), Some("timeout"));
+        assert!(refreshing(52, 2));
+        assert_rows(51, 8, 801);
+
+        let retry_a = begin(51, 2);
+        assert!(!finish(stale_a, 51, 2, 0, None));
+        assert!(refreshing(51, 2));
+        assert!(refreshing(52, 2));
+        assert_rows(51, 8, 801);
+        assert!(finish(game_c, 52, 2, 202, None));
+        assert_rows(52, 2, 202);
+
+        // Returning after the error accepts the new read, not the stale empty result.
+        assert!(finish(retry_a, 51, 2, 201, None));
+        assert_rows(51, 2, 201);
+        assert_rows(51, 8, 801);
+        assert_rows(52, 2, 202);
+
+        // Cancelling/retiring a read suppresses its completion, even for the same key.
+        let abandoned = begin(52, 2);
+        reads.retire();
+        state.borrow_mut().apply(&Event::Link(Link::Offline));
+        assert!(!refreshing(52, 2));
+        state.borrow_mut().apply(&Event::Link(Link::Online));
+        let reopened = begin(52, 2);
+        assert!(!finish(abandoned, 52, 2, 0, None));
+        assert!(refreshing(52, 2));
+        assert!(finish(reopened, 52, 2, 203, None));
+        assert_rows(52, 2, 203);
+    }
+
+
+    #[test]
     fn m44g_inventory_read_turns_retire_across_offline_and_same_viewer_reconnect() {
         let key = ReadKey::Items(7, 51, 2);
         let reads = Reads::default();

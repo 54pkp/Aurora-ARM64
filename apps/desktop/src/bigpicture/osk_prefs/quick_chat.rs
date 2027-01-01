@@ -221,6 +221,24 @@ impl Cache {
         }
     }
 
+    /// Admit the live snapshot and prepare the exact record for the disk CAS.
+    fn prepare_save(&mut self, owner: u64, before: &QuickSet, after: &QuickSet, language: i18n::Lang)
+        -> io::Result<(store::Record, Option<store::Record>, u64)>
+    {
+        if owner == 0 || before.stamp.owner != owner || after.stamp != before.stamp
+            || !self.matches(owner, before.stamp.epoch)
+            || self.ready(language).as_ref() != Some(before)
+        {
+            return Err(denied(io::ErrorKind::WouldBlock));
+        }
+        let Phase::Ready(record) = &self.phase else { return Err(denied(io::ErrorKind::WouldBlock)) };
+        let base = record.clone();
+        let desired = base.edited(before, after)?;
+        let epoch = self.epoch;
+        self.phase = Phase::Saving;
+        Ok((base, desired, epoch))
+    }
+
     fn ready(&self, language: i18n::Lang) -> Option<QuickSet> {
         let Phase::Ready(record) = &self.phase else { return None };
         if self.owner == 0 || record.owner != self.owner { return None }
@@ -364,18 +382,7 @@ pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Resul
         let engine = engine();
         let (base, desired, epoch) = {
             let mut cache = engine.cache.lock().map_err(|_| denied(io::ErrorKind::Other))?;
-            if owner == 0 || before.stamp.owner != owner || after.stamp != before.stamp
-                || !cache.matches(owner, before.stamp.epoch)
-                || cache.ready(i18n::language()).as_ref() != Some(before)
-            {
-                return Err(denied(io::ErrorKind::WouldBlock));
-            }
-            let Phase::Ready(record) = &cache.phase else { return Err(denied(io::ErrorKind::WouldBlock)) };
-            let base = record.clone();
-            let desired = base.edited(before, after)?;
-            let epoch = cache.epoch;
-            cache.phase = Phase::Saving;
-            (base, desired, epoch)
+            cache.prepare_save(owner, before, after, i18n::language())?
         };
         // A no-op against the rendered snapshot is not proof that it still
         // matches disk. Verify without creating a file or advancing revision.

@@ -74,25 +74,11 @@ pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Resul
     if !ids.is_empty() {
         let req = CPublishedFileGetDetailsRequest { publishedfileids: ids, short_description: Some(true), ..Default::default() };
         match conn.call::<_, CPublishedFileGetDetailsResponse>("PublishedFile.GetDetails#1", &req).await {
-            Ok(d) => {
-                let found: HashMap<u64, &PublishedFileDetails> = d.publishedfiledetails.iter().filter(|f| f.result() == 1).map(|f| (f.publishedfileid(), f)).collect();
-                for s in list.iter_mut() {
-                    // Artwork and screenshots: the picture itself at its own
-                    // shape (and still animated), fit to the showcase width
-                    // like Steam's page; other files: their preview.
-                    let full = matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK | kind::SCREENSHOTS);
-                    for slot in s.slots.iter_mut() {
-                        let Some(file) = slot.file.as_mut() else { continue };
-                        if let Some(d) = found.get(&file.id) {
-                            file.title = d.title().to_string();
-                            file.app_id = d.consumer_appid();
-                            let fitted = full.then(|| d.file_url()).filter(|u| u.starts_with("https://")).map(fit_width);
-                            file.image = fitted.or_else(|| [d.preview_url(), d.file_url()].into_iter().find(|u| u.starts_with("https://")).map(String::from));
-                        }
-                    }
-                }
+            Ok(d) => project_showcase_files(&mut list, &d.publishedfiledetails),
+            Err(e) => {
+                tracing::debug!("showcase files: {e}");
+                project_showcase_files(&mut list, &[]);
             }
-            Err(e) => tracing::debug!("showcase files: {e}"),
         }
     }
 
@@ -134,6 +120,46 @@ pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Resul
         s.games = games;
     }
     Ok(list)
+}
+
+// Per-file EResult values; missing details and transient failures are not
+// evidence that the selected file is unavailable.
+const PUBLISHED_FILE_NOT_FOUND: u32 = 9;
+const PUBLISHED_FILE_ACCESS_DENIED: u32 = net::eresult::ACCESS_DENIED as u32;
+
+fn project_showcase_files(list: &mut [Showcase], details: &[PublishedFileDetails]) {
+    let found: HashMap<u64, &PublishedFileDetails> =
+        details.iter().filter(|f| f.result() == 1).map(|f| (f.publishedfileid(), f)).collect();
+    let unavailable: BTreeSet<_> = details
+        .iter()
+        .filter(|f| matches!(f.result(), PUBLISHED_FILE_NOT_FOUND | PUBLISHED_FILE_ACCESS_DENIED))
+        .map(|f| f.publishedfileid())
+        .collect();
+    for s in list {
+        let full = matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK | kind::SCREENSHOTS);
+        let file_layout = full || s.kind == kind::WORKSHOP;
+        let mut seen = BTreeSet::new();
+        for slot in &mut s.slots {
+            let Some(file) = slot.file.as_mut() else { continue };
+            // Do not let rejected or duplicate IDs consume the renderer's
+            // bounded first-N slots. Keep unrelated slot fields untouched.
+            if file_layout && (unavailable.contains(&file.id) || !seen.insert(file.id)) {
+                slot.file = None;
+                continue;
+            }
+            if let Some(d) = found.get(&file.id) {
+                file.title = d.title().to_string();
+                file.app_id = d.consumer_appid();
+                let fitted = full.then(|| d.file_url()).filter(|u| u.starts_with("https://")).map(fit_width);
+                file.image = fitted.or_else(|| [d.preview_url(), d.file_url()].into_iter().find(|u| u.starts_with("https://")).map(String::from));
+            }
+            // The gallery paints pictures only, unlike Workshop's titled
+            // placeholder tiles. Pick the first paintable item as its hero.
+            if full && file.image.is_none() {
+                slot.file = None;
+            }
+        }
+    }
 }
 
 /// A user-content picture resized by Steam to the showcase width, keeping
@@ -278,5 +304,68 @@ mod tests {
         // Steam escapes names inside CDATA too.
         let escaped = xml.replace("yanna <3", "yanna &lt;3 &amp; co");
         assert_eq!(super::parse_group(&escaped).unwrap().name, "yanna <3 & co");
+    }
+}
+
+#[cfg(test)]
+mod file_projection_tests {
+    use super::*;
+    fn card(kind: i32, ids: &[u64]) -> Showcase {
+        Showcase { kind, slots: ids.iter().map(|&id| ShowcaseSlot {
+            app_id: 4242, notes: "同じ順序 / À suivre".into(),
+            file: (id != 0).then(|| ShowcaseFile { id, ..Default::default() }),
+            ..Default::default()
+        }).collect(), ..Default::default() }
+    }
+    fn detail(id: u64, result: u32, title: &str, preview: &str, full: &str) -> PublishedFileDetails {
+        PublishedFileDetails { publishedfileid: Some(id), result: Some(result),
+            title: Some(title.into()), preview_url: Some(preview.into()), file_url: Some(full.into()),
+            consumer_appid: Some(570), ..Default::default() }
+    }
+    fn files(s: &Showcase) -> Vec<&ShowcaseFile> {
+        s.slots.iter().filter_map(|s| s.file.as_ref()).collect()
+    }
+    #[test]
+    fn workshop_first_four_keep_valid_later_choices_and_previewless_cards() {
+        let mut s = [card(kind::WORKSHOP, &[10, 20, 20, 30, 40, 50, 60]),
+                     card(kind::WORKSHOP, &[20])];
+        project_showcase_files(&mut s, &[
+            detail(10, 9, "removed", "", ""), detail(30, 15, "private", "https://example.test/not-for-view", ""),
+            detail(30, 1, "stale counterpart", "https://example.test/stale", ""),
+            detail(20, 1, "工作坊 / Élan", "", ""), detail(40, 1, "Ж", "http://example.test/no", "https://example.test/full"),
+            detail(50, 1, "中", "https://example.test/preview", ""),
+            detail(60, 1, "語", "https://example.test/last", "")
+        ]);
+        let f = files(&s[0]);
+        assert_eq!(f.iter().take(4).map(|f| f.id).collect::<Vec<_>>(), [20, 40, 50, 60]);
+        assert_eq!(f[0].title, "工作坊 / Élan");
+        assert!(f[0].image.is_none());
+        assert_eq!(f[1].image.as_deref(), Some("https://example.test/full"));
+        assert_eq!(f[2].app_id, 570);
+        assert_eq!(s[0].slots[0].notes, "同じ順序 / À suivre");
+        assert_eq!(files(&s[1])[0].id, 20); // dedupe is per showcase
+    }
+    #[test]
+    fn gallery_skips_unpaintable_slots_and_uses_next_valid_picture_at_full_size() {
+        let mut s = [card(kind::ARTWORK, &[1, 2, 3, 3, 4, 5, 6, 7])];
+        let details = [
+            detail(1, 1, "blank", "", "http://example.test/no"),
+            detail(3, 1, "封面", "https://example.test/thumb", "https://example.test/main?x=1"),
+            detail(4, 1, "A", "https://example.test/a", ""), detail(5, 1, "B", "https://example.test/b", ""),
+            detail(6, 1, "C", "https://example.test/c", ""), detail(7, 1, "D", "https://example.test/d", ""),
+        ];
+        project_showcase_files(&mut s, &details);
+        let f = files(&s[0]);
+        assert_eq!(f.iter().map(|x| x.id).collect::<Vec<_>>(), [3,4,5,6,7]);
+        assert_eq!(f[0].image.as_deref(), Some("https://example.test/main?imw=800&ima=fit&impolicy=Letterbox&letterbox=false"));
+        assert_eq!(f[0].title, "封面");
+    }
+    #[test]
+    fn unknown_results_are_not_treated_as_denied_and_non_file_showcases_keep_slots() {
+        let mut s = [card(kind::WORKSHOP, &[11, 12]), card(kind::GUIDES, &[13, 13]), card(kind::BADGES, &[14])];
+        project_showcase_files(&mut s, &[detail(12, 20, "", "", ""), detail(13, 9, "", "", "")]);
+        assert_eq!(files(&s[0]).iter().map(|f| f.id).collect::<Vec<_>>(), [11, 12]);
+        assert_eq!(files(&s[1]).len(), 2);
+        assert_eq!(files(&s[2])[0].id, 14);
     }
 }

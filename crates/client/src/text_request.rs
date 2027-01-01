@@ -364,4 +364,53 @@ mod tests {
         assert!(state.complete(&a, false, 1));
         assert_eq!(state.take_ready(1, "sample-a", 10), [2, 1]);
     }
+
+    #[test]
+    fn reopened_modal_delivers_one_utf8_bounded_reply_and_never_reuses_cancelled_draft() {
+        use crate::ingame::{TextInputRequest, TextInputSession};
+        use crate::ipc::protocol::GameEvent;
+
+        let old = key(42, "synthetic-launch", 10, 91);
+        let cancelled = key(42, "synthetic-launch", 10, 92);
+        let fresh = key(42, "synthetic-launch", 10, 93);
+        let mut requests = TextRequests::default();
+        let editor = || TextInputSession::begin(TextInputRequest {
+            app_id: fresh.app_id,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            max_chars: None,
+            original_text: "original\u{00e9}".into(),
+        });
+
+        assert!(requests.begin(old.clone(), false));
+        let mut previous = editor();
+        *previous.draft_mut() = "superseded".into();
+        assert!(requests.complete(&old, false, previous.submit().into_ipc_event(old.request_id)));
+
+        assert!(requests.begin(cancelled.clone(), false));
+        let mut discarded = editor();
+        *discarded.draft_mut() = "not committed".into();
+        let cancel = discarded.cancel();
+        assert_eq!(cancel.text, "original\u{00e9}");
+        assert!(requests.complete(&cancelled, false, cancel.into_ipc_event(cancelled.request_id)));
+        assert!(matches!(requests.take_ready(42, "synthetic-launch", 10).as_slice(), [
+            GameEvent::GamepadTextInputDismissed { request_id: 92, app_id: 42, submitted: false, text },
+        ] if text.is_empty()));
+
+        assert!(requests.begin(fresh.clone(), false));
+        assert!(!requests.complete(&cancelled, false, editor().submit().into_ipc_event(cancelled.request_id)));
+        let mut current = editor();
+        let prefix = "x".repeat(4092) + "\u{00e9}";
+        *current.draft_mut() = prefix.clone() + "\u{1f331}";
+        assert!(requests.complete(&fresh, false, current.submit().into_ipc_event(fresh.request_id)));
+        assert!(!requests.complete(&fresh, false, editor().cancel().into_ipc_event(fresh.request_id)));
+
+        assert!(requests.take_ready(42, "synthetic-launch", 11).is_empty());
+        assert!(matches!(requests.take_ready(42, "synthetic-launch", 10).as_slice(), [
+            GameEvent::GamepadTextInputDismissed { request_id: 93, app_id: 42, submitted: true, text },
+        ] if text == &prefix && text.len() == 4094));
+        assert!(requests.take_ready(42, "synthetic-launch", 10).is_empty());
+    }
 }
