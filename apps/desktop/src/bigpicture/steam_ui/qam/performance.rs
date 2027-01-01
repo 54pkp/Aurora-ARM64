@@ -1355,19 +1355,25 @@ fn inline_readout(available: f32, label: f32, value: f32, scale: f32) -> bool {
 }
 
 pub(crate) fn preset_dropdown_scale(screen: Rect, scale: f32) -> Option<f32> {
+    // The writable Performance preset passes an empty title to the picker.
+    // Reserving the preview's title here can close a still usable modal.
+    fit_preset_dropdown_scale(screen, scale, 0.0)
+}
+
+fn fit_preset_dropdown_scale(screen: Rect, scale: f32, header: f32) -> Option<f32> {
     if !primitives::rect_is_finite(screen) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    // Match the shared picker's header + list padding and 85% height
-    // budget. Preserve at least one *whole* row so compact-window
-    // traversal cannot hide Cancel behind the read-only header.
-    let chrome = 64.0;
+    let list_padding = 16.0;
+    let chrome = list_padding + header;
     let min_row = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 0.5);
     let height = screen.height() * 0.85;
+    // Keep one complete input row. The 44-point minimum still applies when
+    // the nominal row scales below it; the scrollable list handles the rest.
     let s = primitives::sanitize_scale(scale)
         .min(height / (chrome + SpMetrics::FIELD_ROW_HEIGHT))
         .min((height - min_row) / chrome);
-    (s >= 0.5 && screen.width() * 0.90 - 16.0 * s >= min_row).then_some(s)
+    (s >= 0.5 && screen.width() * 0.90 - list_padding * s >= min_row).then_some(s)
 }
 
 /// Native centered preset browser. The provider supplies the current value;
@@ -1406,7 +1412,8 @@ impl PresetPreview {
 
     pub(crate) fn draw(&mut self, ui: &Ui, screen: Rect, scale: f32, presets: [&str; 3]) -> bool {
         let Some(checked) = self.checked else { return false; };
-        let Some(scale) = preset_dropdown_scale(screen, scale) else {
+        // This preview actually paints a title; keep its header allowance.
+        let Some(scale) = fit_preset_dropdown_scale(screen, scale, 48.0) else {
             self.dismiss();
             return true;
         };
@@ -2148,6 +2155,27 @@ mod tests {
             let tiny = Rect::from_min_size(rect.min, vec2(12. * s, rect.height()));
             assert_eq!(performance_title_parts(tiny, s), (tiny, None));
         }
+    }
+
+    #[test]
+    fn m43p_titleless_preset_requires_one_complete_input_row() {
+        for scale in [1.0, 1.5, 3.0] {
+            let compact = Rect::from_min_size(pos2(24.25, 14.75), vec2(320.0, 72.0));
+            let fitted = preset_dropdown_scale(compact, scale).expect("the titleless modal still fits");
+            let available = compact.height() * 0.85 - 16.0 * fitted;
+            assert!(fitted >= 0.5 && fitted <= scale);
+            assert!(available + 0.001 >= paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, fitted));
+            assert_eq!(fit_preset_dropdown_scale(compact, scale, 48.0), None,
+                "the titled read-only browser has different chrome");
+        }
+
+        let normal = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0));
+        assert_eq!(preset_dropdown_scale(normal, 1.5), Some(1.5));
+        let too_short = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 50.0));
+        let too_narrow = Rect::from_min_size(Pos2::ZERO, vec2(40.0, 180.0));
+        assert_eq!(preset_dropdown_scale(too_short, 1.5), None, "never offer a clipped base row");
+        assert_eq!(preset_dropdown_scale(too_narrow, 1.5), None, "never offer a sliver");
+        assert_eq!(preset_dropdown_scale(normal, f32::NAN), None);
     }
 
     #[test]

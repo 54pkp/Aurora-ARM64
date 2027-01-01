@@ -3251,6 +3251,37 @@ struct PresetConfirmPaint {
 }
 
 #[derive(Default)]
+struct PresetPointerGate {
+    painted: Option<(PresetPaintPass, PresetConfirmLayout)>,
+    contact: Option<PresetConfirmLayout>,
+}
+
+impl PresetPointerGate {
+    fn release(
+        &mut self, ctx: &egui::Context, layout: Option<PresetConfirmLayout>,
+        (pressed, released, down): (bool, bool, bool),
+    ) -> bool {
+        let adjacent = self.painted.as_ref().is_some_and(|(pass, before)|
+            Some(*before) == layout && pass.immediately_before(ctx));
+        if !adjacent || self.contact != layout {
+            self.contact = None;
+        }
+        if pressed {
+            self.contact = if adjacent { layout } else { None };
+        }
+        let admitted = released && self.contact.is_some();
+        if released || !down {
+            self.contact = None;
+        }
+        admitted
+    }
+
+    fn remember(&mut self, ctx: &egui::Context, layout: Option<PresetConfirmLayout>) {
+        self.painted = layout.map(|layout| (PresetPaintPass::current(ctx), layout));
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PresetDropdown {
     checked: Option<usize>,
     owner: Option<PresetOwner>,
@@ -3263,7 +3294,10 @@ pub(super) struct PresetDropdown {
     // Only the actual picker output can authorize controller confirmation.
     // The reader witness is deliberately independent and may settle later.
     confirm_paint: Option<PresetConfirmPaint>,
-    controller_selection_pass: Option<PresetPaintPass>,
+    selection_pass: Option<PresetPaintPass>,
+    pointer_gate: PresetPointerGate,
+    last_confirm_layout: Option<PresetConfirmLayout>,
+    reveal_after_refit: bool,
     // The unscrolled row origin from actual registered geometry. A changed
     // origin (wheel/drag/reveal/enter motion) must settle before offering it.
     last_layout: Option<(Rect, f64)>,
@@ -3323,6 +3357,7 @@ impl PresetDropdown {
     pub(super) fn clear_presentation(&mut self) {
         self.presented = None;
         self.confirm_paint = None;
+        self.pointer_gate = PresetPointerGate::default();
     }
 
     pub(super) fn presented(&self)->Option<&PresetPresented> {
@@ -3370,9 +3405,18 @@ impl PresetDropdown {
             // Normal performance rows are not drawn behind the modal.
             ui.ctx().request_repaint_after(deadline - now);
         }
-        // Use the same complete-row viewport contract as the read-only
-        // browser. The shared picker scrolls; shrinking every option to
-        // fit the entire list silently defeats the user's larger text scale.
+        // Fit the actual visible viewport, not the stale root size. If the
+        // parent temporarily covers the popup, retain it but retire its input.
+        let ctx = ui.ctx();
+        let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+        if !ui.is_visible() || ui.is_sizing_pass() || ctx.will_discard()
+            || !screen.is_finite() || !screen.is_positive()
+        {
+            self.dir = None;
+            self.confirm = false;
+            self.clear_presentation();
+            return false;
+        }
         let Some(scale) = super::super::steam_ui::qam::performance::preset_dropdown_scale(screen, scale) else {
             self.dismiss();
             return true;
@@ -3384,9 +3428,8 @@ impl PresetDropdown {
         let scrolling=ui.input(|input|input.raw.events.iter().any(|event|matches!(event,
             egui::Event::MouseWheel{delta,phase:egui::TouchPhase::Move,modifiers,..}
                 if !modifiers.command && delta.y.is_finite() && delta.y!=0.0)));
-        let ctx = ui.ctx();
         let painter = ui.painter();
-        let clip = screen.intersect(ui.clip_rect()).intersect(painter.clip_rect());
+        let clip = screen;
         let layout = parent_generation.filter(|_| {
             super::super::handoff::focused(ctx) && !ctx.will_discard()
                 && !ui.is_sizing_pass() && ui.is_visible() && ui.is_enabled()
@@ -3415,20 +3458,48 @@ impl PresetDropdown {
                 layout == Some(proof.layout) && self.focus.current == Some(proof.row)
                     && proof.pass.immediately_before(ctx)
             });
+        let pointer_edges = ui.input(|input| (
+            input.pointer.primary_pressed(), input.pointer.primary_released(), input.pointer.primary_down(),
+        ));
+        let pointer_release = self.pointer_gate.release(ctx, layout, pointer_edges);
+        let controller_confirm = confirm && !(pointer_edges.0 || pointer_edges.1 || pointer_edges.2);
+        if let Some(layout) = layout
+            && self.last_confirm_layout.replace(layout).is_some_and(|before| before != layout)
+        {
+            self.reveal_after_refit = true;
+        }
+        let reveal = self.reveal_after_refit && layout.is_some() && !scrolling
+            && !pointer_edges.0 && !pointer_edges.2;
         let painter_start = layout.map(|layout| {
             ctx.graphics(|graphics| graphics.get(layout.layer).map_or(0, |list| list.next_idx().0))
         });
-        self.focus.begin(ui, direction, confirm);
+        let previous_focus = (self.focus.current, self.focus.by_pointer);
+        self.focus.begin(ui, direction, controller_confirm && !reveal);
+        if reveal {
+            // Use the existing picker scroll path for the same logical option.
+            // Reflow can reveal it; only a later fresh press can choose it.
+            self.focus.moved = true;
+            self.reveal_after_refit = false;
+        }
         let outcome = sp_dropdown_overlay_with_backdrop(
             ui, &mut self.focus, screen, "", &options, checked, scale, backdrop_painted,
         );
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         match outcome {
             SpDropdownOutcome::Open => {
+                self.pointer_gate.remember(ctx, layout);
                 if !scrolling && let Some((layout, start)) = layout.zip(painter_start) {
                     self.capture_confirm_paint(ui, layout, start, &options);
                 }
                 self.capture_presentation(ui,screen,checked,scrolling);
+                false
+            }
+            // The legacy picker owns hit-testing, but a geometric hit alone
+            // cannot carry a touch/click across parent, scope or reflow.
+            SpDropdownOutcome::Selected(_) if !controller_confirm && !pointer_release => {
+                (self.focus.current, self.focus.by_pointer) = previous_focus;
+                self.pointer_gate.remember(ctx, None);
+                ctx.request_repaint();
                 false
             }
             outcome => {
@@ -3442,7 +3513,7 @@ impl PresetDropdown {
                 self.selection = selection;
                 // A future replay must not turn a subsequently discarded
                 // acceptance pass into a persisted performance intent.
-                self.controller_selection_pass = (confirm && selection.is_some())
+                self.selection_pass = selection.is_some()
                     .then(|| PresetPaintPass::current(ctx));
                 self.expires_at = selection.and(deadline);
                 self.wake = selection.and(wake);
@@ -3531,7 +3602,7 @@ impl PresetDropdown {
     }
 
     fn take_selection_after_paint(&mut self, owner: PresetOwner, ctx: &egui::Context) -> Option<ArmadaPowerProfile> {
-        if let Some(pass) = self.controller_selection_pass.take()
+        if let Some(pass) = self.selection_pass.take()
             && !pass.immediately_before(ctx)
         {
             self.dismiss();
@@ -3548,7 +3619,7 @@ impl PresetDropdown {
     fn take_selection_at(&mut self, owner: PresetOwner, now: Instant, wake: u64) -> Option<ArmadaPowerProfile> {
         if self.retire_if_woke(wake) { return None; }
         let (origin, index) = self.selection.take()?;
-        self.controller_selection_pass = None;
+        self.selection_pass = None;
         let fresh = self.expires_at.take().is_none_or(|deadline| now < deadline);
         self.wake = None;
         (origin == owner && fresh).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
@@ -12197,6 +12268,119 @@ mod tests {
             assert_eq!(accepted, expected, "only a fresh accepted frame from this scope may commit");
             assert!(menu.selection.is_none(), "confirmation receipts are single-use");
         }
+    }
+
+    #[test]
+    fn m43p_preset_pointer_gate_binds_paint_to_owner_and_visible_geometry() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let global = PresetOwner { active_app: None, running: None, revision: 5,
+            scope: ProfileScope::Global, ..owner };
+        let pos = screen.center();
+        let edge = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        let mut gate = PresetPointerGate::default();
+        let mut draw = |owner: Option<PresetOwner>, clip, events| {
+            let mut admitted = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                let layout = owner.map(|owner| PresetConfirmLayout {
+                    parent_generation: 1, owner: Some(owner), ui: ui.id(), layer: ui.layer_id(),
+                    screen, clip, scale: 1.0_f32.to_bits(),
+                    pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+                    text_pct: 100, labels: egui::Id::new("preset-labels"),
+                });
+                let edges = ui.input(|input| (
+                    input.pointer.primary_pressed(), input.pointer.primary_released(), input.pointer.primary_down(),
+                ));
+                admitted = gate.release(ui.ctx(), layout, edges);
+                gate.remember(ui.ctx(), layout);
+            });
+            textures.finish(&mut out);
+            admitted
+        };
+        let narrow = screen.shrink(36.0);
+        for (next_owner, next_clip) in [(Some(global), screen), (Some(owner), narrow), (None, screen)] {
+            assert!(!draw(Some(owner), screen, vec![]));
+            assert!(!draw(Some(owner), screen, vec![egui::Event::PointerMoved(pos), edge(true)]));
+            assert!(!draw(next_owner, next_clip, vec![edge(false)]), "stale contact survived");
+        }
+        assert!(!draw(Some(global), narrow, vec![]));
+        assert!(!draw(Some(global), narrow, vec![edge(true)]));
+        assert!(draw(Some(global), narrow, vec![edge(false)]), "fresh release was lost");
+        assert!(draw(Some(global), narrow, vec![edge(true), edge(false)]), "fresh quick tap was lost");
+        assert!(!draw(Some(global), narrow, vec![edge(false)]), "release cannot arm a contact");
+    }
+
+    #[test]
+    fn m43p_preset_refit_reveals_current_option_then_accepts_fresh_confirm() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
+        let narrow = Rect::from_center_size(screen.center(), vec2(325.0, 140.0));
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let mut menu = PresetDropdown::default();
+        menu.open_for(owner, 2);
+        let mut frame = |menu: &mut PresetDropdown, clip, a| {
+            if a { menu.input(Press::A); }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(clip);
+                menu.draw(ui, screen, 1.5, ["Eco", "Balanced", "Performance"]);
+            });
+            textures.finish(&mut out);
+        };
+        frame(&mut menu, screen, false);
+        let selected = menu.focus.current;
+        assert_eq!(selected, Some(egui::Id::unique(("sp-dropdown-opt", "", 2usize))));
+        frame(&mut menu, narrow, true);
+        assert!(menu.is_open() && menu.selection.is_none(), "pre-refit controller intent is retired");
+        assert_eq!(menu.focus.current, selected);
+        assert!(menu.focus.focused().is_some_and(|(row, _)| narrow.contains_rect(row)),
+            "same actual option fully fits after refit, without a D-pad detour");
+        frame(&mut menu, narrow, true);
+        assert_eq!(menu.take_selection(owner), Some(ArmadaPowerProfile::Performance));
+    }
+
+    #[test]
+    fn m43p_preset_discards_same_geometry_release_after_owner_changes() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
+        let game = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let global = PresetOwner { active_app: None, running: None, revision: 5,
+            scope: ProfileScope::Global, ..game };
+        let mut frame = |menu: &mut PresetDropdown, events, generation| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                menu.draw_with_backdrop(ui, screen, 1.0, ["Eco", "Balanced", "Performance"],
+                    false, Some(generation));
+            });
+            textures.finish(&mut out);
+        };
+        let mut menu = PresetDropdown::default();
+        menu.open_for(game, 1);
+        frame(&mut menu, vec![], 1);
+        let pos = menu.focus.focused().expect("real Balanced row").0.center();
+        let edge = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut menu, vec![egui::Event::PointerMoved(pos), edge(true)], 1);
+        menu.open_for(global, 1);
+        frame(&mut menu, vec![edge(false)], 2);
+        assert!(menu.is_open() && menu.selection.is_none(), "old Game touch cannot choose Global");
+        frame(&mut menu, vec![], 2);
+        frame(&mut menu, vec![edge(true)], 2);
+        frame(&mut menu, vec![edge(false)], 2);
+        assert_eq!(menu.take_selection(global), Some(ArmadaPowerProfile::Balanced));
+        assert_eq!(menu.take_selection(global), None);
     }
 
     #[test]
