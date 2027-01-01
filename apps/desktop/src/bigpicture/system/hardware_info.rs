@@ -179,6 +179,8 @@ impl UpdateChannel {
 pub(crate) struct OdinSystemSummary {
     pub os_name: String,
     pub os_version: String,
+    /// A fallback PRETTY_NAME is a complete label, not a product prefix.
+    os_name_is_complete: bool,
     pub kernel_release: String,
     pub desktop_compositor: String,
     pub mesa_driver: String,
@@ -191,7 +193,7 @@ pub(crate) struct OdinSystemSummary {
 impl OdinSystemSummary {
     /// Parse `os_name` and `os_version` from `/etc/os-release` text.
     #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn parse_os_release(content: &str) -> (Option<String>, Option<String>) {
+    pub(crate) fn read_os_release_identity(&mut self, content: &str) {
         let mut name: Option<String> = None;
         let mut pretty_name: Option<String> = None;
         let mut version_id: Option<String> = None;
@@ -218,15 +220,36 @@ impl OdinSystemSummary {
             }
         }
 
-        if let Some(name) = name {
-            (Some(name), version_id.or(version))
-        } else if pretty_name.is_some() {
-            // PRETTY_NAME is already the display label, often with its own
-            // version and suffix. The System row joins both returned parts.
-            (pretty_name, None)
-        } else {
-            (None, version_id.or(version))
+        self.os_name_is_complete = name.is_none() && pretty_name.is_some();
+        self.os_name = name.or(pretty_name).unwrap_or_default();
+        self.os_version = version_id.or(version).unwrap_or_default();
+    }
+
+    /// Return the device label and any boot readback that needs its own row.
+    pub(crate) fn os_identity_details<'a>(&self, booted: Option<&'a str>) -> (String, Option<&'a str>) {
+        let name = self.os_name.trim();
+        let version = self.os_version.trim();
+        let booted = booted.map(str::trim).filter(|value| !value.is_empty());
+        if self.os_name_is_complete {
+            return (name.to_owned(), booted);
         }
+        if name.is_empty() && version.is_empty() {
+            return (booted.unwrap_or_default().to_owned(), None);
+        }
+
+        // The installed readback's optional build follows a middle dot. Do not
+        // join independently read versions unless the release matches exactly.
+        let matching_boot = booted.filter(|value| {
+            !version.is_empty()
+                && value.split_once(" \u{00b7} ").map_or(*value, |(release, _)| release) == version
+        });
+        let display_version = matching_boot.unwrap_or(version);
+        let device = match (name.is_empty(), display_version.is_empty()) {
+            (true, _) => display_version.to_owned(),
+            (_, true) => name.to_owned(),
+            _ => format!("{name} {display_version}"),
+        };
+        (device, booted.filter(|_| matching_boot.is_none()))
     }
 
     /// Format labeled rows suitable for the System Info settings section.
@@ -248,12 +271,8 @@ impl OdinSystemSummary {
             "" | "Automatic" => label_for!(lang, t!("Automatic")).to_owned(),
             name => name.to_owned(),
         };
-        let os_display = match (self.os_name.trim().is_empty(), self.os_version.trim().is_empty()) {
-            (false, false) => format!("{} {}", self.os_name.trim(), self.os_version.trim()),
-            (false, true) => self.os_name.trim().to_owned(),
-            (true, false) => self.os_version.trim().to_owned(),
-            (true, true) => unknown.to_owned(),
-        };
+        let (os_display, _) = self.os_identity_details(None);
+        let os_display = value_or(&os_display);
 
         vec![
             (label_for!(lang, t!("OS Version")), os_display),
@@ -1159,17 +1178,32 @@ POWER_SUPPLY_TEMP=345
 
     #[test]
     fn os_release_pretty_name_without_valid_name_is_a_complete_device_label() {
-        let device = "NAME=\"\"\nPRETTY_NAME=\"Example OS 24.04 LTS\"\nVERSION_ID=\"24.04\"\n";
+        let mut summary = OdinSystemSummary::default();
+        summary.read_os_release_identity("NAME=\"\"\nPRETTY_NAME=\"Example OS 24.04 LTS\"\nVERSION_ID=\"24.04\"\n");
+        assert!(summary.os_name_is_complete);
+        assert_eq!(summary.os_identity_details(None), ("Example OS 24.04 LTS".into(), None));
+        for booted in ["24.04", "26.04", "24.04 \u{00b7} image.1"] {
+            assert_eq!(summary.os_identity_details(Some(booted)), ("Example OS 24.04 LTS".into(), Some(booted)));
+        }
+
+        summary.read_os_release_identity("NAME=\" \"\nPRETTY_NAME=\"\u{0007}\"\nVERSION_ID=\"\"\n");
+        assert!(!summary.os_name_is_complete);
+        assert_eq!(summary.os_identity_details(None), (String::new(), None));
+        assert_eq!(summary.os_identity_details(Some(" 26.04 ")), ("26.04".into(), None));
+
+        summary.read_os_release_identity("NAME=\"Example OS\"\nVERSION_ID=\"24.04\"\n");
+        assert!(!summary.os_name_is_complete);
+        assert_eq!(summary.os_identity_details(None), ("Example OS 24.04".into(), None));
         assert_eq!(
-            OdinSystemSummary::parse_os_release(device),
-            (Some("Example OS 24.04 LTS".into()), None)
+            summary.os_identity_details(Some("24.04 \u{00b7} image.1")),
+            ("Example OS 24.04 \u{00b7} image.1".into(), None)
         );
-        let unavailable = "NAME=\" \"\nPRETTY_NAME=\"\u{0007}\"\nVERSION_ID=\"\"\n";
-        assert_eq!(OdinSystemSummary::parse_os_release(unavailable), (None, None));
         assert_eq!(
-            OdinSystemSummary::parse_os_release("NAME=\"Example OS\"\nVERSION_ID=\"24.04\"\n"),
-            (Some("Example OS".into()), Some("24.04".into()))
+            summary.os_identity_details(Some("24.040 \u{00b7} unrelated")),
+            ("Example OS 24.04".into(), Some("24.040 \u{00b7} unrelated"))
         );
+        summary.read_os_release_identity("NAME=\"Example OS\"\n");
+        assert_eq!(summary.os_identity_details(Some("26.04")), ("Example OS".into(), Some("26.04")));
     }
 
     #[test]
@@ -1197,9 +1231,10 @@ POWER_SUPPLY_TEMP=345
 
     #[test]
     fn os_release_storage_and_read_only_npu_summary() {
-        let (name, ver) = OdinSystemSummary::parse_os_release("NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n");
-        assert_eq!(name.as_deref(), Some("Ubuntu"));
-        assert_eq!(ver.as_deref(), Some("24.04"));
+        let mut summary = OdinSystemSummary::default();
+        summary.read_os_release_identity("NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n");
+        assert_eq!(summary.os_name, "Ubuntu");
+        assert_eq!(summary.os_version, "24.04");
 
         let mount = StorageMountSummary {
             label: "SD".into(),
