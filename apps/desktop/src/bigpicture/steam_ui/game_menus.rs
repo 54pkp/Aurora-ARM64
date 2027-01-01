@@ -4931,7 +4931,11 @@ fn restore_properties_parent_input(focus: &mut Focus, opener: Id, live_updates: 
     // without an old confirm/direction or contact is safe to register, just
     // like the neutral return. Keep Focus::begin's own fences. Motion combined
     // with any retired input still cannot register the parent's pointer hit.
-    let register = live_updates.is_some_and(|ui| ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+    // A discarded pass makes Painter::is_visible false even on a live
+    // panel. Avoid latching a pointer block into the replacement pass.
+    // Only its visible, complete widgets can certify the return below.
+    let register = live_updates.is_some_and(|ui| ui.is_enabled()
+        && (ui.is_visible() || ui.ctx().will_discard()) && ui.opacity() >= 0.99
         && super::super::handoff::focused(ui.ctx()) && ui.input(|i| {
         let moved = i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
         let only_motion = i.raw.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_)));
@@ -7637,6 +7641,35 @@ fn m39t_return_registers_both_real_update_wells_before_next_tap() {
         let blocked = tick(None, Some(rows[1]), false, Some(reason), true, vec![]);
         assert_eq!((blocked.0, blocked.1, blocked.2), ([None; 2], [false; 2], [false; 2]));
     }
+}
+
+
+#[test]
+fn m40d_updates_return_discard_preserves_an_external_pointer_block() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut focus = Focus::default();
+    let row = PropertiesDropdownKind::AutoUpdate.origin(42);
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    let mut passes = Vec::new();
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(view), focused: true, ..Default::default()
+    }, |ui| {
+        focus.begin(ui, None, false);
+        if ui.ctx().current_pass_index() == 0 {
+            focus.suppress_drawer_pointer();
+            ui.ctx().request_discard("another owner fenced this frame");
+        }
+        let panel = menu::clipped_child(ui, view, view);
+        restore_properties_parent_input(&mut focus, row, Some(&panel));
+        let form = WideBody { top: view.top(), unit: 1.0 };
+        let (activated, _) = wide_update_selector(&panel, &mut focus, row, view,
+            220.0, form.first(), 840.0, "Automatic updates", None, "On launch", None, None, form);
+        passes.push((focus.exists(row), activated, updates_hit_this_pass(&panel, row)));
+    });
+    textures.finish(&mut out);
+    assert_eq!(passes, vec![(true, false, None); 2]);
 }
 
 #[test]
@@ -17862,10 +17895,11 @@ mod tests {
                 screen_rect: Some(screen), time: Some(now), focused: true, events,
                 ..Default::default()
             }, |ui| {
-                bp.focus.begin(ui, None, a);
+                // The host arbitrates physical Back before it begins the page paint.
                 if return_edges && prepaint_back.replace(false) {
                     painted.back_consumed = consume_properties_physical_back(bp, ui.ctx(), Some(owner));
                 }
+                bp.focus.begin(ui, None, a);
                 let mut child = menu::clipped_child(ui, view, view);
                 let mut f = Frame { app: &mut *app, actions: &mut actions,
                     t: ui::Theme::default(), s: 1.0, view, pad: 24.0, now,
@@ -24225,11 +24259,13 @@ mod tests {
         }, |ui| {
             let pass = ui.ctx().current_pass_index();
             let frame = ui.ctx().cumulative_frame_nr();
-            bp.focus.begin(ui, None, true);
+            // Back clears the old geometry before the parent's Focus::begin,
+            // as in the real input loop, including a coincident old confirm.
             if pass == 0 {
                 queue_properties_picker_return(&mut bp, ui.ctx(), scope, 3, rows[0]);
                 ui.ctx().request_discard("repeat the protected Updates return paint");
             }
+            bp.focus.begin(ui, None, true);
             let ret = properties_picker_return_opener(&bp, ui.ctx(), Some(scope), 3);
             let panel = menu::clipped_child(ui, view, view);
             if let Some(opener) = ret {
