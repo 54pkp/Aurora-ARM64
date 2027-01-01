@@ -2893,6 +2893,101 @@ mod tests {
     }
 
     #[test]
+    fn w53_m44g_panel_readback_loss_after_ack_retires_review_until_reopened() {
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use OdinRefreshRate::{Hz120, Hz60};
+
+        let mode = |refresh| json!({"width": 1080, "height": 1920, "refresh": refresh});
+        let rows = |id, direction, mhz| json!([{
+            "name": "DSI-1", "id": id, "active": true, "power": true,
+            "non_desktop": false, "transform": direction, "current_mode": mode(mhz),
+            "modes": [mode(60_090), mode(120_088)]
+        }]);
+        let original = rows(17, "90", 60_090);
+        let target = rows(17, "90", 120_088);
+        let reviewed = SettingsPanelTicket::fixture(&original, 1, 1).unwrap();
+        let saved = PanelRefreshConfig { baseline: Hz60, ..Default::default() };
+        assert_eq!(native_panel_oriented_pixels((1080, 1920, 60_090), Some("90")), Some((1920, 1080)));
+
+        let mut missing = target.clone();
+        missing[0].as_object_mut().unwrap().remove("transform");
+        let unknown = rows(17, "90", 89_910);
+        let replacement = rows(18, "90", 120_088);
+        let rotated = rows(17, "normal", 120_088);
+        // Legacy Hz telemetry does not authorize a Settings receipt or infer an axis.
+        assert_eq!(observed_native_panel_mhz(&missing), Some(120_088));
+        assert!(SettingsPanelTicket::fixture(&missing, 2, 2).is_none());
+        assert_eq!(native_panel_oriented_pixels((1080, 1920, 120_088), None), None);
+        assert_eq!(observed_native_panel_mhz(&unknown), None);
+        assert_eq!(native_panel_oriented_pixels((1080, 1920, 89_910), Some("90")), None);
+
+        for bad in [&missing, &unknown, &replacement, &rotated] {
+            let live = RefCell::new(original.clone());
+            let calls = RefCell::new(Vec::new());
+            let saves = Cell::new(0);
+            let fence = SwayRefreshFence { reviewed: Some(reviewed.clone()), ..Default::default() };
+            let sample = || fence.accept(SwayPanelReadback::from_outputs(&live.borrow()));
+            let receipt = apply_and_persist_candidate_using(
+                Path::new("synthetic-never-opened"), &saved, PanelRefreshScope::Global,
+                PanelRefreshRequest::Explicit(Hz120), true,
+                |rate| {
+                    fence.issue_with(sample().ok_or("scope retired")?, rate, || true, |cmd| {
+                        calls.borrow_mut().push(cmd.to_owned());
+                        *live.borrow_mut() = bad.clone();
+                        Ok(())
+                    })
+                },
+                || {
+                    let observed = sample().and_then(|r| r.transaction_rate());
+                    // A valid late report arrives after the one bad post-ACK sample.
+                    if fence.issued.get() && *live.borrow() == *bad {
+                        *live.borrow_mut() = target.clone();
+                    }
+                    observed
+                },
+                || true,
+                |_, _| { saves.set(saves.get() + 1); Ok(()) },
+            );
+            assert_eq!(receipt, Err(PanelRefreshError::ApplyFailed(
+                "refresh change failed; previous mode could not be verified",
+            )));
+            assert_eq!(*calls.borrow(), ["output DSI-1 mode 1080x1920@120.088Hz"]);
+            assert_eq!(saves.get(), 0);
+            assert!(fence.retired.get());
+            assert!(fence.accept(SwayPanelReadback::from_outputs(&original)).is_none());
+        }
+
+        // A separate review uses the new output and direction, not the retired one.
+        let reopened = rows(18, "normal", 120_088);
+        let ticket = SettingsPanelTicket::fixture(&reopened, 2, 2).unwrap();
+        assert_ne!(ticket, reviewed);
+        assert_eq!(ticket.mhz(), 120_088);
+        assert_eq!(native_panel_oriented_pixels((1080, 1920, ticket.mhz()), Some("normal")), Some((1080, 1920)));
+        let fence = SwayRefreshFence { reviewed: Some(ticket), ..Default::default() };
+        let live = RefCell::new(reopened);
+        let sample = || fence.accept(SwayPanelReadback::from_outputs(&live.borrow()));
+        let writes = Cell::new(0);
+        let saves = Cell::new(0);
+        let (_, receipt) = apply_and_persist_candidate_using(
+            Path::new("synthetic-never-opened"), &saved, PanelRefreshScope::Global,
+            PanelRefreshRequest::Explicit(Hz60), true,
+            |rate| fence.issue_with(sample().unwrap(), rate, || true, |cmd| {
+                assert_eq!(cmd, "output DSI-1 mode 1080x1920@60.090Hz");
+                writes.set(writes.get() + 1);
+                *live.borrow_mut() = rows(18, "normal", 60_090);
+                Ok(())
+            }),
+            || sample()?.transaction_rate(), || true,
+            |_, cfg| { assert_eq!(cfg.baseline, Hz60); saves.set(saves.get() + 1); Ok(()) },
+        ).unwrap();
+        assert_eq!(receipt, PanelRefreshReceipt { target: Hz60, observed_live: Some(Hz60), persisted: true });
+        assert_eq!((writes.get(), saves.get()), (1, 1));
+    }
+
+
+
+    #[test]
     fn w52_m27i_refresh_uses_exact_same_geometry_across_transform_and_reenumeration() {
         use serde_json::json;
         let slow = json!({"width":720,"height":1280,"refresh":59940});
