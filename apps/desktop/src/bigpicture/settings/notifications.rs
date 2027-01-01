@@ -5789,6 +5789,163 @@ mod w53_m29i_keyboard_visit_tests {
         });
     }
 
+
+    #[test]
+    fn m43a_keyboard_quick_chat_to_appearance_rails_and_back() {
+        with_isolated_keyboard_host(|ctx, app, _| {
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut now = 1.0;
+            for scale in [1.0_f32, 1.5] {
+                super::replay_host::with_stage("keyboard-rails-page", BigPicture::default, |bp| {
+                    run_m43a_keyboard_rails(ctx, app, bp, scale, &mut now, &mut textures);
+                });
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn run_m43a_keyboard_rails(
+        ctx: &egui::Context,
+        app: &mut crate::app::SteamApp,
+        bp: &mut BigPicture,
+        scale: f32,
+        now: &mut f64,
+        textures: &mut crate::test_textures::FrameTextures,
+    ) {
+        use crate::bigpicture::osk_prefs::quick_chat as phrases;
+        use dropdowns::keyboard_rails::{self as rails, Kind};
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = screen.shrink2(vec2(0.0, 44.0));
+        let row_id = |key: &str| Id::unique(("bp-set-row", KEYBOARD, key));
+        let sensitivity = row_id(Kind::Sensitivity.key());
+        let scale_row = row_id(Kind::Scale.key());
+        let opacity = row_id(Kind::Opacity.key());
+        let phrases_and_swap = [
+            "osk-quick-chat-1", "osk-quick-chat-2", "osk-quick-chat-3", "osk-quick-chat-4",
+            "osk-quick-chat-5", "osk-quick-chat-6", "osk-quick-chat-7", "osk-quick-chat-8",
+            quick_chat::SWAP_KEY,
+        ].map(row_id);
+        let expected: Vec<_> = std::iter::once(sensitivity).chain(phrases_and_swap)
+            .chain([scale_row, opacity]).collect();
+        let fixture = phrases::visit_fixture::Fixture::warm(17);
+        fixture.external_edit(17, "Local synthetic phrase");
+        let denied = phrases::denied_save_attempts();
+
+        app.demo = false;
+        app.state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: 17, account: "synthetic-rails-fixture".into() },
+            client::Event::LaunchEpoch { owner: 17, epoch: 3 },
+            client::Event::Link(client::Link::Online),
+        ] {
+            app.state.apply(&event);
+        }
+        bp.active = true;
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.open_settings_at(KEYBOARD, *now);
+        bp.settings.osk_prefs_loaded = true;
+        let mut before = OskPreferences::default();
+        set_rail_value(&mut before, Kind::Scale, 100);
+        set_rail_value(&mut before, Kind::Opacity, 80);
+        bp.settings.osk_prefs = before.clone();
+        publish_osk_prefs(ctx, &before);
+        let store_path = OskPreferences::default_store_path().expect("isolated keyboard preferences path");
+        assert!(!store_path.exists(), "fixture must not start with persisted keyboard preferences");
+
+        let mut paint = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, dir: Option<Dir>, a: bool, back: bool| {
+            *now += 1.0 / 60.0;
+            bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+            let mut actions = Vec::new();
+            let mut footer = None;
+            let mut back_taken = false;
+            let mut first = true;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(*now), focused: true, ..Default::default()
+            }, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let cx = ui.ctx();
+                super::super::quick_chat_host::prepare_root(bp, &app.state, app.demo, app.exiting, cx);
+                if back {
+                    back_taken = super::super::quick_chat_host::consume_exit(bp, cx)
+                        || consume_active_settings_back(bp);
+                }
+                bp.focus.begin(ui, dir, a && !back_taken);
+                let mut frame = make_frame(app, &mut actions, view, scale, *now);
+                SettingsPageLayout::draw_columns(bp, ui, &mut frame, true, scale);
+                bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+                footer = bp.focus.current.and_then(|id|
+                    rails::read(cx, id, bp.page_focus_epoch, bp.page_since.to_bits()));
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty(), "navigation and Back must not enqueue an action");
+            assert_eq!(bp.settings.osk_prefs, before);
+            assert_eq!(phrases::denied_save_attempts(), denied);
+            let scroll = bp.scroller("rows");
+            (footer, back_taken, scroll.pos)
+        };
+
+        paint(bp, app, None, false, false);
+        fixture.take_load().expect("current synthetic visit must request readback")();
+        paint(bp, app, None, false, false);
+        assert!(bp.settings.root_row_ids.windows(expected.len()).any(|ids| ids == expected.as_slice()));
+
+        // Seed the preceding real row once. All movement from here uses the
+        // real D-pad focus registry and lets the page own scroll position.
+        bp.focus.current = Some(sensitivity);
+        bp.settings.last_focus = Some(sensitivity);
+        bp.settings.rows_paused = None;
+        let (_, _, initial_scroll) = paint(bp, app, None, false, false);
+        for target in phrases_and_swap.into_iter().chain([scale_row, opacity]) {
+            paint(bp, app, Some(Dir::Down), false, false);
+            assert_eq!(bp.focus.current, Some(target), "D-pad Down skipped a projected row");
+            assert!(!quick_chat::is_editing(bp, ctx));
+            paint(bp, app, None, false, false);
+        }
+        let (footer, _, final_scroll) = paint(bp, app, None, false, false);
+        assert_eq!(footer, Some((true, true)), "Opacity must be fully painted and actionable after scroll");
+        assert!(final_scroll > initial_scroll, "the fixture must exercise actual scrolling");
+        assert_eq!(paint(bp, app, None, true, false).0, Some((true, true)));
+        assert!(!quick_chat::is_editing(bp, ctx), "A on Opacity must not enter any Quick Chat editor");
+
+        paint(bp, app, Some(Dir::Up), false, false);
+        assert_eq!(bp.focus.current, Some(scale_row));
+        assert_eq!(paint(bp, app, None, false, false).0, Some((true, true)),
+            "Scale must have its own complete current-frame paint receipt");
+        assert_eq!(paint(bp, app, None, true, false).0, Some((true, true)));
+        assert!(!quick_chat::is_editing(bp, ctx), "A on Scale must not target the adjacent inputs");
+
+        // The native host can stop offering the Quick Chat rows without
+        // removing the Scale row. Its identity must survive that collapse.
+        app.demo = true;
+        paint(bp, app, None, false, false);
+        assert_eq!(bp.focus.current, Some(scale_row));
+        assert!(bp.settings.root_row_ids.ends_with(&[scale_row, opacity]));
+        assert!(phrases_and_swap.iter().all(|id| !bp.settings.root_row_ids.contains(id)));
+        app.demo = false;
+        paint(bp, app, None, false, false);
+        assert!(bp.settings.root_row_ids.windows(expected.len()).any(|ids| ids == expected.as_slice()));
+        assert_eq!(bp.focus.current, Some(scale_row));
+        assert_eq!(paint(bp, app, None, false, false).0, Some((true, true)));
+        // Exercise Back independently from both settings rows across the
+        // ordinary and 150% visits, rather than from the preceding Swap.
+        if scale == 1.5 {
+            paint(bp, app, Some(Dir::Down), false, false);
+            assert_eq!(bp.focus.current, Some(opacity));
+            assert_eq!(paint(bp, app, None, false, false).0, Some((true, true)));
+        }
+        assert!(paint(bp, app, None, false, true).1, "B must return to the Keyboard navigation rail");
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.settings.section, KEYBOARD);
+        assert_eq!(bp.focus.current, Some(nav_id(KEYBOARD)));
+        assert!(!quick_chat::is_editing(bp, ctx) && !bp.osk_open());
+        assert!(!store_path.exists(), "unconfirmed interaction must not persist keyboard preferences");
+    }
+
     #[test]
     fn w53_m29i_trigger_clicks_real_paint_activation_and_back_preserves_root() {
         use crate::bigpicture::Press;
