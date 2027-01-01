@@ -1234,6 +1234,96 @@ mod tests {
 
 
     #[test]
+    fn m46c_modal_osk_touch_retirement_reanchors_the_live_reading_row() {
+        use super::super::focus_arbitrator::{FocusArbitratorState, FocusEvent, ForegroundLayer, InputRoutingTarget};
+        use super::super::{input::Press, osk::OskInput};
+        use egui::{Event, PointerButton, Modifiers, TouchDeviceId, TouchId, TouchPhase};
+
+        for (zoom, shifted) in [(1.5, false), (2.0, true), (3.0, true)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(34.0, 28.0), vec2(600.0, 390.0));
+            let placement = screen.shrink2(vec2(0.0, 44.0));
+            let point = screen.min + vec2(75.0, 68.0);
+            let before = screen.max - vec2(80.0, 48.0);
+            let after = if shifted { pos2(screen.left() + 28.0, screen.bottom() - 45.0) } else { before };
+            let page = fixture_page();
+            let owner = egui::Id::new("m46c-live-reading-row");
+            let mut stack = FocusArbitratorState::new();
+            let touch = |phase, pos| Event::Touch {
+                device_id: TouchDeviceId(3), id: TouchId(1), phase, pos, force: None,
+            };
+            let pointer = |pressed, pos| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            let fresh = point + vec2(22.0, 8.0);
+            let steps = [
+                (0, vec![touch(TouchPhase::Start, point), Event::PointerMoved(point), pointer(true, point)], Some(point)),
+                (1, vec![], None),
+                (2, vec![], None),
+                (3, vec![touch(TouchPhase::Cancel, point), pointer(false, point), Event::PointerGone], None),
+                (4, vec![], Some(after)),
+                (5, vec![touch(TouchPhase::Start, fresh), Event::PointerMoved(fresh), pointer(true, fresh)], Some(fresh)),
+            ];
+            for (step, events, expected) in steps {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(1.0 + step as f64 * 0.1), events, ..Default::default() }, |ui| {
+                    match step {
+                        1 => {
+                            stack.apply_event(FocusEvent::OpenModal);
+                            stack.apply_event(FocusEvent::OpenOsk);
+                            stack.apply_event(FocusEvent::OpenOsk);
+                            stack.reconcile_modal_owner(true, true);
+                            assert_eq!(stack.routing_target(), InputRoutingTarget::OskCapture);
+                        }
+                        2 => {
+                            let mut input = OskInput::default();
+                            input.handle_press(Press::B, false);
+                            input.handle_press(Press::B, true);
+                            assert!(input.back && !input.confirm);
+                            if input.back {
+                                assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::ModalDialog);
+                            }
+                            assert_eq!(stack.routing_target(), InputRoutingTarget::AuroraUi);
+                        }
+                        3 => {
+                            assert_eq!(stack.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::LauncherBase);
+                            // The closing draw still owns its input and is not replayed.
+                        }
+                        _ => {}
+                    }
+                    ui.painter().rect_filled(placement, 0.0, Color32::DARK_GRAY);
+                    ui.painter().text(after, egui::Align2::LEFT_TOP, "Reading anchor",
+                        egui::FontId::proportional(16.0), Color32::WHITE);
+                    if matches!(step, 1..=3) {
+                        suspend(ui.ctx());
+                        assert!(!has_offer(ui.ctx(), page));
+                    } else {
+                        present_surface(ui.ctx(), Surface { page, focus: Some(owner), screen,
+                            placement, ppp: ui.ctx().pixels_per_point(), zoom,
+                            frame: ui.ctx().cumulative_frame_nr() },
+                            Some(if step < 4 { before } else { after }), false);
+                        assert!(has_offer(ui.ctx(), page));
+                    }
+                });
+                textures.finish(&mut out);
+                if let Some(pos) = expected {
+                    let lens = Lens::new_in(screen, placement, pos, zoom).unwrap();
+                    assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform), "step {step} zoom {zoom}");
+                    assert!(screen.expand(0.02).contains_rect(lens.transform.inverse() * lens.target));
+                    if step == 4 {
+                        let stale = Lens::new_in(screen, placement, point, zoom).unwrap();
+                        assert!(out.shapes.iter().all(|shape| shape.transform_after_tessellation != stale.transform));
+                    }
+                } else {
+                    assert!(out.shapes.iter().all(|shape| shape.transform_after_tessellation.scaling != zoom));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_launcher_lens_reaches_the_final_pass_once_and_does_not_change_zoom_or_focus() {
         use super::super::focus::Place;
         let ctx = Context::default();

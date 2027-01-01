@@ -37,6 +37,9 @@ struct FamilyProjection {
     status: AppFamilyStatus,
     scope: Option<family::FamilyGuardScope>,
     display_fresh: bool,
+    // Independent, current personal membership can arrive before the family
+    // catalogue catches up. This disagreement changes attribution, not access.
+    disputed_borrow: bool,
     // The same fresh report that supplies the display deadline. Catalogue
     // ownership alone is not a witness that the named copy is occupied.
     occupancy: Option<family::CopyOccupancy>,
@@ -57,6 +60,10 @@ impl FamilyProjection {
 
     fn current_report(&self) -> bool {
         self.display_fresh && self.scoped_report()
+    }
+
+    fn display_source(&self) -> CopySource {
+        if self.disputed_borrow { CopySource::Unknown } else { self.status.source }
     }
 
     fn copy_access_scope(&self) -> Option<family::FamilyGuardScope> {
@@ -86,8 +93,11 @@ fn display_projection(state: &State, app: AppId) -> (FamilyProjection, Option<In
     let observed_at = Instant::now();
     let report = display_occupancy(state, app);
     let deadline = report.as_ref().and_then(|(_, remaining)| observed_at.checked_add(*remaining));
+    let status = family::inspect(state, app);
+    let disputed_borrow = status.is_borrowed() && state.has_current_catalog_license(app);
     (FamilyProjection {
-        status: family::inspect(state, app),
+        status,
+        disputed_borrow,
         scope: connected_family(state),
         display_fresh: deadline.is_some(),
         occupancy: report.map(|(occupancy, _)| occupancy),
@@ -163,19 +173,20 @@ pub(super) fn borrowed_badge(state: &State, app: AppId) -> Option<BorrowedBadge>
 }
 
 fn project_borrowed_badge(state: &State, view: &FamilyProjection) -> Option<BorrowedBadge> {
+    if view.disputed_borrow { return None; }
     let Ownership::Borrowed { lender, owners, .. } = &view.status.ownership else {
         return None;
     };
-    let current_report = view.current_report();
+    let current_source = report_source_current(state, view);
     let busy = view.scoped_report() && view.status.is_busy();
-    let pill = if view.scoped_report() && !current_report {
+    let pill = if view.scoped_report() && !current_source {
         t!("Copy use not verified").to_string()
     } else if busy {
         t!("In use").to_string()
     } else {
         t!("Borrowed").to_string()
     };
-    let detail = if current_report {
+    let detail = if current_source {
         match lender {
             Some(owner) if owners.len() > 1 => t!("Borrowed from {member} · {n} copies", member = label(state, *owner), n = owners.len()),
             Some(owner) => t!("Borrowed from {member}", member = label(state, *owner)),
@@ -222,7 +233,7 @@ fn busy_copy_title(kind: BusyCopyKind) -> &'static str {
 /// Keep catalogue attribution separate from an unproved required-copy
 /// conflict. Never use the selected-source metadata to invent who is busy.
 fn report_source_current(state: &State, view: &FamilyProjection) -> bool {
-    view.current_report() && !matches!(view.status.conflict(),
+    !view.disputed_borrow && view.current_report() && !matches!(view.status.conflict(),
         Some(LenderConflict::PreferredLenderBusy { lender, .. })
             if busy_copy_kind(state,&view.status,*lender) == BusyCopyKind::Unverified)
 }
@@ -260,7 +271,7 @@ fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNo
     if !view.scoped_report() { return None; }
     let status = &view.status;
     let conflict = status.conflict()?;
-    if !view.current_report() {
+    if !report_source_current(state, view) {
         return Some(ConflictNotice {
             title: t!("Copy availability unknown").into(),
             detail: t!("Copy use not verified").into(),
@@ -303,7 +314,7 @@ fn project_family_note(state: &State, view: &FamilyProjection) -> String {
     let Some(who) = current(state) else { return String::new() };
     let current_report = view.current_report();
     let current_source = report_source_current(state,view);
-    let note: String = match view.status.source {
+    let note: String = match view.display_source() {
         CopySource::Offline => t!("Family sharing cannot be checked offline.").into(),
         CopySource::Unknown => t!("Copy source unknown. Check Family in desktop settings.").into(),
         CopySource::NoFamily => t!("No family in the last Steam report.").into(),
@@ -441,7 +452,7 @@ fn project_family_detail(
     let personal_source = owned && view.scope.is_some()
         && status.scope.is_some_and(|scope| scope.family_id.is_some() && scope.matches_live(state))
         && state.has_current_catalog_license(app);
-    let source: String = match status.source {
+    let source: String = match view.display_source() {
         CopySource::Unknown => t!("Copy source unknown. Check Family in desktop settings.").into(),
         CopySource::Offline => match state.link {
             Link::Offline => t!("Steam offline").into(),
@@ -461,14 +472,14 @@ fn project_family_detail(
             if current_report && (borrowed || confirmed_owned) && (needs_family || *total_copies > 1) =>
             (format!("{}: {free_copies}/{total_copies}", free_copies_label()), None),
         Availability::Available { .. } if current_report && confirmed_owned => return None,
-        Availability::Conflict(LenderConflict::PreferredLenderBusy { lender, free_copies, total_copies, .. }) if current_report => {
+        Availability::Conflict(LenderConflict::PreferredLenderBusy { lender, free_copies, total_copies, .. }) if current_source => {
             let kind = busy_copy_kind(state,status,*lender);
             let title = busy_copy_title(kind);
             let occupancy = if kind == BusyCopyKind::Unverified { title.to_owned() }
                 else { format!("{title} \u{00b7} {}: {free_copies}/{total_copies}", free_copies_label()) };
             (occupancy, Some(review))
         },
-        Availability::Conflict(LenderConflict::AllCopiesInUse { lender, active_players, total_copies }) if current_report =>
+        Availability::Conflict(LenderConflict::AllCopiesInUse { lender, active_players, total_copies }) if current_source =>
             (all_copies_busy_title(state, view, *lender, active_players, *total_copies).into(), Some(review)),
         // Even an expired conflict keeps the existing negative remedy; neither
         // a holder nor the old count may be described as current.
@@ -541,6 +552,112 @@ mod tests {
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
             FamilyRunningApp { app_id: 10, playing_members: players },
         ] });
+    }
+
+    #[test]
+    fn m45e_current_personal_receipt_retires_borrowed_disclosure_not_launch_block() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let mut s = current_personal_fixture(vec![8]);
+        s.apply(&license_publication(7, 41, 2, None));
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        let mut memory = FamilyRecheck::default();
+        let busy = conflict_notice(&s, 10).unwrap();
+        assert!(busy.blocked && busy.detail.contains("#8"));
+        assert!(borrowed_badge(&s, 10).unwrap().detail.contains("#8"));
+        let before = family_detail(&s, 10, &mut memory).unwrap();
+        assert!(before.source.contains("#8"));
+        assert_eq!(before.occupancy, busy.title);
+        assert_eq!(before.remedy, Some(FamilyRemedy::NoAction));
+
+        // The current personal membership receipt and family catalogue arrive
+        // independently. Do not attribute this copy to the old lender while
+        // they disagree; it is still not permission to use the occupied copy.
+        s.apply(&license_publication(7, 41, 2, Some(&[10])));
+        assert!(s.has_current_catalog_license(10));
+        assert!(borrowed_badge(&s, 10).is_none(), "personal receipt contradicts borrowed attribution");
+        let notice = conflict_notice(&s, 10).unwrap();
+        assert!(notice.blocked);
+        assert_eq!(notice.title, t!("Copy availability unknown"));
+        assert_eq!(notice.detail, t!("Copy use not verified"));
+        assert!(!family_note(&s, 10).contains("#8"));
+        for recheck in [&mut memory, &mut FamilyRecheck::default()] {
+            let row = family_detail(&s, 10, recheck).unwrap();
+            assert_eq!(row.source, t!("Copy source unknown. Check Family in desktop settings."));
+            assert_eq!(row.occupancy, notice.title);
+            assert_eq!(row.remedy, before.remedy);
+            assert!(row.needs_family);
+        }
+        assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        let mut owned = family();
+        owned.family.as_mut().unwrap().shared[0].owners = vec![7];
+        s.apply(&Event::Family { steam_id: 7, result: Ok(owned) });
+        assert!(conflict_notice(&s, 10).is_none() && borrowed_badge(&s, 10).is_none());
+        let row = family_detail(&s, 10, &mut memory).unwrap();
+        assert!(!row.needs_family && !row.source.contains("#8"));
+        assert_eq!(row.source, t!("Owned by {names}", names = t!("You")));
+        assert_eq!(row.occupancy, t!("Copy availability unknown"));
+        report(&mut s, vec![]);
+        assert!(family_detail(&s, 10, &mut memory).is_none());
+        assert_eq!(family_launch_block(&s, 10), None);
+    }
+
+    #[test]
+    fn m45e_member_leaves_then_same_app_changes_family_and_old_session_reports_arrive() {
+        let mut s = current_personal_fixture(vec![8]);
+        s.apply(&license_publication(7, 41, 2, None));
+        let mut memory = FamilyRecheck::default();
+        let old_busy = vec![FamilyPlayingMember { member: 8, owner: 8 }];
+        report(&mut s, old_busy.clone());
+        assert!(borrowed_badge(&s, 10).unwrap().detail.contains("#8"));
+        assert!(conflict_notice(&s, 10).unwrap().detail.contains("#8"));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().source.contains("#8"));
+
+        let mut left = family();
+        left.family.as_mut().unwrap().members.retain(|m| m.steam_id != 8);
+        s.apply(&Event::Family { steam_id: 7, result: Ok(left) });
+        report(&mut s, old_busy.clone());
+        assert!(borrowed_badge(&s, 10).is_none() && conflict_notice(&s, 10).is_none());
+        assert!(!family_detail(&s, 10, &mut memory).unwrap().source.contains("#8"));
+
+        s.apply(&login(7));
+        s.apply(&Event::Link(Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 42 });
+        connect(&mut s);
+        let mut replacement = family();
+        let group = replacement.family.as_mut().unwrap();
+        group.id = 2;
+        group.members[1].steam_id = 9;
+        group.shared[0].owners = vec![9];
+        s.apply(&Event::Family { steam_id: 7, result: Ok(replacement) });
+        s.apply(&Event::Apps(vec![model::OwnedApp { app_id: 10, ..Default::default() }]));
+        let new_report = |players| Event::FamilyRunningApps { steam_id: 7, family_id: 2,
+            apps: vec![FamilyRunningApp { app_id: 10, playing_members: players }] };
+        let generic = borrowed_badge(&s, 10).unwrap();
+        assert_eq!(generic.detail, generic_family_source());
+        assert!(conflict_notice(&s, 10).is_none());
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::NoAction));
+
+        s.apply(&new_report(vec![FamilyPlayingMember { member: 9, owner: 9 }]));
+        let badge = borrowed_badge(&s, 10).unwrap();
+        let notice = conflict_notice(&s, 10).unwrap();
+        let row = family_detail(&s, 10, &mut memory).unwrap();
+        assert!(badge.busy && notice.blocked);
+        assert!(badge.detail.contains("#9") && notice.detail.contains("#9") && row.source.contains("#9"));
+        assert_eq!(row.occupancy, notice.title);
+        // Same viewer and AppID, but the family/epoch of both arrivals is old.
+        report(&mut s, old_busy);
+        s.apply(&license_publication(7, 41, 3, None));
+        s.apply(&license_publication(7, 41, 3, Some(&[10])));
+        assert!(!s.has_current_catalog_license(10));
+        assert_eq!(borrowed_badge(&s, 10), Some(badge));
+        assert_eq!(conflict_notice(&s, 10), Some(notice));
+        assert_eq!(family_detail(&s, 10, &mut memory), Some(row));
+        s.apply(&new_report(vec![]));
+        let free = borrowed_badge(&s, 10).unwrap();
+        assert!(!free.busy && free.detail.contains("#9"));
+        assert!(conflict_notice(&s, 10).is_none());
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_none());
     }
 
     #[test]
@@ -755,6 +872,10 @@ mod tests {
         assert_eq!(notice.title,t!("Copy availability unknown"));
         assert_eq!(notice.detail,t!("Copy use not verified"));
         assert!(!notice.blocked);
+        let badge = project_borrowed_badge(&s, &projected).unwrap();
+        assert_eq!(badge.detail, generic_family_source());
+        assert_eq!(badge.pill, t!("Copy use not verified"));
+        assert!(badge.busy);
         let note=project_family_note(&s,&projected);
         assert!(!note.contains("#8") && !note.contains("#9"));
         let detail=project_family_detail(&s,10,&mut FamilyRecheck::default(),&projected).unwrap();

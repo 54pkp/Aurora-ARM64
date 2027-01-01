@@ -672,4 +672,59 @@ mod tests {
         fresh.sample(19, false);
         assert_eq!(read_locked(&mut r, &scope).unwrap().level, Some(19));
     }
+
+    #[test]
+    fn m46d_local_monitor_failed_output_stays_retired_across_pending_call_and_login() {
+        let (mut r, old_scope) = presented_worker_fixture();
+        let session = old_scope.witness.session;
+        let old = FixtureWorker::new();
+        assert!(r.start_with(&old_scope, 41, true, |_, _| Ok(old.clone())));
+        old.sample(93, true);
+        assert_eq!(read_locked(&mut r, &old_scope).unwrap().level, Some(93));
+
+        // Output error may arrive before the connecting actor polls.
+        old.read.set(Readback { phase: Phase::Unavailable, ..stopped(false) });
+        let read = read_locked(&mut r, &old_scope).unwrap();
+        assert_eq!((read.phase, read.level, read.monitoring, read.released),
+            (Phase::Unavailable, None, false, false));
+        assert!(!r.handoff_ready(session), "error notification is not worker drain");
+        assert!(read_locked(&mut r, &old_scope).is_none());
+
+        // Cancelled connection followed by a new login, on the same endpoints:
+        // no witness, gesture, old level or release can be inherited.
+        let current = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        r.bind(current);
+        r.publish(current, Some(witness_fixture(current)));
+        let scope = Scope { witness: witness_fixture(current), login: old_scope.login + 1,
+            admission: r.admission, ..old_scope.clone() };
+        r.retain(Some(&scope));
+        old.sample(99, true);
+        assert!(!r.handoff_ready(session), "stale actor must not retire the new scope");
+        assert_eq!(read_locked(&mut r, &scope), Some(stopped(false)));
+        assert!(!r.start_with(&scope, 1, false, |_, _| panic!("overlapping old worker")));
+        assert!(!r.handoff_ready(current), "new media owner also waits for old release");
+        assert!(read_locked(&mut r, &scope).is_none());
+        old.worker_released();
+        assert!(r.handoff_ready(current));
+        assert!(!r.start_with(&scope, 1, false, |_, _| panic!("old consent survived")));
+
+        // Cancelled call leaves no implicit audio start. A new presentation
+        // and explicit level-only gesture can recover after exact release.
+        r.publish(current, Some(witness_fixture(current)));
+        let retry = Scope { admission: r.admission, visit: scope.visit + 1, ..scope };
+        r.retain(Some(&retry));
+        let fresh = FixtureWorker::new();
+        assert!(r.start_with(&retry, 2, false, |input, output| {
+            assert_eq!(input, "synthetic-mic");
+            assert!(output.is_none(), "level-only retry must stay silent");
+            Ok(fresh.clone())
+        }));
+        old.sample(100, true);
+        assert_eq!(read_locked(&mut r, &retry).unwrap().level, None);
+        fresh.sample(0, false);
+        let quiet = read_locked(&mut r, &retry).unwrap();
+        assert_eq!((quiet.level, quiet.monitoring), (Some(0), false));
+        r.stop_scope(&old_scope);
+        assert_eq!(read_locked(&mut r, &retry), Some(quiet));
+    }
 }

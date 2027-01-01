@@ -3,6 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_policy_hold, recording_property_policy_offered, recording_property_feedback,
+                recording_property_receipt,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
                 recording_property_stale_focus_target, recording_property_policy_detail,
                 recording_policy_option_label, recording_property_hotkey_info,
@@ -18,7 +19,7 @@
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
                 PropertyDiscardReturn, property_discard_review_key, property_discard_key,
-                property_discard_layout, observed_settings_save,
+                property_discard_layout, observed_settings_save, PropertyRetentionAction,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -534,8 +535,10 @@
             // only the same game's observed feedback; never arm a new action.
             let off_feedback = recording_property_off_feedback(master_off,
                 launch.is_some() && ctl.app_id == Some(id) && reentry.is_none(), ctl.state.as_ref(), ctl.recent);
-            let receipt = reentry.as_ref().map(|save| save.state).or(off_feedback).or(recent);
-            let save_label = reentry.as_ref().map(|save| save.label.clone())
+            let receipt = recording_property_receipt(state, source, off_feedback.or(recent),
+                reentry.as_ref().map(|save| save.state));
+            let save_label = reentry.as_ref().filter(|save| Some(save.state) == receipt)
+                .map(|save| save.label.clone())
                 .or_else(|| receipt.map(|state| recording_save_status(state, None)));
             // The user sees the exact in-flight or terminal result on the main
             // card without scrolling to a repeated diagnostic/status row.
@@ -1124,8 +1127,10 @@
 
             // A game preference is not permission. Keep the global slider in
             // Settings separate, and bind press/release to exactly what was read.
-            let retention_id = |action:i8| Id::unique(("bp-game-recording-retention", id, action));
-            let mut offered_retention = [false;3];
+            let retention_id = |action: PropertyRetentionAction| {
+                Id::unique(("bp-game-recording-retention", id, action as i8))
+            };
+            let mut offered_retention = [false; PropertyRetentionAction::ALL.len()];
             if let (Some(account), Some(Ok(entry))) = (owner, observed_entry)
                 && let Some(minutes) = entry.effective_minutes(global_mode, buffer_minutes)
             {
@@ -1135,13 +1140,10 @@
                     t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."));
                 let row_scope = preference_scope.filter(|_| view_clear && clean_input && capture_input_ready)
                     .map(|w| w.with((mode_code(global_mode), policy_index, buffer_minutes, entry.minutes())));
-                for action in [-1i8, 1, 0] {
-                    let next = if action == 0 { None } else {
-                        Some(super::super::settings::step_recording_buffer_minutes(minutes, i32::from(action)))
-                    };
-                    if next == entry.minutes() || (action != 0 && next == Some(minutes)) { continue; }
+                for action in PropertyRetentionAction::ALL {
+                    let Some(next) = action.target(minutes, entry.minutes()) else { continue };
                     let row_id = retention_id(action);
-                    offered_retention[(action+1) as usize]=true;
+                    offered_retention[action.slot()] = true;
                     // Name the destination, not an ambiguous “−15 min” delta.
                     // Focus/accessibility now distinguishes the two actions too.
                     let (label,value) = match next {
@@ -1171,9 +1173,9 @@
                     }
                 }
             }
-            for action in [-1i8, 1, 0] {
+            for action in PropertyRetentionAction::ALL {
                 let old=retention_id(action);
-                if !offered_retention[(action+1) as usize] {
+                if !offered_retention[action.slot()] {
                     ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(old.with("complete-row-input")));
                     if bp.focus.current==Some(old) { reset_recording_focus(&mut bp.focus,view_clear.then_some(fallback)); }
                 }

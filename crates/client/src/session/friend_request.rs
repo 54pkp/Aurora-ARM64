@@ -450,6 +450,93 @@ mod tests {
     }
 
     #[test]
+    fn m44g_pending_request_refreshes_do_not_consume_a_direction_reversal() {
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let touched = HashSet::from([8]);
+        for (old_rel, old_decision, new_rel, new_decision) in [
+            (Relationship::RequestRecipient, FriendRequestDecision::Ignore,
+                Relationship::RequestInitiator, FriendRequestDecision::Cancel),
+            (Relationship::RequestInitiator, FriendRequestDecision::Cancel,
+                Relationship::RequestRecipient, FriendRequestDecision::Accept),
+        ] {
+            let mut book = FriendRequestBook::default();
+            let old = full(&mut book, old_rel, now);
+            let (first, old_receipt) = FriendRequestAction::new(old, old_decision, now);
+            assert!(book.admit(&first, scope, &map(old_rel), now));
+            first.submitted(true);
+
+            for refreshed_full in [true, false, true] {
+                let repeated = book.observe(scope, refreshed_full, &touched, &map(old_rel), now)
+                    .unwrap().witness(8).unwrap();
+                assert_ne!(repeated, old);
+                let (duplicate, denied) = FriendRequestAction::new(repeated, old_decision, now);
+                assert!(!book.admit(&duplicate, scope, &map(old_rel), now));
+                assert_eq!(denied.observed(), FriendRequestStatus::Rejected);
+                assert_eq!(old_receipt.observed(), FriendRequestStatus::Submitted);
+            }
+
+            let current = book.observe(scope, false, &touched, &map(new_rel), now)
+                .unwrap().witness(8).unwrap();
+            assert_eq!(old_receipt.observed(), FriendRequestStatus::Rejected);
+            let (stale, _) = FriendRequestAction::new(old, old_decision, now);
+            assert!(!book.admit(&stale, scope, &map(new_rel), now));
+            let (next, next_receipt) = FriendRequestAction::new(current, new_decision, now);
+            assert!(book.admit(&next, scope, &map(new_rel), now));
+            assert!(!book.admit(&next.clone(), scope, &map(new_rel), now));
+            next.submitted(true);
+
+            let resolved = match new_decision {
+                FriendRequestDecision::Accept => map(Relationship::Friend),
+                _ => HashMap::new(),
+            };
+            book.observe(scope, false, &touched, &resolved, now);
+            assert_eq!(next_receipt.observed(), FriendRequestStatus::Confirmed);
+            assert_eq!(old_receipt.observed(), FriendRequestStatus::Rejected);
+        }
+    }
+
+    #[test]
+    fn m44g_first_same_peer_reinvite_is_actionable_after_verified_ignore_removal() {
+        let now = Instant::now();
+        let scope = scope(12, 0);
+        let touched = HashSet::from([8]);
+        let incoming = map(Relationship::RequestRecipient);
+        for (full_removal, withheld_before_removal) in [(false, false), (true, false), (false, true)] {
+            let mut book = FriendRequestBook::default();
+            let old = full(&mut book, Relationship::RequestRecipient, now);
+            let (ignore, ignored) = FriendRequestAction::new(old, FriendRequestDecision::Ignore, now);
+            assert!(book.admit(&ignore, scope, &incoming, now));
+            ignore.submitted(true);
+
+            if withheld_before_removal {
+                book.withhold(scope, now);
+                assert!(book.observe(scope, false, &HashSet::from([9]), &HashMap::new(), now).is_none());
+                assert_eq!(ignored.observed(), FriendRequestStatus::Submitted);
+            }
+            let empty = book.observe(scope, full_removal, &touched, &HashMap::new(), now);
+            assert!(empty.as_ref().and_then(|roster| roster.witness(8)).is_none());
+            assert_eq!(ignored.observed(), FriendRequestStatus::Confirmed);
+
+            // The removal and renewed invite may both land before the UI
+            // reports the first receipt. No timer or extra refresh is needed.
+            let current = book.observe(scope, withheld_before_removal, &touched, &incoming, now)
+                .unwrap().witness(8).unwrap();
+            assert_ne!(current, old);
+            let (stale, _) = FriendRequestAction::new(old, FriendRequestDecision::Ignore, now);
+            assert!(!book.admit(&stale, scope, &incoming, now));
+            let (accept, accepted) = FriendRequestAction::new(current, FriendRequestDecision::Accept, now);
+            assert!(book.admit(&accept, scope, &incoming, now));
+            accept.submitted(true);
+            book.observe(scope, true, &touched, &incoming, now);
+            assert_eq!(accepted.observed(), FriendRequestStatus::Submitted);
+            book.observe(scope, false, &touched, &map(Relationship::Friend), now);
+            assert_eq!(accepted.observed(), FriendRequestStatus::Confirmed);
+            assert_eq!(ignored.observed(), FriendRequestStatus::Confirmed);
+        }
+    }
+
+    #[test]
     fn friend_request_decision_state_rejects_raw_cache_late_roster_and_same_owner_relogin() {
         use crate::{Event, Link, State};
         let now = Instant::now();

@@ -235,6 +235,9 @@ struct Scene {
     inactive: Option<Art>,
     failed_retarget: Option<FailedRetarget>,
     transition_at: f64,
+    // Latched for this two-layer transition. A sampled time or a loaded
+    // texture does not imply the incoming masked mesh had any visible ink.
+    incoming_presented: bool,
     // Already-visible swaps own their geometry; pending focus moves must not
     // rewrite the outgoing layer's zoom or reverse its direction mid-flight.
     outgoing_elapsed: f64,
@@ -793,6 +796,7 @@ impl Scene {
                     self.outgoing_elapsed = if self.sampled_motion { self.active_elapsed(now) } else { 0.0 };
                     self.inactive = self.active.take();
                     self.transition_at = now;
+                    self.incoming_presented = false;
                     self.transition_direction = self.direction;
                 }
             }
@@ -1090,9 +1094,6 @@ pub(super) fn paint(
         && scene.selection.is_some_and(|(selected, _)| selected == app)
         && scene.active.as_ref().is_some_and(|art| art.app == app);
     scene.reanchor_neutral_resume_gap(raw_now, hold, same_visible_resident);
-    // The next sample may be far ahead, but an entry admitted on the last
-    // presented sample still contributed zero pixels on that frame.
-    let last_sample_was_entry = scene.sample_time == Some(scene.transition_at);
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -1143,7 +1144,7 @@ pub(super) fn paint(
         scene.focus_away_at = (active.app != app).then_some(now);
         scene.clip_reanchor = true;
     }
-    if moving && last_sample_was_entry
+    if moving && !scene.incoming_presented
         && scene.inactive.as_ref().is_some_and(|old| old.app == app && old.retain_for_pass(ctx))
     {
         // Direct undo before the first incoming pixel: the outgoing artwork
@@ -1351,6 +1352,9 @@ pub(super) fn paint(
     } else {
         picked
     };
+    // Do not forget earlier ink when a later crop rounds B to zero or a
+    // drawer freezes the scene. A new transition clears its own witness.
+    scene.incoming_presented |= outgoing.is_some() && painted_active;
     // A warm candidate never controls presentation. Re-query immediately on
     // AppID, viewport size or density change, otherwise use a bounded retry
     // cadence. Foreground selection and deferred retarget above are unaffected.
@@ -2640,6 +2644,95 @@ mod tests {
         assert_eq!(replacement.len(), 1);
         assert_eq!(replacement[0].1, 255);
         assert!(![original[0].0, held[0].0].contains(&replacement[0].0));
+    }
+
+    // A visible frame can contain no ink from the incoming texture even at
+    // a normal 60 Hz sample: the lower edge of Home's two masks rounds to
+    // zero before the old texture does. Time alone is not evidence of ink.
+    #[test]
+    fn m44i_hero_reversal_after_masked_entry_uses_presented_layers() {
+        for (width, dpr, previously_visible) in [
+            (640.0, 1.0, false), (640.0, 1.0, true), (432.0, 1.5, false), (432.0, 1.5, true),
+        ] {
+            let (ctx, loader, cards, urls, mut textures) = w28_still_fixture();
+            ctx.set_pixels_per_point(dpr);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 320.0));
+            let tail = rect.with_min_y(rect.bottom() - 4.0);
+            let [a, b, c] = urls.map(|url| home_hero_uri(&url, rect.size(), dpr));
+            let red = Color32::from_rgb(220, 32, 48);
+            let blue = Color32::from_rgb(32, 48, 220);
+            let ready = |uri: &str, color| {
+                loader.0.lock().unwrap().insert(uri.to_owned(), Some(std::sync::Arc::new(
+                    egui::ColorImage::filled([64, 32], color),
+                )));
+            };
+            ready(&a, red);
+            loader.set(&b, false);
+            loader.set(&c, false);
+            let mut draw = |focus, at, clip, visible| {
+                let mut ids = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    time: Some(at), screen_rect: Some(rect), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    ids.clear();
+                    let mut shapes = Vec::new();
+                    paint(ui, rect, &cards, Some(focus), None, at, dpr, visible, visible, true, 1, &mut shapes);
+                    for shape in shapes {
+                        if let egui::Shape::Mesh(mesh) = &shape { ids.push(mesh.texture_id); }
+                        ui.painter().add(shape);
+                    }
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    assert_eq!(output.pixels_per_point, dpr);
+                    let mut layers = Vec::new();
+                    for item in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                        if let egui::epaint::Primitive::Mesh(m) = item.primitive
+                            && ids.contains(&m.texture_id)
+                        {
+                            assert!(!m.indices.is_empty());
+                            let image = frame.image(m.texture_id).expect("submitted Hero must be resident");
+                            let alpha = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
+                            layers.push((m.texture_id, image.pixels[0], alpha, m.vertices));
+                        }
+                    }
+                    assert_eq!(layers.len(), ids.len(), "every submitted layer reaches tessellation");
+                    (layers, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+                })
+            };
+            let initial = draw(0, 1.0, rect, true).0;
+            let pushed = draw(0, 26.0, rect, true).0;
+            assert_eq!(pushed.len(), 1);
+            assert_eq!((pushed[0].1, pushed[0].2), (red, 255));
+            assert_ne!(initial[0].3, pushed[0].3, "25s pan advances the UVs");
+            assert_eq!(draw(1, 26.0, rect, true).0, pushed, "pending B cannot retire A");
+            ready(&b, blue);
+            assert_eq!(draw(1, 26.01, rect, true).0, pushed);
+            if previously_visible {
+                let ink = draw(1, 26.02, rect, true).0;
+                assert_eq!(ink.len(), 2);
+                assert_eq!(ink[1].1, blue);
+                assert!(ink[1].2 > 0);
+            }
+            let (masked, delay) = draw(1, 26.01 + 1.0 / 60.0, tail, true);
+            assert_eq!(masked.len(), 1, "positive time step still paints no B under the mask");
+            assert_eq!((masked[0].0, masked[0].1, masked[0].2), (pushed[0].0, red, 1));
+            assert!(delay > Duration::ZERO && delay <= SWITCH_FRAME, "A remains visible during the fade");
+            let (hidden, delay) = draw(1, 30.0, rect, false);
+            assert!(hidden.is_empty());
+            assert_eq!(delay, Duration::MAX);
+            let (back, delay) = draw(0, 90.0, rect, true);
+            if previously_visible {
+                assert_eq!(back.len(), 2, "a later zero-ink crop cannot erase a previously visible blend");
+                assert_eq!((back[0].1, back[1].1), (red, blue));
+                assert!(back[1].2 > 0 && back[1].2 < 255);
+                assert!(delay > Duration::ZERO && delay <= SWITCH_FRAME);
+            } else {
+                assert_eq!(back.len(), 1, "undo must not introduce a B frame never shown before occlusion");
+                assert_eq!(back, pushed, "original red texture and held pan pose after the long gap");
+                assert_eq!(delay, PAN_FRAME);
+            }
+        }
     }
 
     #[test]

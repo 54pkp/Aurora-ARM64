@@ -29,6 +29,24 @@ impl Scope {
     }
 }
 
+// Replay the real draft and transactional commit with an in-memory writer
+// for the sibling Settings Preview integration fixture.
+#[cfg(test)]
+pub(super) fn m46j_commit_draft_for_preview(
+    actual: &mut OskPreferences,
+    move_earlier: Option<OskInputLanguage>,
+    remove: Option<OskInputLanguage>,
+) {
+    let mut draft = LayoutValues::new(actual.clone());
+    if let Some(layout) = move_earlier {
+        assert!(draft.choose(Item::Earlier(layout)));
+    }
+    if let Some(layout) = remove {
+        assert!(draft.choose(Item::Check(layout)));
+    }
+    assert!(draft.commit(actual, |_, _| Ok(())).unwrap());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Item { Check(OskInputLanguage), Earlier(OskInputLanguage) }
 
@@ -222,7 +240,7 @@ impl SaveNotice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaveDisposition { Keep, Close, Saved }
+enum SaveDisposition { Keep, ReadConflict, Close, Saved }
 
 pub(super) struct LayoutDraft {
     scope: Scope,
@@ -296,6 +314,10 @@ impl LayoutDraft {
         match self.values.commit(actual, save) {
             Ok(true) => SaveDisposition::Saved,
             Ok(false) => SaveDisposition::Close,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.keep_with_notice(frame, SaveNotice::Rejected);
+                SaveDisposition::ReadConflict
+            }
             Err(_) => self.keep_with_notice(frame, SaveNotice::Rejected),
         }
     }
@@ -634,6 +656,12 @@ fn return_to_root(bp:&mut BigPicture,scroll:(f32,f32)) {
     restore_listed_choice(bp,KEYBOARD,opener());
 }
 
+pub(in crate::bigpicture::settings) fn owns_conflict_read(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    bp.settings.listed_dropdown.keyboard_layout.as_ref().is_some_and(|draft|
+        Scope::current(bp, f, ctx) == Some(draft.scope) && draft.visit_matches(bp, ctx))
+        && super::visible_settings_dropdown(bp).is_none()
+}
+
 pub(super) fn current_valid(bp:&BigPicture,ui:&Ui,f:&Frame)->bool {
     let ctx=ui.ctx();
     bp.settings.listed_dropdown.keyboard_layout.as_ref().is_some_and(|draft|
@@ -646,12 +674,19 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
     let Some(mut draft)=bp.settings.listed_dropdown.keyboard_layout.take() else {return;};
     let ctx=ui.ctx();
     let valid=Scope::current(bp,f,ctx)==Some(draft.scope) && draft.visit_matches(bp,ctx)
-        && ui.is_enabled();
+        && super::visible_settings_dropdown(bp).is_none() && ui.is_enabled();
     let frame=ctx.cumulative_frame_nr();
     if valid {
+        let owner = notifications::keyboard_read_owner(draft.scope.visit, f);
+        // The live checklist itself, rather than a covered background row,
+        // owns this read. Keep the draft, retire input even on an equal read.
+        let _ = notifications::recover_keyboard_read(&mut bp.settings, ctx, owner, true, OskPreferences::load_for_settings);
         let current=published_prefs(bp,ctx);
         if ctx.current_pass_index() == 0 && !ctx.will_discard() {
             draft.refresh_snapshot(frame,current);
+            if notifications::keyboard_review_frame(ctx) == Some(frame) {
+                draft.retire_input(frame);
+            }
         }
         // A fresh, coherent, explicitly confirmed frame is the only save path.
         // The draft stays out of the modal slot during the synchronous CAS;
@@ -669,7 +704,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
             return;
         }
         match draft.finish_back(frame,&mut bp.settings.osk_prefs,OskPreferences::save_layout_set_confirmed) {
-            SaveDisposition::Keep => {
+            disposition @ (SaveDisposition::Keep | SaveDisposition::ReadConflict) => {
+                if disposition == SaveDisposition::ReadConflict {
+                    notifications::request_keyboard_read(&mut bp.settings, ctx, owner);
+                }
                 bp.settings.listed_dropdown.keyboard_layout=Some(draft);
                 ctx.request_repaint();
                 return;
@@ -963,7 +1001,7 @@ mod tests {
         let mut draft=LayoutDraft::new(scope,actual.clone(),0);
         assert!(draft.values.choose(Item::Check(RuRu)));
         assert_eq!(draft.finish_back(2,&mut actual,|_,_|Err(std::io::ErrorKind::WouldBlock.into())),
-            SaveDisposition::Keep);
+            SaveDisposition::ReadConflict);
         draft.painted=Some(2);
         draft.request_back(3);
         actual.enabled_languages.insert(0,FrFrAzerty);
@@ -1767,5 +1805,114 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn m46a_picker_repairs_unavailable_current_and_retargets_near_named_rows_only_after_reflow() {
+        use OskInputLanguage::*;
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 360.));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(KEYBOARD, 0.);
+        let scope = Scope {
+            visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+            owner: 42,
+            epoch: 1,
+        };
+        let mut actual = OskPreferences {
+            enabled_languages: vec![EnUsColemak, EnUsDvorak],
+            current_layout: Some(RuRu),
+            ..Default::default()
+        }.sanitized();
+        assert_eq!(actual.current_layout, Some(EnUsColemak));
+        let before = actual.clone();
+        let target = Item::Check(EnUsColemak);
+        let neighbor = Item::Check(EnUsDvorak);
+        let mut draft = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+        let first_root = opener().with(("keyboard-checklist", draft.opened));
+        assert_ne!(target.id(first_root), neighbor.id(first_root));
+        assert_ne!(EnUsDvorak.bcp47(), EnUsColemak.bcp47());
+        draft.root_scroll = (22., 46.);
+        let mut time = 0.;
+        let mut pass = |draft: &mut LayoutDraft, pct, presses: &[(Press, bool)], events| {
+            time += 1. / 120.;
+            publish_native_text_scale(&ctx, pct);
+            let mut closed = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), events,
+                ..Default::default()
+            }, |ui| {
+                let input = capture(draft, &ctx, presses);
+                closed = draw_draft(draft, ui, screen, 1.5, &input);
+            });
+            textures.finish(&mut out);
+            closed
+        };
+        let center = |draft: &LayoutDraft, target| {
+            draft.visible_rows.iter().find(|(item, rect)| *item == target && screen.contains_rect(*rect))
+                .expect("the target is a fully painted row at the end of the checklist").1.center()
+        };
+        let touch = |pos, pressed| vec![
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None,
+            },
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ];
+
+        assert!(!pass(&mut draft, 100, &[(Press::A, false)], vec![]));
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        assert!(draft.offset > 0.);
+        assert_eq!(draft.values.next, before);
+        assert!(!pass(&mut draft, 100, &[], vec![]));
+        let old_pos = center(&draft, target);
+        assert!(!pass(&mut draft, 100, &[], touch(old_pos, true)));
+        assert!(!pass(&mut draft, 150, &[(Press::A, false)], touch(old_pos, false)));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.values.next, before);
+
+        // A newly measured target handles native A, with the neighbor as
+        // the only remaining family member. A second tap may not clear it.
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        assert!(!pass(&mut draft, 150, &[(Press::A, false)], vec![]));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsDvorak]);
+        assert_eq!(draft.values.next.current_layout, Some(EnUsDvorak));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert!(!pass(&mut draft, 150, &[(Press::Move(Dir::Up), false)], vec![]));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.focus.current, Some(neighbor.id(first_root)));
+        let guard_pos = center(&draft, neighbor);
+        assert!(!pass(&mut draft, 150, &[], touch(guard_pos, true)));
+        assert!(!pass(&mut draft, 150, &[], touch(guard_pos, false)));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsDvorak]);
+        assert!(!pass(&mut draft, 150, &[(Press::Move(Dir::Down), false)], vec![]));
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert_eq!(draft.focus.current, Some(target.id(first_root)));
+        let target_pos = center(&draft, target);
+        assert!(!pass(&mut draft, 150, &[], touch(target_pos, true)));
+        assert!(!pass(&mut draft, 150, &[], touch(target_pos, false)));
+        assert_eq!(draft.values.next, before, "fresh touch toggles the same row A targeted; order and current undo exactly");
+        assert!(!pass(&mut draft, 150, &[], vec![]));
+        assert!(pass(&mut draft, 150, &[(Press::B, false)], vec![]));
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(), &mut actual, |_, _| {
+            panic!("an exact undo followed by Done must not call the writer")
+        }), SaveDisposition::Close);
+        return_to_root(&mut bp, draft.root_scroll);
+        assert_eq!(bp.focus.current, Some(opener()));
+        assert_eq!(bp.settings.last_focus, Some(opener()));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (22., 46.));
+
+        let mut reopened = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+        assert!(!pass(&mut reopened, 150, &[(Press::A, true)], touch(target_pos, false)));
+        assert_eq!(reopened.values.next, before);
+        assert_eq!(reopened.focus.current, Some(target.id(opener().with(("keyboard-checklist", reopened.opened)))));
     }
 }

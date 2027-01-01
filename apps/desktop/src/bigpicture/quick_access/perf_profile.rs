@@ -6649,8 +6649,7 @@ impl Panel {
                 let integer = profile.scaling_filter == ScalingFilter::Integer;
                 let allowed = qam_filter_mask(&filters, launch.options.as_deref(), live_filter.lease.is_some());
                 let primary = if filters.contains(&profile.scaling_filter) {
-                    profile_rail(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
-                        filters, profile.scaling_filter, primary_filter_label, allowed)
+                    primary_filter_rail(rows, step, profile.scaling_filter, allowed, live_filter.lease)
                 } else {
                     // Do not falsely place an existing Integer filter on a
                     // Linear/Pixel/FSR notch.
@@ -9258,6 +9257,103 @@ mod uiw07_native_performance_tests {
     }
 
     #[test]
+    fn m45x_manual_frame_cap_is_owned_across_game_and_renderer_roundtrips() {
+        use FpsLimit::{Fps24, Fps60, Fps120, Off};
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Rejected, Restored, Unavailable};
+
+        let ui = egui::Context::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (a, sa) = w35_frame_limit_scope();
+        let b = NativePerfContext { app: a.app + 1, playing_revision: a.playing_revision + 1, ..a };
+        let sb = crate::overlay::ManagedRenderScope {
+            app_id: b.app, playing_revision: b.playing_revision, output_generation: sa.output_generation + 1,
+            peer_pid: sa.peer_pid + 1, ..sa
+        };
+        let a2 = NativePerfContext { playing_revision: b.playing_revision + 1, ..a };
+        let sa2 = crate::overlay::ManagedRenderScope {
+            playing_revision: a2.playing_revision, output_generation: sb.output_generation + 1,
+            peer_pid: sb.peer_pid + 1, peer_start_ticks: sb.peer_start_ticks + 1, ..sa
+        };
+
+        let mut store = ProfileStore::default();
+        assert!(store.update_active(None, |p| p.fps_limit = Fps60));
+        assert!(store.set_per_game_enabled(a.app, true));
+        assert!(store.set_per_game_enabled(b.app, true));
+        let limits = finite_fps_limits();
+        let selection = |store: &ProfileStore, app| FpsSelection::new(
+            store.active_profile(Some(app)).fps_limit, store.remembered_fps(Some(app)), &limits,
+        ).unwrap();
+        let edit = |store: &mut ProfileStore, app, rail, disabled, expected| {
+            let target = selection(store, app).edit(rail, disabled, &limits);
+            assert_eq!(target, Some(expected));
+            assert!(store.update_active(Some(app), |p| p.fps_limit = target.unwrap()));
+        };
+        edit(&mut store, a.app, Some(Fps24), None, Fps24);
+        edit(&mut store, b.app, Some(Fps120), None, Fps120);
+
+        let select = |store: &ProfileStore, context: NativePerfContext, visit| {
+            begin_native_perf_drawer(&ui, visit);
+            let saved = store.launch_profile(Some(context.app), None);
+            select_native_perf_scoped(&ui, Some(context), Some(77), Some(saved));
+            assert_eq!(native_perf_selection_for_login(&ui, context, Some(77), Some(visit)), Some(saved));
+            saved.fps_limit
+        };
+        let source = Some(NoKnownProcessRequest);
+        let publish = |scope, visit, feedback, observed, now| publish_native_frame_limit_with(
+            &ui, scope, 77, Some(visit), Some((feedback, at(observed))), at(now), || source,
+        );
+        let phase = |target, ms| native_perf_state(&ui).frame_limit_at(target, at(ms)).1;
+
+        assert_eq!(select(&store, a, 9), Fps24);
+        let a24 = NativePerfFeedback { ticket: w18_ticket(a, sa.output_generation, 1),
+            desired: Fps24, phase: Applied { sequence: 10 } };
+        publish(sa, 9, a24, 0, 0);
+        assert_eq!(phase(Fps24, 0), a24.phase);
+
+        assert_eq!(select(&store, b, 10), Fps120);
+        publish(sa, 9, a24, 0, 1);
+        publish(sb, 10, a24, 0, 1);
+        assert_eq!(phase(Fps120, 1), Unavailable);
+        let b120 = NativePerfFeedback { ticket: w18_ticket(b, sb.output_generation, 2),
+            desired: Fps120, phase: Applied { sequence: 11 } };
+        publish(sb, 10, b120, 2, 2);
+        assert_eq!(phase(Fps120, 2), b120.phase);
+        let rejected = NativePerfFeedback { phase: Rejected, ..b120 };
+        publish(sb, 10, rejected, 3, 3);
+        publish(sb, 10, b120, 2, 4);
+        assert_eq!(phase(Fps120, 4), Rejected);
+        assert_eq!(selection(&store, b.app).selected, Fps120);
+
+        edit(&mut store, b.app, None, Some(true), Off);
+        assert_eq!(selection(&store, b.app).resume, Fps120);
+        assert_eq!(select(&store, b, 11), Off);
+        publish(sb, 10, b120, 2, 5);
+        assert_eq!(phase(Off, 5), Unavailable);
+        let release = NativePerfFeedback { ticket: w18_ticket(b, sb.output_generation, 3),
+            desired: Off, phase: Restored };
+        publish(sb, 11, release, 6, 6);
+        assert_eq!(phase(Off, 6), Restored);
+
+        assert_eq!(select(&store, a2, 12), Fps24);
+        publish(sb, 11, release, 6, 7);
+        publish(sa2, 12, a24, 0, 7);
+        assert_eq!(phase(Fps24, 7), Unavailable);
+        let a24_new = NativePerfFeedback { ticket: w18_ticket(a2, sa2.output_generation, 4),
+            phase: Applied { sequence: 12 }, ..a24 };
+        publish(sa2, 12, a24_new, 8, 8);
+        assert_eq!(phase(Fps24, 8), a24_new.phase);
+        assert_eq!(phase(Fps24, 8 + NATIVE_RENDER_FRESH.as_millis() as u64), Unavailable);
+        assert_eq!(store.active_profile(None).fps_limit, Fps60);
+        assert_eq!(selection(&store, a.app).selected, Fps24);
+        assert_eq!(selection(&store, b.app).selected, Off);
+        edit(&mut store, b.app, None, Some(false), Fps120);
+        assert_eq!(selection(&store, a.app).selected, Fps24);
+        assert_eq!(store.active_profile(None).fps_limit, Fps60);
+    }
+
+    #[test]
     fn w35_static_cap_60_stays_at_spawn_for_24_120_and_off() {
         use LaunchFrameLimitSource::AuroraStaticRequest;
         use super::super::perf_status::frame_limit_caption;
@@ -9886,6 +9982,43 @@ fn profile_rail<T: Copy + PartialEq, const N: usize>(
     let labels = super::steam_perf_tick_labels(rows, Some(&ticks));
     super::qa_notch_slider_impl(rows, step, key, icon, label, value, N, Some(index),
         labels, None, true, Some(allowed)).and_then(|i| choices.get(i).copied())
+}
+
+// The generic rail proves where the gesture started and ended. Its enabled mask
+// does not identify the native texture that made the Pixel stop selectable.
+fn native_pixel_contact_choice(
+    ctx: &egui::Context, lease: Option<NativePerfTicket>, choice: Option<ScalingFilter>,
+) -> Option<ScalingFilter> {
+    let number = ctx.cumulative_frame_nr();
+    let key = qa_id("perf-profile-scaling").with(("native-pixel-contact", ctx.viewport_id()));
+    let lease = lease.filter(|_| ctx.current_pass_index() == 0 && !ctx.will_discard());
+    let (pressed, released, down) = ctx.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(),
+    ));
+    let same_contact = ctx.data_mut(|data| {
+        // Keep an unarmed hold after loss. A second Down with no intervening
+        // release is not a fresh gesture on the replacement texture.
+        let held = data.get_temp_mut_or_default::<Option<(u64, Option<NativePerfTicket>)>>(key);
+        let armed = lease.filter(|&ticket| match held.take() {
+            None => pressed,
+            Some((frame, at_press)) => !pressed && frame.checked_add(1) == Some(number)
+                && at_press == Some(ticket),
+        });
+        *held = (down && !released).then_some((number, armed));
+        armed.is_some()
+    });
+    // An explicit controller step has no pointer contact. Keep its current-lease
+    // check at consumption; Linear and FSR never depend on a native Pixel lease.
+    choice.filter(|&filter| filter != ScalingFilter::Nearest || !released || same_contact)
+}
+
+fn primary_filter_rail(
+    rows: &mut DrawerRows<'_>, step: Step, current: ScalingFilter, allowed: u8,
+    lease: Option<NativePerfTicket>,
+) -> Option<ScalingFilter> {
+    let choice = profile_rail(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
+        ScalingFilter::PRIMARY_FILTERS, current, primary_filter_label, allowed);
+    native_pixel_contact_choice(rows.ui.ctx(), lease, choice)
 }
 
 struct ProfileHeaderEdit {
@@ -12512,6 +12645,96 @@ mod tests {
     }
 
     #[test]
+    fn m44t_pixel_release_needs_press_lease() {
+        use super::super::{QamPerfEditGate, QamPerfEditInput, begin_qam_perf_edits,
+            end_qam_perf_edits, qam_perf_edit_key, qam_perf_edit_profile};
+        use super::super::super::steam_skin_switch::ActiveSkin;
+        use ScalingFilter::{Fsr, Linear, Nearest};
+
+        let context = NativePerfContext { owner: 7, app: 11, playing_revision: 13 };
+        let a = NativePerfTicket { context, connection_generation: 17, output_generation: 19,
+            resource_generation: 23, request_id: 0 };
+        let b = NativePerfTicket { output_generation: 20, ..a };
+        let c = NativePerfTicket { resource_generation: 24, ..b };
+        let app = Some(context.app);
+        let mut store = ProfileStore::default();
+        store.update_active(app, |p| p.scaling_filter = Linear);
+        let mut native = NativePerfUi::default();
+        native.select(Some(context), Some(1), Some(store.active_profile(app)));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 650.0));
+        let item = qa_id("perf-profile-scaling");
+        let painted = std::cell::Cell::new(None::<Rect>);
+        let mut frame = |lease: Option<NativePerfTicket>, delta, events| {
+            let mut result = None;
+            let mut focus = Focus::default();
+            let theme = ui::Theme::daylight();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                begin_qam_perf_edits(ui.ctx(), Id::unique("m44t-pixel-visit"), screen,
+                    QamPerfEditInput { eligible: true, focus: Some(item), touch: true, ..Default::default() });
+                qam_perf_edit_profile(ui.ctx(), store.active_scope(app), false, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.42, active: true,
+                    place: Place::Page, open_style: true };
+                let allowed = qam_filter_mask(&ScalingFilter::PRIMARY_FILTERS, None, lease.is_some());
+                result = primary_filter_rail(&mut rows, Step { item: Some(item), delta },
+                    store.active_profile(app).scaling_filter, allowed, lease);
+                painted.set(ui.ctx().data(|d| d.get_temp::<QamPerfEditGate>(qam_perf_edit_key())
+                    .and_then(|g| g.current).and_then(|f| f.profile_rails[1]).map(|(_, bar, _, _, _)| bar)));
+                let _ = end_qam_perf_edits(ui.ctx());
+            });
+            textures.finish(&mut out);
+            if let Some(filter) = result { store.update_active(app, |p| p.scaling_filter = filter); }
+            let selected = store.active_profile(app);
+            native.select(Some(context), Some(1), Some(selected));
+            (result, selected.scaling_filter, native.filter_revision)
+        };
+        let idle = (None, Linear, 0);
+        assert_eq!(frame(Some(a), 0, vec![]), idle);
+        let bar = painted.get().expect("real filter rail");
+        let pixel = bar.center();
+        let edge = |pos, pressed| vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }];
+        // Same app, mask, value, rect and focus. Only the true producer changes.
+        for (origin, end) in [(a, b), (b, c), (c, NativePerfTicket { connection_generation: 18, ..c })] {
+            assert_eq!(frame(Some(origin), 0, edge(pixel, true)), idle);
+            assert_eq!(frame(Some(end), 0, edge(pixel, false)), idle, "old Pixel release");
+            assert_eq!(painted.get(), Some(bar));
+            assert_eq!(frame(Some(end), 0, vec![]), idle, "no replay and no filter revision");
+        }
+        assert_eq!(frame(Some(a), 0, edge(pixel, true)), idle);
+        assert_eq!(frame(Some(b), 0, edge(pixel, true)), idle);
+        assert_eq!(frame(Some(b), 0, edge(pixel, false)), idle, "duplicate Down is not a fresh B gesture");
+        assert_eq!(frame(Some(a), 0, edge(pixel, true)), idle);
+        assert_eq!(frame(None, 0, edge(pixel, false)), idle, "release after native permission was lost");
+        assert_eq!(frame(Some(a), 0, vec![]), idle, "reauthorization is not a deferred edit");
+        for interruption in [Some(b), None] {
+            assert_eq!(frame(Some(a), 0, edge(pixel, true)), idle);
+            assert_eq!(frame(interruption, 0, vec![]), idle);
+            assert_eq!(frame(Some(a), 0, edge(pixel, false)), idle, "no A → other → A resurrection");
+        }
+        assert_eq!(frame(Some(b), 0, edge(pixel, true)), idle);
+        assert_eq!(frame(Some(b), 0, edge(pixel, false)), (Some(Nearest), Nearest, 1), "fresh B gesture");
+        assert_eq!(frame(None, 0, vec![]), (None, Nearest, 1), "losing a lease never rewrites a saved option");
+        let left = pos2(bar.left() + 1.0, pixel.y);
+        let right = pos2(bar.right() - 1.0, pixel.y);
+        assert_eq!(frame(Some(a), 0, vec![]), (None, Nearest, 1));
+        assert_eq!(frame(Some(a), 0, edge(right, true)), (None, Nearest, 1));
+        assert_eq!(frame(Some(b), 0, edge(right, false)), (Some(Fsr), Fsr, 2));
+        assert_eq!(frame(Some(b), 0, vec![]), (None, Fsr, 2));
+        assert_eq!(frame(Some(b), 0, edge(left, true)), (None, Fsr, 2));
+        assert_eq!(frame(Some(c), 0, edge(left, false)), (Some(Linear), Linear, 3));
+        assert_eq!(frame(Some(a), 0, vec![]), (None, Linear, 3));
+        assert_eq!(frame(Some(a), 0, edge(pixel, true)), (None, Linear, 3));
+        assert_eq!(frame(Some(a), 0, edge(pixel, false)), (Some(Nearest), Nearest, 4), "stable A gesture");
+    }
+
+    #[test]
     fn w52_saved_pixel_is_not_migrated_and_real_route_controls_new_selection() {
         use super::super::qam_profile_notch_target;
         let filters = ScalingFilter::PRIMARY_FILTERS;
@@ -14251,6 +14474,76 @@ mod tests {
             assert_eq!(frame(4, other, screen, true, true, 1, vec![key(true, false)]).0, Some(FpsLimit::Fps120));
         }
         assert_eq!(fps_and_observed_refresh(FpsLimit::Fps90, true, Some(119_880)), "90 FPS (119.88 Hz)");
+    }
+
+    #[test]
+    fn w53_paired_fps_drag_uses_release_before_later_hover_and_rejects_changed_paint() {
+        use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Modifiers, PointerButton, Pos2, Rangef, RawInput, Rect};
+
+        let limits = finite_fps_limits();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 440.0));
+        let reduced = Rect::from_min_max(screen.min, pos2(660.0, 350.0));
+        let id = qa_id("perf-profile-fps-limit");
+        let mut focus = Focus::default();
+        let theme = ui::Theme::daylight();
+        let mut frame = |scale: f32, area: Rect, popup: bool, basic: bool, enabled: bool, events: Vec<Event>| {
+            let mut result = (None, None);
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                qa::begin_qam_perf_edits(ui.ctx(), Id::unique(("w53-drag", scale.to_bits())), area,
+                    qa::QamPerfEditInput { eligible: !popup, touch: true, ..Default::default() });
+                qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, basic, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: area,
+                    span: Rangef::new(70.0, area.right() - 70.0), y: 55.0, s: scale,
+                    active: true, place: Place::Page, open_style: true };
+                if !basic {
+                    result.0 = paired_fps_slider(&mut rows, Step { item: None, delta: 0 },
+                        &limits, FpsLimit::Fps60, enabled, Some(60_000), None);
+                }
+                result.1 = ui.ctx().data(|d| d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key()))
+                    .and_then(|g| g.current?.fps.map(|p| p.bar));
+                let _ = qa::end_qam_perf_edits(ui.ctx());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        let edge = |at, pressed| Event::PointerButton {
+            pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let down = |at| vec![Event::PointerMoved(at), edge(at, true)];
+        let release_then_hover = |at, after| vec![Event::PointerMoved(at), edge(at, false), Event::PointerMoved(after)];
+        let bar = frame(1.0, screen, false, false, true, vec![]).1.expect("presented rail");
+        // Move within the rail before releasing. The subsequent hover is free to leave.
+        for (end, limit) in [(bar.left_center(), FpsLimit::Fps24), (bar.right_center(), FpsLimit::Fps120)] {
+            let away = end + vec2(0.0, 48.0);
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, release_then_hover(end, away)).0, Some(limit),
+                "a later hover cannot invalidate the selected endpoint");
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, release_then_hover(away, end)).0, None,
+                "a later hover cannot rescue an out-of-bounds release");
+        }
+        // Each interruption must retire the old contact without needing an intervening idle frame.
+        for (scale, area, popup, basic, enabled) in [
+            (1.0, screen, true, false, true), (1.0, screen, false, true, true),
+            (1.0, screen, false, false, false), (1.0, reduced, false, false, true),
+            (1.5, reduced, false, false, true),
+        ] {
+            let _ = frame(1.0, screen, false, false, true, vec![]);
+            assert_eq!(frame(1.0, screen, false, false, true, down(bar.center())).0, None);
+            assert_eq!(frame(scale, area, popup, basic, enabled, vec![]).0, None);
+            assert_eq!(frame(1.0, screen, false, false, true, vec![edge(bar.right_center(), false)]).0, None);
+        }
+        let small = frame(1.5, reduced, false, false, true, vec![]).1.expect("returned scaled rail");
+        assert_ne!(small, bar);
+        assert_eq!(frame(1.5, reduced, false, false, true, down(small.center())).0, None);
+        assert_eq!(frame(1.5, reduced, false, false, true, vec![
+            Event::PointerMoved(small.right_center()), edge(small.right_center(), false), Event::PointerGone,
+        ]).0, Some(FpsLimit::Fps120), "fresh native touch on the new rail");
     }
 
     #[test]

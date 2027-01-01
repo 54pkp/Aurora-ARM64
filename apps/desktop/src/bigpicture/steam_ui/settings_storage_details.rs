@@ -3553,6 +3553,89 @@ mod tests {
     }
 
     #[test]
+    fn m46a_storage_tail_shrinks_without_reusing_focus_on_same_named_volume() {
+        use crate::bigpicture::focus::{Dir, Scroller};
+
+        let receipt = Instant::now();
+        let a = root_focus_volume("/fixture/a/SteamLibrary", 1, receipt);
+        let b = root_focus_volume("/fixture/b/SteamLibrary", 2, receipt);
+        let select = ReadOnlyLibrarySelection::from_volume;
+        let a = select(&a);
+        let b = select(&b);
+        let game = |id, bytes| GameLine { app_id: id, name: "Same title".into(), bytes, kind: None };
+        let view = |games| DetailView {
+            library: "SteamLibrary".into(), summary: "Recorded snapshot".into(), games,
+        };
+        let full = view(vec![game(10, 4096), game(11, 1024), game(12, 2), game(13, 1)]);
+        let shrunk = view(vec![game(10, 4096), game(11, 1024), game(12, 2)]);
+        // Same title and AppID on the other mount are not the old focus ID.
+        let other = view(vec![game(13, 1)]);
+        let id = |sel: &ReadOnlyLibrarySelection, n| game_focus_id(sel.root(), &game(n, 0), 0).with(sel.row_id());
+        let old_tail = id(&a, 13);
+        assert_ne!(old_tail, id(&b, 13));
+        for (width, text) in [(360.0, 1.0), (260.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(930.0, 700.0));
+            let pane = Rect::from_min_size(pos2(180.0, 24.0), egui::vec2(width, 210.0));
+            let mut focus = Focus::default();
+            focus.current = Some(id(&a, 12));
+            let mut scroll = Scroller::default();
+            let mut frame = |sel: &ReadOnlyLibrarySelection, detail: &DetailView, dir, press, visit| {
+                let origin = pane.top() - scroll.target;
+                let mut observed = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, dir, press);
+                    let content = Id::unique((&detail.library, &detail.summary, &detail.games));
+                    let body = draw_detail(ui, &mut focus, pane, origin, 1.0, text, true,
+                        sel.root(), Some(detail), None, None, None, None, Some(sel.row_id()),
+                        Some((Id::unique(("m46a-storage-tail", visit)), content)));
+                    let focused_during_paint = focus.current;
+                    let changed = focus.end(&[back_id()], back_id());
+                    let geometry = focus.focused().map(|(rect, place)| {
+                        assert_eq!(place, Place::Page);
+                        if focus.moved || changed {
+                            scroll.reveal(rect.top() - origin, rect.bottom() - origin, pane.height(), 16.0);
+                        }
+                        rect
+                    });
+                    let extent = body.next_y - origin;
+                    scroll.clamp(extent, pane.height());
+                    assert!((0.0..=(extent - pane.height()).max(0.0)).contains(&scroll.target));
+                    assert!(!body.manage && body.media.is_none());
+                    observed = Some((focus.current, geometry, body.back, focused_during_paint));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                (observed.expect("detail was painted"), output.shapes)
+            };
+
+            assert_eq!(frame(&a, &full, None, false, 1).0.0, Some(id(&a, 12)));
+            assert_eq!(frame(&a, &full, Some(Dir::Down), false, 1).0.0, Some(old_tail));
+            let ((_, old_rect, _, _), shapes) = frame(&a, &full, None, false, 1);
+            let old_rect = old_rect.expect("terminal row focus is registered");
+            assert!(pane.contains_rect(old_rect));
+            let tail_amount = full.games.last().unwrap().detail_value();
+            assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(label)
+                if label.galley.job.text == tail_amount.as_str() && shape.clip_rect == old_rect)));
+
+            let ((after, _, accepted, _), _) = frame(&a, &shrunk, None, true, 1);
+            assert!(!accepted && after != Some(old_tail), "old A cannot activate a replacement");
+            let ((after, rect, _, _), _) = frame(&a, &shrunk, None, false, 1);
+            assert!(after.is_some());
+            assert!(pane.contains_rect(rect.expect("shrunken list has a visible current focus")));
+
+            let ((switched, _, accepted, switched_during_paint), _) = frame(&b, &other, None, true, 2);
+            assert_eq!(switched_during_paint, Some(back_id()), "new volume paints only its Back focus");
+            assert_eq!(switched, Some(back_id()), "volume change retires the prior row focus");
+            assert!(!accepted, "old A cannot return from the new volume");
+            let ((_, back_rect, _, _), _) = frame(&b, &other, None, false, 2);
+            assert!(pane.contains_rect(back_rect.expect("new volume Back is shown")));
+            assert!(frame(&b, &other, None, true, 2).0.2, "a fresh A reaches visible Back");
+        }
+    }
+
+    #[test]
     fn w53_recorded_rank_keeps_only_live_unique_focus_in_an_adjacent_visit() {
         use super::super::{act, action_row};
         let back = "storage-recorded-across-libraries";

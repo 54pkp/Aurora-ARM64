@@ -2631,6 +2631,107 @@ mod tests {
     }
 
     #[test]
+    fn m45l_native_chat_title_from_roster_does_not_reveal_a_stale_alias() {
+        const CHILD: &str = "AURORA_M45L_CHAT_TITLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::m45l_native_chat_title_from_roster_does_not_reveal_a_stale_alias");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout)
+                .contains("M45L_TITLE_PAINT_OK"), "{output:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        with_chat_replay_app(|app| with_chat_fixture(super::super::BigPicture::default, |bp| {
+            use super::super::{ChatTarget, Frame, NativeFriendOrder, Page, Tab, chat_page,
+                native_friend_sections, open_chat_reviewed_parts, open_friend_category};
+            use super::super::super::steam_skin_switch::ActiveSkin;
+            use egui::{Rect, pos2, vec2};
+            let (owner, peer) = (76_561_000_000_000_041, 76_561_000_000_000_042);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            app.demo = false;
+            reset_chat_replay_state(&mut app.state);
+            app.state.steam_id = owner;
+            app.state.account = "synthetic-owner".into();
+            app.state.launch_epoch = 17;
+            app.state.phase = client::state::Phase::LoggedIn;
+            app.state.link = client::Link::Offline;
+            let person = model::Persona { steam_id: peer, name: "Public42".into(),
+                nickname: Some("Alias42".into()), ..Default::default() };
+            app.state.personas.insert(peer, person.clone());
+            app.state.friends.insert(peer, model::Relationship::Friend);
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            ui::install_fonts_with(&ctx, false);
+            bp.active = true;
+            bp.switch_tab(Tab::Friends, 0.1, true);
+            bp.drafts.bind(owner);
+            let sections = native_friend_sections(&app.state, &[person.clone()], NativeFriendOrder {
+                sort_status: false, ignore_away_sort: false, group_by_game: false, nickname_parens: true });
+            let row = sections.iter().find(|section| section.still_live(&app.state, peer)
+                && section.members.contains(&peer)).unwrap();
+            open_friend_category(bp, &ctx, 0.2, row, peer);
+            assert_eq!(bp.page(), Page::Friend(peer));
+            let dm = ChatTarget::Friend(peer);
+            let mut actions = Vec::new();
+            open_chat_reviewed_parts(bp, &app.state, 0.3, &mut actions, dm);
+            assert_eq!(bp.page(), Page::Chat(dm));
+            assert!(actions.is_empty());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 680.0));
+            let mut check = |bp: &mut super::super::BigPicture, app: &mut crate::app::SteamApp,
+                target, parens, expected: &str, forbidden: &str| {
+                app.prefs.friends_nickname_parens = parens;
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(view), focused: true,
+                    time: Some(now), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let mut f = Frame {app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                        view, pad: 12.0, now, x:false, y:false, lb:false, rb:false, lt:false,
+                        rt:false, start:false, stick_scroll:0.0 };
+                    chat_page(bp, ui, &mut f, 0.0, target);
+                    bp.focus.end(&[], super::super::chat_input_id());
+                });
+                textures.finish(&mut out);
+                let painted = |name: &str| out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == name && !t.galley.elided));
+                assert!(painted(expected), "missing header: {expected}");
+                assert!(!painted(forbidden), "unexpected header: {forbidden}");
+                assert!(actions.is_empty() && rx.try_recv().is_err(), "changing a label must not send a social command");
+            };
+            check(bp, app, dm, false, "Alias42", "Public42 (Alias42)");
+            check(bp, app, dm, true, "Public42 (Alias42)", "Alias42");
+            app.state.friends.remove(&peer);
+            check(bp, app, dm, true, "Public42", "Alias42");
+            app.state.friends.insert(peer, model::Relationship::Friend);
+            for alias in [Some("Public42"), None] {
+                let mut next = person.clone();
+                next.nickname = alias.map(str::to_owned);
+                app.state.personas.insert(peer, next);
+                check(bp, app, dm, true, "Public42", "Public42 (Public42)");
+            }
+            app.state.chat_groups.insert(3, model::ChatGroup { id:3, name:"Test Group".into(),
+                rooms:vec![model::ChatRoomChannel { id:4, name:"Fixture room".into(),
+                    ..Default::default() }], ..Default::default() });
+            let group = ChatTarget::Group(3, 4);
+            bp.open(Page::Chat(group), 2.0);
+            check(bp, app, group, true, "Fixture room", "Public42");
+        }));
+        println!("M45L_TITLE_PAINT_OK");
+    }
+
+    #[test]
     fn m36v_picker_return_real_chat_page_reorders_while_parent_is_unpainted() {
         // Real painter only in an isolated synthetic profile. The fixture
         // never attaches a real client or installs a network image loader.

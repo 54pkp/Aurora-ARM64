@@ -1666,11 +1666,11 @@ impl<T: Eq> ProgressInputFor<T> {
         self.offered_skip.is_some()
     }
 
-    fn submit_skip(&mut self, current: Option<T>) -> Option<T>
+    fn submit_skip(&mut self, current: Option<T>, admit: impl FnOnce(&T) -> bool) -> Option<T>
     where T: Clone {
         let ticket = current?;
         if self.offered_skip.as_ref() != Some(&ticket)
-            || self.submitted_skip.as_ref() == Some(&ticket) {
+            || self.submitted_skip.as_ref() == Some(&ticket) || !admit(&ticket) {
             return None;
         }
         self.submitted_skip = Some(ticket.clone());
@@ -3893,6 +3893,8 @@ fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> 
         ShaderCompiled => t!("Vulkan shaders processed."),
         ShaderSkipped => t!("Vulkan shader processing skipped."),
         ShaderDegraded => t!("Vulkan shader processing could not be completed."),
+        ShaderStorageFull => t!("Not enough storage for the Vulkan shader cache."),
+        ShaderInputsChanged => t!("Vulkan shader inputs or their verification record changed."),
         ShaderNotStarted => t!("Vulkan shader processing did not start."),
         _ => return None,
     }.to_owned())
@@ -4319,10 +4321,10 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             if steam_skin {
                 let current = app.launch_popup.as_ref().filter(|p| p.instance == instance)
                     .and_then(|p| popup_shader_skip_ticket(&app.state, &app.launch_progress, p));
-                if let Some(ticket) = app.launch_popup.as_mut()
-                    .and_then(|p| p.progress_input.submit_skip(current))
+                let client = &app.client;
+                if app.launch_popup.as_mut().and_then(|p| p.progress_input.submit_skip(current,
+                    |ticket| client.try_skip_shader_compile(ticket.clone()))).is_some()
                 {
-                    app.client.send(client::Command::SkipShaderCompileScoped { ticket });
                     nav_sound::play_with_policy(Cue::Confirm, policy);
                 }
             }
@@ -4754,7 +4756,12 @@ fn handle_steam_launch_input_with_skip(
 ) -> Option<ProgressAction> {
     let (escape, confirm) = if focused && pad.is_some() {
         ctx.input_mut(|i| {
-            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            // A held Back can span Waiting and the next actionable presentation.
+            // Drain repeats without treating them as another decision.
+            let esc = i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                key: egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.matches_logically(egui::Modifiers::NONE)));
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
@@ -5907,17 +5914,19 @@ mod tests {
         // The stage, visible counts and popup are unchanged; only the exact
         // worker capability has changed. Neither the press nor the old
         // published ticket can spend the new worker's skip.
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
         assert!(input.observe_shader_skip(Some(101)));
         assert_eq!(input.sync(owner, 12, false, true, false), ProgressEdges::default());
-        assert_eq!(input.submit_skip(Some(100)), None);
+        assert_eq!(input.submit_skip(Some(100), |_| panic!("stale ticket")), None);
         assert!(input.sync(owner, 13, false, false, false).fresh);
-        assert_eq!(input.submit_skip(Some(101)), Some(101));
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| false), None);
+        assert!(input.observe_shader_skip(Some(101))); // mailbox refusal did not spend the offer
+        assert_eq!(input.submit_skip(Some(101), |ticket| *ticket == 101), Some(101));
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
         input.revoke();
         assert!(!input.observe_shader_skip(Some(101)));
         assert!(!input.observe_shader_skip(None));
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
     }
 
     #[test]
@@ -5938,6 +5947,12 @@ mod tests {
         assert_eq!(shader_stage_detail(ShaderCompiled).as_deref(), Some(t!("Vulkan shaders processed.")));
         assert_ne!(shader_stage_detail(ShaderSkipped), shader_stage_detail(ShaderSkipRequested));
         assert_ne!(shader_stage_detail(ShaderDegraded), shader_stage_detail(ShaderNotStarted));
+        for stage in [ShaderStorageFull, ShaderInputsChanged] {
+            assert!(shader_stage_detail(stage).is_some());
+            assert_ne!(shader_stage_detail(stage), shader_stage_detail(ShaderDegraded));
+            assert_eq!(shader_stage_progress(stage), None);
+        }
+        assert_ne!(shader_stage_detail(ShaderStorageFull), shader_stage_detail(ShaderInputsChanged));
         assert_ne!(shader_stage_detail(ShaderReapFailed), shader_stage_detail(ShaderReaped));
         assert_eq!(shader_stage_detail(InstallPreparing), None);
     }
@@ -7812,6 +7827,35 @@ mod tests {
                 assert_eq!(has(abort_label.as_str()),action==Some(ProgressAction::Cancel));
             }
         }
+    }
+
+    #[test]
+    fn w53_steam_abort_held_back_cannot_dismiss_later_close_or_replay() {
+        use SteamLaunchAbort::*;
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut step = |abort, pressed, repeat, pad_back, expected| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape, physical_key: Some(Key::Escape),
+                    pressed, repeat, modifiers: Modifiers::NONE,
+                }],
+                focused: true,
+                ..Default::default()
+            }, |_| {
+                assert_eq!(handle_steam_launch_input(&ctx, abort, true, Some((0,false,pad_back))), expected);
+                assert!(!ctx.input(|i| i.key_pressed(Key::Escape)), "the edge must not leak to the next UI");
+            });
+            textures.finish(&mut out);
+        };
+        step(Enabled, true, false, false, Some(ProgressAction::Cancel));
+        step(Waiting, true, true, true, None);
+        // In the next interactive state the old held Escape is still
+        // consumed but cannot stand in for a real new Back.
+        step(CloseOnly, true, true, false, None);
+        step(CloseOnly, false, false, false, None);
+        step(CloseOnly, true, false, false, Some(ProgressAction::Close));
     }
 
     #[test]

@@ -74,8 +74,7 @@ impl JoinEpoch {
             || friend == 0
             || friend == self.account
             || app_id == 0
-            || connect.is_empty()
-            || connect.len() >= 256
+            || !usable_connect(&connect)
         {
             return None;
         }
@@ -183,7 +182,9 @@ fn scoped_invite_witness(st: &Online, scope: &crate::invite_receipt::Scope)
         if !st.live_social() || live_game(st) != Some(scope.app) {
             return Err(Status::Expired);
         }
-        if st.account == "demo" || !st.voice.friends_ready
+        // Use the same full-roster authority as final submission. Losing it
+        // also retires an offer already shown to the current friend page.
+        if !current_friend_authority(st) || !st.voice.friends_ready
             || !crate::chat_delivery::may_invite(st.me, scope.owner, scope.friend,
                 st.friends.get(&scope.friend).copied()) {
             return Err(Status::Denied);
@@ -234,24 +235,94 @@ pub(super) fn handle_scoped_lobby_invite(st: &Online, request: crate::LobbyInvit
     }
 }
 
+fn usable_connect(connect: &str) -> bool {
+    if connect.len() >= 256 {
+        return false;
+    }
+    model::safe_connect_tokens(connect).is_ok_and(|args| match args.as_slice() {
+        [kind, id] if matches!(kind.as_str(), "+connect_lobby" | "+invite") => {
+            id.parse::<u64>().is_ok_and(|id| id != 0)
+        }
+        _ => !args.is_empty(),
+    })
+}
+
+fn presence_visible(persona: &Persona) -> bool {
+    !matches!(persona.state, PersonaState::Offline | PersonaState::Invisible)
+}
+
+/// Current join args usable by both the actor and the friend page. A
+/// formatted string by itself is not evidence of a selectable destination.
+pub fn friend_join_args(persona: &Persona) -> Option<String> {
+    if persona.steam_id == 0
+        || !persona.game_app_id.is_some_and(|app| app != 0)
+        || !presence_visible(persona)
+    {
+        return None;
+    }
+    let args = persona.join_args()?;
+    if let Some(lobby) = persona.lobby
+        && args.starts_with("+connect_lobby ")
+        && lobby_of(&args) != lobby
+    {
+        // Do not use an old rich-presence lobby over a newer explicit one.
+        return None;
+    }
+    usable_connect(&args).then_some(args)
+}
+
 pub(super) fn valid_presence(
     persona: Option<&Persona>,
     friend: SteamId,
     app: AppId,
     connect: &str,
 ) -> bool {
-    friend != 0
-        && app != 0
-        && !connect.is_empty()
-        && model::safe_connect_tokens(connect).is_ok_and(|args| {
-            !args.is_empty() && (args[0] != "+connect_lobby" || lobby_of(connect) != 0)
-        })
-        && persona.is_some_and(|p| {
-            p.steam_id == friend
-                && p.game_app_id == Some(app)
-                && !matches!(p.state, PersonaState::Offline | PersonaState::Invisible)
-                && p.join_args().as_deref() == Some(connect)
-        })
+    persona.is_some_and(|p| {
+        p.steam_id == friend
+            && p.game_app_id == Some(app)
+            && friend_join_args(p).as_deref() == Some(connect)
+    })
+}
+
+/// Evidence from a single synchronous CM persona update. Nested Options
+/// distinguish an omitted field from an explicit withdrawal.
+#[derive(Default)]
+pub(super) struct JoinPresenceTargets {
+    pub(super) lobby: Option<u64>,
+    pub(super) server: Option<Option<String>>,
+    pub(super) connect: Option<String>,
+}
+
+pub(super) fn apply_join_presence(
+    persona: &mut Persona,
+    game: Option<Option<AppId>>,
+    targets: JoinPresenceTargets,
+) -> bool {
+    let old_app = persona.game_app_id;
+    if let Some(game) = game {
+        persona.game_app_id = game;
+    }
+    let game_changed = old_app != persona.game_app_id;
+    if game_changed {
+        persona.game_name = None;
+    }
+    if persona.game_app_id.is_none() || !presence_visible(persona) {
+        persona.lobby = None;
+        persona.server = None;
+        persona.connect = None;
+    } else if game_changed
+        || targets.lobby.is_some()
+        || targets.server.is_some()
+        || targets.connect.is_some()
+    {
+        // The target sources arrive together when supplied. Do not carry
+        // an omitted old server/connect into a new lobby or game, or let
+        // an old lobby become the fallback after the target was withdrawn.
+        persona.lobby = targets.lobby.filter(|&lobby| lobby != 0);
+        persona.server = targets.server.flatten();
+        persona.connect = targets.connect.filter(|connect| !connect.is_empty());
+    }
+    game_changed
 }
 
 // Only true for a fresh cold start. The ordinary launch branch still owns
@@ -484,6 +555,117 @@ mod tests {
         assert!(!epoch.validate_token(&token, true, Some(Relationship::None), Some(&p)));
         assert!(!epoch.validate_token(&token, true, None, Some(&p)));
         assert!(epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+    }
+
+    #[test]
+    fn m44g_join_token_follows_current_game_and_target_not_cached_persona() {
+        let epoch = JoinEpoch::new(100);
+        let mut p = Persona {
+            steam_id: 31,
+            game_app_id: Some(7),
+            state: PersonaState::Online,
+            lobby: Some(55),
+            ..Default::default()
+        };
+        let first = epoch.issue_token(31, 7, "+connect_lobby 55").unwrap();
+        let valid = |p: &Persona, token: &PendingJoinToken| {
+            epoch.validate_token(token, true, Some(Relationship::Friend), Some(p))
+        };
+        assert!(valid(&p, &first));
+
+        p.lobby = Some(66);
+        assert!(!valid(&p, &first));
+        let second = epoch.issue_token(31, 7, "+connect_lobby 66").unwrap();
+        assert!(valid(&p, &second));
+
+        p.game_app_id = Some(8); // Identical lobby text cannot move between apps.
+        assert!(!valid(&p, &second));
+        let switched = epoch.issue_token(31, 8, "+connect_lobby 66").unwrap();
+        assert!(valid(&p, &switched));
+        p.game_app_id = None; // Game ended, even if an old destination is cached.
+        assert!(!valid(&p, &switched));
+        p.game_app_id = Some(8);
+        p.lobby = None; // Lobby left while the game continues.
+        assert!(!valid(&p, &switched));
+        assert!(p.join_args().is_none());
+    }
+
+    #[test]
+    fn m44g_join_token_rejects_empty_and_zero_destinations_at_admission() {
+        let epoch = JoinEpoch::new(100);
+        let mut p = Persona {
+            steam_id: 31,
+            game_app_id: Some(7),
+            state: PersonaState::Online,
+            lobby: Some(0),
+            ..Default::default()
+        };
+        assert!(!valid_presence(Some(&p), 31, 7, "+connect_lobby 0"));
+        for bad in ["", "   ", "+connect_lobby 0", "+connect_lobby 00", "+invite 0"] {
+            assert!(epoch.issue_token(31, 7, bad).is_none(), "{bad:?}");
+        }
+        p.connect = Some("+invite 12".into());
+        let token = epoch.issue_token(31, 7, "+invite 12").unwrap();
+        assert!(epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+    }
+
+    #[test]
+    fn m44g_persona_delta_retires_old_target_and_allows_only_fresh_reopen() {
+        let epoch = JoinEpoch::new(100);
+        let mut p = Persona {
+            steam_id: 31,
+            state: PersonaState::Online,
+            ..Default::default()
+        };
+        let valid = |p: &Persona, token: &PendingJoinToken| {
+            epoch.validate_token(token, true, Some(Relationship::Friend), Some(p))
+        };
+        assert!(apply_join_presence(&mut p, Some(Some(7)), JoinPresenceTargets {
+            lobby: Some(55),
+            server: Some(Some("fixture.invalid:123".into())),
+            connect: Some("+connect fixture.invalid:123".into()),
+        }));
+        let start = epoch.issue_token(31, 7, "+connect fixture.invalid:123").unwrap();
+        assert!(valid(&p, &start));
+        p.state = PersonaState::Away;
+        assert!(!apply_join_presence(&mut p, None, JoinPresenceTargets::default()));
+        assert!(valid(&p, &start)); // A metadata/status-only delta isn't a game change.
+
+        assert!(!apply_join_presence(&mut p, None, JoinPresenceTargets {
+            lobby: Some(66), ..Default::default()
+        }));
+        assert!(!valid(&p, &start));
+        assert!(p.server.is_none() && p.connect.is_none());
+        let switched = epoch.issue_token(31, 7, "+connect_lobby 66").unwrap();
+        assert!(valid(&p, &switched));
+        assert!(!apply_join_presence(&mut p, None, JoinPresenceTargets {
+            lobby: Some(0), ..Default::default()
+        }));
+        assert!(!valid(&p, &switched));
+        assert!(friend_join_args(&p).is_none());
+
+        assert!(apply_join_presence(&mut p, Some(Some(8)), JoinPresenceTargets::default()));
+        assert!(friend_join_args(&p).is_none());
+        apply_join_presence(&mut p, None, JoinPresenceTargets {
+            lobby: Some(66), ..Default::default()
+        });
+        let reopened = epoch.issue_token(31, 8, "+connect_lobby 66").unwrap();
+        assert!(valid(&p, &reopened));
+        assert!(!valid(&p, &switched)); // Same lobby number on a different game.
+        assert!(apply_join_presence(&mut p, Some(None), JoinPresenceTargets::default()));
+        assert!(!valid(&p, &reopened));
+        assert!(p.lobby.is_none() && friend_join_args(&p).is_none());
+
+        apply_join_presence(&mut p, Some(Some(8)), JoinPresenceTargets {
+            lobby: Some(77), ..Default::default()
+        });
+        p.state = PersonaState::Invisible;
+        apply_join_presence(&mut p, None, JoinPresenceTargets {
+            lobby: Some(88), ..Default::default()
+        });
+        p.state = PersonaState::Online;
+        apply_join_presence(&mut p, None, JoinPresenceTargets::default());
+        assert!(p.lobby.is_none() && friend_join_args(&p).is_none());
     }
 
     #[test]

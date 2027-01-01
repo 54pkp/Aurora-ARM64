@@ -49,6 +49,8 @@ struct InputRecovery {
 pub(super) struct SteamInputProperties {
     pub(super) scope: Option<(model::SteamId,u64)>,
     records: Option<InputRecords>,
+    // Unconfigured previews may expose legacy controls but never authorize an Odin launch.
+    owner_read_confirmed: bool,
     loading: Option<std::sync::mpsc::Receiver<std::io::Result<InputRecords>>>,
     pending: Option<InputWrite>,
     serial: u64,
@@ -69,6 +71,7 @@ impl SteamInputProperties {
 impl Library {
     pub(super) fn bind_game_input(&mut self, scope: Option<(model::SteamId,u64)>) {
         self.steam_input_properties.loading = None;
+        self.steam_input_properties.owner_read_confirmed = false;
         self.steam_input_properties.pending = None;
         self.steam_input_properties.recovery = None;
         self.steam_input_properties.unverified.clear();
@@ -131,6 +134,7 @@ impl Library {
         if let Ok(records) = result {
             for (&id, record) in &records { self.project_game_input(id,record.mode); }
             self.steam_input_properties.records = Some(records);
+            self.steam_input_properties.owner_read_confirmed = true;
         } // Unreadable is not missing: retain legacy values and block writes.
         if let Some(ctx) = &self.egui { ctx.request_repaint(); }
     }
@@ -209,6 +213,23 @@ impl Library {
             && !self.steam_input_properties.unverified.contains(&app)
             && self.steam_input_properties.records.as_ref().is_some_and(|map|
                 map.get(&app).is_none_or(|r| r.mode == client::app_controller(app)))
+    }
+
+    // Odin Play and Retry share this final read, after validating the exact
+    // installation. A verified empty record set retains legacy tri-state
+    // semantics; missing/unreadable storage is not a verified empty set.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn selected_game_input(&self, state: &client::State, app: AppId) -> Option<u8> {
+        let data = &self.steam_input_properties;
+        if !self.game_input_ready(state, state.steam_id, app)
+            || data.pending.as_ref().is_some_and(|write| write.app == app)
+            || !data.owner_read_confirmed
+        { return None; }
+        let mode = data.records.as_ref()?.get(&app).map_or_else(
+            || self.games.get(&app).map_or(0, |legacy| legacy.controller),
+            |record| record.mode,
+        );
+        (mode <= 2).then_some(mode)
     }
 
     pub(crate) fn mask_game_input_mirror(&self, cfg: &mut client::ControllerSettings) {
@@ -366,12 +387,24 @@ fn m34f_steam_input_library_cold_projection_and_account_retirement() {
     lib.steam_input_properties.root = Some(root.path().to_path_buf());
     lib.bind_game_input(Some((owner,7)));
     let rx = lib.steam_input_properties.loading.take().unwrap();
+    assert_eq!(lib.selected_game_input(&state, app), None, "no admission until this owner's result is consumed");
     let disk = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
     assert_eq!(disk.get(&app),Some(&verified));
     let (tx,rx) = std::sync::mpsc::channel();
     tx.send(Ok(disk)).unwrap();
     lib.steam_input_properties.loading = Some(rx);
     lib.poll_game_input_load(&state);
+    assert_eq!(lib.selected_game_input(&state, app), Some(desired));
+    let other = app + 1;
+    lib.settings_mut(other).controller = 2;
+    assert_eq!(lib.selected_game_input(&state, other), Some(2), "verified record absence retains legacy override");
+    lib.steam_input_properties.unverified.insert(app);
+    assert_eq!(lib.selected_game_input(&state, app), None, "uncertain write affects exactly its AppID");
+    assert_eq!(lib.selected_game_input(&state, other), Some(2));
+    lib.steam_input_properties.unverified.remove(&app);
+    state.launch_epoch += 1;
+    assert_eq!(lib.selected_game_input(&state, app), None);
+    state.launch_epoch -= 1;
     assert_eq!(lib.games[&app].controller,desired);
     assert_eq!(client::app_controller(app),desired);
     let mut mirror = client::controller_settings();
@@ -2902,8 +2935,12 @@ impl Library {
             let Some(records) = &self.steam_input_properties.records else { return false; };
             if self.account != Some(owner) || records.get(&app).is_some_and(|r| r.mode != old) { return false; }
             let Some(root) = self.steam_input_properties.root() else { return false; };
-            let Some(receipt) = crate::app::SteamInputStage::prepare(&root,owner,app,records.get(&app).copied(),choice)
-                .and_then(|stage| stage.finish()).ok() else { return false; };
+            let Ok(stage) = crate::app::SteamInputStage::prepare(&root,owner,app,records.get(&app).copied(),choice)
+                else { return false; };
+            let Ok(receipt) = stage.finish() else {
+                self.steam_input_properties.unverified.insert(app);
+                return false;
+            };
             self.project_game_input(app,receipt.mode);
             self.steam_input_properties.records.as_mut().unwrap().insert(app,receipt);
         } else {
@@ -3397,7 +3434,7 @@ fn complete_image_envelope(bytes: &[u8], format: image::ImageFormat) -> bool {
     }
 }
 
-fn validate_custom_art(bytes: &[u8], extension: &str) -> Result<&'static str, ChangeError> {
+fn validate_custom_art(bytes: &[u8], extension: &str, kind: &str) -> Result<&'static str, ChangeError> {
     use crate::local_art::{MAX_BYTES, MAX_SIDE, bounded_dimensions};
     use std::io::Cursor;
 
@@ -3428,14 +3465,27 @@ fn validate_custom_art(bytes: &[u8], extension: &str) -> Result<&'static str, Ch
     if (decoded.width(), decoded.height()) != (width, height) {
         return Err(ChangeError::InvalidImage);
     }
+    if kind == "hero" {
+        // Home takes only landscape pixels. Its bounded decoder applies EXIF
+        // to registered JPEGs, not to PNG/WebP. Inspect direction without
+        // allocating a second transformed raster or changing the saved bytes.
+        let swaps_axes = if expected == image::ImageFormat::Jpeg {
+            use image::ImageDecoder as _;
+            let mut decoder = reader()?.into_decoder().map_err(|_| ChangeError::InvalidImage)?;
+            decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms).to_exif() >= 5
+        } else { false };
+        if !(if swaps_axes { height > width } else { width > height }) {
+            return Err(ChangeError::InvalidImage);
+        }
+    }
     Ok(canonical)
 }
 
 fn validated_custom_art_write(
-    bytes: Vec<u8>, extension: &str,
+    bytes: Vec<u8>, extension: &str, kind: &str,
     write: impl FnOnce(&'static str, &[u8]) -> Result<bool, ChangeError>,
 ) -> Result<ChangeWrite, ChangeError> {
-    let ext = validate_custom_art(&bytes, extension)?;
+    let ext = validate_custom_art(&bytes, extension, kind)?;
     let alternates_removed = write(ext, &bytes)?;
     Ok(ChangeWrite::Imported { ext, bytes, alternates_removed })
 }
@@ -3580,7 +3630,7 @@ fn install_custom_art(
         .ok_or(ChangeError::InvalidImage)?;
     // A single bounded file snapshot feeds both the decoder and the write.
     // Neither destination creation nor rename is reachable on invalid pixels.
-    validated_custom_art_write(read_selected_custom_art(src)?, &ext, |ext, bytes| {
+    validated_custom_art_write(read_selected_custom_art(src)?, &ext, kind, |ext, bytes| {
         stage_custom_art(app, kind, ext, bytes)
     })
 }
@@ -3791,7 +3841,7 @@ mod w52_custom_art_write_tests {
         ] {
             let input = encoded(format);
             let mut staged = Vec::new();
-            let actual = validated_custom_art_write(input.clone(), extension, |ext, bytes| {
+            let actual = validated_custom_art_write(input.clone(), extension, "capsule", |ext, bytes| {
                 assert_eq!(ext, expected);
                 staged.extend_from_slice(bytes);
                 Ok(true)
@@ -3799,6 +3849,35 @@ mod w52_custom_art_write_tests {
             assert_eq!(staged, input);
             assert!(matches!(actual, ChangeWrite::Imported { ext, bytes, alternates_removed: true }
                 if ext == expected && bytes == input));
+        }
+    }
+
+    #[test]
+    fn w53_m45v_background_direction_checked_before_any_write() {
+        use crate::local_art::preview_test_art::quadrant_jpeg;
+        let png = |w, h| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let mut saved = b"previous custom source".to_vec();
+        for (ext, bytes) in [("png", png(2, 5)), ("png", png(3, 3)), ("jpg", quadrant_jpeg(6))] {
+            let before = saved.clone();
+            let result = validated_custom_art_write(bytes.clone(), ext, "hero", |_, bytes| {
+                saved = bytes.to_vec(); Ok(true)
+            });
+            assert!(matches!(result, Err(ChangeError::InvalidImage)));
+            assert_eq!(saved, before);
+            for kind in ["capsule", "logo"] {
+                assert!(validated_custom_art_write(bytes.clone(), ext, kind, |_, _| Ok(true)).is_ok());
+            }
+        }
+        for (ext, expected) in [("png", png(5, 2)), ("png", png(6, 2)), ("jpg", quadrant_jpeg(2))] {
+            let result = validated_custom_art_write(expected.clone(), ext, "hero", |_, bytes| {
+                saved = bytes.to_vec(); Ok(true)
+            });
+            assert!(matches!(result, Ok(ChangeWrite::Imported { .. })));
+            assert_eq!(saved, expected);
         }
     }
 
@@ -3819,7 +3898,7 @@ mod w52_custom_art_write_tests {
             (png_with_size(8193, 2), "png"),
             (png_with_size(8192, 8192), "png"),
         ] {
-            let result = validated_custom_art_write(bytes, ext, |_, selected| {
+            let result = validated_custom_art_write(bytes, ext, "capsule", |_, selected| {
                 previous_after = selected.to_vec();
                 Ok(true)
             });
@@ -3831,9 +3910,9 @@ mod w52_custom_art_write_tests {
     #[test]
     fn w52_custom_art_failed_atomic_stage_and_partial_cleanup_are_distinct() {
         let bytes = encoded(image::ImageFormat::Png);
-        let failed = validated_custom_art_write(bytes.clone(), "png", |_, _| Err(ChangeError::Storage));
+        let failed = validated_custom_art_write(bytes.clone(), "png", "capsule", |_, _| Err(ChangeError::Storage));
         assert!(matches!(failed, Err(ChangeError::Storage)));
-        let partial = validated_custom_art_write(bytes, "png", |_, _| Ok(false));
+        let partial = validated_custom_art_write(bytes, "png", "capsule", |_, _| Ok(false));
         assert!(matches!(partial, Ok(ChangeWrite::Imported { alternates_removed: false, .. })));
     }
 

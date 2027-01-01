@@ -1829,7 +1829,10 @@ enum IdleDimState {
 pub(crate) struct IdlePowerState {
     last_activity: Instant,
     dim: IdleDimState,
-    sleep_triggered: bool,
+    // Source and effective (sanitized) minutes that actually fired this idle interval.
+    sleep_triggered: Option<(bool, u16)>,
+    // The portable fallback cannot revive a cold intent after losing its source.
+    pending_source_lost: bool,
 }
 
 impl IdlePowerState {
@@ -1837,7 +1840,8 @@ impl IdlePowerState {
         Self {
             last_activity: now,
             dim: IdleDimState::Ready,
-            sleep_triggered: false,
+            sleep_triggered: None,
+            pending_source_lost: false,
         }
     }
 
@@ -1849,7 +1853,8 @@ impl IdlePowerState {
     /// observation; only the policy tick can safely emit a restoration.
     pub(crate) fn on_user_activity(&mut self, now: Instant) -> IdlePowerAction {
         self.last_activity = now;
-        self.sleep_triggered = false;
+        self.sleep_triggered = None;
+        self.pending_source_lost = false;
         if matches!(self.dim, IdleDimState::Overridden) {
             self.dim = IdleDimState::Ready;
         }
@@ -1860,7 +1865,45 @@ impl IdlePowerState {
     pub(crate) fn on_wake(&mut self, now: Instant) {
         self.last_activity = now;
         self.dim = IdleDimState::Ready;
-        self.sleep_triggered = false;
+        self.sleep_triggered = None;
+        self.pending_source_lost = false;
+    }
+
+    pub(crate) fn allows_sleep_source(&mut self, source: Option<bool>, portable_hot: bool) -> bool {
+        if source.is_some() {
+            self.pending_source_lost = false;
+            true
+        } else {
+            portable_hot && !self.pending_source_lost
+        }
+    }
+
+    fn due_sleep_window(
+        &self, now: Instant, policy: PowerSleepPolicy, source: Option<bool>, inhibited: bool,
+    ) -> Option<(bool, u16)> {
+        let ac = source?;
+        let mins = policy.sanitized().sleep_mins_for(ac);
+        (!inhibited && mins != 0 && self.idle_secs(now) >= u64::from(mins) * 60)
+            .then_some((ac, mins))
+    }
+
+    /// Only an outstanding cold-probe intent may release its unspent one-shot.
+    /// Do not reset the idle clock for a settings/source change or touch the dim round.
+    pub(crate) fn retain_pending_sleep(
+        &mut self, now: Instant, policy: PowerSleepPolicy, source: Option<bool>, inhibited: bool,
+    ) -> bool {
+        if self.sleep_triggered.is_some()
+            && self.sleep_triggered == self.due_sleep_window(now, policy, source, inhibited)
+        {
+            return true;
+        }
+        if inhibited {
+            self.on_user_activity(now);
+        } else {
+            self.sleep_triggered = None;
+        }
+        self.pending_source_lost |= source.is_none();
+        false
     }
 
     /// Evaluate idle dim and auto-sleep timers. Never emits DPMS toggles;
@@ -1869,29 +1912,29 @@ impl IdlePowerState {
         &mut self,
         now: Instant,
         policy: PowerSleepPolicy,
-        on_ac: bool,
+        source: impl Into<Option<bool>>,
         activity_inhibited: bool,
         current_raw_brightness: Option<u32>,
         max_brightness: u32,
     ) -> IdlePowerAction {
+        let source = source.into();
         let policy = policy.sanitized();
         if activity_inhibited {
             self.on_user_activity(now);
         }
-        if self.sleep_triggered {
+        if self.sleep_triggered.is_some() {
             return IdlePowerAction::None;
         }
         let idle_secs = self.idle_secs(now);
-        let sleep_mins = policy.sleep_mins_for(on_ac);
-        if sleep_mins > 0 && idle_secs >= u64::from(sleep_mins).saturating_mul(60) {
-            self.sleep_triggered = true;
+        if let Some(window) = self.due_sleep_window(now, policy, source, activity_inhibited) {
+            self.sleep_triggered = Some(window);
             return IdlePowerAction::TriggerAutoSleep;
         }
 
-        let dim_mins = policy.dim_mins_for(on_ac);
-        let dim_due = !activity_inhibited
-            && dim_mins > 0
-            && idle_secs >= u64::from(dim_mins).saturating_mul(60);
+        let dim_due = source.map(|ac| {
+            let mins = policy.dim_mins_for(ac);
+            !activity_inhibited && mins > 0 && idle_secs >= u64::from(mins) * 60
+        });
 
         if let IdleDimState::Requested(mut round) = self.dim {
             if (max_brightness != 0 && max_brightness != round.max_raw)
@@ -1904,7 +1947,11 @@ impl IdlePowerState {
 
             match current_raw_brightness {
                 Some(raw) if max_brightness == round.max_raw && raw == round.target_raw => {
-                    if !dim_due {
+                    // Losing source evidence alone neither starts nor undoes a dim.
+                    // Real input after this request can still restore a matched level.
+                    if dim_due == Some(false)
+                        || (dim_due.is_none() && self.last_activity >= round.requested_at)
+                    {
                         // Consume before dispatch: repeated observations of the
                         // target may arrive while the restore is in flight.
                         self.dim = IdleDimState::Ready;
@@ -1930,7 +1977,7 @@ impl IdlePowerState {
             return IdlePowerAction::None;
         }
 
-        if dim_due && matches!(self.dim, IdleDimState::Ready) && max_brightness > 0 {
+        if dim_due == Some(true) && matches!(self.dim, IdleDimState::Ready) && max_brightness > 0 {
             let floor = safe_min_visible_floor(max_brightness);
             if let Some(cur) = current_raw_brightness
                 && cur > floor
@@ -1980,6 +2027,13 @@ pub(crate) struct BatteryGuard {
 }
 
 impl BatteryGuard {
+    /// A completed critical countdown is not an idle timeout. Keep its own
+    /// discharge/level authority until dispatch; an unknown sample is not evidence.
+    pub(crate) fn permits_pending_sleep(&self, percent: Option<u8>, discharging: Option<bool>) -> bool {
+        self.triggered_this_discharge && !self.cancelled_this_discharge
+            && discharging == Some(true) && matches!(percent, Some(0..=5))
+    }
+
     /// Cancel an active critical-battery sleep countdown for the current discharge cycle.
     pub(crate) fn cancel_countdown(&mut self) -> bool {
         if self.countdown_started_at.take().is_some() {
@@ -2084,6 +2138,33 @@ impl BatteryGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_idle_source_waits_without_resetting_the_clock_or_undoing_a_dim() {
+        let t = Instant::now();
+        let due = t + Duration::from_secs(300);
+        for (ac_dim_mins, battery_dim_mins, active_source) in [(0, 5, false), (5, 0, true)] {
+            let policy = PowerSleepPolicy {
+                ac_dim_mins, battery_dim_mins, ac_sleep_mins: 0, battery_sleep_mins: 0,
+                ..PowerSleepPolicy::default()
+            };
+            let mut idle = IdlePowerState::new(t);
+            let none = IdlePowerAction::None;
+            assert_eq!(idle.tick(due, policy, None, false, Some(500), 1000), none);
+            assert_eq!(idle.idle_secs(due), 300);
+            assert_eq!(idle.tick(due, policy, !active_source, false, Some(500), 1000), none);
+            assert_eq!(idle.tick(due, policy, active_source, false, Some(500), 1000),
+                IdlePowerAction::DimBacklight { target_raw: 10 });
+            assert_eq!(idle.tick(due, policy, None, false, Some(10), 1000), none);
+            assert_eq!(idle.tick(due, policy, active_source, false, Some(10), 1000), none);
+            let input = due + Duration::from_secs(1);
+            assert_eq!(idle.on_user_activity(input), none);
+            assert_eq!(idle.tick(input, policy, None, false, None, 0), none);
+            assert_eq!(idle.tick(input, policy, None, false, Some(10), 1000),
+                IdlePowerAction::RestoreBacklight { target_raw: 500 });
+            assert_eq!(idle.tick(input, policy, None, false, Some(10), 1000), none);
+        }
+    }
 
     #[test]
     fn safe_floor_and_anti_blackout_odin3_curve() {

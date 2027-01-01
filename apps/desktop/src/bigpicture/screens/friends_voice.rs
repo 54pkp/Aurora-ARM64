@@ -489,6 +489,7 @@ struct VoiceRequests {
     declining: Vec<(VoiceInviteTicket, f64)>,
     ptt: Option<PttAwait>,
     deaf: Option<DeafAwait>,
+    deaf_not_queued: Option<VoiceCallScope>,
 }
 
 impl VoiceRequests {
@@ -531,6 +532,7 @@ impl VoiceRequests {
                 self.leave_receipt = None;
             }
             let retired = |scope| call_slot_empty(state) || current.is_some_and(|now| now != scope);
+            if self.deaf_not_queued.is_some_and(retired) { self.deaf_not_queued = None; }
             if self.leave_rejected.is_some_and(retired) { self.leave_rejected = None; }
             if let Some((scope, _)) = self.leaving {
                 if retired(scope) {
@@ -737,6 +739,16 @@ impl VoiceRequests {
         }
     }
 
+    fn note_deaf_delivery(&mut self, scope: VoiceCallScope, desired: bool, since: f64, queued: bool) {
+        if queued {
+            self.deaf = Some(DeafAwait { scope, desired, since });
+            self.deaf_not_queued = None;
+        } else {
+            // Definite non-delivery is not a backend readback; keep the real sound state.
+            self.deaf_not_queued = Some(scope);
+        }
+    }
+
     fn note_other(&mut self, command: &Command, place: Option<FeedbackPlace>, state: &State, now: f64) {
         match command {
             Command::VoiceSessionScoped(_, VoiceOp::CallFriend(peer)) =>
@@ -750,9 +762,6 @@ impl VoiceRequests {
                 self.leave_rejected = None;
                 self.leave_receipt = None;
                 self.leaving = Some((*scope, now));
-            }
-            Command::VoiceScoped(scope, VoiceOp::SetDeaf(desired)) => {
-                self.deaf = Some(DeafAwait { scope: *scope, desired: *desired, since: now });
             }
             Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket,
                 change: VoiceSettingsChange::PushToTalk(_) | VoiceSettingsChange::PushToTalkKey(_), .. }) =>
@@ -3327,6 +3336,11 @@ impl Controls {
                                 }
                             });
                         }
+                        Command::VoiceScoped(scope, VoiceOp::SetDeaf(desired)) => {
+                            let queued = f.app.client.try_set_voice_deaf(scope, desired);
+                            requests.note_deaf_delivery(scope, desired, f.now, queued);
+                            ui.ctx().data_mut(|d| d.insert_temp(request_key, requests));
+                        }
                         other => {
                             if let Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket, change }) = &other {
                                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("settings-request"),
@@ -4009,6 +4023,9 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             Some((scope, VoiceReaderControl::Playback))) {
             controls.choose(Intent::Scoped(scope, VoiceOp::SetDeaf(!call.deaf)));
         }
+        if controls.requests.deaf_not_queued == Some(scope) {
+            panel.stage_text(ui, t!("Request not queued"), false);
+        }
         if let Some(notice) = output_change_failure(state, scope) {
             // No focus item or hitbox; the existing sound card stays in place.
             panel.stage_text(ui, notice, false);
@@ -4111,6 +4128,9 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), &name, target.original(state),
             ready, baseline, target, member_route, member) {
             controls.choose(Intent::Settings(press));
+        }
+        if live && state.voice_settings.readback.member_gain_not_saved(scope, id, stream_revision) {
+            panel.stage_text(ui, t!("Applied this session; not saved."), false);
         }
         let muted = state.voice_settings.muted_for_me(id);
         let press = baseline.map(|baseline| baseline.press(SettingsEdit::PersonMute {
@@ -5478,6 +5498,9 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 && let Some(request) = controls.requests.deaf_pending(scope)
             {
                 label.push_str(&format!(" {}.", request_label(f.now, request.since)));
+            } else if matches!(control, VoiceReaderControl::Playback) && controls.requests.deaf_not_queued == Some(scope) {
+                label.push(' ');
+                label.push_str(t!("Request not queued"));
             }
             crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, &label);
         }
@@ -5517,7 +5540,30 @@ mod tests {
             assert!(pad.permit(&pad_press, false, false));
             let cmd = route_press(&requests, &state, true).unwrap();
             assert!(matches!(&cmd, Command::VoiceScoped(scope, VoiceOp::SetDeaf(true)) if *scope == call));
-            requests.note_other(&cmd, None, &state, 2.0);
+            let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(closed_rx);
+            let closed = client::Client::from_sender(closed_tx);
+            // Independent A and touch activations on the closed channel neither latch nor fabricate output.
+            for by_touch in [false, true] {
+                if by_touch {
+                    let mut down = VoiceGate::new(Some(pad.next.clone()), surface, 3, true, false);
+                    assert!(down.observe(row, paint, &[w26_touch(4, Start, paint.rect.center())], false).held);
+                    let mut up = VoiceGate::new(Some(down.next), surface, 4, true, false);
+                    let touch = up.observe(row, paint, &[w26_touch(4, End, paint.rect.center())], false);
+                    assert!(up.permit(&touch, true, false));
+                }
+                let Some(Command::VoiceScoped(sent, VoiceOp::SetDeaf(bit))) = route_press(&requests, &state, true) else { panic!("current sound row"); };
+                requests.note_deaf_delivery(sent, bit, 2.0, closed.try_set_voice_deaf(sent, bit));
+                assert!(requests.deaf_pending(call).is_none());
+                assert_eq!(requests.deaf_not_queued, Some(call));
+                assert!(!state.voice.call.as_ref().unwrap().deaf);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let online = client::Client::from_sender(tx);
+            requests.note_deaf_delivery(call, true, 2.0, online.try_set_voice_deaf(call, true));
+            assert!(matches!(rx.try_recv(), Ok(Command::VoiceScoped(sent, VoiceOp::SetDeaf(true))) if sent == call));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(requests.deaf_not_queued, None);
 
             // Exercise the final request gate even if a fresh physical
             // press already won the ordinary painted-row gate.
@@ -5545,7 +5591,8 @@ mod tests {
             assert!(matches!(route_press(&requests, &state, false),
                 Some(Command::VoiceScoped(scope, VoiceOp::SetDeaf(false))) if scope == call));
             let inverse = route_press(&requests, &state, false).unwrap();
-            requests.note_other(&inverse, None, &state, 51.0);
+            let Command::VoiceScoped(sent, VoiceOp::SetDeaf(bit)) = inverse else { unreachable!() };
+            requests.note_deaf_delivery(sent, bit, 51.0, online.try_set_voice_deaf(sent, bit));
             let next = VoiceCallScope { generation: call.generation + 1, ..call };
             state.voice_call_scope = Some(next);
             requests.reconcile(&state);
@@ -8976,6 +9023,7 @@ mod tests {
                     visit: bp.page_focus_epoch, layer: reader::Layer::Page });
                 let rect = Rect::from_min_size(pos2(0., 0.), size);
                 let mut clock = 2.0;
+                let explicit_a = std::cell::Cell::new(false);
                 let mut frame = |app: &mut SteamApp, session_entry: bool| {
                     let mut spoken = None;
                     let mut focused = None;
@@ -8986,7 +9034,7 @@ mod tests {
                         focused: true, ..Default::default() }, |ui| {
                         reader::begin(ui.ctx(), true);
                         reader::begin_layer(ui.ctx(), owner);
-                        bp.focus.begin(ui, None, session_entry);
+                        bp.focus.begin(ui, None, session_entry || explicit_a.replace(false));
                         bp.focus.current = Some(sound);
                         bp.focus.by_pointer = false;
                         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
@@ -9025,9 +9073,23 @@ mod tests {
                 let (pending, _) = frame(&mut app, false);
                 assert!(contains(&pending, t!("Pending")) && !contains(&pending, fail));
                 app.state.voice_settings.readback.output_device.pending = None;
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                drop(rx);
+                let saved_client = std::mem::replace(&mut app.client, client::Client::from_sender(tx));
+                // Repaint after the endpoint status changes before an independent A.
+                frame(&mut app, false);
+                explicit_a.set(true);
+                frame(&mut app, false);
+                let (rejected, spoken) = frame(&mut app, false);
+                app.client = saved_client;
                 let mut requests = ctx.data(|d| d.get_temp::<VoiceRequests>(voice_id("wire-requests"))).unwrap();
-                let output_cmd = Command::VoiceScoped(scope, VoiceOp::SetDeaf(true));
-                requests.note_other(&output_cmd, None, &app.state, 2.0);
+                assert_eq!(requests.deaf_not_queued, Some(scope));
+                assert!(requests.deaf_pending(scope).is_none());
+                assert!(contains(&rejected, t!("Request not queued")));
+                assert!(!contains(&rejected, t!("Waiting for confirmation")));
+                assert!(spoken.unwrap().contains(t!("Request not queued")));
+                assert!(!app.state.voice.call.as_ref().unwrap().deaf);
+                requests.note_deaf_delivery(scope, true, 2.0, true);
                 ctx.data_mut(|d| d.insert_temp(voice_id("wire-requests"), requests));
                 let (waiting, spoken) = frame(&mut app, false);
                 assert!(contains(&waiting, t!("Waiting for confirmation")));

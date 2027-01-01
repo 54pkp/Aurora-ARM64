@@ -3,7 +3,7 @@
 //! evidence of a storage problem.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use local::odin_storage::StorageError;
-use std::io;
+use std::{error::Error, io};
 
 /// User-facing notice when the configured HTTP proxy rejects credentials (HTTP 407).
 pub(crate) const PROXY_AUTH_NOTICE: &str =
@@ -27,7 +27,9 @@ pub(crate) enum FailureKind {
     InterruptedTransfer,
     /// User-initiated cancellation.
     Cancelled,
-    /// Other non-storage failure (manifest format, decryption, account exclusion, etc.).
+    /// Invalid depot data; never grants automatic reconnect or a storage action.
+    Integrity,
+    /// Other non-storage failure (account exclusion, untyped worker errors, etc.).
     Other,
 }
 
@@ -127,23 +129,67 @@ impl From<StorageError> for Failure {
     }
 }
 
+const CAPACITY_FAILURE_NOTICE: &str = "No space available on the selected drive";
+
+fn find_cause<T>(
+    mut error: &(dyn Error + 'static),
+    mut find: impl FnMut(&(dyn Error + 'static)) -> Option<T>,
+) -> Option<T> {
+    // std::io::Error::source may skip over the custom error itself.
+    // Bound traversal in case a third-party error supplies a cyclic source.
+    for _ in 0..32 {
+        if let Some(cause) = find(error) {
+            return Some(cause);
+        }
+        error = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|cause| cause as &(dyn Error + 'static))
+            .or_else(|| error.source())?;
+    }
+    None
+}
+
+fn has_io_cause(
+    error: &(dyn Error + 'static),
+    mut matches: impl FnMut(&io::Error) -> bool,
+) -> bool {
+    find_cause(error, |cause| cause.downcast_ref::<io::Error>()
+        .filter(|io| matches(io))
+        .map(|_| ())).is_some()
+}
+
 fn is_capacity_io_error(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+    if matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EDQUOT | libc::ENOSPC)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(112 | 39)) {
+        return true;
+    }
+    false
+}
+
+fn has_explicit_interruption(error: &(dyn Error + 'static)) -> bool {
+    has_io_cause(error, |io| io.kind() == io::ErrorKind::Interrupted)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn storage_reason(error: &io::Error) -> Option<StorageError> {
-    if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<StorageError>()) {
-        return Some(*reason);
+    if let Some(reason) = find_cause(error, |cause| cause.downcast_ref::<StorageError>().copied()) {
+        return Some(reason);
     }
-    if is_capacity_io_error(error) {
+    if has_io_cause(error, is_capacity_io_error) {
         return Some(StorageError::Full);
     }
     if error.kind() == io::ErrorKind::PermissionDenied {
         return Some(StorageError::PermissionDenied);
     }
     match error.raw_os_error()? {
-        libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
         libc::EROFS => Some(StorageError::ReadOnly),
         libc::EACCES | libc::EPERM => Some(StorageError::PermissionDenied),
         libc::EXDEV => Some(StorageError::LibraryChanged),
@@ -154,7 +200,7 @@ fn storage_reason(error: &io::Error) -> Option<StorageError> {
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn is_storage_io_error(error: &io::Error) -> bool {
-    if is_capacity_io_error(error) {
+    if has_io_cause(error, is_capacity_io_error) {
         return true;
     }
     #[cfg(unix)]
@@ -162,9 +208,7 @@ fn is_storage_io_error(error: &io::Error) -> bool {
         matches!(
             error.raw_os_error(),
             Some(
-                libc::EDQUOT
-                    | libc::ENOSPC
-                    | libc::EROFS
+                libc::EROFS
                     | libc::EACCES
                     | libc::EPERM
                     | libc::EXDEV
@@ -177,7 +221,7 @@ fn is_storage_io_error(error: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        matches!(error.raw_os_error(), Some(112 | 39 | 19 | 17 | 5))
+        matches!(error.raw_os_error(), Some(19 | 17 | 5))
             || error.kind() == io::ErrorKind::PermissionDenied
     }
     #[cfg(not(any(unix, windows)))]
@@ -211,6 +255,28 @@ fn io_failure_kind(storage: bool, kind: io::ErrorKind) -> FailureKind {
     }
 }
 
+fn io_transfer_failure_kind(storage: bool, error: &io::Error) -> FailureKind {
+    if !storage && has_explicit_interruption(error) {
+        return FailureKind::InterruptedTransfer;
+    }
+    io_failure_kind(storage, error.kind())
+}
+
+fn known_io_message(kind: FailureKind, error: &io::Error) -> Option<String> {
+    match kind {
+        FailureKind::Storage => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(reason) = find_cause(error, |cause| cause.downcast_ref::<StorageError>().copied()) {
+                return Some(reason.to_string());
+            }
+            has_io_cause(error, is_capacity_io_error).then(|| CAPACITY_FAILURE_NOTICE.into())
+        }
+        FailureKind::Network => Some("Download failed due to a network or server error.".into()),
+        FailureKind::InterruptedTransfer => Some(super::PAUSED_FAILURE_NOTICE.into()),
+        _ => None,
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -219,20 +285,14 @@ impl From<io::Error> for Failure {
         let is_storage = storage.is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let is_storage = is_storage_io_error(&error);
-        let kind = io_failure_kind(is_storage, error.kind());
-        let mut failure = Self {
-            message: String::new(), kind,
+        let kind = io_transfer_failure_kind(is_storage, &error);
+        Self {
+            // Keep typed storage and resumable notices free of wrapper context.
+            message: known_io_message(kind, &error).unwrap_or_else(|| error.to_string()),
+            kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             storage,
-        };
-        // The worker also sends this string to desktop clients without the Odin queue.
-        // Never include a transport endpoint or token in a resumable failure.
-        failure.message = match failure.kind {
-            FailureKind::Network => "Download failed due to a network or server error.".into(),
-            FailureKind::InterruptedTransfer => super::PAUSED_FAILURE_NOTICE.into(),
-            _ => error.to_string(),
-        };
-        failure
+        }
     }
 }
 
@@ -280,9 +340,30 @@ fn http_failure_kind(status: Option<u16>, transport: bool) -> FailureKind {
     }
 }
 
+fn http_download_failure_kind(
+    status: Option<u16>,
+    transport: bool,
+    error: &(dyn Error + 'static),
+) -> FailureKind {
+    // A delivered HTTP status remains authoritative. With no response,
+    // a typed EINTR outranks the HTTP client's generic transport symptom.
+    if status.is_none() && transport && has_explicit_interruption(error) {
+        return FailureKind::InterruptedTransfer;
+    }
+    http_failure_kind(status, transport)
+}
+
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
         let class = error.classify();
+        if class == depot::ErrorClass::Integrity {
+            return Self {
+                message: "Download data could not be verified.".to_owned(),
+                kind: FailureKind::Integrity,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                storage: None,
+            };
+        }
         if class == depot::ErrorClass::ProxyAuthRequired {
             return Self {
                 message: PROXY_AUTH_NOTICE.to_owned(),
@@ -333,13 +414,13 @@ impl From<depot::Error> for Failure {
                 (FailureKind::Network, None)
             }
             (depot::Error::Http(e), _) => {
-                (http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e)), None)
+                (http_download_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e), e), None)
             }
             (depot::Error::NoServers, _) => (FailureKind::Network, None),
             (depot::Error::Io(io_err), _) => {
                 let reason = storage_reason(io_err);
                 (
-                    io_failure_kind(reason.is_some(), io_err.kind()),
+                    io_transfer_failure_kind(reason.is_some(), io_err),
                     reason,
                 )
             }
@@ -356,26 +437,26 @@ impl From<depot::Error> for Failure {
                 FailureKind::Network
             }
             (depot::Error::Http(e), _) => {
-                http_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e))
+                http_download_failure_kind(e.status().map(|s| s.as_u16()), is_http_transport(e), e)
             }
             (depot::Error::NoServers, _) => FailureKind::Network,
             (depot::Error::Io(io_err), _) => {
-                io_failure_kind(is_storage_io_error(io_err), io_err.kind())
+                io_transfer_failure_kind(is_storage_io_error(io_err), io_err)
             }
             (depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_), _) => {
                 FailureKind::Other
             }
         };
         Self {
-            message: custom_message.unwrap_or_else(|| {
-                if kind == FailureKind::Network && matches!(&error, depot::Error::Io(_) | depot::Error::Http(_)) {
-                    "Download failed due to a network or server error.".into()
-                } else if kind == FailureKind::InterruptedTransfer {
-                    super::PAUSED_FAILURE_NOTICE.into()
-                } else if matches!(&error, depot::Error::Http(_)) {
+            message: custom_message.unwrap_or_else(|| match &error {
+                depot::Error::Io(io) => known_io_message(kind, io).unwrap_or_else(|| error.to_string()),
+                depot::Error::Http(_) => match kind {
+                    FailureKind::Network => "Download failed due to a network or server error.".into(),
+                    FailureKind::InterruptedTransfer => super::PAUSED_FAILURE_NOTICE.into(),
                     // Never persist a URL or credential from a rejected request.
-                    "The download request was rejected or invalid.".into()
-                } else { error.to_string() }
+                    _ => "The download request was rejected or invalid.".into(),
+                },
+                _ => error.to_string(),
             }),
             kind,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -474,6 +555,110 @@ mod tests {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct WrappedIo(io::Error);
+
+    impl std::fmt::Display for WrappedIo {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("private-path-or-endpoint?token=synthetic-secret")
+        }
+    }
+
+    impl Error for WrappedIo {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn m44b_nested_local_capacity_wins_without_leaking_wrapper_detail() {
+        use io::ErrorKind::{ConnectionReset, Interrupted, QuotaExceeded, StorageFull};
+        use crate::DownloadFinishError::{Cancelled, Failed};
+
+        let wrapped = |cause| io::Error::new(
+            ConnectionReset,
+            io::Error::new(Interrupted, WrappedIo(cause)),
+        );
+        let check = |f: Failure| {
+            assert!(f.is_storage() && f.preserves_verified_files());
+            assert!(!f.is_transient_network() && !f.is_resumable_hold());
+            assert_eq!(f.message, CAPACITY_FAILURE_NOTICE);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert_eq!(f.storage, Some(StorageError::Full));
+            assert_eq!(
+                Failure::finish_worker::<()>(Err(f), false),
+                Err(Failed(CAPACITY_FAILURE_NOTICE.into()))
+            );
+        };
+        for kind in [StorageFull, QuotaExceeded] {
+            check(Failure::from(wrapped(kind.into())));
+            check(Failure::from(depot::Error::Io(wrapped(kind.into()))));
+        }
+        #[cfg(unix)]
+        let raw = [libc::ENOSPC, libc::EDQUOT];
+        #[cfg(windows)]
+        let raw = [112, 39]; // ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL
+        #[cfg(any(unix, windows))]
+        for code in raw {
+            check(Failure::from(depot::Error::Io(wrapped(io::Error::from_raw_os_error(code)))));
+        }
+        let f = Failure::from(depot::Error::Io(wrapped(StorageFull.into())));
+        assert_eq!(Failure::finish_worker::<()>(Err(f), true), Err(Cancelled));
+        assert_eq!(Failure::finish_worker(Ok(42), true), Ok(42));
+    }
+
+    #[test]
+    fn m44b_interruption_and_retry_exhaustion_keep_distinct_terminal_causes() {
+        use io::ErrorKind::{ConnectionReset, Interrupted, TimedOut};
+        use crate::DownloadFinishError::{Cancelled, Failed};
+
+        let interruption = io::Error::new(ConnectionReset, WrappedIo(Interrupted.into()));
+        assert_eq!(http_download_failure_kind(None, true, &interruption), FailureKind::InterruptedTransfer);
+        assert_eq!(http_download_failure_kind(None, false, &interruption), FailureKind::Other);
+        for (status, kind) in [
+            (407, FailureKind::ProxyAuth),
+            (403, FailureKind::CdnAuth),
+            (404, FailureKind::Other),
+            (503, FailureKind::Network),
+        ] {
+            assert_eq!(http_download_failure_kind(Some(status), true, &interruption), kind);
+        }
+        let timed_out: io::Error = TimedOut.into();
+        assert_eq!(http_download_failure_kind(None, true, &timed_out), FailureKind::Network);
+        let paused = Failure::from(depot::Error::Io(interruption));
+        assert!(paused.is_resumable_hold() && paused.preserves_verified_files());
+        assert!(!paused.is_transient_network());
+        assert_eq!(paused.message, super::super::PAUSED_FAILURE_NOTICE);
+
+        // The CDN passes the real final transport error through after retry
+        // exhaustion. Misleading display text must not turn it into a typed
+        // capacity, interrupt or cancel event.
+        let last = || Failure::from(depot::Error::Io(io::Error::new(
+            ConnectionReset,
+            io::Error::other("cancelled; interrupted; disk full; token=private"),
+        )));
+        assert!(last().is_transient_network());
+        assert_eq!(Failure::finish_worker::<()>(Err(last()), false),
+            Err(Failed("Download failed due to a network or server error.".into())));
+        assert_eq!(Failure::finish_worker::<()>(Err(last()), true), Err(Cancelled));
+        assert_eq!(Failure::finish_worker::<()>(Err(depot::Error::Cancelled.into()), false), Err(Cancelled));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m44b_nested_odin_storage_identity_and_capacity_detail_are_retained() {
+        let reason = StorageError::Insufficient { required: 4096, available: 4095 };
+        let error = io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            WrappedIo(io::Error::other(reason)),
+        );
+        let f = Failure::from(depot::Error::Io(error));
+        assert_eq!(f.storage, Some(reason));
+        assert_eq!(f.message, reason.to_string());
+        assert!(!f.is_transient_network());
+    }
+
 
     #[test]
     fn m43j_typed_link_down_and_capacity_are_not_generic_hard_failures() {
@@ -599,7 +784,10 @@ mod classification_tests {
         assert!(!cancelled.preserves_verified_files());
 
         let format = Failure::from(depot::Error::Format("corrupt".into()));
-        assert_eq!(format.kind, FailureKind::Other);
+        assert_eq!(format.kind, FailureKind::Integrity);
+        assert_eq!(format.message, "Download data could not be verified.");
+        assert!(!format.is_resumable_hold());
+        assert!(!format.is_transient_network());
         assert!(!format.is_storage());
         assert!(format.preserves_verified_files());
 

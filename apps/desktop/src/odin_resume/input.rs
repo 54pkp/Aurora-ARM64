@@ -211,7 +211,6 @@ impl WakeRawTouches {
         let mut cancel = Vec::new();
         let mut cancelled_keys = Vec::new();
         let closed = blocked && !self.was_blocked;
-        let was_blocked = self.was_blocked;
         self.was_blocked = blocked;
         let mut had_active_pointer = false;
         if changed || closed {
@@ -322,7 +321,9 @@ impl WakeRawTouches {
             // winit projects touch only as Primary, movement, and Gone.
             // A non-primary mouse edge in an already-open viewport is independent,
             // but still needs a fresh down in this viewport before release.
-            let preserve_non_primary = retired_batch && !blocked && !changed && !was_blocked;
+            // A matching Ready can open this same stamp just before raw
+            // input. An unrelated fresh non-primary down needs no empty frame.
+            let preserve_non_primary = retired_batch && !blocked && !changed;
             let mut had_pointer = false;
             let mut admitted_non_primary = false;
             events.retain(|event| match event {
@@ -1253,4 +1254,97 @@ fn w52_queued_native_media_cannot_cross_wake_or_output_witness() {
     Input::output_witness(&ctx, next, true, false);
     assert!(allows(Some(next)));
     assert!(!allows(Some(wake)), "reconnect must retire old edge tickets");
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m46d_first_ready_frame_keeps_independent_fresh_mouse_click() {
+    use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use super::state::State;
+
+    let ctx = egui::Context::default();
+    let (tx, rx) = watch::channel(InputStamp::default());
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, Input(rx)));
+    Input::install_output_gate(&ctx);
+    let mut state = State::default();
+    assert_eq!(state.snapshot(false), None);
+
+    let card_pos = egui::pos2(140.0, 100.0);
+    let card = egui::Rect::from_center_size(card_pos, egui::vec2(80.0, 60.0));
+    let touch = |phase| Event::Touch {
+        device_id: TouchDeviceId(7),
+        id: TouchId(1),
+        phase,
+        pos: egui::pos2(24.0, 48.0),
+        force: None,
+    };
+    let button = |button, pressed| Event::PointerButton {
+        button, pressed, pos: card_pos, modifiers: Modifiers::NONE,
+    };
+    let primary = |pressed| button(PointerButton::Primary, pressed);
+    let secondary = |pressed| button(PointerButton::Secondary, pressed);
+    let key = |key, repeat| Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat, modifiers: Modifiers::NONE,
+    };
+    let mut click_count = 0;
+    let mut frame = |events| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            events, ..Default::default()
+        };
+        Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+        let filtered = raw.events.clone();
+        let mut clicks = (false, false);
+        let mut output = ctx.run_ui(raw, |ui| {
+            let response = ui.interact(card, egui::Id::new("m46d-wake-card"), egui::Sense::click());
+            clicks = (response.clicked(), response.secondary_clicked());
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        click_count += usize::from(clicks.1);
+        (filtered, clicks)
+    };
+
+    assert_eq!(frame(vec![touch(TouchPhase::Start), key(Key::ArrowDown, false)]).1, (false, false));
+    let awake = Input::current_stamp(&ctx).unwrap();
+    tx.send_modify(|stamp| stamp.invalidate(state.signal(true).unwrap()));
+    assert_eq!(state.signal(true), None);
+    assert_eq!(frame(vec![]).1, (false, false));
+    tx.send_modify(|stamp| stamp.invalidate(state.signal(false).unwrap()));
+    assert!(state.is_awake());
+    assert_eq!(state.signal(false), None);
+    let wake = Input::current_stamp(&ctx).unwrap();
+    Input::output_cleanup(&ctx, wake);
+    Input::output_witness(&ctx, awake, true, false);
+    assert!(Input::output_blocked(&ctx), "old Ready cannot open a new wake");
+    let (blocked, clicks) = frame(vec![secondary(true), key(Key::ArrowDown, true)]);
+    assert!(blocked.iter().all(|event| matches!(event, Event::PointerGone)));
+    assert_eq!(clicks, (false, false));
+
+    // The first raw frame after this matching Ready also drains a late touch
+    // end. Its projected primary edges are ambiguous, but a new secondary
+    // press is independent. The old secondary up is not a fresh press.
+    Input::output_witness(&ctx, wake, true, false);
+    Input::output_cleanup(&ctx, wake);
+    Input::output_witness(&ctx, wake, true, false);
+    assert!(!Input::output_blocked(&ctx));
+    let (first, clicks) = frame(vec![
+        touch(TouchPhase::End), primary(false), Event::PointerGone,
+        secondary(false), key(Key::ArrowDown, true), key(Key::Escape, false),
+        secondary(true), secondary(false),
+    ]);
+    assert!(!first.iter().any(|event| matches!(event,
+        Event::Touch { .. }
+        | Event::PointerButton { button: PointerButton::Primary, .. }
+        | Event::Key { key: Key::ArrowDown, .. }
+    )));
+    assert!(first.contains(&key(Key::Escape, false)), "first fresh keyboard edge survives");
+    let fresh_mouse: Vec<_> = first.into_iter().filter(|event| matches!(event,
+        Event::PointerButton { button: PointerButton::Secondary, .. }
+    )).collect();
+    assert_eq!(fresh_mouse, vec![secondary(true), secondary(false)], "first Ready must keep just the fresh click");
+    assert_eq!(clicks, (false, true), "the actual card must see the click once");
+    let (late, clicks) = frame(vec![secondary(false), primary(false)]);
+    assert!(!late.iter().any(|event| matches!(event, Event::PointerButton { .. })));
+    assert_eq!(clicks, (false, false));
+    assert_eq!(click_count, 1);
 }

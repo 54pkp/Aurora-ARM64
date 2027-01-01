@@ -1042,12 +1042,19 @@ fn disambiguate_inventory_labels(labels: &mut [String], source_order: &[(&str, &
     }
 }
 
-fn personalized_inventory_cards(ctx: &egui::Context, pads: &[client::DetectedController]) -> Vec<Row> {
+pub(super) fn personalized_inventory_labels<'a>(
+    ctx: &Context, pads: &'a [client::DetectedController],
+) -> Vec<(&'a client::DetectedController, String)> {
     let inventory: Vec<_> = pad_details::inventory_devices(pads).collect();
     let mut labels: Vec<_> = inventory.iter().map(|pad| pad_details::personalized_label(ctx, pad, pads)).collect();
     let source_order: Vec<_> = inventory.iter().map(|pad| (pad.backend, pad.id.as_str())).collect();
     disambiguate_inventory_labels(&mut labels, &source_order);
-    inventory.into_iter().zip(labels).map(|(pad, label)| personalized_inventory_card(pad, pads, label)).collect()
+    inventory.into_iter().zip(labels).collect()
+}
+
+pub(super) fn personalized_inventory_cards(ctx: &Context, pads: &[client::DetectedController]) -> Vec<Row> {
+    personalized_inventory_labels(ctx, pads).into_iter()
+        .map(|(pad, label)| personalized_inventory_card(pad, pads, label)).collect()
 }
 
 fn personalized_inventory_card(pad: &client::DetectedController, pads: &[client::DetectedController], label: String) -> Row {
@@ -1132,7 +1139,7 @@ fn personalization_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePr
         t!("Also requires the global rumble setting and this controller's capability."), pref.allow_identify,
         act(move |bp, f, ctx| {
             if edit_pref(bp, f, ctx, &bound, &target, |p| p.allow_identify = !p.allow_identify)
-                && !pad_details::device_preference(ctx, &target).allow_identify
+                && !pad_details::device_preference(ctx, &target).is_some_and(|p| p.allow_identify)
             {
                 retire_device_pulse(ctx);
             }
@@ -1409,11 +1416,16 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 }
                 ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
             }
-            if !pref.alias.is_empty() {
-                rows.push(Row::Info { label: t!("Controller alias").into(), value: pref.alias.clone() });
+            if let Some(pref) = pref {
+                if !pref.alias.is_empty() {
+                    rows.push(Row::Info { label: t!("Controller alias").into(), value: pref.alias.clone() });
+                }
+                rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+                rows.extend(personalization_rows(owner, target, pref));
+            } else {
+                rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+                rows.push(Row::Info { label: t!("Controller preference").into(), value: t!("Unknown").into() });
             }
-            rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
-            rows.extend(personalization_rows(owner, target, pref));
         } else {
             rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
         }
@@ -1425,11 +1437,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     let local_calibration = visit.as_ref().filter(|owner| owner.scope.is_some() && !owner.lost)
         .and_then(|_| unique_calibration_target(pad, &snapshot.controllers, current_wake_epoch(),
             client::ActionSetSummary::input_action_device_generation));
-    let identify_allowed = visit.as_ref().and_then(|_| pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers))
-        .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify);
-    if identify_allowed && pad_details::addressable(&snapshot.controllers, pad)
-        && client::pads::haptics::diagnostic_pulse_allowed(pad)
-    {
+    if let Some(pulse_row) = pad_details::identify_pulse_row(ctx, scope, pad, &snapshot.controllers) {
         let address = pad_test::ProbeAddress::from(pad);
         let receipt_is_current = (!native_source_required() && visit.is_none()) || pulse_belongs_to_visit(
             ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), visit.as_ref().map(|owner| owner.nonce));
@@ -1447,17 +1455,14 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                     .and_then(|(current, captured)| current.index(&live.controllers)
                         .filter(|i| captured.index(&live.controllers) == Some(*i))) else { return; };
                 let pad = &live.controllers[index];
-                let permitted = if let Some(owner) = owner.as_ref() {
+                if let Some(owner) = owner.as_ref() {
                     if owner.scope != preference_scope(f) || !device_detail_is_live(bp, ctx, owner)
                         || !owner.resolve_current(&live.controllers).is_some_and(|endpoint| std::ptr::eq(endpoint, pad))
                     { return; }
-                    pad_details::reconcile_device_preferences(ctx, owner.scope, &live.controllers);
-                    pad_details::scoped_preference_target(ctx, pad, &live.controllers)
-                        .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify)
-                } else {
-                    device_detail_visit(ctx).is_none()
-                };
-                if permitted && address.request(ctx) && let Some(owner) = owner.as_ref() {
+                } else if device_detail_visit(ctx).is_some() { return; }
+                pad_details::reconcile_device_preferences(ctx, scope, &live.controllers);
+                let current = pad_details::identify_pulse_row(ctx, scope, pad, &live.controllers);
+                if pulse_row.request_if_current(current, || address.request(ctx)) && let Some(owner) = owner.as_ref() {
                     // Admission returns this exact scoped ticket, even if a
                     // reader completes it before the following repaint.
                     ctx.data_mut(|data| data.insert_temp(device_pulse_visit_id(), owner.nonce));
@@ -1471,11 +1476,15 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
         }
     } else {
         retire_device_pulse(ctx);
+        let identify = pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers)
+            .and_then(|target| pad_details::device_preference(ctx, &target)).map(|p| p.allow_identify);
         rows.push(Row::Info {
             label: t!("Vibration test").into(),
             value: if !pad.has_rumble || !pad_details::addressable(&snapshot.controllers, pad) {
                 pad_test::ProbeReceipt::NoEndpoint.label()
-            } else if !identify_allowed {
+            } else if identify.is_none() {
+                t!("Unknown")
+            } else if identify == Some(false) {
                 t!("Identification vibration is disabled for this controller")
             } else if local_calibration.as_ref().is_some_and(|target|
                 !cfg.calibration_for(&target.key).rumble_enabled) {
@@ -2434,7 +2443,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return rows;
             }
-            return controller_calibration_rows(bp, &devices);
+            return controller_calibration_rows_with_context(bp, ctx, &devices);
         }
         ControllerPanel::Guide(page) => {
             let card = page.card();
@@ -2466,7 +2475,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 Step::Gyro => {
                     out.extend(pad_test::wizard_gyro_cancel_row(bp, ctx));
                     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-                    out.extend(pad_test::wizard_gyro_rows(bp, &devices));
+                    out.extend(pad_test::wizard_gyro_rows(bp, ctx, &devices));
                     out.push(controller_refresh_row());
                 }
                 Step::Haptics => {
@@ -2895,8 +2904,17 @@ fn selected_calibration_inputs(tests: Vec<Row>, key: &str) -> Vec<Row> {
         Row::Button { key: actual, act: Act::TestController(_), .. } if actual == key)).collect()
 }
 
+#[cfg(test)]
 pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::DetectionSnapshot) -> Vec<Row> {
-    calibration_rows_with_inputs(pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly))
+    controller_calibration_rows_with_context(bp, &Context::default(), snapshot)
+}
+
+pub(super) fn controller_calibration_rows_with_context(
+    bp: &BigPicture, ctx: &Context, snapshot: &client::DetectionSnapshot,
+) -> Vec<Row> {
+    calibration_rows_with_inputs(pad_test::settings_device_rows(
+        bp, ctx, snapshot, pad_test::TestOrigin::CalibrationReadOnly,
+    ))
 }
 
 fn keep_selected_calibration_focus(bp: &mut BigPicture, key: &str, has_input: bool) {

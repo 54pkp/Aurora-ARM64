@@ -773,6 +773,40 @@ pub(crate) struct LegacyLinkOrigin {
     pub(crate) kind: LegacyLinkKind,
 }
 
+/// Private, one-use feedback address for one positive official-Steam answer.
+pub type SteamHandoffResult = Option<(HandoffFailureKind, Option<String>)>;
+#[derive(Clone)]
+pub struct SteamHandoffReply {
+    owner: SteamId,
+    epoch: u64,
+    app_id: AppId,
+    request_id: u64,
+    tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<SteamHandoffResult>>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl SteamHandoffReply {
+    pub fn channel(owner: SteamId, epoch: u64, app_id: AppId, request_id: u64,
+        wake: impl Fn() + Send + Sync + 'static) -> (Self, std::sync::mpsc::Receiver<SteamHandoffResult>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self { owner, epoch, app_id, request_id, tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+            wake: Arc::new(wake) }, rx)
+    }
+
+    pub(crate) fn matches_answer(&self, owner: SteamId, epoch: u64, app_id: AppId, request_id: u64) -> bool {
+        self.request_id == request_id && request_id != 0 && self.current(owner, epoch, app_id)
+    }
+
+    pub(crate) fn current(&self, owner: SteamId, epoch: u64, app_id: AppId) -> bool {
+        owner != 0 && epoch != 0 && app_id != 0 && (self.owner, self.epoch, self.app_id) == (owner, epoch, app_id)
+    }
+
+    pub(crate) fn finish(self, result: SteamHandoffResult) {
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if tx.is_some_and(|tx| tx.send(result).is_ok()) { (self.wake)(); }
+    }
+}
+
 /// A manual offline-to-online operation is tied to the UI's originating
 /// account and globally unique launch/transport epoch. A transport epoch
 /// also identifies its login; the UI independently retains its login lifetime.
@@ -1987,7 +2021,7 @@ pub enum Command {
     /// Start a game without the Steam Cloud check (after a conflict, "play anyway").
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Answer exactly one pending handoff. No remembered consent.
-    ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool },
+    ResolveSteamHandoff { app_id: AppId, request_id: u64, allow: bool, feedback: Option<SteamHandoffReply> },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     ResolveSteamExit { app_id: AppId, request_id: u64, allow: bool },
     /// Stop compiling a game's shaders and start it now.
@@ -2644,7 +2678,7 @@ impl std::fmt::Debug for Command {
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::ResolveSteamExit { app_id, request_id, allow } => f.debug_tuple("ResolveSteamExit").field(app_id).field(request_id).field(allow).finish(),
-            Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
+            Command::ResolveSteamHandoff { app_id, request_id, allow, .. } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
@@ -3263,6 +3297,8 @@ pub enum LaunchPreparationStage {
     ShaderCompiled,
     ShaderSkipped,
     ShaderDegraded,
+    ShaderStorageFull,
+    ShaderInputsChanged,
     ShaderNotStarted,
 }
 
@@ -3423,6 +3459,54 @@ pub enum GroupHistoryOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupHistoryStatus { Loading, Failed, Ready }
 
+/// In-memory readout identity captured from the accepted worker, never a file-operation grant.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug)]
+pub struct ArchiveTicket {
+    pub(crate) serial: u64,
+    pub(crate) owner: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) app: AppId,
+    pub(crate) volume: local::odin_storage::LibraryId,
+    pub(crate) folder: PathBuf,
+    pub(crate) library: PathBuf,
+    // Restore targets are new folders; backup sources additionally need their manifest fingerprint.
+    pub(crate) source: Option<(u64, Option<u64>, model::InstallState)>,
+    pub(crate) name: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ArchiveTicket {
+    pub fn backup(serial: u64, owner: SteamId, epoch: u64, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId) -> Self {
+        Self { serial, owner, epoch, app: game.app_id, volume, library: game.library.clone(),
+            folder: game.install_dir.clone(), source: Some((game.size_on_disk, game.last_updated, game.state)), name: String::new() }
+    }
+
+    pub fn restore(serial: u64, owner: SteamId, epoch: u64, app: AppId, name: String,
+        library: PathBuf, install_dir: &str, volume: local::odin_storage::LibraryId) -> Self {
+        let folder = library.join("steamapps/common").join(install_dir);
+        Self { serial, owner, epoch, app, volume, library, folder, source: None, name }
+    }
+
+    /// Compare only against the unique published row and its paired volume, never probe a path.
+    pub fn proves_copy(&self, owner: SteamId, epoch: u64, selected: Option<&model::InstalledGame>,
+        rows: &[model::InstalledGame], volume_current: impl FnOnce(&local::odin_storage::LibraryId) -> bool) -> bool {
+        let Some(game) = selected else { return false; };
+        let matches = |g: &model::InstalledGame| self.app == g.app_id && self.folder == g.install_dir
+            && self.library == g.library && self.volume.root() == self.library.as_path()
+            && self.source.is_none_or(|stamp| stamp == (g.size_on_disk, g.last_updated, g.state));
+        let mut at_path = rows.iter().filter(|g| g.install_dir == self.folder);
+        self.owner != 0 && self.epoch != 0 && self.owner == owner && self.epoch == epoch
+            && matches(game) && at_path.next().is_some_and(matches) && at_path.next().is_none()
+            && volume_current(&self.volume)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+pub enum ArchiveUpdate { Accepted(u64), Bytes(u64, u64), Finished }
+
 #[derive(Debug, Clone)]
 pub enum Event {
     OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
@@ -3462,6 +3546,8 @@ pub enum Event {
     /// Play sessions recorded while not connected: (game, seconds in all,
     /// seconds not on Steam yet). Replaces the earlier list.
     OfflinePlaytime(Vec<(AppId, u64, u64)>),
+    /// Atomic persisted duration/date snapshot, emitted on the originating login's sink.
+    OfflinePlayHistory { owner: SteamId, rows: Vec<(AppId, u64, u64, Option<u64>)> },
     /// Games whose Steam Cloud upload waits for a connection (full list).
     CloudPending(Vec<AppId>),
     /// Same owner/login/connection/read publication, not two independent list events.
@@ -3638,6 +3724,8 @@ pub enum Event {
     Profile(ProfileInfo),
     /// Your account's email address (shown in Settings → Account).
     Email { address: String, validated: bool },
+    /// The exact transport has admitted a new request for this item category.
+    InventoryReadStarted { steam_id: SteamId, app_id: AppId, context_id: u64 },
     Inventory(model::Inventory),
     MarketPrice { app_id: AppId, hash_name: String, full: bool, result: Result<model::MarketPrice, String> },
     /// A listing receipt is not an inventory snapshot. Ok(true) requires a further confirmation.
@@ -3765,6 +3853,8 @@ pub enum Event {
     FeeRules(model::fees::Rules),
     ListingCancelled { listing_id: u64, result: Result<(), String> },
     BuyOrderCancelled { order_id: u64, result: Result<(), String> },
+    /// The exact transport has admitted a new directory read for this owner.
+    InventoryAppsReadStarted { steam_id: SteamId },
     /// Games with inventories for an account, or why it's unknown ("private").
     InventoryApps { steam_id: SteamId, result: Result<Vec<model::InventoryApp>, String> },
     /// Games on a profile, or why they can't be shown ("private").
@@ -3808,6 +3898,8 @@ pub enum Event {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveTerminal { snapshot: odin_storage::MoveSnapshot, result: Result<local::manage::MoveReport, String> },
     MoveFinished { app_id: AppId, result: Result<local::manage::MoveReport, String> },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ArchiveReadback(std::sync::Arc<ArchiveTicket>, ArchiveUpdate),
     BackupProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
     BackupFinished { app_id: AppId, result: Result<local::manage::BackupReport, String> },
     RestoreProgress { app_id: AppId, name: String, done_bytes: u64, total_bytes: u64 },
@@ -5236,10 +5328,17 @@ impl Client {
     /// Start the engine on `rt`. `sink` is called for every event, from a
     /// background thread.
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
+        Self::spawn_with_friends_startup(rt, sink, true)
+    }
+
+    /// Supply the saved device preference before the engine can accept its first login.
+    /// It seeds each new login; manual persona changes belong to that login across reconnects.
+    pub fn spawn_with_friends_startup(rt: &tokio::runtime::Handle, sink: Sink, sign_in: bool) -> Self {
+        let initial_persona = if sign_in { PersonaState::Online } else { PersonaState::Offline };
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = session::CloudInbox::default();
         let voice_rooms = VoiceRooms::default();
-        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
+        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone(), initial_persona));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
             legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5252,6 +5351,12 @@ impl Client {
             legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             move_admissions: Default::default() }
+    }
+
+    /// Admission only: a closed engine mailbox or a presentation-only custom client cannot skip.
+    pub fn try_skip_shader_compile(&self, ticket: ShaderPreparationTicket) -> bool {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false; };
+        tx.send(session::Queued::new(Command::SkipShaderCompileScoped { ticket }, inbox)).is_ok()
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
@@ -6007,6 +6112,11 @@ impl Client {
             && self.send_with_review(Command::LoadSettingsFamily { request, language }, None)
     }
 
+    /// Reports local queue admission only; the call actor remains authoritative for playback.
+    pub fn try_set_voice_deaf(&self, call: model::voice::VoiceCallScope, desired: bool) -> bool {
+        self.send_with_review(Command::VoiceScoped(call, model::voice::VoiceOp::SetDeaf(desired)), None)
+    }
+
     pub fn send(&self, cmd: Command) {
         if matches!(&cmd, Command::RetryCloudPending(_) | Command::LoadSettingsFamily { .. }) { return; }
         let cmd = match cmd {
@@ -6222,6 +6332,26 @@ impl Client {
             ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_skip_requires_engine_queue_admission() {
+    let ticket = ShaderPreparationTicket { scope: LaunchScope { owner: 7, login_epoch: 9,
+        app_id: 42, turn: 11, phase: LaunchPhase::Spawn }, worker: 5, connection: 2,
+        canonical_copy: std::path::PathBuf::from("synthetic-copy") };
+    let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+    let custom = Client::from_sender(custom_tx);
+    assert!(!custom.try_skip_shader_compile(ticket.clone()));
+    assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let engine = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+    assert!(engine.try_skip_shader_compile(ticket.clone()));
+    let queued = rx.try_recv().unwrap();
+    assert!(matches!(queued.transfer_parts().0, Command::SkipShaderCompileScoped { ticket: sent } if sent == &ticket));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    drop(rx);
+    assert!(!engine.try_skip_shader_compile(ticket));
 }
 
 #[cfg(test)]

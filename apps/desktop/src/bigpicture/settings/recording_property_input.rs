@@ -610,6 +610,25 @@ pub(in crate::bigpicture) fn recording_property_feedback(
     else { recent }
 }
 
+/// A Settings re-entry terminal can outlive a capture authorization. Only the
+/// current lifecycle receipt may describe a newly observed live capture.
+/// Busy saves are real admitted jobs, including those with a retired notice.
+pub(in crate::bigpicture) fn recording_property_receipt(
+    state: Option<&RecordingState>,
+    source: Option<RecordingCapabilityReadback>,
+    recent: Option<RecentRecordingState>,
+    reentry: Option<RecentRecordingState>,
+) -> Option<RecentRecordingState> {
+    if reentry == Some(RecentRecordingState::Saving) {
+        return reentry;
+    }
+    let current_capture = match source {
+        Some(readback) => !matches!(readback.phase, RecordingReadbackPhase::Idle),
+        None => matches!(state, Some(RecordingState::Recording { .. } | RecordingState::Saving)),
+    };
+    recent.or(reentry.filter(|_| !current_capture))
+}
+
 /// Shared status for Settings and Properties. A coarse Recording state does
 /// not prove the approved stream started. Sanitize the source's failure.
 pub(in crate::bigpicture) fn recording_live_label(source: Option<RecordingCapabilityReadback>) -> Option<&'static str> {
@@ -756,6 +775,36 @@ impl RecordingPropertyPickerParent {
         (geometry == Some(self.geometry)
             && frame.checked_sub(self.frame).is_some_and(|age| age <= 1))
             .then_some(Self { frame, ..self })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) enum PropertyRetentionAction {
+    Shorter = -1,
+    Longer = 1,
+    Inherit = 0,
+    KeepCurrent = 2,
+}
+
+impl PropertyRetentionAction {
+    pub(in crate::bigpicture) const ALL: [Self; 4] =
+        [Self::Shorter, Self::Longer, Self::Inherit, Self::KeepCurrent];
+
+    pub(in crate::bigpicture) fn slot(self) -> usize {
+        (self as i8 + 1) as usize
+    }
+
+    /// Outer None omits a no-op row; inner None restores inheritance.
+    /// Keeping the painted value is an explicit transition, not a slider step.
+    pub(in crate::bigpicture) fn target(self, shown: u16, saved: Option<u16>) -> Option<Option<u16>> {
+        match self {
+            Self::Inherit => saved.map(|_| None),
+            Self::KeepCurrent => saved.is_none().then_some(Some(shown)),
+            Self::Shorter | Self::Longer => {
+                let n = super::step_recording_buffer_minutes(shown, self as i32);
+                (n != shown).then_some(Some(n))
+            }
+        }
     }
 }
 
@@ -2090,6 +2139,203 @@ mod tests {
         }
     }
 
+    fn project_property_save_and_replay(
+        ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+        launch: crate::app::client_lifecycle::RecordingIdentity,
+        now: std::time::Instant, state: Option<&RecordingState>,
+        source: Option<RecordingCapabilityReadback>, mode: RecordingMode,
+        cancellation: Option<SaveJobPhase>,
+    ) -> (String, &'static str, Option<(String, String)>) {
+        use super::{
+        recording_property_receipt, recording_property_off_feedback, recording_property_feedback,
+        recording_save_status, recording_live_label, recording_storage_issue,
+        recording_replay_instruction_with_shortcut, settings_save_receipt_for_view,
+        RecordingMode, RecordingState, RecordingCapabilityReadback, SaveJobPhase, RecentRecordingState,
+    };
+        let master_off = mode == RecordingMode::Off;
+        let runtime_current = !master_off;
+        let recent = recording_property_feedback(runtime_current, state, ui.recent_state_at(Some(launch), now));
+        struct FixtureFeedback { state: RecentRecordingState, label: String, busy: bool }
+        let reentry = settings_save_receipt_for_view(ui, launch, Some(42), 3, now).map(|(_, _, state)| {
+            FixtureFeedback { state, label: recording_save_status(state, cancellation), busy: state == RecentRecordingState::Saving }
+        });
+        let off_feedback = recording_property_off_feedback(master_off, reentry.is_none(), state, recent);
+        let saving = recent == Some(RecentRecordingState::Saving)
+            || reentry.as_ref().is_some_and(|save| save.busy);
+        let reason = if master_off { i18n::t!("Game recording is disabled for all games.") }
+            else { recording_live_label(source).unwrap_or_else(|| i18n::t!("No active recording")) };
+        let mut replay = None;
+            let receipt = recording_property_receipt(state, source, off_feedback.or(recent),
+                reentry.as_ref().map(|save| save.state));
+            let save_label = reentry.as_ref().filter(|save| Some(save.state) == receipt)
+                .map(|save| save.label.clone())
+                .or_else(|| receipt.map(|state| recording_save_status(state, None)));
+            // The user sees the exact in-flight or terminal result on the main
+            // card without scrolling to a repeated diagnostic/status row.
+            let status_text = save_label.as_ref().map_or_else(|| reason.to_owned(), |label| {
+                if master_off { format!("{reason}\n{label}") } else { label.clone() }
+            });
+            let local_hint = t!("Existing recordings remain on this device.");
+            let hint = if recording_storage_issue(receipt, Some(reason)) { t!("Manage recordings") }
+                else if master_off { t!("Enable recording in Settings first") }
+                else if save_label.is_some() && reason != status_text { reason }
+                else { local_hint };
+
+            if runtime_current && !saving && !recording_storage_issue(receipt, Some(reason)) {
+                if let Some((label, value)) = recording_replay_instruction_with_shortcut(
+                    Some(42), mode, state, source, receipt, None,
+                ) {
+                    replay = Some((label, value));
+                }
+            }
+
+        (status_text, hint, replay)
+    }
+
+    #[test]
+    fn m45v_properties_prior_quota_does_not_block_a_new_closed_window() {
+        use super::{RecordingCapabilityReadback as Readback, RecordingMode as Mode,
+            RecordingReadbackPhase as Phase, RecordingState as State};
+        use crate::app::client_lifecycle::{identity, RecordingSaveFailure as Failure, RecordingUiLifecycle};
+        use crate::bigpicture::system::recording::RecordingScope;
+        use std::time::Instant;
+
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+        let launch = identity(&scope);
+        let now = Instant::now();
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(7), 3, Some(launch));
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(), 8, false);
+        assert!(ui.record_recent_terminal(&scope, 8, Err(Failure::FilesystemQuota), now));
+        ui.revoke();
+        ui.observe(&scope);
+        let active = State::Recording { app_id: Some(42), started_unix_secs: 10 };
+        let source = Some(Readback { phase: Phase::Healthy { started_unix_secs: 10 }, sealed_replay_ms: Some(30_000) });
+        let (_, _, replay) = project_property_save_and_replay(&ui, launch, now,
+            Some(&active), source, Mode::Background, None);
+        assert_eq!(replay.as_ref().map(|(label, _)| label.as_str()), Some(i18n::t!("Save last 30 seconds")));
+    }
+
+    #[test]
+    fn m45v_properties_reentry_terminal_yields_to_the_live_source() {
+        use super::{
+            recording_live_label, recording_property_info_layout,
+            recording_save_status,
+            recording_storage_issue, settings_save_receipt_for_view,
+            RecordingCapabilityReadback as Readback, RecordingMode as Mode,
+            RecordingReadbackPhase as Phase, RecordingState as State,
+            RecentRecordingState as Recent, SaveJobPhase,
+        };
+        use crate::app::client_lifecycle::{identity, RecordingSaveFailure as Failure, RecordingUiLifecycle};
+        use crate::bigpicture::system::recording::RecordingScope;
+        use egui::{pos2, vec2, FontId, Rect};
+        use std::time::{Duration, Instant};
+
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture".into() };
+        let launch = identity(&scope);
+        let now = Instant::now();
+        let healthy = Phase::Healthy { started_unix_secs: 10 };
+        let active = State::Recording { app_id: Some(42), started_unix_secs: 10 };
+        let idle = State::Idle;
+        let read = |phase, ms| Some(Readback { phase, sealed_replay_ms: ms });
+        let project = |ui: &RecordingUiLifecycle, state, source, mode, cancel| {
+            project_property_save_and_replay(ui, launch, now, state, source, mode, cancel)
+        };
+        let t = egui::Color32::WHITE;
+        let ctx = egui::Context::default();
+        for outcome in [Ok(12_000), Err(Failure::FilesystemQuota)] {
+            let mut ui = RecordingUiLifecycle::default();
+            ui.bind_session(Some(7), 3, Some(launch));
+            ui.observe(&scope);
+            ui.record_recent_admission(scope.clone(), 8, false);
+            assert!(ui.record_recent_terminal(&scope, 8, outcome, now));
+            let old = ui.recent_state_at(Some(launch), now).unwrap();
+            let old_label = recording_save_status(old, None);
+
+            ui.revoke();
+            ui.observe(&scope);
+            assert_eq!(ui.recent_state_at(Some(launch), now), None);
+            assert_eq!(settings_save_receipt_for_view(&ui, launch, Some(42), 3, now),
+                Some((&scope, 8, old)));
+
+            for (phase, ms, should_offer) in [
+                (Phase::Starting, Some(0), false),
+                (Phase::RebuildingGameAudio, Some(29_999), false),
+                (healthy, Some(0), false),
+                (healthy, Some(29_999), true),
+                (healthy, Some(30_000), true),
+            ] {
+                let source = read(phase, ms);
+                let (status, hint, replay) = project(&ui, Some(&active), source, Mode::Background, None);
+                let expected_status = recording_live_label(source).unwrap();
+                assert_eq!(status, expected_status);
+                assert_ne!(status, old_label);
+                assert_ne!(hint, i18n::t!("Manage recordings"));
+                assert_eq!(replay.is_some(), should_offer);
+                if let Some((ref label, _)) = replay {
+                    let expected = if ms == Some(30_000) { i18n::t!("Save last 30 seconds").to_owned() }
+                        else { i18n::t!("Save last {seconds}s", seconds = "29.999").to_owned() };
+                    assert_eq!(label, &expected);
+                }
+
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 540.0))),
+                    ..Default::default()
+                }, |p| {
+                    let card = crate::bigpicture::BigPicture::measure_recording_manage_card(
+                        p.painter(), pos2(12.0, 12.0), 295.0, 1.5, 72.0,
+                        i18n::t!("Game Recording"), &status, hint, i18n::t!("Manage Game Recording"),
+                        FontId::proportional(22.0), FontId::proportional(19.0)
+                    );
+                    assert_eq!(card.status.text(), expected_status);
+                    assert!(card.status_at.y + card.status.size().y <= card.card.bottom());
+                    p.painter().galley(card.status_at, card.status, t);
+                    if let Some((label, detail)) = replay.as_ref() {
+                        let row = recording_property_info_layout(p.painter(), label, detail,
+                            FontId::proportional(22.0), FontId::proportional(19.0), 295.0, 54.0, 1.5, 16.0);
+                        assert_eq!(row.label.text(), label);
+                        assert_eq!(row.value.text(), detail);
+                        let at = pos2(12.0 + row.pad, card.card.bottom() + 16.0);
+                        let value_at = if row.stacked { at + vec2(0.0, row.label.size().y + row.line_gap) }
+                            else { pos2(307.0 - row.pad - row.value.size().x, at.y) };
+                        p.painter().galley(at, row.label, t);
+                        p.painter().galley(value_at, row.value, t);
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+
+            assert_eq!(project(&ui, Some(&idle), read(Phase::Idle, None), Mode::Background, None).0, old_label);
+            let off = project(&ui, None, None, Mode::Off, None);
+            assert!(off.0.ends_with(&old_label));
+            assert!(off.2.is_none());
+            assert!(settings_save_receipt_for_view(&ui, launch, Some(43), 3, now).is_none());
+            assert!(settings_save_receipt_for_view(&ui, (7, 42, 10), Some(42), 3, now).is_none());
+            assert!(settings_save_receipt_for_view(&ui, (8, 42, 9), Some(42), 3, now).is_none());
+            assert!(settings_save_receipt_for_view(&ui, launch, Some(42), 4, now).is_none());
+            assert!(settings_save_receipt_for_view(&ui, launch, Some(42), 3, now + Duration::from_secs(30)).is_none());
+
+            ui.record_recent_admission(scope.clone(), 9, false);
+            let busy = project(&ui, Some(&State::Saving), read(Phase::Stopping, None), Mode::Background, None);
+            assert_eq!(busy.0, recording_save_status(Recent::Saving, None));
+            assert!(busy.2.is_none());
+            assert!(ui.request_qam_save_cancel(launch, 3, &scope, 9, || true));
+            let cancelling = project(&ui, Some(&State::Saving), read(Phase::Stopping, None), Mode::Background,
+                Some(SaveJobPhase::Cancelling));
+            assert_eq!(cancelling.0, recording_save_status(Recent::Saving, Some(SaveJobPhase::Cancelling)));
+            assert!(cancelling.2.is_none());
+
+            assert!(ui.record_recent_terminal(&scope, 9, Err(Failure::FilesystemQuota), now));
+            let failure = project(&ui, Some(&active), read(healthy, Some(30_000)), Mode::Background, None);
+            assert_eq!(failure.0, Failure::FilesystemQuota.message());
+            assert!(failure.2.is_none());
+            assert!(recording_storage_issue(ui.recent_state_at(Some(launch), now), None));
+            let other_output = RecordingScope { output: "new-output".into(), ..scope.clone() };
+            ui.observe(&other_output);
+            assert!(settings_save_receipt_for_view(&ui, launch, Some(42), 3, now).is_none());
+        }
+    }
     #[test]
     fn w52_retiring_recording_picker_only_restores_its_own_opener() {
         use super::RecordingPropertyPickerWitness as Witness;
@@ -2188,6 +2434,53 @@ mod tests {
         let row=Entry::new(P::RequestBackground,Some(15));
         assert_eq!(row.effective_minutes(M::Manual,30),Some(15));
         assert_eq!(row.effective_minutes(M::Off,30),None);
+    }
+
+    #[test]
+    fn m45a_retention_row_pins_exact_inherited_minutes_once_through_cas() {
+        use super::PropertyRetentionAction as Row;
+        use super::RecordingMode as M;
+        use crate::bigpicture::{
+            GameRecordingEntry as Entry, GameRecordingPolicies, GameRecordingPolicy as P,
+            changed_game_retention as edit,
+        };
+
+        for minutes in [29, 120] {
+            let cfg = (M::Background, minutes);
+            let inherited = Entry::default();
+            let other = Entry::new(P::RequestBackground, Some(45));
+            let original = GameRecordingPolicies::from([(42, other)]);
+            let shown = inherited.effective_minutes(cfg.0, cfg.1).unwrap();
+            assert_eq!(shown, minutes);
+            assert_eq!(Row::Inherit.target(shown, inherited.minutes()), None);
+            let next = Row::KeepCurrent.target(shown, inherited.minutes()).unwrap();
+            assert_eq!(next, Some(minutes));
+            let pinned = edit(Some(7), 7, 41, inherited, cfg, cfg, Ok(&original), next).unwrap();
+            let entry = pinned[&41];
+            assert_eq!(entry.mode(), inherited.mode());
+            assert_eq!(entry.minutes(), Some(minutes));
+            assert_eq!(entry.effective_minutes(cfg.0, cfg.1), Some(minutes));
+            assert_eq!(pinned[&42], other);
+            assert_eq!(Row::KeepCurrent.target(shown, entry.minutes()), None);
+            assert!(edit(Some(7), 7, 41, inherited, cfg, cfg, Ok(&pinned), next).is_err());
+            assert!(edit(Some(8), 7, 41, inherited, cfg, cfg, Ok(&original), next).is_err());
+            assert!(edit(Some(7), 7, 41, inherited, cfg, (M::Background, 30), Ok(&original), next).is_err());
+
+            let reset = Row::Inherit.target(shown, entry.minutes()).unwrap();
+            assert_eq!(reset, None);
+            assert_eq!(edit(Some(7), 7, 41, entry, cfg, cfg, Ok(&pinned), reset).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn m45a_retention_pin_is_distinct_from_steps_and_uses_a_separate_row_slot() {
+        use super::PropertyRetentionAction as Row;
+        assert_eq!(Row::Shorter.target(29, None), Some(Some(15)));
+        assert_eq!(Row::Longer.target(29, None), Some(Some(30)));
+        assert_eq!(Row::Longer.target(120, None), None);
+        assert_eq!(Row::KeepCurrent.target(120, None), Some(Some(120)));
+        assert_eq!(Row::ALL.map(Row::slot), [0, 2, 1, 3]);
+        assert_eq!([Row::Shorter as i8, Row::Longer as i8, Row::Inherit as i8], [-1, 1, 0]);
     }
 
     #[test]

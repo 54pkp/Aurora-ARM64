@@ -2059,6 +2059,135 @@ mod tests {
     }
 
     #[test]
+    fn m46c_long_running_controls_reflow_retires_previous_action_receipts() {
+        use egui::{Event, Modifiers, PointerButton, Shape};
+        let label = "Game information and additional details\nfor this game".to_owned();
+        for view_scale in [1.0_f32, 1.42, 1.5] {
+            for text_scale in [1.0_f32, 1.3] {
+                let ctx = egui::Context::default();
+                super::super::install_main_menu_test_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut selection = MainMenuSelection::default();
+                let mut game = MainMenuRunningGame {
+                    app_id: 42,
+                    name: "A long synthetic running Steam game name".repeat(4),
+                    icon_uri: None,
+                    in_game: true,
+                    can_resume: true,
+                    closing: false,
+                    controls_available: true,
+                    guides: Ok(None),
+                    achievement_notice: None,
+                    notes_available: false,
+                    recording_available: false,
+                    recording: None,
+                    can_switch_windows: false,
+                };
+                let scope = MainMenuScope { owner: 1, login: 1, playing_revision: 41,
+                    page: 1, account: Some((1, 1)) };
+                let width = 206.0 * view_scale;
+                let contact_pos = pos2(40.0, 38.0);
+                let button = |pressed| Event::PointerButton {
+                    pos: contact_pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let resume = MainMenuTarget::ResumeGame(42);
+                let exit = MainMenuTarget::ExitGame(42);
+                let details = MainMenuTarget::GameDetails(42);
+                let home = MainMenuTarget::Tab(Tab::Home);
+                let mut frame = |game: Option<&MainMenuRunningGame>, s: f32, revision,
+                                 events, retire: bool, passive: bool| {
+                    let mut paints = Vec::new();
+                    let mut selectable = Vec::new();
+                    let mut passive_geometry = Vec::new();
+                    let mut blocked = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780.0, 1000.0))),
+                        events, ..Default::default()
+                    }, |ui| {
+                        let now = MenuPresentation {
+                            frame: ui.ctx().cumulative_frame_nr(),
+                            scope: MainMenuScope { playing_revision: revision, ..scope },
+                            viewport: ui.ctx().viewport_id(),
+                            running: game.map(|g| (g.app_id, g.in_game, g.can_resume, g.closing)),
+                            shortcut: None, right_pane: game.is_some(), in_game_drawer: true,
+                        };
+                        blocked = selection.retire_stage_pointer(ui, retire);
+                        let model = MainMenuModel {
+                            active_route: MainMenuRoute::Home,
+                            running_game: None,
+                            settings_update_pending: false,
+                        };
+                        let mut rows = game.map(build_running_game_rows)
+                            .unwrap_or_else(|| build_idle_menu_rows(&model).to_vec());
+                        if let Some(row) = rows.iter_mut().find(|row| row.target == details) {
+                            row.label.clone_from(&label);
+                        }
+                        let mut lane = selection.observe(now, !passive, true);
+                        let mut top = 20.0;
+                        for row in &rows {
+                            let base = 48.0 * s;
+                            let h = if game.is_some() {
+                                running_control_row_height(ui.painter(), width, s, &row.label, base, 720.0)
+                            } else { base };
+                            let rect = Rect::from_min_size(pos2(16.0, top), vec2(width, h));
+                            let (allowed, passive_only) = lane.presented(row, rect, true);
+                            if allowed { selectable.push(row.target); }
+                            if passive_only { passive_geometry.push(row.target); }
+                            if row.target == details {
+                                let p = ui.painter().with_clip_rect(rect);
+                                let mut icon = None;
+                                paint_main_menu_row_face(&p, rect, MenuPane::RunningControls, s,
+                                    &row.label, "", row.icon, row.danger, false,
+                                    MenuTitle::Ordinary, true, 1.0, false, 1.1,
+                                    |r| { icon = Some(r); true });
+                                paints.push((rect, icon.expect("painted icon column")));
+                            }
+                            top = rect.bottom();
+                        }
+                        selection.publish(now, true, passive);
+                    });
+                    textures.finish(&mut out);
+                    if game.is_some() {
+                        let (rect, icon) = paints[0];
+                        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(t) if t.galley.job.text == label => Some((t, shape.clip_rect)),
+                            _ => None,
+                        }).expect("real running row galley");
+                        let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                        assert!(text.galley.rows.len() >= 2);
+                        assert!(rect.contains_rect(icon) && rect.contains_rect(clip));
+                        assert!(icon.right() < clip.left() && clip.expand(0.05).contains_rect(ink));
+                    } else {
+                        assert!(paints.is_empty(), "idle must not paint the retired game control");
+                    }
+                    (selectable, passive_geometry, blocked)
+                };
+
+                assert!(frame(Some(&game), view_scale, 41, vec![], false, false).0.is_empty());
+                let stable = frame(Some(&game), view_scale, 41, vec![], false, false).0;
+                assert!(stable.contains(&resume) && stable.contains(&exit));
+                let held = frame(Some(&game), view_scale, 41, vec![button(true)], false, false);
+                assert!(!held.2, "new contact remains with the running pane");
+                game.can_resume = false;
+                game.closing = true;
+                let closing = frame(Some(&game), view_scale * text_scale, 41, vec![], true, false);
+                assert!(closing.0.is_empty() && closing.2, "reflow cannot spend old A or contact");
+                let idle = frame(None, view_scale * text_scale, 42, vec![button(false)], true, true);
+                assert!(idle.0.is_empty() && idle.2, "old contact release cannot enter new root");
+                let first = frame(None, view_scale * text_scale, 42, vec![], false, false);
+                assert!(first.0.is_empty() && first.1.contains(&home) && !first.2,
+                    "retired release publishes only geometry");
+                let next = frame(None, view_scale * text_scale, 42, vec![], false, false);
+                assert!(next.0.contains(&home) && !next.0.contains(&resume) && !next.0.contains(&exit),
+                    "fresh input may select only the now-stable root");
+            }
+        }
+    }
+
+    #[test]
     fn w52_game_exit_keeps_the_clipped_aperture_and_requires_new_bottom_input() {
         use egui::{Event, Modifiers, PointerButton};
 

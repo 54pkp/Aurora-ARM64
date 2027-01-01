@@ -1935,4 +1935,67 @@ mod tests {
             Err(PaddleConfigError::Serialization(_))
         ));
     }
+
+    #[test]
+    fn same_model_bluetooth_cancel_reconnect_then_confirms_only_the_selected_instance() {
+        let first = dev(20, 0x045e, 0x02fd, Some("sdl-20-1#hw=alpha"), "Twin",
+            TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let second = dev(30, 0x045e, 0x02fd, Some("sdl-30-1#hw=beta"), "Twin",
+            TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let mut m = ControllerSlotManager::default();
+        m.reconcile(&[first.clone(), second.clone()]);
+        assert_eq!(m.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(), [20, 30]);
+        assert!(m.confirm_reorder(m.capture_reorder(1, 0).unwrap()));
+        let saved = m.preferred_order().to_vec();
+        assert_eq!(saved, [second.physical_key.clone(), first.physical_key.clone()]);
+
+        let canceled = m.capture_reorder(1, 0).unwrap();
+        m.invalidate_reorder_confirmations();
+        assert!(!m.confirm_reorder(canceled));
+        assert_eq!(m.preferred_order(), saved);
+        let old_source = m.capture_reorder(1, 0).unwrap();
+        let old_destination = m.capture_reorder(0, 1).unwrap();
+        let mut frame = LauncherPadFrame { connected: 2, pads: vec![pad(30, 0), pad(20, 0)] };
+        assert!(m.filter_frame(&mut frame).is_empty());
+        frame.pads = vec![pad(30, 0), pad(20, 0x1000)];
+        assert!(m.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(30, 0), pad(20, 0x1000)]);
+        frame.pads.retain(|sample| sample.id != 20);
+        assert_eq!(m.filter_frame(&mut frame), [neutral_sample(20)]);
+        let absent = m.reconcile(std::slice::from_ref(&second));
+        assert_eq!(absent.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [30]);
+        assert!(absent.disconnect_releases.is_empty());
+        assert!(m.capture_reorder(0, 1).is_none());
+        assert_eq!(m.preferred_order(), saved);
+
+        let returned = dev(21, 0x045e, 0x02fd, Some("sdl-21-2#hw=alpha"), "Twin",
+            TransportKind::Bluetooth, InputSourceKind::Sdl3);
+        let duplicate = dev(121, 0x045e, 0x02fd, Some("linux-event-121#hw=alpha"), "Twin",
+            TransportKind::Bluetooth, InputSourceKind::Evdev);
+        assert_eq!(returned.physical_key, first.physical_key);
+        let restored = m.reconcile(&[duplicate.clone(), returned.clone(), second.clone()]);
+        assert_eq!(restored.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(), [30, 21]);
+        assert_eq!(restored.suppressed_stream_ids, [121]);
+        assert!(!m.confirm_reorder(old_source));
+        assert!(!m.confirm_reorder(old_destination));
+        assert_eq!(m.preferred_order(), saved);
+
+        frame.pads = vec![pad(121, 0x2000), pad(21, 0x1000), pad(30, 0)];
+        assert!(m.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(30, 0), pad(21, 0)]);
+        frame.pads = vec![pad(21, 0), pad(30, 0)];
+        assert!(m.filter_frame(&mut frame).is_empty());
+        frame.pads = vec![pad(21, 0x1000), pad(30, 0)];
+        assert!(m.filter_frame(&mut frame).is_empty());
+        assert_eq!(frame.pads, [pad(30, 0), pad(21, 0x1000)]);
+
+        let fresh = m.capture_reorder(1, 0).unwrap();
+        let replay = m.capture_reorder(1, 0).unwrap();
+        assert!(m.confirm_reorder(fresh));
+        assert!(!m.confirm_reorder(replay));
+        let steady = m.reconcile(&[second, duplicate, returned]);
+        assert_eq!(steady.slots.iter().map(|s| (s.slot, s.stream_id)).collect::<Vec<_>>(),
+            [(0, 21), (1, 30)]);
+        assert_eq!(m.preferred_order(), [first.physical_key, saved[0].clone()]);
+    }
 }

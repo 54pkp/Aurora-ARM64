@@ -228,13 +228,14 @@ fn floating_placement_from_tree(
     }
     let node = locate(tree, initial, layer_output, output_rect, false)?;
     let container = GeometryRect::parse(&node["rect"])?;
-    // Sway's window_rect is relative to the container, excluding its decorations.
-    let client = GeometryRect::parse(&node["window_rect"])?;
-    // Sway's "geometry" is natural (requested) size, not the live client
-    // surface. A resized game does not acquire a different input origin.
-    // Current Sway reports window_rect.y=0 when a titlebar is present.
-    let mut client = client;
-    if client.origin[1] == 0 && let Some(title_height) = node["deco_rect"]["height"].as_u64() {
+    // For native Sway clients, the IPC rect already starts below any Sway
+    // titlebars (including stacked ones); window_rect is relative to it.
+    // Use live client size, not the unscaled/requested "geometry".
+    let mut client = GeometryRect::parse(&node["window_rect"])?;
+    if initial.shell == TargetShell::XWayland && client.origin[1] == 0
+        && let Some(title_height) = node["deco_rect"]["height"].as_u64()
+    {
+        // Leave the existing XWayland projection unchanged.
         client.origin[1] = i32::try_from(title_height).ok()?;
     }
     let client_in_layout = GeometryRect {
@@ -1422,6 +1423,68 @@ mod tests {
     }
 
     #[test]
+    fn m44r_native_floating_uses_decoration_adjusted_client_rect_on_entered_output() {
+        let dock = json!({"x":-1440,"y":80,"width":1440,"height":960});
+        let internal = json!({"x":0,"y":0,"width":1280,"height":800});
+        let outputs = json!([
+            {"name":"internal","active":true,"scale":1.0,"rect":internal},
+            {"name":"dock","active":true,"scale":1.5,"rect":dock},
+        ]);
+        // Sway's IPC rect already skips both stacked titlebars, while
+        // deco_rect describes one titlebar and window_rect starts at client Y=0.
+        let window = json!({
+            "type":"con","id":17,"pid":123,"app_id":"steam_app_7","shell":"xdg_shell",
+            "focused":true,"visible":true,"fullscreen_mode":0,
+            "rect":{"x":-1440,"y":132,"width":1440,"height":908},
+            "deco_rect":{"x":0,"y":26,"width":1440,"height":26},
+            "window_rect":{"x":4,"y":0,"width":1432,"height":908},
+            "geometry":{"x":0,"y":0,"width":1920,"height":1080}
+        });
+        let scene = |window| json!({"type":"root","nodes":[
+            {"type":"output","name":"internal","active":true,"rect":internal,"nodes":[]},
+            {"type":"output","name":"dock","active":true,"rect":dock,"current_workspace":"game",
+             "nodes":[{"type":"workspace","id":10,"name":"game","visible":true,"nodes":[
+                 {"type":"con","id":11,"layout":"stacked","nodes":[
+                     {"type":"con","id":16,"pid":124,"shell":"xdg_shell","visible":false,"focused":false},
+                     window
+                 ]}
+             ]}]}
+        ]});
+        let tree = scene(window.clone());
+        let target = focused(&tree, false).unwrap();
+        let sample = |tree: &Value, output| {
+            floating_placement_from_tree(target, 123, output, tree, &outputs, &outputs)
+        };
+        let original = FloatingPlacement {
+            output_size_px: [1440, 960], window_origin_px: [4, 52],
+            window_size_px: [1432, 908], max_game_pixel_scale: 2,
+        };
+        assert_eq!(sample(&tree, "dock"), Some(original), "IPC rect already includes titlebars");
+        assert_eq!(sample(&tree, "internal"), None, "wrong entered output");
+
+        // A real client inset is still applied. A changed size must not be
+        // published from a mixed sample; identical successors are usable.
+        let mut resized = window.clone();
+        resized["window_rect"] = json!({"x":4,"y":8,"width":1392,"height":870});
+        let resized_tree = scene(resized.clone());
+        let settled = FloatingPlacement {
+            window_origin_px: [4, 60], window_size_px: [1392, 870], ..original
+        };
+        assert_eq!(sample(&resized_tree, "dock"), Some(settled));
+        assert_eq!(stable_placement(sample(&tree, "dock"), sample(&resized_tree, "dock")), None);
+        assert_eq!(stable_placement(sample(&resized_tree, "dock"), sample(&resized_tree, "dock")), Some(settled));
+        resized["window_rect"]["height"] = json!(901);
+        assert_eq!(sample(&scene(resized), "dock"), None, "client exceeds the verified rect");
+
+        // The existing XWayland interpretation is frozen by this change.
+        let mut xwayland = window;
+        xwayland["shell"] = json!("xwayland");
+        let xtree = scene(xwayland);
+        let xtarget = focused(&xtree, false).unwrap();
+        assert_eq!(floating_placement_from_tree(xtarget, 123, "dock", &xtree, &outputs, &outputs), None);
+    }
+
+    #[test]
     fn floating_geometry_must_survive_the_second_focus_and_size_sample() {
         let a = FloatingPlacement {
             output_size_px: [1920, 1080], window_origin_px: [32, 48],
@@ -1777,6 +1840,39 @@ mod tests {
         revoke_record(&mut slot, 10, None);
         assert!(!bind_focus(&mut slot, 10, 1, 7, Some(window)));
         assert!(!ticket_can_deliver(slot.as_ref(), 10, window));
+    }
+
+
+    #[test]
+    fn m46d_native_reentry_keeps_new_target_while_old_cancel_and_delivery_arrive() {
+        let old = OwnedWindow {
+            view: View { con: 2, pid: 3, shell: TargetShell::Wayland, xid: None },
+            started: 5, native_workspace: Some(10),
+        };
+        let new = OwnedWindow {
+            view: View { con: 11, ..old.view },
+            ..old
+        };
+        let mut slot = Some(ReturnFocus::pending(8, 1));
+        assert!(bind_focus(&mut slot, 8, 1, 7, Some(old)));
+        assert!(ticket_can_deliver(slot.as_ref(), 8, old));
+        slot = Some(ReturnFocus::pending(9, 1));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, old));
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, new));
+        assert!(!bind_focus(&mut slot, 8, 1, 7, Some(old)));
+        assert!(bind_focus(&mut slot, 9, 1, 7, Some(new)));
+
+        let now = std::time::Instant::now();
+        revoke_record(&mut slot, 8, None);
+        revoke_record(&mut slot, 8, Some(now));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(8), now), FocusReturn::LeaveUnchanged));
+        assert!(!ticket_can_deliver(slot.as_ref(), 8, new));
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, old));
+        assert!(ticket_can_deliver(slot.as_ref(), 9, new));
+
+        revoke_record(&mut slot, 9, None);
+        assert!(!ticket_can_deliver(slot.as_ref(), 9, new));
+        assert!(matches!(take_focus_return(&mut slot, Some(1), Some(9), now), FocusReturn::LeaveUnchanged));
     }
 
     #[test]

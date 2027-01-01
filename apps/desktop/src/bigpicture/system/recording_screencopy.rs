@@ -576,7 +576,7 @@ fn wait_probe_child(child: &mut Child, gate: &ProbeGate<'_>, deadline: Instant) 
         }
         if Instant::now() >= deadline {
             super::terminate_and_reap(child);
-            return Ok(false);
+            return Err(TargetProbeFault::tool(io::ErrorKind::TimedOut.into()));
         }
         match child.try_wait() {
             Ok(Some(s)) => {
@@ -585,9 +585,9 @@ fn wait_probe_child(child: &mut Child, gate: &ProbeGate<'_>, deadline: Instant) 
             }
             Ok(None) => thread::sleep(TICK.min(deadline.saturating_duration_since(Instant::now()))),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
+            Err(error) => {
                 super::terminate_and_reap(child);
-                return Ok(false);
+                return Err(TargetProbeFault::tool(error));
             }
         }
     }
@@ -605,11 +605,8 @@ fn probe_report_with_stderr(
     gate.check()?;
     let report = tempfile::tempfile()?;
     let deadline = gate.stage_deadline();
-    let Ok(mut child) = cmd.stdin(Stdio::null()).stderr(stderr)
-        .stdout(report.try_clone()?).spawn() else {
-        gate.check()?;
-        return Ok((None, None));
-    };
+    let mut child = cmd.stdin(Stdio::null()).stderr(stderr)
+        .stdout(report.try_clone()?).spawn().map_err(TargetProbeFault::tool)?;
     let ok = wait_probe_child(&mut child, gate, deadline)?;
     let status = child.try_wait().ok().flatten();
     if !ok {
@@ -651,10 +648,7 @@ fn encode_probe(path: &Path, spec: Spec, plan: VideoPlan, encoder: VideoEncoder,
     let iris = encoder == VideoEncoder::V4l2;
     let cmd = probe_encode_command(path, plan, encoder, output);
     gate.check()?;
-    let Ok(mut children) = EncodeChildren::spawn(cmd, path, iris.then_some((output, false))) else {
-        gate.check()?;
-        return Ok(false);
-    };
+    let mut children = EncodeChildren::spawn(cmd, path, iris.then_some((output, false))).map_err(TargetProbeFault::tool)?;
     let sent = (|| -> Result<()> {
         let mut input = children.video.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let fd = input.as_raw_fd();
@@ -686,12 +680,18 @@ fn encode_probe(path: &Path, spec: Spec, plan: VideoPlan, encoder: VideoEncoder,
         }
         Ok(())
     })();
-    if sent.is_err() {
+    if let Err(error) = sent {
         children.abort();
         gate.check()?;
-        return Ok(false);
+        // Early codec exit can close its input. An unrelated I/O/tool failure
+        // can still fall back, but is not proof that this geometry was rejected.
+        return if error.kind() == io::ErrorKind::BrokenPipe { Ok(false) }
+            else { Err(TargetProbeFault::tool(error)) };
     }
     let finished = children.finish(deadline, || gate.check());
+    let finished = if matches!(finished, Ok(false)) && Instant::now() >= deadline {
+        Err(io::ErrorKind::TimedOut.into())
+    } else { finished };
     finish_probe_attempt(gate, finished)
 }
 
@@ -699,7 +699,10 @@ fn encode_probe(path: &Path, spec: Spec, plan: VideoPlan, encoder: VideoEncoder,
 // preclude trying a software candidate. A lost grant or shared deadline does.
 fn finish_probe_attempt(gate: &ProbeGate<'_>, settled: Result<bool>) -> Result<bool> {
     gate.check()?;
-    Ok(settled.unwrap_or(false))
+    match settled {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+        other => other.map_err(TargetProbeFault::tool),
+    }
 }
 
 fn probe_pts_match(pts: &[i64]) -> bool {
@@ -782,25 +785,71 @@ fn verify_probe_decoding(encoder: VideoEncoder, gate: &ProbeGate<'_>,
     // invalidate a hardware encode if an independently selected software
     // decoder proves those same bytes.
     gate.check()?;
-    if encoder == VideoEncoder::V4l2 && verify(ProbeDecoder::V4l2)? {
+    let mut tool_failure = None;
+    if encoder == VideoEncoder::V4l2 {
+        let outcome = verify(ProbeDecoder::V4l2);
         gate.check()?;
-        return Ok(Some(VerifiedCodec { encode: encoder, hardware_decode: true }));
+        match outcome {
+            Ok(true) => return Ok(Some(VerifiedCodec { encode: encoder, hardware_decode: true })),
+            Ok(false) => {}
+            Err(error) if matches!(TargetProbeFault::of(&error), Some(TargetProbeFault::Tool)) =>
+                tool_failure = Some(error),
+            Err(error) => return Err(error),
+        }
     }
     gate.check()?;
     let verified = verify(ProbeDecoder::Software)?;
     gate.check()?;
+    if !verified && let Some(error) = tool_failure { return Err(error); }
     Ok(verified.then_some(VerifiedCodec { encode: encoder, hardware_decode: false }))
 }
 
 fn select_probe_codec(available: impl IntoIterator<Item = VideoEncoder>, gate: &ProbeGate<'_>,
     mut attempt: impl FnMut(VideoEncoder) -> Result<Option<VerifiedCodec>>) -> Result<VerifiedCodec> {
+    let mut tool_failure = None;
     for codec in available {
         gate.check()?;
-        let verified = attempt(codec)?;
+        let outcome = attempt(codec);
         gate.check()?;
-        if let Some(verified) = verified { return Ok(verified); }
+        match outcome {
+            Ok(Some(codec)) => return Ok(codec),
+            Ok(None) => {}
+            Err(error) if matches!(TargetProbeFault::of(&error), Some(TargetProbeFault::Tool)) =>
+                tool_failure = Some(error),
+            Err(error) => return Err(error),
+        }
     }
-    Err(io::Error::other("no encoder/decoder roundtrip at approved game geometry"))
+    // Includes an empty iterator: a retired source is not a codec verdict.
+    gate.check()?;
+    Err(tool_failure.unwrap_or_else(|| io::Error::other(TargetProbeFault::Exhausted)))
+}
+
+// The recording destination, not a global tempfile or an error's text, owns
+// a storage receipt. A tool that could not be run is not a tested codec.
+#[derive(Debug)]
+enum TargetProbeFault { Exhausted, Directory(&'static str), Tool }
+impl TargetProbeFault {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Exhausted => "Recording encoder unavailable",
+            Self::Directory(reason) => reason,
+            Self::Tool => "Approved game recording backend is unavailable",
+        }
+    }
+    fn of(error: &io::Error) -> Option<&Self> { error.get_ref()?.downcast_ref() }
+    fn tool(error: io::Error) -> io::Error { io::Error::new(error.kind(), Self::Tool) }
+}
+impl std::fmt::Display for TargetProbeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.reason()) }
+}
+impl std::error::Error for TargetProbeFault {}
+
+fn probe_directory<T>(create: impl FnOnce() -> Result<T>) -> Result<T> {
+    create().map_err(|error| match super::recording_volume_error(&error)
+        .filter(|why| super::recording_volume_exhausted(why)) {
+        Some(reason) => io::Error::new(error.kind(), TargetProbeFault::Directory(reason)),
+        None => error,
+    })
 }
 
 fn target_roundtrip(path: &Path, spec: Spec, plan: VideoPlan, dir: &Path,
@@ -821,7 +870,7 @@ fn target_roundtrip(path: &Path, spec: Spec, plan: VideoPlan, dir: &Path,
     spec.size()?;
     let (width, height) = plan.output_size(spec);
     select_probe_codec(VideoEncoder::capture_candidates(&listing, allow_hardware_encoding), &gate, |encoder| {
-        let temp = tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
+        let temp = probe_directory(|| tempfile::Builder::new().prefix(".codec-").tempdir_in(dir))?;
         let output = temp.path().join("roundtrip.mkv");
         if !encode_probe(path, spec, plan, encoder, &output, grant, &gate)? {
             return Ok(None);
@@ -2340,13 +2389,15 @@ fn retire_surface_fault<T>(result: Result<T>, ledger: Option<&ReplayLedger>, rea
 // ledger before a generic teardown can race it. An explicit revoke is not
 // a new fault, and a manual source has no ring issue to publish.
 fn ring_stage<T>(result: Result<T>, target: &Target, grant: &CaptureGrant,
-    stop: &AtomicBool, wake: WakeFence, reason: &'static str) -> Result<T>
+    stop: &AtomicBool, current_wake: impl FnOnce() -> Result<()>, reason: &'static str) -> Result<T>
 {
-    if result.is_err() && !stop.load(Ordering::Acquire) && grant.valid()
+    if let Err(error) = &result && !stop.load(Ordering::Acquire) && grant.valid()
         && let Some(ledger) = target.replay()
     {
-        ledger.fail(if wake.ensure_current().is_err() {
+        ledger.fail(if current_wake().is_err() {
             "Replay source crossed suspend or wake generation"
+        } else if let Some(probe) = TargetProbeFault::of(error) {
+            probe.reason()
         } else { reason });
     }
     result
@@ -2370,7 +2421,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
     let frames = ring_stage(claim_live_source(grant, &stop, || wake.ensure_current(), open_game_frames),
-        &target, grant, &stop, wake,
+        &target, grant, &stop, || wake.ensure_current(),
         "Recording source unavailable")?;
     let game = GameStream(Arc::new(Mutex::new(frames)));
     let startup=Instant::now()+STARTUP;
@@ -2400,7 +2451,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             if let Some(reason)=audio.as_ref().and_then(PcmFeed::failure_reason) {
-                return ring_stage(Err(pcm_live_error(ledger.is_none(), reason)), &target, grant, &stop, wake, reason);
+                return ring_stage(Err(pcm_live_error(ledger.is_none(), reason)), &target, grant, &stop, || wake.ensure_current(), reason);
             }
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
@@ -2412,12 +2463,12 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // A stream of rejected/stale descriptors is not progress. Both
             // absolute deadlines apply even if next_frame never returns None.
             if frame_wait_expired(Instant::now(),ready.load(Ordering::Acquire),startup,last_frame){
-                return ring_stage(Err(io::ErrorKind::TimedOut.into()), &target, grant, &stop, wake,
+                return ring_stage(Err(io::ErrorKind::TimedOut.into()), &target, grant, &stop, || wake.ensure_current(),
                     if ready.load(Ordering::Acquire) { "Replay has no live frame timeline yet" }
                     else { "No first approved recording frame" });
             }
             if grant.budget()==0 {
-                return ring_stage(Err(io::Error::other("recording quota exhausted")), &target, grant, &stop, wake,
+                return ring_stage(Err(io::Error::other("recording quota exhausted")), &target, grant, &stop, || wake.ensure_current(),
                     "Recording storage limit reached");
             }
             if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
@@ -2460,7 +2511,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 let plan = VideoPlan::new(video, spec)?;
                 let verified = ring_stage(target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake,video.allow_hardware_encoding),
-                    &target, grant, &stop, wake, "Approved game recording backend is unavailable")?;
+                    &target, grant, &stop, || wake.ensure_current(), "Approved game recording backend is unavailable")?;
                 codec = Some((verified, plan));
                 continue;
             }
@@ -2469,18 +2520,18 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 input_current(&game,grant,&stop,frame.pts_ns)?;
                 let receipt=if let Some(intent)=grant.audio_intent.as_ref(){
                     let intent=ring_stage(intent.lock().map_err(|_|cancelled()).and_then(|mut slot|slot.take().ok_or_else(cancelled)),
-                        &target, grant, &stop, wake, "Game audio authorization unavailable")?;
+                        &target, grant, &stop, || wake.ensure_current(), "Game audio authorization unavailable")?;
                     let mut game=game.0.lock().map_err(|_|cancelled())?;
-                    Some(ring_stage(game.confirm_game_audio(intent,&frame), &target, grant, &stop, wake,
+                    Some(ring_stage(game.confirm_game_audio(intent,&frame), &target, grant, &stop, || wake.ensure_current(),
                         "Game audio authorization unavailable")?)
                 }else{grant.audio.clone()};
                 let audio_src=ring_stage(receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose(),
-                    &target, grant, &stop, wake, "Game audio authorization unavailable")?;
+                    &target, grant, &stop, || wake.ensure_current(), "Game audio authorization unavailable")?;
                 let (checked, plan)=codec.as_ref().ok_or_else(cancelled)?;
                 wake.ensure_current()?;
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 let (enc,pcm)=ring_stage(Encoder::start(path,spec,checked.encode,*plan,&target,audio_src.is_some()),
-                    &target, grant, &stop, wake, "Approved game recording backend is unavailable")?;
+                    &target, grant, &stop, || wake.ensure_current(), "Approved game recording backend is unavailable")?;
                 // Register the child for the common finalize/reap path before
                 // rechecking permission, and never feed a stale first packet.
                 encoder=Some(enc);
@@ -2489,12 +2540,12 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 if let Some(source)=audio_src {
                     if let Some(ledger)=target.replay(){
                         ring_stage(ledger.bind_capture_audio(ReplayAudioReadback{clock:clock.clone(),source:source.playback_loss_readback()})
-                            .map_err(io::Error::other),&target,grant,&stop,wake,"Game audio recording failed")?;
+                            .map_err(io::Error::other),&target,grant,&stop,|| wake.ensure_current(),"Game audio recording failed")?;
                     }
                     let fd=ring_stage(pcm.ok_or_else(||io::Error::other("PCM transport unavailable")),
-                        &target, grant, &stop, wake, "Game audio recording failed")?;
+                        &target, grant, &stop, || wake.ensure_current(), "Game audio recording failed")?;
                     audio=Some(ring_stage(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone(),wake),
-                        &target, grant, &stop, wake, "Game audio recording failed")?);
+                        &target, grant, &stop, || wake.ensure_current(), "Game audio recording failed")?);
                 }
             }
             match input_current(&game,grant,&stop,frame.pts_ns){
@@ -3759,6 +3810,57 @@ mod tests{
     }
 
     #[test]
+    fn w53_m46f_odd_stride_with_exact_bytes_retires_layout_until_new_admission() -> Result<()> {
+        // A near-boundary non-pixel-aligned stride has a whole descriptor's
+        // worth of bytes. Buffer length alone must not legitimize it.
+        let origin = 9_000_000_000;
+        let tight = Spec { format: XR24, width: 3, height: 2, stride: 12 };
+        let padded = Spec { stride: 16, ..tight };
+        for stride in [11, 13, 15] {
+            let odd = Spec { stride, ..tight };
+            let raw = vec![0xee; stride as usize * odd.height as usize];
+            assert!(odd.payload(&raw).is_err());
+            let mut order = FrameOrder::default();
+            let mut scratch = FrameScratch::default();
+            let size = order.admitted_size(None, tight, (7, 1, 1, origin))?;
+            scratch.read_current(size, 0, origin, || Ok(()), |dst| {
+                dst.fill(1); Ok(())
+            }).unwrap();
+            let size = order.admitted_size(Some(tight), padded, (7, 2, 2, origin + 20_000_000))?;
+            scratch.read_current(size, origin, origin + 20_000_000, || Ok(()), |dst| {
+                dst.fill(0xee);
+                dst[..12].fill(2);
+                dst[16..28].fill(3);
+                Ok(())
+            }).unwrap();
+            assert_eq!(padded.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(),
+                [vec![2; 12], vec![3; 12]].concat());
+            let layout = order.admitted_size(Some(tight), odd, (7, 3, 3, origin + 40_000_000));
+            // This is the record loop's real malformed-layout retirement.
+            if layout.is_err() { scratch.retire(); }
+            assert!(layout.is_err());
+            assert!(scratch.pixels().is_empty());
+            assert_eq!(scratch.0.capacity(), 0);
+            assert!(order.admitted_size(Some(tight), padded, (7, 4, 4, origin + 60_000_000)).is_err());
+
+            // A separate admission can record rotated geometry; even if its
+            // clock is newly initialized, retired scratch must not reappear.
+            let portrait = Spec { width: 2, height: 3, stride: 8, ..tight };
+            let mut replacement = FrameOrder::default();
+            let size = replacement.admitted_size(None, portrait, (8, 1, 1, origin))?;
+            scratch.read_current(size, 0, origin, || Ok(()), |dst| {
+                assert!(dst.iter().all(|&b| b == 0));
+                dst.fill(4);
+                Ok(())
+            }).unwrap();
+            assert_eq!(portrait.payload(scratch.pixels())?.flatten().copied().collect::<Vec<_>>(), vec![4; 24]);
+            assert!(replacement.admitted_size(Some(portrait), portrait, (8, 2, 2, origin - 1)).is_err());
+            assert!(replacement.admitted_size(Some(portrait), portrait, (8, 3, 3, origin + 20_000_000)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
         let mut order=FrameOrder::default();
         assert!(!order.accept(0,1,1,1));
@@ -3982,6 +4084,170 @@ mod tests{
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m44p_probe_latches_only_witnessed_codec_or_destination_faults() {
+        use super::super::{RecordingScope, RECORDING_VOLUME_FULL, RECORDING_FILESYSTEM_QUOTA};
+        let owner = RecordingScope { account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into() };
+        let stop = AtomicBool::new(false);
+        let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + TIMEOUT };
+        let fallback = "Approved game recording backend is unavailable";
+        let codec = "Recording encoder unavailable";
+        let latch = |outcome: Result<VerifiedCodec>, expected| {
+            let grant = CaptureGrant::new(owner.clone(), Instant::now());
+            let ledger = Arc::new(ReplayLedger::new(PathBuf::new(), "synthetic_".into()));
+            let target = Target::Ring(PathBuf::new(), ledger.clone());
+            assert!(ring_stage(outcome, &target, &grant, &stop, || Ok(()), fallback).is_err());
+            assert_eq!(ledger.failure_reason(), Some(expected));
+            ledger.fail("No first approved recording frame");
+            assert_eq!(ledger.failure_reason(), Some(expected)); // worker teardown cannot replace it
+        };
+        latch(select_probe_codec([], &gate, |_| panic!("empty inventory")), codec);
+        let mut attempts = Vec::new();
+        latch(select_probe_codec([VideoEncoder::V4l2, VideoEncoder::X264], &gate, |encoder| {
+            attempts.push(encoder);
+            verify_probe_decoding(encoder, &gate, |_| Ok(false))
+        }), codec);
+        assert_eq!(attempts, [VideoEncoder::V4l2, VideoEncoder::X264]);
+        // No filesystem allocation: inject the creation operation's actual error type.
+        let mut errors = vec![(io::ErrorKind::StorageFull.into(), RECORDING_VOLUME_FULL),
+            (io::ErrorKind::QuotaExceeded.into(), RECORDING_FILESYSTEM_QUOTA)];
+        #[cfg(target_os = "linux")]
+        errors.extend([(io::Error::from_raw_os_error(libc::ENOSPC), RECORDING_VOLUME_FULL),
+            (io::Error::from_raw_os_error(libc::EDQUOT), RECORDING_FILESYSTEM_QUOTA)]);
+        for (error, reason) in errors {
+            let mut error = Some(error);
+            latch(select_probe_codec([VideoEncoder::X264, VideoEncoder::Mpeg4], &gate, |_| {
+                probe_directory(|| Err(error.take().expect("destination failure must stop fallback")))
+            }), reason);
+        }
+        for error in [io::Error::other("ENOSPC at private path"), io::ErrorKind::StorageFull.into(),
+            io::ErrorKind::NotFound.into()] {
+            let mut error = Some(error);
+            latch(select_probe_codec([VideoEncoder::X264], &gate, |_| Err(error.take().unwrap())), fallback);
+        }
+        latch(select_probe_codec([VideoEncoder::X264], &gate, |_| {
+            finish_probe_attempt(&gate, Err(io::ErrorKind::StorageFull.into()))
+                .map(|_| None)
+        }), fallback); // unknown tool/report volume is not the recording destination
+        let decoded = verify_probe_decoding(VideoEncoder::V4l2, &gate, |decoder| match decoder {
+            ProbeDecoder::V4l2 => Err(TargetProbeFault::tool(io::ErrorKind::NotFound.into())),
+            ProbeDecoder::Software => Ok(true),
+        }).unwrap().unwrap();
+        assert_eq!(decoded, VerifiedCodec { encode: VideoEncoder::V4l2, hardware_decode: false });
+        // Unknown tool evidence survives later negative candidates, but never vetoes a real fallback.
+        for valid_fallback in [false, true] {
+            let outcome = select_probe_codec([VideoEncoder::V4l2, VideoEncoder::X264], &gate, |encoder| {
+                if encoder == VideoEncoder::V4l2 { return Err(TargetProbeFault::tool(io::ErrorKind::NotFound.into())); }
+                Ok(valid_fallback.then_some(VerifiedCodec { encode: encoder, hardware_decode: false }))
+            });
+            if valid_fallback {
+                let grant = CaptureGrant::new(owner.clone(), Instant::now());
+                let ledger = Arc::new(ReplayLedger::new(PathBuf::new(), "synthetic_".into()));
+                let target = Target::Ring(PathBuf::new(), ledger.clone());
+                assert_eq!(ring_stage(outcome, &target, &grant, &stop, || Ok(()), fallback).unwrap().encode,
+                    VideoEncoder::X264);
+                assert_eq!(ledger.failure_reason(), None);
+            } else { latch(outcome, fallback); }
+        }
+    }
+
+    #[test]
+    fn m44p_probe_retirement_wins_before_or_during_candidate() {
+        use super::super::RecordingScope;
+        let owner = RecordingScope { account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into() };
+        for event in ["cancel", "wake", "revoke"] {
+            let grant = CaptureGrant::new(owner.clone(), Instant::now());
+            let stop = AtomicBool::new(false);
+            let wake = std::cell::Cell::new(true);
+            let allowed = || grant.valid() && wake.get();
+            let gate = ProbeGate { stop: &stop, allowed: &allowed, until: Instant::now() + TIMEOUT };
+            let outcome = select_probe_codec([VideoEncoder::V4l2, VideoEncoder::X264], &gate, |_| {
+                match event {
+                    "cancel" => stop.store(true, Ordering::Release),
+                    "wake" => wake.set(false),
+                    _ => grant.revoke(),
+                }
+                probe_directory(|| Err(io::ErrorKind::StorageFull.into()))
+            });
+            assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            let empty = select_probe_codec([], &gate, |_| panic!("no admission"));
+            assert_eq!(empty.as_ref().unwrap_err().kind(), io::ErrorKind::Interrupted);
+            let ledger = Arc::new(ReplayLedger::new(PathBuf::new(), "synthetic_".into()));
+            let target = Target::Ring(PathBuf::new(), ledger.clone());
+            assert!(ring_stage(empty, &target, &grant, &stop, || {
+                if wake.get() { Ok(()) } else { Err(io::ErrorKind::PermissionDenied.into()) }
+            }, "Approved game recording backend is unavailable").is_err());
+            assert_eq!(ledger.failure_reason(), (event == "wake")
+                .then_some("Replay source crossed suspend or wake generation"));
+        }
+    }
+
+    #[test]
+    fn m44p_probe_capability_requires_new_authorization_and_witnessed_frame() {
+        use super::super::{BackendCaps, Capture as ManagedCapture, RecordingConfig, RecordingManager,
+            RecordingMode, RecordingReadbackPhase as Phase, RecordingScope, RingCapture};
+        for (case, reason) in [
+            ("empty", "Recording encoder unavailable"), ("geometry", "Recording encoder unavailable"),
+            ("space", super::super::RECORDING_VOLUME_FULL), ("quota", super::super::RECORDING_FILESYSTEM_QUOTA),
+            ("tool", "Approved game recording backend is unavailable"),
+        ] {
+            let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into() };
+            let mut manager = RecordingManager::in_memory_for_test(RecordingConfig {
+                mode: RecordingMode::Background, ..Default::default()
+            }, BackendCaps::default());
+            manager.observe_running_scope(Some(scope.clone()));
+            let dir = Arc::new(tempfile::tempdir().unwrap()); // empty isolated fixture; never launch a tool
+            let video = manager.config.video();
+            let new_ring = || {
+                let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "synthetic_".into()));
+                (RingCapture { limits: Arc::new(Mutex::new((20, 1024))), stop_flag: Arc::new(AtomicBool::new(false)),
+                    video, expected_audio: false, started_unix_secs: 7, worker: None, directory: dir.clone(),
+                    children: Arc::new(Mutex::new(vec![ManagedCapture::FrozenFixture])), ledger: ledger.clone() }, ledger)
+            };
+            let stop = AtomicBool::new(false);
+            let old = manager.authorize_scope(&scope).unwrap();
+            let (ring, failed) = new_ring();
+            old.bind_replay_source(&failed).unwrap();
+            manager.ring = Some(ring);
+            manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+            let allowed = || old.valid();
+            let gate = ProbeGate { stop: &stop, allowed: &allowed, until: Instant::now() + TIMEOUT };
+            let target = Target::Ring(PathBuf::new(), failed.clone());
+            let error = match case {
+                "empty" => select_probe_codec([], &gate, |_| panic!("no codec to run")),
+                "geometry" => select_probe_codec([VideoEncoder::X264, VideoEncoder::Mpeg4], &gate,
+                    |encoder| verify_probe_decoding(encoder, &gate, |_| Ok(false))),
+                "space" | "quota" => select_probe_codec([VideoEncoder::X264], &gate, |_| probe_directory(||
+                    Err(if case == "space" { io::ErrorKind::StorageFull } else { io::ErrorKind::QuotaExceeded }.into()))),
+                _ => select_probe_codec([VideoEncoder::X264], &gate, |_| Err(io::Error::other("ENOSPC at private path"))),
+            };
+            assert!(ring_stage(error, &target, &old, &stop, || Ok(()), "Approved game recording backend is unavailable").is_err());
+            failed.fail("No first approved recording frame");
+            let failed_phase = Phase::Failed { reason };
+            let read = |mgr: &RecordingManager| mgr.scope_capability_readback(&scope).unwrap();
+            assert_eq!(read(&manager).phase, failed_phase);
+            assert_eq!(read(&manager).sealed_replay_ms, Some(0));
+            assert!(failed.note_source_frame(Instant::now(), 1_000_000).is_err());
+            assert_eq!(read(&manager).phase, failed_phase); // same grant cannot revive its failed ring
+            manager.revoke_capture();
+            drop(manager.ring.take());
+            assert!(!old.valid());
+            assert_eq!(read(&manager).phase, Phase::Idle);
+            let new = manager.authorize_scope(&scope).unwrap();
+            let (ring, fresh) = new_ring();
+            new.bind_replay_source(&fresh).unwrap();
+            manager.ring = Some(ring);
+            assert_eq!(read(&manager).phase, Phase::Starting);
+            assert!(old.submit_if_current(|| fresh.note_source_frame(Instant::now(), 2_000_000)
+                .map_err(io::Error::other)).is_err());
+            assert_eq!(read(&manager).phase, Phase::Starting);
+            new.submit_if_current(|| fresh.note_source_frame(Instant::now(), 3_000_000)
+                .map_err(io::Error::other)).unwrap();
+            assert_eq!(read(&manager).phase, Phase::Healthy { started_unix_secs: 7 });
+            assert_eq!(read(&manager).sealed_replay_ms, Some(0)); // no closed/savable segment
         }
     }
 

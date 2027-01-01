@@ -265,25 +265,52 @@ impl ReviewChange {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) struct NativeMembersPage {
+    pub index: usize,
     pub before: String,
     pub after: String,
     pub pages: usize,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativePageDirection {
+    Previous,
+    Next,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeMembersPage {
+    pub(super) fn step(&self, direction: NativePageDirection) -> Option<usize> {
+        use NativePageDirection::{Next, Previous};
+        match direction {
+            Previous => self.index.checked_sub(1),
+            Next if self.index + 1 < self.pages => Some(self.index + 1),
+            Next => None,
+        }
+    }
+
+    pub(super) fn focus_arrow(&self, preferred: NativePageDirection) -> Option<NativePageDirection> {
+        use NativePageDirection::{Next, Previous};
+        let alternate = match preferred { Next => Previous, Previous => Next };
+        [preferred, alternate].into_iter().find(|&arrow| self.step(arrow).is_some())
+    }
+}
+
 /// Native-only bounded display pages; all reviewed members are available,
 /// including removed and added IDs. Nothing here grants or projects a mutation.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn native_members_page(
     before: Option<&BTreeSet<u32>>, after: Option<&BTreeSet<u32>>, page: usize,
 ) -> NativeMembersPage {
     const PAGE: usize = 12;
     let pages = before.map_or(0, BTreeSet::len).max(after.map_or(0, BTreeSet::len)).div_ceil(PAGE).max(1);
+    let index = page.min(pages - 1);
     let show = |ids: Option<&BTreeSet<u32>>| ids.into_iter().flatten()
-        .skip(page.min(pages - 1) * PAGE).take(PAGE)
+        .skip(index * PAGE).take(PAGE)
         .map(u32::to_string).collect::<Vec<_>>().join(", ");
-    NativeMembersPage { before: show(before), after: show(after), pages }
+    NativeMembersPage { index, before: show(before), after: show(after), pages }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,9 +393,19 @@ pub(super) struct ReviewInput {
     replaced_on: Option<u64>,
     painted: Option<u64>,
     drain_contact: bool,
+    // Some(None) is an explicit fallback to Refresh, not an absent request.
+    return_focus: Option<Option<String>>,
 }
 
 impl ReviewInput {
+    pub(super) fn queue_return_focus(&mut self, candidate: Option<&PreviewCandidate>) {
+        self.return_focus = Some(candidate.map(|row| row.id.clone()));
+    }
+
+    pub(super) fn take_return_focus(&mut self) -> Option<Option<String>> {
+        self.return_focus.take()
+    }
+
     pub(super) fn generation(&self) -> u64 { self.generation }
 
     pub(super) fn replace(&mut self, frame: u64, down: bool) {
@@ -376,6 +413,7 @@ impl ReviewInput {
         self.replaced_on = Some(frame);
         self.painted = None;
         self.drain_contact = down;
+        self.return_focus = None;
     }
 
     pub(super) fn replaced_this_frame(&self, frame: u64) -> bool {
@@ -386,6 +424,7 @@ impl ReviewInput {
         self.painted = None;
         // Keep the generation; reopening this view still replaces it.
         self.drain_contact = true;
+        self.return_focus = None;
     }
 
     pub(super) fn presented(
@@ -624,6 +663,31 @@ impl ManualPreview {
 
     pub(super) fn candidates(&self) -> &[PreviewCandidate] {
         &self.candidates
+    }
+
+    /// Use the displayed, actionable row, not an index or a name alone.
+    pub(super) fn focused_candidate(
+        &self, is_focused: impl Fn(&PreviewCandidate) -> bool,
+    ) -> Option<&PreviewCandidate> {
+        if self.state != PreviewState::Active {
+            return None;
+        }
+        let mut matches = self.filtered_candidates().into_iter().filter(|row| is_focused(row));
+        let row = matches.next()?;
+        (row.duplicate == DuplicateStatus::Unique && matches.next().is_none()).then_some(row)
+    }
+
+    /// Rebind only presentation focus. A refresh never transfers a checkmark
+    /// or treats a same-name candidate with changed members as the old card.
+    pub(super) fn return_candidate(&self, old: &PreviewCandidate) -> Option<&PreviewCandidate> {
+        let row = self.focused_candidate(|row| row.id == old.id)?;
+        (old.duplicate == DuplicateStatus::Unique
+            && row.normalized_name == old.normalized_name
+            && row.name == old.name
+            && row.category == old.category
+            && row.appids == old.appids
+            && row.same_members_as == old.same_members_as)
+            .then_some(row)
     }
 
     pub(super) fn selected_count(&self) -> usize {
@@ -1782,6 +1846,100 @@ mod tests {
     }
 
     #[test]
+    fn m44i_member_pager_uses_one_painted_offset_and_keeps_a_live_endpoint_arrow() {
+        use NativePageDirection::{Next, Previous};
+        let before: BTreeSet<_> = (1..=25).collect();
+        let after: BTreeSet<_> = (101..=113).collect();
+        let first = native_members_page(Some(&before), Some(&after), 0);
+        assert_eq!((first.index, first.pages), (0, 3));
+        assert_eq!(first.step(Previous), None);
+        assert_eq!(first.step(Next), Some(1));
+        assert_eq!(first.focus_arrow(Previous), Some(Next));
+
+        let second = native_members_page(Some(&before), Some(&after), 1);
+        assert_eq!(second.after, "113");
+        assert_eq!(second.step(Previous), Some(0));
+        assert_eq!(second.step(Next), Some(2));
+        assert_eq!(second.focus_arrow(Previous), Some(Previous));
+        assert_eq!(second.focus_arrow(Next), Some(Next));
+
+        let tail = native_members_page(Some(&before), Some(&after), usize::MAX);
+        assert_eq!((tail.index, tail.pages), (2, 3));
+        assert_eq!((&*tail.before, &*tail.after), ("25", ""));
+        assert_eq!(tail.step(Next), None);
+        assert_eq!(tail.step(Previous), Some(1));
+        assert_eq!(tail.focus_arrow(Next), Some(Previous));
+
+        let empty = native_members_page(None, None, usize::MAX);
+        assert_eq!((empty.index, empty.pages), (0, 1));
+        assert!(empty.before.is_empty() && empty.after.is_empty());
+        assert_eq!((empty.step(Previous), empty.step(Next)), (None, None));
+        assert_eq!(empty.focus_arrow(Next), None);
+    }
+
+    #[test]
+    fn m44i_candidate_focus_requires_original_visible_face_and_never_rechecks() {
+        let owner = 718;
+        let visible = BTreeSet::from([11, 22, 33]);
+        let candidate = |name: &str, appids| CandidateInput {
+            name: name.into(),
+            category: Some("Rendering".into()),
+            appids,
+        };
+        let old_input = candidate("Middle collection", vec![22]);
+        let neighbor = candidate("Nearby collection", vec![11]);
+        let earlier = candidate("Earlier collection", vec![33]);
+        let make = |inputs: &[CandidateInput]| {
+            ManualPreview::new(owner, Some(owner), "Tech Collections", &visible, &[], inputs).unwrap()
+        };
+        let mut old_view = make(&[old_input.clone(), neighbor.clone()]);
+        let id = old_view.candidates()[0].id.clone();
+        assert!(old_view.toggle(&id));
+        let old = old_view.focused_candidate(|row| row.id == id).unwrap();
+        assert!(old.selected);
+
+        let mut refreshed = make(&[earlier, old_input.clone(), neighbor.clone()]);
+        let exact = refreshed.return_candidate(old).unwrap();
+        assert_eq!(refreshed.candidates()[1].id, exact.id);
+        assert!(!exact.selected && refreshed.selected_count() == 0);
+
+        let mut input = ReviewInput::default();
+        input.replace(1, false);
+        assert!(!input.presented(2, true, false, false));
+        assert!(input.presented(3, true, true, true));
+        input.queue_return_focus(Some(exact));
+        let generation = input.generation();
+        input.replace(4, true);
+        assert_ne!(input.generation(), generation);
+        assert_eq!(input.take_return_focus(), None);
+        input.queue_return_focus(Some(exact));
+        assert!(!input.presented(4, true, true, false));
+        assert!(!input.presented(5, false, false, true)); // a covered pass is not a witness
+        assert_eq!(input.take_return_focus(), Some(Some(id.clone())));
+        assert_eq!(input.take_return_focus(), None);
+        assert!(!input.presented(6, true, false, true)); // old up is consumed
+        assert!(input.presented(7, true, true, true)); // fresh down
+        assert!(input.presented(8, true, false, true)); // fresh up
+        input.queue_return_focus(None);
+        assert_eq!(input.take_return_focus(), Some(None));
+        input.queue_return_focus(Some(exact));
+        input.retire();
+        assert_eq!(input.take_return_focus(), None);
+
+        let alias = candidate("Middle collection", vec![11]);
+        let replaced = make(&[alias, old_input, neighbor.clone()]);
+        assert_eq!(replaced.candidates()[0].id, old.id);
+        assert!(replaced.return_candidate(old).is_none());
+        assert!(make(&[neighbor]).return_candidate(old).is_none());
+
+        refreshed.set_filter(PreviewFilter { query: "nearby".into(), ..Default::default() });
+        assert!(refreshed.return_candidate(old).is_none());
+        refreshed.set_filter(PreviewFilter::default());
+        refreshed.cancel();
+        assert!(refreshed.return_candidate(old).is_none());
+    }
+
+    #[test]
     fn m42k_preview_source_switch_then_clear_retires_old_focus_and_contact() {
         use super::super::{DrawerRows, TechPanel, icons, qa_id};
         use crate::bigpicture::focus::{Focus, Place};
@@ -1899,6 +2057,44 @@ mod tests {
         let summary = next.summary();
         assert_eq!((summary.selected_candidates, summary.selected_unique_apps), (1, 2));
         assert!(old.is_cancelled() && !old.toggle(&logical_id));
+
+        // A same-view refresh reorders the exact visible card, not its identity.
+        // Rebind only focus; the old held pointer and checkmark do not transfer.
+        let anchor = next.focused_candidate(|row| row.id == logical_id).unwrap().clone();
+        assert!(anchor.selected);
+        let old_pos = ctx.read_response(refreshed_row).unwrap().interact_rect.center();
+        draw(&mut next, &mut input, &mut focus, new_view, false, false,
+            vec![Event::PointerMoved(old_pos), button(old_pos, true)]);
+        let mut reordered = ManualPreview::new(
+            718, Some(718), "Tech Collections", &BTreeSet::from([22, 33, 44]), &[],
+            &[
+                candidate("Earlier card", None, &[44]),
+                candidate("Shared name", Some("Render"), &[22, 33]),
+            ],
+        ).unwrap();
+        assert!(!draw(&mut reordered, &mut input, &mut focus, new_view, true, false, vec![]));
+        input.queue_return_focus(reordered.return_candidate(&anchor));
+        let rebound = TechPanel::candidate_row_id(new_view, input.generation(), &logical_id);
+        assert!(!draw(&mut reordered, &mut input, &mut focus, new_view, false, true,
+            vec![button(old_pos, false)]));
+        assert_ne!(rebound, refreshed_row);
+        assert_eq!(focus.current, Some(rebound));
+        assert!(focus.exists(rebound) && !focus.exists(refreshed_row));
+        assert_eq!(reordered.selected_count(), 0);
+        assert!(draw(&mut reordered, &mut input, &mut focus, new_view, false, true, vec![]));
+        assert_eq!(reordered.selected_count(), 1);
+
+        // Removing that candidate must not transfer focus to the new card at
+        // the old offset, even with a controller confirm in the first repaint.
+        let mut removed = ManualPreview::new(
+            718, Some(718), "Tech Collections", &BTreeSet::from([44]), &[],
+            &[candidate("Different card", None, &[44])],
+        ).unwrap();
+        assert!(!draw(&mut removed, &mut input, &mut focus, new_view, true, false, vec![]));
+        input.queue_return_focus(removed.return_candidate(&anchor));
+        assert!(!draw(&mut removed, &mut input, &mut focus, new_view, false, true, vec![]));
+        assert_eq!(focus.current, Some(refresh));
+        assert_eq!(removed.selected_count(), 0);
     }
 
     #[test]

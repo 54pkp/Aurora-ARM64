@@ -702,6 +702,57 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn m46d_retirement_callbacks_cannot_emit_the_last_frame_or_touch_replacement() {
+        let now = PcmTime::now();
+        let old = Arc::new(Gate::fixture(true, now));
+        let worker = WorkerDone(old.clone());
+        let fresh_start = after(now, TICK);
+        let fresh = Fake { input_device: Some("fixture-mic-next"), ..Fake::default() };
+        let current = Arc::new(Gate::fixture(true, fresh_start));
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let input_retired = retired.clone();
+        assert!(old.attach(OutputRetirement::new(move || {
+            input_retired.lock().unwrap().push("input");
+        }), true));
+        let output_retired = retired.clone();
+        let old_callback = Arc::downgrade(&old);
+        assert!(old.attach(OutputRetirement::new(move || {
+            output_retired.lock().unwrap().push("output");
+            // A backend can deliver its final capture plus a pull during
+            // retirement, before the input handle itself has retired.
+            let gate = old_callback.upgrade().unwrap();
+            gate.capture_at(&[0.98; SAMPLES], fresh_start);
+            let mut last = [1.0; SAMPLES];
+            gate.pull_at(&mut last, fresh_start);
+            assert_eq!(last, [0.0; SAMPLES]);
+            assert_eq!(gate.readback(fresh_start), Readback {
+                phase: Phase::Stopped, level: None, monitoring: false, released: false,
+            });
+        }), false));
+
+        assert!(old.ready());
+        old.capture_at(&[0.25; SAMPLES], now);
+        let mut before = [0.0; SAMPLES];
+        old.pull_at(&mut before, now);
+        assert!(before.iter().all(|&x| (x - 0.25 * MONITOR_GAIN).abs() < 0.0001));
+        old.capture_at(&[0.75; SAMPLES], now); // not yet consumed when the route resets
+        old.stop(Phase::Stopped);
+        assert_eq!(*retired.lock().unwrap(), ["output", "input"]);
+        assert!(!old.released(), "callbacks alone are not worker teardown");
+        drop(worker);
+        assert!(old.released());
+
+        let _pair = open_pair(&fresh, current.clone(), "fixture-mic-next", Some("fixture-out")).unwrap();
+        old.capture_at(&[0.99; SAMPLES], fresh_start);
+        assert_eq!(fresh.play(), [0.0; SAMPLES]);
+        assert!(current.readback(fresh_start).level.is_none());
+        fresh.emit(&[0.4; SAMPLES]);
+        assert!(fresh.play().iter().all(|&x| (x - 0.4 * MONITOR_GAIN).abs() < 0.0001));
+        assert_eq!(fresh.play(), [0.0; SAMPLES]);
+    }
+
     fn after(at: PcmTime, delta: Duration) -> PcmTime {
         PcmTime { monotonic: at.monotonic + delta, wall: at.wall + delta }
     }

@@ -1903,6 +1903,12 @@ mod graph {
         rate: u32,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum SourceFormat {
+        Mono(MonoFormat),
+        StereoRate(u32),
+    }
+
     pub(super) struct CheckedLinks {
         pub(super) serials: [u64; 2],
         all_active: bool,
@@ -1993,13 +1999,40 @@ mod graph {
             }
         }
 
+        fn pinned_node(&self, port: Ports) -> io::Result<&Value> {
+            self.0.iter().find(|e| kind(e, "Node") && id(&e["id"]) == Some(port.node)
+                && serial(&props(e)["object.serial"]) == Some(port.serial))
+                .ok_or_else(|| denied("audio node generation changed"))
+        }
+
+        // The receiver writes a fixed-rate byte stream. A negotiated raw
+        // rate is an endpoint witness, not a replacement sample clock.
+        // Some FL/FR graphs expose ports but no current raw Format. Keep
+        // that contract without consulting EnumFormat, node.rate or latency.
+        fn stereo_rate(&self, port: Ports) -> io::Result<Option<u32>> {
+            let current = &self.pinned_node(port)?["info"]["params"]["Format"];
+            if current.is_null() {
+                return Ok(None);
+            }
+            let raw = match current.as_array().map(Vec::as_slice) {
+                Some([]) => return Ok(None),
+                Some([one]) => one,
+                _ => return Err(denied("ambiguous current stereo format")),
+            };
+            if raw["mediaType"].as_str() != Some("audio")
+                || raw["mediaSubtype"].as_str() != Some("raw") || raw["rate"].is_null() {
+                return Ok(None);
+            }
+            let rate = id(&raw["rate"]).filter(|r| (1..=768_000).contains(r))
+                .ok_or_else(|| denied("current stereo sample rate unverified"))?;
+            Ok(Some(rate))
+        }
+
         fn mono_format(&self, port: Ports) -> io::Result<MonoFormat> {
             if port.layout != InputLayout::Mono {
                 return Err(denied("current audio layout is not mono"));
             }
-            let node = self.0.iter().find(|e| kind(e, "Node") && id(&e["id"]) == Some(port.node)
-                && serial(&props(e)["object.serial"]) == Some(port.serial))
-                .ok_or_else(|| denied("mono node generation changed"))?;
+            let node = self.pinned_node(port)?;
             let info = &node["info"];
             let advertised = &props(node)["audio.position"];
             let advertised_count = &props(node)["audio.channels"];
@@ -2038,11 +2071,22 @@ mod graph {
             Ok(MonoFormat { format: format.to_owned(), rate })
         }
 
-        pub(super) fn source_format(&self, source: Ports) -> io::Result<Option<MonoFormat>> {
+        pub(super) fn source_format(&self, source: Ports) -> io::Result<Option<SourceFormat>> {
             match source.layout {
-                InputLayout::Stereo => Ok(None),
-                InputLayout::Mono => self.mono_format(source).map(Some),
+                InputLayout::Stereo => Ok(self.stereo_rate(source)?.map(SourceFormat::StereoRate)),
+                InputLayout::Mono => Ok(Some(SourceFormat::Mono(self.mono_format(source)?))),
             }
+        }
+
+        // Only before initial proof/drain may a previously unknown stereo
+        // format become known. A captured pin cannot change or disappear.
+        pub(super) fn pin_setup_format(&self, source: Ports, pinned: &mut Option<SourceFormat>) -> io::Result<()> {
+            let observed = self.source_format(source)?;
+            if pinned.is_some() && observed != *pinned {
+                return Err(denied("game audio source format changed"));
+            }
+            *pinned = observed;
+            Ok(())
         }
 
         pub(super) fn check_receiver_format(&self, dest: Ports) -> io::Result<()> {
@@ -2051,6 +2095,8 @@ mod graph {
                 if current.format != "S16LE" || u64::from(current.rate) != SAMPLE_RATE {
                     return Err(denied("private mono receiver PCM format changed or unverified"));
                 }
+            } else if self.stereo_rate(dest)?.is_some_and(|rate| u64::from(rate) != SAMPLE_RATE) {
+                return Err(denied("private stereo receiver PCM rate changed"));
             }
             Ok(())
         }
@@ -2259,7 +2305,7 @@ mod graph {
         // original source/dest/link serials with still-valid formats. Missing,
         // reconnected, ambiguous or format-unknown objects remain errors.
         pub(super) fn check_pinned_format_state(
-            &self,source:Ports,dest:Ports,format:Option<&MonoFormat>,links:[u64;2],
+            &self,source:Ports,dest:Ports,format:Option<&SourceFormat>,links:[u64;2],
         )->io::Result<bool> {
             if self.source_format(source)?.as_ref()!=format{return Err(denied("game audio source format changed"));}
             let checked=self.check_links(source,dest,source.layout.channels())?;
@@ -2269,7 +2315,7 @@ mod graph {
         }
 
         pub(super) fn check_active_format(
-            &self, source: Ports, dest: Ports, format: Option<&MonoFormat>, links: [u64; 2],
+            &self, source: Ports, dest: Ports, format: Option<&SourceFormat>, links: [u64; 2],
         ) -> io::Result<()> {
             if self.check_pinned_format_state(source,dest,format,links)? {Ok(())}
             else {Err(io::Error::new(io::ErrorKind::WouldBlock,"isolated game audio links are paused"))}
@@ -2412,7 +2458,7 @@ fn poll_route_probe<T>(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
 mod linux {
-    use super::graph::{Graph, MAX_DUMP, MonoFormat, Ports};
+    use super::graph::{Graph, MAX_DUMP, Ports, SourceFormat};
     use super::*;
     use crate::bigpicture::system::audio_mixer::{GamePlaybackHint, parse_pactl_list_sink_inputs};
     use std::io::Read;
@@ -2639,7 +2685,7 @@ mod linux {
         name: String,
         pulse: GamePlaybackHint,
         source: Ports,
-        source_format: Option<MonoFormat>,
+        source_format: Option<SourceFormat>,
         dest: Ports,
         links: [u64; 2],
     }
@@ -2650,7 +2696,7 @@ mod linux {
     }
 
     impl Route {
-        fn check(&self, grant: &Admission, monitoring: bool) -> io::Result<RouteObservation> {
+        fn check(&mut self, grant: &Admission, monitoring: bool) -> io::Result<RouteObservation> {
             let active=std::cell::Cell::new(false);
             let proof=evidence::sample_route(
                 || current_mono_ns(grant),
@@ -2676,6 +2722,9 @@ mod linux {
                         }
                         Ok(())
                     })?;
+                    if !monitoring {
+                        g.pin_setup_format(self.source, &mut self.source_format)?;
+                    }
                     active.set(verify_pinned_graph_observation(&grant.source_fence, monitoring, ||
                         g.check_pinned_format_state(self.source, self.dest, self.source_format.as_ref(), self.links))?);
                     if monitoring && !active.get() {
@@ -2699,7 +2748,7 @@ mod linux {
         until: Instant,
         uid: u32,
         source: Ports,
-        source_format: Option<MonoFormat>,
+        mut source_format: Option<SourceFormat>,
         hint: GamePlaybackHint,
         pid: u32,
         name: String,
@@ -2707,8 +2756,8 @@ mod linux {
         let dest = loop {
             authorized(grant)?;
             let g = graph(grant, uid)?;
-            if g.playback(grant.owner.pid, uid, hint.serial)? != source
-                || g.source_format(source)?.as_ref() != source_format.as_ref() {
+            g.pin_setup_format(source, &mut source_format)?;
+            if g.playback(grant.owner.pid, uid, hint.serial)? != source {
                 return Err(denied("game source changed before linking"));
             }
             match g.receiver(pid, uid, &name) {
@@ -2730,9 +2779,9 @@ mod linux {
             // Check the exact port generations as close as possible to linking.
             // Do not resolve a new endpoint if this pinned route changed.
             let g = graph(grant, uid)?;
+            g.pin_setup_format(source, &mut source_format)?;
             if g.playback(grant.owner.pid, uid, hint.serial)? != source
                 || g.receiver(pid, uid, &name)? != dest
-                || g.source_format(source)?.as_ref() != source_format.as_ref()
             {
                 return Err(denied("game audio ports changed before linking"));
             }
@@ -2743,14 +2792,14 @@ mod linux {
             tool_output(grant, "pw-link", &["--linger", &from, &to], uid, 4096)?;
         }
         let g = graph(grant, uid)?;
+        g.pin_setup_format(source, &mut source_format)?;
         if g.playback(grant.owner.pid, uid, hint.serial)? != source
             || g.receiver(pid, uid, &name)? != dest
-            || g.source_format(source)?.as_ref() != source_format.as_ref()
         {
             return Err(denied("game audio ports changed during linking"));
         }
         let links = g.check_links(source, dest, source.layout.channels())?.serials;
-        let route = Route {
+        let mut route = Route {
             uid,
             pid,
             name,
@@ -2913,7 +2962,7 @@ mod linux {
                 // Transfer the child to the shared synchronous revoke gate.
                 *child_slot = Some(private.into_inner());
             }
-            let (route, sample) = setup(
+            let (mut route, sample) = setup(
                 &grant,
                 Instant::now() + READY_LIMIT,
                 uid,
@@ -3794,6 +3843,103 @@ mod tests {
 
     fn mono_entry(entries: &mut [Value], id: u64) -> &mut Value {
         entries.iter_mut().find(|e| e["id"].as_u64() == Some(id)).unwrap()
+    }
+
+    #[test]
+    fn w53_m44i_stereo_rate_switch_fences_late_pcm_and_buffered_tail() {
+        let start = 8_000_000_000;
+        for changed_node in [11, 21] {
+            let mut entries = fixture();
+            for (node, encoding, rate) in [(11, "F32P", 44_100), (21, "S16LE", 48_000)] {
+                mono_entry(&mut entries, node)["info"]["params"]["Format"] = json!([{
+                    "mediaType":"audio", "mediaSubtype":"raw", "format":encoding,
+                    "channels":2, "position":["FL","FR"], "rate":rate
+                }]);
+            }
+            let original = graph_from(&entries);
+            let src = original.playback(42, 1000, 110).unwrap();
+            let dst = original.receiver(64, 1000, "isolated").unwrap();
+            let pinned = original.source_format(src).unwrap();
+            let links = original.check_links(src, dst, 2).unwrap().serials;
+            let receipt = RecordingAudioReceipt::confirm(
+                &Scope(1, 7, 8, "test-output"), 2, owner(), true, Arc::new(|| true),
+            ).unwrap();
+            let grant = &receipt.0;
+            let probe = |entries: &[Value], now| evidence::sample_route(|| Ok(now), || Ok(()), || {
+                let graph = graph_from(entries);
+                verify_pinned_graph_observation(&grant.source_fence, true, ||
+                    graph.check_active_format(src, dst, pinned.as_ref(), links))
+            });
+            evidence::publish(grant, probe(&entries, start).unwrap(), || Ok(start)).unwrap();
+            // Neither a graph quantum nor an advertised rate is a negotiated change.
+            let props = &mut mono_entry(&mut entries, 11)["info"]["props"];
+            props["node.latency"] = json!("256/96000");
+            mono_entry(&mut entries, 11)["info"]["params"]["EnumFormat"] = json!([{"rate":96_000}]);
+            assert!(evidence::refresh(grant, || probe(&entries, start + 1), || Ok(start + 1)));
+
+            let mut clock = SampleClock::after_drain(2, start).unwrap();
+            let mut chunks = PcmChunks::for_layout(InputLayout::Stereo);
+            let now = start + 20_000_000;
+            let bytes = vec![0x73; CHUNK_BYTES];
+            let PcmRead::Packet(mut pcm) = delivery::read_if_admitted(grant, ||
+                clock.observe_read(2, now, || chunks.read_from(&mut bytes.as_slice()))).unwrap()
+                else { panic!("expected original complete block") };
+            let mut held = clock.finish_live_read(2, 0, now, None, &mut pcm).unwrap();
+            assert_eq!(held.end_ns(), Some(now));
+            assert!(matches!(delivery::read_if_admitted(grant, || clock.observe_read(2, now + 1, ||
+                chunks.read_from(&mut &[0x72; 7][..]))).unwrap(), PcmRead::Partial));
+
+            // All owner, node, port and link serials are unchanged. Only the
+            // current negotiated rate changed, after the old packet was read.
+            let old_rate = mono_entry(&mut entries, changed_node)["info"]["params"]["Format"][0]["rate"].clone();
+            mono_entry(&mut entries, changed_node)["info"]["params"]["Format"][0]["rate"] = json!(96_000);
+            assert!(!evidence::refresh(grant, || probe(&entries, now + 2), || Ok(now + 2)),
+                "changed negotiated stereo rate renewed the old stream: node {changed_node}");
+            assert!(grant.source_fence.lost());
+            assert!(delivery::validate_pcm(&mut held.pcm, ||
+                grant.source_fence.submit_generation(held.source_generation, true,
+                    || -> io::Result<()> { panic!("late old packet reached writer") })).is_err());
+            assert!(held.pcm.iter().all(|b| *b == 0));
+            assert!(delivery::finish_stop_tail(grant, 0, &mut clock, || Ok(()), || Ok(now + 3), |admit| {
+                assert!(!admit, "old 7-byte fragment must not become a stop tail");
+                chunks.clear();
+                Ok(None)
+            }).is_err());
+            assert!(chunks.0.is_empty());
+            mono_entry(&mut entries, changed_node)["info"]["params"]["Format"][0]["rate"] = old_rate;
+            assert!(evidence::publish(grant, probe(&entries, now + 4).unwrap(), || Ok(now + 4)).is_err());
+        }
+    }
+
+    #[test]
+    fn w53_m44i_stereo_setup_pins_only_current_rate_and_never_rebinds() {
+        let mut entries = fixture();
+        let g = graph_from(&entries);
+        let src = g.playback(42, 1000, 110).unwrap();
+        let dst = g.receiver(64, 1000, "isolated").unwrap();
+        let links = g.check_links(src, dst, 2).unwrap().serials;
+        let mut pinned = g.source_format(src).unwrap();
+        assert!(pinned.is_none()); // Existing port-only stereo route, not synthetic rate proof.
+        let params = &mut mono_entry(&mut entries, 11)["info"]["params"];
+        params["EnumFormat"] = json!([{"mediaType":"audio", "mediaSubtype":"raw", "rate":96_000}]);
+        params["Format"] = json!([]);
+        graph_from(&entries).pin_setup_format(src, &mut pinned).unwrap();
+        assert!(pinned.is_none());
+        let valid = json!({"mediaType":"audio", "mediaSubtype":"raw", "rate":44_100});
+        mono_entry(&mut entries, 11)["info"]["params"]["Format"] = json!([valid.clone()]);
+        graph_from(&entries).pin_setup_format(src, &mut pinned).unwrap();
+        assert!(pinned.is_some());
+        graph_from(&entries).check_active_format(src, dst, pinned.as_ref(), links).unwrap();
+        for bad in [Value::Null, json!([]), json!([valid.clone(), valid.clone()]),
+            json!([{"mediaType":"audio","mediaSubtype":"raw","rate":{"min":44_100,"max":96_000}}]),
+            json!([{"mediaType":"audio","mediaSubtype":"raw","rate":48_000}])] {
+            let old = pinned.clone();
+            mono_entry(&mut entries, 11)["info"]["params"]["Format"] = bad;
+            let g = graph_from(&entries);
+            assert!(g.pin_setup_format(src, &mut pinned).is_err());
+            assert_eq!(pinned, old);
+            assert!(g.check_pinned_format_state(src, dst, pinned.as_ref(), links).is_err());
+        }
     }
 
     #[test]

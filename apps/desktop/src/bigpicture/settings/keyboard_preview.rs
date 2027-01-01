@@ -458,6 +458,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
     let p = ui.painter().with_clip_rect(card.intersect(screen));
     let title = format!("{} · {}",t!("Keyboard theme"),visit.prefs.theme.display_name(i18n::language()));
     // The sample is owned by this visit, never copied from an active field.
+    // The visual focus borrows the immediately preceding paint, not the
+    // live Focus map. The OSK verifies its semantic and physical cap again.
+    let focus = visit.keys.surface.as_ref().filter(|(seen, _)|
+        stable && !back && seen.checked_add(1) == Some(frame))
+        .and_then(|(_, previous)| visit.keys.focus.map(|id| (previous, id)));
+    let visual_focus = focus.map(|(_, id)| id);
     let keyboard = visit.keys.keyboard.get_or_insert_with(|| osk::ThemePreviewState::new(&visit.prefs));
     let mut sample = t!("Preview").to_owned();
     if !keyboard.sample().is_empty() {
@@ -465,7 +471,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
         sample.push_str(keyboard.sample());
     }
     let PreviewChrome { board, close, sample_bounds } = preview_chrome(&p, card, s, &title, &sample);
-    let painted = keyboard.paint(ui, &f.t, board, s);
+    let painted = keyboard.paint_with_focus(ui, &f.t, board, s, focus);
     // Only dimensions, never labels/sample text or key IDs, enter shell.
     let keys_notice = painted.as_ref().and_then(|painted| preview_notice_keys(painted, board, p.clip_rect()));
     p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
@@ -493,9 +499,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
                 keys.focus = painted.hits.first().map(|h| h.id);
             }
             let chosen = keys.choose_painted_key(&ctx, &painted, frame, exact, contact, back);
-            if let Some(focus) = painted.hits.iter().find(|h| Some(h.id) == keys.focus) {
-                p.rect_stroke(focus.rect.shrink(1.0), paint::radius(2.0*s),
-                    Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+            // The next paint can safely use the cap set just witnessed. In
+            // particular, don't leave the first/reflowed frame permanently idle.
+            if !retired && keys.focus.is_some() && (!exact || visual_focus != keys.focus) {
+                ctx.request_repaint();
             }
             if let Some(chosen) = chosen {
                 let keyboard = keys.keyboard.as_mut().expect("painted preview has local state");
@@ -805,6 +812,13 @@ mod tests {
         fn frame_on_surface(&mut self, events: Vec<egui::Event>, press: Option<Press>,
             root_confirm: Option<bool>, view: Rect, drawer: Rect,
         ) -> PreviewFrame {
+            self.frame_with_presses(events, press.into_iter().map(|p| (p, false)).collect(),
+                root_confirm, view, drawer)
+        }
+
+        fn frame_with_presses(&mut self, events: Vec<egui::Event>,
+            mut presses: Vec<(Press, bool)>, root_confirm: Option<bool>, view: Rect, drawer: Rect,
+        ) -> PreviewFrame {
             self.ui_locale.assert_current();
             self.now += 0.15;
             let mut raw = egui::RawInput {
@@ -812,7 +826,6 @@ mod tests {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.density.unwrap_or(self.scale));
-            let mut presses: Vec<_> = press.map(|p| (p, false)).into_iter().collect();
             let mut root_edge = root_confirm.unwrap_or(false);
             let mut actions = Vec::new();
             let mut live_osk = false;
@@ -908,7 +921,7 @@ mod tests {
             self.settle();
         }
 
-        fn confirm(&mut self, op: osk::ThemePreviewOp) {
+        fn move_to(&mut self, op: osk::ThemePreviewOp) {
             self.settle();
             let goal = self.hit(op).id;
             let start = self.keys().focus.expect("visible focus");
@@ -929,6 +942,10 @@ mod tests {
                 self.frame(vec![], Some(Press::Move(dir)), None);
             }
             assert_eq!(self.keys().focus, Some(goal));
+        }
+
+        fn confirm(&mut self, op: osk::ThemePreviewOp) {
+            self.move_to(op);
             self.frame(vec![], Some(Press::A), None);
             self.settle();
         }
@@ -975,6 +992,179 @@ mod tests {
         println!("{DONE}");
     }
 
+    // Read the actual emitted cap fill/stroke and the two glyphs, not a
+    // parallel theme table. The reference uses the independent host painter.
+    fn numeric_cap_ink(shapes: &[egui::epaint::ClippedShape], face: Rect)
+        -> [Option<Color32>; 4]
+    {
+        fn visit(shape: &egui::Shape, clip: Rect, face: Rect, ink: &mut [Option<Color32>; 4]) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children { visit(child, clip, face, ink); }
+                }
+                egui::Shape::Rect(r) if r.rect.min.distance(face.min) < 0.1
+                    && r.rect.max.distance(face.max) < 0.1 && clip.intersects(face) =>
+                {
+                    if r.fill != Color32::TRANSPARENT { ink[0] = Some(r.fill); }
+                    if r.stroke.width > 0.0 { ink[1] = Some(r.stroke.color); }
+                }
+                egui::Shape::Text(t) if clip.intersects(face)
+                    && face.expand(0.01).contains(t.pos + t.galley.rect.center().to_vec2()) =>
+                {
+                    let slot = match t.galley.job.text.as_str() { "1" => 2, "!" => 3, _ => return };
+                    ink[slot] = Some(t.override_text_color.unwrap_or_else(|| {
+                        let color = t.galley.job.sections[0].format.color;
+                        if color == Color32::PLACEHOLDER { t.fallback_color } else { color }
+                    }));
+                }
+                _ => {}
+            }
+        }
+        let mut ink = [None; 4];
+        for shape in shapes { visit(&shape.shape, shape.clip_rect, face, &mut ink); }
+        ink
+    }
+
+    fn reference_numeric_cap_ink(preset: crate::bigpicture::osk_prefs::OskThemePreset, focused: bool)
+        -> [Option<Color32>; 4]
+    {
+        use crate::bigpicture::{steam_skin_osk::OskSkinColors, steam_ui::osk as host};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let face = Rect::from_min_size(pos2(24.0, 24.0), vec2(80.0, 52.0));
+        let colors = OskSkinColors::for_preset(preset);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            host::paint_host_cap(ui.painter(), face, host::SteamOskHostKey {
+                label: "1", secondary_label: Some("!"), badge: None,
+                kind: host::SteamOskKeyKind::Character, compact_ime_face: false,
+            }, &colors, focused, false, None, false, 1.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut frame);
+        let ink = numeric_cap_ink(&frame.shapes, face);
+        assert!(ink[0].is_some() && ink[2].is_some() && ink[3].is_some());
+        ink
+    }
+
+    fn assert_preview_numeric_focus(h: &mut PreviewHarness<'_>,
+        preset: crate::bigpicture::osk_prefs::OskThemePreset,
+    ) {
+        let op = osk::ThemePreviewOp::Char('1');
+        let idle = reference_numeric_cap_ink(preset, false);
+        let selected = reference_numeric_cap_ink(preset, true);
+        assert_ne!(idle[0], selected[0]);
+        assert_ne!(idle[2], selected[2]);
+        assert_ne!(idle[3], selected[3]);
+
+        h.move_to(osk::ThemePreviewOp::Char('2'));
+        let frame = h.frame(vec![], None, None);
+        let hit = h.hit(op);
+        assert_eq!(numeric_cap_ink(&frame.shapes, hit.rect), idle);
+        h.move_to(op);
+        let frame = h.frame(vec![], None, None);
+        assert_eq!(numeric_cap_ink(&frame.shapes, h.hit(op).rect), selected);
+
+        let screen = h.screen;
+        let sample = h.sample().to_owned();
+        h.frame_with_presses(vec![], vec![(Press::Move(Dir::Right), false), (Press::A, false)],
+            None, screen, screen);
+        assert_eq!(h.sample(), sample);
+        assert_eq!(h.keys().focus, Some(hit.id), "mixed batch is not navigation or confirm");
+        h.move_to(osk::ThemePreviewOp::Char('2'));
+        let frame = h.frame(vec![], None, None);
+        assert_eq!(numeric_cap_ink(&frame.shapes, h.hit(op).rect), idle);
+        assert_eq!(h.sample(), sample);
+    }
+
+    #[test]
+    fn w53_m45v_theme_preview_shared_selected_ink_at_density_and_compression() {
+        use crate::bigpicture::osk_prefs::OskThemePreset::{NightShift, SteamDeckDefault};
+        private_preview_fixture(|| {
+            for preset in [SteamDeckDefault, NightShift] {
+                PreviewHarness::with_keyboard_root(i18n::Lang::English,
+                    OskInputLanguage::EnUsQwerty, 1.0, |h| {
+                    h.density = Some(1.5);
+                    h.bp.settings.osk_prefs.theme = preset;
+                    h.bp.settings.osk_prefs.opacity_pct = 78;
+                    notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                    let before = h.bp.settings.osk_prefs.clone();
+                    PreviewHarness::open_preview(h);
+                    h.screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 320.0));
+                    h.settle();
+                    assert_preview_numeric_focus(h, preset);
+                    let op = osk::ThemePreviewOp::Char('1');
+                    h.move_to(op);
+                    let old = h.hit(op);
+                    h.frame(PreviewHarness::touch(old.rect.center(), true), None, None);
+                    h.density = Some(1.25);
+                    h.screen = h.screen.translate(vec2(0.0, 13.0));
+                    let reflow = h.frame(PreviewHarness::touch(old.rect.center(), false), None, None);
+                    assert!(h.sample().is_empty(), "old release cannot act on the new surface");
+                    let new = h.hit(op);
+                    assert_ne!(old.rect, new.rect);
+                    assert_eq!(numeric_cap_ink(&reflow.shapes, new.rect)[0],
+                        reference_numeric_cap_ink(preset, false)[0], "old ID cannot select after reflow");
+                    h.settle();
+                    assert_preview_numeric_focus(h, preset);
+                    h.assert_local_return(&before);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn w53_m46j_settings_preview_reopens_after_order_and_active_removal() {
+        use osk::ThemePreviewOp;
+        use OskInputLanguage::{EnUsColemak, EnUsDvorak, EnUsQwerty};
+        use super::super::keyboard_layout_picker::m46j_commit_draft_for_preview;
+
+        private_preview_fixture(|| {
+            PreviewHarness::with_keyboard_root(i18n::Lang::English, EnUsDvorak, 1.42, |h| {
+                h.bp.settings.accessibility_cfg.ui_text_scale_pct = 150;
+                h.bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, EnUsColemak, EnUsDvorak];
+                notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                let opener = osk_position_dropdown::theme_preview_focus_id();
+
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsDvorak);
+                let stale = h.hit(ThemePreviewOp::Char('a')).rect.center();
+                h.tap(ThemePreviewOp::Char('a'));
+                assert_eq!(h.sample(), "a");
+                h.frame(vec![], Some(Press::B), None);
+                assert!(!h.bp.settings.keyboard_preview.is_open());
+                assert_eq!(h.bp.settings.last_focus, Some(opener));
+
+                m46j_commit_draft_for_preview(&mut h.bp.settings.osk_prefs, Some(EnUsColemak), None);
+                assert_eq!(h.bp.settings.osk_prefs.enabled_languages,
+                    vec![EnUsColemak, EnUsQwerty, EnUsDvorak]);
+                notifications::publish_osk_prefs(&h.ctx, &h.bp.settings.osk_prefs);
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsDvorak, "reorder alone does not select the first layout");
+                h.frame(PreviewHarness::touch(stale, false), None, None);
+                h.settle();
+                assert_eq!(h.sample(), "", "the new visit never owns the old touch");
+                let after_order = h.bp.settings.osk_prefs.clone();
+                h.assert_local_return(&after_order);
+
+                m46j_commit_draft_for_preview(&mut h.bp.settings.osk_prefs, None, Some(EnUsDvorak));
+                let published = h.bp.settings.osk_prefs.clone();
+                assert_eq!(published.current_layout, Some(EnUsColemak));
+                notifications::publish_osk_prefs(&h.ctx, &published);
+                PreviewHarness::open_preview(h);
+                assert_eq!(h.paint().layout, EnUsColemak, "the previous current layout was deleted");
+                assert_eq!(h.sample(), "");
+                let fresh = h.frame(vec![], None, None);
+                let keyboard = fresh.notices[0].expect("visible keys");
+                let back = fresh.notices[1].expect("visible Back");
+                assert!(!keyboard.intersects(back));
+                assert!(h.screen.contains_rect(back));
+                assert!(h.paint().hits.iter().all(|hit| keyboard.contains_rect(hit.rect)));
+                h.tap(ThemePreviewOp::Char('a'));
+                assert_eq!(h.sample(), "a", "a fresh contact reaches the replacement layout");
+                h.assert_local_return(&published);
+            });
+        });
+    }
+
     #[test]
     fn w53_m42d_theme_preview_reentry_after_cancel_and_published_layout_change() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
@@ -1003,6 +1193,10 @@ mod tests {
                     let back = first.notices[1].expect("visible preview Back");
                     assert!((back.width() - 120.0 * primitives::sanitize_scale(panel)).abs() < 0.15);
                     assert!(h.screen.contains_rect(h.paint().panel_rect()));
+                    assert_preview_numeric_focus(h, initial.theme);
+                    // Restore the original actual root pass before its touch replay.
+                    h.frame(vec![], None, Some(false));
+                    h.frame(vec![], None, Some(false));
                     let a = h.hit(ThemePreviewOp::Char('a')).rect.center();
                     h.frame(PreviewHarness::touch(a, true), None, Some(false));
                     h.frame(PreviewHarness::touch(a, false), None, Some(false));

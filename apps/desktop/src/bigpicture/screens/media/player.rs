@@ -2100,6 +2100,21 @@ impl PlayerLayout {
     }
 }
 
+fn prefer_ordinary_transport(
+    focus: &mut crate::bigpicture::focus::Focus,
+    transport: Id, back: Id, rails: [Id; 2], back_ready: bool,
+) {
+    // The first verified picture may suggest a new default, but an already
+    // focused, actionable Back still owns its one-shot A/Enter. Its actual
+    // activation and ticket remain checked by the normal Back control.
+    if (back_ready && focus.controller_press_on(back))
+        || focus.current.is_some_and(|id| rails.contains(&id))
+    {
+        return;
+    }
+    restore_focus(focus, transport);
+}
+
 fn playback_pointer(ui: &Ui, back_rect: Rect, clip: Rect) -> (bool, bool, bool) {
     ui.input(|input| {
         let busy = input.pointer.primary_pressed() || input.pointer.primary_down() || input.pointer.primary_released();
@@ -2634,7 +2649,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
 
     bp.preferred = Some(if proof.is_some() { s.control(0) } else { back_id });
     if s.preferred && proof.is_some() {
-        if !matches!(bp.focus.current, Some(id) if id == seek_id || id == volume_id) { restore_focus(&mut bp.focus, s.control(0)); }
+        let back_ready = !bp.focus.moved && !pointer_busy && pointer_context_live
+            && !ui.ctx().will_discard() && s.lease.ticket() != 0
+            && media_d01_visible(ui, back_rect, clip);
+        prefer_ordinary_transport(&mut bp.focus, s.control(0), back_id, [seek_id, volume_id], back_ready);
         s.preferred = false;
     }
     let mut action = if volume_pointer {
@@ -3332,6 +3350,103 @@ use crate::test_textures::FrameTextures;
             assert_eq!(focus.observe(Some(seek), back, gone, true, false, false), None);
             assert_eq!(focus.observe(current, back, visibility, false, false, navigated), None);
             assert_eq!(focus.observe(Some(back), back, ready, false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn w53_m44w_ordinary_first_picture_confirm_keeps_visible_back() {
+        use crate::bigpicture::focus::Focus;
+
+        for (scale, width) in [(1.0, 768.0), (1.42, 620.0), (1.5, 480.0)] {
+            // First-picture A closes; no A chooses transport and a later
+            // directional return to stable Back works; a retired ticket
+            // cannot claim the first-picture A or replay it on a later pass.
+            for (confirm_first, valid_ticket) in [(true, true), (false, true), (true, false)] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut gallery = Gallery::default();
+                let mut back_pointer = TimelinePointer::default();
+                let ticket = if valid_ticket { 91_u64 } else { 0 };
+                let origin = Id::new("ordinary-player-opener");
+                let transport = Id::new(("managed-clip", 91_u64, 0_usize));
+                let back = Id::new(("managed-clip", 91_u64, 3_usize));
+                let rails = [Id::new("seek"), Id::new("volume")];
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 432.0));
+                let picture = ctx.load_texture("synthetic verified frame",
+                    egui::ColorImage::filled([2, 2], Color32::GREEN), Default::default());
+                let mut prefer = true;
+                let mut closed = false;
+
+                for step in 0..4 {
+                    let mut input = egui::RawInput {
+                        focused: true, screen_rect: Some(screen), ..Default::default()
+                    };
+                    let has_picture = step > 0;
+                    let press = (step == 1 && confirm_first) || step == 3;
+                    if press || step == 2 && confirm_first {
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::Enter, physical_key: None, pressed: press,
+                            repeat: false, modifiers: Default::default(),
+                        });
+                    }
+                    let mut transport_activated = false;
+                    let mut painted = false;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        if closed { return; }
+                        let Some(layout) = PlayerLayout::new(screen, ui.clip_rect(), scale, false)
+                            else { return; };
+                        painted = true;
+                        let clip = screen.intersect(ui.clip_rect());
+                        let top = layout.ordinary_buttons_top();
+                        let back_rect = layout.button_rect(top, 5, 4, 2.0 * scale);
+                        let (busy, pointer_live, _) = playback_pointer(ui, back_rect, clip);
+                        let dir = (step == 2 && !confirm_first).then_some(Dir::Right);
+                        focus.begin(ui, dir, ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if has_picture {
+                            ui.painter().image(picture.id(), layout.stage,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            if prefer {
+                                let ready = !focus.moved && !busy && pointer_live
+                                    && !ui.ctx().will_discard() && ticket != 0
+                                    && media_d01_visible(ui, back_rect, clip);
+                                prefer_ordinary_transport(&mut focus, transport, back, rails, ready);
+                                prefer = false;
+                            }
+                            let rect = layout.button_rect(top, 5, 0, 2.0 * scale);
+                            transport_activated = focus.item(ui, transport, rect, clip, Place::Page).activated;
+                        }
+                        let active = media_d01_visible(ui, back_rect, clip);
+                        let focused_press = focus.controller_press_on(back);
+                        let hit = shelf_hit(active, || focus.item(ui, back, back_rect, clip, Place::Page));
+                        let controller = focused_press && hit.activated && !busy
+                            && !hit.response.as_ref().is_some_and(|r| r.clicked());
+                        let eligible = active && !focus.moved && pointer_live;
+                        let action = player_back_action(&mut back_pointer, ui, back_rect, clip,
+                            scale, ticket, false, eligible, controller, hit.response.as_ref())
+                            .then_some(PlaybackAction::Back);
+                        if player_exit(action, None) == Some(PlayerExit::Back) {
+                            restore_player_origin(&mut gallery, &mut focus, origin);
+                            closed = true;
+                        } else {
+                            focus.end(&[if has_picture { transport } else { back }], back);
+                        }
+                    });
+                    textures.finish(&mut out);
+
+                    let returns = valid_ticket && ((confirm_first && step >= 1) || step == 3);
+                    assert_eq!(closed, returns, "scale={scale} ticket={ticket} first={confirm_first} step={step}");
+                    assert_eq!(gallery.pending_focus, returns.then_some(origin));
+                    assert_eq!(painted, !returns || step == if confirm_first { 1 } else { 3 });
+                    let expected_focus = if returns { origin }
+                        else if step == 0 || (!confirm_first && step >= 2) { back }
+                        else { transport };
+                    assert_eq!(focus.current, Some(expected_focus));
+                    if valid_ticket || step == 2 {
+                        assert!(!transport_activated, "Back/no input may not activate transport");
+                    }
+                }
+            }
         }
     }
 

@@ -112,10 +112,19 @@ impl Batch {
     ) -> (Option<Observation>, RestoreSpace) {
         // Price both the full visible plan and the actual selected subset
         // from the same parent observations. Never mistake a per-file subset
-        // for a changed full review or query the same directory twice.
-        let mut samples = BTreeMap::<PathBuf, Option<(u64, u64)>>::new();
-        let mut sample_once = |parent: &Path, exists| {
-            *samples.entry(parent.to_path_buf()).or_insert_with(|| sample(parent, exists))
+        // for a changed full review or repeat an equivalent capability probe.
+        let mut samples = BTreeMap::<(PathBuf, bool), Option<(u64, u64)>>::new();
+        let mut sample_once = |parent: &Path, exists: bool| {
+            // Success on the exact parent also serves a subset which permits
+            // fallback. A failure to measure the exact parent does not prove
+            // that an ancestor cannot be measured for a new-file-only subset.
+            if !exists {
+                if let Some(&Some(value)) = samples.get(&(parent.to_path_buf(), true)) {
+                    return Some(value);
+                }
+            }
+            *samples.entry((parent.to_path_buf(), exists))
+                .or_insert_with(|| sample(parent, exists))
         };
         let shown = self.observe_plan(backups, None, &mut sample_once);
         let actual = if let Some(names) = selected.filter(|names| self.0.iter().any(|p| {
@@ -481,5 +490,146 @@ mod tests {
             b.add(None, Path::new("b/missing"), size, None);
             assert_eq!(b.observe(backup, |_, _| Some((1, u64::MAX))), None);
         }
+    }
+
+    #[test]
+    fn m44g_equal_volume_totals_do_not_mask_swapped_mounts_or_unknown_unselected_parent() {
+        let a = Path::new("fixture/a");
+        let b = Path::new("fixture/b");
+        let c = Path::new("fixture/companion");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("alpha"), &a.join("slot"), Some(50), Some(10));
+        batch.add(Some("beta"), &b.join("slot"), Some(50), Some(10));
+        batch.add(None, &c.join("ordinary"), Some(5), None);
+
+        // Equal aggregate requirements and free space do not identify which
+        // parent was on which device. Both mounts can swap in one refresh.
+        let sample_both = |swapped| {
+            batch.observe_plan(backups, None, |p, _| {
+                Some(if p == a { (if swapped { 8 } else { 7 }, 50) }
+                    else if p == b { (if swapped { 7 } else { 8 }, 50) }
+                    else if p == c { (9, 5) }
+                    else if p == backups { (10, 20) }
+                    else { panic!("unexpected restore location") })
+            }).unwrap()
+        };
+        let reviewed = sample_both(false);
+        let replaced = sample_both(true);
+        assert_eq!(reviewed.totals, replaced.totals);
+        assert_eq!(reviewed.summary(), replaced.summary());
+        assert!(reviewed.materially_differs(&replaced), "equal per-device totals cannot certify swapped destination mounts");
+        assert!(!reviewed.materially_differs(&sample_both(false)));
+
+        // Unknown unselected parent invalidates the full preview, not the
+        // price of a valid selected subset. Duplicate names are membership,
+        // not two copies; mandatory ordinary transfers remain present.
+        let names = ["alpha".into(), "alpha".into()];
+        for free in [10, 9] {
+            let mut reads = BTreeMap::new();
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, exists| {
+                *reads.entry(p.to_owned()).or_insert(0) += 1;
+                assert_eq!(exists, p == a || p == b);
+                if p == b { None }
+                else if p == a { Some((7, 51)) }
+                else if p == c { Some((9, 6)) }
+                else if p == backups { Some((10, free)) }
+                else { panic!("unexpected restore location") }
+            });
+            assert!(shown.is_none());
+            assert_eq!(actual, RestoreSpace::Measured { required: 10, available: free });
+            assert_eq!(actual.insufficient(), free == 9);
+            assert_eq!(reads.len(), 4);
+            assert!(reads.into_values().all(|n| n == 1), "selected retry must reuse the full-plan samples");
+        }
+        let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+            (p != b && p != backups).then_some((7, u64::MAX))
+        });
+        assert!(shown.is_none());
+        assert_eq!(actual, RestoreSpace::Unknown, "missing required rollback capacity cannot reuse an earlier sample");
+    }
+
+    #[test]
+    fn m44g_overflowing_full_preview_does_not_poison_exact_selected_same_volume_cost() {
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("alpha"), Path::new("fixture/a/slot"), Some(u64::MAX - 15), Some(11));
+        batch.add(Some("beta"), Path::new("fixture/b/slot"), Some(1), None);
+        batch.add(None, Path::new("fixture/c/ordinary"), Some(4), None);
+        let names = ["alpha".into(), "alpha".into()];
+        for free in [u64::MAX, u64::MAX - 1] {
+            let mut reads = BTreeMap::new();
+            let (shown, actual) = batch.observe_selection(backups, Some(&names), |p, _| {
+                *reads.entry(p.to_owned()).or_insert(0) += 1;
+                Some((7, if p == backups { free } else { u64::MAX }))
+            });
+            assert!(shown.is_none(), "a full price larger than u64::MAX must stay unknown");
+            assert_eq!(actual, RestoreSpace::Measured { required: u64::MAX, available: free });
+            assert_eq!(actual.insufficient(), free == u64::MAX - 1);
+            assert_eq!(reads.len(), 4);
+            assert!(reads.into_values().all(|n| n == 1));
+        }
+    }
+
+    #[test]
+    fn selected_new_files_can_price_an_ancestor_after_the_same_parent_fails_exact_probe() {
+        let parent = Path::new("fixture/shared");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("replace"), &parent.join("existing"), Some(50), Some(35));
+        batch.add(None, &parent.join("ordinary"), Some(5), None);
+        batch.add(Some("cloud-only"), &parent.join("new"), Some(7), None);
+        let selected = vec!["cloud-only".into(), "cloud-only".into()];
+
+        for (free, expected) in [
+            (Some(12), RestoreSpace::Measured { required: 12, available: 12 }),
+            (Some(11), RestoreSpace::Measured { required: 12, available: 11 }),
+            (None, RestoreSpace::Unknown),
+        ] {
+            let mut parent_reads = Vec::new();
+            let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+                if path == backups {
+                    assert!(!must_exist);
+                    return Some((3, u64::MAX));
+                }
+                assert_eq!(path, parent);
+                parent_reads.push(must_exist);
+                if must_exist { None } else { free.map(|available| (3, available)) }
+            });
+            assert!(shown.is_none(), "a fallback cannot certify the full review");
+            assert_eq!(actual, expected);
+            assert_eq!(actual.insufficient(), free == Some(11));
+            assert_eq!(parent_reads, [true, false]);
+        }
+
+        // A valid exact reading is reused; it does not permit a second,
+        // potentially larger free-space snapshot for the selected files.
+        let mut reads = 0;
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+            if path == backups {
+                return Some((3, 20));
+            }
+            assert_eq!(path, parent);
+            assert!(must_exist);
+            reads += 1;
+            Some((3, 11))
+        });
+        assert_eq!(shown.unwrap().summary(), RestoreSpace::Measured { required: 97, available: 11 });
+        assert_eq!(actual, RestoreSpace::Measured { required: 12, available: 11 });
+        assert_eq!(reads, 1);
+
+        // Keeping the replacement selected is not permitted to guess its
+        // exact destination capacity from an ancestor.
+        let selected = vec!["replace".into()];
+        let (shown, actual) = batch.observe_selection(backups, Some(&selected), |path, must_exist| {
+            if path == backups {
+                return Some((3, 100));
+            }
+            assert_eq!(path, parent);
+            assert!(must_exist);
+            None
+        });
+        assert!(shown.is_none());
+        assert_eq!(actual, RestoreSpace::Unknown);
     }
 }

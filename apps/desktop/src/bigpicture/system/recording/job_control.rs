@@ -573,6 +573,117 @@ mod tests {
         ));
     }
 
+
+    #[test]
+    fn m46d_storage_fault_replay_restart_keeps_same_interval_and_late_terminal_separate() {
+        use super::super::{
+            AsyncSaveStatus, ClosedReplaySegment, PublicationPermit, RECORDING_FILESYSTEM_QUOTA,
+            RECORDING_VOLUME_FULL, REPLAY_SEGMENT_REQUESTED, RecordingScope, ReplayLedger,
+            ReplayReadTicket, ReplaySegmentSave, TrimSourceStamp, record_scoped_save_receipt,
+        };
+        use std::{path::PathBuf, sync::{Arc, Mutex}, time::{Instant, SystemTime}};
+        const OLD: u64 = 41;
+        const NEW: u64 = 42;
+        const TAIL: u64 = 14;
+        for fault in [RECORDING_VOLUME_FULL, RECORDING_FILESYSTEM_QUOTA] {
+            for old_receipt_first in [false, true] {
+                // A recorder may restart within the same game launch. The launch
+                // scope, 30-second interval and fragment number are not a ring ID.
+                let scope = RecordingScope {
+                    account: 1, app_id: 2, session: 3, output: "fixture".into(),
+                };
+                let old = Arc::new(ReplayLedger::new("old-ring".into(), "old".into()));
+                let new = Arc::new(ReplayLedger::new("new-ring".into(), "new".into()));
+                let old_path = PathBuf::from("old-replay.mp4");
+                let new_path = PathBuf::from("new-replay.mp4");
+                let now = Instant::now();
+                let tail = |path: &str| ClosedReplaySegment {
+                    seq: TAIL, start_ms: 28_000, end_ms: 30_000,
+                    path: path.into(), closed_at: now,
+                    stamp: TrimSourceStamp {
+                        len: 1, modified: SystemTime::UNIX_EPOCH,
+                        #[cfg(unix)]
+                        unix: (0, 0, 0, 0),
+                    },
+                };
+                old.state.lock().unwrap().closed.push_back(tail("old-tail"));
+                let state = Mutex::new(AsyncSaveStatus::default());
+                let admit = |id, ledger: &Arc<ReplayLedger>| {
+                    let permit = PublicationPermit::new().for_managed_save();
+                    let ticket = Arc::new(ReplayReadTicket {
+                        source: Arc::downgrade(ledger), begin: 0, end: 30_000,
+                        pending_audio_generation: None, deadline: OnceLock::new(),
+                        seal: Mutex::new(None),
+                    });
+                    let mut s = state.lock().unwrap();
+                    s.check_replay_admission(&scope, &ticket, &permit)?;
+                    s.in_flight += 1;
+                    s.scoped_pending.insert(id, scope.clone());
+                    s.replay_reads.insert(id, ticket);
+                    s.save_permits.insert(id, permit.clone());
+                    Ok::<_, &'static str>(permit)
+                };
+                let first = admit(OLD, &old).unwrap();
+                let old_claim = ReplaySegmentSave::claim(&old, TAIL).unwrap();
+                old.fail(fault);
+                old.stop_source();
+                assert!(old.state.lock().unwrap().ended);
+                // As in explicit Stop, revoke while only the old job is present.
+                state.lock().unwrap().revoke_replays_for_scope(&scope);
+                assert_eq!(first.publish::<()>(|| panic!("retired ring published")),
+                    Err("Recording publication authorization revoked"));
+
+                // The dying job and its unpublished tail are both still held.
+                assert!(matches!(ReplaySegmentSave::claim(&new, TAIL),
+                    Err("Requested replay interval expired")));
+                let next = admit(NEW, &new).unwrap();
+                new.state.lock().unwrap().closed.push_back(tail("new-tail"));
+                let mut new_claim = ReplaySegmentSave::claim(&new, TAIL).unwrap();
+                drop(old_claim);
+                assert_eq!(old.state.lock().unwrap().saved_replay_segments.len(), 0);
+                assert!(matches!(ReplaySegmentSave::claim(&new, TAIL),
+                    Err(REPLAY_SEGMENT_REQUESTED)));
+
+                let receipt = |id, scope: &RecordingScope, path: &PathBuf, result| {
+                    record_scoped_save_receipt(&state, id, Some(scope.app_id), Some(path.clone()),
+                        Some(scope.clone()), result, Some(30_000), None);
+                };
+                let foreign = RecordingScope { session: 4, ..scope.clone() };
+                receipt(NEW, &foreign, &new_path, Ok(Some(new_path.clone())));
+                {
+                    let s = state.lock().unwrap();
+                    assert!(s.completed.is_empty() && s.pending_delivery.is_empty());
+                    assert!(s.last_completed_clip.is_none());
+                    assert_eq!(s.in_flight, 2);
+                    assert!(s.job_permit(&scope, NEW).unwrap().valid());
+                }
+                let old_failure = || receipt(OLD, &scope, &old_path, Err(fault));
+                if old_receipt_first {
+                    old_failure();
+                    let s = state.lock().unwrap();
+                    assert!(s.last_completed_clip.is_none());
+                    assert!(s.job_permit(&scope, NEW).unwrap().valid());
+                }
+                assert_eq!(next.publish(|| { new_claim.mark_linked(); Ok(()) }), Ok(()));
+                drop(new_claim);
+                receipt(NEW, &scope, &new_path, Ok(Some(new_path.clone())));
+                if !old_receipt_first { old_failure(); }
+                // A repeated old terminal cannot displace the exact new success.
+                receipt(OLD, &scope, &old_path, Ok(Some(old_path.clone())));
+                let s = state.lock().unwrap();
+                assert_eq!(s.completed[&OLD].result, Err(fault));
+                assert_eq!(s.completed[&OLD].duration_ms, None);
+                assert_eq!(s.completed[&OLD].recovery_path, None);
+                assert_eq!(s.completed[&NEW].result, Ok(new_path.clone()));
+                assert_eq!(s.completed[&NEW].duration_ms, Some(30_000));
+                assert_eq!(s.last_completed_clip, Some(new_path));
+                let asserted_order = if old_receipt_first { [OLD, NEW] } else { [NEW, OLD] };
+                assert_eq!(s.pending_delivery.iter().map(|r| r.job_id).collect::<Vec<_>>(),
+                    asserted_order);
+                assert!(!s.has_active_save() && s.replay_reads.is_empty());
+            }
+        }
+    }
     #[test]
     fn m28o_finish_phase_distinguishes_cancel_publish_and_unclaimed_open_phases() {
         for phase in [

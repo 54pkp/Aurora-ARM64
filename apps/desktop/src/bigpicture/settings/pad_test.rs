@@ -2198,11 +2198,16 @@ impl View {
 
     fn button_test_root(&self) -> bool { self.host == Some(TestOrigin::ExistingRoot) }
 
+    fn pins_selected_generation(&self) -> bool {
+        self.button_test_root() || self.detail_visit.is_some()
+            || self.host.is_some_and(TestOrigin::pins_instance)
+    }
+
     fn selected_generation_current(&self, current: Option<u32>) -> bool {
         // Even None -> Some may describe a different physical visit on the
         // same recycled ID; only a fresh explicit selection admits that visit.
-        if self.button_test_root() { self.generation == current }
-        else { wizard_generation_current(self.host, self.generation, current) }
+        !self.pins_selected_generation() && self.generation.is_none()
+            || self.generation == current
     }
 
     fn button_input_remaining(&self, now: Instant) -> Option<Duration> {
@@ -2227,6 +2232,13 @@ impl View {
         generation: impl Fn(&str) -> Option<u32>,
     ) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
+        // A detail test cannot upgrade the generation it admitted. Use one
+        // observation for both this equality check and the detail source check.
+        let detail_generation = self.detail_visit.as_ref().map(|_| generation(&initial.id));
+        if detail_generation.is_some_and(|current| !self.selected_generation_current(current)) {
+            return None;
+        }
+        let generation = |id: &str| detail_generation.unwrap_or_else(|| generation(id));
         if let Some(expected) = self.fallback {
             let mut exact = pads.iter().filter(|pad| initial.matches(pad) && self.transport == Some(pad.connection)
                 && initial.has_gyro == pad.has_gyro && wizard_generation_current(self.host,self.generation,generation(&pad.id))
@@ -2362,9 +2374,9 @@ impl View {
                     self.motion_reason = MotionReason::VirtualXbox360 { target_profile: "xb360".into() };
                 }
                 self.bound = Some(Arc::new(next));
-                // Both wizards retain the admitted generation. A second lookup
-                // can already describe a replacement with the same device ID.
-                if !button_test && !self.host.is_some_and(TestOrigin::pins_instance) {
+                // Explicitly selected readers retain the admitted generation.
+                // A second lookup can already describe a replacement.
+                if !self.pins_selected_generation() {
                     self.generation = generation(&pad.id);
                 }
             }
@@ -2842,6 +2854,7 @@ pub(super) struct TestRequest {
     generation: Option<u32>,
     fallback: Option<client::pads::FallbackQuickTestStamp>,
     display_name: String,
+    selector_name: Option<String>, // presentation only; the reader keeps display_name
     row_id: Id,
     origin: TestOrigin,
     detail_visit: Option<super::controller::DeviceDetailTestVisit>,
@@ -2864,6 +2877,7 @@ impl TestRequest {
             generation: reader_generation(&item.id),
             fallback: fallback_test_source(origin, item),
             display_name: controller_label(item),
+            selector_name: None,
             row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
             origin,
             detail_visit,
@@ -2892,7 +2906,7 @@ impl TestRequest {
     }
 
     pub(super) fn display_name(&self) -> &str {
-        &self.display_name
+        self.selector_name.as_deref().unwrap_or(&self.display_name)
     }
 }
 
@@ -3004,6 +3018,22 @@ pub(super) fn activate(
 pub(super) fn device_rows(
     bp: &BigPicture, devices: &DetectionSnapshot, origin: TestOrigin,
 ) -> Vec<Row> {
+    device_rows_with_labels(bp, devices, origin, None)
+}
+
+pub(super) fn settings_device_rows(
+    bp: &BigPicture, ctx: &Context, devices: &DetectionSnapshot, origin: TestOrigin,
+) -> Vec<Row> {
+    // Rank against the same complete inventory as the parent, before any
+    // permission or capability filter can remove a same-name device.
+    let labels = super::controller::personalized_inventory_labels(ctx, &devices.controllers);
+    device_rows_with_labels(bp, devices, origin, Some(&labels))
+}
+
+fn device_rows_with_labels(
+    bp: &BigPicture, devices: &DetectionSnapshot, origin: TestOrigin,
+    labels: Option<&[(&DetectedController, String)]>,
+) -> Vec<Row> {
     if bp.in_game() || bp.playback != Playback::Idle {
         return vec![Row::Info {
             label: t!("Test Device Inputs").into(),
@@ -3014,7 +3044,9 @@ pub(super) fn device_rows(
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let display_name = controller_label(item);
+            let display_name = labels
+                .and_then(|labels| labels.iter().find(|(pad, _)| std::ptr::eq(*pad, item)))
+                .map_or_else(|| controller_label(item), |(_, label)| label.clone());
             if !addressable(&devices.controllers, item) {
                 return Row::Info {
                     label: display_name,
@@ -3022,15 +3054,18 @@ pub(super) fn device_rows(
                 };
             }
             let key = controller_test_row_key(item);
-            let request = TestRequest::for_pad(item, origin, None);
+            let mut request = TestRequest::for_pad(item, origin, None);
+            let label = if labels.is_some() {
+                let label = format!("{} · {display_name}", t!("Test input"));
+                request.selector_name = Some(display_name);
+                label
+            } else {
+                t!("Test input · {number} · {controller}", number = index + 1, controller = &display_name)
+            };
             Row::Button {
                 key,
                 icon: icons::CONTROLLER,
-                label: t!(
-                    "Test input · {number} · {controller}",
-                    number = index + 1,
-                    controller = &display_name
-                ),
+                label,
                 checked: false,
                 danger: false,
                 act: Act::TestController(request),
@@ -3060,16 +3095,16 @@ fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice
 }
 
 /// Each addressable, motion-capable endpoint gets its own existing test
-/// action. Inventory order only affects the ordinal caption, not admission.
-pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
-    wizard_gyro_rows_with_target(bp, devices, configured_global_target())
+/// action, with the same display-only caption as the full parent inventory.
+pub(super) fn wizard_gyro_rows(bp: &BigPicture, ctx: &Context, devices: &DetectionSnapshot) -> Vec<Row> {
+    wizard_gyro_rows_with_target(bp, ctx, devices, configured_global_target())
 }
 
 fn wizard_gyro_rows_with_target(
-    bp: &BigPicture, devices: &DetectionSnapshot, global: Option<EmulatedDevice>,
+    bp: &BigPicture, ctx: &Context, devices: &DetectionSnapshot, global: Option<EmulatedDevice>,
 ) -> Vec<Row> {
     let usable = wizard_gyro_endpoints(devices);
-    let rows: Vec<_> = device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|row| {
+    let rows: Vec<_> = settings_device_rows(bp, ctx, devices, TestOrigin::WizardGyro).into_iter().filter(|row| {
         matches!(row, Row::Button { act: Act::TestController(req), .. }
             if usable.iter().any(|pad| req.pad.matches(pad) && wizard_motion_gate(pad, &usable, global).is_ok()))
     }).collect();
@@ -3697,8 +3732,7 @@ fn input_test_at_with_clock(
         // even when no controller observation has woken the reader yet.
         let observed_at = observation_clock();
         let bound = reader.bound.as_deref().unwrap_or(&test.pad);
-        let generation_lost = (reader.button_test_root() || reader.host.is_some_and(TestOrigin::pins_instance)
-            || reader.generation.is_some())
+        let generation_lost = (reader.pins_selected_generation() || reader.generation.is_some())
             && !reader.selected_generation_current(reader_generation(&bound.id));
         if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
@@ -4879,7 +4913,7 @@ mod selection_tests {
     fn gyro_request(
         bp: &BigPicture, ctx: &Context, inventory: &DetectionSnapshot, id: &str, generation: u32,
     ) -> TestRequest {
-        let mut request = wizard_gyro_rows_with_target(bp, inventory, None).into_iter().find_map(|row| match row {
+        let mut request = wizard_gyro_rows_with_target(bp, ctx, inventory, None).into_iter().find_map(|row| match row {
             Row::Button { act: Act::TestController(request), .. } if request.pad.id == id =>
                 Some(request),
             _ => None,
@@ -4895,6 +4929,64 @@ mod selection_tests {
         let mut test = example();
         test.pad = request.pad;
         test
+    }
+
+    #[test]
+    fn w53_settings_selectors_share_the_parent_caption_without_rebinding() {
+        use super::super::{controller, gap3};
+        let ctx = Context::default();
+        let bp = BigPicture::default();
+        let mut a = odin_deck("w53-gyro-twin-a");
+        a.slot = Some(1);
+        let mut b = a.clone();
+        b.id = "w53-gyro-twin-b".into();
+        b.slot = Some(0);
+        let frame = |controllers| DetectionSnapshot { controllers, ..Default::default() };
+        let read_typed = |rows: Vec<Row>| rows.into_iter().filter_map(|row| {
+            let Row::Button { key, label, act, .. } = row else { return None };
+            let Act::TestController(request) = &act else { return None };
+            let (title, _) = gap3::controller_action_field(&key, &label, &act).unwrap();
+            assert_eq!(label, format!("{} · {title}", t!("Test input")));
+            let pad = if request.pad.id == a.id { &a } else {
+                assert_eq!(request.pad.id, b.id);
+                &b
+            };
+            assert!(request.pad.matches(pad));
+            assert_eq!(request.transport, pad.connection);
+            assert_eq!(key, controller_test_row_key(pad));
+            assert_eq!(request.row_id, TestRequest::for_pad(pad, request.origin, None).row_id);
+            Some((request.pad.id.clone(), title.to_owned()))
+        }).collect::<Vec<_>>();
+        for ordered in [[&b, &a], [&a, &b]] {
+            let snapshot = frame(ordered.iter().map(|pad| (**pad).clone()).collect());
+            let parent: Vec<_> = controller::personalized_inventory_cards(&ctx, &snapshot.controllers)
+                .into_iter().map(|row| match row {
+                    Row::Button { label, .. } | Row::Info { label, .. } => label,
+                    _ => panic!("not an inventory card"),
+                }).collect();
+            let expected = ordered.map(|pad| (pad.id.clone(), format!(
+                "#{} · {}", if pad.id == a.id { 1 } else { 2 }, pad.name,
+            )));
+            assert!(parent.iter().eq(expected.iter().map(|(_, title)| title)));
+            let general = controller::controller_calibration_rows_with_context(&bp, &ctx, &snapshot);
+            assert!(matches!(general.first(), Some(Row::Button { act: Act::BackControllerCalibration, .. })));
+            assert!(matches!(general.last(), Some(Row::Button { key, .. }) if key == "ctrl-refresh"));
+            assert_eq!(read_typed(general), expected);
+            assert_eq!(read_typed(wizard_gyro_rows_with_target(&bp, &ctx, &snapshot, None)), expected);
+        }
+        let mut no_gyro = a.clone();
+        no_gyro.has_gyro = false;
+        let mut unaddressable = a.clone();
+        unaddressable.id.clear();
+        let only_b = [(b.id.clone(), format!("#2 · {}", b.name))];
+        let gated = frame(vec![b.clone(), no_gyro]);
+        assert_eq!(read_typed(wizard_gyro_rows_with_target(&bp, &ctx, &gated, None)), only_b);
+        let unavailable = frame(vec![b.clone(), unaddressable]);
+        let general = controller::controller_calibration_rows_with_context(&bp, &ctx, &unavailable);
+        assert!(general.iter().any(|row| matches!(row, Row::Info { label, .. }
+            if label == &format!("#1 · {}", a.name))));
+        assert_eq!(read_typed(general), only_b);
+        assert_eq!(read_typed(wizard_gyro_rows_with_target(&bp, &ctx, &unavailable, None)), only_b);
     }
 
     #[test]
@@ -4922,7 +5014,7 @@ mod selection_tests {
         let mut gated_a = a.clone();
         gated_a.has_gyro = false;
         let gated = frame(vec![gated_a, b.clone()]);
-        let rows = wizard_gyro_rows_with_target(&bp, &gated, None);
+        let rows = wizard_gyro_rows_with_target(&bp, &ctx, &gated, None);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Button { .. })).count(), 1);
         let surviving = gyro_request(&bp, &ctx, &gated, &b.id, 22);
         assert!(activate_with_generation(&mut bp, &ctx, surviving, || gated,
@@ -5551,6 +5643,80 @@ mod selection_tests {
         assert_eq!(view.motion_capture.failure_at(now),Some(MotionFailure::Lost));
         assert!(view.motion_capture.take(now).is_none());
         assert!(!wizard_gyro_selection_current(&presented,&view));
+    }
+
+
+    #[test]
+    fn m46a_details_test_twins_preserve_input_and_retire_recycled_return_focus() {
+        use super::super::{
+            ActiveSkin, apply_live_skin_with_path, controller::detail_test_fixture,
+            controller_calibration_row_id,
+        };
+        for recycled in [false, true] {
+            let now = Instant::now();
+            let ctx = Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+
+            let mut selected = detected("m46a-detail-a", "Same controller", "SDL3", 0);
+            selected.slot = Some(0);
+            let mut twin = selected.clone();
+            twin.id = "m46a-detail-b".into();
+            twin.slot = Some(1);
+            let initial = DetectionSnapshot {
+                controllers: vec![selected.clone(), twin.clone()], ..Default::default()
+            };
+            let (request, visit) = detail_test_fixture(&mut bp, &ctx, &initial, &selected, None);
+            let input_row = request.row_id;
+            let mut view = View {
+                host: Some(request.origin), detail_visit: request.detail_visit,
+                generation: request.generation, transport: Some(request.transport),
+                selected_back_only: true, details: Some(details::Tracking::default()),
+                ..View::default()
+            };
+            view.ingest_pads_with_generation(&request.pad, &initial.controllers, false, now, |_| None);
+            selected.slot = Some(1);
+            selected.live.raw_buttons = 0x1000;
+            twin.slot = Some(0);
+            twin.live.raw_buttons = 0x2000;
+            let reordered = [twin, selected.clone()];
+            let at = now + Duration::from_millis(16);
+            view.ingest_pads_with_generation(&request.pad, &reordered, false, at, |_| None);
+            assert_eq!(view.live.as_ref().unwrap().raw_buttons, 0x1000);
+            assert_eq!(view.seen.0 & (0x1000 | 0x2000), 0x1000);
+            assert!(!view.exit);
+
+            if recycled {
+                // No intervening missing row; the new generation is the only
+                // warning that the descriptor can now address a new instance.
+                let next = at + Duration::from_millis(16);
+                view.ingest_pads_with_generation(&request.pad, &reordered, false, next, |id|
+                    (id == selected.id).then_some(29));
+                assert!(view.disconnected && view.live.is_none() && view.bound.is_none());
+                assert_eq!(view.seen.0, 0);
+                assert!(view.details.as_ref().unwrap().sample(next).is_none());
+                view.ingest_pads_with_generation(&request.pad, &reordered, false, next, |_| None);
+                assert!(view.live.is_none(), "no old visit survives an apparent return");
+            }
+            let mut test = Test {
+                pad: request.pad, shared: Arc::new(Mutex::new(view)), _subscription: None,
+                leaving: true, quiet_since: None, quiet_detail_epoch: None,
+                quiet_detail_revision: None, calibration: PadCalibration::default(),
+                gyro_calibrator: GyroCalibrator::new(false), gyro_scope: None, read_only: true,
+            };
+            let leave = at + Duration::from_millis(32);
+            assert!(!test.calibration_exit_barrier(|| leave, true, false).0);
+            let (ready, lost, _) = test.calibration_exit_barrier(|| leave + QUIET, true, false);
+            assert!(ready);
+            assert_eq!(lost, recycled);
+            visit.restore_focus(&mut bp, &ctx, lost);
+            assert_eq!(bp.focus.current, Some(if recycled {
+                controller_calibration_row_id("ctrl-w13-device-back")
+            } else { input_row }));
+            assert_eq!(visit.matches_host(&bp, &ctx), !recycled);
+        }
     }
 
     #[test]

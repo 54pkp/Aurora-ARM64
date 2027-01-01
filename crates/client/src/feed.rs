@@ -564,6 +564,75 @@ mod status_tests {
     use super::*;
 
     #[test]
+    fn w53_m45g_status_display_uses_its_own_thread_across_refresh() {
+        let owner = model::account_to_steam_id(12);
+        let control = |status, count| format!(
+            r#"<div class="blotter_comment_thread"><div class="blotter_viewallcomments_container">
+                <a href="https://steamcommunity.com/profiles/{owner}/status/{status}">View all {count} comments</a>
+            </div></div>"#
+        );
+        let post = |app, action, body: &str, own: &str| format!(
+            r#"<div class="blotter_block" data-appid="{app}"><div class="blotter_userstatus">
+                <div class="blotter_author_block"><a data-miniprofile="12">Fixture</a> {action}</div>
+                <div class="blotter_userstatus_content">{body}</div>{own}
+            </div></div>"#
+        );
+        let parse = |blocks: &str| parse_activity(&serde_json::json!({
+            "success": true,
+            "blotter_html": format!(
+                r#"<div class="blotter_day"><div class="blotter_day_header_date">Same source day</div>{blocks}</div>"#
+            )
+        }).to_string()).unwrap();
+        let quoted = control(99, 81);
+        let earlier = post(42, "posted", "Earlier body", &control(101, 7));
+        let refreshed = post(42, "posted", &format!("Edited body{quoted}"), &control(101, 0));
+        let different_action = post(42, "shared", "Different action", &control(101, 3));
+        let different_app = post(43, "posted", "Different app", &control(101, 4));
+        let before = parse(&earlier);
+        let after = parse(&format!("{refreshed}{different_action}{different_app}"));
+        assert_eq!(after.posts.len(), 3);
+        assert_eq!(before.posts[0].comment_count(), Some(7));
+        let row = &after.posts[0];
+        assert!(row.text.contains("Edited body"));
+        assert_eq!(row.comment_count(), Some(0), "not the quoted activity count");
+        assert!(row.url.ends_with("/status/101"), "not the quoted activity link");
+        let key = row.activity_record_identity().expect("actual status identity");
+        assert_eq!(before.posts[0].activity_record_identity().as_ref(), Some(&key));
+        assert_ne!(after.posts[1].activity_record_identity().as_ref(), Some(&key));
+        assert_ne!(after.posts[2].activity_record_identity().as_ref(), Some(&key));
+        // A displayed count/location is still never thread authorization.
+        assert!(row.status_thread_source.is_none(), "preserve the stricter locator guard");
+
+        let withdrawn = post(42, "posted", &format!("No verified thread{quoted}"), "");
+        let sibling = control(88, 29);
+        let after = parse(&format!("{withdrawn}{sibling}"));
+        assert_eq!(after.posts.len(), 1);
+        assert_eq!(after.posts[0].comment_count(), None, "do not inherit quote or sibling count");
+        assert!(after.posts[0].activity_record_identity().is_none());
+        assert!(after.posts[0].status_thread_source.is_none());
+
+        let outside_only = format!("{}{}", post(42, "posted", "Own body", ""), control(88, 29));
+        let after = parse(&outside_only);
+        assert_eq!(after.posts[0].comment_count(), None, "no sibling count without a quote either");
+        assert!(after.posts[0].url.is_empty());
+
+        let missing_body = format!(
+            r#"<div class="blotter_block"><div class="blotter_userstatus">
+            <div class="blotter_author_block"><a data-miniprofile="12">Fixture</a> posted</div>
+            {}</div></div>"#, control(101, 9)
+        );
+        let after = parse(&missing_body);
+        assert_eq!(after.posts[0].comment_count(), None, "no count without an evidenced body boundary");
+        assert!(after.posts[0].status_thread_source.is_none());
+
+        let duplicate_controls = format!("{}{}", control(101, 0), control(98, 99));
+        let after = parse(&post(42, "posted", "Ambiguous controls", &duplicate_controls));
+        assert_eq!(after.posts[0].comment_count(), None);
+        assert!(after.posts[0].activity_record_identity().is_none());
+        assert!(after.posts[0].status_thread_source.is_none());
+    }
+
+    #[test]
     fn stops_non_advancing_activity_cursor() {
         assert_eq!(older_cursor(0, 80), 80);
         assert_eq!(older_cursor(80, 79), 79);

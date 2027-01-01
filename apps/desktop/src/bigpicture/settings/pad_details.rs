@@ -1196,16 +1196,9 @@ fn hardware_token(pad: &DetectedController) -> Option<String> {
     Some(format!("{:04x}:{:04x}:{}", pad.vendor_id, pad.product_id, token.to_ascii_lowercase()))
 }
 
-pub(super) fn preference_target(pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
-    let endpoint = DetailEndpoint::select(pads, pad)?;
-    if let Some(key) = hardware_token(pad) {
-        if pads.iter().filter(|other| hardware_token(other).as_ref() == Some(&key)).count() == 1 {
-            return Some(DevicePreferenceTarget::Durable(key));
-        }
-    }
-    // Exact backend connection generations, not a reusable player index.
-    // Unknown identity is deliberately held only while this endpoint resolves.
-    Some(DevicePreferenceTarget::Connection(endpoint))
+#[cfg(test)]
+fn preference_target(pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
+    DevicePreferenceMemory::default().target(pad, pads)
 }
 
 type DurablePreferences = std::collections::BTreeMap<String, DevicePreference>;
@@ -1262,7 +1255,9 @@ fn persist_device_preferences(path: &Path, before: &DurablePreferences, after: &
 #[derive(Clone, Default)]
 struct DevicePreferenceMemory {
     scope: Option<DevicePreferenceScope>,
+    // None is an unread account table; Some(empty) is a verified default.
     durable: Option<DurablePreferences>,
+    identify_revision: u64,
     connections: Vec<(DetailEndpoint, DevicePreference)>,
     // Once simultaneous endpoints expose the same token, it cannot identify
     // any one of them even after one disappears. Never promote that token
@@ -1284,7 +1279,12 @@ impl DevicePreferenceMemory {
         if self.scope != scope {
             self.scope = scope;
             self.connections.clear();
-            self.durable = scope.and_then(|s| load(s.owner).ok());
+            self.durable = None;
+            self.identify_revision = self.identify_revision.saturating_add(1);
+        }
+        if self.durable.is_none() && let Some(s) = scope.filter(|s| s.owner != 0 && s.epoch != 0) {
+            // A read error is not a cached empty table. Retry during ordinary reconciliation.
+            self.durable = load(s.owner).ok();
         }
         self.connections.retain(|(endpoint, _)| {
             endpoint.resolve(pads).is_some_and(|pad| {
@@ -1299,17 +1299,37 @@ impl DevicePreferenceMemory {
     }
 
     fn target(&self, pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
-        let target = preference_target(pad, pads)?;
-        if matches!(&target, DevicePreferenceTarget::Durable(key) if self.conflicted.contains(key)) {
-            DetailEndpoint::select(pads, pad).map(DevicePreferenceTarget::Connection)
-        } else { Some(target) }
+        Some(self.target_for_endpoint(pad, pads, DetailEndpoint::select(pads, pad)?))
     }
 
-    fn preference(&self, target: &DevicePreferenceTarget) -> DevicePreference {
-        match target {
-            DevicePreferenceTarget::Durable(key) => self.durable.as_ref().and_then(|map| map.get(key)),
+    fn target_for_endpoint(&self, pad: &DetectedController, pads: &[DetectedController], endpoint: DetailEndpoint) -> DevicePreferenceTarget {
+        if let Some(key) = hardware_token(pad)
+            && !self.conflicted.contains(&key)
+            && pads.iter().filter(|other| hardware_token(other).as_ref() == Some(&key)).count() == 1
+        {
+            DevicePreferenceTarget::Durable(key)
+        } else {
+            DevicePreferenceTarget::Connection(endpoint)
+        }
+    }
+
+    fn preference(&self, target: &DevicePreferenceTarget) -> Option<DevicePreference> {
+        let durable = self.durable.as_ref()?;
+        let entry = match target {
+            DevicePreferenceTarget::Durable(key) => durable.get(key),
             DevicePreferenceTarget::Connection(endpoint) => self.connections.iter().find(|(e, _)| e == endpoint).map(|(_, p)| p),
-        }.cloned().unwrap_or_default()
+        };
+        Some(entry.cloned().unwrap_or_default())
+    }
+
+    fn pulse_row_with(&self, scope: Option<DevicePreferenceScope>, pad: &DetectedController, pads: &[DetectedController],
+        generation: impl FnOnce(&str) -> Option<u32>, diagnostic_allowed: impl FnOnce(&DetectedController) -> bool,
+    ) -> Option<IdentifyPulseRow> {
+        let scope = scope.filter(|s| Some(*s) == self.scope && s.owner != 0 && s.epoch != 0)?;
+        let endpoint = DetailEndpoint::select_with(pads, pad, generation)?;
+        let target = self.target_for_endpoint(pad, pads, endpoint.clone());
+        (self.identify_revision != u64::MAX && self.preference(&target)?.allow_identify && diagnostic_allowed(pad))
+            .then_some(IdentifyPulseRow { scope, endpoint, target, revision: self.identify_revision })
     }
 
     fn apply(&mut self, scope: DevicePreferenceScope, target: &DevicePreferenceTarget, preference: DevicePreference,
@@ -1317,6 +1337,8 @@ impl DevicePreferenceMemory {
         if self.scope != Some(scope) || scope.owner == 0 || scope.epoch == 0 {
             return Err(std::io::Error::other("Controller account or connection changed"));
         }
+        let previous = self.preference(target).ok_or_else(|| std::io::Error::other("Previous device preferences unavailable"))?;
+        let identify_changed = previous.allow_identify != preference.allow_identify;
         match target {
             DevicePreferenceTarget::Durable(key) => {
                 let before = self.durable.as_ref().ok_or_else(|| std::io::Error::other("Previous device preferences unavailable"))?;
@@ -1330,7 +1352,23 @@ impl DevicePreferenceMemory {
                 if preference != DevicePreference::default() { self.connections.push((endpoint.clone(), preference)); }
             }
         }
+        if identify_changed { self.identify_revision = self.identify_revision.saturating_add(1); }
         Ok(())
+    }
+}
+
+// A drawable button is a permit for one view of the account and reader, not just a stable row key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct IdentifyPulseRow {
+    scope: DevicePreferenceScope,
+    endpoint: DetailEndpoint,
+    target: DevicePreferenceTarget,
+    revision: u64,
+}
+
+impl IdentifyPulseRow {
+    pub(super) fn request_if_current(&self, current: Option<Self>, queue: impl FnOnce() -> bool) -> bool {
+        current.as_ref() == Some(self) && queue()
     }
 }
 
@@ -1347,15 +1385,20 @@ pub(super) fn scoped_preference_target(ctx: &Context, pad: &DetectedController, 
         .unwrap_or_default().target(pad, pads)
 }
 
-pub(super) fn device_preference(ctx: &Context, target: &DevicePreferenceTarget) -> DevicePreference {
-    ctx.data(|data| data.get_temp::<DevicePreferenceMemory>(preferences_id()))
-        .map_or_else(DevicePreference::default, |memory| memory.preference(target))
+pub(super) fn device_preference(ctx: &Context, target: &DevicePreferenceTarget) -> Option<DevicePreference> {
+    ctx.data(|data| data.get_temp::<DevicePreferenceMemory>(preferences_id()))?.preference(target)
+}
+
+pub(super) fn identify_pulse_row(ctx: &Context, scope: Option<DevicePreferenceScope>, pad: &DetectedController,
+    pads: &[DetectedController]) -> Option<IdentifyPulseRow> {
+    let memory = ctx.data(|data| data.get_temp::<DevicePreferenceMemory>(preferences_id()))?;
+    memory.pulse_row_with(scope, pad, pads, controller_reader_generation, client::pads::haptics::diagnostic_pulse_allowed)
 }
 
 pub(super) fn update_device_preference(ctx: &Context, scope: DevicePreferenceScope, target: &DevicePreferenceTarget,
     change: impl FnOnce(&mut DevicePreference)) -> std::io::Result<()> {
     let mut memory: DevicePreferenceMemory = ctx.data(|data| data.get_temp(preferences_id())).unwrap_or_default();
-    let mut value = memory.preference(target);
+    let mut value = memory.preference(target).ok_or_else(|| std::io::Error::other("Previous device preferences unavailable"))?;
     change(&mut value);
     memory.apply(scope, target, value, |before, after| persist_device_preferences(&device_preferences_path(scope.owner), before, after))?;
     ctx.data_mut(|data| data.insert_temp(preferences_id(), memory));
@@ -1364,7 +1407,7 @@ pub(super) fn update_device_preference(ctx: &Context, scope: DevicePreferenceSco
 }
 
 pub(super) fn personalized_label(ctx: &Context, pad: &DetectedController, pads: &[DetectedController]) -> String {
-    let alias = scoped_preference_target(ctx, pad, pads).map(|target| device_preference(ctx, &target).alias).unwrap_or_default();
+    let alias = scoped_preference_target(ctx, pad, pads).and_then(|target| device_preference(ctx, &target)).map(|p| p.alias).unwrap_or_default();
     if alias.is_empty() { inventory_label(pad) } else { alias }
 }
 
@@ -2237,6 +2280,103 @@ mod tests {
     }
 
     #[test]
+    fn m44v_detail_pulse_retries_unknown_and_recovers_explicit_denial() {
+        let mut p = pad("sdl-proof#hw=756e69713a414243313233");
+        p.vendor_id = 0x054c; p.product_id = 0x0ce6; p.has_rumble = true;
+        let pads = std::slice::from_ref(&p);
+        let scope = Some(DevicePreferenceScope { owner: 7, epoch: 11 });
+        let mut memory = DevicePreferenceMemory::default();
+        let mut reads = 0;
+        let mut queued = 0;
+        let key = hardware_token(&p).unwrap();
+        let target = DevicePreferenceTarget::Durable(key.clone());
+        let read = |m: &DevicePreferenceMemory| m.pulse_row_with(scope, &p, pads, |_| Some(3), |_| true);
+        // Keep a genuine old button, then leave the view's account scope.
+        memory.reconcile_with(scope, pads, |_| Some(3), |_| Ok(DurablePreferences::new()));
+        let old = read(&memory).expect("known empty table permits the default");
+        memory.reconcile_with(None, pads, |_| Some(3), |_| panic!("no owner I/O"));
+        memory.reconcile_with(scope, pads, |_| Some(3), |_| {
+            reads += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(memory.preference(&target), None);
+        assert!(read(&memory).is_none(), "unknown must render no actionable pulse");
+        assert!(!old.request_if_current(read(&memory), || { queued += 1; true }));
+        memory.reconcile_with(scope, pads, |_| Some(3), |owner| {
+            reads += 1;
+            assert_eq!(owner, 7);
+            Ok([(key, DevicePreference { alias: "Synthetic off".into(), allow_identify: false })].into())
+        });
+        assert_eq!(reads, 2);
+        assert!(!memory.preference(&target).unwrap().allow_identify);
+        assert!(read(&memory).is_none());
+        assert!(!old.request_if_current(read(&memory), || { queued += 1; true }));
+        memory.reconcile_with(scope, pads, |_| Some(3), |_| panic!("do not re-read a known table"));
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn m44v_detail_pulse_counts_only_current_painted_and_permitted_endpoint() {
+        let mut p = pad("sdl-proof#hw=756e69713a414243313233");
+        p.vendor_id = 0x054c; p.product_id = 0x0ce6; p.has_rumble = true;
+        let pads = std::slice::from_ref(&p);
+        let scope = Some(DevicePreferenceScope { owner: 8, epoch: 3 });
+        let mut memory = DevicePreferenceMemory::default();
+        let key = hardware_token(&p).unwrap();
+        memory.reconcile_with(scope, pads, |_| Some(5), |_| {
+            Ok([(key, DevicePreference { alias: "Explicit true".into(), allow_identify: true })].into())
+        });
+        // This is the same row producer and admission method as the Details action.
+        // Replace only the diagnostic policy provider and queue; never touch a controller.
+        let read = |global, device| memory.pulse_row_with(scope, &p, pads, |_| Some(5),
+            |pad| pad.has_rumble && global && device);
+        let shown = read(true, true).unwrap();
+        let mut queued = 0;
+        assert!(shown.request_if_current(read(true, true), || { queued += 1; true }));
+        for (global, device) in [(false,true), (true,false), (false,false)] {
+            assert!(read(global, device).is_none());
+            assert!(!shown.request_if_current(read(global, device), || { queued += 1; true }));
+        }
+        for missing in [&[][..], &[p.clone(),p.clone()][..]] {
+            let unavailable = memory.pulse_row_with(scope, &p, missing, |_| Some(5), |_| true);
+            assert!(!shown.request_if_current(unavailable, || { queued += 1; true }));
+        }
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
+    fn m44v_detail_pulse_rejects_stale_reader_account_and_recovered_visit() {
+        let mut p = pad("sdl-proof#hw=756e69713a414243313233");
+        p.vendor_id = 0x054c; p.product_id = 0x0ce6; p.has_rumble = true;
+        let pads = std::slice::from_ref(&p);
+        let scope = DevicePreferenceScope { owner: 7, epoch: 1 };
+        let mut memory = DevicePreferenceMemory::default();
+        let read = |m: &DevicePreferenceMemory, who, g| m.pulse_row_with(who, &p, pads, |_| Some(g), |_| true);
+        memory.reconcile_with(Some(scope), pads, |_| Some(1), |_| Ok(DurablePreferences::new()));
+        let shown = read(&memory, Some(scope), 1).unwrap();
+        let target = DevicePreferenceTarget::Durable(hardware_token(&p).unwrap());
+        let mut queued = 0;
+        // Same durable serial and display key but a different live reader.
+        let replacement = read(&memory, Some(scope), 2);
+        assert!(replacement.is_some());
+        assert!(!shown.request_if_current(replacement, || { queued += 1; true }));
+        assert!(read(&memory, None, 1).is_none());
+        assert!(read(&memory, Some(DevicePreferenceScope { epoch: 2, ..scope }), 1).is_none());
+        // Toggle off and back on: even a valid current action cannot revive the old click.
+        memory.apply(scope, &target, DevicePreference { alias: String::new(), allow_identify: false }, |_,_| Ok(())).unwrap();
+        assert!(read(&memory, Some(scope), 1).is_none());
+        memory.apply(scope, &target, DevicePreference::default(), |_,_| Ok(())).unwrap();
+        assert!(!shown.request_if_current(read(&memory, Some(scope), 1), || { queued += 1; true }));
+        let before_return = read(&memory, Some(scope), 1).unwrap();
+        memory.reconcile_with(None, pads, |_| Some(1), |_| panic!("no owner I/O"));
+        memory.reconcile_with(Some(scope), pads, |_| Some(1), |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        memory.reconcile_with(Some(scope), pads, |_| Some(1), |_| Ok(DurablePreferences::new()));
+        assert!(read(&memory, Some(scope), 1).is_some(), "known empty after recovery");
+        assert!(!before_return.request_if_current(read(&memory, Some(scope), 1), || { queued += 1; true }));
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
     fn w26_device_preferences_do_not_merge_twins_or_reusable_topology() {
         let mut a = pad("sdl-1-2#hw=756e69713a414243313233"); // uniq:ABC123
         a.vendor_id = 0x054c; a.product_id = 0x0ce6;
@@ -2291,16 +2431,16 @@ mod tests {
         memory.reconcile(Some(owner), &list, |_| Ok(Default::default()));
         let custom = DevicePreference { alias: "Left pad".into(), allow_identify: false };
         assert!(memory.apply(owner, &a_key, custom.clone(), |_, _| Err(std::io::Error::other("read-only"))).is_err());
-        assert_eq!(memory.preference(&a_key), DevicePreference::default());
+        assert_eq!(memory.preference(&a_key).expect("known account table"), DevicePreference::default());
         memory.apply(owner, &a_key, custom.clone(), |_, next| { assert_eq!(next.len(), 1); Ok(()) }).unwrap();
-        assert_eq!(memory.preference(&a_key), custom);
-        assert_eq!(memory.preference(&b_key), DevicePreference::default());
+        assert_eq!(memory.preference(&a_key).expect("known account table"), custom);
+        assert_eq!(memory.preference(&b_key).expect("known account table"), DevicePreference::default());
         memory.apply(owner, &connection, custom.clone(), |_, _| panic!("ephemeral must not persist")).unwrap();
         memory.reconcile(Some(owner), &[a.clone(), b.clone()], |_| unreachable!());
-        assert_eq!(memory.preference(&connection), DevicePreference::default());
+        assert_eq!(memory.preference(&connection).expect("known account table"), DevicePreference::default());
         let next_owner = DevicePreferenceScope { owner: 8, epoch: 2 };
         memory.reconcile(Some(next_owner), &list, |owner| { assert_eq!(owner, 8); Ok(Default::default()) });
-        assert_eq!(memory.preference(&a_key), DevicePreference::default());
+        assert_eq!(memory.preference(&a_key).expect("known account table"), DevicePreference::default());
         assert!(memory.apply(owner, &a_key, custom, |_, _| panic!("stale owner")).is_err());
     }
 
@@ -2325,8 +2465,8 @@ mod tests {
         memory.apply(owner, &b_key, old_b.clone(), ephemeral).unwrap();
         let reordered = [b.clone(), a.clone()];
         memory.reconcile_with(Some(owner), &reordered, reader, |_| unreachable!());
-        assert_eq!(memory.preference(&a_before), old_a);
-        assert_eq!(memory.preference(&b_key), old_b);
+        assert_eq!(memory.preference(&a_before).expect("known account table"), old_a);
+        assert_eq!(memory.preference(&b_key).expect("known account table"), old_b);
 
         // No empty snapshot between reports; only the captured reader changes.
         let replacement = |id: &str| Some(if id == "m42h-reused" { 11 } else { 20 });
@@ -2334,22 +2474,22 @@ mod tests {
         assert_eq!(a_endpoint.card_key(), next_endpoint.card_key(), "keep the focus key stable");
         let a_now = DevicePreferenceTarget::Connection(next_endpoint);
         memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
-        assert_eq!(memory.preference(&a_now), DevicePreference::default());
-        assert_eq!(memory.preference(&a_before), DevicePreference::default());
-        assert_eq!(memory.preference(&b_key), old_b);
+        assert_eq!(memory.preference(&a_now).expect("known account table"), DevicePreference::default());
+        assert_eq!(memory.preference(&a_before).expect("known account table"), DevicePreference::default());
+        assert_eq!(memory.preference(&b_key).expect("known account table"), old_b);
         let new_a = DevicePreference { alias: "Replacement edit".into(), allow_identify: false };
         memory.apply(owner, &a_now, new_a.clone(), ephemeral).unwrap();
-        assert_eq!(memory.preference(&a_now), new_a);
+        assert_eq!(memory.preference(&a_now).expect("known account table"), new_a);
 
         // A gap retires transient state, including an observed loss of the
         // reader while its inventory descriptor is still present.
         memory.reconcile_with(Some(owner), &reordered, |id| (id == b.id).then_some(20), |_| unreachable!());
         memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
-        assert_eq!(memory.preference(&a_now), DevicePreference::default());
-        assert_eq!(memory.preference(&b_key), old_b);
+        assert_eq!(memory.preference(&a_now).expect("known account table"), DevicePreference::default());
+        assert_eq!(memory.preference(&b_key).expect("known account table"), old_b);
         memory.reconcile_with(Some(owner), &[], |_| unreachable!(), |_| unreachable!());
         memory.reconcile_with(Some(owner), &reordered, replacement, |_| unreachable!());
-        assert_eq!(memory.preference(&b_key), DevicePreference::default());
+        assert_eq!(memory.preference(&b_key).expect("known account table"), DevicePreference::default());
     }
 
     #[test]

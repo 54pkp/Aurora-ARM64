@@ -1820,6 +1820,21 @@ fn detail_transfer_progress(d: &model::DownloadStatus) -> Option<(f32, u8)> {
         .filter(|&(_, percent)| percent < 100)
 }
 
+/// Common read-only phase caption for Detail and the recent Home card.
+fn transfer_phase_caption(
+    status: Option<&model::DownloadStatus>, verifying: bool, paused: bool, online: bool,
+) -> &'static str {
+    if paused { return t!("Paused"); }
+    if verifying { return t!("Verifying"); }
+    match status.map(|d| &d.phase) {
+        Some(model::DownloadPhase::Preparing) => t!("Preparing"),
+        Some(model::DownloadPhase::Checking) => t!("Checking"),
+        Some(model::DownloadPhase::Finishing) => t!("Finishing"),
+        Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
+        _ => t!("Downloading"),
+    }
+}
+
 /// The default Steam detail CTA opens Downloads; it does not issue Pause or
 /// Resume. Preserve the actual operation label without promising a false action.
 fn detail_transfer_button(
@@ -1828,15 +1843,7 @@ fn detail_transfer_button(
 ) -> (String, &'static str, Kind, Option<f32>) {
     if target == GameButton::Normal {
         if let MainAction::Busy { verifying, paused, .. } = a {
-            let phase = if paused { t!("Paused") }
-                else if verifying { t!("Verifying") }
-                else { match status.map(|d| &d.phase) {
-                    Some(model::DownloadPhase::Preparing) => t!("Preparing"),
-                    Some(model::DownloadPhase::Checking) => t!("Checking"),
-                    Some(model::DownloadPhase::Finishing) => t!("Finishing"),
-                    Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
-                    _ => t!("Downloading"),
-                }};
+            let phase = transfer_phase_caption(status, verifying, paused, online);
             // The legacy fraction falls back to disk bytes for unknown wire
             // totals and rounds float values. Use only the phase's own
             // real byte denominator; equality is not a ready receipt.
@@ -1980,6 +1987,28 @@ fn reconcile_detail_download_action(
                 .unwrap_or_else(|| crate::builtin::library::detail_pending_update(state, id, copy, action)),
         _ => action,
     }
+}
+
+/// Both painting and the final input edge use this projection. The Downloads
+/// surface owns a submitted-before-Accepted request that Library cannot see.
+fn detail_primary_projection(f: &mut Frame, id: AppId, copy: Option<&model::InstalledGame>,
+    action: MainAction) -> (MainAction, Option<String>) {
+    let action = reconcile_detail_download_action(action, &f.app.state, id, copy);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(game) = copy.filter(|g| g.app_id == id) {
+        return detail_verify_projection(action,
+            || with_downloads(f.app, f.actions, |dl, cx| dl.detail_integrity_status(cx, id, game)).flatten());
+    }
+    (action, None)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_verify_projection(action: MainAction, read: impl FnOnce() -> Option<String>) -> (MainAction, Option<String>) {
+    if matches!(action, MainAction::Play | MainAction::Update | MainAction::ViewPendingDownloads | MainAction::IntegrityVerification)
+        && let Some(status) = read() {
+        return (MainAction::IntegrityVerification, Some(status));
+    }
+    (action, None)
 }
 
 /// Subtitle for the already copy-scoped action. Do not resolve it again by AppID.
@@ -2210,6 +2239,7 @@ fn recent_games_fingerprint(app: &SteamApp, hidden: &std::collections::BTreeSet<
     // Replacements of an equally long catalog/history can change displayed names.
     (app.local_rev, app.apps_rev, app.player_games_rev).hash(&mut h);
     crate::offline_ui::owns_local_history(&app.state, &app.local.accounts).hash(&mut h);
+    app.state.offline_last_played.hash(&mut h);
     for row in &app.state.offline_playtime {
         row.hash(&mut h);
     }
@@ -4165,9 +4195,17 @@ impl<M> SteamModelCache<M> {
 }
 
 type HomeModelCache = SteamModelCache<super::steam_ui::home::HomeModel>;
+type PendingCollectionKeys = std::sync::Arc<[super::steam_ui::library::CollectionKey]>;
+
+struct LibraryModelAndPending {
+    model: std::sync::Arc<super::steam_ui::library::LibraryModel>,
+    pending: PendingCollectionKeys,
+}
+
 #[derive(Clone)]
 struct LibraryModelCache {
     fingerprint: u64,
+    pending: PendingCollectionKeys,
     model: std::sync::Arc<super::steam_ui::library::LibraryModel>,
     installed: InstalledCardProjection,
 }
@@ -4397,6 +4435,7 @@ fn hash_steam_catalog_source(app: &SteamApp, folders: &FolderCheck, h: &mut impl
             g.size_on_disk, std::mem::discriminant(&g.state)).hash(h);
     }
     crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(h);
+    state.offline_last_played.hash(h);
     for row in &state.offline_playtime { row.hash(h); }
     let history = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok());
     history.map(Vec::len).hash(h);
@@ -5206,18 +5245,18 @@ fn home_carousel_transfer_status<'a>(
 }
 
 fn home_carousel_status(action: Option<MainAction>, last_played: u64,
-    status: Option<&model::DownloadStatus>) -> String {
+    status: Option<&model::DownloadStatus>, online: bool) -> String {
     match action {
         Some(MainAction::Running) => t!("NOW PLAYING").to_string(),
         Some(MainAction::Play) => if last_played > 0 { ui::ago(last_played) } else { t!("Installed").to_string() },
         Some(MainAction::Busy { verifying, paused, .. }) => {
-            let percent = status.filter(|d| d.verifying() == verifying && d.paused == paused)
-                .and_then(detail_transfer_progress).map(|(_, pct)| pct);
+            let status = status.filter(|d| d.verifying() == verifying && d.paused == paused);
+            let percent = status.and_then(detail_transfer_progress).map(|(_, pct)| pct);
             if verifying && !paused {
                 return percent.map_or_else(|| t!("Verifying").to_owned(),
                     |pct| t!("Verifying… {pct}%", pct = pct));
             }
-            let label = if paused { t!("Paused") } else { t!("Downloading") };
+            let label = transfer_phase_caption(status, verifying, paused, online);
             percent.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"))
         }
         Some(MainAction::StorePage) => if last_played > 0 { ui::ago(last_played) } else { String::new() },
@@ -5232,14 +5271,50 @@ fn home_status_live_transfer_never_inherits_last_played() {
     for action in [MainAction::Update, MainAction::Queued, MainAction::Preparing,
         MainAction::DownloadIssue { paused: true, failed: true },
         MainAction::Busy { fraction: 0.5, verifying: false, paused: true }] {
-        let value = home_carousel_status(Some(action), 1, None);
+        let value = home_carousel_status(Some(action), 1, None, true);
         assert!(!value.is_empty() && value != ui::ago(1));
     }
     let verifying = model::DownloadStatus { app_id: 42, phase: model::DownloadPhase::Verifying,
         disk_done: 50, disk_total: 100, ..Default::default() };
     let action = Some(MainAction::Busy { fraction: 0.5, verifying: true, paused: false });
-    assert!(home_carousel_status(action, 1, Some(&verifying)).contains("50%"));
-    assert!(!home_carousel_status(action, 1, None).contains('%'));
+    assert!(home_carousel_status(action, 1, Some(&verifying), true).contains("50%"));
+    assert!(!home_carousel_status(action, 1, None, true).contains('%'));
+}
+
+#[test]
+fn m46c_home_and_detail_keep_proven_download_phase() {
+    use model::DownloadPhase::{Preparing, Checking, Downloading, Finishing, Verifying};
+    for (phase, online, paused, label, pct) in [
+        (Preparing, true, false, t!("Preparing"), None),
+        (Checking, true, false, t!("Checking"), None),
+        (Downloading, false, false, t!("Offline"), Some(41)),
+        (Downloading, true, false, t!("Downloading"), Some(41)),
+        (Downloading, false, true, t!("Paused"), Some(41)),
+        (Finishing, false, false, t!("Finishing"), None),
+        (Verifying, false, false, t!("Verifying"), Some(63)),
+    ] {
+        let d = model::DownloadStatus { app_id: 42, phase, paused,
+            downloaded: 41, download_total: 100, disk_done: 63, disk_total: 100,
+            ..Default::default() };
+        let verifying = d.verifying();
+        let a = MainAction::Busy { fraction: d.fraction(), verifying, paused };
+        let expected = if verifying {
+            t!("Verifying… {pct}%", pct = 63)
+        } else {
+            pct.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"))
+        };
+        let detail = pct.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"));
+        assert_eq!(home_carousel_status(Some(a), 0, Some(&d), online), expected);
+        assert_eq!(detail_transfer_button(a, GameButton::Normal, Some(&d), false, online).0,
+            format!("{} · {detail}", t!("View Downloads")));
+        if phase == Downloading && !paused {
+            let stale_flags = model::DownloadStatus { paused: true, ..d };
+            assert_eq!(home_carousel_status(Some(a), 0, Some(&stale_flags), online), t!("Downloading"));
+            assert_eq!(home_carousel_status(Some(a), 0, None, online), t!("Downloading"));
+        }
+    }
+    assert_eq!(home_carousel_status(Some(MainAction::Queued), 0, None, false), t!("Queued"));
+    assert_eq!(home_carousel_status(Some(MainAction::Play), 0, None, false), t!("Installed"));
 }
 
 #[cfg(test)]
@@ -5277,7 +5352,7 @@ fn w53_home_recent_transfer_axis_rejects_foreign_copy_unknown_and_false_full() {
         state.apply(&client::Event::Download(d.clone()));
         let action=MainAction::Busy{fraction:d.fraction(),verifying:d.verifying(),paused:d.paused};
         let status=home_carousel_transfer_status(&state,42,Some(&copy),Some(copy.state));
-        let label=home_carousel_status(Some(action),1,status);
+        let label=home_carousel_status(Some(action),1,status,state.online());
         let (detail,_,_,bar)=detail_transfer_button(action,GameButton::Normal,status,false,true);
         if let Some(pct)=expected {
             assert!(label.ends_with(&format!("{pct}%")) && detail.ends_with(&format!("{pct}%")));
@@ -5287,7 +5362,7 @@ fn w53_home_recent_transfer_axis_rejects_foreign_copy_unknown_and_false_full() {
         }
         assert!(!label.contains("100%"));
         assert!(!home_carousel_status(Some(action),1,
-            home_carousel_transfer_status(&state,42,Some(&other),Some(other.state))).contains('%'));
+            home_carousel_transfer_status(&state,42,Some(&other),Some(other.state)),state.online()).contains('%'));
         assert!(home_carousel_transfer_status(&state,43,Some(&copy),Some(copy.state)).is_none());
         assert!(home_carousel_transfer_status(&state,42,None,Some(copy.state)).is_none());
     }
@@ -5529,6 +5604,129 @@ fn w53_home_recent_name_uses_only_current_exact_owned_catalog() {
 }
 
 
+fn home_play_next_eligible(
+    id: AppId, app: &model::OwnedApp, hidden: &std::collections::BTreeSet<AppId>,
+    playing: Option<AppId>,
+) -> bool {
+    id != 0 && app.app_id == id && game_kind(Some(&app.kind))
+        && !hidden.contains(&id) && playing != Some(id)
+}
+
+fn home_play_next_candidates(
+    state: &client::State, installed: Option<&InstalledRows>,
+    hidden: &std::collections::BTreeSet<AppId>,
+) -> Vec<client::store_recs::PlayNextCandidate> {
+    let Some(apps) = state.apps.as_ref() else { return Vec::new(); };
+    let history_map: std::collections::HashMap<AppId, u32> =
+        match state.player_games.get(&state.steam_id) {
+            Some(Ok(list)) => list.iter()
+                .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
+                .collect(),
+            _ => Default::default(),
+        };
+    let owned: Vec<_> = apps.iter()
+        .filter(|&(id, app)| home_play_next_eligible(*id, app, hidden, state.playing))
+        .map(|(&id, _)| (id, history_map.get(&id).copied(),
+            installed.map(|rows| rows.contains_key(&id))))
+        .collect();
+    client::store_recs::build_play_next_candidates_scoped(&owned, HOME_PLAY_NEXT_LIMIT)
+}
+
+#[test]
+fn m45g_home_play_next_filters_before_limiting_and_backfills_from_current_games() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut state = client::State::default();
+    state.steam_id = 41;
+    let ineligible = (1..=8).map(|id| (id, ["tool", "application", "video", "dlc", "music"][id as usize % 5]));
+    let library = [(100, "game"), (101, "demo"), (102, ""), (103, "game"), (104, "game")];
+    state.apps = Some(ineligible.chain(library).map(|(id, kind)|
+        (id, model::OwnedApp { app_id: id, kind: kind.into(), ..Default::default() })).collect());
+    state.apps.as_mut().unwrap().insert(88, model::OwnedApp { app_id: 108, kind: "game".into(), ..Default::default() });
+    let installed = BTreeMap::from_iter((1..=8).map(|id| (id, 0)));
+    state.player_games.insert(41, Ok((1..=8).map(|id| (id, 0))
+        .chain([(100, 0), (101, 12), (102, 80), (103, 0), (104, 0)])
+        .map(|(app_id, playtime_minutes)| model::PlayerGame {
+            app_id, name: String::new(), playtime_minutes, playtime_2weeks: 0,
+            last_played: None, icon: None,
+        }).collect()));
+    state.playing = Some(103);
+    let ranked = home_play_next_candidates(&state, Some(&installed), &BTreeSet::from([104]));
+    assert_eq!(ranked.iter().map(|candidate| candidate.app_id).collect::<Vec<_>>(), [100, 101, 102]);
+    state.apps = None;
+    assert!(home_play_next_candidates(&state, None, &BTreeSet::new()).is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HomePlayNextViewer {
+    owner: model::SteamId,
+    launch_epoch: u64,
+    demo: bool,
+    signed_in: bool,
+}
+
+fn home_play_next_viewer(app: &SteamApp) -> HomePlayNextViewer {
+    HomePlayNextViewer {
+        owner: app.state.steam_id,
+        launch_epoch: app.state.launch_epoch,
+        demo: app.demo || app.state.account == "demo",
+        signed_in: app.state.phase == client::state::Phase::LoggedIn,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HomePlayNextTrace {
+    viewer: HomePlayNextViewer,
+    visit: u64,
+    in_game: bool,
+    targets: [Option<Id>; HOME_PLAY_NEXT_LIMIT],
+}
+
+fn guard_home_play_next_transition(
+    bp: &mut BigPicture, ui: &Ui, model: &super::steam_ui::home::HomeModel,
+    viewer: HomePlayNextViewer,
+) {
+    let key = Id::unique(("home-play-next-trace", ui.ctx().viewport_id()));
+    let mut targets = model.play_next_focus_ids();
+    let current = HomePlayNextTrace {
+        viewer, visit: bp.page_focus_epoch, in_game: bp.in_game(),
+        targets: std::array::from_fn(|_| targets.next()),
+    };
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<HomePlayNextTrace>(key);
+        data.insert_temp(key, current);
+        previous
+    });
+    let Some(previous) = previous else { return; };
+    let same_viewer = previous.viewer == current.viewer;
+    if same_viewer && previous.visit == current.visit && previous.in_game == current.in_game
+        && previous.targets == current.targets
+    {
+        return;
+    }
+    // Contacts are bound to what was painted, even if a newer same-ID card
+    // occupies exactly the same rectangle.
+    super::steam_ui::home::retire_play_next_contacts(ui);
+    let Some(id) = bp.focus.current else { return; };
+    let old_slot = previous.targets.iter().position(|&target| target == Some(id));
+    let survives = current.targets.contains(&Some(id));
+    if old_slot.is_none() && !survives { return; }
+    bp.focus.take_press();
+    if same_viewer && survives {
+        // Keep the exact surviving controller selection and reveal new geometry.
+        if !bp.focus.by_pointer { bp.focus.moved = true; }
+        return;
+    }
+    let fallback = if same_viewer {
+        old_slot.and_then(|slot| {
+            let count = current.targets.iter().flatten().count();
+            current.targets[slot.min(count.saturating_sub(1))]
+        })
+    } else {
+        None
+    };
+    bp.focus.redirect_direction(fallback.unwrap_or_else(|| bp.steam_home_tab.id()));
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -5657,7 +5855,7 @@ fn build_home_model(
                 copy.as_ref(), manifest_state, home_builds.and_then(|m| m.get(&app_id)));
             let status = (!f.app.demo).then(|| home_carousel_transfer_status(
                 &f.app.state, app_id, copy.as_ref(), manifest_state)).flatten();
-            let status_label = home_carousel_status(action, last_played, status);
+            let status_label = home_carousel_status(action, last_played, status, f.app.state.online());
             HomeCarouselCard {
                 app_id,
                 focus_id,
@@ -5715,36 +5913,7 @@ fn build_home_model(
     };
 
     // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
-    let owned_for_play_next: Vec<(AppId, Option<u32>, Option<bool>)> = f
-        .app
-        .state
-        .apps
-        .as_ref()
-        .map(|apps| {
-            let history_map: std::collections::HashMap<AppId, u32> =
-                match f.app.state.player_games.get(&f.app.state.steam_id) {
-                    Some(Ok(list)) => list
-                        .iter()
-                        .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
-                        .collect(),
-                    _ => Default::default(),
-                };
-            apps.values()
-                .filter(|a| {
-                    !a.is_dlc()
-                        && !local::is_music_kind(&a.kind)
-                        && !hidden.contains(&a.app_id)
-                        && playing != Some(a.app_id)
-                })
-                .map(|a| {
-                    let mins = history_map.get(&a.app_id).copied();
-                    let is_inst = installed.map(|rows| rows.contains_key(&a.app_id));
-                    (a.app_id, mins, is_inst)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let play_next = client::store_recs::build_play_next_candidates_scoped(&owned_for_play_next, HOME_PLAY_NEXT_LIMIT);
+    let play_next = home_play_next_candidates(&f.app.state, installed, hidden);
     let mut recommended: Vec<HomeRecommendedCard> = Vec::with_capacity(16);
     for cand in play_next {
         let aid = cand.app_id;
@@ -5851,10 +6020,28 @@ fn apply_home_action(
     f: &mut Frame,
     action: super::steam_ui::home::HomeAction,
     model: &super::steam_ui::home::HomeModel,
+    painted_play_next_viewer: HomePlayNextViewer,
 ) {
-    use super::steam_ui::home::HomeAction;
+    use super::steam_ui::home::{HomeAction, HomeTab};
     match action {
         HomeAction::OpenGame(id) => open_game(bp, f, id),
+        HomeAction::OpenPlayNext(id) => {
+            if bp.page() != Page::Tab(Tab::Home) || bp.steam_home_tab != HomeTab::Recommended
+                || f.app.exiting || !painted_play_next_viewer.signed_in || painted_play_next_viewer.owner == 0
+                || home_play_next_viewer(f.app) != painted_play_next_viewer
+                || !model.has_play_next_card(id)
+            {
+                return;
+            }
+            let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
+            if f.app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_some_and(|app| home_play_next_eligible(id, app, &hidden, f.app.state.playing))
+            {
+                // A retired Library recommendation is not permission to open
+                // the Store page with the same AppID.
+                bp.open(Page::Game(id), f.now);
+            }
+        }
         HomeAction::OpenOptions(id) => bp.open_game_gear_menu(id, f.now),
         HomeAction::OpenLibrary => bp.switch_tab(Tab::Library, f.now, true),
         HomeAction::OpenStore => bp.switch_tab(Tab::Store, f.now, true),
@@ -6199,6 +6386,38 @@ fn w33_home_recs_retry_and_hidden_scope(){
     assert_ne!(old,new);assert_eq!(HiddenView::fresh(new).filter,HiddenFilter::All);
 }
 
+pub(super) fn paint_home_replay(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    use super::steam_ui::home::ReplayEffect;
+    let ctx = ui.ctx();
+    if bp.page() != Page::Tab(Tab::Home) || bp.in_game() || f.app.state.playing.is_some()
+        || !bp.can_restore_qam() || !super::quick_access::native_qam_uncovered(bp, ctx) { return; }
+    let Some(mut tour) = bp.home_replay.take() else { return };
+    let frame = ctx.cumulative_frame_nr();
+    let rect = tour.landmark(ctx.cumulative_pass_nr());
+    if let Some((target, clip)) = rect
+        && !clip.contains_rect(target) && target.is_finite() && clip.is_positive()
+    {
+        let sc = bp.scroller("page");
+        let delta = if target.bottom() > clip.bottom() {target.bottom() - clip.bottom() + 4.0}
+            else if target.top() < clip.top() {target.top() - clip.top() - 4.0} else {0.0};
+        let next = (sc.pos + delta).max(0.0);
+        if delta.abs()>0.5 && (sc.target-next).abs()>0.5 { sc.target = next; ctx.request_repaint(); }
+    }
+    match tour.paint(ctx, f.view) {
+        ReplayEffect::Stay => bp.home_replay = Some(tour),
+        effect @ (ReplayEffect::Finish | ReplayEffect::Shortcuts) => {
+            bp.home_replay_retired = Some(frame);
+            bp.queued.clear();
+            bp.handoff_tap = None;
+            if effect == ReplayEffect::Shortcuts && bp.can_restore_qam() {
+                bp.quick_access = Some(super::quick_access::QuickAccess::from_replay_shortcuts(f.now));
+                bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenRightQam);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut manage = None;
     let s = f.s;
@@ -6208,7 +6427,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let installed = folders.ready.get();
     let recent = cached_recent_games(ui, f.app, &hidden);
     if bp.is_steam_skin() {
-        maybe_request_home_store_recs(ui.ctx(), f.app);
+        if bp.home_replay.is_none() { maybe_request_home_store_recs(ui.ctx(), f.app); }
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
@@ -6220,7 +6439,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let owner = home_friend_owner(f.app);
         let language = i18n::language().steam_name();
         let activity = if bp.steam_home_tab == HomeTab::Friends {
-            request_home_friends_activity(ui.ctx(), f.app, owner, language, false);
+            if bp.home_replay.is_none() { request_home_friends_activity(ui.ctx(), f.app, owner, language, false); }
             home_friends_activity(&f.app.state, owner, language)
         } else {
             HomeFriendActivity::Inactive
@@ -6232,6 +6451,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
             now_unix() / 60, &pinned, &activity, &specials, &store_recommendations);
         let key = Id::unique(("steam-home-model", bp.in_game()));
+        let play_next_viewer = home_play_next_viewer(f.app);
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
@@ -6240,6 +6460,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
             });
+        guard_home_play_next_transition(bp, ui, &model, play_next_viewer);
         if let Some(previous) = previous {
             if !std::sync::Arc::ptr_eq(&previous.model, &model)
                 && (previous.model.store_scope != model.store_scope
@@ -6278,11 +6499,19 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
         }
         let notice = home_recs_notice(ui.ctx(), f.app, bp.steam_home_tab, model.store_unconfirmed, confirmed_empty);
+        let touring = bp.home_replay.is_some();
+        if let Some(tour) = bp.home_replay.as_mut() {
+            tour.clear_landmark();
+            if bp.focus.current != Some(tour.tab().id()) { bp.focus.moved = true; }
+            bp.focus.current = Some(tour.tab().id());
+            bp.focus.by_pointer = false;
+        }
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref(), notice);
+        let action = action.filter(|_| !touring); // annotate, never activate an underlying control
         let current_scope = home_news_source_scope(bp, f.app, updates_only);
         finish_home_news_source(ui.ctx(), source_scope.filter(|scope| Some(scope) == current_scope.as_ref()), &news);
         if let Some(act) = action {
-            apply_home_action(bp, ui, f, act, model.as_ref());
+            apply_home_action(bp, ui, f, act, model.as_ref(), play_next_viewer);
         }
         return height;
     }
@@ -9083,6 +9312,7 @@ fn library_fingerprint(
         .hash(&mut h);
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts).hash(&mut h);
+    f.app.state.offline_last_played.hash(&mut h);
     for row in &f.app.state.offline_playtime {
         row.hash(&mut h);
     }
@@ -9607,6 +9837,21 @@ mod w22_library_search_sort {
     }
 
     #[test]
+    fn m45v_recent_grid_uses_the_same_persisted_date_as_the_card() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 2, account: "fixture".into() });
+        state.apply(&client::Event::OfflinePlayHistory { owner: 2, rows: vec![(42, 60, 60, Some(300))] });
+        let old = model::PlayerGame { app_id: 41, last_played: Some(200), ..Default::default() };
+        let mut rows = [41, 42].into_iter().map(|id| {
+            let history = crate::offline_ui::indexed_play_history(&state, id, None, Some(&old));
+            row(id, "Same title".into(), true, history.last.unwrap_or(0), None, None)
+        }).collect();
+        order_steam_library_rows(&mut rows, "", Sort::Recent, Some(Sort::Recent), None, None);
+        assert_eq!(rows.iter().map(|r| (r.item.app_id, r.item.last_played_unix)).collect::<Vec<_>>(),
+            [(42, Some(300)), (41, Some(200))]);
+    }
+
+    #[test]
     fn explicit_default_choice_is_scoped_and_never_revives_after_change() {
         let current = scope();
         let mut view = LibraryView::default();
@@ -10093,6 +10338,7 @@ fn steam_library_source_fingerprint(ui: &Ui, app: &SteamApp, folders: &FolderChe
     (folders.fingerprint, folder_digest, history_digest).hash(&mut h);
     ordinary_install_inventory_complete(app).hash(&mut h);
     crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
+    state.offline_last_played.hash(&mut h);
     for row in &state.offline_playtime { row.hash(&mut h); }
     // Launch/transfer progress belongs to Home, not the Library catalog.
     h.finish()
@@ -10990,6 +11236,11 @@ fn w53_library_projection_retires_when_unpainted_personal_date_becomes_valid() {
 
 pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
+    cached_library_model_and_pending(bp, ui, f, collect_languages).model
+}
+
+fn cached_library_model_and_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+    -> LibraryModelAndPending {
     let inputs = steam_library_inputs(bp, ui, f);
     let fp = steam_library_fingerprint(bp, ui, f, &inputs, collect_languages);
     let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
@@ -11010,9 +11261,9 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         if !current_stamp.demo {
             super::steam_ui::library::publish_installed_card_copies(ui, &cache.model, copies);
         }
-        return cache.model;
+        return LibraryModelAndPending { model: cache.model, pending: cache.pending };
     }
-    let (model, installed) = build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs);
+    let (model, installed, pending) = build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs);
     let model = std::sync::Arc::new(model);
     let clock = library_projection_sort_clock(sort_now, &model.games, &model.shortcuts, library_raw_personal_dates(f.app));
     let copies = if f.app.exiting { Default::default() }
@@ -11021,10 +11272,10 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         super::steam_ui::library::publish_installed_card_copies(ui, &model, copies);
     }
     ui.ctx().data_mut(|d| {
-        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone(), installed });
+        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone(), installed, pending: pending.clone() });
         d.insert_temp(clock_key, clock);
     });
-    model
+    LibraryModelAndPending { model, pending }
 }
 
 // The Filter/Sort overlay owns its return type; do not deep-clone a cached grid
@@ -11502,7 +11753,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 }
 
 fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
-    -> (super::steam_ui::library::LibraryModel, InstalledCardProjection) {
+    -> (super::steam_ui::library::LibraryModel, InstalledCardProjection, PendingCollectionKeys) {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
         LibraryTab, LibraryTabCounts,
@@ -11530,6 +11781,10 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
     let dynamic = collections_snapshot.dynamic.as_slice();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
+    // Only keys observed in this very Shelf enumeration can be pending. Never
+    // preserve a count, member list, name, or action for an unresolved card.
+    #[allow(unused_mut)]
+    let mut pending = Vec::new();
     let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
     insert_authorized_static_collections(&mut collection_index, owner, steam_collections, hidden);
@@ -11559,6 +11814,10 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
                 // header and a safe Back, never its cached members or count.
                 collection_index.insert(key, name, BTreeSet::new(), true);
                 local_drill_pending = true;
+            } else if super::identity::viewer(&f.app.state) == Some(owner)
+                && f.app.state.launch_epoch != 0 && bp.steam_library_tab == LibraryTab::Collections
+                && bp.steam_library_collection.is_none() {
+                pending.push(key);
             } else if bp.steam_library_tab != LibraryTab::Collections {
                 // Other tab headers count groups, not unresolved members.
                 collection_index.insert(key, name, BTreeSet::new(), true);
@@ -12126,7 +12385,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
         loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam),
-    }, installed)
+    }, installed, pending.into())
 }
 
 #[derive(Clone)]
@@ -12136,6 +12395,7 @@ struct CollectionReturn {
     key: super::steam_ui::library::CollectionKey,
     opener: Id,
     scroll: super::focus::Scroller,
+    waiting: bool,
 }
 
 fn collection_return_slot(bp: &BigPicture) -> Id {
@@ -12145,7 +12405,7 @@ fn collection_return_slot(bp: &BigPicture) -> Id {
 fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, login:u64, key: &super::steam_ui::library::CollectionKey) {
     let slot = collection_return_slot(bp);
     let saved = bp.focus.current.filter(|_|login!=0).map(|opener| CollectionReturn {
-        visit: bp.page_focus_epoch, login, key: key.clone(), opener, scroll: *bp.scroller("page"),
+        visit: bp.page_focus_epoch, login, key: key.clone(), opener, scroll: *bp.scroller("page"), waiting: false,
     });
     ctx.data_mut(|data| {
         data.remove::<CollectionReturn>(slot);
@@ -12158,17 +12418,29 @@ fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, login:u6
 fn restore_collection_return(
     bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId, login:u64,
     parent_interactive: bool, cards: &[super::steam_ui::library::LibraryCollectionCard],
+    pending: &[super::steam_ui::library::CollectionKey],
 ) -> Option<Option<Id>> {
     if !parent_interactive { return None; }
     let slot = collection_return_slot(bp);
-    let saved = ctx.data_mut(|d| {
-        let saved = d.get_temp::<CollectionReturn>(slot)?;
-        d.remove::<CollectionReturn>(slot);
-        Some(saved)
-    })?;
-    if saved.visit != bp.page_focus_epoch { return None; }
-    let valid = login!=0 && login==saved.login && saved.key.owner() == owner
-        && cards.iter().filter(|card| card.key == saved.key).count()==1;
+    let mut saved = ctx.data(|d| d.get_temp::<CollectionReturn>(slot))?;
+    if saved.visit != bp.page_focus_epoch {
+        ctx.data_mut(|d| d.remove::<CollectionReturn>(slot));
+        return None;
+    }
+    let same = login != 0 && login == saved.login && saved.key.owner() == owner;
+    let matches = cards.iter().filter(|card| card.key == saved.key).count();
+    if same && matches == 0 && pending.iter().filter(|key| **key == saved.key).count() == 1 {
+        if saved.waiting { return None; } // warm waiting frames do not block fresh navigation
+        saved.waiting = true;
+        ctx.data_mut(|d| d.insert_temp(slot, saved));
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.current = None;
+        *bp.scroller("page") = Default::default();
+        return Some(None); // reject the departing child's action on the first root paint
+    }
+    ctx.data_mut(|d| d.remove::<CollectionReturn>(slot));
+    let valid = same && matches == 1 && !pending.contains(&saved.key);
     *bp.scroller("page") = if valid { saved.scroll } else { Default::default() };
     bp.focus.current = valid.then_some(saved.opener);
     bp.focus.by_pointer = false;
@@ -12223,25 +12495,65 @@ fn collection_return_restores_exact_card_and_scroll_once() {
         remember_collection_return(&mut bp, &ctx, 9, &source);
         bp.focus.current = None;
         *bp.scroller("page") = Default::default();
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, false, &cards), None);
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), Some(expect_restore.then_some(opener)));
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, false, &cards, &[]), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards, &[]), Some(expect_restore.then_some(opener)));
         assert_eq!(bp.focus.current, expect_restore.then_some(opener));
         let s = bp.scroller("page");
         assert_eq!((s.pos, s.target), if expect_restore { (412.0, 435.0) } else { (0.0, 0.0) });
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards, &[]), None);
     }
     bp.focus.current = Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 10, true, &[card(source.clone())]), Some(None));
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 10, true, &[card(source.clone())], &[]), Some(None));
     bp.focus.current=Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source.clone()),card(source.clone())]), Some(None));
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source.clone()),card(source.clone())], &[]), Some(None));
     bp.focus.current=Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
     bp.focus.current = None;
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source)]), None);
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source)], &[]), None);
     assert_eq!(bp.focus.current, None);
+}
+
+#[test]
+fn w53_pending_local_collection_return_requires_the_original_projected_key() {
+    use super::steam_ui::library::{CollectionKey, LibraryCollectionCard, collection_card_id};
+    let key = CollectionKey::LocalGroup { owner: 7, id: 13 };
+    let other = CollectionKey::LocalGroup { owner: 7, id: 14 };
+    let make_card = |key| LibraryCollectionCard { key, name: "Same title".into(), count: 0,
+        eligible_total: Some(0), read_only_steam: false, collage_apps: vec![],
+        typed_collage: vec![], typed_missing: 0 };
+    for outcome in ["ready-empty", "deleted", "filtered", "same-title", "owner", "login", "visit"] {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let opener = collection_card_id(&key);
+        bp.focus.current = Some(opener);
+        bp.scroller("page").pos = 210.0;
+        bp.scroller("page").target = 244.0;
+        remember_collection_return(&mut bp, &ctx, 9, &key);
+        // A retained drill paint must not consume the eventual root return.
+        let absent = [make_card(other.clone())];
+        let unresolved = std::slice::from_ref(&key);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,false,&absent,unresolved),None);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&absent,unresolved),Some(None));
+        assert_ne!(bp.focus.current,Some(opener));
+        assert_eq!(bp.scroller("page").pos,0.0);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&absent,unresolved),None);
+        let cards = match outcome {
+            "deleted" | "filtered" => vec![],
+            "same-title" => vec![make_card(other.clone())],
+            _ => vec![make_card(other.clone()),make_card(key.clone())],
+        };
+        if outcome=="visit" { bp.page_focus_epoch+=1; }
+        let current = restore_collection_return(&mut bp,&ctx,if outcome=="owner" { 8 } else { 7 },
+            if outcome=="login" { 10 } else { 9 },true,&cards,&[]);
+        let valid = outcome == "ready-empty";
+        assert_eq!(current, (outcome!="visit").then_some(valid.then_some(opener)), "{outcome}");
+        let sc = bp.scroller("page");
+        assert_eq!((sc.pos,sc.target),if valid { (210.0,244.0) } else { (0.0,0.0) }, "{outcome}");
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&[make_card(key.clone())],&[]),None);
+    }
 }
 
 /// A new facet collection is a child of the *actual* filter drawer. An
@@ -12339,16 +12651,35 @@ mod dynamic_filter_editor {
 
     fn bind_catalog_install(ui:&Ui,f:&mut Frame,owner:u64,mut rows:Vec<groups::CollectionCatalogRow>)->Vec<groups::CollectionCatalogRow>{
         let folders = check_folders(ui, f.app);
-        let ready = (!f.app.local.steam_root.as_os_str().is_empty()
+        let inventory = folder_rows(f.app);
+        let current = owner != 0 && f.app.state.steam_id == owner && f.app.state.launch_epoch != 0
+            && folders.probe_stamp == folder_probe_stamp(&f.app.state, f.app.demo,
+                f.app.local_rev, f.app.apps_rev, inventory);
+        let ready = (current && !f.app.local.steam_root.as_os_str().is_empty()
             && folders.all_ready.get().is_some()).then(|| folders.ready.get()).flatten();
+        // The worker publishes outcomes before ready. Freeze both lookups for
+        // this binding; a pending or stale receipt must never prove absence.
+        let outcomes = ready.and_then(|_| folders.folder_observations.get());
         let complete = !f.app.local.libraries.is_empty() && f.app.local.incomplete_scans.is_empty();
+        let candidates: std::collections::BTreeSet<_> = inventory.iter().map(|row| row.app_id).collect();
         groups::bind_dynamic_install(&mut rows, owner, |id|
-            (local_observation(ready.map(|m| m.contains_key(&id)), complete), None));
+            (local_observation(id, candidates.contains(&id), current, complete, ready, outcomes, inventory), None));
         rows
     }
 
-    fn local_observation(found: Option<bool>, complete: bool) -> Option<bool> {
-        match found { Some(true) => Some(true), Some(false) if complete => Some(false), _ => None }
+    fn local_observation(app: AppId, has_candidate: bool, scope_current: bool, complete: bool,
+        ready: Option<&InstalledRows>, outcomes: Option<&FolderObservations>,
+        rows: &[model::InstalledGame]) -> Option<bool> {
+        use library_search::LibraryInstallObservation as O;
+        // Preserve the former terminal-ready gate even for a known no-candidate
+        // row. Reuse the ordinary Installed grid's exact-index, receipt and
+        // incomplete-inventory semantics instead of interpreting a ready miss.
+        ready?;
+        match ordinary_install_observation(app, has_candidate, scope_current, complete, ready, outcomes, rows).0 {
+            O::Verified => Some(true),
+            O::Absent => Some(false),
+            O::Pending | O::Unavailable => None,
+        }
     }
 
     fn positive_context(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
@@ -12560,10 +12891,39 @@ mod dynamic_filter_editor {
         use super::*;
         #[test]
         fn w35_dynamic_incomplete_scan_is_not_a_negative_install_observation() {
-            assert_eq!(local_observation(None,true),None);
-            assert_eq!(local_observation(Some(false),false),None);
-            assert_eq!(local_observation(Some(true),false),Some(true));
-            assert_eq!(local_observation(Some(false),true),Some(false));
+            let ready = InstalledRows::new();
+            assert_eq!(local_observation(42,false,true,true,None,None,&[]),None);
+            assert_eq!(local_observation(42,false,true,false,Some(&ready),None,&[]),None);
+            assert_eq!(local_observation(42,false,true,true,Some(&ready),None,&[]),Some(false));
+        }
+
+        #[test]
+        fn w53_dynamic_folder_observation_preserves_unknown_sibling_and_exact_absence() {
+            use library_search::LibraryInstallObservation as O;
+            let root = std::path::Path::new(if cfg!(windows) { "C:/synthetic" } else { "/synthetic" });
+            let row = |name: &str| model::InstalledGame {
+                app_id:42, name:name.into(), install_dir:root.join(name), library:root.join(name),
+                size_on_disk:0, last_updated:None, last_update_bytes:None, last_played:None,
+                playtime_minutes:None, state:model::InstallState::Installed,
+            };
+            let rows = [row("A"), row("B")];
+            let paths = || rows.iter().enumerate().map(|(i,row)|
+                (row.app_id,i,row.install_dir.clone())).collect();
+            let (valid,observed) = folder_path_observations(paths(), Default::default(),
+                |path| if path.ends_with("A") { O::Absent } else { O::Unavailable });
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),Some(&observed),&rows),None);
+            let (valid,observed) = folder_path_observations(paths(), Default::default(),
+                |path| if path.ends_with("A") { O::Unavailable } else { O::Verified });
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,false,Some(&ready),Some(&observed),&rows),Some(true));
+            assert_eq!(local_observation(42,true,false,true,Some(&ready),Some(&observed),&rows),None);
+            let (valid,observed) = folder_path_observations(paths(), Default::default(), |_| O::Absent);
+            let ready = reachable_rows(valid, |_| true);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),Some(&observed),&rows),Some(false));
+            assert_eq!(local_observation(42,true,true,false,Some(&ready),Some(&observed),&rows),None);
+            assert_eq!(local_observation(42,true,true,true,Some(&ready),None,&rows),None);
+            assert_eq!(local_observation(77,false,true,true,Some(&ready),Some(&observed),&rows),Some(false));
         }
         #[test]
         fn w35_dynamic_return_only_to_same_login_and_exact_parent_visit() {
@@ -13063,7 +13423,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             *bp.scroller("page") = saved.scroll;
             invalidate_import_discovery(ui.ctx());
         }
-        let model = cached_library_model(bp, ui, f, false);
+        let LibraryModelAndPending { model, pending } = cached_library_model_and_pending(bp, ui, f, false);
         let import_transition = super::shortcuts::library_import_transition(ui.ctx());
         if import_transition {
             bp.focus.pause_frame();
@@ -13075,7 +13435,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             && model.active_tab == super::steam_ui::library::LibraryTab::Collections
             && model.drilled_collection.is_none();
         let restored = restore_collection_return(bp, ui.ctx(), super::identity::viewer(&f.app.state).unwrap_or(0),
-            f.app.state.launch_epoch, collection_interactive, &model.collections);
+            f.app.state.launch_epoch, collection_interactive, &model.collections, &pending);
         // The host sampled the (possibly deleted) child offset before this call.
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
@@ -14379,7 +14739,7 @@ fn build_game_detail_model_with(
             lib.detail_action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
-        let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
+        let (action, integrity_label) = detail_primary_projection(f, id, installed.as_ref(), action);
         let target = detail_game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
@@ -14394,6 +14754,8 @@ fn build_game_detail_model_with(
             .flatten();
         let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
+        } else if let Some(label) = integrity_label {
+            (label, icons::CLOCK, Kind::Muted, None)
         } else if let Some(label) = detail_launch_preparation_label(stage, i18n::language()) {
             (label.to_owned(), icons::CLOCK, Kind::Muted, None)
         } else {
@@ -15263,7 +15625,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
-    let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
+    let (action, _) = detail_primary_projection(f, id, copy.as_ref(), action);
     let login_epoch = f.app.qam_identity_epochs().0;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_job = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
@@ -15589,7 +15951,7 @@ fn native_detail_play_copy(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: 
         || !super::steam_ui::detail::family_primary_release_current(bp,ui,f,id,false) { return None; }
     let copy = bp.installation(f.app,id)?.clone();
     let action = with_library(f.app,f.actions,|lib,cx| lib.detail_action_for_copy(cx,id,Some(&copy)))?;
-    let action = reconcile_detail_download_action(action,&f.app.state,id,Some(&copy));
+    let (action, _) = detail_primary_projection(f, id, Some(&copy), action);
     if action != MainAction::Play || detail_game_button(bp.in_game(),f.app.state.playing,id,action) != GameButton::Normal {
         return None;
     }
@@ -15985,7 +16347,7 @@ fn dispatch_game_detail_action(
                 lib.detail_action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
-            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
+            let (main_act, _) = detail_primary_projection(f, id, installed.as_ref(), main_act);
             let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
@@ -16229,7 +16591,7 @@ fn gear_host_model(
     let library = with_library(f.app, f.actions, |lib, cx| (
         lib.detail_action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
     ));
-    let action = library.map(|(action, _, _)| reconcile_detail_download_action(action, &f.app.state, id, copy));
+    let action = library.map(|(action, _, _)| detail_primary_projection(f, id, copy, action).0);
     let state = &f.app.state;
     let trusted = !f.app.demo && !f.app.exiting && id != 0 && state.launch_epoch != 0
         && crate::offline_ui::session_owner(state).is_some();
@@ -17524,12 +17886,12 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
 
     let copy_unavailable = detail_copy_unavailable(bp, id, installed.as_ref());
-    let action = if copy_unavailable {
-        MainAction::StorePage
+    let (action, integrity_label) = if copy_unavailable {
+        (MainAction::StorePage, None)
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, installed.as_ref()))
             .unwrap_or(MainAction::StorePage);
-        reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
+        detail_primary_projection(f, id, installed.as_ref(), action)
     };
     if f.y {
         bp.open(Page::GameManage(id), f.now);
@@ -17550,6 +17912,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
+    } else if let Some(label) = integrity_label.filter(|_| target == GameButton::Normal) {
+        (label, icons::CLOCK, Kind::Muted, None)
     } else { main_button(action, target, preparation == crate::launch_popup::Preparation::Steam) };
     let main_id = Id::unique(("bp-game-main", id));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -18497,6 +18861,220 @@ fn controller_calibration_values(
         .then(read)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn controller_axes_readback<E>(
+    route: &ControllerCalibrationRoute<E>,
+    sample: controller_stick_feed::ReadOnlyStickSample,
+) -> super::steam_ui::controller::ControllerAxesReadback {
+    use super::steam_ui::controller::{ControllerAxesReadback, SelectedStickCalibration};
+    ControllerAxesReadback {
+        owner: route.visit.owner, app: route.visit.app, visit: route.visit.opened,
+        instance: sample.instance, observation: sample.observation, left: sample.left, right: sample.right,
+        calibration: if route.target.is_some() {
+            Some(sample.calibration.unwrap_or(SelectedStickCalibration::Unknown))
+        } else {
+            None // Original unscoped global route.
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_selected_calibration_gauge_pairs_saved_side_with_current_sample() {
+    use super::steam_ui::controller::{self, ControllerAxesReadback, SelectedStickCalibration as Source};
+    use super::steam_ui::controller::controller_calibration_paint::{
+        CALIBRATION_DOT_HALO, CALIBRATION_INNER_FILL, CALIBRATION_OUTER_FILL,
+    };
+    use super::system::display_ergonomics::ViewScalePreference;
+    use controller_stick_feed::{ReadOnlyStickFeed, ReadOnlyStickTarget, selected_stick_calibration};
+    use std::time::{Duration, Instant};
+
+    fn pad(id: &str, vendor: u16, x: f32) -> client::DetectedController {
+        client::DetectedController {
+            id: id.into(), name: "Same printed model name".into(), family: client::ControllerFamily::Generic,
+            vendor_id: vendor, product_id: 42, connection: client::ConnectionKind::Wired,
+            slot: Some(vendor as usize), battery_percent: None, backend: "SDL3",
+            has_rumble: false, has_gyro: false,
+            live: client::LiveInput {
+                raw_lx: x, raw_rx: x,
+                pad_test: client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() },
+                ..Default::default()
+            },
+        }
+    }
+    fn report(controllers: Vec<client::DetectedController>) -> client::DetectionSnapshot {
+        client::DetectionSnapshot { backend: "SDL3", controllers, note: None }
+    }
+    fn render(
+        axes: Option<ControllerAxesReadback>, global: client::PadCalibration,
+        scale: f32, wide: bool, context: &egui::Context,
+    ) -> (Vec<String>, Vec<(egui::Pos2, f32)>, Vec<egui::Pos2>) {
+        let mut focus = Focus::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(
+            if wide { 1160.0 * scale } else { 760.0 * scale }, 920.0 * scale,
+        ));
+        let mut out = context.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let (_, back) = controller::draw_calibration_with_axes_mode(
+                ui, &mut focus, view, 0.0, scale, 42, Some(global), axes,
+                Some(ViewScalePreference::Manual(scale)),
+            );
+            assert!(!back);
+            assert!(focus.exists(controller::calibration_back_id(42)));
+        });
+        crate::test_textures::finish_frame(context, &mut out);
+        let mut rows = Vec::new();
+        let mut rings = Vec::new();
+        let mut dots = Vec::new();
+        let mut outer = 0;
+        for shape in &out.shapes {
+            match &shape.shape {
+                egui::Shape::Text(text) => rows.push(text.galley.text().to_owned()),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_INNER_FILL => rings.push((c.center, c.radius)),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_DOT_HALO => dots.push(c.center),
+                egui::Shape::Circle(c) if c.fill == CALIBRATION_OUTER_FILL => outer += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(outer, rings.len(), "these positive thresholds produce both rings per axis");
+        (rows, rings, dots)
+    }
+
+    let owner = 76561197960265729;
+    let route = |opened, generation| ControllerCalibrationRoute {
+        visit: ControllerCalibrationVisit { owner, app: 42, opened, login: 1,
+            actor_login: 2, playing_revision: Some(3), wake: None },
+        page_epoch: opened, viewport: egui::ViewportId::ROOT,
+        target: Some(ReadOnlyStickTarget::synthetic("id-A", generation, 81)),
+    };
+    let first_visit = route(101, 7);
+    let now = Instant::now();
+    let mut feed = ReadOnlyStickFeed::new(now, first_visit.target.clone());
+    let live = |id: &str| { assert_eq!(id, "id-A"); Some(7) };
+    let proof = |p: &client::DetectedController| { assert_eq!(p.id, "id-A"); Some(81) };
+    let a = pad("id-A", 1, 0.20);
+    let b = pad("id-B", 2, 0.85);
+    let (a_key, b_key) = (client::pads::device_calibration_key(1, 42, &a.name),
+        client::pads::device_calibration_key(2, 42, &b.name));
+    assert_ne!(a_key, b_key);
+    let global = client::PadCalibration { left_deadzone: 0.10, right_deadzone: 0.10, trigger_threshold: 0.15, ..Default::default() };
+    let mut saved = client::ControllerSettings { calibration: global, ..Default::default() };
+    saved.set_device_calibration(a_key.clone(), client::PadCalibration {
+        left_deadzone: 0.30, right_deadzone: 0.05, ..global
+    });
+    saved.set_device_calibration(b_key, client::PadCalibration {
+        left_deadzone: 0.06, right_deadzone: 0.40, ..global
+    });
+    let lookup = |key: Option<&str>| Some(selected_stick_calibration(key, || saved.clone()));
+
+    feed.ingest(&report(vec![b.clone(), a.clone()]), now, live, proof);
+    let first = feed.read_with_calibration(now, live, proof, lookup).unwrap();
+    assert_eq!((first.instance, first.observation), (7, 1));
+    assert_eq!((first.left, first.right), (Some((0.20, 0.0)), Some((0.20, 0.0))));
+    assert_eq!(first.calibration, Some(Source::SavedDeviceKey([0.30, 0.05])));
+    let verified = controller_axes_readback(&first_visit, first);
+    assert_eq!((verified.owner, verified.app, verified.visit), (owner, 42, 101));
+
+    let ambiguous_at = now + Duration::from_millis(1);
+    feed.ingest(&report(vec![pad("id-B", 1, 0.85), a.clone()]), ambiguous_at, live, proof);
+    let shared = feed.read_with_calibration(ambiguous_at, live, proof, |key| {
+        Some(selected_stick_calibration(key, || panic!("shared key must not read settings")))
+    }).unwrap();
+    assert_eq!((shared.observation, shared.left, shared.right), (2, first.left, first.right));
+    assert_eq!(shared.calibration, Some(Source::SharedModel));
+
+    assert!(feed.read_with_calibration(ambiguous_at, live, |_| None, |_| panic!("proof lost")).is_none());
+    assert!(feed.read_with_calibration(ambiguous_at, live, proof, |_| panic!("no new observation")).is_none());
+    let no_edit = saved.clone();
+    {
+        let mut unsaved = saved.clone();
+        unsaved.set_device_calibration(a_key.clone(), client::PadCalibration {
+            left_deadzone: 0.01, right_deadzone: 0.49, ..global
+        });
+        assert_ne!(unsaved.calibration_for(&a_key), no_edit.calibration_for(&a_key));
+        // Discard the local draft, as the independent calibration editor does on Back.
+    }
+    assert_eq!(saved, no_edit);
+
+    let reopen_at = now + Duration::from_millis(2);
+    let second_visit = route(102, 7);
+    let mut reopened = ReadOnlyStickFeed::new(reopen_at, second_visit.target.clone());
+    assert!(reopened.read_with_calibration(reopen_at, live, proof, |_| panic!("no previous sample")).is_none());
+    reopened.ingest(&report(vec![b.clone(), pad("id-A", 1, 0.0)]), reopen_at, live, proof);
+    let centered = reopened.read_with_calibration(reopen_at, live, proof, lookup).unwrap();
+    assert_eq!((centered.instance, centered.observation, centered.left, centered.right),
+        (7, 1, Some((0.0, 0.0)), Some((0.0, 0.0))));
+    assert_eq!(centered.calibration, first.calibration);
+    let centered_axes = controller_axes_readback(&second_visit, centered);
+    assert_eq!(centered_axes.visit, 102);
+    let unknown = controller_axes_readback(&second_visit,
+        reopened.read_with_calibration(reopen_at, live, proof, |_| None).unwrap());
+
+    let mut inherited_settings = saved.clone();
+    inherited_settings.device_calibrations.remove(&a_key);
+    let inherited = reopened.read_with_calibration(reopen_at, live, proof,
+        |k| Some(selected_stick_calibration(k, || inherited_settings))).unwrap();
+    assert_eq!(inherited.calibration, Some(Source::InheritedGlobal([0.10, 0.10])));
+    assert!(reopened.read_with_calibration(reopen_at, |_| Some(8), proof, |_| panic!("replacement")).is_none());
+    assert!(reopened.retired);
+    let mut disconnected = ReadOnlyStickFeed::new(now, first_visit.target.clone());
+    disconnected.ingest(&report(vec![a]), now, live, proof);
+    disconnected.ingest(&report(vec![b]), ambiguous_at, live, proof);
+    assert!(disconnected.retired);
+    assert!(disconnected.read_with_calibration(ambiguous_at, live, proof, |_| panic!("disconnected")).is_none());
+
+    struct RestoreLanguage(i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) { i18n::set_language(self.0); }
+    }
+    let _language = RestoreLanguage(i18n::language());
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        i18n::set_language(lang);
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let (rows, rings, dots) = render(Some(verified), global, scale, true, &ctx);
+            assert_eq!(rings.len(), 2);
+            assert_eq!(dots.len(), 2);
+            assert!(rings[0].0.distance(dots[0]) < rings[0].1, "A left .20 is inside .30");
+            assert!(rings[1].0.distance(dots[1]) > rings[1].1, "A right .20 is outside .05");
+            assert!(rows.contains(&format!("{} ({})", t!("Global settings"), t!("Read-only"))));
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "10.0%").count(), 2, "{rows:?}");
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Saved for device key"
+            } else { "已保存的设备键设置" }).to_owned()), "{rows:?}");
+
+            let (rows, rings, dots) = render(Some(controller_axes_readback(&first_visit, shared)),
+                global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty());
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Shared model; individual setting unknown"
+            } else { "型号共享，无法确认单台设置" }).to_owned()), "{rows:?}");
+            let (rows, rings, dots) = render(Some(unknown), global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty());
+            assert!(rows.contains(&t!("Unavailable").to_owned()));
+            let (_, rings, dots) = render(None, global, scale, true, &ctx);
+            assert!(rings.is_empty() && dots.is_empty(), "new visit before fresh axes");
+            let (_, rings, dots) = render(Some(centered_axes), global, scale, true, &ctx);
+            assert_eq!(dots, rings.iter().map(|(center, _)| *center).collect::<Vec<_>>());
+            assert_eq!(dots.len(), 2);
+            let (rows, rings, dots) = render(Some(controller_axes_readback(&second_visit, inherited)),
+                global, scale, true, &ctx);
+            assert_eq!((rings.len(), dots.len()), (2, 2));
+            assert!(rows.contains(&(if lang == i18n::Lang::English {
+                "Inherited global settings"
+            } else { "继承全局设置" }).to_owned()), "{rows:?}");
+
+            let (rows, rings, dots) = render(Some(verified), global, scale, false, &ctx);
+            assert!(rings.is_empty() && dots.is_empty(), "narrow viewport must keep text-only readback");
+            assert!(rows.contains(&format!("{} ({})", t!("Global settings"), t!("Read-only"))));
+            assert_eq!(rows.iter().filter(|row| row.as_str() == "+0.200").count(), 2, "{rows:?}");
+        }
+    }
+}
+
 fn controller_calibration_readback(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, owner: model::SteamId, id: AppId,
 ) -> f32 {
@@ -18527,10 +19105,8 @@ fn controller_calibration_readback(
         || client::controller_settings().calibration);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let axes = if let Some(route) = current.as_ref().filter(|_| visible) {
-        controller_layout::read_only_sticks(ui.ctx(), route.target.as_ref()).map(|sample| controller::ControllerAxesReadback {
-            owner, app: id, visit: route.visit.opened, instance: sample.instance, observation: sample.observation,
-            left: sample.left, right: sample.right,
-        })
+        controller_layout::read_only_sticks(ui.ctx(), route.target.as_ref())
+            .map(|sample| controller_axes_readback(route, sample))
     } else {
         controller_layout::clear_read_only_sticks(ui.ctx());
         None
@@ -18634,10 +19210,22 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         client::device_emulation::effective_policy(id).preset));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let device_preset_label = None;
+    // Read only the existing scoped Library receipt. In particular, observing
+    // a changed global family never schedules a write or grants device access.
+    let steam_input_preference = if can_open_input {
+        with_library(f.app, f.actions, |lib, cx| {
+            let revision = client::preferences_revision();
+            let config = client::controller_settings();
+            let ready = lib.game_input_ready(cx.state, owner, id);
+            let observed = client::app_controller(id);
+            ControllerInputPreference::from_readback(ready && revision == client::preferences_revision(),
+                config.app_overrides.get(&id).copied().unwrap_or(0), observed, &config.families)
+        }).unwrap_or(ControllerInputPreference::Unknown)
+    } else { ControllerInputPreference::Unknown };
     let model = ControllerOverviewModel {
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
-        steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
+        steam_input_preference,
         virtual_target_label: target.as_ref().map(|t| t.0.as_str()),
         virtual_face_label: target.as_ref().map(|t| t.1),
         virtual_target_hint: target.as_ref().map(|t| t.2), device_preset_label,
@@ -20140,7 +20728,7 @@ mod m30zp_screens_anchor_tests {
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]collection_catalog_version:0,
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]manual_catalog:None,
                             };
-                            let (model,installed)=build_steam_library_projection_with_copies(bp,&mut page,&mut f,false,SteamLibraryInputs {
+                            let (model,installed,_)=build_steam_library_projection_with_copies(bp,&mut page,&mut f,false,SteamLibraryInputs {
                                 folders:folders.clone(),sources,draw_deck_badges:false,steam_filter:current.steam_filter,
                                 explicit_search_sort:None,ready_apps:BTreeSet::new(),shortcut_view:Default::default(),
                                 shortcut_revision:0,sort_now:None,
@@ -38295,6 +38883,17 @@ fn w52_native_friend_motion_cache_urls_and_visibility_fail_closed() {
     assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/avatar.gif?secret=x").is_none());
 }
 
+/// A confirmed relationship is not the same as live presence. An offline
+/// signed-in owner's roster can still identify the friend, but a stale alias
+/// for another person, a former friend or a signed-out session is never a title.
+fn chat_friend_title(state: &client::State, peer: model::SteamId, person: &model::Persona,
+    nickname_parens: bool) -> String {
+    if person.steam_id != peer { return peer.to_string(); }
+    let accepted = peer != 0 && crate::offline_ui::session_owner(state).is_some_and(|owner| owner != peer)
+        && state.friends.get(&peer) == Some(&model::Relationship::Friend);
+    super::steam_skin_views::friend_display_name(person, accepted, nickname_parens)
+}
+
 fn live_friend_owner(state: &client::State, recipient: model::SteamId) -> Option<model::SteamId> {
     let owner = crate::offline_ui::session_owner(state)?;
     (state.online() && recipient != 0 && recipient != owner
@@ -38344,7 +38943,7 @@ struct FriendJoinReview {
 fn friend_join_review(persona: &model::Persona, current: bool) -> Option<FriendJoinReview> {
     Some(FriendJoinReview {
         app: friend_public_game(persona, current)?,
-        args: persona.join_args()?,
+        args: client::session::friend_join_args(persona)?,
         rich_connect: persona.connect.clone(),
         server: persona.server.clone(),
         lobby: persona.lobby,
@@ -38411,6 +39010,38 @@ fn w52_friend_public_presence_retires_game_and_last_seen_without_evidence() {
     state.apply(&client::Event::Link(client::Link::Offline));
     assert_eq!(live_friend_owner(&state, 100), None);
     assert_eq!(friend_public_status(&state, &friend, false), t!("Unknown"));
+}
+
+#[test]
+fn m44g_friend_page_join_review_only_selects_a_current_valid_destination() {
+    let mut friend = model::Persona {
+        steam_id: 100,
+        game_app_id: Some(7),
+        state: model::PersonaState::Online,
+        lobby: Some(12),
+        ..Default::default()
+    };
+    let prior = friend_join_review(&friend, true).unwrap();
+    assert_eq!(prior.args, "+connect_lobby 12");
+
+    friend.lobby = Some(0);
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.lobby = None;
+    friend.connect = Some("+invite 0".into());
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.connect = None;
+    assert!(friend_join_review(&friend, true).is_none());
+
+    friend.lobby = Some(13);
+    friend.connect = Some("+connect_lobby 12".into());
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.connect = None;
+    assert!(friend_join_review(&friend, false).is_none());
+    let fresh = friend_join_review(&friend, true).unwrap();
+    assert_eq!(fresh.args, "+connect_lobby 13");
+    assert!(prior != fresh);
+    friend.game_app_id = None; // A destination string alone is not a game.
+    assert!(friend_join_review(&friend, true).is_none());
 }
 
 #[test]
@@ -39467,7 +40098,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 FriendGroup::Offline => super::steam_skin_views::FriendStatus::Offline,
             };
             (
-                friend.display_name(),
+                chat_friend_title(&f.app.state, id, &friend, f.app.prefs.friends_nickname_parens),
                 status,
                 art::avatar_full(friend.avatar_hash.as_deref()),
                 if live {
@@ -43766,6 +44397,30 @@ mod steam_skin_screens_tests {
                 MainAction::DownloadIssue { paused: true, failed: true }
             );
             assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
+        }
+    }
+
+    #[test]
+    fn m45v_detail_queued_verify_blocks_both_input_edges_until_a_fresh_play() {
+        let (busy, label) = detail_verify_projection(MainAction::Play, || Some("waiting".to_owned()));
+        assert_eq!((busy, label.as_deref()), (MainAction::IntegrityVerification, Some("waiting")));
+        let before = detail_operation_receipt(MainAction::Play, None, None);
+        let pending = detail_operation_receipt(busy, None, None);
+        let running = detail_operation_receipt(busy, None, Some((9, true)));
+        let terminal = detail_operation_receipt(MainAction::Play, None, Some((9, false)));
+        assert!(!detail_primary_release_matches(Some(before), pending, false));
+        assert!(!detail_primary_release_matches(Some(pending), pending, false));
+        assert!(!detail_primary_release_matches(Some(pending), running, false));
+        assert!(!detail_primary_release_matches(Some(running), terminal, true));
+        assert!(!detail_primary_release_matches(Some(before), terminal, true));
+        assert!(detail_primary_release_matches(Some(terminal), terminal, true));
+        for original in [MainAction::Running, MainAction::Preparing, MainAction::Queued,
+            MainAction::Busy { fraction: 0.27, paused: false, verifying: false }, MainAction::StorePage] {
+            assert_eq!(detail_verify_projection(original, || panic!("must not request an independent status")).0, original);
+        }
+        for original in [MainAction::Play, MainAction::Update, MainAction::ViewPendingDownloads, busy] {
+            assert_eq!(detail_verify_projection(original, || None), (original, None));
+            assert_eq!(detail_verify_projection(original, || Some("exact".to_owned())).0, busy);
         }
     }
 

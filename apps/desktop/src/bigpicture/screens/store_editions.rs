@@ -544,10 +544,10 @@ fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedActio
     after.is_some() && (before != after || old.quotes.get(prior) != quotes.get(current))
 }
 
-// A catalogue refresh can reorder an existing edition out of the aperture.
-// Keep its logical ID, and let ordinary page follow reveal its new rectangle.
-// A user-driven scroll is independent of refresh and must not be undone.
-fn reordered_focus_left_clip(
+// A refresh can move the focused edition out of the aperture without changing
+// its order (for example, new terms wrap on an earlier card). Follow its
+// logical ID, but do not treat a uniform scroll as a geometry change.
+fn changed_focus_left_clip(
     old: &FocusMemo,
     ids: &[Id],
     rects: &[Rect],
@@ -555,14 +555,26 @@ fn reordered_focus_left_clip(
     focus: Option<Id>,
 ) -> Option<Id> {
     let focus = focus?;
-    if old.ids == ids {
-        return None;
-    }
     let prior = old.ids.iter().position(|id| *id == focus)?;
     let next = ids.iter().position(|id| *id == focus)?;
-    let was_visible = old.rects.get(prior)?.intersect(old.clip).is_positive();
-    let is_visible = rects.get(next)?.intersect(clip).is_positive();
-    (was_visible && !is_visible).then_some(focus)
+    let previous = old.rects.get(prior)?;
+    let current = rects.get(next)?;
+    if !previous.intersect(old.clip).is_positive() || current.intersect(clip).is_positive() {
+        return None;
+    }
+    if old.ids == ids {
+        let previous_top = previous.top() - old.rects.first()?.top();
+        let current_top = current.top() - rects.first()?.top();
+        let previous_bottom = previous.bottom() - old.rects.first()?.top();
+        let current_bottom = current.bottom() - rects.first()?.top();
+        // Ignore subpixel noise after translating out the common scroll offset.
+        if (previous_top - current_top).abs() <= 0.5
+            && (previous_bottom - current_bottom).abs() <= 0.5
+        {
+            return None;
+        }
+    }
+    Some(focus)
 }
 
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
@@ -581,7 +593,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     if !bp.focus.moved && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
         && ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO)
         && let Some(old) = previous.filter(|old| old.app == app && old.visit == bp.page_focus_epoch)
-        && let Some(row) = reordered_focus_left_clip(old, &ids, &rects, clip, bp.focus.current)
+        && let Some(row) = changed_focus_left_clip(old, &ids, &rects, clip, bp.focus.current)
     {
         reveal_browse_focus(bp, ui, row);
     }
@@ -2432,6 +2444,67 @@ mod tests {
                 assert_eq!(bp.page(), shelf);
                 assert_eq!(bp.focus.current, Some(opener));
             });
+        }
+    }
+
+
+    #[test]
+    fn m46a_same_order_quote_reflow_reveals_exact_focused_package() {
+        let wanted = Id::unique(("m46a edition", 8u32));
+        let neighbor = Id::unique(("m46a edition", 7u32));
+        let ids = [neighbor, wanted];
+        let title = "Collector's Edition extra-long soundtrack and campaign bundle";
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(500.0, 1000.0));
+
+        for width in [170.0, 254.0] {
+            let measure = |amount: &str| {
+                let mut pair = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let p = ui.painter();
+                    let first = card::layout(p, pos2(20.0, 20.0), width, 1.0, 1.5,
+                        title, amount, false, None).unwrap();
+                    let second = card::layout(p, pos2(20.0, first.rect.bottom() + 5.0),
+                        width, 1.0, 1.5, title, "Price: 33.00 USD", false, None).unwrap();
+                    card::paint(p, &first, false, true, 1.0);
+                    card::paint(p, &second, true, true, 1.0);
+                    pair = vec![first.rect, second.rect];
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                pair
+            };
+            let base = "Price: 12.00 USD";
+            let before = measure(base);
+            let discounted = "Price: 12.00 USD\nOriginal price: 24.00 USD  (-50%)\nSelect to browse included apps";
+            let after = measure(discounted);
+
+            let clip = Rect::from_min_max(pos2(0.0, 0.0),
+                pos2(screen.right(), before[1].top() + 4.0));
+            assert!(before[1].intersect(clip).is_positive());
+            assert!(!after[1].intersect(clip).is_positive(),
+                "new terms must wrap enough to push the original focused row offscreen");
+            let previous = FocusMemo {
+                app: 42, visit: 1, ids: ids.to_vec(), actions: vec![PresentedAction::Read; 2],
+                quotes: ids.to_vec(), rects: before.clone(), clip, height: before[1].bottom(),
+                retired_contact: false, interrupted: false,
+            };
+
+            assert_eq!(changed_focus_left_clip(&previous, &ids, &after, clip, Some(wanted)),
+                Some(wanted), "reveal the previously painted package, not the homonymous neighbor");
+            let translated: Vec<_> = before.iter().map(|rect| rect.translate(egui::vec2(0.0, 80.0))).collect();
+            assert_eq!(changed_focus_left_clip(&previous, &ids, &translated, clip, Some(wanted)), None,
+                "uniform scrolling is not comparative reflow");
+            assert_eq!(changed_focus_left_clip(&previous, &ids, &before, clip, Some(wanted)), None,
+                "a stable frame never requests another reveal");
+            assert_eq!(changed_focus_left_clip(&previous, &ids, &after, screen, Some(wanted)), None,
+                "a still-visible target does not steal the scroll");
+            assert_eq!(changed_focus_left_clip(&previous, &ids[..1], &after[..1], clip, Some(wanted)), None,
+                "a vanished package cannot become its same-title neighbor");
+            assert_eq!(changed_focus_left_clip(&previous, &[wanted, neighbor], &[after[1], after[0]],
+                clip, Some(wanted)), Some(wanted), "the original reorder recovery remains valid");
         }
     }
 

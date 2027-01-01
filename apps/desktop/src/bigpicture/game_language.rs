@@ -165,6 +165,9 @@ impl Update {
                 && source.depots.iter().any(|p| p.0 == d.id && p.1 != 0)
                 && d.manifest(branch).is_some_and(|(gid,_)| gid != 0)
         }) { return None; }
+        // A declared alternative can share all installed manifests.
+        // Saving the next preference must not re-download these files.
+        if current_language_files(app, source, platform, &canonical) { return None; }
         let mut depots: Vec<_> = state.installed_depots.iter().map(|d| (d.depot, d.manifest)).collect();
         depots.sort_unstable();
         Some(Self {
@@ -584,6 +587,17 @@ impl ChoiceReadback {
     }
 }
 
+// Require the exact selected build and target manifests of this already
+// scoped installation. This never publishes a different mounted token.
+fn current_language_files(
+    app: &OwnedApp, source: &client::ipc::LanguageContent, platform: &str, language: &str,
+) -> bool {
+    source.build != 0 && app.branches.iter().any(|b|
+        !b.password && b.name == source.branch && b.build_id == source.build)
+        && client::game_language::content_target(app, platform, &source.branch, language)
+            .is_some_and(|target| client::game_language::content_proven(&target, &source.depots))
+}
+
 // A fresh catalog option can be saved independently of a mounted depot's
 // readback. A download badge, however, requires the existing exact-copy plan.
 pub(super) fn choice_readback(
@@ -601,6 +615,12 @@ pub(super) fn choice_readback(
     if !choices(app).iter().any(|token| token == code) { return (Unavailable, None); }
     let Some(copy) = bp.installation(f.app, id) else { return (Available, None); };
     let Some(scope) = preference_scope(f, id) else { return (Pending, None); };
+    // Ready means files are present; Installed remains the exact mount.
+    if bp.manage.language_scope(app, copy, Some(scope.owner))
+        .is_some_and(|(source, platform)| current_language_files(app, source, platform, code))
+    {
+        return (Available, None);
+    }
     if let Some(update) = Update::plan(app, copy, code, &bp.manage, scope) {
         return (ChoiceReadback::Update, Some(update.presentation_id(Id::new("language-choice-depots"))));
     }
@@ -2257,6 +2277,77 @@ mod tests {
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
         assert!(Update::plan(&app, &game, "schinese", &read(&game), test_scope(11)).is_none());
         assert!(!card.exists() && !root.exists());
+    }
+
+    #[test]
+    fn m44d_shared_language_files_do_not_offer_a_redundant_update() {
+        use super::super::manage::ManageState;
+        let library = PathBuf::from("synthetic-card");
+        let game = InstalledGame {
+            app_id: 42, name:"Title".into(), install_dir:library.join("steamapps/common/Title"),
+            library, size_on_disk:1, last_updated:None, last_update_bytes:None,
+            last_played:None, playtime_minutes:None, state:InstallState::Installed,
+        };
+        let shared = model::DepotInfo {
+            id:1, os:"linux".into(), manifests:vec![("public".into(),11,1)],
+            ..Default::default()
+        };
+        let mut app = OwnedApp {
+            app_id:42, install_dir:"Title".into(),
+            supported_languages:vec!["japanese".into(),"schinese".into(),"welsh".into()],
+            branches:vec![model::Branch{name:"public".into(),build_id:12,..Default::default()}],
+            depots:vec![shared], ..Default::default()
+        };
+        let state = |records:&[(u32,u64)]| {
+            let mut state=ManageState::default();
+            state.app_id=Some(42);
+            state.installed_build=(12,"public".into());
+            state.installed_depots=records.iter().map(|&(depot,manifest)| local::manage::InstalledDepot {
+                depot,manifest,size:1,dlc_app:None,
+            }).collect();
+            state.language_content=Some(client::ipc::LanguageContent {
+                app_id:42,owner:Some(11),install_dir:game.install_dir.clone(),
+                branch:"public".into(),build:12,mounted:Some("japanese".into()),
+                platform:Some("linux".into()),depots:records.to_vec(),
+            });
+            state
+        };
+        let installed=state(&[(1,11)]);
+        let original=installed.language_content.clone();
+        assert_eq!(installed.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
+        assert_eq!(installed.language_available(Some(&app),Some(&game),Some(11),"schinese"),Some(true));
+        assert!(Update::plan(&app,&game,"zh-CN",&installed,test_scope(11)).is_none(),
+            "the same current-build shared pack already contains the language files");
+        assert_eq!(installed.language_content,original,"a preference review must not publish a different mount");
+        assert!(Update::plan(&app,&game,"zh-CN",&installed,test_scope(12)).is_none());
+        assert!(installed.language_scope(&app,&game,Some(12)).is_none());
+        let other=InstalledGame { install_dir:game.install_dir.with_file_name("Other"),..game.clone() };
+        assert!(installed.language_scope(&app,&other,Some(11)).is_none());
+        // A newer required manifest may not borrow the old proof.
+        let stale=state(&[(1,10)]);
+        assert!(Update::plan(&app,&game,"zh-CN",&stale,test_scope(11)).is_some());
+        app.branches[0].build_id=13;
+        assert!(Update::plan(&app,&game,"zh-CN",&installed,test_scope(11)).is_some());
+        app.branches[0].build_id=12;
+        for (id, lang, gid) in [(2,"japanese",22),(3,"schinese",33)] {
+            app.depots.push(model::DepotInfo {
+                id,os:"linux".into(),language:lang.into(),manifests:vec![("public".into(),gid,1)],
+                ..Default::default()
+            });
+        }
+        let old=state(&[(1,11),(2,22)]);
+        let update=Update::plan(&app,&game,"zh-CN",&old,test_scope(11)).unwrap();
+        assert_eq!(update.target_depots,vec![(1,11),(3,33)]);
+        let wrong=state(&[(1,11),(2,22),(3,30)]);
+        assert!(Update::plan(&app,&game,"zh-CN",&wrong,test_scope(11)).is_some());
+        let both=state(&[(1,11),(2,22),(3,33)]);
+        assert!(Update::plan(&app,&game,"zh-CN",&both,test_scope(11)).is_none());
+        assert_eq!(both.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
+        assert_eq!(both.language_content.as_ref().unwrap().mounted.as_deref(),Some("japanese"));
+        app.denied_languages.push("schinese".into());
+        assert_eq!(both.language_available(Some(&app),Some(&game),Some(11),"schinese"),Some(false));
+        assert!(Update::plan(&app,&game,"zh-CN",&both,test_scope(11)).is_none());
+        assert!(Update::plan(&app,&game,"welsh",&both,test_scope(11)).is_none());
     }
 
     fn test_scope(owner: model::SteamId) -> PreferenceScope {

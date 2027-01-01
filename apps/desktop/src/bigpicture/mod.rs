@@ -1808,6 +1808,9 @@ pub struct BigPicture {
     chat_tab_restore_input: Option<(crate::app::chat_tab_restore::Scope, u64)>,
     chat_tab_restore_open: Option<(crate::app::chat_tab_restore::Scope, u64, ChatTarget, u64)>,
     home_manage: Option<(SteamId, Id, AppId)>,
+    // Transient only: replay never enters first-launch or device setup.
+    home_replay: Option<steam_ui::home::HomeReplay>,
+    home_replay_retired: Option<u64>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
     page_since: f64,
@@ -5219,6 +5222,28 @@ impl BigPicture {
         true
     }
 
+    fn begin_home_replay(&mut self, now: f64, frame: u64,
+        owner: (Option<SteamId>, u64, u64), viewport: egui::ViewportId) -> bool {
+        if !self.active || self.home_replay.is_some() || self.in_game() || self.playback != Playback::Idle
+            || !self.is_steam_skin() || self.pin_modal_open() || self.is_lock_screen_active()
+            || !matches!(self.focus_arbitrator.active_layer(), focus_arbitrator::ForegroundLayer::LauncherBase | focus_arbitrator::ForegroundLayer::RightQam)
+            || self.launch_modal_owns_input()
+        { return false; }
+        let Some(tour) = steam_ui::home::HomeReplay::after_navigation(frame, owner, viewport, |tab| {
+            self.try_switch_tab(tab,now,true).then_some(self.page_focus_epoch)
+        }) else { return false };
+        if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+        self.handoff_tap = None;
+        self.queued.clear();
+        self.osk.cancel_confirm();
+        self.focus.current = Some(tour.tab().id());
+        self.focus.by_pointer = false;
+        self.home_replay = Some(tour);
+        true
+    }
+
     pub(super) fn browse_soundtracks_from_qam(&mut self, now: f64) -> bool {
         // Even a same-tab browse changes the filter, focus and scroll. The
         // ordinary same-tab navigation itself need not park a chat draft.
@@ -5427,6 +5452,7 @@ impl BigPicture {
             self.retire_launcher_magnifier(ctx);
         }
         if launched {
+            self.home_replay = None;
             self.qam_return_section = None;
             self.qam_support_return = None;
             self.qam_bluetooth_return = None;
@@ -8456,7 +8482,8 @@ fn exit_failure_displayable(
         && matches!(reason, Failure::StorageLimit | Failure::DestinationFull | Failure::FilesystemQuota
             | Failure::DestinationReadOnly | Failure::DestinationMissing
             | Failure::DestinationPermissionDenied | Failure::DestinationIoError
-            | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
+            | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export
+            | Failure::ManualSourceTruncated | Failure::ManualTrackMismatch | Failure::ReplayPresentationMismatch)
 }
 
 /// Consume the admission and project at most one terminal notification.
@@ -10097,6 +10124,37 @@ fn w52_replay_exit_failure_requires_identity_and_immediate_real_stop() {
 
 #[cfg(test)]
 #[test]
+fn m44j_recording_source_failures_are_scoped_one_shot_and_never_publish() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    use system::recording::{MANUAL_SOURCE_SHORT, MANUAL_TRACK_MISMATCH, REPLAY_PRESENTATION_MISMATCH};
+    let now = Instant::now();
+    for (reason, category) in [(MANUAL_SOURCE_SHORT, Failure::ManualSourceTruncated),
+        (MANUAL_TRACK_MISMATCH, Failure::ManualTrackMismatch),
+        (REPLAY_PRESENTATION_MISMATCH, Failure::ReplayPresentationMismatch)] {
+        assert_eq!(recording_terminal_outcome(&Err(reason), None), Err(category));
+        for exit_first in [false, true] {
+            let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+            let mut launch = Some(recording_scope_identity(&scope));
+            let mut exit = None;
+            if exit_first {
+                exit = exit_terminal_stop(&mut ui, &mut state, &scope);
+                assert!(exit.is_some());
+                launch = None;
+            }
+            receipt.result = Err(reason);
+            for first in [true, false] {
+                let notice = reduce_recording_terminal(&mut ui, &mut exit, Some(11), launch, 44, false,
+                    &receipt, now, |_| -> Option<(u64, ())> { panic!("failed terminal opened an asset") });
+                if first { assert!(matches!(notice, Some(RecordingTerminalNotice::Failed(c)) if c == category)); }
+                else { assert!(notice.is_none()); }
+                assert_eq!(ui.media_revision(11, 7), 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
     use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
     let now = Instant::now();
@@ -10120,6 +10178,10 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
         ("private fixture path and unclassified error", None),
         ("Recording destination is read-only: /fixture/private", None),
         ("Recording destination I/O error (os error 5)", None),
+        ("Recording did not contain the approved audio layout: private/fixture", None),
+        ("Recording source could not be decoded completely", None),
+        ("Recording audio layout could not be verified", None),
+        ("Replay MP4 video presentation bound unavailable", None),
         (system::recording::SAVE_JOB_CANCELLED, None),
     ] {
         let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
@@ -10140,20 +10202,24 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
     // Each newly classified failure must still have the original exact stop,
     // privacy and worker Err shape, not a changed owner or reported duration.
     for error in ["Recording destination is read-only", "Recording destination is missing or unmounted",
-        "Recording destination permission denied", "Recording destination I/O error"] {
-        for boundary in 0..4 {
+        "Recording destination permission denied", "Recording destination I/O error",
+        system::recording::MANUAL_SOURCE_SHORT, system::recording::MANUAL_TRACK_MISMATCH,
+        system::recording::REPLAY_PRESENTATION_MISMATCH] {
+        for boundary in 0..5 {
             let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
             let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
             receipt.result = Err(error);
             let mut private = false;
             let mut owner = Some(11);
+            let mut launch = None;
             match boundary {
                 0 => receipt.duration_ms = Some(30_000),
                 1 => private = true,
                 2 => { owner = Some(12); ui.bind_session(owner, 44, None); },
-                _ => receipt.job_id += 1,
+                3 => receipt.job_id += 1,
+                _ => { launch = Some((11, 8, 14)); ui.bind_session(owner, 44, launch); },
             }
-            assert!(reduce_recording_terminal(&mut ui, &mut slot, owner, None, 44, private,
+            assert!(reduce_recording_terminal(&mut ui, &mut slot, owner, launch, 44, private,
                 &receipt, now, |_| -> Option<(u64, ())> { panic!("failed receipt must not verify an asset") }).is_none());
             assert_eq!(ui.media_revision(11, 7), 0);
         }
@@ -13448,9 +13514,13 @@ impl BigPicture {
     }
 
     fn reader_sensitive_cover_except_settings_sheet(&self, ctx: &egui::Context) -> bool {
+        self.osk_open() || self.reader_non_osk_sensitive_cover(ctx)
+    }
+
+    fn reader_non_osk_sensitive_cover(&self, ctx: &egui::Context) -> bool {
         self.pin_modal_open() || self.is_lock_screen_active() || self.activate_product.is_open()
             || self.cloud_conflict.is_open() || self.launch_dialog || self.launch_modal_owns_input()
-            || self.osk_open() || self.shortcut_picker.is_some() || self.guide_chord_sheet
+            || self.shortcut_picker.is_some() || self.guide_chord_sheet
             || self.game_gear_menu.is_some() || self.library_filter_drawer.is_some()
             || self.chat_emoticon_picker
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
@@ -13468,13 +13538,36 @@ impl BigPicture {
             || screens::home_thread_private(ctx)
     }
 
+    fn candidate_reader_owner(&self, ctx: &egui::Context, app: &SteamApp)
+        -> Option<(osk::LauncherCaretScope, ReaderLanguageOwner)> {
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        { let _ = (ctx, app); None }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.current_pass_index() != 0 || ctx.will_discard()
+                || !handoff::focused(ctx) || !focus::reader::preference_read_known(ctx)
+                || app.demo || app.exiting || app.overlay.is_visible() || app.state.playing.is_some()
+                || app.state.launching.is_some() || self.reader_non_osk_sensitive_cover(ctx)
+                || settings::quick_chat_host::fenced(ctx)
+                || self.reader_other_private_owner(ctx, app) { return None; }
+            let page = self.page();
+            let field = self.ordinary_launcher_caret_scope(&app.state, &page, self.page_focus_epoch,
+                (app.state.steam_id, app.state.launch_epoch))?;
+            let owner = self.reader_language_owner(ctx, app)?;
+            // A page which also hosts a private editor is not permission for that editor.
+            (typing_target_id(self, &page) == Some(field.field.target()) && owner.scope.owner == field.owner)
+                .then_some((field, owner))
+        }
+    }
+
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             // The generic page/drawer scope still treats every settings sheet
             // as a cover. Only the typed Reader Language or Color Filter
             // picker may supply its own final offer, never the lower page.
             let covered = self.reader_private_owner(ctx, app)
-                && self.reader_language_sheet_scope(ctx, app).is_none();
+                && self.reader_language_sheet_scope(ctx, app).is_none()
+                && self.candidate_reader_owner(ctx, app).is_none();
             dispatch_accessibility_reader(observe_accessibility_reader_privacy(ctx, covered));
         }
     }
@@ -13781,6 +13874,7 @@ impl BigPicture {
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
             || steam_ui::detail::status_reader_editor_open(&ctx) || home_thread_private_at_start;
         let reader_language_at_start = self.reader_language_sheet_scope(&ctx, app);
+        let candidate_reader_at_start = self.candidate_reader_owner(&ctx, app);
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -14352,7 +14446,28 @@ impl BigPicture {
             presses.clear();
             retire_root_return_events(&ctx);
         }
-        let detail_editor_allowed = !root_return_replay && !drawer_open && !osk_active
+        // Own this entire input batch before any Home action, global shortcut
+        // or footer can treat a replay control as a game launch or navigation.
+        let replay_frame = ctx.cumulative_frame_nr();
+        let replay_owner = (app.state.steam_id, app.qam_identity_epochs().0, app.state.launch_epoch);
+        let replay_clear = self.can_restore_qam() && self.page() == Page::Tab(Tab::Home)
+            && self.is_steam_skin() && !app.exiting && !app.overlay.is_visible() && app.state.playing.is_none()
+            && !app.login.cancelling && app.login.signing_in.is_none() && !self.launch_modal_owns_input()
+            && !self.is_lock_screen_active() && quick_access::native_qam_uncovered(self, &ctx)
+            && handoff::focused(&ctx);
+        if self.home_replay.as_ref().is_some_and(|t| !replay_clear
+            || !t.matches(self.page_focus_epoch, replay_owner, ctx.viewport_id())) {
+            self.home_replay = None;
+            self.home_replay_retired = Some(replay_frame);
+        }
+        let home_replay_owns = self.home_replay.is_some() || self.home_replay_retired == Some(replay_frame);
+        if let Some(tour) = self.home_replay.as_mut() {
+            tour.capture(replay_frame, &presses);
+            presses.clear();
+        } else if home_replay_owns && replay_clear {
+            presses.clear();
+        }
+        let detail_editor_allowed = !home_replay_owns && !root_return_replay && !drawer_open && !osk_active
             && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
             && !self.launch_modal_owns_input() && !menu_fenced && !family_owns_input
             && !embedded_typing && !private_beta_owned && !private_beta_fenced && !quick_chat_owned;
@@ -14788,6 +14903,11 @@ impl BigPicture {
                 GearRootBatch::Close => {
                     self.close_game_gear_menu();
                     ctx.request_repaint();
+                }
+                GearRootBatch::MixedArrow => {
+                    if let Some(gear) = self.game_gear_menu.as_mut() {
+                        gear.mixed_arrow_frame = Some(ctx.cumulative_frame_nr());
+                    }
                 }
                 GearRootBatch::Stay => {}
             }
@@ -15369,7 +15489,7 @@ impl BigPicture {
         let drawer_open = other_drawer_open || self.library_filter_drawer.is_some();
         let (other_cover_blocks_bg, mut overlay_blocks_bg) = self.launcher_background_covers(
             other_drawer_open || osk_active || conflict_open || activate_open || pin_open
-                || settings_dropdown_frame.blocks_background || reader_frame_covered,
+                || settings_dropdown_frame.blocks_background || reader_frame_covered || home_replay_owns,
         );
         // A single viewer consumer arbitrates controller, pointer and wheel.
         // Never mutate the page index here or let old-page input open a shot.
@@ -15723,6 +15843,10 @@ impl BigPicture {
             pos
         };
         let height = screens::draw(self, &mut content, &mut f, pos);
+        // Use the undimmed host for the tour, not the disabled background.
+        if home_replay_owns && replay_clear && self.home_replay.is_some() {
+            screens::paint_home_replay(self, ui, &mut f);
+        }
         // C12 certifies the actual one-pass review admission. It can navigate
         // to the existing review UI, so the original page's post-draw receipt,
         // not the destination page or the raw X/Y edge, owns the cue.
@@ -16372,6 +16496,9 @@ impl BigPicture {
             let globe_owner = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
                 !local_keyboard && ui.is_enabled() && ui.is_visible());
             if globe_owner.is_some() { self.settings.sync_globe_context(&ctx, &ctx); }
+            let candidate_owner = candidate_reader_at_start.filter(|start| !local_keyboard
+                && ui.is_visible() && ui.is_enabled() && self.candidate_reader_owner(&ctx, f.app) == Some(*start));
+            osk::arm_candidate_reader(&ctx, candidate_owner.map(|(field, _)| field));
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
@@ -16748,7 +16875,12 @@ impl BigPicture {
             !modal_covers_drawers && !osk_active && !view_layout_transition && !private_beta_fenced
                 && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
                 && self.reader_language_sheet_scope(&ctx, f.app) == Some(*start));
-        let effect=if let Some((sheet, owner)) = reader_language {
+        let candidate_owner = candidate_reader_at_start.filter(|start| osk_active && !view_layout_transition
+            && !private_beta_fenced && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+            && self.candidate_reader_owner(&ctx, f.app) == Some(*start));
+        let effect=if let Some((field, owner)) = candidate_owner {
+            focus::reader::select_candidate_position(&ctx, owner.scope, self.osk.reader_position(&ctx, field))
+        }else if let Some((sheet, owner)) = reader_language {
             let (logical, visible) = self.public_reader_language_focus(&ctx, sheet);
             focus::reader::select_settings_choice(&ctx, owner.scope, logical, visible)
         }else if let Some((scope,proof))=detail{
@@ -17672,6 +17804,7 @@ fn isolate_root_return_batch(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GearRootBatch {
     Stay,
+    MixedArrow,
     Close,
     OpenMenu,
     OpenQuickAccess,
@@ -17687,6 +17820,11 @@ fn route_gear_root_batch(
     }
     if presses.iter().any(|(press, _)| *press == Press::QuickAccess) {
         return GearRootBatch::OpenQuickAccess;
+    }
+    // A horizontal edge is a navigation request on one painted menu level.
+    // Never turn a competing A/B, second direction or repeat into authority.
+    if presses.len() > 1 && presses.iter().any(|(p, _)| matches!(p, Press::Move(Dir::Left | Dir::Right))) {
+        return GearRootBatch::MixedArrow;
     }
     let mut backed = false;
     for &(press, _) in presses {
@@ -17724,6 +17862,10 @@ fn m43g_gear_root_batch_routes_one_back_and_keeps_drawer_and_start_precedence() 
             OpenQuickAccess, vec![], 0),
         (vec![(Press::QuickAccess, false), (Press::B, true), (Press::Guide, false)],
             OpenMenu, vec![], 0),
+        (vec![(Press::Move(Dir::Right), false), (Press::A, false)], MixedArrow, vec![], 0),
+        (vec![(Press::A, false), (Press::Move(Dir::Right), false)], MixedArrow, vec![], 0),
+        (vec![(Press::Move(Dir::Left), false), (Press::B, false)], MixedArrow, vec![], 0),
+        (vec![(Press::B, false), (Press::Move(Dir::Left), false)], MixedArrow, vec![], 0),
         (vec![(Press::A, false), (Press::Move(Dir::Down), false)],
             Stay, vec![Press::A, Press::Move(Dir::Down)], 0),
     ] {
@@ -17814,6 +17956,100 @@ fn m43g_gear_child_batch_returns_to_painted_manage_before_independent_root_back(
         assert_eq!(route_gear_root_batch(&[(Press::B, false)], |p| gear.handle_press(p, 3.0),
             || cues += 1), GearRootBatch::Close);
         assert_eq!(cues, 2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m45l_gear_arrows_use_only_the_current_visible_parent_and_one_independent_edge() {
+    use steam_ui::game_menus::{draw_gear_menu, GameGearMenuModel, GameGearMenuState, GearMenuView, GearLocalCollectionRow};
+    let model = GameGearMenuModel { detail_gear: true, gap6_keyboard_play: None, host: None,
+        storage: None, app_id: 440, title: "Synthetic gear".into(), is_soundtrack: false,
+        installed: true, favorite: false, hidden: false, private: Some(false), can_open_controller: true,
+        can_manage_controller_defaults: false, can_reset_controller_defaults: false,
+        can_move_install: false, has_multiple_copies: false, can_manage_local_collections: true,
+        local_collections: vec![GearLocalCollectionRow { group_key: 7, name: "Test shelf".into(), count: 1, is_member: true }],
+        steam_account: 42, steam_static_rows: vec![], steam_read_only_collections: vec![] };
+    for (width, height) in [(1920.0, 680.0), (540.0, 680.0), (540.0, 330.0)] {
+        for (key, child) in [("manage", GearMenuView::Manage), ("collections", GearMenuView::AddToCollection),
+            ("remove_collections", GearMenuView::RemoveFromCollection)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut now = 1.0;
+            let mut draw = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, clip: egui::Rect| {
+                now += 0.1;
+                let mut actual = (None, false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                    |ui| { ui.set_clip_rect(clip); actual = draw_gear_menu(gear, ui, screen, 1.0, now, 0.0, model); });
+                textures.finish(&mut out);
+                assert_eq!(actual, (None, false), "no game action or close");
+            };
+            let id = |key: &'static str| Id::unique(("sp-gear-row", model.app_id, GearMenuView::Root as u8, key, 0usize));
+            let parent = id(key);
+            let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+            gear.observe_login(model.steam_account, 1);
+            let route = |g: &mut GameGearMenuState, ps: &[Press]| {
+                let batch: Vec<_> = ps.iter().map(|p| (*p, false)).collect();
+                route_gear_root_batch(&batch, |p| g.handle_press(p, 1.0), || {})
+            };
+            let right = Press::Move(Dir::Right);
+            let left = Press::Move(Dir::Left);
+            gear.focus.current = Some(id("favorite"));
+            draw(&mut gear, &model, screen);
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!((gear.view, gear.focus.current), (GearMenuView::Root, Some(id("favorite"))));
+            gear.focus.current = Some(parent);
+            if height == 330.0 { gear.scroll.pos = 24.0; gear.scroll.target = 24.0; }
+            draw(&mut gear, &model, screen);
+            let rect = gear.focus.focused().unwrap().0;
+            let clip = egui::Rect::from_min_max(screen.min, egui::pos2(screen.right(), rect.center().y));
+            route(&mut gear, &[right]); draw(&mut gear, &model, clip);
+            assert_eq!(gear.view, GearMenuView::Root, "half row");
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, GearMenuView::Root, "first paint after stale clip");
+            for ps in [[right, Press::A], [Press::A, right]] {
+                route(&mut gear, &ps); draw(&mut gear, &model, screen);
+                assert_eq!(gear.view, GearMenuView::Root);
+            }
+            if key == "remove_collections" {
+                let mut stale = model.clone();
+                // An empty local backend still has a valid read-only overview.
+                // Retire the displayed arrow by removing the backend capability too.
+                stale.local_collections[0].is_member = false;
+                stale.can_manage_local_collections = false;
+                assert!(!steam_ui::game_menus::build_gear_menu_rows(&stale, GearMenuView::Root)
+                    .iter().any(|r| r.key == "remove_collections"));
+                route(&mut gear, &[right]); draw(&mut gear, &stale, screen);
+                assert_eq!(gear.view, GearMenuView::Root, "retired arrow cannot redirect");
+                assert_ne!(gear.focus.current, Some(parent));
+                gear.focus.current = Some(parent);
+                if height == 330.0 { gear.scroll.pos = 24.0; gear.scroll.target = 24.0; }
+                draw(&mut gear, &model, screen);
+            }
+            let scroll = (gear.scroll.pos, gear.scroll.target);
+            if height == 330.0 { assert!(scroll.0 > 0.0, "must exercise a nonzero parent offset"); }
+            route(&mut gear, &[right]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, child);
+            assert!(!gear.take_accepted_confirm(), "direction is not A");
+            draw(&mut gear, &model, screen);
+            for ps in [[left, Press::B], [Press::B, left]] {
+                route(&mut gear, &ps); draw(&mut gear, &model, screen);
+                assert_eq!(gear.view, child);
+            }
+            route(&mut gear, &[left]); draw(&mut gear, &model, screen);
+            assert_eq!((gear.view, gear.focus.current), (GearMenuView::Root, Some(parent)));
+            assert_eq!((gear.scroll.pos, gear.scroll.target), scroll);
+            draw(&mut gear, &model, screen);
+            route(&mut gear, &[Press::A]); draw(&mut gear, &model, screen);
+            assert_eq!(gear.view, child);
+            assert_eq!(route(&mut gear, &[Press::B]), GearRootBatch::Stay);
+            assert_eq!(gear.focus.current, Some(parent));
+            draw(&mut gear, &model, screen);
+            assert_eq!(route(&mut gear, &[Press::B]), GearRootBatch::Close);
+        }
     }
 }
 

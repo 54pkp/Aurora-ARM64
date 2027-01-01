@@ -859,7 +859,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             | Event::GroupMessageDeleted { .. } | Event::GroupMessageReaction { .. }
             | Event::NotificationAccess { .. } | Event::InventoryAccess { .. } | Event::FeeRules(_)
             | Event::Regions(_) | Event::Email { .. } | Event::Level(_) | Event::Profile(_)
-            | Event::OfflinePlaytime(_) => return Silent,
+            | Event::OfflinePlaytime(_) | Event::OfflinePlayHistory { .. } => return Silent,
             Event::Personas(_) | Event::Friends(_) | Event::AppNames(_)
             | Event::AchievementProgress(_) | Event::Achievements { .. } | Event::AchievementUnlocks { .. }
             | Event::FamilyRunningApps { .. } | Event::Notifications(_) | Event::CloudPending(_)
@@ -885,7 +885,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
         | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
-        | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_)
+        | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_) | Event::OfflinePlayHistory { .. }
         | Event::InventoryAccess { .. } => C::Account,
         Event::NotificationAccess { .. } | Event::Notifications(_) | Event::NotificationsArrived(_)
         | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => C::Notif,
@@ -1360,6 +1360,8 @@ pub struct Prefs {
     pub ext_data: HashMap<String, String>,
     pub page: String,
     pub friends_open: bool,
+    /// Device-local social sign-in at client startup; independent of opening the Friends window.
+    pub(crate) sign_in_to_friends_on_startup: bool,
     /// Local layout and label options shared by the native friends surfaces.
     pub friends_compact: bool,
     pub friends_sort_status: bool,
@@ -1550,7 +1552,7 @@ pub struct Prefs {
     #[serde(skip)]
     menu_chord_pending: Option<MenuChordEdit>,
     #[serde(skip)]
-    menu_chord_failed: Option<ScreenshotUiScope>,
+    menu_chord_failed: std::collections::BTreeMap<u64, ScreenshotUiScope>,
     #[serde(skip)]
     screenshot_ui_pending: Option<ScreenshotUiEdit>,
     #[serde(skip)]
@@ -1629,7 +1631,7 @@ impl Prefs {
         MenuChordView {
             pair,
             pending: scope.is_some_and(|s| self.menu_chord_pending.as_ref().is_some_and(|e| e.scope == s)),
-            failed: scope.is_some_and(|s| self.menu_chord_failed == Some(s)),
+            failed: scope.is_some_and(|s| self.menu_chord_failed.get(&s.owner) == Some(&s)),
         }
     }
 
@@ -1638,7 +1640,8 @@ impl Prefs {
         if scope.owner == 0 || scope.epoch == 0 || shown != self.menu_chord_view(Some(scope))
             || self.menu_chord_pending.is_some() || !desired.valid()
         { return false; }
-        self.menu_chord_failed = None;
+        // Only a verified write clears the last failure. Merely reviewing or
+        // retrying a binding does not establish a durable replacement.
         if desired == shown.pair { return true; }
         self.menu_chord_pending = Some(MenuChordEdit { scope, before: shown.pair, desired });
         true
@@ -1649,17 +1652,17 @@ impl Prefs {
     {
         let Some(edit) = self.menu_chord_pending.take() else { return; };
         if current != Some(edit.scope) || self.menu_chord_view(current).pair != edit.before || !edit.desired.valid() {
-            self.menu_chord_failed = Some(edit.scope);
+            self.menu_chord_failed.insert(edit.scope.owner, edit.scope);
             return;
         }
         let owner = edit.scope.owner;
         let old = self.bp_menu_chords.insert(owner, edit.desired.clone());
         if write_read(self, owner, true) == Some(edit.desired) {
-            self.menu_chord_failed = None;
+            self.menu_chord_failed.remove(&owner);
         } else {
             if let Some(old) = old { self.bp_menu_chords.insert(owner, old); }
             else { self.bp_menu_chords.remove(&owner); }
-            self.menu_chord_failed = Some(edit.scope);
+            self.menu_chord_failed.insert(edit.scope.owner, edit.scope);
             // Keep the actual previously effective pair; never claim that a
             // failed readback or rollback established durable storage.
             let _ = write_read(self, owner, false);
@@ -2670,6 +2673,19 @@ impl Prefs {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn friends_startup_legacy_and_device_preference_round_trip() {
+    let mut prefs: Prefs = serde_json::from_str(r#"{"friends_open":false}"#).unwrap();
+    assert!(prefs.sign_in_to_friends_on_startup);
+    for on in [false, true] {
+        prefs.sign_in_to_friends_on_startup = on;
+        let restored: Prefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(restored.sign_in_to_friends_on_startup, on);
+        assert!(!restored.friends_open);
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -2679,6 +2695,7 @@ impl Default for Prefs {
             ext_data: HashMap::new(),
             page: "library".into(),
             friends_open: true,
+            sign_in_to_friends_on_startup: true,
             friends_compact: false,
             friends_sort_status: true,
             friends_ignore_away_sort: false,
@@ -2761,7 +2778,7 @@ impl Default for Prefs {
             bp_screenshot_include_ui_owner: 0,
             bp_menu_chords: Default::default(),
             menu_chord_pending: None,
-            menu_chord_failed: None,
+            menu_chord_failed: Default::default(),
             screenshot_ui_pending: None,
             screenshot_ui_failed: None,
             bp_steam_networking_share_ip: Default::default(),
@@ -3205,6 +3222,18 @@ impl PopupPolicy {
             deliver(NotificationEffect::Sound);
         }
     }
+    // Cover is a presentation boundary, not a friend/feed session reset.
+    // The FIFO observer still accounts for every edge while covered.
+    fn dispatch_friend_presence_notification(
+        self, notice: FriendPresenceNotice, covered: bool,
+        playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+        deliver: impl FnMut(NotificationEffect),
+    ) {
+        if !covered {
+            self.dispatch_notification(ToastKind::FriendPresence(notice), playback, deliver);
+        }
+    }
+
     fn dispatch_controller_notification(
         self, notice: ControllerNotice, sampled_channels: Option<(bool, bool)>,
         playback: crate::bigpicture::nav_sound::PlaybackPolicy,
@@ -3265,11 +3294,11 @@ fn notification_owner(state: &client::State) -> Option<model::SteamId> {
 
 fn friend_presence_card_current(
     owner: Option<model::SteamId>, state: &client::State, feed: &FriendPresenceFeed,
-    notice: FriendPresenceNotice,
+    notice: FriendPresenceNotice, covered: bool,
 ) -> bool {
-    // Signing in/cancelling can retire the live owner before State applies
-    // its next event. Do not read or show the previous roster's queued card.
-    owner == Some(state.steam_id) && feed.keeps_visible(state, notice)
+    // Remove covered cards instead of hiding them until the lock/PIN lifts.
+    // A signing-in/cancelling owner can also retire before the next event.
+    !covered && owner == Some(state.steam_id) && feed.keeps_visible(state, notice)
 }
 
 fn notification_toast_app(kind: ToastKind) -> Option<model::AppId> {
@@ -3887,6 +3916,12 @@ fn unseen_notification_previews<'a>(
     }).take(PREVIEW_LIMIT.saturating_sub(live))
 }
 
+// The ordinary/native notification can outlive this sample. Report only the
+// measured level here; the cancellable BatteryGuard banner owns the deadline.
+fn critical_battery_toast_reading(percent: Option<u8>) -> String {
+    percent.map(|pct| format!("{pct}%")).unwrap_or_default()
+}
+
 /// Feed the existing guard only a percentage with a known discharge direction.
 fn update_low_battery_guard(
     guard: &mut crate::bigpicture::system::display_ergonomics::BatteryGuard,
@@ -3899,6 +3934,27 @@ fn update_low_battery_guard(
         // Reuse evidence loss: retire an unconfirmed deadline without undoing
         // dismissed/triggered or already-shown alerts for the same discharge.
         None => guard.update(now, None, false),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn critical_toast_reports_only_the_reading_before_any_countdown_is_owned() {
+    use crate::bigpicture::system::display_ergonomics::{BatteryAlertAction, BatteryAlertLevel, BatteryGuard};
+    use std::time::{Duration, Instant};
+
+    let t = Instant::now();
+    for pct in [5, 2, 0] {
+        for lost in [(None, Some(true)), (Some(pct), Some(false)), (Some(pct), None)] {
+            let mut guard = BatteryGuard::default();
+            assert_eq!(update_low_battery_guard(&mut guard, t, Some(pct), Some(true)),
+                BatteryAlertAction::Toast(BatteryAlertLevel::Critical5));
+            assert_eq!(critical_battery_toast_reading(Some(pct)), format!("{pct}%"));
+            assert_eq!(guard.countdown_remaining_secs(t), None);
+            assert_eq!(update_low_battery_guard(&mut guard, t + Duration::from_secs(1), lost.0, lost.1),
+                BatteryAlertAction::None);
+            assert_eq!(guard.countdown_remaining_secs(t + Duration::from_secs(1)), None);
+        }
     }
 }
 
@@ -3993,6 +4049,89 @@ mod popup_policy_tests {
     }
 
     #[test]
+    fn w53_friend_lock_retires_pending_cards_and_preserves_new_edges_and_channels() {
+        use client::{Event, Link};
+        use model::{Persona, PersonaState::{Offline, Online}, Relationship};
+        use super::{FriendPresenceFeed, FriendPresenceKind::{self, InGame}, NotificationEffect::{Popup, Sound}};
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationPolicy};
+
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        let receive = |state: &mut client::State, feed: &mut FriendPresenceFeed, event: Event| {
+            state.apply(&event);
+            feed.observe(state, &event, true)
+        };
+        let persona = |state, game_app_id, logoff| Event::Personas(vec![Persona {
+            steam_id: 9, name: "Fixture".into(), state, game_app_id, last_logoff: Some(logoff),
+            ..Default::default()
+        }]);
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "synthetic".into() },
+            Event::LaunchEpoch { owner: 7, epoch: 1 },
+            Event::Link(Link::Online),
+            Event::Friends(vec![(9, Relationship::Friend)]),
+            persona(Offline, None, 50),
+        ] {
+            assert!(receive(&mut state, &mut feed, event).is_empty());
+        }
+        let online = FriendPresenceKind::Online.category();
+        let in_game = InGame(10).category();
+        let mut policy = NotificationPolicy::default();
+        let both = CategoryNotifRule { show_toast: true, play_sound: true, show_in_game: true };
+        policy.rules.insert(online, both);
+        policy.rules.insert(in_game, both);
+        let dispatch = |rules: &NotificationPolicy, covered, notice| {
+            let policy = PopupPolicy::from_flags_and_rules(false, false, true, true, true, rules);
+            let mut effects = Vec::new();
+            policy.dispatch_friend_presence_notification(notice, covered, audible_notification(),
+                |effect| effects.push(effect));
+            effects
+        };
+
+        let mut pending = receive(&mut state, &mut feed, persona(Online, Some(10), 50));
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|&notice| dispatch(&policy, false, notice) == [Popup, Sound]));
+        assert!(pending.iter().all(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+
+        // The lock/PIN cover alone retires cards, without a roster or persona
+        // transition. A later unlock does not make the queue grow back.
+        pending.retain(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, true));
+        assert!(pending.is_empty());
+
+        assert!(receive(&mut state, &mut feed, persona(Offline, None, 51)).is_empty());
+        let suppressed = receive(&mut state, &mut feed, persona(Online, Some(11), 51));
+        assert_eq!(suppressed.len(), 2, "identity and event tracking continue under cover");
+        assert!(suppressed.iter().all(|&notice| dispatch(&policy, true, notice).is_empty()));
+        assert!(receive(&mut state, &mut feed, persona(Online, Some(11), 51)).is_empty(),
+            "unlock and a duplicate persona cannot replay the covered delivery");
+        assert!(pending.is_empty());
+
+        // No login or roster refresh after unlock: a fresh transition can
+        // still notify, and the category popup/sound preferences stay separate.
+        policy.rules.insert(online, CategoryNotifRule { play_sound: false, ..both });
+        policy.rules.insert(in_game, CategoryNotifRule { show_toast: false, ..both });
+        assert!(receive(&mut state, &mut feed, persona(Offline, None, 52)).is_empty());
+        let fresh = receive(&mut state, &mut feed, persona(Online, Some(12), 52));
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|&notice|
+            super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+        assert!(suppressed.iter().all(|&notice|
+            !super::friend_presence_card_current(Some(7), &state, &feed, notice, false)));
+        for notice in fresh {
+            match notice.kind {
+                FriendPresenceKind::Online => assert_eq!(dispatch(&policy, false, notice), [Popup]),
+                InGame(app) => {
+                    assert_eq!(app, 12);
+                    assert_eq!(dispatch(&policy, false, notice), [Sound]);
+                }
+            }
+        }
+    }
+
+
+    #[test]
     fn w41_friend_delivery_is_live_independent_and_preserves_critical_feedback() {
         use client::{Event, Link};
         use model::{Persona, PersonaState, Relationship};
@@ -4026,10 +4165,10 @@ mod popup_policy_tests {
         // without another persona event. Both queued categories retire.
         assert!(notices.iter().all(|&notice| feed.keeps_visible(&state, notice)));
         assert!(notices.iter().all(|&notice|
-            !super::friend_presence_card_current(Some(8), &state, &feed, notice)));
+            !super::friend_presence_card_current(Some(8), &state, &feed, notice, false)));
         let mut queued = notices.clone();
         for (owner, remaining) in [(Some(7), 2), (None, 0), (Some(7), 0)] {
-            queued.retain(|&notice| super::friend_presence_card_current(owner, &state, &feed, notice));
+            queued.retain(|&notice| super::friend_presence_card_current(owner, &state, &feed, notice, false));
             assert_eq!(queued.len(), remaining);
         }
 
@@ -5865,6 +6004,7 @@ mod popup_policy_tests {
 struct SteamHandoffNotice {
     exit: bool,
     owner: model::SteamId,
+    epoch: u64,
     consent: handoff::Consent,
     app_id: model::AppId,
     request_id: u64,
@@ -5881,11 +6021,11 @@ struct DrawnSteamHandoff {
     focus_accent: egui::Color32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
 struct ActiveSteamHandoff {
     owner: model::SteamId,
+    epoch: u64,
     app_id: model::AppId,
-    started_at: Option<f64>,
+    reply: std::sync::mpsc::Receiver<client::SteamHandoffResult>,
 }
 
 #[derive(Default)]
@@ -5894,50 +6034,34 @@ struct SteamHandoffTracker {
 }
 
 impl SteamHandoffTracker {
-    fn grant(&mut self, owner: model::SteamId, app_id: model::AppId) {
-        self.active = Some(ActiveSteamHandoff { owner, app_id, started_at: None });
+    fn grant(&mut self, owner: model::SteamId, epoch: u64, app_id: model::AppId, request_id: u64,
+        wake: impl Fn() + Send + Sync + 'static) -> client::SteamHandoffReply {
+        let (feedback, reply) = client::SteamHandoffReply::channel(owner, epoch, app_id, request_id, wake);
+        self.active = Some(ActiveSteamHandoff { owner, epoch, app_id, reply });
+        feedback
     }
 
-    fn clear(&mut self) {
-        self.active = None;
-    }
+    fn clear(&mut self) { self.active = None; }
 
     fn clear_app(&mut self, app_id: model::AppId) {
-        if self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
-            self.active = None;
-        }
+        if self.active.as_ref().is_some_and(|h| h.app_id == app_id) { self.clear(); }
     }
 
-    fn on_started(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) {
-        if let Some(h) = self.active.as_mut().filter(|h| h.owner == owner && h.app_id == app_id) {
-            h.started_at = Some(now);
-        }
-    }
-
-    fn on_error(&mut self, owner: model::SteamId, now: f64, msg: &str) -> Option<(model::AppId, client::HandoffFailureKind)> {
-        let h = self.active.take()?;
-        if h.owner != owner {
-            return None;
-        }
-        let kind = client::classify_handoff_failure(h.started_at, now, Some(msg))?;
-        Some((h.app_id, kind))
-    }
-
-    fn on_requested_exit(&mut self, owner: model::SteamId, app_id: model::AppId) {
-        if self.active.as_ref().is_some_and(|h| h.owner == owner && h.app_id == app_id) {
-            self.active = None;
-        }
-    }
-
-    fn on_stopped(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) -> Option<client::HandoffFailureKind> {
-        if !self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
-            return None;
-        }
-        let h = self.active.take().unwrap();
-        if h.owner != owner {
-            return None;
-        }
-        client::classify_handoff_failure(h.started_at, now, None)
+    // An unscoped Error/GameStopped has no route into this receiver. Replacing
+    // even a same-title request drops its old receiving endpoint.
+    fn take_failure(&mut self, owner: model::SteamId, epoch: u64)
+        -> Option<(model::AppId, client::HandoffFailureKind, Option<String>)>
+    {
+        let h = self.active.as_ref()?;
+        if (h.owner, h.epoch) != (owner, epoch) { self.clear(); return None; }
+        let app = h.app_id;
+        let result = match h.reply.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.clear();
+        result.map(|(kind, detail)| (app, kind, detail))
     }
 }
 
@@ -7174,6 +7298,136 @@ mod tray_restore_tests {
     }
 }
 
+// Ordinary inventory refresh and an explicit Installed Files rescan use
+// the same library worker, but only the exact latter receipt can discharge
+// its UI wait. The inventory is global, not owned by a Properties visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InstalledScanState { Idle, Requested, Unconfirmed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalReloadStamp {
+    sequence: u64,
+    installed_owner: Option<(u64,u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InstalledScanFlight<V> {
+    stamp: LocalReloadStamp,
+    viewport: V,
+    frame: u64,
+    requested_at: f64,
+    dispatched: bool,
+    failed: bool,
+}
+
+struct LocalReloadTracker<V> {
+    next: u64,
+    published: u64,
+    installed: Option<InstalledScanFlight<V>>,
+}
+impl<V> Default for LocalReloadTracker<V> {
+    fn default() -> Self { Self { next: 0, published: 0, installed: None } }
+}
+impl<V: Copy + Eq> LocalReloadTracker<V> {
+    fn next_stamp(&mut self, installed_owner: Option<(u64,u64)>) -> Option<LocalReloadStamp> {
+        self.next = self.next.checked_add(1)?;
+        Some(LocalReloadStamp { sequence: self.next, installed_owner })
+    }
+    fn state(&self, owner: Option<(u64,u64)>, now: f64) -> InstalledScanState {
+        let Some(flight) = self.installed.filter(|f| owner.is_some() && f.stamp.installed_owner == owner)
+            else { return InstalledScanState::Idle; };
+        if !flight.failed && now.is_finite() && now >= flight.requested_at
+            && now < flight.requested_at + 15.0 {
+            InstalledScanState::Requested
+        } else { InstalledScanState::Unconfirmed }
+    }
+    fn reserve(&mut self, owner: (u64,u64), viewport: V, frame: u64, now: f64) -> bool {
+        if owner.0 == 0 || owner.1 == 0 || !now.is_finite()
+            || self.state(Some(owner),now) == InstalledScanState::Requested { return false; }
+        let Some(stamp) = self.next_stamp(Some(owner)) else { return false; };
+        self.installed=Some(InstalledScanFlight {
+            stamp,viewport,frame,requested_at:now,dispatched:false,failed:false
+        });
+        true
+    }
+    fn take_reserved(&mut self, owner: Option<(u64,u64)>, viewport: V, frame: u64) -> Option<LocalReloadStamp> {
+        let flight=self.installed.as_mut()?;
+        if owner.is_none() || owner!=flight.stamp.installed_owner || viewport!=flight.viewport
+            || frame!=flight.frame || flight.dispatched || flight.failed { return None; }
+        flight.dispatched=true;
+        Some(flight.stamp)
+    }
+    fn retire_installed(&mut self) { self.installed=None; }
+    fn complete(&mut self, stamp: LocalReloadStamp, owner: Option<(u64,u64)>, success: bool) -> bool {
+        // Generic results may publish, but never release Installed Files.
+        // Reject any stale publication (even if it arrives in the same drain).
+        let publish=success && stamp.sequence!=0 && stamp.sequence<=self.next
+            && stamp.sequence>self.published;
+        if stamp.installed_owner.is_some() {
+            let Some(flight)=self.installed.as_mut() else{return false;};
+            if flight.stamp!=stamp || owner!=stamp.installed_owner || !flight.dispatched
+                || flight.failed {return false;}
+            if !publish {flight.failed=true; return false;}
+            self.installed=None;
+        }
+        if publish {self.published=stamp.sequence;}
+        publish
+    }
+}
+
+struct LocalReloadReceipt {
+    stamp: LocalReloadStamp,
+    snapshot: Option<LocalState>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_installed_scan_tracker_contract(){
+    use InstalledScanState::*;
+    let owner=(7,1);
+    let mut tracker=LocalReloadTracker::<u8>::default();
+    assert_eq!(tracker.state(Some(owner),10.0),Idle);
+    assert!(tracker.reserve(owner,3,1,10.0));
+    assert!(!tracker.reserve(owner,3,2,10.2));
+    assert!(tracker.take_reserved(Some(owner),4,1).is_none());
+    assert!(tracker.take_reserved(Some(owner),3,2).is_none());
+    let r1=tracker.take_reserved(Some(owner),3,1).unwrap();
+    assert!(tracker.take_reserved(Some(owner),3,1).is_none());
+    assert_eq!(tracker.state(Some(owner),10.2),Requested);
+    let generic=tracker.next_stamp(None).unwrap();
+    assert!(tracker.complete(generic,Some(owner),true));
+    assert_eq!(tracker.state(Some(owner),10.3),Requested);
+    assert_eq!(tracker.state(Some(owner),25.0),Unconfirmed);
+    assert!(tracker.reserve(owner,3,2,25.1));
+    let r2=tracker.take_reserved(Some(owner),3,2).unwrap();
+    assert_ne!(r1,r2);
+    assert!(tracker.complete(r2,Some(owner),true));
+    assert_eq!(tracker.state(Some(owner),25.2),Idle);
+    assert!(!tracker.complete(r1,Some(owner),true));
+    assert!(!tracker.complete(generic,Some(owner),true));
+    assert!(tracker.reserve(owner,3,3,26.0));
+    let failed=tracker.take_reserved(Some(owner),3,3).unwrap();
+    assert!(!tracker.complete(failed,Some(owner),false));
+    assert_eq!(tracker.state(Some(owner),26.1),Unconfirmed);
+    assert!(!tracker.complete(failed,Some(owner),true));
+    assert!(tracker.reserve(owner,3,4,26.2));
+    let old=tracker.take_reserved(Some(owner),3,4).unwrap();
+    tracker.retire_installed();
+    assert!(!tracker.complete(old,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),26.3),Idle);
+    assert!(!tracker.complete(old,Some(owner),true));
+    assert!(tracker.reserve((7,2),3,5,27.0));
+    let r3=tracker.take_reserved(Some((7,2)),3,5).unwrap();
+    let newer_generic=tracker.next_stamp(None).unwrap();
+    assert!(tracker.complete(newer_generic,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),27.1),Requested);
+    assert!(!tracker.complete(r3,Some((7,2)),true));
+    assert_eq!(tracker.state(Some((7,2)),27.2),Unconfirmed);
+}
+
+#[cfg(test)]
+#[test]
+fn m46i_local_reload_order_exact_receipts(){test_installed_scan_tracker_contract();}
+
 pub struct SteamApp {
     native_launcher_exit: NativeLauncherExitGate,
     client_lifecycle: std::cell::RefCell<client_lifecycle::Controller>,
@@ -7206,7 +7460,7 @@ pub struct SteamApp {
     last_sleep_inhibit_status: String,
     critical_battery_banner_secs: Option<u8>,
     root_notice_gate: RootNoticeGate,
-    pending_policy_sleep: bool,
+    pending_policy_sleep: PendingPolicySleep,
     last_manual_sleep_releasing: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     last_download_mode_request: bool,
@@ -7222,8 +7476,9 @@ pub struct SteamApp {
     pub(crate) apps_rev: u64,
     #[allow(dead_code)]
     pub(crate) player_games_rev: u64,
-    local_tx: mpsc::Sender<LocalState>,
-    local_rx: mpsc::Receiver<LocalState>,
+    local_reload: std::cell::RefCell<LocalReloadTracker<egui::ViewportId>>,
+    local_tx: mpsc::Sender<LocalReloadReceipt>,
+    local_rx: mpsc::Receiver<LocalReloadReceipt>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     boot_net: Option<odin_boot_net::Wait>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8295,7 +8550,7 @@ impl SteamApp {
         let client = if demo {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
-            let c = Client::spawn(rt.handle(), sink);
+            let c = Client::spawn_with_friends_startup(rt.handle(), sink, prefs.sign_in_to_friends_on_startup);
             // Tell the session the setting before it signs in and would otherwise
             // resume saved downloads on its own.
             c.send(Command::SetAutoDownloads(prefs.auto_updates));
@@ -8425,7 +8680,7 @@ impl SteamApp {
             last_sleep_inhibit_status: String::new(),
             critical_battery_banner_secs: None,
             root_notice_gate: RootNoticeGate::default(),
-            pending_policy_sleep: false,
+            pending_policy_sleep: PendingPolicySleep::default(),
             last_manual_sleep_releasing: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             last_download_mode_request: false,
@@ -8444,6 +8699,7 @@ impl SteamApp {
             local_rev: 0,
             apps_rev: 0,
             player_games_rev: 0,
+            local_reload: Default::default(),
             local_tx,
             local_rx,
             registry,
@@ -8942,7 +9198,8 @@ impl SteamApp {
         let direct_scope = DirectNoticeScope::current(state, room_covered);
         let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
-            ToastKind::FriendPresence(notice) => friend_presence_card_current(owner, state, presence, notice),
+            ToastKind::FriendPresence(notice) =>
+                friend_presence_card_current(owner, state, presence, notice, room_covered),
             ToastKind::DirectChat(scope) => direct_scope == Some(scope),
             ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
             ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
@@ -8960,8 +9217,42 @@ impl SteamApp {
         policy
     }
 
+    fn installed_scan_owner(&self) -> Option<(u64,u64)> {
+        (!self.demo && !self.exiting && self.state.phase == Phase::LoggedIn
+            && self.state.steam_id!=0 && self.state.launch_epoch!=0)
+            .then_some((self.state.steam_id,self.state.launch_epoch))
+    }
+
+    pub(crate) fn installed_scan_state(&self, now: f64) -> InstalledScanState {
+        self.local_reload.borrow().state(self.installed_scan_owner(),now)
+    }
+
+    // Reserve only from the existing authorized Properties input path.
+    // The corresponding ReloadLocal action is taken once in this frame;
+    // no generic reload entry can reserve or claim an installed receipt.
+    pub(crate) fn reserve_installed_scan(&self, ctx: &egui::Context, now: f64) -> bool {
+        let Some(owner)=self.installed_scan_owner() else {return false;};
+        let viewport=ctx.viewport_id();
+        let frame=ctx.cumulative_frame_nr();
+        self.local_reload.borrow_mut().reserve(owner,viewport,frame,now)
+    }
+
+    fn take_installed_scan(&self, ctx: &egui::Context) -> Option<LocalReloadStamp> {
+        let owner=self.installed_scan_owner();
+        let viewport=ctx.viewport_id();
+        let frame=ctx.cumulative_frame_nr();
+        self.local_reload.borrow_mut().take_reserved(owner,viewport,frame)
+    }
+
     fn reload_local_async(&self, ctx: &egui::Context) {
+        if client::store::preview_root().is_some() {return;}
+        let stamp=self.local_reload.borrow_mut().next_stamp(None);
+        if let Some(stamp)=stamp {self.reload_local_stamped(ctx,stamp);}
+    }
+
+    fn reload_local_stamped(&self, ctx: &egui::Context, stamp: LocalReloadStamp) {
         if client::store::preview_root().is_some() {
+            self.local_reload.borrow_mut().complete(stamp,self.installed_scan_owner(),false);
             return;
         }
         let root = (!self.local.steam_root.as_os_str().is_empty())
@@ -8969,14 +9260,61 @@ impl SteamApp {
         let tx = self.local_tx.clone();
         let ctx = ctx.clone();
         self._rt.spawn_blocking(move || {
-            match local::load(root) {
-                Ok(l) => {
-                    let _ = tx.send(l);
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
-                Err(e) => tracing::warn!("local Steam library: {e}"),
-            }
+            let snapshot=match local::load(root) {
+                Ok(l) => Some(l),
+                Err(e) => {tracing::warn!("local Steam library: {e}");None}
+            };
+            let _ = tx.send(LocalReloadReceipt { stamp,snapshot });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
+    }
+
+    fn admit_local_reload(&mut self, receipt: LocalReloadReceipt) -> Option<LocalState> {
+        let owner=self.installed_scan_owner();
+        if !self.local_reload.borrow_mut().complete(receipt.stamp,owner,receipt.snapshot.is_some()){
+            return None;
+        }
+        receipt.snapshot
+    }
+
+    fn accept_local_reload(&mut self, receipt: LocalReloadReceipt, ctx: &egui::Context) -> bool {
+        let Some(l)=self.admit_local_reload(receipt) else{return false;};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(watch)=&mut self.boot_media {
+            watch.observe_snapshot(&l,ctx);
+        } else if !self.boot_media_started {
+            self.boot_media_started=true;
+            self.boot_media=odin_boot_media::Watch::start(&l,ctx,self.demo);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _=ctx;
+        self.local=l;
+        true
+    }
+
+    // Existing isolated Properties fixtures inject controlled completions
+    // through the same reducer, never invoke local::load or production actor.
+    #[cfg(test)]
+    pub(crate) fn test_take_installed_scan(&self,ctx:&egui::Context)->Option<LocalReloadStamp>{
+        assert!(client::store::preview_root().is_some());
+        self.take_installed_scan(ctx)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_begin_generic_reload(&self)->LocalReloadStamp{
+        assert!(client::store::preview_root().is_some());
+        self.local_reload.borrow_mut().next_stamp(None).expect("fixture sequence")
+    }
+    #[cfg(test)]
+    pub(crate) fn test_deliver_local_reload(&mut self,ctx:&egui::Context,
+        stamp:LocalReloadStamp,snapshot:Option<LocalState>)->bool{
+        assert!(client::store::preview_root().is_some());
+        // Same ordering/owner/typed completion reducer; no real boot media
+        // watcher or worker is involved in this synthetic fixture.
+        let Some(l)=self.admit_local_reload(LocalReloadReceipt{stamp,snapshot}) else{return false;};
+        let _=ctx;
+        self.local=l;
+        self.local_rev=self.local_rev.wrapping_add(1);
+        true
     }
 
     fn reload_saved_async(&self, ctx: &egui::Context) {
@@ -9332,17 +9670,13 @@ impl SteamApp {
         // initial auto-login side effect jump ahead of current session events.
         let mut initial_saved_interrupted = false;
         let mut local_updated = false;
-        while let Ok(l) = self.local_rx.try_recv() {
-            self.local = l;
-            local_updated = true;
+        while let Ok(receipt) = self.local_rx.try_recv() {
+            // The watcher sees each admitted publication in delivery order,
+            // never a stale completion that would roll back the inventory.
+            local_updated |= self.accept_local_reload(receipt,ctx);
         }
         if local_updated {
             self.local_rev = self.local_rev.wrapping_add(1);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !self.boot_media_started {
-                self.boot_media_started = true;
-                self.boot_media = odin_boot_media::Watch::start(&self.local, ctx, self.demo);
-            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.exiting && self.state.launching.is_none() && self.state.playing.is_none()
@@ -9521,6 +9855,12 @@ impl SteamApp {
             Toast::mark_saved_shots_before_stop(&mut self.toasts, &self.state, self.overlay.game,
                 self.qam_login_generation, admitted, now);
             self.state.apply(admitted);
+            if prev_steam_id!=self.state.steam_id || prior_launch_epoch!=self.state.launch_epoch
+                || prior_login!=(self.state.phase==Phase::LoggedIn)
+                || matches!(admitted,Event::LoggedIn{..}|Event::LoggedOut{..}
+                    |Event::LoginCancelled|Event::LoginFailed(_)) {
+                self.local_reload.borrow_mut().retire_installed();
+            }
             if !self.demo && !self.exiting && !cancelling {
                 self.client.maybe_read_initial_family_running(&mut self.state, admitted);
             }
@@ -9561,10 +9901,11 @@ impl SteamApp {
             let post_popups = self.refresh_popups();
             if !friend_notices.is_empty() {
                 let playback = self.notification_playback_policy();
+                let covered = self.group_notification_covered();
                 for notice in friend_notices {
                     let kind = ToastKind::FriendPresence(notice);
                     let policy = self.live_event_popup_policy(notification_toast_app(kind), post_popups);
-                    policy.dispatch_notification(kind, playback, |effect| match effect {
+                    policy.dispatch_friend_presence_notification(notice, covered, playback, |effect| match effect {
                         NotificationEffect::Popup => {
                             let (title, body) = friend_presence_toast_text(&self.state, notice);
                             self.push_toast(kind, now, title, body);
@@ -9811,7 +10152,7 @@ impl SteamApp {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Event::SteamExitRequested { app_id, request_id } => {
                     self.steam_handoffs.push_back(SteamHandoffNotice {
-                        exit: true, owner: self.state.steam_id, consent: Default::default(),
+                        exit: true, owner: self.state.steam_id, epoch: self.state.launch_epoch, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: String::new(), by_preference: false,
                     });
                 }
@@ -9819,7 +10160,7 @@ impl SteamApp {
                     self.steam_handoff_tracker.clear_app(*app_id);
                     self.steam_handoffs.push_back(SteamHandoffNotice {
                         exit: false,
-                        owner: self.state.steam_id, consent: Default::default(),
+                        owner: self.state.steam_id, epoch: self.state.launch_epoch, consent: Default::default(),
                         app_id: *app_id, request_id: *request_id, reason: reason.clone(), by_preference: *by_preference,
                     });
                 }
@@ -9959,7 +10300,6 @@ impl SteamApp {
                     {
                         crate::odin_sway::nested::start(self.state.steam_id, *app_id, self.state.playing_revision);
                     }
-                    self.steam_handoff_tracker.on_started(self.state.steam_id, *app_id, now);
                     if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
                         crate::overlay::retire_game(self, ctx, previous);
                     }
@@ -9976,36 +10316,11 @@ impl SteamApp {
                         }
                     }
                 }
-                Event::RequestedGameExit { owner, app_id } => {
-                    if self.state.steam_id == *owner {
-                        self.steam_handoff_tracker.on_requested_exit(*owner, *app_id);
-                    }
-                }
                 Event::GameStopped { app_id } => {
                     crate::bigpicture::qa_state_sync_running_game(&self.state, ctx);
                     let _exit = self.bigpicture.apply_focus_event(
                         crate::bigpicture::focus_arbitrator::FocusEvent::GameExited { app_id: *app_id },
                     );
-                    if let Some(kind) = self.steam_handoff_tracker.on_stopped(self.state.steam_id, *app_id, now) {
-                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == *app_id) {
-                            self.launch_popup = None;
-                        }
-                        let game = self.state.app_name(*app_id)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("App {app_id}"));
-                        let (title, mut body) = client::handoff_failure_notice(&game, kind, None);
-                        let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
-                        if !body.contains(focus_note) {
-                            if !body.is_empty() {
-                                body.push(' ');
-                            }
-                            body.push_str(focus_note);
-                        }
-                        self.toast(now, title, body);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
-                    }
                     // A hidden Wayland root may not paint again until after
                     // the next Run link has already checked launch_popup.
                     if client::STANDALONE_ARM && self.bigpicture.active
@@ -10139,31 +10454,7 @@ impl SteamApp {
                     self.reload_local_async(ctx);
                 }
                 Event::Error(msg) => {
-                    if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
-                        // A legacy handoff error may describe an older request
-                        // of this AppID. It cannot own an exact native launch
-                        // card (including a replacement awaiting Begun).
-                        if !private_odin_launch_ui
-                            && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
-                            && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
-                            self.launch_popup = None;
-                        }
-                        let game = self.state.app_name(app_id)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| format!("App {app_id}"));
-                        let (title, mut body) = client::handoff_failure_notice(&game, kind, Some(msg));
-                        let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
-                        if !body.contains(focus_note) {
-                            if !body.is_empty() {
-                                body.push(' ');
-                            }
-                            body.push_str(focus_note);
-                        }
-                        self.toast(now, title, body);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        ctx.request_repaint();
-                    } else if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
+                    if let Some(notice) = crate::launch_popup::dismiss_if_stale_or_cancelled(self, msg) {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let duplicate_scoped_cancel = private_odin_launch_ui
                             && matches!(self.state.launch_outcome.as_ref(), Some(client::LaunchOutcome::Cancelled))
@@ -10272,6 +10563,25 @@ impl SteamApp {
             }
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
         }
+        // Drain the current request after the session FIFO so a logout, epoch
+        // change or replacement in the same frame wins over a late reply.
+        if let Some((app_id, kind, detail)) = self.steam_handoff_tracker.take_failure(self.state.steam_id, self.state.launch_epoch) {
+            if !private_odin_launch_ui && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
+                && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
+                self.launch_popup = None;
+            }
+            let game = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
+                .unwrap_or_else(|| format!("App {app_id}"));
+            let (title, mut body) = client::handoff_failure_notice(&game, kind, detail.as_deref());
+            let focus_note = i18n::t!("Official Steam handoff did not start. Returning focus to Aurora.");
+            if !body.contains(focus_note) {
+                if !body.is_empty() { body.push(' '); }
+                body.push_str(focus_note);
+            }
+            self.toast(now, title, body);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
         if self.initial_saved_pending {
             let can_submit = initial_saved_splash_can_submit(
                 &mut self.login, &self.state, self.prefs.auto_login.as_deref(),
@@ -10366,7 +10676,7 @@ impl SteamApp {
     }
 
     pub(crate) fn on_user_input_activity(&mut self) {
-        self.pending_policy_sleep = false;
+        self.pending_policy_sleep = PendingPolicySleep::default();
         use crate::bigpicture::system::display_ergonomics::IdlePowerAction;
         if let IdlePowerAction::RestoreBacklight { target_raw } =
             self.idle_power_state.on_user_activity(std::time::Instant::now())
@@ -10395,7 +10705,12 @@ impl SteamApp {
         let _ = target_raw;
     }
 
-    fn trigger_policy_sleep(&mut self) {
+    fn trigger_policy_sleep(&mut self, cause: PolicySleepCause) {
+        if self.pending_policy_sleep.any() {
+            // One cold probe may serve both independently authorized causes.
+            self.pending_policy_sleep.arm(cause);
+            return;
+        }
         use crate::bigpicture::system::power::PowerAction;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(monitor) = &self.resume {
@@ -10404,7 +10719,7 @@ impl SteamApp {
         if !self.bigpicture.power.perform(PowerAction::Sleep) {
             let snap = self.bigpicture.power.snapshot();
             if should_arm_pending_policy_sleep(&snap) {
-                self.pending_policy_sleep = true;
+                self.pending_policy_sleep.arm(cause);
                 self.bigpicture.power.probe();
             }
         }
@@ -10412,7 +10727,7 @@ impl SteamApp {
 
     fn tick_power_and_battery_policies(&mut self, ctx: &egui::Context) {
         use crate::bigpicture::system::display_ergonomics::{
-            BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput,
+            BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput, PowerSleepPolicy,
             POWER_SLEEP_POLICY_REV_CTX_KEY, SLEEP_INHIBIT_STATUS_CTX_KEY, evaluate_keepalive,
         };
         use crate::bigpicture::system::power::PowerAction;
@@ -10424,11 +10739,53 @@ impl SteamApp {
         });
         let policy = self.power_sleep_policy_cache.get_or_reload(now, ctx_rev, false);
 
+        let battery_percent = self.bigpicture.sys_status.battery_percent;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let discharging =
+            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (trusted_source, deferred_discharge) = (self.bigpicture.sys_status.on_ac_power(), discharging);
+        // The portable snapshot folds Unknown and Discharging into the same false bit.
+        // Only an explicitly observed charge/full state proves AC on this path.
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let (trusted_source, deferred_discharge) = if self.bigpicture.sys_status.battery_charging {
+            (Some(true), Some(false))
+        } else {
+            (None, None)
+        };
+        // Keep-alive retains its legacy projection; on Odin it is not evidence for idle policy.
+        let on_ac = trusted_source
+            .unwrap_or(self.bigpicture.sys_status.battery_charging || battery_percent.is_none());
+        let mut activity = None;
+        let read_activity = |app: &Self| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let shortcut_running = app.bigpicture.is_shortcut_running();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let shortcut_running = false;
+            let download = has_active_downloads(&app.state);
+            let game = app.state.playing.is_some() || shortcut_running;
+            let inhibited = (policy.inhibit_during_activity && (game || download))
+                || app.bigpicture.watching_broadcast();
+            (download, game, inhibited)
+        };
+
         let mut power_snap = self.bigpicture.power.snapshot();
-        if self.pending_policy_sleep {
-            match step_pending_policy_sleep(&power_snap) {
+        let had_pending = self.pending_policy_sleep.any();
+        if had_pending {
+            let (_, _, inhibited) = *activity.insert(read_activity(self));
+            let step = self.pending_policy_sleep.advance(
+                &power_snap,
+                &mut self.idle_power_state,
+                PolicySleepFrame {
+                    now, policy, source: trusted_source, inhibited,
+                    critical: self.battery_guard.permits_pending_sleep(battery_percent, deferred_discharge),
+                },
+            );
+            match step {
                 PendingPolicySleepStep::ExecuteSleep => {
-                    self.pending_policy_sleep = false;
                     if !self.demo {
                         let _ = self.bigpicture.power.perform(PowerAction::Sleep);
                         power_snap = self.bigpicture.power.snapshot();
@@ -10437,9 +10794,7 @@ impl SteamApp {
                 PendingPolicySleepStep::Wait => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                PendingPolicySleepStep::Clear => {
-                    self.pending_policy_sleep = false;
-                }
+                PendingPolicySleepStep::Clear => {}
             }
         }
 
@@ -10453,7 +10808,7 @@ impl SteamApp {
 
         let manual_sleep_releasing = compute_manual_sleep_releasing(
             &power_snap,
-            self.pending_policy_sleep,
+            self.pending_policy_sleep.any(),
             preparing_for_sleep,
         );
         let sleep_release_started = manual_sleep_releasing && !self.last_manual_sleep_releasing;
@@ -10474,14 +10829,10 @@ impl SteamApp {
         let transfer_changed = std::mem::replace(&mut self.last_download_mode_request, live_transfer) != live_transfer;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let transfer_changed = false;
-        let battery_percent = self.bigpicture.sys_status.battery_percent;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let discharging = self.bigpicture.sys_status.battery_discharge_direction();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let discharging =
-            Some(battery_percent.is_some() && !self.bigpicture.sys_status.battery_charging);
 
-        if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed {
+        let pending_ended = had_pending && !self.pending_policy_sleep.any();
+        // Re-establish any current inhibition immediately when a pending cause retires.
+        if !periodic_due && !rev_changed && !sleep_release_started && !transfer_changed && !pending_ended {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if discharging.is_none()
                 && update_low_battery_guard(
@@ -10498,23 +10849,8 @@ impl SteamApp {
         }
         self.last_power_policy_tick = Some(now);
 
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let on_ac = self
-            .bigpicture
-            .sys_status
-            .on_ac_power()
-            .unwrap_or(self.bigpicture.sys_status.battery_charging || self.bigpicture.sys_status.battery_percent.is_none());
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let on_ac = self.bigpicture.sys_status.battery_charging
-            || self.bigpicture.sys_status.battery_percent.is_none();
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let shortcut_running = self.bigpicture.is_shortcut_running();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let shortcut_running = false;
-
-        let active_download = has_active_downloads(&self.state);
-        let active_game = self.state.playing.is_some() || shortcut_running;
+        let (active_download, active_game, activity_inhibited) =
+            activity.unwrap_or_else(|| read_activity(self));
         let idle_secs = self.idle_power_state.idle_secs(now);
 
         let decision = evaluate_keepalive(
@@ -10548,8 +10884,15 @@ impl SteamApp {
         let _ = reason_str;
 
         // Zero-DPMS idle screen dim & auto-sleep (inhibited during gameplay/downloads/broadcast).
-        let activity_inhibited = (policy.inhibit_during_activity && (active_game || active_download))
-            || self.bigpicture.watching_broadcast();
+        // Without a typed portable discharge reading, retain the pre-existing *hot*
+        // behavior only. Never arm a cold probe or resurrect a revoked intent by fallback.
+        let portable_hot = cfg!(not(all(target_os = "linux", target_arch = "aarch64")))
+            && !power_snap.loading && power_snap.capabilities.is_some();
+        let idle_policy = if self.idle_power_state.allows_sleep_source(trusted_source, portable_hot) {
+            policy
+        } else {
+            PowerSleepPolicy { ac_sleep_mins: 0, battery_sleep_mins: 0, ..policy }
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (cur_raw, max_raw) = crate::odin_resume::recovery::read_odin3_dsi_backlight_snapshot()
             .map(|s| (Some(s.raw), s.max))
@@ -10557,13 +10900,20 @@ impl SteamApp {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (cur_raw, max_raw) = (None, 0u32);
 
-        match self.idle_power_state.tick(now, policy, on_ac, activity_inhibited, cur_raw, max_raw) {
+        // Odin must not select either idle profile until telemetry proves the source.
+        // Portable targets retain their existing hot-only fallback and cold-probe gate.
+        let idle_source = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            trusted_source
+        } else {
+            Some(on_ac)
+        };
+        match self.idle_power_state.tick(now, idle_policy, idle_source, activity_inhibited, cur_raw, max_raw) {
             IdlePowerAction::DimBacklight { target_raw }
             | IdlePowerAction::RestoreBacklight { target_raw } => {
                 self.spawn_zero_dpms_backlight(target_raw);
             }
             IdlePowerAction::TriggerAutoSleep if !self.demo => {
-                self.trigger_policy_sleep();
+                self.trigger_policy_sleep(PolicySleepCause::Idle);
             }
             IdlePowerAction::TriggerAutoSleep | IdlePowerAction::None => {}
         }
@@ -10585,7 +10935,7 @@ impl SteamApp {
                 self.toast(
                     now_f64,
                     i18n::t!("Critical battery"),
-                    i18n::t!("Battery at 5% — sleeping in 15 seconds"),
+                    critical_battery_toast_reading(battery_percent),
                 );
             }
             BatteryAlertAction::StartCriticalCountdown { secs_remaining } => {
@@ -10597,7 +10947,7 @@ impl SteamApp {
             BatteryAlertAction::TriggerCriticalSleep => {
                 self.critical_battery_banner_secs = None;
                 if !self.demo {
-                    self.trigger_policy_sleep();
+                    self.trigger_policy_sleep(PolicySleepCause::CriticalBattery);
                 }
             }
             BatteryAlertAction::None => {
@@ -10850,7 +11200,11 @@ impl SteamApp {
                     self.navigate("community".into(), Some(arg));
                 }
                 Action::ReloadLocal => {
-                    self.reload_local_async(ctx);
+                    if let Some(stamp)=self.take_installed_scan(ctx) {
+                        self.reload_local_stamped(ctx,stamp);
+                    } else {
+                        self.reload_local_async(ctx);
+                    }
                 }
                 Action::MarkRead(id) => {
                     self.state.unread.remove(&id);
@@ -11337,15 +11691,18 @@ impl SteamApp {
             self.client.send(Command::ResolveSteamExit { app_id, request_id, allow });
             return;
         }
-        if allow {
-            self.steam_handoff_tracker.grant(owner, app_id);
+        let feedback = if allow {
+            let ctx = self.client_lifecycle_ctx.clone();
+            Some(self.steam_handoff_tracker.grant(owner, notice.epoch, app_id, request_id,
+                move || ctx.request_repaint_of(egui::ViewportId::ROOT)))
         } else {
             self.steam_handoff_tracker.clear_app(app_id);
             if self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
                 self.launch_popup = None;
             }
-        }
-        self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow });
+            None
+        };
+        self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow, feedback });
     }
 
     fn anti_cheat_notice(&mut self, ctx: &egui::Context) {
@@ -12434,6 +12791,60 @@ fn should_arm_pending_policy_sleep(
         && snap.indeterminate.is_none()
 }
 
+#[derive(Clone, Copy)]
+enum PolicySleepCause {
+    Idle,
+    CriticalBattery,
+}
+
+#[derive(Default)]
+struct PendingPolicySleep {
+    idle: bool,
+    critical: bool,
+}
+
+struct PolicySleepFrame {
+    now: std::time::Instant,
+    policy: crate::bigpicture::system::display_ergonomics::PowerSleepPolicy,
+    source: Option<bool>,
+    inhibited: bool,
+    critical: bool,
+}
+
+impl PendingPolicySleep {
+    fn any(&self) -> bool {
+        self.idle || self.critical
+    }
+
+    fn arm(&mut self, cause: PolicySleepCause) {
+        match cause {
+            PolicySleepCause::Idle => self.idle = true,
+            PolicySleepCause::CriticalBattery => self.critical = true,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        snap: &crate::bigpicture::system::power::PowerStatus,
+        idle: &mut crate::bigpicture::system::display_ergonomics::IdlePowerState,
+        frame: PolicySleepFrame,
+    ) -> PendingPolicySleepStep {
+        // Revoke when evidence changes, including while the probe is still loading.
+        self.idle = self.idle
+            && idle.retain_pending_sleep(frame.now, frame.policy, frame.source, frame.inhibited);
+        self.critical &= frame.critical;
+        let step = if self.any() {
+            step_pending_policy_sleep(snap)
+        } else {
+            PendingPolicySleepStep::Clear
+        };
+        if step != PendingPolicySleepStep::Wait {
+            *self = Self::default();
+        }
+        step
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingPolicySleepStep {
     ExecuteSleep,
@@ -12875,7 +13286,7 @@ impl SteamApp {
         let current = self.current_resume_state();
         match action {
             crate::odin_resume::Action::PrepareForSleep => {
-                self.pending_policy_sleep = false;
+                self.pending_policy_sleep = PendingPolicySleep::default();
                 if !self.demo {
                     client::pads::flush_neutral_for_sleep();
                 }
@@ -12910,7 +13321,7 @@ impl SteamApp {
             }
             crate::odin_resume::Action::Resume => {
                 self.bigpicture.on_system_wake_confirmed();
-                self.pending_policy_sleep = false;
+                self.pending_policy_sleep = PendingPolicySleep::default();
                 // Deterministically enforce lock_on_wake on ALL Action::Resume paths
                 // (normal, overtaken PrepareForSleep, and CLOCK_BOOTTIME jump wakes).
                 self.bigpicture.on_wake_from_sleep(crate::bigpicture::pin_modal::current_unix_secs());
@@ -13588,6 +13999,21 @@ fn publish_overlay_launch_preference(
     }
 }
 
+/// Called after the keyboard owner has painted and toast_metrics has marked
+/// protected pages. A receipt belongs to this ROOT pass, not the last dock.
+pub(crate) fn bigpicture_toast_insets(ctx: &egui::Context, base: f32, scale: f32,
+    nominal_keyboard: Option<f32>, ordinary_launcher: bool) -> crate::shell::ToastInsets
+{
+    let live = nominal_keyboard.is_some() && ordinary_launcher && ctx.viewport_id() == egui::ViewportId::ROOT
+        && crate::shell::toast_top_inset(ctx).is_none() && crate::shell::painted_keyboard_rect(ctx).is_some();
+    crate::shell::ToastInsets {
+        // The shell already accounts for the actual top/bottom dock and its
+        // clearance. An unrelated height estimate must not remove the other edge.
+        bottom: if live { base } else { nominal_keyboard.map_or(base, |h| base.max(h + 12.0 * scale)) },
+        launcher_keyboard: live,
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -13740,14 +14166,8 @@ impl eframe::App for SteamApp {
             // Publish this pass's real callback policy even if the visible
             // ROOT return must wait for a later Wayland focus/occlusion event.
             self.drm_root_quiet.store(quiet, std::sync::atomic::Ordering::Release);
-            let is_root = ctx.viewport_id() == egui::ViewportId::ROOT;
             let game_running = self.bigpicture.is_game_running();
-            if ctx.input(|i| self.drm_root_return.observe(
-                is_root, quiet, game_running, i.raw.focused, i.viewport().focused, i.viewport().occluded))
-            {
-                // A real return to the launcher needs one visible frame.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
+            self.drm_root_return.publish(ctx, quiet, game_running);
         }
         // Single root poll, after drained events, input/actions and actual
         // game ownership update. Future recording/notification receipts
@@ -14433,14 +14853,15 @@ impl eframe::App for SteamApp {
         };
         let (toast_scale, toast_bottom_inset, toast_steam_skin) = if big_picture {
             let (ts, bp_inset) = self.bigpicture.toast_metrics(&ctx, ui.max_rect(), self.prefs.bigpicture_scale);
-            let inset = if keyboard_open {
-                bp_inset.max(keyboard_inset + 12.0 * ts)
-            } else {
-                bp_inset
-            };
-            (ts, inset, self.bigpicture.is_steam_skin())
+            use crate::bigpicture::focus_arbitrator::ForegroundLayer;
+            let steam = self.bigpicture.is_steam_skin();
+            let focus = &self.bigpicture.focus_arbitrator;
+            let ordinary = steam && signed_in && focus.active_game_app_id().is_none()
+                && matches!(focus.active_layer(), ForegroundLayer::LauncherBase | ForegroundLayer::OnScreenKeyboard);
+            let inset = bigpicture_toast_insets(&ctx, bp_inset, ts, keyboard_open.then_some(keyboard_inset), ordinary);
+            (ts, inset, steam)
         } else {
-            (1.0, 48.0_f32.max(keyboard_inset + 12.0), false)
+            (1.0, crate::shell::ToastInsets::from(48.0_f32.max(keyboard_inset + 12.0)), false)
         };
         self.refresh_popups();
         let notice_rect = self.root_notice(&ctx);
@@ -14453,7 +14874,7 @@ impl eframe::App for SteamApp {
                 self.toast(ctx.input(|i| i.time), crate::builtin::library::format_generic_io_error(&message), "");
             }
             crate::bigpicture::steam_skin_overlay::handle_launcher_toast_overflow(
-                self, &ctx, toast_bottom_inset, toast_scale,
+                self, &ctx, toast_bottom_inset.bottom, toast_scale,
             )
         };
         if !handled_launcher_toasts {
@@ -15435,6 +15856,61 @@ mod tests {
         assert_eq!(prefs.menu_chord_view(Some(b)).pair,original);
     }
 
+    #[test]
+    fn m45s_failed_binding_survives_same_pair_and_retry_until_verified() {
+        use crate::bigpicture::input::menu_chords::{MenuChords, Which};
+        let a = ScreenshotUiScope::synthetic(101, 4, Some(1));
+        let b = ScreenshotUiScope::synthetic(202, 4, Some(2));
+        let original = MenuChords::default();
+        let next = original.replaced(Which::Guide, None).unwrap();
+        let mut prefs = Prefs::default();
+        let mut storage = ShotPrefMemoryStorage::default();
+        // The callback is the actual snapshot/write/readback boundary; a
+        // rejected edit may also write one rollback, but a no-op never calls it.
+        let mut save = |prefs: &mut Prefs, scope: ScreenshotUiScope, reject, skew| {
+            storage.reject = reject;
+            let mut calls = 0;
+            prefs.save_menu_chords_transaction(Some(scope), |p, owner, verify| {
+                calls += 1;
+                eframe::set_value(&mut storage, "prefs", p);
+                let saved = verify.then(|| eframe::get_value::<Prefs>(&storage, "prefs")).flatten()
+                    .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned());
+                if verify && skew { Some(original.clone()) } else { saved }
+            });
+            calls
+        };
+        for (scope, reject, skew) in [(a, true, false), (b, false, true)] {
+            assert!(!prefs.menu_chord_view(Some(scope)).failed);
+            assert!(prefs.request_menu_chords(scope, prefs.menu_chord_view(Some(scope)), next.clone()));
+            assert_eq!(save(&mut prefs, scope, reject, skew), 2);
+            let failed = prefs.menu_chord_view(Some(scope));
+            assert!(failed.failed && !failed.pending);
+            assert_eq!(failed.pair, original);
+        }
+        for scope in [b, a, a, b] {
+            let view = prefs.menu_chord_view(Some(scope));
+            assert!(prefs.request_menu_chords(scope, view.clone(), original.clone()));
+            assert_eq!(prefs.menu_chord_view(Some(scope)), view);
+            assert_eq!(save(&mut prefs, scope, false, false), 0);
+        }
+        let stale = ScreenshotUiScope::synthetic(a.owner, 5, Some(1));
+        assert!(!prefs.menu_chord_view(Some(stale)).failed);
+        let retry = |p: &mut Prefs| {
+            assert!(p.request_menu_chords(a, p.menu_chord_view(Some(a)), next.clone()));
+            let pending = p.menu_chord_view(Some(a));
+            assert!(pending.pending && pending.failed);
+        };
+        retry(&mut prefs);
+        assert_eq!(save(&mut prefs, a, false, true), 2);
+        assert!(prefs.menu_chord_view(Some(a)).failed);
+        retry(&mut prefs);
+        assert_eq!(save(&mut prefs, a, false, false), 1);
+        let good = prefs.menu_chord_view(Some(a));
+        assert_eq!(good.pair, next);
+        assert!(!good.failed && !good.pending);
+        assert!(prefs.menu_chord_view(Some(b)).failed);
+    }
+
     fn shot_pref_save(prefs: &mut Prefs, storage: &mut ShotPrefMemoryStorage,
         scope: Option<ScreenshotUiScope>) {
         prefs.save_screenshot_ui_transaction(scope, |snapshot, verify| {
@@ -16157,21 +16633,23 @@ fn steam_notice_modal(
 mod steam_handoff_fallback_tests {
     use super::{Prefs, SteamHandoffTracker};
 
+    fn offline_handoff(tracker: &mut SteamHandoffTracker, owner: model::SteamId, epoch: u64,
+        app_id: model::AppId) -> std::sync::mpsc::Sender<client::SteamHandoffResult> {
+        let (tx, reply) = std::sync::mpsc::channel();
+        tracker.active = Some(super::ActiveSteamHandoff { owner, epoch, app_id, reply });
+        tx
+    }
+
     #[test]
     fn handoff_launch_failure_clears_one_shot_grant_and_emits_chinese_notice() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
+        let tx = offline_handoff(&mut tracker, 41, 9, 477160);
         assert!(tracker.active.is_some());
-
-        // Launch failure consumes the one-shot grant and produces a failure kind.
         let err = "Steam didn't start the game. Check the Steam window for a message.";
-        let res = tracker.on_error(41, 10.0, err);
-        assert_eq!(res, Some((477160, client::HandoffFailureKind::LaunchFailed)));
+        tx.send(Some((client::HandoffFailureKind::LaunchFailed, Some(err.to_owned())))).unwrap();
+        assert_eq!(tracker.take_failure(41, 9), Some((477160, client::HandoffFailureKind::LaunchFailed, Some(err.into()))));
         assert!(tracker.active.is_none());
-
-        // Subsequent GameStopped after error does not double-fire or resurrect the grant.
-        assert_eq!(tracker.on_stopped(41, 477160, 10.5), None);
-        assert!(tracker.active.is_none());
+        assert_eq!(tracker.take_failure(41, 9), None);
 
         // Chinese failure notice is actionable and confirms boundary restoration & re-prompt.
         let (title, body) = client::handoff_failure_notice_zh("Human Fall Flat", client::HandoffFailureKind::LaunchFailed, Some(err));
@@ -16183,38 +16661,58 @@ mod steam_handoff_fallback_tests {
     #[test]
     fn w52_m26s_handoff_requested_fast_exit_does_not_report_crash() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 100.0);
-        tracker.on_requested_exit(42, 477160);
-        tracker.on_requested_exit(41, 477161);
+        let stopped = offline_handoff(&mut tracker, 41, 9, 477160);
+        // A requested exit retires the exact actor sender with no failure.
+        drop(stopped);
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(tracker.active.is_none());
+        let _fresh = offline_handoff(&mut tracker, 41, 9, 477160);
+        tracker.clear_app(477161);
         assert!(tracker.active.is_some());
-        tracker.on_requested_exit(41, 477160);
-        assert_eq!(tracker.on_stopped(41, 477160, 102.0), None);
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 103.0);
-        assert_eq!(tracker.on_stopped(41, 477160, 104.0), Some(client::HandoffFailureKind::ImmediateCrash));
     }
 
     #[test]
     fn handoff_immediate_crash_clears_grant_while_normal_exit_stays_silent() {
         let mut tracker = SteamHandoffTracker::default();
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 100.0);
-        // Immediate crash (< 5s) clears the grant and reports ImmediateCrash.
-        assert_eq!(tracker.on_stopped(41, 477160, 102.0), Some(client::HandoffFailureKind::ImmediateCrash));
-        assert!(tracker.active.is_none());
-
-        // Retry requires a fresh grant; normal session exit (>= 5s) clears silently.
-        tracker.grant(41, 477160);
-        tracker.on_started(41, 477160, 200.0);
-        assert_eq!(tracker.on_stopped(41, 477160, 260.0), None);
-        assert!(tracker.active.is_none());
-
-        // Logout / cancel clears any pending grant cleanly without error.
-        tracker.grant(41, 477160);
+        for (wire, expected) in [
+            (Some((client::HandoffFailureKind::ImmediateCrash, None)), Some((477160, client::HandoffFailureKind::ImmediateCrash, None))),
+            (None, None),
+        ] {
+            let tx = offline_handoff(&mut tracker, 41, 9, 477160);
+            tx.send(wire).unwrap();
+            assert_eq!(tracker.take_failure(41, 9), expected);
+            assert!(tracker.active.is_none());
+        }
+        let tx = offline_handoff(&mut tracker, 41, 9, 477160);
         tracker.clear();
-        assert!(tracker.active.is_none());
-        assert_eq!(tracker.on_error(41, 300.0, "late error"), None);
+        assert!(tx.send(None).is_err());
+    }
+
+    #[test]
+    fn w53_handoff_unrelated_online_error_then_once_only_not_signed_in() {
+        let mut tracker = SteamHandoffTracker::default();
+        let old = offline_handoff(&mut tracker, 41, 9, 477160);
+        let current = offline_handoff(&mut tracker, 41, 9, 477160);
+        assert!(old.send(Some((client::HandoffFailureKind::LaunchFailed, None))).is_err());
+        let mut state = client::State::default();
+        let online = "No saved sign-in is available. Sign out and sign in again to go online.";
+        state.apply(&client::Event::Error(online.into()));
+        assert_eq!(state.last_error.as_deref(), Some(online));
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(tracker.active.is_some());
+        let detail = "Steam is running but not signed in. Sign in to the Steam window, then press Play again.";
+        current.send(Some((client::HandoffFailureKind::NotSignedIn, Some(detail.into())))).unwrap();
+        let (app, kind, message) = tracker.take_failure(41, 9).unwrap();
+        assert_eq!((app, kind), (477160, client::HandoffFailureKind::NotSignedIn));
+        assert!(client::handoff_failure_notice_zh("Game", kind, message.as_deref()).1.contains("请先在 Steam 窗口完成登录再重试"));
+        assert_eq!(tracker.take_failure(41, 9), None);
+        assert!(current.send(None).is_err());
+        for (owner, epoch) in [(42, 9), (41, 10)] {
+            let stale = offline_handoff(&mut tracker, 41, 9, 477160);
+            stale.send(Some((client::HandoffFailureKind::NotSignedIn, None))).unwrap();
+            assert_eq!(tracker.take_failure(owner, epoch), None);
+            assert!(tracker.active.is_none());
+        }
     }
 
     #[test]
@@ -16390,6 +16888,107 @@ mod steam_handoff_fallback_tests {
             PendingPolicySleepStep::Clear
         );
         assert!(!super::compute_manual_sleep_releasing(&stale_dropped, false, false));
+
+        use super::{PendingPolicySleep, PolicySleepCause, PolicySleepFrame};
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction, BatteryAlertLevel, BatteryGuard, IdlePowerAction, IdlePowerState,
+            PowerSleepPolicy,
+        };
+        use std::time::{Duration, Instant};
+
+        let t = Instant::now();
+        let at = t + Duration::from_secs(60);
+        let cold = PowerStatus { supported: true, loading: true, ..Default::default() };
+        let policy = |ac, bat| PowerSleepPolicy {
+            ac_sleep_mins: ac, battery_sleep_mins: bat, ac_dim_mins: 0, battery_dim_mins: 0,
+            ..Default::default()
+        };
+        let arm_idle = |idle: &mut IdlePowerState, pending: &mut PendingPolicySleep, now, p, ac| {
+            assert_eq!(idle.tick(now, p, ac, false, None, 0), IdlePowerAction::TriggerAutoSleep);
+            assert!(super::should_arm_pending_policy_sleep(&cold));
+            pending.arm(PolicySleepCause::Idle);
+        };
+        // One counter stands in for perform(Sleep); no power backend or device is constructed.
+        let step = |pending: &mut PendingPolicySleep, idle: &mut IdlePowerState, status: &PowerStatus,
+                    now, p, src, inhibited, critical, sent: &mut usize| {
+            let result = pending.advance(status, idle, PolicySleepFrame {
+                now, policy: p, source: src, inhibited, critical,
+            });
+            if result == PendingPolicySleepStep::ExecuteSleep { *sent += 1; }
+            result
+        };
+
+        for (was_ac, new_source, new_policy, inhibited) in [
+            (true, Some(false), policy(1, 0), false),   // AC -> battery Never
+            (false, Some(true), policy(0, 1), false),   // battery -> AC Never
+            (true, Some(true), policy(0, 0), false),    // disabled
+            (true, Some(true), policy(2, 0), false),    // extended, not yet due
+            (true, None, policy(1, 0), false),          // unknown; no fallback AC
+            (true, Some(true), policy(1, 0), true),     // new game/download/broadcast inhibition
+            (true, Some(false), policy(1, 1), false),   // another valid source is a new intent
+        ] {
+            for invalid_during_load in [false, true] {
+                let initial = if was_ac { policy(1, 0) } else { policy(0, 1) };
+                let mut idle = IdlePowerState::new(t);
+                let mut pending = PendingPolicySleep::default();
+                let mut sent = 0;
+                arm_idle(&mut idle, &mut pending, at, initial, was_ac);
+                assert_eq!(step(&mut pending, &mut idle, &cold, at, initial, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Wait);
+                let stale = if invalid_during_load { &cold } else { &ready };
+                assert_eq!(step(&mut pending, &mut idle, stale, at, new_policy, new_source, inhibited, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                // Even an ABA back to the original evidence cannot revive the abandoned probe.
+                assert_eq!(step(&mut pending, &mut idle, &ready, at, initial, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                assert_eq!(sent, 0);
+                if new_source.is_none() {
+                    assert!(!idle.allows_sleep_source(None, true)); // even a now-hot portable cache
+                }
+                assert!(idle.allows_sleep_source(Some(was_ac), false));
+                // No input is needed to re-arm after a pure preference/source change.
+                let boundary = if inhibited { at + Duration::from_secs(120) } else { t + Duration::from_secs(120) };
+                let new_p = policy(2, 2);
+                assert_eq!(idle.tick(boundary - Duration::from_secs(1), new_p, was_ac, false, None, 0), IdlePowerAction::None);
+                arm_idle(&mut idle, &mut pending, boundary, new_p, was_ac);
+                assert_eq!(step(&mut pending, &mut idle, &ready, boundary, new_p, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::ExecuteSleep);
+                assert_eq!(step(&mut pending, &mut idle, &ready, boundary, new_p, Some(was_ac), false, false, &mut sent),
+                    PendingPolicySleepStep::Clear);
+                assert_eq!(idle.tick(boundary, new_p, was_ac, false, None, 0), IdlePowerAction::None);
+                assert_eq!(sent, 1);
+            }
+        }
+
+        // Real completed 15 s critical countdown, not an idle timeout or a battery threshold alone.
+        for (pct, direction, want_critical) in [
+            (Some(5), Some(true), true), (Some(6), Some(true), false),
+            (None, Some(true), false), (Some(5), None, false), (Some(5), Some(false), false),
+        ] {
+            let mut guard = BatteryGuard::default();
+            assert!(!guard.permits_pending_sleep(Some(5), Some(true)));
+            assert_eq!(super::update_low_battery_guard(&mut guard, t, Some(5), Some(true)),
+                BatteryAlertAction::Toast(BatteryAlertLevel::Critical5));
+            assert_eq!(super::update_low_battery_guard(&mut guard, t, Some(5), Some(true)),
+                BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 });
+            assert_eq!(super::update_low_battery_guard(&mut guard, at, Some(5), Some(true)),
+                BatteryAlertAction::TriggerCriticalSleep);
+            let mut idle = IdlePowerState::new(t);
+            let mut pending = PendingPolicySleep::default();
+            let mut sent = 0;
+            // Both causes can join the same cold probe; revoking idle cannot erase critical.
+            arm_idle(&mut idle, &mut pending, at, policy(1, 1), false);
+            pending.arm(PolicySleepCause::CriticalBattery);
+            let never = policy(0, 0);
+            assert_eq!(step(&mut pending, &mut idle, &cold, at, never, Some(false), true,
+                guard.permits_pending_sleep(Some(5), Some(true)), &mut sent), PendingPolicySleepStep::Wait);
+            let qualifies = guard.permits_pending_sleep(pct, direction);
+            assert_eq!(qualifies, want_critical);
+            let expected = if want_critical { PendingPolicySleepStep::ExecuteSleep } else { PendingPolicySleepStep::Clear };
+            assert_eq!(step(&mut pending, &mut idle, &ready, at, never, Some(false), true, qualifies, &mut sent), expected);
+            assert_eq!(step(&mut pending, &mut idle, &ready, at, never, Some(false), true, true, &mut sent), PendingPolicySleepStep::Clear);
+            assert_eq!(sent, usize::from(want_critical));
+        }
     }
 
     #[test]

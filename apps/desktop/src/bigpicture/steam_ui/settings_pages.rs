@@ -455,6 +455,258 @@ fn storage_last_notice_galley(p:&egui::Painter,label:&str,value:&str,font:egui::
     host::storage_details::storage_text_galley(p,&format!("{label}\n{value}"),font,width.max(1.0))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn storage_wraps_passive_status(label: &str) -> bool {
+    label == host::downloads::storage_drive_health_label()
+        || label == host::downloads::recorded_storage_status_label()
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn storage_passive_reveal_top(label: &str, top: f32, bottom: f32, view: f32) -> f32 {
+    // A normal row reveals in full. For a drive health row taller than the
+    // aperture, reveal the bottom slice so the measured capacity tail is
+    // actually readable with a controller. The full row still scrolls and
+    // retains its one registration, highlight, and passive action policy.
+    if label == host::downloads::storage_drive_health_label() && view.is_finite() && view > 0.0 {
+        top.max(bottom - view)
+    } else {
+        top
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct StorageInfoNotice {
+    inset: f32,
+    height: f32,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl StorageInfoNotice {
+    fn measure(
+        p: &egui::Painter, label: &str, value: &str, font: egui::FontId, content_width: f32,
+        inset: f32, scale: f32, confirmed_empty: bool,
+    ) -> Option<Self> {
+        // Match the dedicated host Row::Info label, not the contents of a
+        // drive name (which can itself contain separators or an arrow).
+        if !confirmed_empty && !storage_wraps_passive_status(label)
+            && label != format!("{} · {}", t!("Storage volume"), t!("Drive unavailable"))
+        {
+            return None;
+        }
+        let galley = storage_last_notice_galley(p, label, value, font, content_width);
+        let height = (galley.size().y + 20.0 * scale).max(64.0 * scale)
+            .max(host::steam_skin_settings::MIN_TOUCH_TARGET_PX);
+        Some(Self { inset, height, galley })
+    }
+
+    fn paint(self, p: &egui::Painter, rect: egui::Rect, row_clip: egui::Rect, ink: egui::Color32) {
+        let clip = rect.intersect(row_clip).intersect(p.clip_rect());
+        if clip.is_positive() {
+            let top = rect.center().y - self.galley.size().y * 0.5;
+            p.with_clip_rect(clip).galley(egui::pos2(rect.left() + self.inset, top), self.galley, ink);
+        }
+    }
+}
+
+#[test]
+fn w53_storage_fallback_notice_wraps_both_mount_identities_at_the_native_row_width() {
+    use egui::{Color32, FontId, Id, RawInput, Rect, Shape, pos2, vec2};
+
+    for (width, scale) in [(145.0, 1.0), (145.0, 1.5), (194.0, 1.0), (194.0, 1.5)] {
+        let ctx = egui::Context::default();
+        let old = format!("Synthetic same drive {} [A17]", "Mounted".repeat(6));
+        let replacement = format!("Synthetic same drive {} [B26]", "Portable".repeat(6));
+        let row = Row::Info {
+            label: format!("{} · {}", t!("Storage volume"), t!("Drive unavailable")),
+            value: format!("{old} → {replacement}"),
+        };
+        let Row::Info { label, value } = row else { unreachable!() };
+        let id = Id::unique(("bp-status", host::STORAGE, label.as_str()));
+        let mut last_height = None;
+        for (ordinal, pane_height) in [1460.0, 120.0, 120.0].into_iter().enumerate() {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 1500.0));
+            let pane = Rect::from_min_size(pos2(12.0, 16.0), vec2(width, pane_height));
+            let mut observed = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let inset = host::steam_skin_settings::settings_field_inset(width, 1.42);
+                let measure = |label: &str, value: &str, empty| {
+                    StorageInfoNotice::measure(ui.painter(), label, value,
+                        FontId::proportional(16.0 * 1.42 * scale), width - 2.0 * inset, inset, 1.42, empty)
+                };
+                let Some(layout) = measure(&label, &value, false) else { return; };
+                let height = layout.height;
+                let scroll = if ordinal == 2 { (height - pane.height()).max(0.0) } else { 0.0 };
+                let row_rect = Rect::from_min_size(pane.min - vec2(0.0, scroll), vec2(width, height));
+                if ordinal == 0 {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                let response = ui.interact(row_rect, id, egui::Sense::focusable_noninteractive());
+                layout.paint(ui.painter(), row_rect, pane, Color32::WHITE);
+
+                let storage_label = t!("Storage volume");
+                let empty_value = format!("{old} · {}", t!("Drive unavailable"));
+                let ordinary = [
+                    measure(storage_label, t!("Scanning…"), false).is_none(),
+                    measure(storage_label, t!("This drive is read-only"), false).is_none(),
+                    measure(t!("Library folders"), t!("None found"), false).is_none(),
+                    measure(storage_label, &empty_value, false).is_none(),
+                ];
+                let empty_ok = measure(storage_label, &empty_value, true)
+                    .is_some_and(|row| !row.galley.job.text.contains('→'));
+                let short_height = measure(&label, "A → B", false).map(|row| row.height);
+                observed = Some((row_rect, response, height, ordinary, empty_ok, short_height));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let (row_rect, response, height, ordinary, empty_ok, short_height) =
+                observed.expect("native fallback Row::Info");
+            assert_eq!(response.id, id);
+            assert_eq!(response.rect, row_rect);
+            assert!(response.has_focus(), "scrolling must keep the original focus ID");
+            assert!(!response.clicked(), "read-only status must not become a button");
+            assert!(ordinary.into_iter().all(|unchanged| unchanged));
+            assert!(empty_ok, "confirmed-empty renders without a successor arrow");
+            assert!(short_height.is_some_and(|h| h >= 64.0 * 1.42 && h < height));
+            if let Some(previous) = last_height {
+                assert_eq!(height, previous, "short pane does not reflow the row");
+            } else {
+                last_height = Some(height);
+            }
+            assert!(height > pane_height || ordinal == 0, "short pane exercises overflow");
+            let (shape, clip) = out.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(s) if s.galley.job.text.ends_with(value.as_str()) => Some((s, item.clip_rect)),
+                _ => None,
+            }).expect("renderer emitted the full measured galley on this frame");
+            assert_eq!(clip, row_rect.intersect(pane));
+            assert!(!shape.galley.elided);
+            let visible: String = shape.galley.rows.iter()
+                .filter(|r| clip.expand(0.75).contains_rect(r.rect().translate(shape.pos.to_vec2())))
+                .flat_map(|r| r.glyphs.iter().map(|g| g.chr))
+                .collect();
+            if ordinal == 0 {
+                for token in ["[A17]", "→", "[B26]"] {
+                    assert!(visible.contains(token), "{token} not painted: {visible:?}");
+                }
+            } else if ordinal == 1 {
+                assert!(!visible.contains("[B26]"), "tail should require scrolling in the short pane");
+            } else {
+                assert!(visible.contains("[B26]"), "scrolled tail missing: {visible:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn m45s_storage_status_paints_full_capacity_and_keeps_one_passive_focus_and_reveal() {
+    use crate::bigpicture::{focus::{Dir, Focus, Place}, system::hardware_info};
+    use egui::{Color32, Event, FontId, Id, MouseWheelUnit, Modifiers, RawInput, Rect, Shape, pos2, vec2};
+    use local::storage_breakdown::VolumeCapacity;
+
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (width, text_scale) in [(145.0, 1.0), (145.0, 1.5), (194.0, 1.0), (194.0, 1.5)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts_with(&ctx, false);
+                let mut focus = Focus::default();
+                let back = Id::unique(("bp-set-row", host::STORAGE, "storage-recorded-across-libraries"));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 580.0));
+                let pane = Rect::from_min_size(pos2(12.0, 8.0), vec2(width, 540.0));
+                let drive = hardware_info::StorageMountSummary {
+                    kind: hardware_info::StorageKind::ExternalUsb,
+                    filesystem: "synthetic-long-filesystem-identity".into(),
+                    ..Default::default()
+                };
+                let locale = hardware_info::DisplayLocale::current();
+                let health = host::downloads::storage_drive_health_row(
+                    &drive, VolumeCapacity::measured(20_000_000_000, 315_901_000), false, locale,
+                );
+                let scanning = host::downloads::recorded_storage_status_row(Some(t!("Scanning…")));
+                let unavailable = host::downloads::recorded_storage_status_row(Some(t!("Unavailable")));
+                let empty = host::downloads::recorded_storage_status_row(Some(t!("None found")));
+                let unknown = host::downloads::recorded_storage_status_row(Some(t!("Unknown")));
+                let healthy_suffix = if lang == i18n::Lang::English { "316 MB free)" } else { "可用 316 MB）" };
+
+                for (row, suffix) in [
+                    (&health, healthy_suffix), (&scanning, t!("Read-only")),
+                    (&unavailable, t!("Read-only")), (&empty, t!("Read-only")), (&unknown, t!("Read-only")),
+                ] {
+                    let Row::Info { label, value } = row else { panic!("status is a passive Info row"); };
+                    let id = Id::unique(("bp-status", host::STORAGE, label.as_str()));
+                    focus.current = Some(back);
+                    let mut scroll_y = 0.0f32;
+                    for (frame, direction, wheel, target) in [
+                        (0, None, false, back), (1, Some(Dir::Down), false, id), (2, None, false, id),
+                        (3, Some(Dir::Up), true, back), (4, Some(Dir::Down), false, id), (5, None, false, id),
+                    ] {
+                        let events = if wheel {
+                            vec![Event::PointerMoved(pane.center()), Event::MouseWheel {
+                                unit: MouseWheelUnit::Point, delta: vec2(0.0, -12.0),
+                                modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Wheel,
+                            }]
+                        } else { Vec::new() };
+                        let mut seen = Vec::new();
+                        let mut status_rect = Rect::NOTHING;
+                        let mut out = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen), focused: true, events, ..Default::default()
+                        }, |ui| {
+                            focus.begin(ui, direction, false);
+                            if wheel {
+                                let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+                                assert!(scroll < 0.0, "real wheel event moves the content before reveal");
+                                scroll_y += -scroll;
+                            }
+                            let top = pane.top() - scroll_y;
+                            let back_rect = Rect::from_min_size(pos2(pane.left(), top), vec2(width, 44.0));
+                            if focus.item(ui, back, back_rect, pane, Place::Bar).focused {
+                                seen.push((back, back_rect));
+                            }
+                            let inset = host::steam_skin_settings::settings_field_inset(width, 1.42);
+                            let layout = StorageInfoNotice::measure(ui.painter(), label, value,
+                                FontId::proportional(16.0 * 1.42 * text_scale),
+                                width - 2.0 * inset, inset, 1.42, false).expect("full native status layout");
+                            status_rect = Rect::from_min_size(pos2(pane.left(), back_rect.bottom() + 8.0),
+                                vec2(width, layout.height));
+                            let hit = focus.item(ui, id, status_rect, pane, Place::Bar);
+                            assert!(!hit.activated);
+                            if hit.focused { seen.push((id, status_rect)); }
+                            layout.paint(ui.painter(), status_rect, pane, Color32::WHITE);
+                            focus.end(&[back, id], back);
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        assert_eq!(focus.current, Some(target));
+                        assert_eq!(seen.len(), 1, "only one highlighted row contributes reveal");
+                        assert_eq!(seen[0].0, target);
+                        if target == id { assert_eq!(seen[0].1, status_rect); }
+                        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(text) if text.galley.job.text.ends_with(value.as_str()) => Some((text, shape.clip_rect)),
+                            _ => None,
+                        }).expect("production layout painted the full status text");
+                        assert!(!text.galley.elided);
+                        let visible: String = text.galley.rows.iter()
+                            .filter(|row| clip.expand(0.75).contains_rect(row.rect().translate(text.pos.to_vec2())))
+                            .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                        // The direction's measured reveal takes effect on the next paint.
+                        // On an overheight card the pending tail is not yet in the aperture.
+                        if matches!(frame, 2 | 5) {
+                            assert!(visible.contains(suffix), "{lang:?}/{width}/{text_scale}: {visible:?}");
+                        }
+                        if direction.is_some() {
+                            if target == id {
+                                let top = storage_passive_reveal_top(label, status_rect.top(), status_rect.bottom(), pane.height());
+                                let end = status_rect.bottom().min(top + pane.height());
+                                scroll_y = (scroll_y + (end - pane.bottom()).max(0.0)).max(0.0);
+                            } else {
+                                scroll_y = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorageShortcut { Uninstall, Move }
 
@@ -1258,19 +1510,31 @@ fn recording_parameter_mode(global: RecordingMode,
 
 fn recording_parameters_for_visit(bp: &host::BigPicture, f: &host::Frame,
     ctx: &egui::Context, global: RecordingMode) -> RecordingMode {
-    if global != RecordingMode::Manual { return global; }
-    let game = if matches!(bp.stack.as_slice(), [.., host::Page::GameManage(_), host::Page::Settings]) {
-        let key = RecordingSettingsLink::key(ctx);
-        ctx.data(|d| d.get_temp::<RecordingSettingsLink>(key))
-            .filter(|link| link.current(&bp.stack, bp.page_focus_epoch, RecordingSettingsLink::login(f)))
-            .map(|link| link.game)
-    } else {
+    recording_parameters_for_scope(bp, ctx, global, || RecordingSettingsLink::login(f), || {
         crate::bigpicture::recording_identity(f.app)
             .filter(|&(owner, game, revision)| f.app.recording_ui.matches_session(owner,
                 f.app.state.launch_epoch, Some((owner, game, revision))))
-            .map(|(_, game, _)| game)
+            .map(|(owner, game, _)| (owner, game))
+    })
+}
+
+// Manage may have one outstanding read for its direct return to Properties.
+// A Settings paint can observe a verified policy, never start or publish that read.
+fn recording_parameters_for_scope(bp: &host::BigPicture, ctx: &egui::Context, global: RecordingMode,
+    login: impl FnOnce() -> Option<(u64, u64, u64)>,
+    session: impl FnOnce() -> Option<(u64, model::AppId)>) -> RecordingMode {
+    if global != RecordingMode::Manual { return global; }
+    let scope = if matches!(bp.stack.as_slice(), [.., host::Page::GameManage(_), host::Page::Settings]) {
+        let key = RecordingSettingsLink::key(ctx);
+        ctx.data(|d| d.get_temp::<RecordingSettingsLink>(key))
+            .filter(|link| link.current(&bp.stack, bp.page_focus_epoch, login()))
+            .map(|link| (link.login.0, link.game))
+    } else {
+        session()
     };
-    game.map_or(global, |id| recording_parameter_mode(global, crate::bigpicture::game_recording_policy(f.app, id)))
+    scope.and_then(|(owner, game)| crate::bigpicture::settings::recording_property_input::
+        try_recording_property_policy(Some(owner), game))
+        .map_or(global, |policy| recording_parameter_mode(global, policy))
 }
 
 /// Native recording only filters rows; the shared production row owns its
@@ -2916,6 +3180,56 @@ mod tests {
     }
 
     #[test]
+    fn m45b_recording_parameter_visit_reads_only_the_verified_game_cache() {
+        use crate::bigpicture::{BigPicture, Page, GameRecordingPolicy as P, game_recording_policy_cache};
+        use std::collections::BTreeMap;
+        // Synthetic account, never a SteamApp or a recorder. Do not replace another
+        // test's cache; this fixture owns just this impossible Steam ID.
+        const OWNER: u64 = u64::MAX - 4502;
+        let login = (OWNER, 2, 3);
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.open_recording_link(&ctx, 42, Some(login), 2.0);
+        let cache = game_recording_policy_cache();
+        let draw = |bp: &BigPicture, login, global| recording_parameters_for_scope(
+            bp, &ctx, global, || login, || panic!("a Manage page cannot borrow a running game"));
+        let see = |bp: &BigPicture, login| steam_recording_parameter_visible(
+            draw(bp, login, RecordingMode::Manual), Some("rec-buffer-min"));
+        assert!(!cache.lock().unwrap().contains_key(&OWNER));
+        for _ in 0..12 { assert!(!see(&bp, Some(login))); }
+        {
+            let mut held = cache.lock().unwrap();
+            assert!(!held.contains_key(&OWNER), "painting cold state published a policy");
+            held.insert(OWNER, Ok(BTreeMap::from([(42, P::RequestBackground.into())])));
+        }
+        // Bound the contention stimulus even if a future painter mistakenly waits.
+        std::thread::scope(|s| {
+            let (locked, ready) = std::sync::mpsc::sync_channel(0);
+            let (release, wait) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _held = cache.lock().unwrap();
+                locked.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+            });
+            ready.recv().unwrap();
+            assert!(!see(&bp, Some(login)), "busy hot cache is not current evidence");
+            release.send(()).unwrap();
+        });
+        assert!(see(&bp, Some(login)));
+        assert!(!see(&bp, Some((OWNER, 2, 4))));
+        bp.back(3.0);
+        bp.open(Page::GameManage(43), 4.0);
+        bp.open_recording_link(&ctx, 43, Some(login), 5.0);
+        assert!(!see(&bp, Some(login)), "do not borrow game 42's override");
+        cache.lock().unwrap().insert(OWNER, Err("Capture settings unavailable"));
+        assert!(!see(&bp, Some(login)));
+        assert_eq!(draw(&bp, Some(login), RecordingMode::Off), RecordingMode::Off);
+        assert_eq!(draw(&bp, Some(login), RecordingMode::Background), RecordingMode::Background);
+        assert!(cache.lock().unwrap().remove(&OWNER).is_some());
+    }
+
+    #[test]
     fn w52_recording_manage_reveals_shared_retention_only_for_the_current_background_override() {
         use crate::bigpicture::{GameRecordingPolicy::*, Page, system::recording::RecordingMode::*};
         let link = RecordingSettingsLink { game: 42, login: (1, 2, 3), visit: 4, depth: 2 };
@@ -3403,11 +3717,11 @@ fn inventory_gamepad_template() -> egui::Mesh {
     mesh
 }
 
-// Full wrapping is for version/build strings, not update or diagnostic
-// entries that may share the Device group.
+// Use the measured Device face only for explicitly public versions and
+// host CPU/RAM facts. Other diagnostics in this group are not reader labels.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn system_device_version_label(label: &str, lang: i18n::Lang) -> bool {
-    host::system_version_labels(lang).contains(&label)
+    host::public_system_device_labels(lang).any(|public| public == label)
 }
 
 // A visible read-only row may offer a public build label to the existing
@@ -3430,7 +3744,6 @@ fn offer_system_device_version(
 // logical face and actual glyph mesh together, retaining a one-point internal
 // margin for final position rounding. No enlargement of the row or icon clip
 // and no font reduction. A truly impossible single glyph remains clipped.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_bounds(g: &egui::Galley) -> Rect {
     let logical = g.rect | Rect::from_min_size(egui::Pos2::ZERO, g.size());
     if g.mesh_bounds.is_finite() && g.mesh_bounds.is_positive() {
@@ -3440,12 +3753,10 @@ fn hard_row_text_bounds(g: &egui::Galley) -> Rect {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_budget(lane: f32) -> f32 {
     (lane - 2.0).max(1.0)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
     -> std::sync::Arc<egui::Galley>
 {
@@ -3473,7 +3784,6 @@ fn hard_row_text_layout(p: &Painter, mut job: egui::text::LayoutJob, lane: f32)
     measured
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn hard_row_text_origin(g: &egui::Galley, lane: Rect, align_right: bool) -> egui::Pos2 {
     let bounds = hard_row_text_bounds(g);
     let margin = (lane.width() - bounds.width()).max(0.0).min(2.0) * 0.5;
@@ -4171,6 +4481,148 @@ fn settings_row_navigation_takes_precedence_over_same_frame_wheel() {
 // descendant of the settings host so private row/effect types stay private.
 mod row_renderer {
     // Steam rows use their measured text height; never silently elide the final CJK line.
+    struct LockedSelectorCopy {
+        title: std::sync::Arc<egui::Galley>,
+        note: std::sync::Arc<egui::Galley>,
+        value: std::sync::Arc<egui::Galley>,
+        height: f32,
+        face_height: f32,
+        audio: bool,
+    }
+
+    fn locked_selector_copy(p: &Painter, label: &str, note: &str, value: &str,
+        label_font: egui::FontId, note_font: egui::FontId, label_room: f32, box_w: f32,
+        u: f32, complete: bool, audio: bool, height: impl Fn(f32, f32, bool) -> f32) -> LockedSelectorCopy
+    {
+        let ink = SpPalette::GREYNEUTRAL_12;
+        // egui may round a wrapped row slightly wider than the requested
+        // width. For passive routes use the existing glyph-aware hard lanes;
+        // a distinguishing last glyph must not disappear behind the clip.
+        let wrap = |text: &str, font: egui::FontId, ink, lane: f32, rows: usize| {
+            if audio {
+                let job = egui::text::LayoutJob::simple(text.to_owned(),font,ink,lane.max(1.0));
+                hard_row_text_layout(p,job,lane)
+            } else {
+                layout_wrapped(p,text,font,ink,lane,rows)
+            }
+        };
+        let title = wrap(label,label_font.clone(),SpPalette::HIGH_EMPHASIS,label_room,
+            if complete { usize::MAX } else { 2 });
+        let why = wrap(note,note_font,ink,label_room,if complete { usize::MAX } else { 2 });
+        let text = wrap(value,label_font,ink,(box_w - 24.0*u).max(1.0),
+            if complete { usize::MAX } else { 1 });
+        let actual_h = |g: &egui::Galley| if audio { hard_row_text_bounds(g).height() } else { g.size().y };
+        let (h, face_height) = if complete {
+            let face = (40.0 * u).max(actual_h(&text) + 8.0 * u);
+            (height(actual_h(&title), actual_h(&why), !note.is_empty()).max(face + 18.0 * u), face)
+        } else {
+            (height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
+                !note.is_empty()), 40.0 * u)
+        };
+        LockedSelectorCopy { title, note: why, value: text, height: h, face_height, audio }
+    }
+
+    impl LockedSelectorCopy {
+        fn paint(self, q: &Painter, shown: Rect, row_clip: Rect, inset: f32, box_w: f32,
+            u: f32, full_copy: bool, has_note: bool) -> Rect {
+            let LockedSelectorCopy { title, note: why, value: text, face_height: selector_h, audio, .. } = self;
+            let ink = SpPalette::GREYNEUTRAL_12;
+            let p = q.with_clip_rect(shown.intersect(row_clip));
+            let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
+                vec2(box_w, selector_h.min(shown.height())));
+            p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
+            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
+            if full_copy {
+                // Constrain any oversized fallback glyph to the actual label area
+                // instead of drawing into the caret or outside the passive face.
+                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
+                    pos2(selector.right() - 16.0 * u, selector.bottom()));
+                if value_clip.is_positive() {
+                    let value_at = if audio { hard_row_text_origin(&text,value_clip,false) } else { value_at };
+                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
+                }
+            } else {
+                p.galley(value_at, text, ink);
+            }
+            let tip = pos2(selector.right()-10.*u, selector.center().y);
+            p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
+                egui::Stroke::new(1.4*u,ink)));
+            let actual_h = |g: &egui::Galley| if audio { hard_row_text_bounds(g).height() } else { g.size().y };
+            let note_height = if !has_note { 0. } else { actual_h(&why) + 3.*u };
+            let yy = shown.center().y - (actual_h(&title) + note_height)/2.;
+            let bottom = yy + actual_h(&title);
+            let label_x = shown.left() + inset;
+            let label_p = if full_copy {
+                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
+                    pos2(selector.left() - 12.0 * u, shown.bottom()));
+                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
+            } else { p.clone() };
+            let origin = |g: &egui::Galley, y| if audio {
+                let lane = Rect::from_min_max(pos2(label_x,y),
+                    pos2(selector.left()-12.0*u,y+actual_h(g)));
+                hard_row_text_origin(g,lane,false)
+            } else { pos2(label_x,y) };
+            label_p.galley(origin(&title,yy),title,SpPalette::HIGH_EMPHASIS);
+            if has_note { label_p.galley(origin(&why,bottom+3.*u),why,ink); }
+            selector
+        }
+    }
+
+    #[test]
+    fn m44t_passive_audio_route_reflows_full_reason_and_distinct_device_suffix() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scale in [1.0, 1.5] {
+            for (mic, suffix) in [(false, "speakers A"), (true, "microphone B")] {
+                let full = format!("External USB audio interface with a shared description {suffix}");
+                let reason = "The current device routing could not be verified.";
+                let Row::Choice { key, label, note, value, at_start, at_end, step, .. } =
+                    system::locked_route_fixture(mic, &full, reason, false) else { panic!("route row") };
+                assert!(step.menu.is_none() && at_start && at_end);
+                assert!(note.contains(reason) && note.contains(&full));
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 820.0));
+                let mut geometry = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let u = 1.0;
+                    let width = 260.0;
+                    let inset = steam_skin_settings::settings_field_inset(width,u);
+                    let box_w = (250.0_f32 * u).min(width * 0.44);
+                    let room = width - 2.0 * inset - box_w - 12.0*u;
+                    let copy = locked_selector_copy(ui.painter(), &label, &note, &value,
+                        egui::FontId::proportional(16.0*scale), egui::FontId::proportional(14.0*scale),
+                        room, box_w, u, true, true, |a,b,c| calibrated_native_field_height(a,b,c,u,false));
+                    let row = Rect::from_min_size(pos2(16.,80.), vec2(width,copy.height));
+                    let face = copy.paint(ui.painter(),row,screen,inset,box_w,u,true,!note.is_empty());
+                    geometry = Some((row,face));
+                });
+                textures.finish(&mut out);
+                let (row, face) = geometry.unwrap();
+                for (line, min_rows) in [(&label,1),(&note,3),(&value,2)] {
+                    let (clip,text) = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == line => Some((s.clip_rect,t)), _ => None,
+                    }).expect("real text was painted");
+                    assert!(!text.galley.elided && text.galley.rows.len() >= min_rows);
+                    let bounds = hard_row_text_bounds(&text.galley).translate(text.pos.to_vec2());
+                    assert!(clip.contains_rect(bounds) && row.contains_rect(bounds), "{line}: {bounds:?} / {clip:?}");
+                    if line == &value {
+                        assert!(face.contains_rect(bounds) && text.galley.text().contains(suffix));
+                    } else {
+                        assert!(bounds.right() < face.left() && bounds.bottom() < row.bottom()+4.);
+                    }
+                }
+                let id = Id::unique(("bp-set-row", AUDIO, &key));
+                let bounds = Some((id,row.top(),row.bottom()));
+                let mut paused = None;
+                assert!(SettingsPageLayout::follow_row(&mut paused,bounds,true,false).is_none());
+                assert_eq!(SettingsPageLayout::follow_row(&mut paused,bounds,false,true),
+                    Some((row.top(),row.bottom())));
+                let Row::Choice { step, .. } = system::locked_route_fixture(mic, "USB", "", true)
+                    else { panic!("healthy route row") };
+                assert!(step.menu.is_some(), "known short selector retains its menu");
+            }
+        }
+    }
+
     fn settings_text_rows(steam_skin: bool, default_limit: usize) -> usize {
         if steam_skin { usize::MAX } else { default_limit }
     }
@@ -4182,9 +4634,9 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 3), 3);
     }
     use super::host::notification_provider;
+    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin};
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    use super::{hard_row_text_bounds, hard_row_text_layout, hard_row_text_origin,
-        offer_system_device_version, system_device_version_label};
+    use super::{offer_system_device_version, system_device_version_label};
     use super::{host::*, settings_paint::{self, RowColumn}};
     use super::{nickname_example_geometry, storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
         storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
@@ -5387,32 +5839,41 @@ mod row_renderer {
         row: Rect,
         button: Rect,
         label: std::sync::Arc<egui::Galley>,
+        cta: std::sync::Arc<egui::Galley>,
         inset: f32,
     }
 
     impl RecordingActionRow {
-        fn measure(q: &egui::Painter, at: egui::Pos2, width: f32, u: f32, label: &str,
+        fn measure(q: &egui::Painter, at: egui::Pos2, width: f32, u: f32, label: &str, cta: &str,
             font: egui::FontId, label_ink: Color32) -> Self {
             let inset = 12.0 * u;
+            // Keep the label's existing horizontal budget. A longer CTA
+            // wraps within its own hit target instead of stealing label room.
             let button_w = (160.0 * u).min(width * 0.42).max(1.0);
+            let mut job = egui::text::LayoutJob::simple(
+                cta.to_owned(), font.clone(), Color32::PLACEHOLDER, (button_w - 8.0 * u).max(1.0),
+            );
+            job.wrap.break_anywhere = true;
+            let cta = q.layout_job(job);
+            let button_h = (40.0 * u).max(paint::MIN_HIT_TARGET_PX).max(cta.size().y + 12.0 * u);
             let label_w = (width - button_w - 3.0 * inset).max(1.0);
             let label = layout_wrapped(q, label, font, label_ink, label_w, usize::MAX);
-            let h = (label.size().y + 2.0 * inset).max(64.0 * u).max(paint::MIN_HIT_TARGET_PX);
+            let h = (label.size().y + 2.0 * inset).max(64.0 * u).max(button_h);
             let row = Rect::from_min_size(at, vec2(width, h));
             let button = Rect::from_center_size(pos2(row.right() - inset - button_w / 2.0, row.center().y),
-                vec2(button_w, (40.0 * u).max(paint::MIN_HIT_TARGET_PX).min(h)));
-            Self { row, button, label, inset }
+                vec2(button_w, button_h));
+            Self { row, button, label, cta, inset }
         }
 
-        fn paint(self, q: &egui::Painter, cta: &str, font: egui::FontId, label_ink: Color32,
-            u: f32, disabled: bool, focused: bool) {
+        fn paint(self, q: &egui::Painter, label_ink: Color32, u: f32, disabled: bool, focused: bool) {
             let button = self.button;
             q.rect_filled(button, paint::radius(2.0 * u), if disabled { Color32::from_rgb(30, 33, 38) }
                 else if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(66, 69, 76) });
             let ink = if disabled { SpPalette::GREYNEUTRAL_11 }
                 else if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
-            paint::line(q, button.center(), Align2::CENTER_CENTER, cta, font, ink,
-                (button.width() - 8.0 * u).max(1.0));
+            let button_painter = q.with_clip_rect(button.intersect(q.clip_rect()));
+            paint::line_galley(&button_painter, button.center(), Align2::CENTER_CENTER,
+                self.cta.text(), self.cta.clone(), ink);
             let label_h = self.label.size().y;
             q.galley(pos2(self.row.left() + self.inset, self.row.center().y - label_h / 2.0),
                 self.label, label_ink);
@@ -6036,13 +6497,13 @@ mod row_renderer {
                 let information = Rect::from_min_size(pos2(16.0, 24.0 - offset), vec2(width, height));
                 steam_skin_settings::paint_wrapped_settings_info(&painter, information, pad, label, value, u);
                 let layout = RecordingActionRow::measure(&painter, pos2(16.0, information.bottom() + 8.0),
-                    width, u, save.title(RecordingMode::Background), font(16.0), SpPalette::HIGH_EMPHASIS);
+                    width, u, save.title(RecordingMode::Background), save.cta(), font(16.0), SpPalette::HIGH_EMPHASIS);
                 let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                     clip, reveal: std::cell::Cell::new(None) };
                 let edge = if press { body.activate(ui, id, &hit, layout.row, Some(layout.button)) }
                     else { Activation::None };
                 report = Some((information, layout.row, layout.button, wrapped, edge, body.reveal.get()));
-                layout.paint(&painter, save.cta(), font(16.0), SpPalette::HIGH_EMPHASIS, u, false, true);
+                layout.paint(&painter, SpPalette::HIGH_EMPHASIS, u, false, true);
             });
             textures.finish(&mut output);
             let (info, row, button, wrapped, activation, reveal) = report.expect("recording rows drawn");
@@ -6070,6 +6531,56 @@ mod row_renderer {
         assert_eq!(edge, Activation::None, "scrolling into view is not a second press");
         let (_, _, _, _, edge, _, _, _) = frame(clipped, scroll, true);
         assert_eq!(edge, Activation::Confirm);
+    }
+
+    #[test]
+    fn w53_recording_save_cta_uses_complete_localized_galley_at_narrow_width() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0));
+        for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
+            for width in [236.0, 310.0, 440.0] {
+                for text_scale in [1.0, 1.25, 1.5] {
+                    let tr = |key| i18n::tr_for_language(lang, key);
+                    let section = tr("Recording status");
+                    let reason = tr("Recording destination filesystem quota exceeded");
+                    let title = tr("Save recording");
+                    let cta = tr("Save");
+                    let mut report = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let q = ui.painter();
+                        let label_font = egui::FontId::proportional(16.0 * text_scale);
+                        let value_font = egui::FontId::proportional(15.0 * text_scale);
+                        let pad = steam_skin_settings::settings_field_inset(width, 1.0);
+                        let (label, value) = native_wrapped_info(q, section, reason,
+                            label_font.clone(), value_font, width - 2.0 * pad);
+                        let h = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, value.size().y, 1.0);
+                        let info = Rect::from_min_size(pos2(20.0, 25.0), vec2(width, h));
+                        steam_skin_settings::paint_wrapped_settings_info(q, info, pad, label, value, 1.0);
+                        let action = RecordingActionRow::measure(q, pos2(info.left(), info.bottom() + 8.0),
+                            width, 1.0, title, cta, label_font, SpPalette::HIGH_EMPHASIS);
+                        report = Some((info, action.row, action.button));
+                        action.paint(q, SpPalette::HIGH_EMPHASIS, 1.0, false, true);
+                    });
+                    textures.finish(&mut out);
+                    let (info, row, button) = report.expect("recording summary and action drawn");
+                    let visible = |copy: &str, bounds: Rect| out.shapes.iter().find_map(|clipped| {
+                        let egui::Shape::Text(text) = &clipped.shape else { return None; };
+                        let area = Rect::from_min_size(text.pos, text.galley.size());
+                        (text.galley.job.text == copy && !text.galley.elided
+                            && bounds.expand(0.5).contains_rect(area)
+                            && clipped.clip_rect.expand(0.5).contains_rect(area)).then_some(area)
+                    });
+                    assert!(info.bottom() < row.top() && row.contains_rect(button));
+                    assert!(button.width() >= 44.0 && button.height() >= 44.0);
+                    assert!(visible(reason, info).is_some(), "{lang:?} {width} {text_scale} status");
+                    let label = visible(title, row).expect("complete action label");
+                    assert!(label.right() <= button.left(), "label must not enter the action hit target");
+                    assert!(visible(cta, button).is_some(), "{lang:?} {width} {text_scale} {cta}");
+                }
+            }
+        }
     }
 
     // Check the actual emitted text mesh, not just a clipped logical label.
@@ -6207,6 +6718,11 @@ mod row_renderer {
             ("Kernel", "6.12.1", false, row, false, false),
             ("Device serial", "private-fixture", true, row, false, false),
             ("Kernel", "6.12.1", true, row, true, false),
+            ("Measured CPU clock", "300.001–3456.789 MHz", true, row, false, true),
+            ("Total RAM", "16384 MiB", true, row, false, true),
+            ("Measured CPU clock", "Unknown", false, row, false, false),
+            ("Total RAM", "Unknown", true, clipped, false, false),
+            ("Total RAM", "16384 MiB", true, row, true, false),
             ("Kernel", "6.12.2", true, row, false, true),
             ("Kernel", "", true, row, false, false),
             (zh_kernel, "6.12.3", true, row, false, true),
@@ -8791,6 +9307,7 @@ mod row_renderer {
                         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                         // Read-only status rows must be reachable with a controller too.
                         if section == SYSTEM
+                            || (section == STORAGE && super::storage_wraps_passive_status(&label))
                             || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && (matches!(section, LIBRARY | STORAGE) || (section == DOWNLOADS && steam_launcher)))
                         {
                             let storage_info = section == STORAGE;
@@ -8839,13 +9356,20 @@ mod row_renderer {
                             };
                             let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
                                 && !update_status;
-                            let last_notice=if storage_info && steam_skin
-                                && downloads::confirmed_empty_volume_notice_matches(bp, f, ui.ctx(), &label, &value)
-                            {
-                                Some(super::storage_last_notice_galley(&q, &label, &value, field_label_font.clone(), full))
-                            }else{None};
-                            let (h, status_galley) = if let Some(g)=last_notice.as_ref(){
-                                ((g.size().y+20.0*status_s).max(64.0*status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX),None)
+                            let storage_notice = if storage_info && (steam_skin || super::storage_wraps_passive_status(&label)) {
+                                let confirmed_empty = steam_skin && downloads::confirmed_empty_volume_notice_matches(
+                                    bp, f, ui.ctx(), &label, &value,
+                                );
+                                // Keep the confirmed-empty row's existing width. The fallback
+                                // row measures exactly the text lane it subsequently paints.
+                                let notice_width = if confirmed_empty { full } else { width - 2.0 * pad };
+                                super::StorageInfoNotice::measure(
+                                    &q, &label, &value, field_label_font.clone(), notice_width, pad,
+                                    status_s, confirmed_empty,
+                                )
+                            } else { None };
+                            let (h, status_galley) = if let Some(notice) = storage_notice.as_ref() {
+                                (notice.height, None)
                             }else if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info && text == 1.0 {
@@ -8879,19 +9403,20 @@ mod row_renderer {
                                 if !steam_skin {
                                     bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
                                 }
-                                reveal = Some(bounds);
+                                let (_, start, end) = bounds;
+                                reveal = Some((id, if storage_info {
+                                    super::storage_passive_reveal_top(&label, start, end, row_clip.height())
+                                } else { start }, end));
                             }
                             offer_system_device_version(
                                 child.ctx(), id, device_version,
                                 body_input.active && child.is_enabled() && hit.focused,
                                 r, row_clip.intersect(q.clip_rect()), &label, &value,
                             );
-                            if let Some(g)=last_notice{
-                                let ink=if hit.focused{SpPalette::HIGH_EMPHASIS}else{text_col};
-                                let clip=r.intersect(row_clip).intersect(q.clip_rect());
-                                if clip.is_positive(){q.with_clip_rect(clip).galley(
-                                    pos2(r.left()+pad,r.center().y-g.size().y*0.5),g,ink);}
-                            }else if storage_info {
+                            if let Some(notice) = storage_notice {
+                                let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { text_col };
+                                notice.paint(&q, r, row_clip, ink);
+                            } else if storage_info {
                                 // The right-hand column clipped both free-space values
                                 // at 1080p in Chinese. Keep the amount on its own line.
                                 if calibrated {
@@ -9823,23 +10348,12 @@ mod row_renderer {
                             let inset = steam_skin_settings::settings_field_inset(width, u);
                             let box_w = (250.0 * u).min(width * 0.44);
                             let room = (width - 2.0 * inset - box_w - 12.0 * u).max(1.0);
-                            let ink = SpPalette::GREYNEUTRAL_12;
-                            let rows = if disabled_compatibility_selector { usize::MAX } else { 2 };
-                            let title = layout_wrapped(&q, &label, field_label_font.clone(),
-                                SpPalette::HIGH_EMPHASIS, room, rows);
-                            let why = layout_wrapped(&q, &note, field_note_font.clone(), ink, room, rows);
-                            let text = layout_wrapped(&q, &value, field_label_font.clone(), ink,
-                                (box_w - 24.0 * u).max(1.0),
-                                if disabled_compatibility_selector { usize::MAX } else { 1 });
-                            let (h, selector_h) = if disabled_compatibility_selector {
-                                let selector_h = (40.0 * u).max(text.size().y + 8.0 * u);
-                                (field_height(title.size().y, why.size().y, !note.is_empty())
-                                    .max(selector_h + 18.0 * u), selector_h)
-                            } else {
-                                (field_height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
-                                    !note.is_empty()), 40.0 * u)
-                            };
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let passive_audio = section == AUDIO;
+                            let full_copy = passive_audio || disabled_compatibility_selector;
+                            let copy =
+                                locked_selector_copy(&q, &label, &note, &value, field_label_font.clone(),
+                                    field_note_font.clone(), room, box_w, u, full_copy, passive_audio, field_height);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, copy.height));
                             let (hit, shown) = if disabled_update_selector || disabled_compatibility_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
                                 q.rect_filled(r, paint::radius(2.*u), Color32::from_rgb(36,39,46));
@@ -9849,37 +10363,8 @@ mod row_renderer {
                                     &mut first_row, &mut reveal, &key, r, paint::qa_choice_label(&label).unwrap_or(""));
                                 (Some((id, hit)), shown)
                             };
-                            let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
-                                vec2(box_w, selector_h.min(shown.height())));
-                            p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
-                            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
-                            if disabled_compatibility_selector {
-                                // Constrain any oversized fallback glyph to the actual label area
-                                // instead of drawing into the caret or outside the passive face.
-                                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
-                                    pos2(selector.right() - 16.0 * u, selector.bottom()));
-                                if value_clip.is_positive() {
-                                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
-                                }
-                            } else {
-                                p.galley(value_at, text, ink);
-                            }
-                            let tip = pos2(selector.right()-10.*u, selector.center().y);
-                            p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
-                                egui::Stroke::new(1.4*u,ink)));
-                            let note_height = if note.is_empty() { 0. } else { why.size().y + 3.*u };
-                            let yy = shown.center().y - (title.size().y + note_height)/2.;
-                            let bottom = yy + title.size().y;
-                            let label_x = shown.left() + inset;
-                            let label_p = if disabled_compatibility_selector {
-                                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
-                                    pos2(selector.left() - 12.0 * u, shown.bottom()));
-                                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
-                            } else { p.clone() };
-                            label_p.galley(pos2(label_x, yy), title, SpPalette::HIGH_EMPHASIS);
-                            if !note.is_empty() { label_p.galley(pos2(label_x, bottom+3.*u), why, ink); }
-                            if hit.as_ref().is_some_and(|(id, hit)|
+                            let selector = copy.paint(&q,shown,row_clip,inset,box_w,u,full_copy,!note.is_empty());
+                            if !passive_audio && hit.as_ref().is_some_and(|(id, hit)|
                                 body_input.activate(&child, *id, hit, r, Some(selector)) != Activation::None)
                                 && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
                                 f.actions.push(Action::Toast(note));
@@ -9912,28 +10397,32 @@ mod row_renderer {
                         let entry = dropdowns::ChoiceEntry {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
-                        let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
-                            field_height, body_input, |bp, key, rect| {
+                        let (next_y, next_step) = dropdowns::draw_choice_with_track(bp, f, &child, y, appearance, entry,
+                            field_height, body_input, |bp, key, rect, measured_track| {
                                 let title = if key == osk_position_dropdown::THEME_PREVIEW_ROW_KEY {
                                     "Keyboard theme preview"
                                 } else { qa_title.unwrap_or("") };
                                 let row = register_row(bp, &child, &mut rendered_rows,
                                     &mut first_row, &mut reveal, key, rect, title);
+                                let scale_track = scale_slider.map(|slider| measured_track.map_or_else(
+                                    || dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0,
+                                    |track| track.translate(row.2.min - rect.min)));
+                                let scale_clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                let scale_clip = if measured_track.is_some() {
+                                    scale_clip.intersect(child.clip_rect())
+                                } else { scale_clip };
                                 #[cfg(test)]
                                 if key == "disp-acc-text-scale"
-                                    && let Some(slider) = scale_slider
+                                    && let Some(track) = scale_track
                                     && child.ctx().data(|d| d.get_temp::<bool>(super::scale_fixture_probe()).unwrap_or(false))
                                 {
-                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
-                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
                                     child.ctx().data_mut(|d| d.insert_temp(super::scale_fixture_probe().with("track"),
-                                        (row.2, track, clip, control_scale)));
+                                        (row.2, track, scale_clip, control_scale)));
                                 }
 
                                 if row.1.focused && SettingsPageLayout::uses_scale_reveal(section, key)
-                                    && let Some(slider) = scale_slider
+                                    && let Some(track) = scale_track
                                 {
-                                    let (track, _) = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale);
                                     if let Some(target) = body_input.display_reveal_target(rect, Some(track))
                                         && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
                                     {
@@ -9970,16 +10459,14 @@ mod row_renderer {
                                     reader_footer=Some((row.0,track,clip,super::reader_footer_directions(
                                         ready,slider,slider_fraction,(at_start,at_end),track,clip)));
                                 }
-                                if let Some(slider) = scale_slider && row.1.focused {
-                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
-                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                if let Some((slider, track)) = scale_slider.zip(scale_track) && row.1.focused {
                                     let pointer_edge = child.input(|i| i.pointer.primary_pressed()
                                         || i.pointer.primary_down() || i.pointer.primary_released());
                                     let ready = body_input.active && !body_input.scrolling && child.is_enabled()
                                         && !pointer_edge && body_input.visible(rect, Some(track))
                                         && dropdowns::settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction);
                                     scale_footer = Some((row.0, super::scale_footer_directions(
-                                        ready, slider_fraction, (at_start, at_end), track, clip)));
+                                        ready, slider_fraction, (at_start, at_end), track, scale_clip)));
                                 }
                                 row
                             });
@@ -10663,7 +11150,7 @@ mod row_renderer {
                                 steam_skin_settings::COLOR_SETTING_DANGER
                             } else { SpPalette::HIGH_EMPHASIS };
                             let layout = RecordingActionRow::measure(&q, pos2(x, y), width, u,
-                                &label, field_label_font.clone(), label_ink);
+                                &label, cta, field_label_font.clone(), label_ink);
                             let rect = layout.row;
                             let button = layout.button;
                             // Only the direct authenticated Manage return may
@@ -10690,7 +11177,7 @@ mod row_renderer {
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(), None, act);
                                 hit.focused
                             };
-                            layout.paint(&q, cta, field_label_font.clone(), label_ink, u, disabled, focused);
+                            layout.paint(&q, label_ink, u, disabled, focused);
                             y = rect.bottom()+row_gap;
                             continue;
                         }
@@ -11502,17 +11989,62 @@ mod categories {
             ctx.request_repaint();
         }
 
+        fn bind_recording_master_choice(rows: &mut [Row], global_mode: recording::RecordingMode) {
+            use crate::bigpicture::system::recording::RecordingManager;
+            let modes = super::GLOBAL_RECORDING_MODES;
+            for row in rows {
+                if let Row::Choice { key, note, value, at_start, at_end, step, .. } = row && key == "rec-mode" {
+                    *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
+                    let selected = super::global_recording_mode_index(global_mode);
+                    *value = system::recording_mode_label(global_mode).into();
+                    *at_start = selected == 0;
+                    *at_end = selected + 1 == modes.len();
+                    *step = menu_step(modes.map(system::recording_mode_label), Some(selected), move |_, f, _, change| {
+                        let result = {
+                            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                            let mut config = manager.config().clone();
+                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
+                                config.mode = next;
+                                manager.update_config(config)?;
+                                Ok(manager.config().mode)
+                            })
+                        };
+                        // Only a saved, changed preference revokes the review
+                        // here. Explicit Stop/Revoke remains a separate action.
+                        if let Some(reason) = super::finish_recording_mode_choice(result, || {
+                            crate::bigpicture::revoke_capture_for_mode_change(f.app)
+                        }) {
+                            f.actions.push(Action::Toast(reason));
+                        }
+                    });
+                }
+            }
+        }
+
         fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode,bool,usize) {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
-            use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
-                recording_controls, recording_identity};
+            use crate::bigpicture::{GameRecordingPolicy, recording_identity, try_recording_controls};
             use super::RecordingSettingsButton as B;
             use crate::bigpicture::settings::recording_property_input::{
                 observed_settings_save, recording_replay_instruction,
             };
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
-            let control = recording_controls(f.app, surface);
+            let mut rows = system::game_recording_rows(bp, f, ctx);
+            // The scoped control and the override caption also paint here. They
+            // must not populate the owner cache before the Properties worker returns.
+            let Some(control) = try_recording_controls(f.app, surface) else {
+                let global = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner()).config().mode;
+                Self::bind_recording_master_choice(&mut rows, global);
+                if let Some(status @ Row::Info { .. }) = rows.first_mut() {
+                    *status = Row::Info { label: t!("Game Recording").into(), value: t!("Capture settings unavailable").into() };
+                }
+                let key = super::recording_settings_visit_id(ctx);
+                ctx.data_mut(|data| data.remove::<super::SettingsRecordingVisit>(key));
+                ctx.request_repaint_after(Duration::from_secs(1));
+                let no_retained_row = rows.len();
+                return (rows, global, false, no_retained_row);
+            };
             let authority = Self::recording_authority(f, &control);
             let frame = ctx.cumulative_frame_nr();
             let visit_key = super::recording_settings_visit_id(ctx);
@@ -11523,7 +12055,6 @@ mod categories {
             visit.observe(frame, bp.page_focus_epoch, authority, on_rail);
             ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
-            let mut rows = system::game_recording_rows(bp, f, ctx);
             let (global_mode, retained_replay, source) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                 // Use the *same* source observation for both phase and window.
@@ -11558,34 +12089,7 @@ mod categories {
             if let Some(value) = summary.save_result {
                 rows.push(Row::Info { label: t!("Save").into(), value });
             }
-            let modes = super::GLOBAL_RECORDING_MODES;
-            for row in &mut rows {
-                if let Row::Choice { key, note, value, at_start, at_end, step, .. } = row && key == "rec-mode" {
-                    *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
-                    let selected = super::global_recording_mode_index(global_mode);
-                    *value = system::recording_mode_label(global_mode).into();
-                    *at_start = selected == 0;
-                    *at_end = selected + 1 == modes.len();
-                    *step = menu_step(modes.map(system::recording_mode_label), Some(selected), move |_, f, _, change| {
-                        let result = {
-                            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                            let mut config = manager.config().clone();
-                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
-                                config.mode = next;
-                                manager.update_config(config)?;
-                                Ok(manager.config().mode)
-                            })
-                        };
-                        // Only a saved, changed preference revokes the review
-                        // here. Explicit Stop/Revoke remains a separate action.
-                        if let Some(reason) = super::finish_recording_mode_choice(result, || {
-                            crate::bigpicture::revoke_capture_for_mode_change(f.app)
-                        }) {
-                            f.actions.push(Action::Toast(reason));
-                        }
-                    });
-                }
-            }
+            Self::bind_recording_master_choice(&mut rows, global_mode);
             // Display the current game's own preference separately from the
             // global cards. Only the current signed-in, same-launch scope
             // supplies a game name; never infer an override from old controls.
@@ -11595,7 +12099,8 @@ mod categories {
                 if let Some(name) = f.app.state.app_name(app_id) {
                     rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
                 }
-                let value = match game_recording_policy(f.app, app_id) {
+                let value = match crate::bigpicture::settings::recording_property_input::
+                    try_recording_property_policy(Some(owner), app_id).unwrap_or(Err("Capture settings unavailable")) {
                     Ok(policy) => {
                         let source = match policy {
                             GameRecordingPolicy::Inherit => t!("Default"),
@@ -13830,11 +14335,11 @@ mod columns {
             let (card, track, original_clip, u) = full.control.expect("the real text scale track");
             assert!(original_clip.contains_rect(track));
             fixture.restore_row_at(landed);
-            // Narrow the actual Settings viewport and intersect the Ui clip,
-            // leaving 55 rendered units from the start of the taller text card.
-            fixture.view.max.y = card.top() + 76.0 * u;
+            // Clip the same measured rail that was actually painted, not the
+            // legacy constant offset. The short aperture still admits it after reveal.
+            fixture.view.max.y = track.center().y + 21.0 * u;
             let short = Rect::from_min_max(pos2(original_clip.left(), card.top()),
-                pos2(original_clip.right(), card.top() + 55.0 * u));
+                pos2(original_clip.right(), track.center().y));
             assert!(track.bottom() > short.bottom());
             let first = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
             assert_eq!(first.focus, Some(row));
@@ -13871,6 +14376,41 @@ mod columns {
                 assert!(track.height() > clip.height());
                 assert_eq!(blocked.footer.unwrap_or((false, false)), (false, false));
                 assert!(!blocked.painted_step);
+            }
+
+            // Repeat the actual restored-focus paint/step path across locales
+            // and across the distinct saved view/text scale settings.
+            for lang in [i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::Spanish,
+                i18n::Lang::SimplifiedChinese]
+            {
+                for mode in [FixtureViewMode::Auto { restore: 1.0 },
+                    FixtureViewMode::Manual(1.0), FixtureViewMode::Manual(1.5)]
+                {
+                    for text in [100, 150] {
+                        let landed = ScaleFixture::text_row_landing(lang, mode, text);
+                        let mut fixture = ScaleFixture::new(ACCESSIBILITY, lang);
+                        fixture.restore_row_at(landed);
+                        let frame = fixture.frame(mode, text, None, true, None, 0.0, None, vec![]);
+                        let (card, track, clip, _) = frame.control.expect("real localized text rail");
+                        assert!(card.contains_rect(track) && clip.contains_rect(track));
+                        assert_eq!(frame.focus, Some(fixture.text_row()));
+                        assert_eq!(frame.footer, Some((text == 150, text == 100)));
+                        let tiny = Rect::from_min_max(track.min,
+                            pos2(track.right(), track.center().y));
+                        let clipped = fixture.frame(mode, text, None, true, Some(Dir::Left), 0.0,
+                            Some(tiny), vec![]);
+                        assert!(!clipped.painted_step);
+                        assert!(!clipped.footer.is_some_and(|(left, right)| left || right));
+                        fixture.restore_row_at(landed);
+                        let _ = fixture.frame(mode, text, None, true, None, 0.0, None, vec![]);
+                        let stable = fixture.frame(mode, text, None, true, Some(Dir::Left),
+                            0.0, None, vec![]);
+                        if text == 150 {
+                            assert!(stable.painted_step);
+                            assert_eq!(stable.footer, Some((false, false)));
+                        }
+                    }
+                }
             }
         });
     }

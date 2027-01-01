@@ -182,6 +182,16 @@ struct Bookmark {
     layout: Option<Layout>,
 }
 
+// A same-thread navigation hint, bounded by Read's page ceiling. No
+// borrowed post, fold ordinal, input witness, or permission is carried.
+#[derive(Clone, Copy)]
+struct ThreadBookmark {
+    read: Read,
+    next: Read,
+    scroll: f32,
+    layout: Option<Layout>,
+}
+
 /// One in-memory navigation hint only. No borrowed page, title/body,
 /// gesture, focus ID, or transport authorization crosses a drawer close.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,6 +206,8 @@ pub(in crate::bigpicture::quick_access) struct View {
     read: Option<Read>,
     status: Status,
     bookmark: Option<Bookmark>,
+    thread_departures: Vec<ThreadBookmark>,
+    thread_return: bool,
     returning: Option<Bookmark>,
     // A verified list page can have no row bookmark (Back or a removed topic).
     // Keep its inert reload hint only until this return is settled or refuted.
@@ -221,7 +233,8 @@ pub(in crate::bigpicture::quick_access) struct View {
 impl Default for View {
     fn default() -> Self {
         Self { scope: None, access: Access::Unavailable, opener: None, read: None,
-            status: Status::Idle, bookmark: None, returning: None, pending_list_history: None, attempt: 0, revision: 0, ordinal: 0,
+            status: Status::Idle, bookmark: None, thread_departures: Vec::new(), thread_return: false,
+            returning: None, pending_list_history: None, attempt: 0, revision: 0, ordinal: 0,
             gate: Presented::default(), layout: None, restored: None, reply_landing: None,
             fold_overrides: 0, history: None }
     }
@@ -242,6 +255,7 @@ impl View {
     pub fn close(&mut self) {
         self.scope = None; self.opener = None; self.read = None;
         self.status = Status::Idle; self.bookmark = None; self.returning = None; self.access = Access::Unavailable;
+        self.clear_thread_history();
         self.pending_list_history = None;
         self.gate.retire();
         self.layout = None;
@@ -304,6 +318,11 @@ impl View {
         self.bump().then(|| Position::new(self.action_id(Action::Load), 0.0, false))
     }
 
+    fn clear_thread_history(&mut self) {
+        self.thread_departures.clear();
+        self.thread_return = false;
+    }
+
     fn action_id(&self, key: Action) -> Id {
         let visit = self.scope.map(|s| (s.visit.drawer,s.visit.visit,s.visit.page,s.visit.viewport,s.authorization_epoch));
         Id::unique(("qam-group-reader-action", visit, self.revision, key))
@@ -342,6 +361,7 @@ impl View {
         // same-authority typed navigation anchor. A revoked authorization
         // must still retire both anchors immediately.
         if problem.revoke() {
+            self.clear_thread_history();
             self.bookmark = None;
             self.returning = None;
             self.pending_list_history = None;
@@ -383,6 +403,7 @@ impl View {
             Ok(_) => Status::Ready(ticket.read),
             Err(e) => {
                 if e.revoke() {
+                    self.clear_thread_history();
                     self.bookmark = None;
                     self.returning = None;
                     self.pending_list_history = None;
@@ -403,10 +424,23 @@ impl View {
                 return Some(Position::new(focus, bookmark.scroll, manual));
             }
         }
-        if let Ok(Page::Thread(page)) = result
-            && page.read.page() > 1 && !page.replies.is_empty()
-        {
-            self.reply_landing = Some(page.read);
+        if let Ok(Page::Thread(page)) = result {
+            if std::mem::take(&mut self.thread_return) {
+                // Only the freshly verified page can establish that the
+                // exact Next action still exists. Never target a removed row.
+                let bookmark = self.thread_departures.iter().copied()
+                    .find(|bookmark| bookmark.read == page.read && Some(bookmark.next) == page.next);
+                self.thread_departures.retain(|bookmark| bookmark.read.page() < page.read.page());
+                if let Some(bookmark) = bookmark {
+                    let manual = bookmark.layout == self.layout;
+                    let focus = self.action_id(Action::Page(bookmark.next));
+                    self.restored = bookmark.layout.filter(|_| manual).map(|layout| (focus, layout));
+                    return Some(Position::new(focus, bookmark.scroll, manual));
+                }
+            }
+            if page.read.page() > 1 && !page.replies.is_empty() {
+                self.reply_landing = Some(page.read);
+            }
         }
         Some(match self.status {
             Status::Failed(problem) => self.failure_position(problem),
@@ -415,6 +449,7 @@ impl View {
     }
 
     pub(super) fn back(&mut self) -> Option<Intent> {
+        self.clear_thread_history();
         if self.read.is_some_and(|r| r.topic().is_some()) && let Some(bookmark) = self.bookmark.take() {
             self.read = Some(bookmark.read);
             self.status = Status::Idle;
@@ -441,6 +476,7 @@ impl View {
             Action::RecoverFirstPage => {
                 let target = self.recovery_target()?;
                 let intent = self.begin(target)?;
+                self.clear_thread_history();
                 // A stale list-page bookmark cannot land on page one. A
                 // thread recovery, however, keeps its independent list origin.
                 if target.topic().is_none() {
@@ -457,6 +493,7 @@ impl View {
                 let bookmark = Bookmark { read: page.read, topic: id, ordinal,
                     scroll: if scroll.is_finite() { scroll.max(0.0) } else { 0.0 }, layout: self.layout };
                 let intent = self.begin(next)?;
+                self.clear_thread_history();
                 self.bookmark = Some(bookmark);
                 // Preserve the same admitted list hint if the drawer closes
                 // immediately after this genuine topic activation.
@@ -481,7 +518,18 @@ impl View {
                     _ => return None,
                 };
                 if Some(target) != next && Some(target) != prev { return None; }
-                self.begin(target)
+                let intent = self.begin(target)?;
+                if current.topic().is_some() {
+                    self.thread_return = Some(target) == prev;
+                    if Some(target) == next {
+                        self.thread_departures.retain(|bookmark| bookmark.read.page() < current.page());
+                        self.thread_departures.push(ThreadBookmark {
+                            read: current, next: target, layout: self.layout,
+                            scroll: if scroll.is_finite() { scroll.max(0.0) } else { 0.0 },
+                        });
+                    }
+                }
+                Some(intent)
             }
             _ => None,
         }
@@ -2152,4 +2200,106 @@ mod tests {
         assert!(reopened.history_for_pending_read().is_none(), "revocation retires hints");
         assert!(reopened.accept(Action::Retry, 0.0, None).is_none());
     }
+
+    #[test]
+    fn m46a_discussion_previous_restores_exact_admitted_next_and_retry_is_scoped() {
+        let s = scope(1);
+        let topic = TopicId::new(42).unwrap();
+        let read1 = Read::thread(topic, 1, s.language).unwrap();
+        let read2 = Read::thread(topic, 2, s.language).unwrap();
+        let read3 = Read::thread(topic, 3, s.language).unwrap();
+        let page1 = paged_thread(read1, 31);
+        let page2 = paged_thread(read2, 31);
+        let page3 = paged_thread(read3, 31);
+        let mut view = View::default();
+        view.observe_from(Some(s), Access::Ready, origin(), Some(topic));
+        let initial = load(&mut view);
+        view.complete(initial, Ok(&page1)).unwrap();
+        let layout = Layout { width: 330.0, height: 260.0, scale: 1.42, pixels: 1.0 };
+        view.layout = Some(layout);
+        let old_next = view.action_id(Action::Page(read2));
+        let next2 = read_intent(view.accept(Action::Page(read2), 620.0, Some(&page1)));
+        view.complete(next2, Ok(&page2)).unwrap();
+        let next3 = read_intent(view.accept(Action::Page(read3), 470.0, Some(&page2)));
+        view.complete(next3, Ok(&page3)).unwrap();
+
+        let previous2 = read_intent(view.accept(Action::Page(read2), 910.0, Some(&page3)));
+        assert!(view.complete(next2, Ok(&page2)).is_none());
+        view.complete(previous2, Err(Problem::TimedOut)).unwrap();
+        let retry = read_intent(view.accept(Action::Retry, 0.0, None));
+        assert!(view.complete(previous2, Ok(&page2)).is_none());
+        let restored2 = view.complete(retry, Ok(&page2)).unwrap();
+        assert!(restored2 == Position::new(view.action_id(Action::Page(read3)), 470.0, true));
+        assert!(view.reply_landing.is_none());
+
+        view.layout = Some(Layout { width: 270.0, ..layout });
+        let previous1 = read_intent(view.accept(Action::Page(read1), 230.0, Some(&page2)));
+        let restored1 = view.complete(previous1, Ok(&page1)).unwrap();
+        assert_eq!(restored1.focus, view.action_id(Action::Page(read2)));
+        assert_ne!(restored1.focus, old_next);
+        assert!(!restored1.manual, "reflow must reveal, not keep old pixel position");
+
+        let next2 = read_intent(view.accept(Action::Page(read2), 250.0, Some(&page1)));
+        view.complete(next2, Ok(&page2)).unwrap();
+        let previous1 = read_intent(view.accept(Action::Page(read1), 0.0, Some(&page2)));
+        let shortened = paged_thread(read1, 14);
+        let missing = view.complete(previous1, Ok(&shortened)).unwrap();
+        assert!(missing == view.home_position(), "do not land on a now-removed Next");
+
+        let fresh = Scope { authorization_epoch: 2, ..s };
+        view.observe_from(Some(fresh), Access::Ready, origin(), Some(topic));
+        assert!(view.complete(previous1, Ok(&page1)).is_none());
+        let fresh_start = load(&mut view);
+        assert!(view.complete(fresh_start, Ok(&page1)).unwrap() == view.home_position());
+    }
+
+    #[test]
+    fn m46a_discussion_native_previous_returns_to_fresh_next_after_long_read() {
+        let s = scope(1);
+        let topic = TopicId::new(42).unwrap();
+        let read1 = Read::thread(topic, 1, s.language).unwrap();
+        let read2 = Read::thread(topic, 2, s.language).unwrap();
+        let body = "Long inert URL: https://example.invalid/reader/".to_owned() + &"paired-segment-".repeat(28)
+            + &" continued reading paragraph".repeat(30);
+        let page1 = paged_thread_with(read1, 16, "Synthetic long reader", &body, |n| format!("Reply {n}"));
+        let page2 = paged_thread(read2, 16);
+        for scale in [1.0, 1.42, 1.5] {
+            let mut view = View::default();
+            view.observe_from(Some(s), Access::Ready, origin(), Some(topic));
+            let mut frames = NativeReaderFrames::new(scale, 260.0);
+            frames.clip.max.x = 220.0;
+            let initial = load(&mut view);
+            frames.apply(view.complete(initial, Ok(&page1)).unwrap());
+            let old_next = view.action_id(Action::Page(read2));
+            let _ = fold_row(&mut frames, &mut view, &page1, old_next);
+            let origin_scroll = frames.scroll;
+            let Some(Intent::Read { ticket: next, landing }) =
+                frames.frame(&mut view, Some(&page1), None, true, vec![]).intent
+            else { panic!("fresh visible Next request") };
+            frames.apply(landing);
+            frames.apply(view.complete(next, Ok(&page2)).unwrap());
+            let Some(Intent::Reveal(first_reply)) =
+                frames.frame(&mut view, Some(&page2), None, false, vec![]).intent
+            else { panic!("new forward page still reveals its first reply") };
+            frames.apply(first_reply);
+            let previous = view.action_id(Action::Page(read1));
+            let _ = fold_row(&mut frames, &mut view, &page2, previous);
+            let Some(Intent::Read { ticket: back, landing }) =
+                frames.frame(&mut view, Some(&page2), None, true, vec![]).intent
+            else { panic!("fresh visible Previous request") };
+            frames.apply(landing);
+            assert!(view.complete(next, Ok(&page2)).is_none());
+            let restored = view.complete(back, Ok(&page1)).unwrap();
+            assert_eq!(restored.scroll, origin_scroll);
+            assert_eq!(restored.focus, view.action_id(Action::Page(read2)));
+            assert_ne!(restored.focus, old_next);
+            frames.apply(restored);
+            let held = frames.frame(&mut view, Some(&page1), None, true, vec![]);
+            assert!(held.intent.is_none(), "retired confirm must not page forward again");
+            assert!(held.footer_select && held.has_response);
+            assert!(held.focus.is_some_and(|(id, rect)|
+                id == restored.focus && frames.clip.contains_rect(rect)));
+        }
+    }
+
 }

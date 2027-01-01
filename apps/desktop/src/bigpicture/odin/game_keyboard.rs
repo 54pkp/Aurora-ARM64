@@ -153,6 +153,42 @@ fn draft_band(screen: Rect, keyboard: f32, desired: f32, top: bool,
     ))
 }
 
+/// Keep the previous side within the exact editor during a near tie. A clear
+/// replacement, or a material reduction if neither dock can clear the field,
+/// takes precedence over stability. The draft can already shrink or hide.
+fn stable_floating_dock(
+    screen: Rect, field: Rect, panels: [Rect; 2], desired_draft: f32, draft_scale: f32,
+    preferred: bool, previous: Option<bool>,
+) -> bool {
+    let Some(current) = previous else { return preferred };
+    let next = !current;
+    let overlap = |top: bool| {
+        let covered = panels[usize::from(top)].intersect(field);
+        if covered.is_positive() { covered.height() } else { 0.0 }
+    };
+    let (old_overlap, new_overlap) = (overlap(current), overlap(next));
+    // Do not dance between two almost equally obstructing choices. A small
+    // field uses a proportionally smaller margin so it can never be buried.
+    let margin = (field.height() * 0.25).min(8.0);
+    let next_panel = panels[usize::from(next)];
+    let clearance = if next { field.top() - next_panel.bottom() } else { next_panel.top() - field.bottom() };
+    if old_overlap - new_overlap > margin || old_overlap > 0.0 && clearance >= margin {
+        return next;
+    }
+    if old_overlap == 0.0 && new_overlap == 0.0 {
+        let available_draft = |top: bool| draft_band(
+            screen, panels[usize::from(top)].height(), desired_draft, top, Some(field), draft_scale,
+        );
+        // Do not move for an extra few points on a draft line that already fits.
+        if available_draft(current).is_none()
+            && available_draft(next).is_some_and(|band| band.height() >= 48.0 * draft_scale)
+        {
+            return next;
+        }
+    }
+    current
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DraftBarMetrics {
     compact: bool,
@@ -474,6 +510,7 @@ impl GameBackspaceDomain {
 
 pub(super) struct Editor {
     osk: OskState,
+    floating_dock: Option<(egui::ViewportId, bool)>,
     cancel_touch: Option<GameCancelTouch>,
     // Only an actual down on this editor's painted text can select a caret.
     // The viewport handoff fence below retains no request, text or position.
@@ -527,6 +564,7 @@ impl Editor {
     pub(super) fn new() -> Self {
         Self {
             osk: OskState::game_draft(),
+            floating_dock: None,
             cancel_touch: None,
             draft_touch: None,
             draft_touch_frame: None,
@@ -593,6 +631,7 @@ impl Editor {
         };
         Self {
             osk,
+            floating_dock: None,
             cancel_touch: None,
             draft_touch: None,
             draft_touch_frame: None,
@@ -643,14 +682,7 @@ impl Editor {
         // The first verified placement can arrive after the fallback dock has
         // painted. Its held keys are just as stale as those from a moved dock.
         // The request has not changed: keep the user's draft and preedit.
-        let captured_cancel = self.cancel_touch;
-        self.release_input();
-        self.cancel_touch = captured_cancel.map(|mut touch| {
-            // Consume the rest of an owned touch (including concurrent RT)
-            // without granting Cancel to the predecessor's geometry.
-            touch.valid = false;
-            touch
-        });
+        self.retire_dock_input();
         // This avoid rect was painted for the predecessor geometry. Do not
         // advertise its replacement as "used" before a frame accepts it.
         self.osk.avoid_rect = None;
@@ -769,11 +801,23 @@ impl Editor {
         self.osk.alt = false;
     }
 
+    fn retire_dock_input(&mut self) {
+        let captured_cancel = self.cancel_touch;
+        self.release_input();
+        self.cancel_touch = captured_cancel.map(|mut touch| {
+            // Consume the rest of an owned touch (including concurrent RT)
+            // without granting Cancel to the predecessor's geometry.
+            touch.valid = false;
+            touch
+        });
+    }
+
     // The compositor can retire and regain the seat before the next paint.
     // Record the handoff here while the exact current Editor is still known.
     pub(super) fn note_native_focus_lost(&mut self) {
         if self.closed || !self.osk.game_layer_back_cancels() { return; }
         self.game_blurred = true;
+        self.floating_dock = None;
         let had_preedit = self.osk.composing();
         self.osk.retire_for_physical_text();
         if had_preedit { self.too_long = false; }
@@ -792,6 +836,7 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
+        self.floating_dock = None;
         self.physical_backspace=None;
         self.draft_touch = None;
         self.draft_touch_frame = None;
@@ -829,38 +874,7 @@ impl Editor {
         if !steam_skin {
             return s;
         }
-        let (preset, scale_pct) = ctx
-            .data(|d| {
-                d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
-                    .map(|prefs| {
-                        let prefs = prefs.sanitized();
-                        (prefs.theme, prefs.scale_pct)
-                    })
-            })
-            .unwrap_or_else(|| {
-                (
-                    self.osk.theme_preset,
-                    self.prefs_cache
-                        .last_applied
-                        .as_ref()
-                        .map_or(100, |prefs| prefs.scale_pct),
-                )
-            });
-        let live_high_contrast = ctx.data(|d| {
-            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        if preset == OskThemePreset::SteamDeckDefault
-            && !live_high_contrast
-            && scale_pct == 100
-        {
-            super::super::steam_ui::osk::steam_osk_single_css_scale(
-                screen,
-                s,
-                ctx.pixels_per_point(),
-            )
-        } else {
-            s
-        }
+        osk::steam_osk_base_scale(ctx, screen, s, &self.osk)
     }
 
     // Give the verified floating game field priority over an enlarged dock.
@@ -1353,6 +1367,7 @@ impl Editor {
                 self.release_input();
             }
             self.osk.avoid_rect = None;
+            self.floating_dock = None;
             // A transient empty layer configure must not replay a held action.
             keys.clear();
             return;
@@ -1513,7 +1528,32 @@ impl Editor {
         } else {
             92.0 * draft_s
         };
-        let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
+        let preferred_dock = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
+        // Only the active native text-input path uses this plan. XWayland
+        // fallback, modal and protected paths keep their previous positioning.
+        let planned_dock = if game_layer && self.status == Status::Active && !self.fallback && !self.is_password() {
+            let viewport = ui.ctx().viewport_id();
+            let previous = self.floating_dock.filter(|(id, _)| *id == viewport).map(|(_, top)| top);
+            if let Some(field) = self.osk.avoid_rect {
+                let panels = osk::game_overlay_panels(ui.ctx(), screen, overlay_s, &self.osk);
+                let top = stable_floating_dock(screen, field, panels, box_h, draft_s, preferred_dock, previous);
+                if previous.is_some_and(|old| old != top) {
+                    // A reflow or candidate-height change can move the keys
+                    // without a new compositor placement message.
+                    self.retire_dock_input();
+                }
+                self.floating_dock = Some((viewport, top));
+                Some(top)
+            } else {
+                // A transient loss of geometry is not a new field. Keep only
+                // the same editor's visual side, never the old avoid rectangle.
+                previous
+            }
+        } else {
+            self.floating_dock = None;
+            None
+        };
+        let dock_top = planned_dock.unwrap_or(preferred_dock);
         let mut draft_hit = None;
         let caret_allowed = game_layer && !self.is_password() && !self.fallback && self.exercise.is_none()
             && matches!(self.status, Status::Active | Status::Waiting)
@@ -1734,7 +1774,9 @@ impl Editor {
             input.rt = false;
         }
         let language = game_layer.then(|| self.osk.qa_language());
-        let mut actions = osk::draw_overlay(&mut self.osk, ui, t, overlay_s, screen, now, t!("Insert text"), input);
+        let mut actions = osk::draw_game_overlay(
+            &mut self.osk, ui, t, overlay_s, screen, now, t!("Insert text"), input, planned_dock,
+        );
         if retired || language.is_some_and(|old| old != self.osk.qa_language()) {
             // The in-panel toggle already cancels the old spelling. Keep
             // later passes of this same frame from reusing its raw edges,
@@ -3521,6 +3563,61 @@ mod tests {
     }
 
     #[test]
+    fn m46f_retired_game_preedit_and_held_enter_do_not_follow_replacement_or_return() {
+        use OskInputLanguage::EnUsQwerty;
+        use egui::{Event, ImeEvent, Key};
+
+        let mut frames = W53GameFrames::new(1.0, EnUsQwerty);
+        let mut old = w53_native_fixture("old draft");
+        frames.press(&mut old, vec![], vec![]);
+        frames.press(&mut old, vec![], vec![
+            Event::Ime(ImeEvent::Preedit { text: "old preedit".into(), active_range_chars: None }),
+            w47_enter(true),
+        ]);
+        assert!(old.physical.composing(), "old editor must have received preedit");
+        assert!(!old.closed && old.take_submission().is_none());
+        old.note_native_focus_lost();
+        assert!(old.change(Status::Lost));
+        assert!(old.draft.is_empty() && old.take_submission().is_none());
+        assert!(!old.change(Status::Active));
+
+        let repeat = || Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut replacement = w53_native_fixture("");
+        frames.press(&mut replacement, vec![], vec![]);
+        // This terminal event arrives after the replacement has already painted.
+        // Neither the IME echo nor the held Enter tail may become its draft.
+        frames.press(&mut replacement, vec![], vec![
+            Event::Ime(ImeEvent::Commit("old preedit".into())),
+            Event::Text("old preedit".into()), repeat(), w47_enter(false),
+        ]);
+        assert!(replacement.draft.is_empty() && !replacement.closed);
+        assert!(replacement.take_submission().is_none());
+        frames.press(&mut replacement, vec![], vec![Event::Text("new target".into())]);
+        frames.press(&mut replacement, vec![Press::Rt], vec![]);
+        let new = replacement.take_submission().expect("fresh replacement submit");
+        assert_eq!(new.wayland_commit.as_deref(), Some("new target"));
+        assert!(new.virtual_keyboard_commit.is_none() && new.steamworks_reply.is_none());
+        assert!(replacement.take_submission().is_none());
+
+        let mut returned = w53_native_fixture("");
+        returned.note_native_focus_lost();
+        frames.press(&mut returned, vec![Press::Rt, Press::B], vec![
+            Event::Text("retired refocus batch".into()), repeat(), w47_enter(false),
+        ]);
+        assert!(returned.draft.is_empty() && !returned.closed);
+        assert!(returned.take_submission().is_none());
+        frames.press(&mut returned, vec![], vec![Event::Text("original returned".into())]);
+        frames.press(&mut returned, vec![Press::Rt], vec![]);
+        let back = returned.take_submission().expect("fresh return submit");
+        assert_eq!(back.wayland_commit.as_deref(), Some("original returned"));
+        assert!(back.virtual_keyboard_commit.is_none() && back.steamworks_reply.is_none());
+        assert!(returned.take_submission().is_none() && old.take_submission().is_none());
+    }
+
+    #[test]
     fn m43a_game_field_reentry_fences_old_close_and_ime_for_first_editable_frame() {
         use OskInputLanguage::EnUsQwerty;
         use egui::{Event, ImeEvent};
@@ -3815,6 +3912,130 @@ mod tests {
             assert_eq!(editor.used_floating_placement(), None);
             assert!(editor.set_floating_placement(&request, None));
         }
+    }
+
+    #[test]
+    fn m44r_floating_dock_holds_near_ties_and_moves_for_visible_gain() {
+        let screen = Rect::from_min_size(pos2(12.0, 40.0), vec2(960.0, 640.0));
+        let panels = [
+            Rect::from_min_size(pos2(212.0, 488.0), vec2(560.0, 192.0)),
+            Rect::from_min_size(pos2(212.0, 40.0), vec2(560.0, 192.0)),
+        ];
+        let placement = FloatingPlacement {
+            output_size_px: [1440, 960], window_origin_px: [96, 48],
+            window_size_px: [1152, 864], max_game_pixel_scale: 1,
+        };
+        let field = |y, h| floating_field(placement, (300, y, 480, h), screen, 1.5).unwrap();
+        let choose = |r: Rect, previous| stable_floating_dock(
+            screen, r, panels, 168.0, 1.0, r.center().y >= screen.center().y, previous,
+        );
+        let one_line = field(417, 24);
+        let wrapped = field(421, 36);
+        assert!(one_line.center().y < screen.center().y && wrapped.center().y > screen.center().y);
+        let bottom = choose(one_line, None);
+        assert!(!bottom);
+        let mut dock = bottom;
+        for rect in [wrapped, one_line, wrapped] {
+            dock = choose(rect, Some(dock));
+            assert_eq!(dock, bottom, "safe dock must not move just because the field crossed center");
+            assert!(!rect.intersects(panels[usize::from(dock)]));
+            let draft = draft_band(screen, 192.0, 168.0, dock, Some(rect), 1.0).unwrap();
+            assert!(!draft.intersects(rect));
+        }
+        let near_bottom = field(783, 36);
+        assert!(near_bottom.intersects(panels[0]));
+        let top = choose(near_bottom, Some(dock));
+        assert!(top && !near_bottom.intersects(panels[1]));
+        assert!(choose(one_line, Some(top)), "a later tie keeps the new safe side");
+        assert!(!choose(one_line, None), "a fresh request does not inherit the old side");
+        assert!(floating_field(placement, (300, 421, 480, 36), screen, 1.0).is_none());
+
+        // On a short viewport neither side can fully avoid the field.
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 400.0));
+        let tight = [
+            Rect::from_min_size(pos2(0.0, 190.0), vec2(280.0, 210.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 210.0)),
+        ];
+        let nearly_even = Rect::from_min_size(pos2(32.0, 174.0), vec2(220.0, 51.0));
+        assert!(stable_floating_dock(narrow, nearly_even, tight, 168.0, 1.0, false, Some(true)));
+        let moved = Rect::from_min_size(pos2(32.0, 165.0), vec2(220.0, 45.0));
+        assert!(!stable_floating_dock(narrow, moved, tight, 168.0, 1.0, false, Some(true)));
+    }
+
+    #[test]
+    fn m44r_native_floating_reflow_shares_one_dock_for_draft_paint_and_cancel_cap() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(12.0, 40.0), vec2(960.0, 640.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences::default());
+        });
+        let request = |request_id| SteamworksTextInputRequest {
+            app_id: 42, token: "fixture".into(), pid: 123, request_id,
+            floating: true, password: false, multiline: true, description: String::new(),
+            char_max: 0, existing_text: String::new(), rect: Some((300, 445, 480, 24)),
+        };
+        let req = request(1);
+        let key = req.key();
+        let mut editor = Editor::for_steamworks(req);
+        let placement = |y| FloatingPlacement {
+            output_size_px: [1440, 960], window_origin_px: [96, y],
+            window_size_px: [1152, 840], max_game_pixel_scale: 1,
+        };
+        assert!(editor.set_floating_placement(&key, Some(placement(16))));
+        editor.change(Status::Active);
+        let mut draw = |ed: &mut Editor, now, keys: &mut Vec<Press>| {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+            let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(1.5);
+            viewport.focused = Some(true);
+            let mut hit = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.frame(ui, screen, 0.72, &theme, now, keys);
+                hit = osk::painted_keyboard_rect(ui.ctx());
+            });
+            textures.finish(&mut out);
+            (out, hit)
+        };
+        let _ = draw(&mut editor, 1.0, &mut vec![]);
+        for (now, origin_y, expected_top) in [
+            (1.3, 16, false), (1.6, 35, false), (1.9, 16, false),
+            (2.2, 350, true), (2.5, 35, true), (2.8, 16, true),
+        ] {
+            editor.set_floating_placement(&key, Some(placement(origin_y)));
+            let (out, hit) = draw(&mut editor, now, &mut vec![]);
+            let field = editor.osk.avoid_rect.expect("current verified field");
+            let panel = hit.expect("current painted keyboard panel");
+            let cancel = ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap();
+            assert_eq!(out.pixels_per_point, 1.5);
+            assert_eq!(panel.center().y < screen.center().y, expected_top);
+            assert!(panel.contains_rect(cancel.rect));
+            assert!(!panel.intersect(field).is_positive());
+            let scale = editor.effective_draft_scale(&ctx, screen, 0.72, true);
+            let band = draft_band(screen, panel.height(), 168.0 * scale, expected_top, Some(field), scale).unwrap();
+            assert!(!band.intersects(field));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if r.rect.min.distance(band.min) < 0.05 && r.rect.max.distance(band.max) < 0.05)));
+        }
+        assert!(editor.set_floating_placement(&key, None));
+        let (_, hit) = draw(&mut editor, 2.9, &mut vec![]);
+        assert!(hit.unwrap().center().y < screen.center().y, "one missing geometry sample is not a new owner");
+        assert_eq!(editor.used_floating_placement(), None, "do not present retired geometry as current");
+        let _ = draw(&mut editor, 3.0, &mut vec![Press::B]);
+        assert!(editor.closed);
+        assert!(!editor.set_floating_placement(&key, Some(placement(350))));
+        let mut reopened = Editor::for_steamworks(request(2));
+        assert!(!reopened.set_floating_placement(&key, Some(placement(350))));
+        let current = request(2).key();
+        assert!(reopened.set_floating_placement(&current, Some(placement(16))));
+        reopened.change(Status::Active);
+        let _ = draw(&mut reopened, 3.2, &mut vec![]);
+        let (_, hit) = draw(&mut reopened, 3.5, &mut vec![]);
+        assert!(hit.unwrap().center().y > screen.center().y);
     }
 
     #[test]
@@ -5713,6 +5934,55 @@ mod tests {
                     assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn m44z_game_draft_percent_restores_exact_painted_keyboard_seam() {
+        use crate::bigpicture::{osk_prefs::OskPositionMode, steam_skin_switch::ActiveSkin};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920., 1080.));
+        for dock in [OskPositionMode::DockBottom, OskPositionMode::DockTop] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let mut ed = Editor::for_game_layer();
+            assert!(ed.change(Status::Active));
+            ed.osk.instant_menus = true;
+            ed.osk.nav_sounds = false;
+            let mut heights = Vec::new();
+            for (i, pct) in [95, 100, 105, 100].into_iter().enumerate() {
+                let prefs = OskPreferences { scale_pct: pct, position: dock, overlay_position: Some(dock),
+                    opacity_pct: 100, key_hover_haptics: false, current_layout: Some(OskInputLanguage::EnUsQwerty),
+                    enabled_languages: vec![OskInputLanguage::EnUsQwerty], ..Default::default() };
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+                let host = 1.7665;
+                for step in 0..2 {
+                    let now = 1.0 + i as f64 + step as f64 * 0.2;
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
+                    let vp = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+                    vp.native_pixels_per_point = Some(1.0);
+                    vp.focused = Some(true);
+                    let mut out = ctx.run_ui(raw, |ui| ed.frame(ui, screen, host, &Theme::default(), now, &mut vec![]));
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    if step == 0 { continue; }
+                    let top = dock == OskPositionMode::DockTop;
+                    let h = osk::overlay_height_for_ctx(&ctx, screen, host, &ed.osk);
+                    let unit = 1.42 * (f32::from(pct) / 100.0);
+                    assert!((h - 239.0 * unit).abs() < 0.002);
+                    let band = draft_band(screen, h, 92.0 * 1.42, top, None, 1.42).unwrap();
+                    let shell = Rect::from_min_size(pos2(screen.center().x - (1280.0 * unit).min(screen.width()) / 2.0,
+                        if top { screen.top() } else { screen.bottom() - h }), vec2((1280.0 * unit).min(screen.width()), h));
+                    let color = OskSkinColors::for_preset(OskThemePreset::SteamDeckDefault).shell_bg;
+                    for want in [band, shell] {
+                        assert!(out.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Rect(r)
+                            if r.fill == color && r.rect.min.distance(want.min) < 0.004 && r.rect.max.distance(want.max) < 0.004)),
+                            "missing painted draft or shell: {pct}% {dock:?} {want:?}");
+                    }
+                    assert!((if top { band.top() - shell.bottom() } else { shell.top() - band.bottom() }).abs() < 0.002);
+                    heights.push(h);
+                }
+            }
+            assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+            assert_eq!(heights[1], heights[3]);
         }
     }
 

@@ -708,6 +708,9 @@ mod managed_mode_adapter {
                 Err(err) => { self.recovery_ready = false; Err(err) }
             }
         }
+        pub(super) fn observe_external_departure(&mut self, snap: &ModeSnapshot, outputs: Option<&serde_json::Value>) {
+            self.observed_identity.observe_departure(snap, outputs);
+        }
         pub(super) fn retain_observed_output(&mut self, receipt: &mut DockReceipt) {
             self.observed_identity.retain(receipt);
         }
@@ -731,6 +734,9 @@ mod managed_mode_adapter {
     }
 
     fn public_snapshot(state: &Adapter, mut snap: ModeSnapshot) -> ModeSnapshot {
+        if state.observed_identity.retired(snap.generation) {
+            return unavailable_mode_snapshot("External output disconnected; waiting for a new mode generation");
+        }
         let success = state.settled.as_ref().is_some_and(|(ticket, saved)|
             snap.ticket == Some(*ticket) && saved.matches_current(&snap) && saved.automatic == snap.automatic);
         if snap.phase == ModePhase::Confirmed && (snap.remaining_ms > 0 || !success) {
@@ -1467,13 +1473,44 @@ impl DockOutputIdentity {
         Self { generation: 0, identity: None }
     }
 
+    fn retired(&self, generation: u64) -> bool {
+        generation != 0 && (generation < self.generation
+            || (generation == self.generation && self.identity.is_none()))
+    }
+
+    fn observe_departure(&mut self, source: &ModeSnapshot, outputs: Option<&serde_json::Value>) {
+        let (generation, connector) = if source.generation == 0 {
+            let Some(identity) = self.identity.as_ref() else { return; };
+            (self.generation, identity.0.as_str())
+        } else if source.generation >= self.generation && is_external_connector_name(&source.connector) {
+            (source.generation, source.connector.as_str())
+        } else {
+            return;
+        };
+        // Do not mistake transport loss, a malformed/ambiguous reply or
+        // DPMS without a disconnected head for positive departure evidence.
+        let Some(rows) = outputs.and_then(|value| value.as_array()).filter(|rows| !rows.is_empty()) else { return; };
+        if rows.iter().any(|row| row["name"].as_str().is_none_or(str::is_empty)) { return; }
+        let mut matching = rows.iter().filter(|row| row["name"].as_str() == Some(connector));
+        let departed = match matching.next() {
+            None => true,
+            Some(row) => matching.next().is_none() && row["active"].as_bool() == Some(false),
+        };
+        if departed {
+            // Keep the generation as a tombstone. A late exact same-serial
+            // read cannot revive this review; a new guardian generation can.
+            self.generation = generation;
+            self.identity = None;
+        }
+    }
+
     fn retain(&mut self, receipt: &mut DockReceipt) {
         let Some(source) = receipt.source.as_ref().filter(|source| source.generation != 0) else {
             receipt.output_identity = None;
             return;
         };
         let Some(identity) = receipt.output_identity.as_ref() else { return; };
-        if source.generation < self.generation {
+        if self.retired(source.generation) {
             receipt.output_identity = None;
         } else if source.generation == self.generation {
             if self.identity.as_ref() != Some(identity) {
@@ -2193,6 +2230,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     let snap = output_mode::snapshot();
     let persisted = state.recover_for_refresh(&snap);
     let before = sway_outputs();
+    state.observe_external_departure(&snap, before.as_ref().ok());
     let probes = probe_with_outputs(before.as_ref().ok());
     let mut receipt = DockReceipt::for_source(&snap);
     let mut dock = match persisted {
@@ -2219,11 +2257,13 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         receipt = receipt.with_observed_output(outputs);
         state.retain_observed_output(&mut receipt);
         receipt.detail = snap.detail.clone();
-        receipt.native_policy=output["scale"].as_f64().zip(output["scale_filter"].as_str().map(str::to_owned));
-        for (_, exact) in snap.modes.iter().copied().filter_map(|m| observed_legacy_mode(m).map(|v| (m, v))) {
-            if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
+        if receipt.output_identity.is_some() {
+            receipt.native_policy=output["scale"].as_f64().zip(output["scale_filter"].as_str().map(str::to_owned));
+            for exact in snap.modes.iter().copied().filter_map(observed_legacy_mode) {
+                if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
+            }
+            receipt.modes.sort_by_key(|m| (m.width, m.height, m.refresh_hz));
         }
-        receipt.modes.sort_by_key(|m| (m.width, m.height, m.refresh_hz));
         if state.blocked(&snap) {
             receipt.detail = "External mode preview or recovery in progress; old dock writes suspended".into();
         } else if receipt.output_identity.is_none() {
@@ -2494,6 +2534,77 @@ mod tests {
         assert_eq!(poll(&next, &b), Some(8));
         assert_eq!(poll(&source, &a), None, "a late prior generation cannot replace the new proof");
         assert_eq!(poll(&next, &b), Some(8));
+    }
+
+    fn dock_scope_after_poll(
+        proof: &mut DockOutputIdentity, source: &ModeSnapshot, rows: Option<&serde_json::Value>,
+    ) -> Option<u64> {
+        proof.observe_departure(source, rows);
+        let rows = rows?;
+        let mut receipt = DockReceipt::for_source(source).with_observed_output(rows);
+        proof.retain(&mut receipt);
+        use super::super::display_ergonomics::live_output::parse;
+        let outputs = parse(rows);
+        let output = outputs.iter().find(|o| o.id.0 == source.connector)?;
+        receipt.image_output_generation(output)
+    }
+
+    #[test]
+    fn w53_m46d_dock_departure_retires_same_serial_late_roster() {
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut original = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        original.remaining_ms = 0;
+        let target = observed_dock_fixture(&original, "DISPLAY-A");
+        let dsi_only = serde_json::json!([{
+            "name":"DSI-1", "active":true, "power":true,
+            "current_mode":{"width":1080, "height":1920, "refresh":120088}
+        }]);
+        let mut inactive = target.clone();
+        inactive[0]["active"] = false.into();
+        let reconnected = ModeSnapshot { generation: 8, ..original.clone() };
+        for disconnected in [&dsi_only, &inactive] {
+            let mut proof = DockOutputIdentity::new();
+            assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(&target)), Some(7));
+            assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(disconnected)), None);
+            assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(&target)), None,
+                "same serial and mode are not continuity after a witnessed departure");
+            assert_eq!(dock_scope_after_poll(&mut proof, &reconnected, Some(&target)), Some(8));
+            assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(disconnected)), None);
+            assert_eq!(dock_scope_after_poll(&mut proof, &reconnected, Some(&target)), Some(8));
+        }
+
+        // A positive read can precede the first validated receipt for the route.
+        let mut proof = DockOutputIdentity::new();
+        assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(&dsi_only)), None);
+        assert_eq!(dock_scope_after_poll(&mut proof, &original, Some(&target)), None);
+        assert_eq!(dock_scope_after_poll(&mut proof, &reconnected, Some(&target)), Some(8));
+    }
+
+    #[test]
+    fn w53_m46d_dock_temporary_unknown_does_not_retire_live_mode_generation() {
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut source = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        source.remaining_ms = 0;
+        let target = observed_dock_fixture(&source, "DISPLAY-A");
+        let mut off = target.clone();
+        off[0]["power"] = false.into();
+        let mut malformed = serde_json::json!([{"name":"DSI-1","active":true}]);
+        malformed.as_array_mut().unwrap().push(serde_json::json!({"active":false}));
+        let mut inactive_twin = target[0].clone();
+        inactive_twin["active"] = false.into();
+        let ambiguous = serde_json::json!([target[0], inactive_twin]);
+        let empty = serde_json::json!([]);
+
+        let mut proof = DockOutputIdentity::new();
+        assert_eq!(dock_scope_after_poll(&mut proof, &source, Some(&target)), Some(7));
+        for weak in [None, Some(&empty), Some(&off), Some(&malformed), Some(&ambiguous)] {
+            assert_eq!(dock_scope_after_poll(&mut proof, &source, weak), None);
+            assert_eq!(dock_scope_after_poll(&mut proof, &source, Some(&target)), Some(7));
+        }
+        let unavailable = unavailable_mode_snapshot("no guardian sample");
+        let dsi_only = serde_json::json!([{"name":"DSI-1","active":true}]);
+        assert_eq!(dock_scope_after_poll(&mut proof, &unavailable, Some(&dsi_only)), None);
+        assert_eq!(dock_scope_after_poll(&mut proof, &source, Some(&target)), None);
     }
 
     #[test]

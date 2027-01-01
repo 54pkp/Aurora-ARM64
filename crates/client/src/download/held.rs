@@ -643,6 +643,10 @@ impl Queue {
                         (Some(failure.message.clone()), PausedFailureCause::Storage)
                     } else if failure.is_resumable_hold() {
                         (Some(failure.message.clone()), PausedFailureCause::Transfer)
+                    } else if failure.kind == super::failure::FailureKind::Integrity {
+                        // The newer, typed verification failure is not a disk
+                        // error. Keep the manual hold and require normal review.
+                        (Some(failure.message.clone()), PausedFailureCause::Unknown)
                     } else if let Some(err) = previous {
                         (Some(err.to_string()), PausedFailureCause::Storage)
                     } else {
@@ -3072,6 +3076,43 @@ mod tests {
 
 
     #[test]
+    fn m46f_paused_integrity_replaces_old_storage_copy_without_granting_retry() {
+        let game = app("public", 13);
+        for recovered_before_terminal in [false, true] {
+            let mut q = live();
+            let mut req = request("public");
+            assert!(q.dispatch(&mut req, &game));
+            let key = q.worker().unwrap();
+            q.manual_control(key.0, true);
+            q.paused = Some((key.0, StorageError::Full));
+            q.disconnected(true);
+            if recovered_before_terminal { q.recovered(); }
+            let failure = super::super::Failure::from(depot::Error::Format("fixture digest mismatch".into()));
+            q.complete(key.0, Some(&req), Err(&failure));
+            if !recovered_before_terminal { q.recovered(); }
+
+            let items = VecDeque::new();
+            let mut restored = restart(&q, &items);
+            for held in [&q, &restored] {
+                assert_eq!(held.rows.len(), 1);
+                let row = &held.rows[0];
+                assert_eq!(row.request.app_id, key.0);
+                assert_eq!(frozen(&row.request), frozen(&req));
+                assert_eq!(row.request.target.as_ref().unwrap().location(),
+                    req.target.as_ref().unwrap().location());
+                assert!(row.reason.is_paused_failure());
+                assert_eq!(row.reason.paused_failure_detail(), Some("Download data could not be verified."));
+                assert!(!row.is_storage_paused_failure());
+                assert!(row.reconnect_ticket().is_none());
+                assert!(!held.has_reconnect_wake());
+            }
+            let mut pending = VecDeque::new();
+            restored.restore(&mut pending, |_| true);
+            assert!(pending.is_empty(), "A manual pause cannot resume on reconnect or restart");
+        }
+    }
+
+    #[test]
     fn m43j_exact_storage_hold_survives_late_network_terminal_and_same_app_successor() {
         let failure = super::super::Failure::from(std::io::Error::from(
             std::io::ErrorKind::ConnectionReset,
@@ -3248,5 +3289,108 @@ mod tests {
         assert!(q.clear_free_tool_license(owner, 17));
         assert_eq!(q.rows.len(), 1);
         assert_eq!(q.free_tool_hold_state(owner, epoch, &q.rows[0]), None);
+    }
+
+
+    #[test]
+    fn m44g_schedule_closed_reconnect_cannot_unpause_or_resurrect_cancelled_rows() {
+        use super::super::{LocalClockTime, ScheduleWindow, ThrottlePolicy, schedule};
+        let policy = ThrottlePolicy {
+            allowed_window: Some(ScheduleWindow::from_hours(22, 6)),
+            ..Default::default()
+        };
+        let open = || Some(LocalClockTime::new(22, 0));
+        let closed = || Some(LocalClockTime::new(6, 0));
+        assert!(schedule::allows(&policy, open));
+        assert!(!schedule::allows(&policy, closed));
+        assert!(!schedule::allows(&policy, || None));
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        for manual_before_loss in [false, true] {
+            for terminal_before_recovery in [false, true] {
+                let mut q = live();
+                let mut pending = VecDeque::new();
+                let mut background = request("public");
+                background.app_id = 42;
+                let mut background_game = app("public", 13);
+                background_game.app_id = 42;
+                assert!(q.dispatch(&mut background, &background_game));
+                let old_background = q.worker().unwrap();
+                q.complete(42, Some(&background), Err(&net));
+                let auto = q.rows[0].reconnect_ticket_for_job(old_background).unwrap();
+
+                let mut manual = request("public");
+                let game = app("public", 14);
+                assert!(q.dispatch(&mut manual, &game));
+                let old_manual = q.worker().unwrap();
+                assert!(q.sync_game_pause(old_manual.1, true, [99]));
+                if manual_before_loss { q.manual_control(17, true); }
+                q.disconnected(true);
+                if !manual_before_loss { q.manual_control(17, true); }
+                assert!(q.reconnect_generation().is_none());
+                assert!(!q.sync_game_pause(old_manual.1, false, []));
+                assert!(q.worker_manually_paused(old_manual));
+                if !terminal_before_recovery { q.recovered(); }
+                q.complete(17, Some(&manual), Err(&net));
+                if terminal_before_recovery { q.recovered(); }
+                let generation = q.reconnect_generation().unwrap();
+                assert!(q.admits_reconnect(generation, auto));
+                let paused = q.rows.iter().find(|row| row.request.app_id == 17).unwrap();
+                assert!(paused.reason.is_paused_failure());
+                assert!(paused.reconnect_ticket().is_none());
+
+                // The pre-volume schedule gate refuses this still-current
+                // background ticket; neither storage nor any other row is touched.
+                let visit = q.visit();
+                let gate_calls = std::cell::Cell::new(0);
+                for clock in [closed(), None] {
+                    assert!(!q.resolve_with_admission(auto, visit, Action::Confirm, true, &mut pending,
+                        (|_| panic!("automatic recovery must not review"), |_, _| panic!("must not check reviewed target")),
+                        || { gate_calls.set(gate_calls.get() + 1); schedule::allows(&policy, || clock) }));
+                    assert!(q.admits_reconnect(generation, auto));
+                    assert!(pending.is_empty());
+                    assert!(q.rows.iter().find(|row| row.request.app_id == 17).unwrap().reason.is_paused_failure());
+                }
+                assert_eq!(gate_calls.get(), 2);
+
+                // A user's cancellation during the closed window retires
+                // that exact background retry. Opening the window is not a
+                // grant for the cancelled row or for the independent manual hold.
+                let review = q.rows.iter().find(|row| row.request.app_id == 42).unwrap().ticket;
+                assert!(q.resolve(review, visit, Action::AskRemove, false, &mut pending));
+                let remove = q.rows.iter().find(|row| row.request.app_id == 42).unwrap().ticket;
+                assert!(q.resolve(remove, visit, Action::Remove, false, &mut pending));
+                assert!(schedule::allows(&policy, open));
+                assert!(!q.admits_reconnect(generation, auto));
+                assert!(!q.resolve_with_admission(auto, visit, Action::Confirm, true, &mut pending,
+                    (|_| panic!("retired review"), |_, _| panic!("retired target")),
+                    || panic!("retired network ticket reached schedule")));
+                assert!(q.has_skip(42) && !q.has(42));
+                assert!(q.has(17) && pending.is_empty());
+
+                // The original release remains suppressed, but a new release
+                // can own a fresh worker independent of the old manual pause.
+                let mut successor = request("public");
+                successor.app_id = 42;
+                background_game.branches[0].build_id += 1;
+                q.pin(&mut successor, Some(&background_game));
+                assert!(q.dispatch(&mut successor, &background_game));
+                let new_background = q.worker().unwrap();
+                assert_ne!(new_background, old_background);
+                assert!(!q.worker_manually_paused(new_background));
+                assert!(!q.sync_game_pause(old_background.1, false, []));
+                assert!(!q.sync_game_pause(old_manual.1, false, []));
+                q.disconnected(true);
+                q.complete(42, Some(&successor), Err(&net));
+                q.recovered();
+                let new_generation = q.reconnect_generation().unwrap();
+                let new_auto = q.rows.iter().find(|row| row.request.app_id == 42).unwrap()
+                    .reconnect_ticket_for_job(new_background).unwrap();
+                assert_ne!(generation, new_generation);
+                assert!(q.admits_reconnect(new_generation, new_auto));
+                assert!(!q.admits_reconnect(generation, new_auto));
+                assert!(!q.admits_reconnect(new_generation, auto));
+                assert!(q.rows.iter().find(|row| row.request.app_id == 17).unwrap().reason.is_paused_failure());
+            }
+        }
     }
 }

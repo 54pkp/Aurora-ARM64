@@ -224,6 +224,33 @@ fn rect(node: &Value) -> Option<Rect> {
     ))
 }
 
+
+/// A native menu lease revalidates the same logical workspace rectangle,
+/// not merely the workspace ID. Coordinates may be translated in GET_TREE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeMenuBounds(Rect);
+
+impl NativeMenuBounds {
+    pub(super) fn verify(workspace: &Value, game: &Value) -> Option<Self> {
+        fn checked_rect(node: &Value) -> Option<Rect> {
+            let r = rect(node)?;
+            let (x, y, width, height) = r;
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            x.checked_add(width)?;
+            y.checked_add(height)?;
+            Some(r)
+        }
+        // In particular, two overflowing bottom edges may not compare equal
+        // when menu_scene_on checks that a stacked tile only lost a top strip.
+        let bounds = checked_rect(workspace)?;
+        checked_rect(game)?;
+        Some(Self(bounds))
+    }
+}
+
+
 fn is_view(node: &Value) -> bool {
     node["pid"].is_u64() || node["shell"].is_string() || node["window"].is_number()
 }
@@ -1701,5 +1728,90 @@ mod tests {
             home["nodes"] = json!([tree["nodes"][1]["nodes"][0]["nodes"][1]]);
             assert!(pair.parked_game_scene(&moved).is_some(), "{layout}");
         }
+    }
+
+    // Use the actual menu lifecycle on an offline GET_TREE payload. The
+    // workspace origin is global, and the focused layer is not an IPC view.
+    fn m44r_menu_tree(bounds: Rect, game: Rect, fullscreen: bool, exclusive: bool) -> Value {
+        let (x, y, width, height) = bounds;
+        let bounds = json!({"x": x, "y": y, "width": width, "height": height});
+        let (x, y, width, height) = game;
+        let game = json!({
+            "id": GAME.id, "pid": GAME.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": "steam_app_42", "fullscreen_mode": u8::from(fullscreen),
+            "visible": true, "focused": !exclusive, "border": "none",
+            "deco_rect": {"height": 0},
+            "rect": {"x":x,"y":y,"width":width,"height":height}
+        });
+        json!({"id": 1, "type": "root", "focus": [2], "nodes": [{
+            "id": 2, "type": "output", "name": "DSI-1", "active": true,
+            "current_workspace": "1", "rect": bounds, "focus": [3], "nodes": [{
+                "id": 3, "type": "workspace", "name": "1", "output": "DSI-1",
+                "layout": "stacked", "rect": bounds, "focus": [1173],
+                "floating_nodes": [], "nodes": [{
+                    "id": 1173, "type": "con", "layout": "stacked",
+                    "focus": [GAME.id], "floating_nodes": [], "nodes": [game]
+                }]
+            }]
+        }]})
+    }
+
+    fn m44r_menu_scene(
+        tree: &Value,
+        known: Option<&super::super::MenuFullscreen>,
+        phase: super::super::MenuPhase,
+    ) -> Option<super::super::MenuFullscreen> {
+        let ws = super::super::super::ipc::active_workspace_one(tree)?;
+        super::super::menu_scene_on(tree, ws, LAUNCHER.pid, known, phase, process)
+    }
+
+    #[test]
+    fn m44r_native_stacked_menu_keeps_original_logical_bounds() {
+
+        for (full, stacked) in [
+            ((420, -96, 1920, 1080), (420, -72, 1920, 1056)),
+            ((-1920, 160, 1920, 1080), (-1920, 208, 1920, 1032)),
+        ] {
+            let before = m44r_menu_tree(full, full, true, false);
+            let original = m44r_menu_scene(&before, None, super::super::MenuPhase::Before)
+                .expect("full native game on a nonzero workspace");
+            let covered = m44r_menu_tree(full, stacked, false, true);
+            let returned = m44r_menu_tree(full, stacked, false, false);
+            assert!(m44r_menu_scene(&covered, Some(&original), super::super::MenuPhase::Exclusive).is_some());
+            assert!(m44r_menu_scene(&returned, Some(&original), super::super::MenuPhase::Returned).is_some());
+            assert!(m44r_menu_scene(&covered, Some(&original), super::super::MenuPhase::Returned).is_none());
+
+            let (x, y, _, height) = full;
+            let half = (x, y, 960, height);
+            let half_game = m44r_menu_tree(full, half, false, false);
+            assert!(m44r_menu_scene(&half_game, Some(&original), super::super::MenuPhase::Returned).is_none());
+            let resized = m44r_menu_tree(half, half, false, false);
+            assert!(m44r_menu_scene(&resized, Some(&original), super::super::MenuPhase::Returned).is_none(),
+                "same workspace ID on newly 960-wide output must not reuse the old menu witness");
+            let shifted = (x + 1, y, 1920, height);
+            let moved = m44r_menu_tree(shifted, shifted, false, true);
+            assert!(m44r_menu_scene(&moved, Some(&original), super::super::MenuPhase::Exclusive).is_none(),
+                "same workspace ID after output relocation is not the old scene");
+            let reopened = m44r_menu_tree(shifted, shifted, true, false);
+            let fresh = m44r_menu_scene(&reopened, None, super::super::MenuPhase::Before)
+                .expect("fresh menu may bind the new geometry");
+            assert!(m44r_menu_scene(&moved, Some(&fresh), super::super::MenuPhase::Exclusive).is_some());
+
+            // An actual floating toplevel is not a keyboard layer. Its rectangle
+            // cannot substitute for the tiles even if its PID belongs to the game.
+            let mut floating_dialog = returned.clone();
+            floating_dialog["nodes"][0]["nodes"][0]["floating_nodes"] =
+                json!([floating(DIALOG.id, DIALOG.pid, false)]);
+            assert!(m44r_menu_scene(&floating_dialog, Some(&original), super::super::MenuPhase::Returned).is_none());
+        }
+    }
+
+    #[test]
+    fn m44r_native_stacked_menu_rejects_unrepresentable_bottom_edges() {
+        let workspace = (12, i64::MAX - 20, 1920, 1080);
+        let game = (12, i64::MAX - 10, 1920, 1070);
+        let returned = m44r_menu_tree(workspace, game, false, false);
+        assert!(m44r_menu_scene(&returned, None, super::super::MenuPhase::Returned).is_none(),
+            "two overflowing edges do not prove a matching workspace bottom");
     }
 }

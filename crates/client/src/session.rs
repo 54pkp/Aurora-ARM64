@@ -398,8 +398,8 @@ impl PersonaLogoffBatch {
     }
 }
 
-/// An explicit game observation for the Library's Steam AppID domain. The
-/// legacy Persona path is unchanged (it can also name non-Steam games).
+/// Current Steam AppID evidence shared by Library presence and friend joins.
+/// A Persona can separately name a game without offering a Steam join.
 fn library_friend_game_delta(app: Option<AppId>, game: Option<u64>) -> crate::state::LibraryFriendGameDelta {
     use crate::state::LibraryFriendGameDelta as G;
     if let Some(game) = game {
@@ -1735,6 +1735,7 @@ impl crate::Client {
 mod inventory_scope;
 mod review_scope;
 mod friend_join;
+pub use friend_join::friend_join_args;
 pub(crate) mod friend_request;
 // No roster factory or publication path is added to production builds.
 #[cfg(any(test, all(debug_assertions, feature = "desktop-chat-roster-test")))]
@@ -3324,7 +3325,8 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         Command::LoadProfile { steam_id } | Command::LoadProfilePage { steam_id, .. }
         | Command::LoadAliases { steam_id } | Command::LoadComments { steam_id, .. }
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
-        | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
+        | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. }
+        | Command::Hub(crate::hub::Request::Achievements { steam_id, .. }) =>
             Some(CommunityTarget::Profile(*steam_id)),
         Command::LoadGroupHistory { group_id, chat_id, .. } =>
             Some(CommunityTarget::Room(*group_id, *chat_id)),
@@ -4117,6 +4119,56 @@ mod login_wait_tests {
     }
 
     #[test]
+    fn w53_friend_comparison_real_queue_rejects_old_same_locale_completions() {
+        let (tx, mut cmds) = commands();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let enqueue: Sink = Arc::new(move |event| out_tx.send(event).unwrap());
+        let login = login_events::LoginEvents::new(&enqueue);
+        let mut reads = achievement_reads::Reads::default();
+        let mut state = crate::State::default();
+        let mut workers = Vec::new();
+
+        // Use the real queued command, admission stamp and receive order.
+        // Only the remote worker completion is injected; no real CM is used.
+        let floor = community_order();
+        let mut last_admission = floor;
+        for language in ["english", "schinese", "english"] {
+            let request = Command::Hub(crate::hub::Request::Achievements {
+                steam_id: 42, app_id: 7, language: language.into(),
+            });
+            assert!(tx.send(Queued::new(request, &cmds.cloud)).is_ok());
+        }
+        for expected in ["english", "schinese", "english"] {
+            let Poll::Ready(Some(Queued {
+                command: Command::Hub(crate::hub::Request::Achievements { steam_id, app_id, language }),
+                community_order: Some(order),
+                ..
+            })) = std::pin::pin!(cmds.recv()).poll(&mut cx) else { panic!("missing stamped comparison command") };
+            assert_eq!((steam_id, app_id, language.as_str()), (42, 7, expected));
+            assert!(current_community_request(order, last_admission, true, Some(CommunityTarget::Profile(steam_id))));
+            last_admission = order;
+            workers.push((reads.begin_friend(steam_id, app_id, &language, &login.events), language));
+        }
+        assert!(!current_community_request(last_admission, community_order(), true, Some(CommunityTarget::Profile(42))));
+        assert!(!current_community_request(last_admission, floor, false, Some(CommunityTarget::Profile(42))));
+        let result = |language, marker: &str| Event::Hub(crate::hub::Response::Achievements {
+            steam_id: 42, app_id: 7, language,
+            result: Ok(vec![model::Achievement { name: marker.into(), ..Default::default() }]),
+        });
+        let (current, language) = workers.pop().unwrap();
+        current(result(language, "confirmed final English"));
+        for (stale, language) in workers {
+            stale(result(language, "stale queued result"));
+        }
+        state.apply(&out_rx.try_recv().unwrap());
+        assert!(out_rx.try_recv().is_err());
+        let accepted = state.hub.achievements.get(&(42, 7)).unwrap();
+        assert_eq!(accepted.read("english", true).unwrap().unwrap()[0].name, "confirmed final English");
+        assert!(accepted.read("schinese", true).is_none());
+    }
+
+    #[test]
     fn set_remember_login_updates_preference_during_login_wait_without_cancelling() {
         let (tx, mut cmds) = commands();
         assert!(cmds.remember_login);
@@ -4357,7 +4409,7 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Scoped(odin_observer::RunUpdate),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    OfficialExited(Option<(u32, u64)>),
+    OfficialExited(Option<(u32, u64)>, Option<odin_observer::HandoffObservation>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CleanExit,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4381,7 +4433,7 @@ enum WorkerLaunchUpdate {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     Started,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    OfficialExited(Option<(u32, u64)>),
+    OfficialExited(Option<(u32, u64)>, Option<odin_observer::HandoffObservation>),
     Exited(Option<std::path::PathBuf>),
 }
 
@@ -4398,7 +4450,7 @@ impl WorkerLaunchReceipt {
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             WorkerLaunchUpdate::Started => LaunchUpdate::TransferGameStarted,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            WorkerLaunchUpdate::OfficialExited(owner) => LaunchUpdate::OfficialExited(owner),
+            WorkerLaunchUpdate::OfficialExited(owner, result) => LaunchUpdate::OfficialExited(owner, result),
             WorkerLaunchUpdate::Exited(dir) => LaunchUpdate::Exited(dir),
         })
     }
@@ -4422,7 +4474,7 @@ fn w52_m26s_legacy_worker_receipt_cannot_retire_same_app_relaunch() {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let normal = WorkerLaunchReceipt {app, run: Arc::downgrade(&old),
-            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)))};
+            update: WorkerLaunchUpdate::OfficialExited(Some((77, 123)), None)};
         assert!(normal.take_for(app, Some(&new)).is_none());
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -5363,6 +5415,14 @@ fn reserve_move_holder(
     Some(ticket)
 }
 
+// Process-local readout order only. Workers retain all original locks and validation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn next_archive_serial() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)).map_or(0, |n| n + 1)
+}
+
 fn handle_storage_command(
     cmd: Command,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5547,6 +5607,14 @@ fn handle_storage_command(
             let progress = std::sync::Arc::new(local::manage::Progress::default());
             progress.total_bytes.store(game.size_on_disk.max(1), std::sync::atomic::Ordering::Relaxed);
             jobs.lock().unwrap().backing_up.insert(app_id, progress.clone());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let archive = std::sync::Arc::new(crate::ArchiveTicket::backup(
+                next_archive_serial(), owner.unwrap_or(0), login_epoch, &game, selection.0.clone()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            sink(Event::ArchiveReadback(archive.clone(), crate::ArchiveUpdate::Accepted(game.size_on_disk.max(1))));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let tick_archive = archive.clone();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             sink(Event::BackupProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
@@ -5559,6 +5627,9 @@ fn handle_storage_command(
                 let _order = tick_gate.lock().unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                s_tick(Event::ArchiveReadback(tick_archive.clone(), crate::ArchiveUpdate::Bytes(done_bytes, total_bytes)));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 s_tick(Event::BackupProgress { app_id, done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
@@ -5576,6 +5647,8 @@ fn handle_storage_command(
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 jobs2.lock().unwrap().backing_up.remove(&app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink2(Event::ArchiveReadback(archive, crate::ArchiveUpdate::Finished));
                 sink2(Event::BackupFinished { app_id, result });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 jobs2.lock().unwrap().backing_up.remove(&app_id);
@@ -5625,9 +5698,20 @@ fn handle_storage_command(
             progress.total_bytes.store(info.total_bytes.max(1), std::sync::atomic::Ordering::Relaxed);
             jobs.lock().unwrap().restoring = Some((app_id, progress.clone()));
             let name = info.name.clone();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let archive = std::sync::Arc::new(crate::ArchiveTicket::restore(
+                next_archive_serial(), owner.unwrap_or(0), login_epoch, app_id, name.clone(),
+                dest_library.clone(), &info.install_dir, target.clone()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            sink(Event::ArchiveReadback(archive.clone(), crate::ArchiveUpdate::Accepted(info.total_bytes.max(1))));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let tick_archive = archive.clone();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             sink(Event::RestoreProgress { app_id, name: name.clone(), done_bytes: 0, total_bytes: info.total_bytes.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (p_tick, d_tick, s_tick, n_tick) = (progress.clone(), done.clone(), sink.clone(), name);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let n_tick = name;
+            let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5637,6 +5721,9 @@ fn handle_storage_command(
                 let _order = tick_gate.lock().unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                s_tick(Event::ArchiveReadback(tick_archive.clone(), crate::ArchiveUpdate::Bytes(done_bytes, total_bytes)));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 s_tick(Event::RestoreProgress { app_id, name: n_tick.clone(), done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
@@ -5654,6 +5741,8 @@ fn handle_storage_command(
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { jobs2.lock().unwrap().restoring = None; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink2(Event::ArchiveReadback(archive, crate::ArchiveUpdate::Finished));
                 sink2(Event::RestoreFinished { result });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { jobs2.lock().unwrap().restoring = None; }
@@ -5686,7 +5775,8 @@ fn forget_account_storage(account: &str) {
     }
 }
 
-pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox, voice_rooms: crate::VoiceRooms) {
+pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox,
+    voice_rooms: crate::VoiceRooms, initial_persona: PersonaState) {
     let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, voice_rooms, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
@@ -5812,7 +5902,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         sink(Event::ConnectingScoped { attempt: login_attempt });
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
-        let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
+        let outcome = session(login, &mut cmds, &sink, &mut next, &storage, initial_persona).await;
         cmds.deferred.clear();
         cmds.remember_login = true;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6841,13 +6931,14 @@ async fn reconnect(account: store::SavedAccount, preserve_offline: bool) -> Resu
     Ok((conn, events, info))
 }
 
-async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>, storage: &SharedStorageJobs) -> Result<String, Error> {
+async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<Command>,
+    storage: &SharedStorageJobs, initial_persona: PersonaState) -> Result<String, Error> {
     if let Login::Offline(account) = &login {
         cmds.login_wait(next, std::future::ready(())).await?;
         if offline::load_account_for(account.steam_id, &account.account_name).is_none() {
             return Err(Error::Other("This account hasn't signed in online on this PC yet, so it can't start in offline mode.".into()));
         }
-        return online(None, cmds, sink, account, storage, next).await;
+        return online(None, cmds, sink, account, storage, next, initial_persona).await;
     }
     let auto_connect = matches!(login, Login::Saved { auto_connect: true, .. });
     let (conn, mut events) = if auto_connect {
@@ -6907,7 +6998,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         store::remove(&account.account_name);
         let _ = offline::purge_account(account.steam_id);
     }
-    online(Some((conn, events, info)), cmds, sink, &account, storage, next).await
+    online(Some((conn, events, info)), cmds, sink, &account, storage, next, initial_persona).await
 }
 
 async fn guard_flow(
@@ -9291,6 +9382,7 @@ struct Online {
     inbox: Inbox,
     cart: cart_scope::Scope,
     inventory_writes: inventory_scope::Scope,
+    inventory_reads: inventory_scope::Reads,
     review_scope: review_scope::Scope,
     wishlist: wishlist_sync::Worker,
     /// Pipe that games with our steamclient DLL talk to.
@@ -11961,6 +12053,7 @@ async fn online(
     account: &store::SavedAccount,
     storage: &SharedStorageJobs,
     next_login: &mut Option<Command>,
+    initial_persona: PersonaState,
 ) -> Result<String, Error> {
     // Workers outlive their spawning future. Revoke this generation on every
     // exit, before run() announces the end of the login. Reconnects stay here.
@@ -12149,6 +12242,7 @@ async fn online(
         inbox: Inbox::default(),
         cart: Default::default(),
         inventory_writes: Default::default(),
+        inventory_reads: Default::default(),
         review_scope: Default::default(),
         wishlist: Default::default(),
         ipc: ipc_server,
@@ -12179,7 +12273,9 @@ async fn online(
         generation: 0,
         last_rx: std::time::Instant::now(),
         probing: false,
-        persona_state: PersonaState::Online,
+        // Seed once per account session. connected() publishes this current state on every
+        // connection; a reconnect must not re-evaluate the startup preference.
+        persona_state: initial_persona,
         unconnected_play: HashMap::new(),
         auto_paused: false,
         auto_downloads: !cfg!(all(target_os = "linux", target_arch = "aarch64")) || cmds.auto_downloads,
@@ -12317,6 +12413,7 @@ async fn online(
     macro_rules! lost {
         ($why:expr) => {{
             tracing::warn!("lost the connection to Steam: {}", $why);
+            achievement_reads.retire_transport();
             status_posts.retire();
             group_requests.retire();
             chat_window.disconnect(chat_sink);
@@ -13119,6 +13216,7 @@ async fn online(
                     retry_at = None;
                     clock_step_pending = false;
                     reconnect_backoff.on_offline();
+                    achievement_reads.retire_transport();
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                         chat_window.disconnect(chat_sink);
@@ -13737,7 +13835,7 @@ async fn online(
                     }
                     sink(Event::StoreError("Steam exit not confirmed. Check Steam and exit manually.".into()));
                 }
-                Some(Command::ResolveSteamHandoff { app_id, request_id, allow }) => {
+                Some(Command::ResolveSteamHandoff { app_id, request_id, allow, feedback }) => {
                     let (status, request) = st.handoffs.answer_with_status(app_id, request_id, allow);
                     if status == HandoffAnswerStatus::DuplicateOrExpired {
                         tracing::info!(
@@ -13759,7 +13857,9 @@ async fn online(
                         continue;
                     }
                     st.cloud_turn += 1;
-                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference))).await;
+                    // Only an exact accepted positive answer can supply the feedback address.
+                    let feedback = feedback.filter(|reply| reply.matches_answer(st.me, st.launch_epoch, app_id, request.id));
+                    let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference, feedback))).await;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                 }
@@ -15536,7 +15636,7 @@ async fn online(
                                 st.limit_kbps = limit_kbps;
                                 st.concurrency = concurrency.clamp(1, 64);
                                 if let Some((_, p)) = &st.active {
-                                    p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                                    crate::download::refresh_worker_cap(p);
                                 }
                                 Ok(crate::DownloadSettings::Limits { limit_kbps, concurrency: st.concurrency })
                             }
@@ -15555,7 +15655,7 @@ async fn online(
                     // stale UI cap over a newer atomically published settings snapshot.
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
-                        p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                        crate::download::refresh_worker_cap(p);
                     }
                 }
                 Some(Command::WorkshopVote(request)) => {
@@ -15773,6 +15873,16 @@ async fn online(
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
+                Some(Command::Hub(crate::hub::Request::Achievements { steam_id, app_id, language })) => {
+                    if app_id != 0 && community_stamp.is_some_and(|order|
+                        current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Profile(steam_id))))
+                    {
+                        let reply = achievement_reads.begin_friend(steam_id, app_id, &language, sink);
+                        tokio::spawn(crate::hub::load_comparison_achievements(
+                            st.conn.clone(), steam_id, app_id, language, reply,
+                        ));
+                    }
+                }
                 Some(Command::Hub(req)) => {
                     // Only the new exact Workshop item ticket has an
                     // authenticated transport contract. Old Item/read APIs
@@ -16419,16 +16529,19 @@ async fn online(
                             st.odin_shader_jobs.remove(&id);
                             let live = preparations.files_done(id, turn);
                             if !current || !live { continue; }
+                            let copy_ok = worker._files.matches(&worker.dir)
+                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
                             let stage = match outcome {
                                 Ok(CompileEnd::Compiled) => Stage::ShaderCompiled,
                                 Ok(CompileEnd::NotStarted) => Stage::ShaderNotStarted,
                                 Ok(CompileEnd::Cancelled) => Stage::ShaderSkipped,
-                                Ok(CompileEnd::OptionalUnavailable | CompileEnd::Degraded) | Err(_) => Stage::ShaderDegraded,
+                                Ok(CompileEnd::StorageFull) if copy_ok => Stage::ShaderStorageFull,
+                                Ok(CompileEnd::InputsChanged) if copy_ok => Stage::ShaderInputsChanged,
+                                Ok(CompileEnd::OptionalUnavailable | CompileEnd::Degraded
+                                    | CompileEnd::StorageFull | CompileEnd::InputsChanged) | Err(_) => Stage::ShaderDegraded,
                                 Ok(CompileEnd::ReapFailed(_)) => unreachable!("handled without release"),
                             };
                             preparation_receipt(sink, &worker.ticket, &worker.dir, sequence, stage, false);
-                            let copy_ok = worker._files.matches(&worker.dir)
-                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
                             if !copy_ok {
                                 preparations.finish(id);
                                 st.launch_failed(id, crate::LaunchPhase::Spawn,
@@ -16615,6 +16728,8 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut review = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut handoff_result = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut observed_preparation_exit = None;
@@ -16780,8 +16895,9 @@ async fn online(
                     LaunchUpdate::Failed(_) if !st.pending_play.contains(&app_id) => continue,
                     LaunchUpdate::Failed(reason) => (None, Some(reason)),
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    LaunchUpdate::OfficialExited(owner) => {
+                    LaunchUpdate::OfficialExited(owner, result) => {
                         if !st.official.contains_key(&app_id) { continue; }
+                        handoff_result = result;
                         review = owner;
                         (None, None)
                     }
@@ -16850,6 +16966,10 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if st.playing == Some(app_id) {
                     st.native_hdr = None;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(result) = handoff_result {
+                    result.finish(st.me, st.launch_epoch, app_id, requested_exit);
                 }
                 let upload_allowed = st.auto_cloud.finished(app_id);
                 let cloud_run = st.cloud_runs.remove(&app_id);
@@ -17616,10 +17736,10 @@ impl Online {
                 let mut library_presence = Vec::new();
                 for f in msg.friends {
                     let id = f.friendid();
+                    let game = library_friend_game_delta(f.game_played_app_id, f.gameid);
                     if library_scope.is_some() && id != 0 && id != self.me && is_individual(id) {
                         let status = f.persona_state.map(|raw|
                             (raw <= 7).then(|| PersonaState::from_u32(raw)));
-                        let game = library_friend_game_delta(f.game_played_app_id, f.gameid);
                         if status.is_some() || game != crate::state::LibraryFriendGameDelta::Unchanged {
                             library_presence.push(crate::state::LibraryFriendPresenceDelta { peer: id, status, game });
                         }
@@ -17638,27 +17758,22 @@ impl Online {
                     if let Some(s) = f.persona_state {
                         entry.state = PersonaState::from_u32(s);
                     }
-                    // A friend can switch games using only the 64-bit field.
-                    // Never pair the previous app with the new lobby or vice versa.
-                    let old_app = entry.game_app_id;
+                    let game = match game {
+                        crate::state::LibraryFriendGameDelta::Unchanged => None,
+                        crate::state::LibraryFriendGameDelta::Known(game) => Some(game),
+                        crate::state::LibraryFriendGameDelta::Unknown => Some(None),
+                    };
+                    let app_changed = friend_join::apply_join_presence(entry, game, friend_join::JoinPresenceTargets {
+                        lobby: f.game_lobby_id,
+                        server: (f.game_server_ip.is_some() || f.game_server_port.is_some()).then(|| {
+                            match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
+                                (ip, port) if ip != 0 && port != 0 => Some(format!("{}:{port}", std::net::Ipv4Addr::from(ip))),
+                                _ => None,
+                            }
+                        }),
+                        connect: f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_owned()),
+                    });
                     let game64 = cfg!(all(target_os = "linux", target_arch = "aarch64")) && f.gameid.is_some();
-                    if game64 {
-                        entry.game_app_id = None;
-                    }
-                    if let Some(g) = f.game_played_app_id {
-                        entry.game_app_id = (g != 0).then_some(g);
-                    }
-                    // Some games only fill the 64-bit game id (app id in the low 24 bits).
-                    if entry.game_app_id.is_none() {
-                        if let Some(gid) = f.gameid.filter(|g| *g != 0) {
-                            let app = (gid & 0xFF_FFFF) as AppId;
-                            entry.game_app_id = (app != 0 && (gid >> 56) == 0).then_some(app);
-                        }
-                    }
-                    let app_changed = cfg!(all(target_os = "linux", target_arch = "aarch64")) && old_app != entry.game_app_id;
-                    if app_changed {
-                        entry.game_name = None;
-                    }
                     if f.persona_state.is_some() || f.game_played_app_id.is_some() || app_changed
                         || (game64 && (f.game_lobby_id.is_some() || f.game_server_ip.is_some() || !f.rich_presence.is_empty()))
                     {
@@ -17686,13 +17801,6 @@ impl Online {
                         } else {
                             entry.rich_status = status.filter(|s| !s.is_empty());
                         }
-                        // How to join them: server, lobby, or the game's own "connect" line.
-                        entry.connect = f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_string()).filter(|c| !c.is_empty());
-                        entry.server = match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
-                            (ip, port) if ip != 0 && port != 0 => Some(format!("{}:{port}", std::net::Ipv4Addr::from(ip))),
-                            _ => None,
-                        };
-                        entry.lobby = f.game_lobby_id.filter(|l| *l != 0);
                         entry.broadcasting = f.broadcast_id.is_some_and(|b| b != 0);
                     }
                     if let Some(nick) = self.nicknames.get(&id) {
@@ -18222,7 +18330,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if (!self.auto_paused && self.held.manually_paused(id)) || self.held.paused.is_some_and(|(held, _)| held == id) {
             self.throttle.owns_pause = false;
-            p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+            crate::download::refresh_worker_cap(&p);
             let cleared = self.held.worker().filter(|(worker, _)| *worker == id)
                 .is_some_and(|(_, job)| self.held.sync_game_pause(job, false, std::iter::empty()));
             if cleared { self.save_downloads(sink); }
@@ -19001,7 +19109,7 @@ impl Online {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
-        progress.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+        crate::download::refresh_worker_cap(&progress);
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.throttle = Default::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -19673,6 +19781,11 @@ impl Online {
     }
 
     fn load_inventory(&mut self, steam_id: SteamId, app_id: AppId, context_id: u64, language: String, sink: &Sink) {
+        if self.link != Link::Online || self.me == 0 || steam_id == 0 || app_id == 0 || context_id == 0 {
+            return;
+        }
+        let Some(read) = self.inventory_reads.begin(inventory_scope::ReadKey::Items(steam_id, app_id, context_id),
+            || sink(Event::InventoryReadStarted { steam_id, app_id, context_id })) else { return };
         let (conn, sink) = (self.conn.clone(), sink.clone());
         let evidence = (steam_id == self.me && self.link == Link::Online).then(|| {
             let cell = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -19729,7 +19842,7 @@ impl Online {
                 let _ = cell.set(inv.items.iter().filter(|i| i.marketable && !i.market_hash_name.is_empty())
                     .map(|i| (i.asset_id, (i.market_hash_name.clone(), i.market_fee, i.amount))).collect());
             }
-            sink(Event::Inventory(inv));
+            read.publish(|| sink(Event::Inventory(inv)));
         });
     }
 
@@ -19770,6 +19883,9 @@ impl Online {
     }
 
     fn load_inventory_apps(&self, steam_id: SteamId, sink: &Sink) {
+        if self.link != Link::Online || self.me == 0 || steam_id == 0 { return; }
+        let Some(read) = self.inventory_reads.begin(inventory_scope::ReadKey::Directory(steam_id),
+            || sink(Event::InventoryAppsReadStarted { steam_id })) else { return };
         let fees = self.quote_events.as_ref().map(|q| (self.wallet_currency, q.events.clone()));
         self.with_web(sink, move |web, sink| async move {
             let (result, rules) = crate::market::inventory_apps_with_wallet(web.as_deref().ok(), steam_id).await;
@@ -19781,7 +19897,7 @@ impl Online {
             if let Err(e) = &result {
                 tracing::info!("inventory list for {steam_id}: {e}");
             }
-            sink(Event::InventoryApps { steam_id, result });
+            read.publish(|| sink(Event::InventoryApps { steam_id, result }));
         });
     }
 
@@ -20253,7 +20369,7 @@ impl Online {
         args: &crate::LaunchArgs,
         sink: &Sink,
         exit_tx: &LaunchTx,
-        accepted_route: Option<(&str, bool)>,
+        accepted_route: Option<(&str, bool, Option<crate::SteamHandoffReply>)>,
     ) -> Result<(), Error> {
         let scope = self.launch_scope(app_id, crate::LaunchPhase::Spawn);
         let downstream = sink.clone();
@@ -20321,7 +20437,7 @@ impl Online {
         if let crate::LaunchMode::OfficialSteam { anti_cheat } = &mode {
             let preference = launch::prefer_official();
             if cfg!(all(target_os = "linux", target_arch = "aarch64"))
-                && accepted_route != Some((anti_cheat.as_str(), preference))
+                && accepted_route.as_ref().map(|(reason, by_pref, _)| (*reason, *by_pref)) != Some((anti_cheat.as_str(), preference))
             {
                 if let Some(event) = self.handoffs.request(app_id, dir, args, anti_cheat, preference) {
                     sink(event);
@@ -20430,6 +20546,8 @@ impl Online {
                 let run = std::sync::Arc::downgrade(&stop_flag);
                 self.stop_flags.insert(app_id, stop_flag);
                 self.official.insert(app_id, dir.to_path_buf());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let feedback = accepted_route.and_then(|(_, _, feedback)| feedback);
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
                 tokio::task::spawn_blocking(move || {
                     let started = || {
@@ -20438,12 +20556,23 @@ impl Online {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         sink(Event::GameStarted { app_id });
                     };
-                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
-                        || launch::run_through_steam(app_id, &args, me, offline, started))
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let mut observation = None;
+                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink, || {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            let (result, finished) = odin_observer::HandoffObservation::run(feedback, started,
+                                |notify| launch::run_through_steam(app_id, &args, me, offline, notify));
+                            observation = finished;
+                            result
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        { launch::run_through_steam(app_id, &args, me, offline, started) }
+                    })
                     {
                         Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy { scope, run },
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten())),
+                        Ok(result) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::OfficialExited(result.flatten(), observation)),
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         Ok(_) => WorkerLaunchReceipt::new(app_id, run, WorkerLaunchUpdate::Exited(None)),
                     };
@@ -21290,6 +21419,16 @@ impl Online {
                 };
                 let _ = reply.send(response);
             }
+            Request::CursorExchange(q) => {
+                // A cursor request is neither focus proof nor permission to use a
+                // different controller. Keep the original launch, PID, document,
+                // endpoint and fresh compositor-sample checks on every request.
+                let policy = (!qa_active && !private && q.valid()).then(|| {
+                    let (instance, cache) = self.action_ipc_layout(app_id, &token, pid)?;
+                    cache.cursor_set_exchange(me, self.launch_epoch, app_id, &token, instance, pid, &q)
+                }).flatten();
+                let _ = reply.send(policy.map(Reply::CursorPolicy).unwrap_or(Reply::Ok));
+            }
             Request::InputActionObserved(observation) => {
                 let accepted = self.action_ipc_layout(app_id, &token, pid).is_some_and(|(instance, cache)| {
                     cache.record_action_observation(me, self.launch_epoch, app_id, &token, instance, pid, &observation)
@@ -21744,6 +21883,8 @@ mod w114_private_qa_session_tests {
             Request::LbUpload{lb:1,method:1,score:2,details:vec![]},
             Request::UgcDownload{id:3}, Request::UgcDeleteItem{id:3},
             Request::ItemDefs, Request::InputConfig, Request::InputLayout{known_revision:None},
+            Request::CursorExchange(crate::ipc::protocol::CursorSetExchange { instance: 1, revision: 1,
+                digest: "a".repeat(64), device: 1, slot: 0, connection: 1, delivered: None }),
             Request::InputLayoutApplied{revision:1}, Request::GameInvite{friend:42,connect:String::new()},
             Request::FavoriteServerAdd(FavoriteServer{app_id:id,..Default::default()}),
             Request::FavoriteServerRemove{app_id:id,ip:1,conn_port:2,query_port:2,flags:1},
@@ -21787,7 +21928,7 @@ fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) ->
         | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
         | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
         | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
-        | InputActionContext { .. } | InputActionObserved(_) | NativeRightOpen { .. }
+        | InputActionContext { .. } | InputActionObserved(_) | CursorExchange(_) | NativeRightOpen { .. }
         | GameInvite { .. } | Rendezvous { .. } => Err(DENIED),
     }
 }
@@ -21898,6 +22039,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.inventory_reads.retire();
                 self.recent_players_reads.retire();
                 self.workshop_subscribed_reads.retire();
                 self.workshop_browse_reads.retire();
@@ -22248,7 +22390,7 @@ impl Online {
 
     /// Offline play time and waiting cloud uploads, for the UI.
     fn send_offline_lists(&self, sink: &Sink) {
-        sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(self.me))));
+        sink(offline_play_history_event(self.me, &offline::play_sessions(self.me)));
         self.send_pending_saves(sink);
     }
 
@@ -22939,7 +23081,7 @@ impl Online {
                         }
                         Err(e) => tracing::warn!("offline play time not sent: {e}"),
                     }
-                    sink(Event::OfflinePlaytime(offline::playtime_totals(&offline::play_sessions(me))));
+                    sink(offline_play_history_event(me, &offline::play_sessions(me)));
                 }
             }
             if offline::SEND_TO_STEAM {
@@ -23049,7 +23191,7 @@ fn w52_m26s_requested_terminal_is_adjacent_not_abnormal() {
     events.clear();
     publish_offline_stop(41, &[], 7, true, |event| events.push(event));
     assert!(matches!(events.as_slice(), [
-        Event::OfflinePlaytime(_),
+        Event::OfflinePlayHistory { owner: 7, .. },
         Event::RequestedGameExit { owner: 7, app_id: 41 },
         Event::GameStopped { app_id: 41 },
     ]));
@@ -23087,10 +23229,14 @@ fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
     }
 }
 
+fn offline_play_history_event(owner: SteamId, sessions: &[offline::PlaySession]) -> Event {
+    Event::OfflinePlayHistory { owner, rows: offline::persisted_play_history(sessions, Some(unix_now())) }
+}
+
 /// Deliver a matched local-stop pair in order; no intervening cloud I/O and no
 /// derived totals from a different owner's account or an unpersisted duration.
 fn publish_offline_stop(app_id: AppId, sessions: &[offline::PlaySession], owner: SteamId, requested: bool, mut emit: impl FnMut(Event)) {
-    emit(Event::OfflinePlaytime(offline::playtime_totals(sessions)));
+    emit(offline_play_history_event(owner, sessions));
     emit_requested_game_exit(app_id, owner, requested, &mut emit);
     emit(Event::GameStopped { app_id });
 }
@@ -23101,7 +23247,7 @@ fn local_stop_notifies_current_totals_once_before_stopped() {
     let mut events = Vec::new();
     publish_offline_stop(41, &[session.clone(), session], 7, false, |event| events.push(event));
     let mut received = events.into_iter();
-    assert!(matches!(received.next(), Some(Event::OfflinePlaytime(rows)) if rows == [(41, 65, 65)]));
+    assert!(matches!(received.next(), Some(Event::OfflinePlayHistory { owner: 7, rows }) if rows == [(41, 65, 65, Some(100))]));
     assert!(matches!(received.next(), Some(Event::GameStopped { app_id: 41 })));
     assert!(received.next().is_none());
 }

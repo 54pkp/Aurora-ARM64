@@ -558,6 +558,9 @@ struct NativeCommunityRead<C = CommunityCursor> {
     scope: NativeCommunityScope,
     visit: std::sync::Weak<()>,
     query: Option<client::CommunityQuery>,
+    // This read belongs to one query and chooser visit. Once two pages disagree,
+    // neither projection can vouch for preview/Back until a new head succeeds.
+    retired_ids: std::collections::BTreeSet<u64>,
     rows: std::sync::Arc<Vec<CommunityLayout>>,
     cursor: Option<C>,
     request: Option<(LayoutRequest, bool)>,
@@ -568,7 +571,7 @@ struct NativeCommunityRead<C = CommunityCursor> {
 impl<C: Clone> NativeCommunityRead<C> {
     fn new(scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> Self {
         Self { scope, visit: std::sync::Arc::downgrade(visit), query: None, rows: Default::default(),
-            cursor: None, request: None, status: NativeCommunityStatus::Idle,
+            retired_ids: Default::default(), cursor: None, request: None, status: NativeCommunityStatus::Idle,
             retry_first: true, started: None }
     }
     fn matches(&self, scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> bool {
@@ -605,15 +608,35 @@ impl<C: Clone> NativeCommunityRead<C> {
             Ok((items, next)) => {
                 // The server cursor owns the paging mode; do not construct
                 // or guess a next page and do not call an empty filter a full catalog.
-                let mut rows = if first { Vec::new() } else { (*self.rows).clone() };
+                let mut rows = if first {
+                    self.retired_ids.clear();
+                    Vec::new()
+                } else {
+                    // The client has already normalized each individual page. Compare
+                    // against the established prefix, not items on the incoming page.
+                    for new in items {
+                        if let Some(old) = self.rows.iter().find(|old| old.id == new.id)
+                            && (old.author != new.author || old.content_handle != new.content_handle
+                                || old.updated_at != new.updated_at || old.controller_type != new.controller_type
+                                || old.title != new.title || old.description != new.description) {
+                            self.retired_ids.insert(new.id);
+                        }
+                    }
+                    self.rows.iter().filter(|row| !self.retired_ids.contains(&row.id)).cloned().collect()
+                };
                 for item in items {
-                    if item.id != 0 && !rows.iter().any(|old| old.id == item.id) {
+                    // Votes and usage counters can change without changing the preview.
+                    // Keep the original projection and order for a compatible repeat.
+                    if item.id != 0 && !self.retired_ids.contains(&item.id)
+                        && !rows.iter().any(|old| old.id == item.id) {
                         rows.push(item.clone());
                     }
                 }
                 // Cap unique rows, retaining a truthful prefix and preventing
                 // an endless retry of the same overflow page.
-                let partial = rows.len() > 2048 || (rows.len() == 2048 && next.is_some());
+                // A stream of conflicts must not keep an unbounded set of retired IDs.
+                let partial = rows.len() > 2048
+                    || (next.is_some() && (rows.len() == 2048 || self.retired_ids.len() >= 2048));
                 rows.truncate(2048);
                 self.rows = std::sync::Arc::new(rows);
                 self.cursor = if partial { None } else { next };
@@ -744,6 +767,77 @@ fn w52_native_community_browse_cursor_dedup_retry_and_timeout() {
     read.accept_page(key(5),Ok((&[native_community_fixture(4),native_community_fixture(5)],None)));
     assert_eq!(read.rows.iter().map(|r| r.id).collect::<Vec<_>>(),vec![3,4,5]);
     assert!(!read.snapshot().more && read.begin(key(6),false,now).is_none());
+}
+
+#[test]
+fn m46d_continuation_retires_only_conflicting_review_evidence() {
+    let (scope, _) = native_community_scope_fixture();
+    let visit = std::sync::Arc::new(());
+    let key = |request_id| LayoutRequest { account: 1, app_id: scope.app, request_id };
+    let now = std::time::Instant::now();
+    let row = native_community_fixture(8);
+    let peer = native_community_fixture(9);
+    let mut metrics = peer.clone();
+    metrics.votes_up += 1;
+    metrics.votes_down += 1;
+    metrics.sessions += 1;
+    let mut no_version = native_community_fixture(10);
+    no_version.content_handle = None; // displayable, not downloadable
+
+    let changes: [fn(&mut CommunityLayout); 6] = [
+        |r| r.author += 1, |r| r.content_handle = None, |r| r.updated_at = Some(9),
+        |r| r.controller_type = "controller_ps5".into(),
+        |r| r.title = "Replacement".into(), |r| r.description = "Changed bindings".into(),
+    ];
+    for change in changes {
+        let mut changed = row.clone();
+        change(&mut changed);
+        for (first, later) in [(&row, &changed), (&changed, &row)] {
+            let mut read = NativeCommunityRead::<u32>::new(scope, &visit);
+            assert_eq!(read.begin(key(1), true, now), Some(None));
+            read.accept_page(key(1), Ok((&[first.clone(), peer.clone()], Some(2))));
+            assert_eq!(read.begin(key(2), false, now), Some(Some(2)));
+            read.accept_page(key(2), Ok((&[metrics.clone(), later.clone(), no_version.clone()], Some(3))));
+            let page = read.snapshot();
+            assert_eq!(&*page.rows, &[peer.clone(), no_version.clone()]);
+            assert!(page.rows[0].download_version().is_some());
+            assert!(page.rows[1].download_version().is_none());
+
+            assert_eq!(read.begin(key(3), false, now), Some(Some(3)));
+            read.accept_page(key(3), Ok((&[first.clone(), native_community_fixture(11)], None)));
+            assert_eq!(read.snapshot().rows.iter().map(|r| r.id).collect::<Vec<_>>(), [9, 10, 11]);
+        }
+    }
+}
+
+#[test]
+fn m46d_continuation_retirement_survives_stale_and_failed_heads() {
+    let (scope, _) = native_community_scope_fixture();
+    let visit = std::sync::Arc::new(());
+    let key = |request_id| LayoutRequest { account: 1, app_id: scope.app, request_id };
+    let now = std::time::Instant::now();
+    let row = native_community_fixture(8);
+    let mut changed = row.clone();
+    changed.content_handle = Some(900);
+    let mut read = NativeCommunityRead::<u32>::new(scope, &visit);
+    assert_eq!(read.begin(key(1), true, now), Some(None));
+    read.accept_page(key(1), Ok((&[row.clone()], Some(2))));
+    assert_eq!(read.begin(key(2), false, now), Some(Some(2)));
+    read.accept_page(key(2), Ok((&[changed.clone()], Some(3))));
+    assert_eq!(read.begin(key(3), true, now), Some(None));
+    read.accept_page(key(3), Err(()));
+    assert_eq!(read.snapshot().status, NativeCommunityStatus::Failed);
+    assert!(read.snapshot().retry_first && read.snapshot().rows.is_empty());
+    assert_eq!(read.begin(key(4), false, now), Some(Some(3)));
+    read.accept_page(key(3), Ok((&[row.clone()], None))); // late head cannot re-arm
+    read.timeout(now + Duration::from_secs(30));
+    read.accept_page(key(4), Ok((&[changed.clone()], None))); // timed out page
+    assert_eq!(read.begin(key(5), false, now), Some(Some(3)));
+    read.accept_page(key(5), Ok((&[row], None)));
+    assert!(read.snapshot().rows.is_empty());
+    assert_eq!(read.begin(key(6), true, now), Some(None));
+    read.accept_page(key(6), Ok((&[changed.clone()], None)));
+    assert_eq!(&*read.snapshot().rows, &[changed]);
 }
 
 #[test]

@@ -365,4 +365,19 @@ mod tests {
             textures.finish(&mut output);
         }
     }
+
+    #[test]
+    fn m45d_mixed_reverse_cursor_rejects_equal_length_replacement_and_collapsed_anchors() {
+        // Adjacent flag pairs must stay separate; the following ZWJ emoji is one stop.
+        let text = "e\u{301}\u{1f1fa}\u{1f1f8}\u{1f1e8}\u{1f1f3}\u{1f469}\u{200d}\u{1f680}Z";
+        let cursor = ActivityCursor::capture(text, 3, Some(7), false);
+        assert_eq!((cursor.caret, cursor.anchor), (4, Some(9)));
+        assert_eq!(launcher_selection_bounds(text, cursor.anchor.unwrap()..cursor.caret), Some(4..9));
+        assert!(cursor.current(text));
+        assert!(!cursor.current(&text.replace('Z', "!"))); // Same scalar count, different revision.
+
+        let collapsed = ActivityCursor::capture(text, 7, Some(8), false);
+        assert_eq!((collapsed.caret, collapsed.anchor), (9, None));
+        assert_eq!(launcher_selection_bounds(text, 9..9), None);
+    }
 }

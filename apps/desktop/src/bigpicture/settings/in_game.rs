@@ -158,6 +158,51 @@ fn switch_route_section(bp: &mut BigPicture, section: usize) {
     sc.target = 0.0;
 }
 
+
+#[derive(Clone, Copy)]
+struct RecordingHotkeyReturn {
+    route: RecordingHotkeyRoute,
+    scroll: (f32, f32),
+    // Only a Back that observes the scoped save pending may arm this.
+    waiting_frame: Option<u64>,
+}
+
+fn hotkey_return(ctx: &egui::Context) -> Option<RecordingHotkeyReturn> {
+    let id = Id::unique("bp-recording-hotkey-return");
+    ctx.data(|d| d.get_temp(id))
+}
+
+fn store_hotkey_return(ctx: &egui::Context, value: Option<RecordingHotkeyReturn>) {
+    let id = Id::unique("bp-recording-hotkey-return");
+    ctx.data_mut(|d| match value {
+        Some(value) => { d.insert_temp(id, value); }
+        None => { d.remove::<RecordingHotkeyReturn>(id); }
+    });
+}
+
+fn return_input_changed(events: &[egui::Event]) -> bool {
+    events.iter().any(|event| matches!(event,
+        egui::Event::Key { pressed: true, .. } | egui::Event::PointerMoved(_)
+        | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. }
+        | egui::Event::Touch { .. } | egui::Event::WindowFocused(false)))
+}
+
+fn waiting_hotkey_return_is_current(returned: RecordingHotkeyReturn, bp: &BigPicture,
+    f: &Frame, ctx: &egui::Context) -> bool
+{
+    let rail = nav_id(GAME_RECORDING);
+    bp.settings.section == GAME_RECORDING
+        && same_route(returned.route, route_scope(bp, f, ctx))
+        && returned.waiting_frame.and_then(|frame| ctx.cumulative_frame_nr().checked_sub(frame))
+            .is_some_and(|age| age <= 1)
+        && bp.focus.current == Some(rail) && bp.settings.last_focus == Some(rail)
+        && bp.focus.last_dir.is_none() && !bp.focus.controller_press_on(rail)
+        && f.stick_scroll == 0.0 && !f.lt && !f.rt && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx)
+        && !crate::bigpicture::input::menu_chords::modal_fenced(ctx)
+        && !ctx.input(|i| return_input_changed(&i.events))
+}
+
 pub(super) fn append_recording_hotkey_link(rows: &mut Vec<Row>, bp: &BigPicture, f: &Frame,
     ctx: &egui::Context)
 {
@@ -186,6 +231,11 @@ pub(super) fn append_recording_hotkey_link(rows: &mut Vec<Row>, bp: &BigPicture,
             || !same_route(scope, route_scope(bp, f, ctx))
             || f.app.prefs.menu_chord_view(Some(scope.owner)).pending
         { return; }
+        let sc = bp.scroller("rows");
+        let origin = RecordingHotkeyReturn {
+            route: scope, scroll: (sc.pos, sc.target), waiting_frame: None,
+        };
+        store_hotkey_return(ctx, Some(origin));
         switch_route_section(bp, OVERLAY);
         bp.settings.recording_hotkey_route = Some(scope);
         ctx.request_repaint();
@@ -214,14 +264,27 @@ pub(super) fn queue_recording_hotkey_back(bp: &mut BigPicture) -> bool {
 pub(super) fn prepare_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
     ctx: &egui::Context)
 {
-    let Some(mut route) = bp.settings.recording_hotkey_route else { return; };
+    let origin = hotkey_return(ctx);
+    let Some(mut route) = bp.settings.recording_hotkey_route else {
+        if let Some(mut returned) = origin {
+            if waiting_hotkey_return_is_current(returned, bp, f, ctx) {
+                returned.waiting_frame = Some(ctx.cumulative_frame_nr());
+                store_hotkey_return(ctx, Some(returned));
+            } else {
+                store_hotkey_return(ctx, None);
+            }
+        }
+        return;
+    };
     let expected = if route.stage == RecordingHotkeyStage::ReturnReveal { GAME_RECORDING } else { OVERLAY };
     if bp.settings.section != expected {
         bp.settings.recording_hotkey_route = None;
+        store_hotkey_return(ctx, None);
         return; // user selected another category; do not steal its focus.
     }
     if !same_route(route, route_scope(bp, f, ctx)) {
         bp.settings.recording_hotkey_route = None;
+        store_hotkey_return(ctx, None);
         if bp.page() == Page::Settings {
             fence_route_input(bp);
             focus_current_section_rail(bp);
@@ -230,6 +293,14 @@ pub(super) fn prepare_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
     }
     if route.stage == RecordingHotkeyStage::ReturnRequested {
         switch_route_section(bp, GAME_RECORDING);
+        if f.app.prefs.menu_chord_view(Some(route.owner)).pending
+            && let Some(returned) = origin.filter(|origin| same_route(origin.route, Some(route)))
+        {
+            // Preserve the read-only viewport, not the now-absent action or
+            // its activation edge. Awaiting a receipt must not own the rail.
+            let sc = bp.scroller("rows");
+            (sc.pos, sc.target) = returned.scroll;
+        }
         route.stage = RecordingHotkeyStage::ReturnReveal;
         bp.settings.recording_hotkey_route = Some(route);
     }
@@ -245,20 +316,48 @@ pub(super) fn prepare_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
 pub(super) fn select_recording_hotkey_route(bp: &mut BigPicture, f: &Frame,
     ctx: &egui::Context, rows: &[Row]) -> Option<(Id, bool)>
 {
-    let route = bp.settings.recording_hotkey_route?;
     if ctx.will_discard() || ctx.current_pass_index() != 0 { return None; }
+    let origin = hotkey_return(ctx);
+    let (route, waiting) = match bp.settings.recording_hotkey_route {
+        Some(route) => (route, false),
+        None => {
+            let returned = origin?;
+            if !waiting_hotkey_return_is_current(returned, bp, f, ctx) {
+                store_hotkey_return(ctx, None);
+                return None;
+            }
+            (RecordingHotkeyRoute { stage: RecordingHotkeyStage::ReturnReveal, ..returned.route }, true)
+        }
+    };
     let (expected, keys, next): (usize, &[&str], Option<RecordingHotkeyStage>) = match route.stage {
         RecordingHotkeyStage::Reveal => (OVERLAY, &[hotkeys::MANUAL, hotkeys::RECENT][..],
             Some(RecordingHotkeyStage::Active)),
         RecordingHotkeyStage::ReturnReveal => (GAME_RECORDING, &[RECORDING_HOTKEY_LINK][..], None),
         _ => return None,
     };
-    if bp.settings.section != expected || !same_route(route, route_scope(bp, f, ctx))
-        || settings_dropdown_open(bp)
-        || f.app.prefs.menu_chord_view(Some(route.owner)).pending
+    let valid = bp.settings.section == expected && same_route(route, route_scope(bp, f, ctx))
+        && !settings_dropdown_open(bp);
+    let pending = f.app.prefs.menu_chord_view(Some(route.owner)).pending;
+    if valid && expected == GAME_RECORDING && pending {
+        if !waiting {
+            if let Some(mut returned) = origin.filter(|origin| same_route(origin.route, Some(route))) {
+                returned.waiting_frame = Some(ctx.cumulative_frame_nr());
+                store_hotkey_return(ctx, Some(returned));
+            }
+            bp.settings.recording_hotkey_route = None;
+        }
+        // Do not re-fence input or drag focus to the rail on later frames.
+        return None;
+    }
+    if expected == GAME_RECORDING || !valid || pending {
+        store_hotkey_return(ctx, None);
+    }
+    if !valid || pending
         || !keys.iter().all(|key| rows.iter().any(|row| matches!(row, Row::Button { key: found, .. } if found.as_str() == *key)))
     {
         bp.settings.recording_hotkey_route = None;
+        if waiting { return None; }
+        store_hotkey_return(ctx, None);
         fence_route_input(bp);
         focus_current_section_rail(bp);
         return Some((nav_id(bp.settings.section), false));
@@ -828,6 +927,11 @@ mod tests {
         );
         assert_readback(app, &manual_caption, &recent_caption, true);
 
+        with_recording_fixture(
+            || BigPicture { active: true, ..Default::default() },
+            |bp| run_recording_pending_back_frames(app, ctx, bp, &committed),
+        );
+
         let mut cleared = committed.clone();
         cleared.set(Which::Manual, None);
         let shown = app.prefs.menu_chord_view(Some(scope));
@@ -844,6 +948,95 @@ mod tests {
         let mut rows = Vec::new();
         SettingsPageLayout::append_recording_bindings(&mut rows, app, Some(owner), true);
         assert!(rows.is_empty());
+    }
+
+    // Replay the production routing entry points with an in-memory save.
+    #[inline(never)]
+    fn run_recording_pending_back_frames(
+        app: &mut crate::app::SteamApp,
+        ctx: &egui::Context,
+        bp: &mut BigPicture,
+        committed: &crate::bigpicture::input::menu_chords::MenuChords,
+    ) {
+        use crate::bigpicture::input::menu_chords::{self, Which};
+        let owner = ScreenshotUiScope::current(&app.state).unwrap();
+        let mut desired = committed.clone();
+        desired.set(Which::Manual, None);
+        let prefs = |app: &crate::app::SteamApp, pair| {
+            let mut wire = serde_json::to_value(&app.prefs).unwrap();
+            wire["bp_menu_chords"] = serde_json::json!({"76561198000000001": pair});
+            serde_json::from_value(wire).unwrap()
+        };
+        let opener = route_row_id(GAME_RECORDING, RECORDING_HOTKEY_LINK);
+        let rail = nav_id(GAME_RECORDING);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                     open: bool, focused: bool, scroll: bool, next_row: bool| {
+            let mut result = (None, false, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused, ..Default::default()
+            }, |ui| {
+                let ctx = ui.ctx();
+                bp.focus.begin(ui, None, false);
+                if next_row { bp.focus.redirect_direction(Id::unique("m45a-other-row")); }
+                let mut actions = Vec::new();
+                let mut frame = Frame {
+                    app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.42,
+                    view, pad: 24.0, now: 2.0, x: false, y: false, lt: scroll,
+                    rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                };
+                prepare_recording_hotkey_route(bp, &frame, ctx);
+                let mut rows = Vec::new();
+                if bp.settings.section == GAME_RECORDING {
+                    append_recording_hotkey_link(&mut rows, bp, &frame, ctx);
+                } else {
+                    append_rows(bp, &mut frame, ctx, &mut rows);
+                }
+                result.0 = select_recording_hotkey_route(bp, &frame, ctx, &rows);
+                result.1 = matches!(rows.as_slice(), [Row::Info { value, .. }] if value == t!("Pending"));
+                if open {
+                    bp.settings.root_rendered = true;
+                    bp.settings.root_row_ids = [opener].into_iter().collect();
+                    bp.focus.current = Some(opener);
+                    if let Some(Row::Button { act: Act::Effect(action), .. }) = rows.pop() {
+                        action(bp, &mut frame, ctx);
+                    }
+                }
+                result.2 = frame.actions.is_empty() && menu_chords::draft(ctx).is_none();
+            });
+            crate::test_textures::finish_frame(ctx, &mut out);
+            result
+        };
+        for scenario in 0..5 {
+            app.prefs = prefs(app, committed);
+            bp.open_settings_at(GAME_RECORDING, 10.0 + f64::from(scenario));
+            let sc = bp.scroller("rows");
+            (sc.pos, sc.target) = (71.0, 76.0);
+            assert!(frame(bp, app, true, true, false, false).2);
+            assert_eq!(bp.settings.section, OVERLAY);
+            let (picked, _, harmless) = frame(bp, app, false, true, false, false);
+            assert_eq!(picked, Some((recording_hotkey_rows()[0], true)));
+            assert!(harmless);
+            let visible = app.prefs.menu_chord_view(Some(owner));
+            assert!(app.prefs.request_menu_chords(owner, visible, desired.clone()));
+            assert!(queue_recording_hotkey_back(bp));
+            assert!(queue_recording_hotkey_back(bp)); // duplicate before paint
+            assert_eq!(frame(bp, app, false, true, false, false), (None, true, true));
+            assert_eq!(bp.focus.current, Some(rail));
+            let sc = bp.scroller("rows");
+            assert_eq!((sc.pos, sc.target), (71.0, 76.0));
+            assert!(app.prefs.menu_chord_view(Some(owner)).pending);
+            assert_eq!(frame(bp, app, false, scenario != 1, scenario == 2, scenario == 3).0, None);
+            if scenario == 4 { app.state.launch_epoch += 1; }
+            app.prefs = prefs(app, &desired); // synthetic success readback
+            let selected = frame(bp, app, false, true, false, false);
+            assert_eq!(selected, ((scenario == 0).then_some((opener, false)), false, true));
+            assert_eq!(frame(bp, app, false, true, false, false).0, None);
+            assert_eq!(app.prefs.menu_chord_view(Some(owner)).pair, desired);
+            if scenario == 4 { app.state.launch_epoch -= 1; }
+        }
+        app.prefs = prefs(app, committed);
     }
 
     #[inline(never)]

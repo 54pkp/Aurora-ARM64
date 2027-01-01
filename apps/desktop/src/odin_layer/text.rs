@@ -962,6 +962,49 @@ mod tests {
         assert_eq!(s.state, Status::Lost);
     }
 
+
+    #[test]
+    fn m46d_replaced_unfinished_composition_cannot_use_the_next_done() {
+        for previous_done in [false, true] {
+            let old_candidate = "\u{65e7}\u{5019}\u{9009}";
+            let new_candidate = "\u{65b0}\u{5019}\u{9009}";
+            let mut old = Session::default();
+            old.activate();
+            old.content_type(WEnum::Value(ContentHint::empty()), WEnum::Value(ContentPurpose::Name));
+            assert!(!old.can_send(old_candidate));
+            if previous_done {
+                old.done();
+                assert!(old.can_send(old_candidate));
+            }
+
+            // A field switch retires this session even if the next Done is
+            // queued before the old surface has finished closing.
+            old.revoke(Status::Lost);
+            old.activate();
+            let mut current = Session::default();
+            current.activate();
+            current.content_type(WEnum::Value(ContentHint::empty()), WEnum::Value(ContentPurpose::Name));
+            old.done();
+            assert_eq!(old.status(), Status::Lost);
+            assert!(!old.can_send(old_candidate));
+            assert_eq!(current.status(), Status::Waiting);
+            assert!(!current.can_send(new_candidate));
+
+            current.done();
+            assert_eq!(current.serial, 1);
+            assert!(current.can_send(new_candidate));
+            old.revoke(Status::Lost);
+            old.done();
+            assert!(!old.can_send(old_candidate));
+            assert_eq!(current.serial, 1);
+            assert!(current.can_send(new_candidate));
+
+            current.revoke(Status::Lost);
+            current.done();
+            assert!(!current.can_send(new_candidate));
+        }
+    }
+
     #[test]
     fn fallback_injection_plan_routes_ascii_to_virtual_keys_and_cjk_to_clipboard_paste() {
         assert_eq!(plan_fallback_injection(""), None);

@@ -4498,13 +4498,18 @@ fn apply_settings_reader_footer(hints:&mut Vec<(Press,String)>,steps:Option<(boo
     apply_settings_scale_footer(hints,steps,pad);
 }
 
-fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
-    let Some((left, right)) = step else { return; };
-    let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
-    if left || right {
-        hints[index] = (Press::Move(if right { Dir::Right } else { Dir::Left }), t!("Adjust").into());
-    } else {
-        hints.remove(index);
+fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, steps: Option<(bool, bool)>, pad: bool) {
+    apply_settings_scale_footer(hints, steps, pad);
+}
+
+fn settings_rail_keycap(press: Press, steps: Option<(bool, bool)>, keyboard: bool) -> Option<&'static str> {
+    if !keyboard || !matches!(press, Press::Move(Dir::Left | Dir::Right)) {
+        return None;
+    }
+    match steps {
+        Some((true, false)) => Some("←"),
+        Some((false, true)) => Some("→"),
+        _ => None,
     }
 }
 
@@ -4625,9 +4630,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
 
     // On handheld Auto, a real contextual keyboard edge selects the keyboard
     // legend just as it does for the existing gap6 pages. Pad input restores it.
-    let storage_ticket = (page == Page::Settings && !drawer_open && !modal_open && !osk_open
-        && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none())
-        .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
+    let settings_body_footer = page == Page::Settings && !drawer_open && !modal_open && !osk_open
+        && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none();
+    let storage_ticket = settings_body_footer.then(|| bp.settings_storage_footer(ui.ctx())).flatten();
     let editor_keyboard = (!BigPicture::editor_footer_bindings(&page).is_empty()
         || storage_ticket.is_some_and(|(x, y)| x || y))
         && !drawer_open && !modal_open && !footer_cover_owns_input(bp, ui.ctx())
@@ -4676,10 +4681,10 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
             screens::download_queue::cancel_modal_buttons_visible(ui.ctx()),
         );
     }
-    if matches!(page, Page::Settings) && !drawer_open && !modal_open && !osk_open
-        && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none()
-    {
-        apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
+    let audio_steps = settings_body_footer.then(|| bp.settings_audio_footer_adjust(ui.ctx())).flatten();
+    if settings_body_footer {
+        // Use this same current-body ticket for both the pad caption and the painted keycap.
+        apply_settings_audio_footer(&mut hints, audio_steps, pad_mode);
         apply_settings_storage_footer(&mut hints, storage_ticket);
         apply_settings_scale_footer(&mut hints, bp.settings_scale_footer_adjust(ui.ctx()), pad_mode);
         apply_settings_reader_footer(&mut hints,bp.settings_reader_footer_adjust(ui.ctx()),pad_mode);
@@ -4746,7 +4751,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         home_menu_chord.as_deref().and_then(SteamGlyph::key_chord)
             .or_else(|| library_menu_cap.map(SteamGlyph::KeyCap))
     };
-    draw_footer_items_with_menu_cap(bp, ui, f.s, screen, pad_mode, f.now, &hints, menu_glyph);
+    draw_footer_items_with_menu_cap(bp, ui, f.s, screen, pad_mode, f.now, &hints, menu_glyph, audio_steps);
 }
 
 use super::glyphs::PromptPresentation as FooterInputPresentation;
@@ -4762,7 +4767,7 @@ pub(crate) fn draw_footer_items(
     now: f64,
     hints: &[(Press, String)],
 ) {
-    draw_footer_items_with_menu_cap(bp, ui, s, screen, pad_mode, now, hints, None);
+    draw_footer_items_with_menu_cap(bp, ui, s, screen, pad_mode, now, hints, None, None);
 }
 
 fn draw_footer_items_with_menu_cap(
@@ -4774,6 +4779,7 @@ fn draw_footer_items_with_menu_cap(
     now: f64,
     hints: &[(Press, String)],
     menu_glyph: Option<SteamGlyph>,
+    audio_steps: Option<(bool, bool)>,
 ) {
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
@@ -4804,6 +4810,7 @@ fn draw_footer_items_with_menu_cap(
     let scale_steps = base_bindings.then(|| bp.settings_scale_footer_adjust(ui.ctx())).flatten();
     let reader_steps=base_bindings.then(||bp.settings_reader_footer_adjust(ui.ctx())).flatten();
     let keyboard_rail_steps=base_bindings.then(||bp.settings_keyboard_footer_adjust(ui.ctx())).flatten();
+    let rail_steps = audio_steps.or(scale_steps).or(reader_steps).or(keyboard_rail_steps);
     let keyboard_delete = base_bindings && ((page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some());
     let flash_press = bp
@@ -4832,10 +4839,8 @@ fn draw_footer_items_with_menu_cap(
             } else if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
-            } else if !pad_mode && matches!(press, Press::Move(Dir::Left | Dir::Right))
-                && let Some((left, right)) = scale_steps.or(reader_steps).or(keyboard_rail_steps) && left != right
-            {
-                SteamGlyph::KeyCap(if left { "←" } else { "→" })
+            } else if let Some(keycap) = settings_rail_keycap(*press, rail_steps, !pad_mode) {
+                SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
             } else {
@@ -4911,8 +4916,7 @@ fn draw_footer_items_with_menu_cap(
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
         if base_bindings && matches!(press, Press::Move(Dir::Left | Dir::Right))
-            && (bp.settings_audio_footer_adjust(ui.ctx()).is_some() || scale_steps.is_some()
-                || reader_steps.is_some() || keyboard_rail_steps.is_some()) { continue; }
+            && (rail_steps.is_some() || bp.settings_audio_footer_adjust(ui.ctx()).is_some()) { continue; }
         // Storage's touch footer is just another request on this same fully
         // painted row and frame. No stale/hidden button may queue an X/Y edge.
         if storage_page && matches!(press, Press::X | Press::Y)
@@ -5205,25 +5209,116 @@ mod tests {
         let base = steam_page_footer_prompts(&Page::Settings, false, false, false,
             (None, None), t!("Back"), None);
         assert!(base.iter().any(|(press, _)| *press == Press::A));
-        let mut ordinary = base.clone();
-        apply_settings_audio_footer(&mut ordinary, None);
-        assert_eq!(ordinary, base, "System/other dropdowns retain the original hints");
-        for (left, right, expected) in [(true, true, Some(Dir::Right)),
-            (true, false, Some(Dir::Left)), (false, true, Some(Dir::Right)),
-            (false, false, None)]
-        {
-            let mut hints = base.clone();
-            apply_settings_audio_footer(&mut hints, Some((left, right)));
-            assert!(!hints.iter().any(|(press, _)| *press == Press::A));
-            assert!(hints.iter().any(|(press, _)| *press == Press::B));
-            assert!(hints.iter().any(|(press, _)| *press == Press::Guide));
-            let adjust = hints.iter().find(|(press, _)| matches!(press, Press::Move(Dir::Left | Dir::Right)));
-            assert_eq!(adjust.map(|(press, _)| *press), expected.map(Press::Move));
-            if let Some((press, label)) = adjust {
-                assert_eq!(label, t!("Adjust"));
-                assert_eq!(SteamGlyph::from_press(*press, GlyphFamily::Xbox), SteamGlyph::DpadHoriz);
+        let other: Vec<_> = base.iter().filter(|(press, _)| *press != Press::A).cloned().collect();
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+
+        for width in [560.0, 1280.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0));
+            let bar = launcher_footer_rect(screen, footer_height(screen, 1.0));
+            // Switch both ways on the same context, including return from an invalid ticket.
+            for family in [GlyphFamily::Keyboard, GlyphFamily::Xbox, GlyphFamily::SteamDeck, GlyphFamily::Keyboard] {
+                let pad = family != GlyphFamily::Keyboard;
+                let presentation = FooterInputPresentation::capture(pad, true, || (Some(family), false));
+                for (steps, expected, arrow) in [
+                    (Some((false, true)), Some(Dir::Right), Some("→")),
+                    (Some((true, false)), Some(Dir::Left), Some("←")),
+                    (Some((true, true)), Some(Dir::Right), None),
+                    (Some((false, false)), None, None), // invalid readback or clipped track
+                    (None, None, None), // stale or covered ticket cannot supply directions
+                    (Some((false, true)), Some(Dir::Right), Some("→")),
+                ] {
+                    let mut hints = base.clone();
+                    apply_settings_audio_footer(&mut hints, steps, pad);
+                    if steps.is_none() {
+                        assert_eq!(hints, base, "other controls retain their original prompts");
+                    } else {
+                        let unchanged: Vec<_> = hints.iter().filter(|(press, _)| !matches!(press,
+                            Press::Move(Dir::Left | Dir::Right))).cloned().collect();
+                        assert_eq!(unchanged, other, "Back and Menu retain their order and labels");
+                    }
+                    let adjust = hints.iter().position(|(press, _)| matches!(press, Press::Move(Dir::Left | Dir::Right)));
+                    assert_eq!(adjust.map(|i| hints[i].0), expected.map(Press::Move));
+                    let prompts: Vec<_> = hints.iter().enumerate().map(|(hint_index, (press, label))| FooterPrompt {
+                        glyph: settings_rail_keycap(*press, steps, !pad).map_or_else(
+                            || presentation.glyph(*press), SteamGlyph::KeyCap),
+                        label, hint_index, align_left: *press == Press::Guide, flashed: false,
+                    }).collect();
+                    let mut hits = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        hits = paint_footer_chrome_with_text(ui.painter(), bar, &prompts, family, 1.0,
+                            false, false, Some(PageChrome::Settings), None, 1.0);
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), (0..hints.len()).collect::<Vec<_>>());
+                    let shapes = collect_shapes(&out.shapes);
+                    let ink: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                        egui::Shape::Text(text) if bar.contains(text.visual_bounding_rect().center()) =>
+                            Some(text.galley.job.text.as_str()),
+                        _ => None,
+                    }).collect();
+                    let caption = if pad && let Some(arrow) = arrow {
+                        format!("{arrow} {}", t!("Adjust")).to_uppercase()
+                    } else {
+                        t!("Adjust").to_uppercase()
+                    };
+                    assert_eq!(ink.contains(&caption.as_str()), adjust.is_some(), "{family:?} {steps:?}: {ink:?}");
+                    if !pad {
+                        assert_eq!(ink.contains(&"←"), arrow == Some("←"));
+                        assert_eq!(ink.contains(&"→"), arrow == Some("→"));
+                        assert_eq!(ink.contains(&"←/→"), steps == Some((true, true)));
+                    } else {
+                        assert!(!ink.iter().any(|text| matches!(*text, "←/→" | "←" | "→")));
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn w53_audio_instruction_only_footer_cannot_synthesize_a_horizontal_click() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.stack.push(Page::Settings);
+        let steps = Some((false, true));
+        let mut hints = steam_page_footer_prompts(&Page::Settings, false, false, false,
+            (None, None), t!("Back"), None);
+        apply_settings_audio_footer(&mut hints, steps, false);
+        let scope = footer_action_scope(&bp, &ctx);
+        let (i, (_, label)) = hints.iter().enumerate().find(|(_, (press, _))| *press == Press::Move(Dir::Right)).unwrap();
+        let id = Id::unique(("bp-steam-footer", &scope, i, label));
+        let (back_i, (_, back_label)) = hints.iter().enumerate().find(|(_, (press, _))| *press == Press::B).unwrap();
+        let back_id = Id::unique(("bp-steam-footer", &scope, back_i, back_label));
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                draw_footer_items_with_menu_cap(&mut bp, ui, 1.0, screen, false, 0.0, &hints, None, steps);
+            });
+            textures.finish(&mut out);
+            out
+        };
+        let first = frame(vec![]);
+        assert!(crate::test_textures::last_pass_widget(&ctx, back_id).is_some(), "Back keeps a real hit");
+        assert!(crate::test_textures::last_pass_widget(&ctx, id).is_none(), "Adjust is not a footer hit");
+        let caption = t!("Adjust").to_uppercase();
+        let pos = collect_shapes(&first.shapes).into_iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.job.text == caption => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("the informational Adjust caption still paints");
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(crate::test_textures::last_pass_widget(&ctx, id).is_none());
+        }
+        drop(frame);
+        assert!(bp.pointer_hint.is_none());
     }
 
     #[test]
@@ -9568,6 +9663,114 @@ mod tests {
                     for shape in shapes {
                         assert!(!shape.clip_rect.intersect(bell).is_positive());
                         assert!(icon.expand(0.01).contains_rect(shape.shape.visual_bounding_rect()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m44d_mixed_clusters_keep_reverse_selection_and_ime_at_painted_scroll_column() {
+        use super::launcher_caret::{
+            ActivityCursor, launcher_caret_from_paint, launcher_selection_bounds, osk_cluster,
+            osk_snap_caret,
+        };
+        use crate::bigpicture::osk::{
+            library_launcher_caret_at, paint_single_line_selection, single_line_ime_cursor_rect,
+        };
+        let ctx = egui::Context::default();
+        // Embedded project faces only: no host font discovery in this test.
+        let mut fonts = egui::FontDefinitions::default();
+        for (name, bytes) in [
+            ("m44d-geist", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Geist-Bold.ttf")).as_slice()),
+            ("m44d-inter", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf")).as_slice()),
+        ] {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, name.into());
+        }
+        ctx.set_fonts(fonts);
+        let theme = ui::Theme::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let prefix = "long synthetic editing draft ".repeat(12);
+        let units = [
+            "e\u{301}", "\u{1f1fa}\u{1f1f8}", "\u{1f1e8}\u{1f1f3}",
+            "\u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f680}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+        ];
+        let text = format!("{prefix}{}Z", units.concat());
+        let mut start = prefix.chars().count();
+        let mut spans = Vec::new();
+        for unit in units {
+            let end = start + unit.chars().count();
+            spans.push((start, end));
+            start = end;
+        }
+        for &(start, end) in &spans {
+            assert_eq!(osk_cluster(&text, start, false), Some((start, end)));
+            assert_eq!(osk_cluster(&text, end, true), Some((start, end)));
+            for inside in start + 1..end {
+                assert_eq!(osk_snap_caret(&text, inside), end);
+                assert_eq!(launcher_selection_bounds(&text, inside..start), Some(start..end));
+            }
+        }
+        for (scale, dpr) in [(1.0_f32, 1.0), (1.5, 1.5)] {
+            ctx.set_pixels_per_point(dpr);
+            let inner = egui::Rect::from_min_size(
+                egui::pos2(36.0, 44.0), egui::vec2(210.0, 40.0) * scale);
+            let narrow = egui::Rect::from_min_max(
+                egui::pos2(inner.left() + 185.0 * scale, inner.top() + 2.0), inner.max);
+            let font = egui::FontId::proportional(18.0 * scale);
+            for &(start, end) in &spans {
+                for (anchor, caret) in [(start, end), (end, start)] {
+                    for visible in [inner, narrow, inner] {
+                        let mut measured = None;
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |panel| {
+                            let p = panel.painter().with_clip_rect(visible);
+                            let ime = single_line_ime_cursor_rect(
+                                &p, inner, &text, font.clone(), theme.text, caret);
+                            let picked = library_launcher_caret_at(
+                                &p, inner, &text, font.clone(), theme.text, caret, ime.center());
+                            paint_single_line_selection(&p, inner, &text, "", font.clone(),
+                                &theme, 0.0, true, caret, Some(anchor..caret));
+                            measured = Some((ime, picked));
+                        });
+                        textures.finish(&mut output);
+                        let (ime, picked) = measured.expect("real OSK frame");
+                        let drawn = output.shapes.iter().find_map(|clipped| {
+                            if clipped.clip_rect == visible {
+                                if let egui::Shape::Text(shape) = &clipped.shape {
+                                    if shape.galley.job.text == text { return Some(shape); }
+                                }
+                            }
+                            None
+                        }).expect("actual clipped draft TextShape");
+                        assert!(drawn.pos.x < inner.left(), "fixture must horizontally scroll");
+                        let x = |i| drawn.pos.x + drawn.galley.pos_from_cursor(
+                            egui::text::CCursor::new(i)).min.x;
+                        assert!(visible.contains_rect(ime));
+                        assert!((ime.center().x - x(caret)).abs() < 0.01);
+                        assert_eq!(picked, caret, "IME column must invert to the same painted cluster stop");
+                        assert!(output.shapes.iter().any(|clipped| clipped.clip_rect == visible &&
+                            matches!(&clipped.shape, egui::Shape::LineSegment { points, stroke }
+                                if stroke.width == 2.5 && points.iter().all(|point| (point.x - x(caret)).abs() < 0.01))));
+                        assert!(output.shapes.iter().any(|clipped| clipped.clip_rect == visible &&
+                            matches!(&clipped.shape, egui::Shape::Rect(rect)
+                                if rect.fill == theme.accent.gamma_multiply(0.35)
+                                && (rect.rect.left() - x(start)).abs() < 0.01
+                                && (rect.rect.right() - x(end)).abs() < 0.01)));
+                        let cursor = ActivityCursor::capture(&text, picked, Some(anchor), false);
+                        assert!(cursor.current(&text));
+                        assert_eq!((cursor.caret, cursor.anchor), (caret, Some(anchor)));
+                        assert!(!cursor.current(&format!("{text}!")));
+                        for step in 0..=16 {
+                            let at = egui::pos2(x(start) + (x(end) - x(start)) * step as f32 / 16.0,
+                                visible.center().y);
+                            if visible.contains(at) {
+                                let stop = launcher_caret_from_paint(
+                                    &text, &drawn.galley, drawn.pos, at);
+                                assert!([start, end].contains(&stop), "visible pointer split cluster");
+                            }
+                        }
                     }
                 }
             }

@@ -50,7 +50,7 @@ impl Pane {
         matches!(self, Self::Platform | Self::Exclusions | Self::Broadcasts)
     }
     fn official_editor(self) -> bool {
-        self.account_readback() || self == Self::Mature
+        self.account_readback() || matches!(self, Self::Mature | Self::DeckFeedback)
     }
 }
 
@@ -609,9 +609,29 @@ fn account_copy_available(scope: Scope, pane: Pane) -> bool {
     pane.official_editor() && scope.authenticated()
 }
 
-fn account_editor_available(view: &Active) -> bool {
+fn account_editor_available(view: &Active, browser_available: bool) -> bool {
     view.pane.official_editor() && view.scope.remote().is_some()
-        && view.account_pending.is_none() && crate::links::store_preferences_browser_available()
+        && view.account_pending.is_none() && browser_available
+}
+
+#[derive(Clone, Copy)]
+enum AccountEditorAction { Open, Copy }
+
+fn account_editor_action(
+    view: &mut Active, current_panel: bool, revision: u64, action: AccountEditorAction,
+    browser_available: bool, now: Instant, queue: impl FnOnce(&std::sync::Weak<()>) -> bool,
+) -> bool {
+    if !current_panel || view.revision != revision { return false; }
+    match action {
+        AccountEditorAction::Open if account_editor_available(view, browser_available) =>
+            try_account_editor_handoff(view, now, queue),
+        AccountEditorAction::Copy if account_copy_available(view.scope, view.pane) => {
+            account_editor_clicked(view, false, now);
+            view.ctx.copy_text(crate::links::store_preferences_url().into());
+            true
+        }
+        _ => false,
+    }
 }
 
 fn try_account_editor_handoff(
@@ -638,7 +658,7 @@ fn account_editor_clicked(view: &mut Active, browser_queued: bool, now: Instant)
     } else if view.pane.account_readback() {
         AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST }
     } else {
-        // Mature is a browser handoff only. Bound an unstarted worker just
+        // Mature and Deck Feedback are browser handoffs only. Bound an unstarted worker just
         // as for a readback pane, but never infer a read from focus changes.
         AccountEditor::OpenOnly { deadline: now + MAX_REQUEST }
     };
@@ -758,17 +778,21 @@ fn account_editor_rows(view: &Active) -> Vec<Row> {
     let mut rows = Vec::new();
     if !account_copy_available(view.scope, view.pane) { return rows; }
     rows.push(info(t!("Steam account"),t!("Check which account is signed in to Steam in your browser before making changes.")));
-    if !crate::links::store_preferences_browser_available() {
+    if view.pane == Pane::DeckFeedback {
+        rows.push(info(view.pane.title(), t!("On Steam’s Store Preferences page, find Feedback Preferences. Aurora does not read or save this setting.")));
+    }
+    let browser_available = crate::links::store_preferences_browser_available();
+    if !browser_available {
         rows.push(info(t!("Open in browser"),t!("Not available in Aurora")));
     }
-    if account_editor_available(view) {
+    if account_editor_available(view, browser_available) {
         rows.push(action_row(&child_key(serial,revision,"account-editor"),icons::CARET_RIGHT,t!("Open in browser"),
             act(move|bp,f,ctx| {
-                if !panel_current(serial,bp,f,ctx) { return; }
+                let current_panel = panel_current(serial,bp,f,ctx);
                 NAV.with(|slot| {
-                    if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision
-                        && account_editor_available(v)) {
-                        try_account_editor_handoff(active, Instant::now(),
+                    if let Some(active) = slot.borrow_mut().as_mut() {
+                        account_editor_action(active, current_panel, revision, AccountEditorAction::Open,
+                            crate::links::store_preferences_browser_available(), Instant::now(),
                             |lease| crate::links::open_store_preferences(ctx, lease));
                     }
                 });
@@ -778,12 +802,11 @@ fn account_editor_rows(view: &Active) -> Vec<Row> {
     // for a failed open, and is not a browser or preference-save receipt.
     rows.push(action_row(&child_key(serial,revision,"account-copy"),icons::COPY,t!("Copy link"),
         act(move|bp,f,ctx| {
-            if !panel_current(serial,bp,f,ctx) { return; }
+            let current_panel = panel_current(serial,bp,f,ctx);
             NAV.with(|slot| {
-                if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision
-                    && account_copy_available(v.scope,v.pane)) {
-                    account_editor_clicked(active,false,Instant::now());
-                    ctx.copy_text(crate::links::store_preferences_url().into());
+                if let Some(active) = slot.borrow_mut().as_mut() {
+                    account_editor_action(active, current_panel, revision, AccountEditorAction::Copy,
+                        false, Instant::now(), |_| unreachable!("copy never queues a browser"));
                 }
             });
         })));
@@ -1059,7 +1082,7 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
             rows.extend(queue_rows(active));
         }
         else if active.pane.official_editor() {
-            let editor_available = account_editor_available(active);
+            let editor_available = account_editor_available(active, crate::links::store_preferences_browser_available());
             rebind_account_controls(active, bp, editor_available);
             if active.pane.account_readback() { rows.extend(account_rows(active)); }
             rows.extend(account_editor_rows(active));
@@ -1702,6 +1725,129 @@ mod tests {
                 if key.ends_with("account-refresh") && label == action)));
             assert!(rows.iter().all(|r| !matches!(r, Row::Toggle{..})));
         }
+    }
+
+    #[test]
+    fn w53_deck_feedback_manage_reuses_official_handoff_without_write() {
+        const OFFICIAL: &str = "https://store.steampowered.com/account/preferences/";
+        let scope = exclusion_scope();
+        let pane = management_pane(&scope.root_key(Pane::DeckFeedback)).unwrap();
+        assert_eq!(pane, Pane::DeckFeedback);
+        assert!(pane.official_editor());
+        assert!(pane.queue().is_none() && !pane.account_readback());
+        let now = Instant::now();
+        let mut view = queue_fixture(scope, pane, 42);
+        let mut queued = None;
+        let mut count = 0;
+        let mut fake_open = |lease: &std::sync::Weak<()>| {
+            count += 1;
+            // Observe the same fixed target and lease used by the real bridge;
+            // this fixture never calls a system opener or Steam.
+            queued = Some((crate::links::store_preferences_url(), lease.clone()));
+            true
+        };
+
+        assert!(account_editor_action(&mut view, true, 0, AccountEditorAction::Open,
+            true, now, &mut fake_open));
+        assert!(!account_editor_action(&mut view, true, 0, AccountEditorAction::Open,
+            true, now, &mut fake_open), "the same rendered action cannot queue twice");
+        assert_eq!(count, 1);
+        let (url, lease) = queued.unwrap();
+        assert_eq!(url, OFFICIAL);
+        assert!(lease.upgrade().is_some());
+        assert_eq!(view.account_editor, AccountEditor::OpenOnly { deadline: now + MAX_REQUEST });
+        assert!(!account_editor_readback_due(&mut view, false, now));
+        assert!(!account_editor_readback_due(&mut view, true, now));
+        assert_eq!(view.notice, Notice::Idle);
+        assert!(view.pending.is_none() && view.snapshot.is_none()
+            && view.account_pending.is_none() && view.account_values.is_none()
+            && view.account_refresh.deadline().is_none());
+        assert!(!account_editor_readback_due(&mut view, true, now + MAX_REQUEST));
+        assert!(lease.upgrade().is_none());
+        assert_eq!(view.account_editor, AccountEditor::Idle);
+
+        let offline = Scope { online: false, connection: None, ..scope };
+        let signed_out = Scope { owner: None, ..scope };
+        let demo = Scope { demo: true, ..scope };
+        // The current-panel check receives false when the Settings/Store PIN
+        // guard denies capture or when an input belongs to a previous visit.
+        for (scope, current, revision, browser, copy) in [
+            (scope, true, 0, false, true),  // standalone ARM / blocked browser
+            (offline, true, 0, true, true),
+            (signed_out, true, 0, true, false),
+            (demo, true, 0, true, false),
+            (scope, false, 0, true, false), // PIN guard/no current scope
+            (scope, true, 1, true, false),  // stale rendered action revision
+        ] {
+            let mut view = queue_fixture(scope, pane, 43);
+            let ctx = view.ctx.clone();
+            let mut exercised = false;
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {
+                if std::mem::replace(&mut exercised, true) { return; }
+                assert!(!account_editor_action(&mut view, current, revision, AccountEditorAction::Open,
+                    browser, now, |_| panic!("forbidden opener")));
+                assert_eq!(account_editor_action(&mut view, current, revision, AccountEditorAction::Copy,
+                    browser, now, |_| panic!("copy attempted opener")), copy);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let copied: Vec<_> = out.platform_output.commands.iter().filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                egui::OutputCommand::OpenUrl(_) => panic!("fixture attempted to open a URL"),
+                _ => None,
+            }).collect();
+            assert_eq!(copied, if copy { vec![OFFICIAL] } else { vec![] });
+            assert_eq!(view.notice, Notice::Idle);
+            assert_eq!(view.account_editor, AccountEditor::Idle);
+            assert!(view.pending.is_none() && view.account_pending.is_none());
+        }
+
+        let mut panel = Some(queue_fixture(scope, pane, 44));
+        let mut back_lease = std::sync::Weak::new();
+        assert!(account_editor_action(panel.as_mut().unwrap(), true, 0, AccountEditorAction::Open,
+            true, now, |lease| { back_lease = lease.clone(); true }));
+        // Retiring a replaced visit (or losing the PIN-protected surface)
+        // drops the same unsent opener lease, never yielding a save receipt.
+        let retired = take_retired_panel(&mut panel, Some(Scope { visit: scope.visit + 1, ..scope })).unwrap();
+        assert_eq!(retired.notice, Notice::Idle);
+        assert!(panel.is_none());
+        drop(retired);
+        assert!(back_lease.upgrade().is_none());
+
+        // Drive the same Back handler the feedback panel and controller use.
+        retire();
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.open_settings_at(STORE_SETTINGS, 1.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let scope = Scope {
+            visit: bp.page_focus_epoch, since: bp.page_since.to_bits(),
+            generation: super::super::security::personal_action_generation(), ..scope
+        };
+        let mut exercised = false;
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if std::mem::replace(&mut exercised, true) { return; }
+            let mut view = queue_fixture(scope, pane, 45);
+            view.ctx = ui.ctx().clone();
+            view.viewport = ui.ctx().viewport_id();
+            let opener = view.opener;
+            let mut lease = std::sync::Weak::new();
+            assert!(account_editor_action(&mut view, true, 0, AccountEditorAction::Open,
+                true, now, |ticket| { lease = ticket.clone(); true }));
+            bp.focus.current = Some(row_id(&child_key(45, 0, "back")));
+            NAV.with(|slot| *slot.borrow_mut() = Some(view));
+            assert!(consume_back(&mut bp));
+            assert!(consume_back(&mut bp), "duplicate Back cannot leave the Store settings root");
+            assert!(lease.upgrade().is_none());
+            assert_eq!(bp.preferred, Some(opener));
+            assert!(NAV.with(|slot| slot.borrow().is_none()));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(!out.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(_) | egui::OutputCommand::OpenUrl(_)
+        )));
+        retire();
     }
 
     #[test]

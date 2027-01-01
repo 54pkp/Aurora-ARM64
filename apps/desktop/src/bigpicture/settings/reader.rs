@@ -62,7 +62,8 @@ impl ReaderLanguage {
 }
 
 pub(in crate::bigpicture::settings) fn language_picker_reader_known(bp: &BigPicture, ctx: &egui::Context) -> bool {
-    Scope::capture(bp, ctx).is_some_and(|scope| read_known(ctx, scope))
+    Scope::capture(bp, ctx).is_some_and(|scope|
+        read_known(ctx, scope) && !reader_settings_speech_cutover(ctx, Some(scope)))
         && bp.settings.accessibility_cfg.reader_settings().enabled && reader::accepts_public_focus()
 }
 
@@ -220,6 +221,7 @@ struct PreferenceFlight {
     owner:PreferenceOwner,
     before:AccessibilityConfig,
     scalar:Option<Slider>,
+    speech_cutover:bool,
     last_frame:u64,
     retired:bool,
     result:Arc<Mutex<Option<PreferenceOutcome>>>,
@@ -237,7 +239,7 @@ impl PreferenceFlight {
             *publish.lock().unwrap_or_else(|e|e.into_inner())=Some(outcome);
             repaint.request_repaint();
         })?;
-        Ok(Self{scope,owner,before,scalar:None,last_frame:frame,retired:false,result})
+        Ok(Self{scope,owner,before,scalar:None,speech_cutover:false,last_frame:frame,retired:false,result})
     }
     fn needs_speech_frame(&self, confirmed:ReaderSettings, failed_write:bool)->bool {
         confirmed.enabled && (failed_write || self.scalar.is_some_and(|which|
@@ -267,7 +269,7 @@ fn store_flight(ctx:&egui::Context,value:Option<PreferenceFlight>){
     ctx.data_mut(|d|{if let Some(value)=value{d.insert_temp(id,value);}else{d.remove::<PreferenceFlight>(id);}});
 }
 fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOwner,
-    scalar:Option<Slider>,work:impl FnOnce()->PreferenceOutcome+Send+'static){
+    scalar:Option<Slider>,speech_cutover:bool,work:impl FnOnce()->PreferenceOutcome+Send+'static){
     if flight(ctx).is_some(){return;}
     // Retire the speech ticket, not the last confirmed configuration.
     // The in-flight gate below still serializes every provider write.
@@ -276,6 +278,7 @@ fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOw
     let frame=ctx.cumulative_frame_nr();
     if let Ok(mut pending)=PreferenceFlight::spawn(scope,owner,before.clone(),frame,ctx,work){
         pending.scalar=scalar;
+        pending.speech_cutover=speech_cutover;
         retain_pending_status(ctx,scope,before.reader_settings(),frame);
         store_flight(ctx,Some(pending));
     }else{
@@ -285,7 +288,7 @@ fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOw
 }
 fn refresh(bp:&BigPicture,ctx:&egui::Context,scope:Scope){
     let Some(owner)=current_owner(ctx) else{return;};
-    start_flight(bp,ctx,scope,owner,None,||PreferenceOutcome{
+    start_flight(bp,ctx,scope,owner,None,false,||PreferenceOutcome{
         confirmed:display_ergonomics::read_scale_preferences().ok(),failed_write:false,
     });
 }
@@ -407,7 +410,7 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
     let Some(owner)=PreferenceOwner::capture(f) else{return;};
     let cached=bp.settings.accessibility_cfg.clone();
     let scalar=Slider::ALL.into_iter().find(|which| which.get(before)!=which.get(next));
-    start_flight(bp,ctx,scope,owner,scalar,move||persist_reader_edit_with(&cached,before,next,
+    start_flight(bp,ctx,scope,owner,scalar,speech_cutover_for_edit(before,next),move||persist_reader_edit_with(&cached,before,next,
         display_ergonomics::read_scale_preferences,
         display_ergonomics::commit_accessibility_appearance));
 }
@@ -665,15 +668,23 @@ fn public_row_label(
             .map(|(_, caption)| caption.as_str());
         let mode = cfg.colorblind_mode.label(i18n::language());
         if selected != Some(mode) || value.as_str() != mode
-            || note.as_str() != filter_row_note(filter_feedback)
-            || (cfg.colorblind_mode == accessibility::ColorblindFilterMode::None && filter_feedback.is_some()) {
+            || note.as_str() != accessibility_filter_note(cfg, filter_feedback)
+            || ((cfg.colorblind_mode == accessibility::ColorblindFilterMode::None || filter_strength_is_zero(cfg))
+                && filter_feedback.is_some()) {
             return None;
         }
         let mut label = label_for_key(key, cfg, reduced_motion, shown_text_pct)?;
-        if let Some(feedback) = filter_feedback {
-            label.push_str(&format!(" · {}", feedback.reason()));
+        if filter_strength_is_zero(cfg) || filter_feedback.is_some() {
+            label.push_str(&format!(" · {}", accessibility_filter_note(cfg, filter_feedback)));
         }
         label
+    } else if key == RESTORE_FILTER_STRENGTH_ROW {
+        let name = restore_filter_strength_label();
+        if !filter_strength_is_zero(cfg) || filter_feedback.is_some()
+            || !matches!(row, Row::Button { label, danger: false, checked: false, .. } if label == name) {
+            return None;
+        }
+        name.to_owned()
     } else if key == "disp-acc-mono-audio" {
         // Mono Audio is owned by the live mixer. Its painted toggle carries
         // the routing readback. A locked row can be pending or unsupported,
@@ -802,7 +813,23 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
     publish_reader_label_map(ctx,scope,labels);
 }
 
+fn speech_cutover_for_edit(before: ReaderSettings, next: ReaderSettings) -> bool {
+    before.enabled != next.enabled || before.language != next.language
+        || (before.volume == 0) != (next.volume == 0)
+}
+
+fn reader_settings_speech_cutover(ctx: &egui::Context, scope: Option<Scope>) -> bool {
+    flight(ctx).is_some_and(|pending| Some(pending.scope) == scope && pending.speech_cutover)
+}
+
 fn publish_reader_label_map(ctx:&egui::Context,scope:Option<Scope>,mut labels:Vec<(Id,String)>){
+    if reader_settings_speech_cutover(ctx, scope) {
+        // The confirmed values and focus stay visible while the provider
+        // runs, but a later retained paint cannot reopen the retired
+        // settings narration in the old voice or before a pending mute.
+        publish_label_map(ctx, Vec::new());
+        return;
+    }
     if let Some(which)=flight(ctx).filter(|pending| Some(pending.scope)==scope).and_then(|pending|pending.scalar){
         // Retain the enabled row and confirmed thumb while the provider is
         // busy. Its old value must not acquire a new speech ticket after the
@@ -1138,7 +1165,7 @@ mod tests{
                     match step{
                         0=>{
                             set_status_result(ctx,scope,true,false,Some(old));
-                            store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),scalar:None,
+                            store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),scalar:None,speech_cutover:false,
                                 last_frame:frame,retired:false,result:Arc::clone(&receipt)}));
                             retain_pending_status(ctx,scope,old,frame);
                         }
@@ -1203,6 +1230,101 @@ mod tests{
         }
     }
 
+
+    // Synthetic retained paints, never the speech backend. A pending write
+    // keeps the confirmed value painted but must not reopen a retired offer.
+    fn pending_reader_cutover_case(next: ReaderSettings, scalar: Option<Slider>, expect_pending_speech: bool) {
+        use crate::bigpicture::focus::reader as focus_reader;
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let owner = PreferenceOwner { owner: 1, launch: 2, login: 3 };
+        let panel = Scope { viewport: egui::ViewportId::ROOT, visit: 4, since: 8,
+            in_game: false, wake: 0, owner: Some(owner) };
+        let public = focus_reader::Scope { owner: 1, login: 3, visit: 4, layer: focus_reader::Layer::Page };
+        let before = ReaderSettings { enabled:true, volume:40, ..ReaderSettings::default() };
+        let mut config = AccessibilityConfig::default();
+        config.set_reader_settings(before);
+        let initial = Id::unique(("bp-set-row", ACCESSIBILITY, Slider::Rate.key()));
+        let other = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-high-contrast"));
+        let mut spoken = Vec::new();
+
+        for step in 0..6 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let face = ui.allocate_exact_size(egui::vec2(140.0, 28.0), egui::Sense::hover()).0;
+                assert!(ui.clip_rect().contains_rect(face));
+                let ctx = ui.ctx();
+                let stamp = ctx.cumulative_frame_nr();
+                let shown = if step >= 4 { next } else { before };
+                let scope = (step != 2).then_some(public);
+                focus_reader::begin(ctx, shown.enabled);
+                focus_reader::begin_layer(ctx, scope);
+                match step {
+                    1 => {
+                        revoke_reader_frame(ctx, || {});
+                        store_flight(ctx, Some(PreferenceFlight {
+                            scope: panel, owner, before: config.clone(), scalar,
+                            speech_cutover: speech_cutover_for_edit(before,next),
+                            last_frame: stamp, retired: false, result: Arc::new(Mutex::new(None)),
+                        }));
+                    }
+                    2 => revoke_reader_frame(ctx, || {}), // an actual private cover
+                    4 => {
+                        store_flight(ctx, None); // the current provider receipt retires its frame too
+                        revoke_reader_frame(ctx, || {});
+                    }
+                    _ => {}
+                }
+                let focus = if step == 0 { initial } else { other };
+                let labels = if shown.enabled {
+                    vec![(initial, "Public rate".into()), (other, "Public high contrast".into())]
+                } else { Vec::new() };
+                publish_reader_label_map(ctx, Some(panel), labels);
+                focus_reader::offer_accessibility(ctx, focus, true);
+                let _ = focus_reader::select_public(ctx, scope, Some(focus), Some(focus));
+                match focus_reader::end(ctx, true) {
+                    focus_reader::Effect::Speak(label) | focus_reader::Effect::RecoverClipped(label) => {
+                        spoken.push((step,label));
+                    }
+                    _ => {}
+                }
+            });
+            textures.finish(&mut output);
+        }
+        assert_eq!(spoken.first(), Some(&(0,"Public rate".into())));
+        assert_eq!(spoken.iter().any(|(step,_)| *step == 3), expect_pending_speech,
+            "returning from a private cover must not reopen a pending speech cutover");
+        // The test observes only retained arbiter effects. The unchanged
+        // Mailbox still separately denies real handoff at zero volume.
+        if next.enabled {
+            assert_eq!(spoken.last(), Some(&(5,"Public high contrast".into())));
+        }
+        assert!(spoken.iter().all(|(step,_)| matches!(step, 0|3|5)));
+    }
+
+    #[test]
+    fn w53_m46d_reader_pending_disable_keeps_old_settings_silent() {
+        pending_reader_cutover_case(ReaderSettings { enabled:false, volume:40, ..ReaderSettings::default() },
+            None, false);
+    }
+
+    #[test]
+    fn w53_m46d_reader_pending_voice_keeps_old_settings_silent() {
+        pending_reader_cutover_case(ReaderSettings { enabled:true, volume:40, language:ReaderLanguage::French,
+            ..ReaderSettings::default() }, None, false);
+    }
+
+    #[test]
+    fn w53_m46d_reader_mute_only_cuts_over_at_zero() {
+        pending_reader_cutover_case(ReaderSettings { enabled:true, volume:0, ..ReaderSettings::default() },
+            Some(Slider::Volume), false);
+    }
+
+    #[test]
+    fn w53_m46d_reader_pending_nonzero_scalar_preserves_unrelated_public_offer() {
+        pending_reader_cutover_case(ReaderSettings { enabled:true, volume:45, ..ReaderSettings::default() },
+            Some(Slider::Volume), true);
+    }
+
     #[test]
     fn m42h_reader_scalar_feedback_waits_for_its_receipt_and_fresh_focus() {
         use crate::bigpicture::focus::reader as focus_reader;
@@ -1232,7 +1354,7 @@ mod tests{
                     revoke_reader_frame(ctx,||{});
                     let scalar=if frame == 1 {Slider::Rate} else {Slider::Volume};
                     store_flight(ctx,Some(PreferenceFlight{scope:panel,owner,before:cfg.clone(),
-                        scalar:Some(scalar),last_frame:stamp,retired:false,result:Arc::clone(&pending_result)}));
+                        scalar:Some(scalar),speech_cutover:false,last_frame:stamp,retired:false,result:Arc::clone(&pending_result)}));
                 }
                 if frame == 5 {
                     let mut pending=flight(ctx).unwrap();
@@ -1292,7 +1414,7 @@ mod tests{
                     }
                     1=>{
                         set_status_result(ctx,scope,true,false,Some(prefs));
-                        store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),scalar:None,
+                        store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),scalar:None,speech_cutover:false,
                             last_frame:frame,retired:false,result:Arc::new(Mutex::new(None))}));
                         retain_pending_status(ctx,scope,prefs,frame);
                         assert!(preference_read_known(ctx)&&read_known(ctx,scope));
@@ -1852,6 +1974,39 @@ mod tests{
                 assert!(public_row_label(&row, &cfg, false, 125, None, None).is_none());
             }
         }
+        cfg.colorblind_mode = Mode::Tritanopia;
+        cfg.colorblind_strength = 0.0;
+        let zero = make_row(Mode::Tritanopia, filter_zero_strength_note());
+        let spoken = format!("{} · {}", base(Mode::Tritanopia), filter_zero_strength_note());
+        assert_eq!(public_row_label(&zero, &cfg, false, 125, None, None), Some((id, spoken.clone())));
+        use crate::bigpicture::focus::reader as focus_reader;
+        let scope = focus_reader::Scope { owner: 1, login: 2, visit: 3, layer: focus_reader::Layer::Page };
+        for visible in [true, false] {
+            let ctx = egui::Context::default();
+            focus_reader::begin(&ctx, true);
+            focus_reader::begin_layer(&ctx, Some(scope));
+            publish_label_map(&ctx, vec![(id, spoken.clone())]);
+            focus_reader::offer_accessibility(&ctx, id, visible);
+            focus_reader::select_with_scope(&ctx, Some(scope), Some(id));
+            assert_eq!(focus_reader::end(&ctx, true), if visible {
+                focus_reader::Effect::Speak(spoken.clone())
+            } else { focus_reader::Effect::None });
+        }
+        let general = make_row(Mode::Tritanopia, filter_row_note(None));
+        assert!(public_row_label(&general, &cfg, false, 125, None, None).is_none());
+        assert!(public_row_label(&zero, &cfg, false, 125, None, Some(Status::Approximate)).is_none());
+        let restore = action_row(RESTORE_FILTER_STRENGTH_ROW, icons::REFRESH,
+            restore_filter_strength_label(), act(|_, _, _| panic!("reader never edits strength")));
+        let restore_id = Id::unique(("bp-set-row", ACCESSIBILITY, RESTORE_FILTER_STRENGTH_ROW));
+        assert_eq!(public_row_label(&restore, &cfg, false, 125, None, None),
+            Some((restore_id, restore_filter_strength_label().into())));
+        let wrong_restore = action_row(RESTORE_FILTER_STRENGTH_ROW, icons::REFRESH,
+            "private fixture", act(|_, _, _| {}));
+        assert!(public_row_label(&wrong_restore, &cfg, false, 125, None, None).is_none());
+        cfg.colorblind_strength = accessibility::DEFAULT_COLORBLIND_STRENGTH;
+        assert!(public_row_label(&zero, &cfg, false, 125, None, None).is_none());
+        assert!(public_row_label(&restore, &cfg, false, 125, None, None).is_none());
+
         cfg.colorblind_mode = Mode::None;
         let wrong = make_row(Mode::None, filter_row_note(Some(Status::HdrPaused)));
         assert!(public_row_label(&wrong, &cfg, false, 125, None, Some(Status::HdrPaused)).is_none());

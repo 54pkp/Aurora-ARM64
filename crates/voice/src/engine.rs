@@ -2783,6 +2783,11 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         // gate and PTT lock from the transport step have been released.
         #[cfg(test)]
         transport.after_step();
+        // Leave can seal this worker after step returned but before dispatch.
+        // Do not turn an already-drained old batch into fresh transport/device
+        // notices or reopen its local media flags. Normal teardown below still
+        // posts the exact committed capture's Closed and terminal failure.
+        if shared.retired.load(Ordering::Acquire) { break 'worker; }
         let receive_cut = events.iter().any(|e| matches!(e, LinkEvent::Lost | LinkEvent::Back));
         if receive_cut {
             // Clear before processing *any* audio in the mixed boundary
@@ -2790,6 +2795,8 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             shared.revise_receive(|rx| rx.discard_boundary_batch(receive_version, &events));
         }
         for e in events.drain(..) {
+            // A previous edge can itself wake the actor and retire this call.
+            if shared.retired.load(Ordering::Acquire) { break 'worker; }
             match e {
                 LinkEvent::Connected => {
                     if !ever_connected {
@@ -2836,7 +2843,11 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         Ok(None) => {}
                         Err(e) => { failure = Some(e); break 'worker; }
                     }
-                    if was_granted { on_event(EngineEvent::NoMic("Voice connection lost; microphone permission cleared".into())); }
+                    // Closed confirms the old stream really shut down. A
+                    // device warning after Leave is not a state of any live room.
+                    if was_granted && !shared.retired.load(Ordering::Acquire) {
+                        on_event(EngineEvent::NoMic("Voice connection lost; microphone permission cleared".into()));
+                    }
                 }
                 LinkEvent::Back => {
                     if ever_connected && lost_at.take().is_some() {
@@ -4440,14 +4451,19 @@ mod tests {
         buf
     }
 
-    fn w17_seed_output(e: &Engine) {
+    fn w17_seed_mixes(mixes: &mut [&mut Mixer]) {
         let mut enc = Encoder::new().unwrap();
-        let mut rx = e.shared.receive.lock().unwrap();
         for seq in 0..8 {
             let mut packet = [0; 500];
             let n = enc.encode(&synthetic_speech(seq), &mut packet).unwrap();
-            rx.mix.push(937, seq as u64, &packet[..n]);
+            for mix in mixes.iter_mut() {
+                mix.push(937, seq as u64, &packet[..n]);
+            }
         }
+    }
+
+    fn w17_seed_output(e: &Engine) {
+        w17_seed_mixes(&mut [&mut e.shared.receive.lock().unwrap().mix]);
     }
 
     fn w17_active(e: &Engine) -> Option<u64> {
@@ -4621,17 +4637,36 @@ mod tests {
         wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
         // Do not stall transport/capture barriers behind the pending audio open.
         e.revoke_microphone();
-        w17_seed_output(&e);
+        // Probe ownership between worker polls. A real-time Pull intentionally
+        // returns silence if the worker is holding the output or receive lock.
+        let resume = pause_voice_worker(&f);
+        let mut reference = Mixer::new(1.0);
+        w17_seed_mixes(&mut [&mut e.shared.receive.lock().unwrap().mix, &mut reference]);
+        let mut expected = [0.0; FRAME];
         for _ in 0..16 {
-            assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0);
+            assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
         }
-        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        let first = w17_sample_output(&f, 0);
+        reference.pull(&mut expected);
+        assert!(rms(&first) > 0.001);
+        assert_eq!(first, expected, "pending B must not consume any of A's first frame");
         f.release_old_output.store(true, Ordering::SeqCst);
+        resume.send(()).unwrap();
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
-            EngineEvent::OutputDeviceApplied { request: 61, result: Err(_), .. }));
+            EngineEvent::OutputDeviceApplied { request: 61, result: Err(error), .. } if error == "fake service refused B"));
+        // The event reports the selection, not a guarantee that the worker
+        // is idle. Observe the first post-rejection pull without retrying it.
+        let resume = pause_voice_worker(&f);
         assert_eq!(w17_active(&e), Some(0));
-        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        assert_eq!(e.with_active_output(|request, route| (request, route.id.clone())),
+            Some((None, "speaker-A".to_owned())));
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME], "late rejected B must stay silent");
+        let second = w17_sample_output(&f, 0);
+        reference.pull(&mut expected);
+        assert!(rms(&second) > 0.001);
+        assert_eq!(second, expected, "rejection must preserve A's next complete frame");
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        resume.send(()).unwrap();
     }
 
     #[test]
@@ -5291,6 +5326,95 @@ mod tests {
         drop(old);
         assert!(!events.try_iter().any(|e| matches!(e, EngineEvent::InputCaptureOpened(_))));
         assert_eq!(first.wire.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn m44r_retired_room_cannot_publish_last_transport_batch_after_rejoin() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let before = proof_context(1);
+        let member = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        let packet = w40_numeric_packet(); // synthetic, in-memory Opus only
+        let (old, fixture, events) = engine_bound(EngineConfig::default(), Some(before.call));
+        wait_for(|| w17_active(&old) == Some(0));
+        assert!(old.set_receive_members(before.call, vec![member]));
+        fixture.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&old, before);
+        let old_input = next_opened(&events);
+
+        // Finish the first step, then arm a second fence with the next batch
+        // already queued. The second pause is *after* the transport removed it
+        // from its queue but *before* the worker dispatches Lost/Back/Audio.
+        let release_first = pause_voice_worker(&fixture);
+        fixture.events.lock().unwrap().extend([
+            LinkEvent::Lost, LinkEvent::Back,
+            LinkEvent::Audio { ssrc: member.ssrc, seq: 901, payload: packet.clone() },
+        ]);
+        let (ready, paused) = mpsc::channel();
+        let (release_batch, resume) = mpsc::channel();
+        assert!(fixture.step_boundary.lock().unwrap().replace((ready, resume)).is_none());
+        release_first.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(fixture.events.lock().unwrap().is_empty());
+        old.retire_call();
+        assert!(!old.input_capture_is_current(&old_input));
+        let next = ptt::PadCall { target: ptt::PadTarget::Room { group: 12, room: 13 },
+            generation: before.call.generation + 1, ..before.call };
+        let (new, second, _) = engine_bound(EngineConfig::default(), Some(next));
+        wait_for(|| w17_active(&new) == Some(0));
+        assert!(new.set_receive_members(next, vec![member])); // same person & SSRC
+        assert_eq!(w17_sample_output(&second, 0), [0.0; FRAME]);
+        release_batch.send(()).unwrap();
+        drop(old); // old worker has drained or discarded its retained batch
+        let late: Vec<_> = events.try_iter().collect();
+        assert!(!late.iter().any(|e| matches!(e, EngineEvent::Connected | EngineEvent::MediaLost |
+            EngineEvent::MediaBack | EngineEvent::NoMic(_) | EngineEvent::NoSpeakers(_))),
+            "post-leave call edge: {late:?}");
+        assert!(late.contains(&EngineEvent::InputCaptureClosed(old_input)));
+        assert_eq!(w17_sample_output(&fixture, 0), [0.0; FRAME]);
+        assert_eq!(w17_sample_output(&second, 0), [0.0; FRAME]);
+        assert_eq!(second.opens.load(Ordering::SeqCst), 0, "listen-only rejoin cannot grant input");
+
+        let mut rx = new.shared.receive.lock().unwrap();
+        let version = rx.version;
+        for seq in 1..9 { assert!(rx.receive(version, member.ssrc, seq, &packet)); }
+        drop(rx);
+        wait_for(|| rms(&w17_sample_output(&second, 0)) > 0.001);
+        assert_eq!(second.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn m44r_leave_between_loss_and_recovery_keeps_close_not_live_room_notices() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let context = proof_context(3);
+        let fixture = Arc::new(FakeState::default());
+        fixture.events.lock().unwrap().push(LinkEvent::Connected);
+        let (tx, events) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let engine = Engine::start_bound(Box::new(FakeTransport(fixture.clone())),
+            EngineConfig::default(), Box::new(FakeAudio(fixture.clone())), Some(context.call),
+            Box::new(move |event| {
+                let loss = event == EngineEvent::MediaLost;
+                let _ = tx.send(event);
+                // A posted Lost is visible and the actor can leave before Back.
+                if loss { let _ = resume.recv_timeout(Duration::from_secs(5)); }
+            }), None);
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), EngineEvent::Connected);
+        wait_for(|| w17_active(&engine) == Some(0));
+        fixture.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&engine, context);
+        let proof = next_opened(&events);
+        fixture.events.lock().unwrap().extend([LinkEvent::Lost, LinkEvent::Back]);
+        loop {
+            if events.recv_timeout(Duration::from_secs(5)).unwrap() == EngineEvent::MediaLost { break; }
+        }
+        engine.retire_call();
+        release.send(()).unwrap();
+        drop(engine);
+        let tail: Vec<_> = events.try_iter().collect();
+        assert!(tail.contains(&EngineEvent::InputCaptureClosed(proof)));
+        assert!(!tail.iter().any(|e| matches!(e, EngineEvent::MediaBack | EngineEvent::NoMic(_)
+            | EngineEvent::NoSpeakers(_))), "post-leave remainder of boundary batch: {tail:?}");
+        assert_eq!(fixture.wire.load(Ordering::SeqCst), 0);
     }
 
     #[test]

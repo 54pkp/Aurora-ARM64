@@ -21,6 +21,9 @@ pub(crate) const SAVE_JOB_CANCELLED: &str = USER_CANCELLED;
 pub(crate) const MANUAL_PCM_OUTPUT_CHANGED: &str = "Manual capture: verified game audio output changed";
 pub(crate) const MANUAL_PCM_MUTED: &str = "Manual capture: verified game audio muted";
 pub(crate) const MANUAL_PCM_FAILED: &str = "Manual capture: game audio recording failed";
+pub(crate) const MANUAL_SOURCE_SHORT: &str = "Manual capture: verified source is short of its closed frame count";
+pub(crate) const MANUAL_TRACK_MISMATCH: &str = "Recording did not contain the approved audio layout";
+pub(crate) const REPLAY_PRESENTATION_MISMATCH: &str = "Replay MP4 video duration differs from decoded interval";
 
 #[cfg(any(target_os = "linux", test))]
 mod recovery;
@@ -1730,6 +1733,22 @@ struct ManualCaptureReceipt {
 impl ManualCaptureReceipt {
     fn accepts_decode(self, decoded: u64) -> bool {
         decoded > 0 && self.frames.is_none_or(|count| count == decoded)
+    }
+
+    fn checked_source_decode(self, decoded: Option<(u64, u64)>) -> Result<(u64,u64), &'static str> {
+        match decoded {
+            Some((ms, frames)) if self.accepts_decode(frames) => Ok((ms, frames)),
+            Some((_, frames)) if frames > 0 && self.frames.is_some_and(|closed| frames < closed) =>
+                Err(MANUAL_SOURCE_SHORT),
+            _ => Err("Recording source could not be decoded completely"),
+        }
+    }
+
+    fn checked_source_audio(self, observed: Option<GameAudioObservation>) -> Result<bool, &'static str> {
+        let observed = observed.ok_or("Recording audio layout could not be verified")?;
+        if observed.tracks != usize::from(self.audio) { return Err(MANUAL_TRACK_MISMATCH); }
+        observed.layout.filter(|&audio| audio == self.audio)
+            .ok_or("Recording audio layout could not be verified")
     }
 
     fn accepts_remux(self, (raw_ms, raw_count): (u64, u64), (ms, count): (u64, u64)) -> bool {
@@ -8457,21 +8476,34 @@ fn scoped_clip_audio_map(expected: bool) -> &'static [&'static str] {
 
 #[cfg(target_os="linux")]
 fn encoded_game_audio(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<bool>{
+    observed_game_audio(probe,path,current)?.layout
+}
+#[cfg(any(target_os="linux",test))]
+struct GameAudioObservation { tracks: usize, layout: Option<bool> }
+#[cfg(target_os="linux")]
+fn observed_game_audio(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<GameAudioObservation>{
     let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-select_streams","a","-show_entries","stream=codec_name,channels,sample_rate",
         "-of","json","-i"]).arg(path),Duration::from_secs(8),current)?;
-    game_audio_layout(&text)
+    observe_game_audio_layout(&text)
 }
 #[cfg(any(target_os="linux",test))]
-fn game_audio_layout(text:&str)->Option<bool>{
+fn game_audio_layout(text:&str)->Option<bool>{ observe_game_audio_layout(text)?.layout }
+#[cfg(any(target_os="linux",test))]
+fn observe_game_audio_layout(text:&str)->Option<GameAudioObservation>{
     let json:serde_json::Value=serde_json::from_str(text).ok()?;
     let streams=json.get("streams")?.as_array()?;
-    match streams.as_slice(){
+    // Only count identifiable audio streams from the bounded, audio-only probe.
+    if !streams.iter().all(|s| s.get("codec_name").and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty())) {
+        return None;
+    }
+    let layout=match streams.as_slice(){
         []=>Some(false),
         [one] if one.get("codec_name")?.as_str()==Some("aac")
             &&one.get("channels")?.as_u64()==Some(2)&&one.get("sample_rate")?.as_str()==Some("48000")=>Some(true),
         _=>None,
-    }
+    };
+    Some(GameAudioObservation { tracks: streams.len(), layout })
 }
 #[cfg(target_os="linux")]
 fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
@@ -10089,10 +10121,12 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         let metadata_ms=fs::File::open(&stage).ok()
             .and_then(|mut file|local::media_manager::clip_mp4_video_limit_ms(&mut file))
             .ok_or("Replay MP4 video presentation bound unavailable")?;
-        if !replay_metadata_duration_valid(begin,end,measured,metadata_ms) {
-            return Err("Replay MP4 video duration differs from decoded interval");
-        }
         if !current(){return Err("Recording publication authorization revoked");}
+        if !replay_metadata_duration_valid(begin,end,measured,metadata_ms) {
+            // A changed stage is not proof that the same video's durations differ.
+            if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
+            return Err(REPLAY_PRESENTATION_MISMATCH);
+        }
         let audio_ok=encoded_game_audio(probe,&stage,&current)==Some(expected_audio)
             && (!expected_audio||probe_replay_audio_coverage(probe,&stage,video,&current).is_some());
         if !current(){return Err("Recording publication authorization revoked");}
@@ -10298,11 +10332,14 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     // completed native write count. A partial decode cannot be a fallback.
     permit.advance_save_job(SaveJobPhase::PreparingSource);
     let current=||permit.valid();
-    let (raw_probe_ms,raw_frames)=verify_video_decode(&ffmpeg,&probe,&part,&current,true)
-        .filter(|&(_,frames)| receipt.accepts_decode(frames))
-        .ok_or("Recording source could not be decoded completely")?;
-    let source_audio=encoded_game_audio(&probe,&part,&current).ok_or("Recording audio layout could not be verified")?;
-    if receipt.audio!=source_audio{return Err("Recording did not contain the approved audio layout");}
+    let decoded=verify_video_decode(&ffmpeg,&probe,&part,&current,true);
+    if !current(){return Err("Recording publication authorization revoked");}
+    source_current()?;
+    let (raw_probe_ms,raw_frames)=receipt.checked_source_decode(decoded)?;
+    let observed_audio=observed_game_audio(&probe,&part,&current);
+    if !current(){return Err("Recording publication authorization revoked");}
+    source_current()?;
+    let source_audio=receipt.checked_source_audio(observed_audio)?;
     let raw_video=probe_manual_clip_av(&probe,&part,raw_frames,raw_probe_ms,receipt.audio,false,&current)
         .ok_or("Recording source audio/video timeline could not be verified")?;
     let raw_ms=raw_video.duration_ms;
@@ -14954,6 +14991,31 @@ mod ui_w10_rolling_replay_tests{
         assert!(replay_aac_coverage(&audio,good).is_some());
         assert!(replay_aac_coverage(&audio,skew).is_some());
         assert!(!replay_output_matches_source(&bad,&source,15));
+    }
+
+    #[test]
+    fn m44j_manual_terminal_requires_measured_source_and_replay_interval() {
+        let source = ManualCaptureReceipt { frames: Some(3), audio: true };
+        let frames = [0_u8; 3];
+        assert_eq!(source.checked_source_decode(Some((67, frames[..2].len() as u64))), Err(MANUAL_SOURCE_SHORT));
+        assert_eq!(source.checked_source_decode(Some((100, frames.len() as u64))), Ok((100, 3)));
+        assert_ne!(source.checked_source_decode(None), Err(MANUAL_SOURCE_SHORT));
+        assert_ne!(source.checked_source_decode(Some((0, 0))), Err(MANUAL_SOURCE_SHORT));
+        assert_ne!(source.checked_source_decode(Some((134, 4))), Err(MANUAL_SOURCE_SHORT));
+        let no_track = r#"{"streams":[]}"#;
+        let one_track = r#"{"streams":[{"codec_name":"aac","channels":2,"sample_rate":"48000"}]}"#;
+        let two_tracks = r#"{"streams":[{"codec_name":"aac"},{"codec_name":"aac"}]}"#;
+        assert_eq!(source.checked_source_audio(observe_game_audio_layout(no_track)), Err(MANUAL_TRACK_MISMATCH));
+        assert_eq!(source.checked_source_audio(observe_game_audio_layout(two_tracks)), Err(MANUAL_TRACK_MISMATCH));
+        assert_eq!(source.checked_source_audio(observe_game_audio_layout(one_track)), Ok(true));
+        let silent = ManualCaptureReceipt { audio: false, ..source };
+        assert_eq!(silent.checked_source_audio(observe_game_audio_layout(one_track)), Err(MANUAL_TRACK_MISMATCH));
+        assert_eq!(silent.checked_source_audio(observe_game_audio_layout(no_track)), Ok(false));
+        for unknown in [r#"{"streams":[{}]}"#, "private/fixture", r#"{"streams":[{"codec_name":"opus"}]}"#] {
+            assert_eq!(source.checked_source_audio(observe_game_audio_layout(unknown)), Err("Recording audio layout could not be verified"));
+        }
+        assert!(replay_metadata_duration_valid(0,30_000,29_999,30_000));
+        assert!(!replay_metadata_duration_valid(0,30_000,29_200,30_000));
     }
 
     #[test]

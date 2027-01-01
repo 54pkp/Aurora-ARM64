@@ -3715,6 +3715,12 @@ impl RunningDrawerReturn {
         self.child_current(bp)
     }
 
+    fn live_running_row(&self, rows: &[steam_ui::main_menu::MainMenuRow]) -> Option<Id> {
+        rows.iter().find(|row| row.id == self.row)
+            .or_else(|| rows.iter().find(|row| row.id == menu_id("running-recording")))
+            .or_else(|| rows.first()).map(|row| row.id)
+    }
+
     fn make_menu(&self, row: Id, now: f64) -> Menu {
         let mut menu = Menu::restored_running_card(now, self.scope, row, self.parent_focus);
         if self.child.source_view(self.scope.app) == View::Main {
@@ -3729,8 +3735,39 @@ impl RunningDrawerReturn {
     }
 }
 
+// After the normal live-row checks, reconfirming the exact running page closes
+// only the drawer. Keep the taken Menu for its normal parent focus handoff.
+fn close_reconfirmed_running_page(
+    menu: &mut Menu, current: &Page, app: AppId, child: RunningDrawerChild, now: f64,
+) -> bool {
+    let closes_only = match child {
+        RunningDrawerChild::Details => true,
+        #[cfg(target_os = "linux")]
+        RunningDrawerChild::CurrentGameMedia => true,
+        _ => false,
+    };
+    if closes_only && *current == child.page(app) {
+        menu.closing = Some(now);
+        return true;
+    }
+    false
+}
+
+// Re-read the receipt at dispatch. A painted Saved row is neither a durable
+// capability nor permission to follow a replacement account, game or launch.
+#[cfg(target_os = "linux")]
+fn running_saved_receipt_current(
+    shown: crate::app::client_lifecycle::RecordingIdentity,
+    live: Option<crate::app::client_lifecycle::RecordingIdentity>,
+    recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
+) -> bool {
+    live == Some(shown)
+        && matches!(recent, Some(crate::app::client_lifecycle::RecentRecordingState::Saved { .. }))
+}
+
+// True means navigation already detached the taken Menu from its surface.
 fn open_running_drawer_child(
-    menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, child: RunningDrawerChild,
+    menu: &mut Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, child: RunningDrawerChild,
 ) -> bool {
     let source_view = child.source_view(app);
     let scope = if source_view == View::Main {
@@ -3750,6 +3787,28 @@ fn open_running_drawer_child(
     {
         return false;
     }
+    // Saved is a list destination, not a generic Media push or a replay ticket.
+    // Decide only after the displayed right-hand card and its input are live.
+    #[cfg(target_os = "linux")]
+    let select_clips = |bp: &mut BigPicture| bp.media.select_running_saved_clips(
+        &mut bp.focus, scope.owner, app, &f.app.local.steam_root, scope.login,
+        bp.page_focus_epoch, f.app.recording_ui.media_revision(scope.owner, app),
+    );
+    #[cfg(target_os = "linux")]
+    if matches!(child, RunningDrawerChild::RecordingMedia) && bp.page() == Page::Media(app) {
+        if select_clips(bp) {
+            // A different filter has no right to restore a row in the previous album.
+            menu.parent_focus = None;
+            bp.recording_fresh_a = false;
+        }
+        menu.closing = Some(f.now);
+        ui.ctx().request_repaint();
+        return false;
+    }
+    if close_reconfirmed_running_page(menu, &bp.page(), app, child, f.now) {
+        // Do not erase an existing return bookmark or begin a fresh visit.
+        return false;
+    }
     let origin = RunningDrawerReturn {
         scope, epochs: f.app.qam_identity_epochs(), surface: bp.surface, tab: bp.tab,
         stack: bp.stack.clone(), visit: bp.page_focus_epoch, child, row: child.row(scope),
@@ -3765,6 +3824,11 @@ fn open_running_drawer_child(
     };
     if !opened {
         return false;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(child, RunningDrawerChild::RecordingMedia) {
+        select_clips(bp);
+        bp.recording_fresh_a = false;
     }
     if origin.signed_scope_current(&f.app.state) {
         ui.ctx().data_mut(|data| data.insert_temp(key, origin));
@@ -3809,11 +3873,8 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
         origin.row
     } else {
         let rows = steam_ui::main_menu::build_running_game_rows(game);
-        let restore = rows.iter().find(|row| row.id == origin.row)
-            .or_else(|| rows.iter().find(|row| row.id == menu_id("running-recording")))
-            .or_else(|| rows.first());
-        let Some(row) = restore else { return false; };
-        row.id
+        let Some(row) = origin.live_running_row(&rows) else { return false; };
+        row
     };
     let menu = origin.make_menu(row, now);
     bp.surface = origin.surface;
@@ -5317,12 +5378,12 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::RunningGuidesNoticeUnavailable) => {}
         #[cfg(target_os = "linux")]
         Some(MenuAction::CurrentGameMedia(id)) => {
-            if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::CurrentGameMedia) {
+            if open_running_drawer_child(&mut menu, bp, ui, f, id, RunningDrawerChild::CurrentGameMedia) {
                 return;
             }
         }
         Some(MenuAction::RunningDetails(id)) => {
-            if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::Details) {
+            if open_running_drawer_child(&mut menu, bp, ui, f, id, RunningDrawerChild::Details) {
                 return;
             }
         }
@@ -5554,7 +5615,7 @@ pub(super) fn show_with_picture_scale(
                             ui.ctx().request_repaint();
                             return;
                         }
-                        if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::RecordingSettings) {
+                        if open_running_drawer_child(&mut menu, bp, ui, f, id, RunningDrawerChild::RecordingSettings) {
                             return;
                         }
                     }
@@ -5578,13 +5639,12 @@ pub(super) fn show_with_picture_scale(
         }
         #[cfg(target_os = "linux")]
         Some(MenuAction::OpenRunningRecordingMedia(launch)) => {
-            use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
-            if super::recording_identity(f.app) == Some(launch)
-                && menu.running_controls_card(&f.app.state, launch.1).is_some() && !bp.recording_drawer_blocked()
-                && matches!(super::recording_controls(f.app, RecordingSurface::RunningMenu).recent,
-                    Some(RecentRecordingState::Saved { .. }))
+            use crate::app::client_lifecycle::RecordingSurface;
+            if menu.running_controls_card(&f.app.state, launch.1).is_some() && !bp.recording_drawer_blocked()
+                && running_saved_receipt_current(launch, super::recording_identity(f.app),
+                    super::recording_controls(f.app, RecordingSurface::RunningMenu).recent)
             {
-                if open_running_drawer_child(&menu, bp, ui, f, launch.1, RunningDrawerChild::RecordingMedia) {
+                if open_running_drawer_child(&mut menu, bp, ui, f, launch.1, RunningDrawerChild::RecordingMedia) {
                     return;
                 }
             }
@@ -6390,7 +6450,9 @@ impl DrawerOpen {
             return closing.is_none().then_some((1.0, false));
         }
         let animating = (closing.is_some() || self.from < 1.0)
-            && now - closing.unwrap_or(self.at) < f64::from(duration);
+            // The curve already samples f32 elapsed time. Match that precision so
+            // the nominal terminal frame cannot hold an otherwise settled layer.
+            && super::ui_motion::motion_before_terminal(now, closing.unwrap_or(self.at), duration);
         if closing.is_some() && !animating {
             return None;
         }
@@ -8307,6 +8369,58 @@ impl DrawerRows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m44i_native_drawer_reversal_has_no_nominal_terminal_wake() {
+        for hz in [60.0, 120.0] {
+            for (name, duration, nominal) in [
+                ("left-Steam", SpMotion::MAIN_MENU_SLIDE_SECS, 0.300_f64),
+                ("right-QAM", 0.24, 0.240),
+            ] {
+                let dt = 1.0 / hz;
+                let start = 128.0;
+                let mut open = DrawerOpen::new(start);
+                let closed_at = start + dt;
+                let before_close = open.position(closed_at, None, duration, false).unwrap().0;
+                assert_eq!(
+                    open.position(closed_at, Some(closed_at), duration, false),
+                    Some((before_close, true)),
+                );
+
+                let reverse_at = closed_at + dt * 1.125;
+                let retracting = open.position(reverse_at, Some(closed_at), duration, false).unwrap().0;
+                assert!(0.0 < retracting && retracting < before_close);
+                open = open.reverse_close(reverse_at, closed_at, duration);
+                assert_eq!(
+                    open.present(reverse_at, None, duration, false),
+                    Some((retracting, true)),
+                );
+
+                let end = reverse_at + nominal;
+                let mut previous = retracting;
+                for i in 1.. {
+                    let jitter = if i % 2 == 0 { -0.125 } else { 0.125 };
+                    let now = reverse_at + dt * (f64::from(i) + jitter);
+                    if now >= end { break; }
+                    let (sample, moving) = open.present(now, None, duration, false).unwrap();
+                    assert!(moving && sample >= previous && sample <= 1.0, "{name} {hz} Hz {i}");
+                    previous = sample;
+                }
+                assert!(open.present(end - dt * 0.125, None, duration, false).unwrap().1);
+                assert_eq!(
+                    open.present(end, None, duration, false), Some((1.0, false)),
+                    "{name} {hz} Hz: terminal open must not request another frame",
+                );
+                assert_eq!(open.present(end + dt, None, duration, false), Some((1.0, false)));
+                assert!(open.position(end + nominal - dt * 0.125, Some(end), duration, false).unwrap().1);
+                assert_eq!(
+                    open.position(end + nominal, Some(end), duration, false), None,
+                    "{name} {hz} Hz: terminal close must release the layer",
+                );
+                assert_eq!(open.position(end + nominal + dt, Some(end), duration, false), None);
+            }
+        }
+    }
 
     #[test]
     fn m41w_steam_quit_cancel_reflow_rejects_the_old_up_and_returns_once_on_fresh_click() {
@@ -11245,6 +11359,225 @@ mod power_tests {
         });
         textures.finish(&mut frame_output);
         picked
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_running_media_and_details_reconfirmation_preserves_the_current_visit() {
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 101;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 7;
+        let model = w26_menu_model(state.playing);
+        let signed = RunningCardScope::signed(&state, 42).unwrap();
+        for (child, target) in [
+            (RunningDrawerChild::CurrentGameMedia, MainMenuTarget::Media),
+            (RunningDrawerChild::Details, MainMenuTarget::GameDetails(42)),
+        ] {
+            for use_pointer in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.surface = super::super::PictureSurface::Launcher;
+                let parent = Page::Game(19);
+                bp.open(parent.clone(), 0.5);
+                let current = child.page(42);
+                bp.open(current.clone(), 1.0);
+                let scroll_key = "synthetic covered-page scroll".to_owned();
+                let saved = bp.scroll.entry(scroll_key.clone()).or_default();
+                saved.pos = 123.0;
+                saved.target = 127.0;
+                let opener = Id::new("covered page focus");
+                bp.focus.current = Some(opener);
+                let stack = bp.stack.clone();
+                let epoch = bp.page_focus_epoch;
+                let scope = MainMenuScope { owner: signed.owner, login: signed.login,
+                    page: epoch, playing_revision: signed.revision, account: Some((signed.owner, signed.login)) };
+                let mut menu = Menu::new(0.0);
+                menu.nav_sounds = false;
+                menu.capture_parent_focus(bp.focus.current);
+                menu.set_view(child.source_view(42));
+                if menu.view == View::RunningGame(42) {
+                    menu.running_origin = Some(signed);
+                }
+                let mut frame = |menu: &mut Menu, presses: &[(Press, bool)], events| {
+                    w26_menu_frame(&ctx, &mut textures, menu, &model, scope, screen, 1.0, 1.0, presses, events)
+                };
+                assert_eq!(frame(&mut menu, &[], vec![]), None);
+                let row = child.row(signed);
+                menu.focus.current = Some(row);
+                assert_eq!(frame(&mut menu, &[], vec![]), None);
+                assert_eq!(menu.focus.current, Some(row));
+                let picked = if use_pointer {
+                    let pos = menu.focus.focused().unwrap().0.center();
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    };
+                    assert_eq!(frame(&mut menu, &[], vec![egui::Event::PointerMoved(pos), button(true)]), None);
+                    frame(&mut menu, &[], vec![button(false)])
+                } else {
+                    frame(&mut menu, &[(Press::A, false)], vec![])
+                };
+                assert_eq!(picked, Some(target.clone()));
+                let action = map_main_menu_target(picked.unwrap(), &state);
+                let (id, child) = match action {
+                    MenuAction::CurrentGameMedia(id) => (id, RunningDrawerChild::CurrentGameMedia),
+                    MenuAction::RunningDetails(id) => (id, RunningDrawerChild::Details),
+                    _ => panic!("the real row must dispatch its running target"),
+                };
+
+                // Both input sources feed the same production post-gate route choice.
+                assert!(close_reconfirmed_running_page(&mut menu, &bp.page(), id, child, 2.0));
+                assert_eq!(menu.closing, Some(2.0));
+                assert!(!menu.navigated);
+                assert_eq!(menu.parent_focus, Some(opener));
+                assert_eq!(frame(&mut menu, &[(Press::A, false)], vec![]), None);
+                assert_eq!(bp.stack, stack);
+                assert_eq!(bp.page_focus_epoch, epoch);
+                assert_eq!(bp.focus.current, Some(opener));
+                let scroll = &bp.scroll[&scroll_key];
+                assert_eq!((scroll.pos, scroll.target), (123.0, 127.0));
+
+                // Distinct child keeps the ordinary one-push/one-pop navigation.
+                let other = match child {
+                    RunningDrawerChild::Details => RunningDrawerChild::CurrentGameMedia,
+                    _ => RunningDrawerChild::Details,
+                };
+                let mut different = Menu::new(2.0);
+                for (other_app, different_child) in [(99, child), (42, other)] {
+                    assert!(!close_reconfirmed_running_page(
+                        &mut different, &bp.page(), other_app, different_child, 3.0,
+                    ));
+                    assert!(different.closing.is_none());
+                }
+                bp.open(other.page(42), 3.0);
+                assert_eq!(bp.stack.len(), stack.len() + 1);
+                bp.back(4.0);
+                assert_eq!(bp.page(), current);
+                bp.back(5.0);
+                assert_eq!(bp.page(), parent);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m45j_saved_running_row_requires_stable_pad_or_primary_touch_and_live_receipt() {
+        use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure};
+        use steam_ui::main_menu::{build_running_game_rows, MainMenuScope, MainMenuTarget, RunningRecording};
+        let launch = (101, 42, 7);
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = launch.0;
+        state.launch_epoch = 9;
+        state.playing = Some(launch.1);
+        state.playing_revision = launch.2;
+        let signed = RunningCardScope::signed(&state, launch.1).unwrap();
+        let saved = Some(Recent::Saved { duration_ms: 3000 });
+        let mut model = w26_menu_model(Some(launch.1));
+        let game = model.running_game.as_mut().unwrap();
+        game.recording_available = true;
+        game.recording = Some(RunningRecording { launch, sealed_ticket: None, savable_ms: None, recent: saved });
+        let target = MainMenuTarget::RecordingMedia(launch);
+        for denied in [None, Some(Recent::Saving), Some(Recent::Failed { reason: RecordingSaveFailure::Unknown })] {
+            game.recording.as_mut().unwrap().recent = denied;
+            assert!(!build_running_game_rows(game).iter().any(|row| row.target == target));
+            assert!(!running_saved_receipt_current(launch, Some(launch), denied));
+        }
+        game.recording.as_mut().unwrap().recent = saved;
+        for replaced in [None, Some((102, 42, 7)), Some((101, 19, 7)), Some((101, 42, 8))] {
+            assert!(!running_saved_receipt_current(launch, replaced, saved));
+        }
+        let scope = MainMenuScope { owner: signed.owner, login: signed.login, page: 3,
+            playing_revision: signed.revision, account: Some((signed.owner, signed.login)) };
+        let row = RunningDrawerChild::RecordingMedia.row(signed);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+        // Each gesture has its own Context, physical contact and persistent texture consumer.
+        for gesture in 0..3 {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::RunningGame(launch.1));
+            menu.running_origin = Some(signed);
+            let mut draw = |m: &mut Menu, model: &steam_ui::main_menu::MainMenuModel, presses: &[(Press, bool)], events| {
+                w26_menu_frame(&ctx, &mut textures, m, model, scope, screen, 1.0, 1.0, presses, events)
+            };
+            assert_eq!(draw(&mut menu, &model, &[], vec![]), None);
+            menu.focus.current = Some(row);
+            assert_eq!(draw(&mut menu, &model, &[], vec![]), None);
+            assert_eq!(menu.focus.current, Some(row));
+            let picked = if gesture == 0 {
+                draw(&mut menu, &model, &[(Press::A, false)], vec![])
+            } else {
+                let pos = menu.focus.focused().unwrap().0.center();
+                let touch = |phase| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+                };
+                let button = |pressed| egui::Event::PointerButton { pos,
+                    button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                assert_eq!(draw(&mut menu, &model, &[], vec![touch(egui::TouchPhase::Start),
+                    egui::Event::PointerMoved(pos), button(true)]), None);
+                if gesture == 2 {
+                    // The old physical contact cannot follow the disappearing Saved row.
+                    let mut expired = model.clone();
+                    expired.running_game.as_mut().unwrap().recording.as_mut().unwrap().recent = None;
+                    assert_eq!(draw(&mut menu, &expired, &[], vec![button(false),
+                        touch(egui::TouchPhase::End), egui::Event::PointerGone]), None);
+                    continue;
+                }
+                draw(&mut menu, &model, &[], vec![button(false),
+                    touch(egui::TouchPhase::End), egui::Event::PointerGone])
+            };
+            assert_eq!(picked, Some(target));
+            assert!(matches!(map_main_menu_target(picked.unwrap(), &state),
+                MenuAction::OpenRunningRecordingMedia(presented)
+                    if running_saved_receipt_current(presented, Some(launch), saved)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m45j_saved_media_direct_back_returns_only_to_a_live_source_row() {
+        use crate::app::client_lifecycle::RecentRecordingState as Recent;
+        use steam_ui::main_menu::{build_running_game_rows, RunningRecording};
+        let scope = RunningCardScope { owner: 101, login: 9, app: 42, revision: 7 };
+        let child = RunningDrawerChild::RecordingMedia;
+        let row = child.row(scope);
+        let parent_focus = Some(Id::new("synthetic-covered-page-row"));
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.surface = super::super::PictureSurface::Launcher;
+        bp.open(Page::Game(19), 1.0);
+        let origin = RunningDrawerReturn { scope, epochs: (1, 2), surface: bp.surface, tab: bp.tab,
+            stack: bp.stack.clone(), visit: bp.page_focus_epoch, child, row,
+            parent_focus, scroll: (83.0, 91.0) };
+        bp.open(child.page(scope.app), 2.0);
+        assert!(origin.child_current(&bp));
+        bp.back(3.0);
+        assert!(origin.returned_to_source(&bp));
+        assert_eq!(bp.page(), Page::Game(19));
+        let mut model = w26_menu_model(Some(scope.app));
+        let game = model.running_game.as_mut().unwrap();
+        game.recording_available = true;
+        game.recording = Some(RunningRecording { launch: (101, 42, 7), sealed_ticket: None,
+            savable_ms: None, recent: Some(Recent::Saved { duration_ms: 3000 }) });
+        assert_eq!(origin.live_running_row(&build_running_game_rows(game)), Some(row));
+        let restored = origin.make_menu(row, 3.0);
+        assert_eq!(restored.focus.current, Some(row));
+        assert_eq!(restored.parent_focus, parent_focus);
+        assert_eq!((restored.scroll.pos, restored.scroll.target), (83.0, 91.0));
+        game.recording.as_mut().unwrap().recent = None;
+        assert_eq!(origin.live_running_row(&build_running_game_rows(game)), Some(menu_id("running-recording")));
+        bp.open(Page::Game(99), 4.0);
+        bp.back(5.0);
+        assert!(!origin.returned_to_source(&bp), "a later pop must not reuse the old opener");
     }
 
     fn w26_menu_model(running: Option<AppId>) -> steam_ui::main_menu::MainMenuModel {

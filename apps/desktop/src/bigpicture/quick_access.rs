@@ -3774,7 +3774,7 @@ fn soundtrack_settings_rows(
                 if let Some(fraction) = fraction {
                     clock.qam_scrub(key.token, fraction)
                 } else {
-                    (delta != 0).then(|| clock.seek_target(delta > 0)).flatten().map(T::Seek)
+                    clock.qam_seek_step(key.token, delta)
                 }
             }
         } else {
@@ -5581,6 +5581,7 @@ pub struct QuickAccess {
     help_owner: Option<model::SteamId>,
     help_support_identity: Option<HelpSupportIdentity>,
     help_support_gate: QamPresentedGate<Id>,
+    home_tour_gate: QamPresentedGate<Id>,
     native_help_paint: Option<NativeHelpPaint>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
@@ -5738,6 +5739,7 @@ impl QuickAccess {
             help_owner: None,
             help_support_identity: None,
             help_support_gate: QamPresentedGate::default(),
+            home_tour_gate: QamPresentedGate::default(),
             native_help_paint: None,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
@@ -6527,6 +6529,14 @@ impl QuickAccess {
         drawer.select_steam_tab(SteamRailTab::Help);
         drawer.help_state.focus.current = Some(HelpEntry::Support.id());
         drawer.pending_sound = None;
+        drawer
+    }
+
+    pub(super) fn from_replay_shortcuts(now: f64) -> Self {
+        let mut drawer = Self::from_support_back(now);
+        drawer.body_input_gate.selected(SteamRailTab::Help);
+        drawer.help_visit = HelpVisit::Guide { shortcuts: true };
+        enter_help_view(&mut drawer.help_state, qa_id("help-detail-back"));
         drawer
     }
 
@@ -10589,6 +10599,7 @@ fn show_with_geometry(
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
+    let mut home_tour_opened = false;
     if pinned && drawer.pad_order.page.is_none() {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(outer_clip);
@@ -10896,10 +10907,46 @@ fn show_with_geometry(
         }
 
 
-        dispatch_local_help_support(&mut help_nav, help_support, |owner| {
-            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            bp.open_support_from_qam(owner, f.now);
-        })
+        // A launcher Help row may hand off only after a complete, neutral
+        // presentation of this same root. Never replace a running game.
+        let launcher = steam_skin && !drawer_surface && !bp.in_game()
+            && bp.playback == super::Playback::Idle && f.app.state.playing.is_none();
+        let ctx = rows.ui.ctx();
+        let admit = launcher && matches!(drawer.help_visit, HelpVisit::Root)
+            && drawer.closing.is_none() && steam_tab_clicked.is_none() && tab_clicked.is_none() && scoped_input_active
+            && rows.active && source_active && focused && modal_clear && !animating && !editing
+            && !body_input_blocked && !manual_scroll && !close && !f.app.exiting
+            && !f.app.overlay.is_visible() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+            && native_qam_uncovered(bp, ctx) && ctx.current_pass_index() == 0
+            && !ctx.will_discard() && rows.ui.is_visible() && !rows.ui.is_sizing_pass()
+            && rows.ui.is_enabled() && rows.ui.opacity() >= 0.99;
+        let row = ctx.viewport(|v| v.this_pass.widgets.get(HelpEntry::Guide.id()).map(|w|(w.rect,w.interact_rect,w.enabled)))
+            .filter(|(rect,hit,enabled)| admit && *enabled && rect.is_positive() && rect == hit
+                && body_clip.intersect(rows.ui.clip_rect()).contains_rect(*rect));
+        let scope = row.map(|(rect,_,_)| Id::unique((drawer.instance, drawer.visit, drawer.footer_help_visit,
+            help_identity, wake_epoch, bp.page_focus_epoch, ctx.viewport_id(),
+            [rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()])));
+        let ready = drawer.home_tour_gate.observe(scope, input_frame);
+        let neutral = !input.press && !input.help_back && !input.block_activate && input.dir.is_none()
+            && input.stick == 0.0 && super::steam_ui::home::replay_input_neutral(ctx);
+        if drawer.home_tour_gate.presented(input_frame, row.is_some(), neutral) { ctx.request_repaint(); }
+        let edge = !input.help_back && !input.block_activate && input.dir.is_none() && input.stick == 0.0
+            && (input.press || ctx.input(|i| i.pointer.primary_released()));
+        if let Some(opened) = route_home_replay(&mut help_nav, launcher, ready && row.is_some() && edge, || {
+            drawer.home_tour_gate.spend(input_frame);
+            bp.begin_home_replay(f.now, input_frame,
+                (f.app.state.steam_id, f.app.qam_identity_epochs().0, f.app.state.launch_epoch),
+                ctx.viewport_id())
+        }) {
+            home_tour_opened = opened;
+            if opened { play_sound(ctx, bp, f, Cue::Confirm); }
+            opened
+        } else {
+            dispatch_local_help_support(&mut help_nav, help_support, |owner| {
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                bp.open_support_from_qam(owner, f.now);
+            })
+        }
     } else {
         match active_section {
             Section::System => {
@@ -11986,7 +12033,7 @@ fn show_with_geometry(
     }
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
-    } else if !soundtrack_opened {
+    } else if !soundtrack_opened && !home_tour_opened {
         bp.quick_access = Some(drawer);
     }
     native_paint
@@ -13262,6 +13309,81 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     }))
 }
 
+// Verify a raw, global primary Up against the rail that actually owns the point.
+// A subsequent hover in the same input batch is not part of the gesture.
+fn qam_rail_up(ui: &Ui, grab: Rect, at: egui::Pos2) -> Option<egui::Pos2> {
+    (grab.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id())).then_some(at)
+}
+
+// Native touch includes projected pointer edges. Remember the physical finger,
+// not its projected primary button: a second/missing End must not finish it.
+fn qam_notch_contact(ui: &Ui, item: Id, active: bool, grab: Rect) -> (bool, Option<egui::Pos2>) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let key = item.with(("qam-notch-finger", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (press, up, down, finger, start, end, bad, any_touches) = ui.input(|i| {
+        let (mut press, mut up, mut finger, mut start, mut end) = (None, None, None, None, None);
+        let mut bad = i.multi_touch().is_some();
+        for event in &i.raw.events {
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    if pressed { bad |= press.replace(pos).is_some() || up.is_some(); }
+                    else { bad |= up.replace(pos).is_some(); }
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let token = (device_id, id);
+                    bad |= finger.replace(token).is_some_and(|old| old != token)
+                        || end.is_some() || !grab.contains(pos);
+                    match phase {
+                        TouchPhase::Start => bad |= start.replace(pos).is_some(),
+                        TouchPhase::End => end = Some(pos),
+                        TouchPhase::Cancel => bad = true,
+                        TouchPhase::Move => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        (press, up, i.pointer.primary_down(), finger, start, end, bad, i.any_touches())
+    });
+    type Hold = (u64, egui::TouchDeviceId, egui::TouchId);
+    let press_ok = press.is_none_or(|p| grab.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    let valid = ui.ctx().data_mut(|d| {
+        let prior = d.get_temp::<Hold>(key).filter(|(f, _, _)| *f == frame || f.checked_add(1) == Some(frame));
+        d.remove::<Hold>(key);
+        if !active || !press_ok || bad { return false; }
+        let prior = prior.map(|(_, dev, id)| (dev, id));
+        if prior.is_none() && finger.is_none() { return !any_touches; } // ordinary mouse, no held fingers
+        let held = if start.is_some() && prior.is_none() { finger } else { prior };
+        if held.is_none() || finger.is_some_and(|f| Some(f) != held)
+            || start != press || end != up || (start.is_some() && prior.is_some()) || (up.is_some() && any_touches)
+        { return false; }
+        if down && up.is_none() && let Some((dev, id)) = held { d.insert_temp(key, (frame, dev, id)); }
+        true
+    });
+    (valid, up)
+}
+
+// Runs after proof/geometry admission for mode, filter or the authorized GPU.
+// This computes an edit candidate only; it cannot change a preference or device.
+#[allow(clippy::too_many_arguments)]
+fn qam_notch_pointer_target(
+    ui: &Ui, owner: Id, item: Id, grab: Rect, clip: Rect, bar: Rect, active: bool,
+    count: usize, over: bool, down: bool, pointer_up: bool,
+) -> Option<usize> {
+    let layer = ui.layer_id();
+    let to_global = ui.ctx().layer_transform_to_global(layer).unwrap_or_default();
+    let (single, raw_up) = qam_notch_contact(ui, item, active, to_global * grab);
+    let up = raw_up.and_then(|at| qam_rail_up(ui, to_global * grab, at));
+    let (released, _) = primitives::visible_selection_pointer(
+        ui, owner.with(layer), to_global * grab, to_global * clip, single,
+        pointer_up && up.is_some(), over && down,
+    );
+    if !released { return None; }
+    let fraction = (((to_global.inverse() * up?).x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+    Some((fraction * (count - 1) as f32).round() as usize)
+}
+
 fn qam_fps_pad_scope(frame: &QamPerfEditFrame, paint: QamPerfFpsPaint, viewport: egui::ViewportId) -> Id {
     let rect = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
     frame.owner.with(("physical-fps", viewport, frame.profile, paint.item))
@@ -13366,13 +13488,20 @@ fn qam_perf_fps_edit<T>(
     // One bounded capture per rail. Any owner/profile/geometry interruption
     // makes touch false and removes it instead of storing inactive owners.
     // A drag can end without an egui click: use the raw primary release.
+    // Hover can move again after Up in the same native batch. Judge Up at
+    // its own global position, against this layer's current visible rail;
+    // a later hover must neither cancel a valid release nor rescue a miss.
+    let layer = rows.ui.layer_id();
+    let to_global = ctx.layer_transform_to_global(layer).unwrap_or_default();
+    let grab_global = to_global * grab;
+    let release = raw_release.and_then(|at| qam_rail_up(rows.ui, grab_global, at));
     let (released, _) = primitives::visible_selection_pointer(
-        rows.ui, paint.item.with("paired-fps-rail"), grab, paint.visible, stable && touch,
-        over_rail && pointer_up && raw_release.is_some(), over_rail && pointer_down,
+        rows.ui, paint.item.with("paired-fps-rail"), grab_global, to_global * paint.visible, stable && touch,
+        pointer_up && release.is_some(), over_rail && pointer_down,
     );
     let from_pointer = released;
     let edit = if released {
-        QamPerfFpsInput::Pointer(raw_release?)
+        QamPerfFpsInput::Pointer(to_global.inverse() * release?)
     } else if delta != 0 {
         QamPerfFpsInput::Step(delta.signum())
     } else {
@@ -14350,10 +14479,7 @@ fn qam_scoped_notch_rail(
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
     let discard = ctx.will_discard();
-    let (down, release) = rows.ui.input(|i| (
-        i.pointer.primary_down(),
-        i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten(),
-    ));
+    let (down, pointer_up) = rows.ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     let over = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
     // GPU and FPS share the existing single physical directional inbox; only
     // the visible focused rail can own its scope. Keep the other notch tracks
@@ -14435,7 +14561,7 @@ fn qam_scoped_notch_rail(
             frame.gpu_keys_owned = eligible && focus_matches && horizontal_held
                 && (owns_keys || (fresh_key && stable && delta != 0 && step_allowed));
             let ready_pad = frame.input.track_pad && eligible && focus_matches
-                && !frame.input.pad_boundary && !frame.input.a && !down && release.is_none();
+                && !frame.input.pad_boundary && !frame.input.a && !down && !pointer_up;
             frame.gpu_pad_scope = ready_pad.then(|| previous.and_then(|before| before.gpu_pad_scope)
                 .unwrap_or_else(|| frame.owner.with(("physical-gpu", viewport, frame.profile, item, frame.number))));
             let previous_pad = previous.filter(|before| before.gpu_pad_scope == frame.gpu_pad_scope);
@@ -14462,16 +14588,23 @@ fn qam_scoped_notch_rail(
         qam_fps_pad_accept(input::take_qam_fps_pad(ctx, owner, before, dir), held));
     let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
     if eligible && ((!stable && (focused || over)) || register_pad) { ctx.request_repaint(); }
-    let (released, _) = primitives::visible_selection_pointer(
-        rows.ui, owner, grab, clip, stable && touch,
-        over && release.is_some(), over && down,
-    );
-    let next = if released {
-        let fraction = ((release?.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        let point = (fraction * (count - 1) as f32).round() as usize;
+    // Output-color receipts have their own explicit capture retirement contract.
+    // Leave that action path intact; only the profile/GPU notches share FPS Up.
+    let point = if color_revision.is_some() {
+        let release = rows.ui.input(|i| pointer_up.then(|| i.pointer.interact_pos()).flatten());
+        let (accepted, _) = primitives::visible_selection_pointer(rows.ui, owner, grab, clip, stable && touch,
+            over && release.is_some(), over && down);
+        release.filter(|_| accepted).map(|p| {
+            (((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize
+        })
+    } else {
+        qam_notch_pointer_target(rows.ui, owner, item, grab, clip, bar, stable && touch,
+            count, over, down, pointer_up)
+    };
+    let next = if let Some(point) = point {
         if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, Some(point), 0)? }
         else { point }
-    } else if stable && !down && release.is_none() && delta != 0 {
+    } else if stable && !down && !pointer_up && delta != 0 {
         if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, None, delta)? }
         else if delta > 1 { (selected + 1) % count }
         else { (selected as i32 + delta.signum()).clamp(0, count as i32 - 1) as usize }
@@ -14485,13 +14618,101 @@ fn qam_scoped_notch_rail(
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         if gate.used_frame == Some(number) { return None; }
         gate.used_frame = Some(number);
-        if gpu && !released && let Some(frame) = &mut gate.current {
+        if gpu && point.is_none() && let Some(frame) = &mut gate.current {
             if let Some(hold) = pad_hold { frame.gpu_pad_hold = Some(hold); }
             frame.gpu_expected_proof = frame.gpu_proof.as_ref()
                 .and_then(|proof| proof.after_rail_target(next));
         }
         Some(next)
     })
+}
+
+#[test]
+fn m44t_nonfps_notches_use_real_release() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase};
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 280.0));
+    let bar = Rect::from_min_max(pos2(50.0, 95.0), pos2(350.0, 105.0));
+    let offset = vec2(32.0, 16.0);
+    let start = bar.left_center() + offset;
+    let end = bar.right_center() + offset;
+    let other = bar.center() + offset;
+    let away = end + vec2(0.0, 52.0);
+    let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let touch = |id, phase, pos| Event::Touch { device_id: TouchDeviceId(7), id: TouchId(id), phase, pos, force: None };
+    let press = || vec![Event::PointerMoved(start), edge(start, true)];
+    let up = |at, after| vec![edge(at, false), Event::PointerMoved(after)];
+    // Mode/filter exercise the live admission path. For GPU, exercise the very
+    // same post-admission entry without fabricating a device capability; the
+    // generation/target proof itself is tested in perf_profile's GPU regressions.
+    for (key, count) in [("perf-profile-scaling-mode", 5), ("perf-profile-scaling", 3), ("perf-gpu-mhz", 4)] {
+        let ctx = egui::Context::default();
+        let item = qa_id(key);
+        let theme = Theme::daylight();
+        let frame = |events: Vec<Event>, live: bool, clip: Rect, shift, covered: bool| {
+            let mut result = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ctx.set_transform_layer(ui.layer_id(), egui::emath::TSTransform::from_translation(shift));
+                if covered {
+                    egui::Area::new(Id::unique("notch-occluder")).order(egui::Order::Foreground)
+                        .fixed_pos(end - vec2(10.0, 10.0)).movable(false).show(&ctx, |ui| {
+                            ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                        });
+                }
+                if key == "perf-gpu-mhz" {
+                    let grab = bar.expand2(vec2(12.0, 15.0)).intersect(clip);
+                    let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                    result = qam_notch_pointer_target(ui, item, item, grab, clip, bar, live, count,
+                        ui.rect_contains_pointer(grab), down, released);
+                } else {
+                    begin_qam_perf_edits(&ctx, Id::unique("notch-visit"), screen,
+                        QamPerfEditInput { eligible: live, touch: true, ..Default::default() });
+                    qam_perf_edit_profile(&ctx, client::perf_profile::ProfileScope::Global, false, false);
+                    let mut focus = Focus::default();
+                    let rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                        span: Rangef::new(40.0, 390.0), y: 55.0, s: 1.0, active: live,
+                        place: Place::Page, open_style: true };
+                    result = qam_scoped_notch_rail(&rows, Step { item: None, delta: 0 }, item, clip, bar,
+                        false, None, Some((1u8 << count) - 1), count, 0);
+                    let _ = end_qam_perf_edits(&ctx);
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        let draw = |events| frame(events, true, screen, offset, false);
+        assert_eq!(draw(vec![]), None);
+        for (at, after, want) in [(end, away, Some(count - 1)), (away, end, None), (end, other, Some(count - 1))] {
+            assert_eq!(draw(press()), None);
+            assert_eq!(draw(up(at, after)), want, "{key}: release, not later hover");
+            assert_eq!(draw(up(end, other)), None, "{key}: duplicate Up");
+        }
+        assert_eq!(draw(press()), None);
+        assert_eq!(frame(up(end, other), false, screen, offset, false), None, "{key}: disabled at Up");
+        draw(vec![]);
+        assert_eq!(draw(press()), None);
+        assert_eq!(frame(up(end, other), true, screen, offset + vec2(4.0, 0.0), false), None,
+            "{key}: capture cannot follow a changed transform");
+        draw(vec![]);
+        assert_eq!(draw(press()), None);
+        let clipped = Rect::from_min_max(screen.min, pos2(bar.right() - 1.0, screen.bottom()));
+        assert_eq!(frame(up(end, other), true, clipped, offset, false), None, "{key}: clipped target");
+        frame(vec![], true, screen, offset, true);
+        frame(vec![], true, screen, offset, true);
+        assert_eq!(frame(press(), true, screen, offset, true), None);
+        assert_eq!(frame(up(end, other), true, screen, offset, true), None, "{key}: Up under another layer");
+        assert_eq!(frame(vec![edge(end, true), edge(other, false)], true, screen, offset, true), None,
+            "{key}: a covered Down cannot lend authority to a visible same-packet Up");
+        draw(vec![]);
+        draw(vec![]);
+        let native = || vec![Event::PointerMoved(start), edge(start, true), touch(1, TouchPhase::Start, start)];
+        assert_eq!(draw(native()), None);
+        assert_eq!(draw(vec![edge(end, false), touch(2, TouchPhase::End, end), Event::PointerMoved(other)]), None,
+            "{key}: a second finger cannot spend the first press");
+        assert_eq!(draw(vec![touch(1, TouchPhase::End, end), Event::PointerGone]), None, "{key}: no late replay");
+        assert_eq!(draw(native()), None);
+        assert_eq!(draw(vec![edge(end, false), touch(1, TouchPhase::End, end), Event::PointerGone]), Some(count - 1),
+            "{key}: a fresh single native contact remains usable");
+    }
 }
 
 #[test]
@@ -17042,6 +17263,20 @@ fn w28_qam_output_requires_pair_of_visible_frames_separate_confirm_and_b_cancels
     assert!(qam.observe(view(2, 7)));
     assert_eq!(qam.choose(&old, &inventory, 0, true), Some(new));
     assert!(!qam.observe(None), "offscreen/covered row cannot retain proof");
+    let replacement = make(3, "other");
+    let mut twin = replacement.clone(); twin.label = "new".into();
+    let mut old = old; old.label = "new".into();
+    let live_only = [old.clone(), twin.clone()];
+    assert!(!qam.observe(view(7, 12)));
+    assert!(qam.observe(view(7, 13)));
+    assert_eq!(qam.choose(&old, &live_only, 1, false), None);
+    assert_eq!(qam.preview, Some(twin.clone()));
+    assert!(!qam.observe(None)); // projected proof lost: no Apply or migration
+    assert!(!qam.observe(view(8, 14)));
+    assert!(qam.observe(view(8, 15)));
+    assert_eq!(qam.choose(&old, &live_only, 0, true), None);
+    assert!(qam.observe(view(8, 16)));
+    assert_eq!(qam.choose(&old, &live_only, 0, true), Some(twin));
 }
 
 #[test]
@@ -17214,21 +17449,26 @@ fn steam_qam_output_row(
     let route = c.qam_output_generation();
     let (rect, whole) = qam_output_geometry(rows);
     let strip = whole.and_then(|_| quick_settings::OutputRouteLabelLine::new(rect, rows.s));
-    let scoped_inventory = if current.is_some() { c.outputs.as_slice() } else { &[] };
-    let label_witness = (route, c.settings_output_generation(), c.settings_output_lease().is_some());
+    let proof = current.as_ref().and_then(|out| c.qam_switch_choices(out, Instant::now()));
+    if let Some((_, remaining)) = proof { ctx.request_repaint_after(remaining); }
+    // The generic observed current is still useful without a switch proof.
+    // Neither the legacy list nor a Settings volume/route lease can grant an arrow.
+    let scoped_inventory = proof.map_or(current.as_slice(), |(choices, _)| choices);
+    let label_witness = (route, current_wake_epoch(), proof.is_some());
     let labelled = qam.sync_output_labels(scope, label_witness, scoped_inventory);
     let presentation_ready = labelled && strip.as_ref().is_some_and(|strip| {
         qam.faces.max_ordinal().is_some_and(|max| strip.badge_fits(rows.ui.painter(), max))
     });
     let item = qa_id("system-output");
     let focused_before = rows.focus.current == Some(item);
-    let candidates = c.outputs.len() > 1
-        && current.as_ref().is_some_and(|out| c.outputs.contains(out));
-    let focusable = available && rows.active && rows.ui.is_enabled() && candidates && scope.is_some();
+    let candidates = proof.is_some();
+    // Keep the read-only card in the scroll traversal, even with no writable destination.
+    let focusable = available && rows.active && rows.ui.is_enabled() && scope.is_some() && current.is_some();
     let busy = c.pending_audio || c.switching;
     // Keep scroll/focus registration through readback, but only complete,
     // visible, idle frames can grant direction, preview, or confirmation.
-    let ready = focusable && !busy && presentation_ready && !ctx.will_discard();
+    let ready = focusable && candidates && !busy && presentation_ready && !ctx.will_discard()
+        && rows.ui.is_visible() && rows.ui.opacity() >= 0.99 && super::handoff::focused(&ctx);
     let palette = SteamSkinPalette::steam_deck_dark();
     let hit = qam_output_contact(rows, item, rect, whole, focusable, !ready);
     let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -17264,7 +17504,7 @@ fn steam_qam_output_row(
         } else { (0, false) };
         if delta != 0 || confirm {
             consumed = true;
-            command = qam.choose(current, &c.outputs, delta, confirm);
+            command = qam.choose(current, scoped_inventory, delta, confirm);
             ctx.request_repaint();
         }
     }
@@ -17321,7 +17561,7 @@ fn steam_qam_output_row(
         rows.note(t!("Checking changes…"));
     } else {
         qam.receipt = None;
-        if current.is_none() || c.outputs.is_empty() {
+        if !candidates {
             rows.note(t!("Output selection unavailable."));
         }
     }
@@ -17749,8 +17989,35 @@ fn steam_quick_settings_rows(
         });
         adaptive_row_paint.for_frame(scope, ctx.cumulative_frame_nr(), !ctx.will_discard(), live)
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_scope_key = Id::new(("native-qam-paired-owner", ctx.viewport_id()));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_owner = (bluetooth_navigation_available && input_clear && !f.app.demo && !f.app.exiting
+        && !ctx.will_discard() && super::handoff::focused(&ctx) && ctx.viewport_id() == egui::ViewportId::ROOT
+        && ctx.current_pass_index() == 0 && rows.ui.is_enabled() && rows.ui.is_visible()
+        && rows.ui.opacity() >= 0.99 && !f.app.resume.as_ref().is_some_and(|r| r.has_pending()))
+        .then(|| Id::new((f.app.state.steam_id, login, f.app.state.launch_epoch,
+            f.app.state.playing_revision, bp.page_focus_epoch, drawer_instance, drawer_visit,
+            ctx.viewport_id(), ctx.pixels_per_point().to_bits(), current_wake_epoch())));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(bt_scope_key, (bt_owner, frame)));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let paired = if let Some(owner) = bt_owner.filter(|_| bluetooth_enabled == Some(true)
+        && bluetooth_disabled.is_none() && !sys.controls.pending_radio && radio_pending.is_none()) {
+        let scope = settings::QamPairedVisit::current(bp, f, &ctx);
+        settings::qam_paired_devices(&mut bp.settings, f, &ctx, scope, owner)
+    } else { Vec::new() };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let bt_faces: Vec<_> = paired.iter().map(|d| d.face.clone()).collect();
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        bt_devices: &bt_faces,
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        bt_devices: &[],
         pad_order_token,
         audio_navigation_available,
         brightness_disabled, brightness_pending, microphone_disabled, microphone_placeholder,
@@ -17876,7 +18143,8 @@ fn steam_quick_settings_rows(
                     format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
                 }
             })
-            .or_else(|| reader_quick_settings_label(id, &model))).or_else(||
+            .or_else(|| reader_quick_settings_label(id, &model)))
+            .or_else(|| availability.bt_devices.iter().find(|dev| dev.id == id).map(|dev| dev.label.clone())).or_else(||
             quick_settings::bluetooth_navigation_visible(&model, availability)
                 .then(|| BluetoothSettingsEntry::from_id(id).map(|entry| entry.label().to_owned())).flatten())
     {
@@ -18005,15 +18273,16 @@ fn steam_quick_settings_rows(
                 play_sound(&ctx,bp,f,Cue::Confirm); ctx.request_repaint();
             }
         }
-        QuickSettingsSectionIntent::SetBrightness(pct) => {
+        QuickSettingsSectionIntent::SetBrightness(change) => {
+            let pct = change.percent();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if can_set_brightness && accepts_quick_writes
                 && let Some(seen) = backlight.as_ref().map(|sample| sample.borrowed())
                 && super::system::display_ergonomics::handheld_backlight(&bp.sys_status, f.app.demo) == Some(seen)
             {
                 let current = Some(seen.percent);
-                let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-                if let Some(target) = seen.key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
+                let absolute = matches!(change, quick_settings::QuickLevelChange::Absolute(_));
+                if let Some(target) = seen.key.level_target(current, pct, absolute).filter(|target| Some(*target) != current) {
                     if bp.system.set_light_from_readback(seen, target, &ctx) {
                         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     } else {
@@ -18210,6 +18479,44 @@ fn steam_quick_settings_rows(
                     return true;
                 }
             }
+        }
+        QuickSettingsSectionIntent::BluetoothDevice { row, publication } => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(owner) = bt_owner
+                && let Some(device) = paired.iter().find(|d| d.face.id == row && d.face.publication == publication)
+                && rows.focus.current == Some(row) && rows.focus.exists(row) && !ctx.will_discard()
+                && accepts_quick_writes && input_clear && !bp.in_game() && native_qam_uncovered(bp, &ctx)
+                && bp.sys_status.controls.radios.bluetooth == super::system::RadioState::On
+                && !bp.sys_status.controls.pending_radio && qam_radio.pending().is_none()
+                && device.current(&bp.settings, Instant::now()) {
+                if device.connected() {
+                    if let (Some(scope), Some(scroll)) = (drag_scope, quick_settings::current_navigation_scroll(&ctx)) {
+                        let recall = BluetoothQamRecall { entry: BluetoothSettingsEntry::Options, scope, scroll };
+                        if bp.open_bluetooth_settings_from_qam(recall, f.now) {
+                            device.handoff(bp, f, &ctx);
+                            play_sound(&ctx, bp, f, Cue::Confirm);
+                            return true;
+                        }
+                    }
+                } else {
+                    let guard = ctx.clone();
+                    let wake = current_wake_epoch();
+                    let live = move || {
+                        let frame = guard.cumulative_frame_nr();
+                        current_wake_epoch() == wake && super::handoff::focused(&guard)
+                            && guard.data(|d| d.get_temp::<(Option<Id>, u64)>(bt_scope_key))
+                                .is_some_and(|(o, seen)| o == Some(owner)
+                                    && frame.checked_sub(seen).is_some_and(|age| age <= 1))
+                    };
+                    let (target, at) = device.connect_target();
+                    if bp.system.connect_painted_bluetooth(target, at, live, &ctx) {
+                        play_sound(&ctx, bp, f, Cue::Confirm);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _ = (row, publication);
         }
         QuickSettingsSectionIntent::OpenBluetoothSettings(entry) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -23862,6 +24169,32 @@ fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &
 }
 
 // Local navigation only. The Support page still owns all external confirmation.
+// Even a refused launcher navigation consumes this local proposal; the game
+// drawer always retains its existing guide and shortcut fallback.
+fn route_home_replay(nav: &mut Option<HelpNav>, launcher: bool, presented_edge: bool,
+    open: impl FnOnce() -> bool) -> Option<bool> {
+    if !launcher || *nav != Some(HelpNav::Enter(HelpEntry::Guide)) { return None; }
+    *nav = None;
+    Some(presented_edge && open())
+}
+
+#[test]
+fn m44j_guide_route_refusal_keeps_drawer_game_retains_local_shortcuts() {
+    let guide = Some(HelpNav::Enter(HelpEntry::Guide));
+    let mut nav = guide;
+    assert_eq!(route_home_replay(&mut nav, true, false, || panic!("stale")), Some(false));
+    assert!(nav.is_none());
+    nav = guide; assert_eq!(route_home_replay(&mut nav, true, true, || false), Some(false));
+    assert!(nav.is_none()); // rejected navigation does not enter the drawer fallback
+    nav = guide; assert_eq!(route_home_replay(&mut nav, false, true, || panic!("game")), None);
+    assert_eq!(nav, guide);
+    let mut visit=HelpVisit::Root; let mut page=SectionState::default();
+    apply_help_nav(&mut visit,&mut page,nav.unwrap(),HelpSupport::Offline);
+    assert!(matches!(visit,HelpVisit::Guide {shortcuts:false}));
+    apply_help_nav(&mut visit,&mut page,HelpNav::ShowShortcuts,HelpSupport::Offline);
+    assert!(matches!(visit,HelpVisit::Guide {shortcuts:true}));
+}
+
 fn dispatch_local_help_support(nav: &mut Option<HelpNav>, support: HelpSupport, open: impl FnOnce(SteamId)) -> bool {
     if *nav == Some(HelpNav::Enter(HelpEntry::Support)) && let HelpSupport::Local(owner) = support {
         *nav = None;
@@ -24618,7 +24951,8 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
         assert_eq!(paint_frame(None, false, true, vec![]), None);
         for (i, entry) in HelpEntry::ALL.into_iter().enumerate() {
             let entered = Some(HelpNav::Enter(entry));
-            assert_eq!(paint_frame(Some(entry.id()), true, true, vec![]), entered);
+            let pad_event=paint_frame(Some(entry.id()), true, true, vec![]);
+            assert_eq!(pad_event, entered);
             assert_eq!(paint_frame(Some(entry.id()), true, false, vec![]), None);
             let pos = pos2((span.min + span.max) * 0.5, y + row_step * i as f32 + row_height * 0.5);
             assert!(clip.contains(pos));
@@ -24627,7 +24961,22 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
             };
             assert_eq!(paint_frame(None, false, true, vec![]), None);
             assert_eq!(paint_frame(None, false, true, vec![egui::Event::PointerMoved(pos), pointer(true)]), None);
-            assert_eq!(paint_frame(None, false, true, vec![pointer(false)]), entered);
+            let tap_event=paint_frame(None, false, true, vec![pointer(false)]);
+            assert_eq!(tap_event, entered);
+            if entry == HelpEntry::Guide {
+                for mut event in [pad_event,tap_event] {
+                    let mut replay=None;
+                    let frame=ctx.cumulative_frame_nr();
+                    assert_eq!(route_home_replay(&mut event,true,true,|| {
+                        replay=super::steam_ui::home::HomeReplay::after_navigation(frame,(None,1,1),ctx.viewport_id(),|tab| {
+                            assert!(matches!(tab,super::Tab::Home)); Some(9)
+                        });
+                        replay.is_some()
+                    }),Some(true));
+                    assert!(event.is_none());
+                    super::steam_ui::home::replay_tests::require_first_visible(&ctx,replay.unwrap());
+                }
+            }
         }
     }
 }
@@ -28943,7 +29292,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
 
     // Verify slider stepping and toggle intents on the exact 8 official controls.
     for (focused_key, step, press, expected) in [
-        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetBrightness(52))),
+        ("brightness", Step { item: Some(qa_id("brightness")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetBrightness(quick_settings::QuickLevelChange::Step(52)))),
         ("volume", Step { item: Some(qa_id("volume")), delta: -1 }, false, Some(QuickSettingsSectionIntent::SetVolume(5))),
         ("microphone", Step { item: Some(qa_id("microphone")), delta: 1 }, false, Some(QuickSettingsSectionIntent::SetMicrophone(82))),
         ("system-airplane", Step { item: None, delta: 0 }, true, Some(QuickSettingsSectionIntent::ToggleAirplaneMode(true))),

@@ -173,15 +173,17 @@ impl PresentedRowsLayout {
             && y >= self.clip.top() && y + self.row_height <= self.clip.bottom()
     }
 
-    fn lost_visible_anchor(self, before: Self, old: usize, current: usize) -> bool {
-        // The same settled viewport lost a visible identity because its row
-        // moved, not because the user scrolled or a different viewport opened.
+    fn same_viewport(self, before: Self) -> bool {
         self.top == before.top
             && self.clip == before.clip
             && self.row_height == before.row_height
             && self.rows.pitch == before.rows.pitch
-            && before.full_row(old)
-            && !self.full_row(current)
+    }
+
+    fn lost_visible_anchor(self, before: Self, old: usize, current: usize) -> bool {
+        // The same settled viewport lost a visible identity because its row
+        // moved, not because the user scrolled or a different viewport opened.
+        self.same_viewport(before) && before.full_row(old) && !self.full_row(current)
     }
 }
 
@@ -398,7 +400,24 @@ fn repair_live_refresh(
         return true;
     }
     let dest = if same_session {
-        nearest_live_neighbor(&prev.ids, live_ids, old_sid).map(row_id)
+        nearest_live_neighbor(&prev.ids, live_ids, old_sid)
+            .or_else(|| {
+                // A latest snapshot can replace every prior ID. Keep a nearby
+                // current row only when retiring a fully painted controller row
+                // in this same settled visit, not across scroll or pointer input.
+                if manual_scroll
+                    || bp.focus.by_pointer
+                    || prev.page_epoch != page_epoch
+                    || prev.frame.checked_add(1) != Some(frame)
+                    || !layout.same_viewport(prev.layout)
+                    || !prev.layout.full_row(old_index)
+                {
+                    return None;
+                }
+                let last = live_ids.len().checked_sub(1)?;
+                Some(live_ids[old_index.min(last)])
+            })
+            .map(row_id)
     } else {
         None
     }
@@ -946,6 +965,69 @@ mod tests {
         // Manual/in-flight viewport movement itself is not a refresh displacement.
         let scrolled = PresentedRowsLayout { top: layout.top - 10.0, ..layout };
         assert!(!scrolled.lost_visible_anchor(layout, 2, index));
+    }
+
+    #[test]
+    fn m46a_recent_players_replacement_page_keeps_the_live_list_reachable() {
+        let owner = 76561198000000200;
+        let old = [owner + 1, owner + 2, owner + 3, owner + 4];
+        let replacement = [owner + 31, owner + 32];
+        let with_neighbor = [owner + 11, old[3], owner + 12];
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 192.0));
+        let layout = PresentedRowsLayout {
+            rows: RowsLayout { first: 8.0, pitch: 62.0 },
+            top: 0.0,
+            row_height: 56.0,
+            clip,
+        };
+        assert!(layout.full_row(2));
+        for (live, other_owner, new_visit, pointer, manual, next_top, expected) in [
+            (replacement.as_slice(), false, false, false, false, 0.0, Some(replacement[1])),
+            (with_neighbor.as_slice(), false, false, false, false, 0.0, Some(old[3])),
+            (&[][..], false, false, false, false, 0.0, None),
+            (replacement.as_slice(), true, false, false, false, 0.0, None),
+            (replacement.as_slice(), false, true, false, false, 0.0, None),
+            (replacement.as_slice(), false, false, true, false, 0.0, None),
+            (replacement.as_slice(), false, false, false, true, 0.0, None),
+            (replacement.as_slice(), false, false, false, false, -12.0, None),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.switch_tab(Tab::Friends, 0.1, true);
+            bp.focus.current = Some(row_id(old[2]));
+
+            let mut painted = Vec::new();
+            for (step, ids) in [old.as_slice(), live, live].into_iter().enumerate() {
+                if step == 1 && new_visit {
+                    bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(clip), focused: true, ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bp.focus.begin(ui, None, step == 1);
+                    bp.focus.by_pointer = pointer;
+                    let owner = if step != 0 && other_owner { owner + 500 } else { owner };
+                    let shown = PresentedRowsLayout {
+                        top: if step == 0 { layout.top } else { next_top },
+                        ..layout
+                    };
+                    let repaired = repair_live_refresh(
+                        &mut bp, ui, Some(owner), 7, ids, shown, manual, false,
+                    );
+                    painted.push((repaired, bp.focus.current, bp.focus.moved, bp.focus.take_press()));
+                });
+                textures.finish(&mut out);
+            }
+            let expected = expected.map(row_id).unwrap_or_else(tab_id);
+            assert_eq!(painted[0], (false, Some(row_id(old[2])), false, false));
+            assert_eq!(painted[1], (true, Some(expected), true, false),
+                "replacement must not abandon a settled current list or inherit A");
+            assert_eq!(painted[2], (false, Some(expected), false, false),
+                "the retargeting is not replayed on the next frame");
+        }
     }
 
     #[test]

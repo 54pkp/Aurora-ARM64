@@ -384,6 +384,69 @@ mod w52_cursor_scope_tests {
         }
     }
 
+
+    #[test]
+    fn m46f_unknown_menu_gap_and_new_app_on_same_surface_require_fresh_cursor_delivery() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let now = Instant::now();
+        let (old, mut book) = route_fixture(now);
+        let old_live = Arc::new(AtomicBool::new(true));
+        let live = old_live.clone();
+        book.sample.as_mut().unwrap().read = Arc::new(move || {
+            live.load(Relaxed).then_some((true, Duration::from_millis(25)))
+        });
+        let first = book.answer(&old, None, now).unwrap();
+        assert_eq!(first.key, "visible");
+        book.answer(&old, Some(first.serial), now).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+
+        // A brief missing sample (e.g. menu covers the game) is not Hidden.
+        old_live.store(false, Relaxed);
+        let gap = now + Duration::from_millis(1);
+        assert!(book.answer(&old, Some(first.serial), gap).is_none());
+        assert!(book.offer.is_none());
+
+        // The same app may resume, but the former ACK cannot confirm the
+        // first new sample. Surface, peer and controller need not change.
+        let sample = |app, side| Sample {
+            scope: (old.owner, old.login, app, 4),
+            peer: (old.pid, 200),
+            target: (7, 8, 9),
+            lifetime: Arc::new(()),
+            read: Arc::new(move || Some((side, Duration::from_millis(25)))),
+        };
+        book.publish(sample(old.app, true), Some(old.activation));
+        let resumed = book.answer(&old, Some(first.serial), gap).unwrap();
+        assert_ne!(resumed.serial, first.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+
+        // A new authenticated launch installs a distinct demand even when it
+        // reuses the surface and numeric PID. The old app cannot fill it.
+        let next = RouteKey {
+            app: 6,
+            activation: old.activation + 1,
+            instance: old.instance + 1,
+            ..old.clone()
+        };
+        let options = book.demand.take().unwrap().options;
+        book.clear_sample();
+        book.demand = Some(CursorDemand {
+            route: next.clone(),
+            launch: Weak::new(),
+            seen: gap,
+            options,
+        });
+        book.publish(sample(old.app, true), Some(next.activation));
+        assert!(book.answer(&next, Some(resumed.serial), gap).is_none());
+        book.publish(sample(next.app, false), Some(next.activation));
+        let fresh = book.answer(&next, Some(resumed.serial), gap).unwrap();
+        assert_eq!((fresh.visible, fresh.key.as_str()), (false, "hidden"));
+        assert_ne!(fresh.serial, resumed.serial);
+        assert!(!book.offer.as_ref().unwrap().delivered);
+        book.answer(&next, Some(fresh.serial), gap).unwrap();
+        assert!(book.offer.as_ref().unwrap().delivered);
+    }
+
     struct Memory {
         raw: RefCell<String>,
         writes: Cell<usize>,

@@ -507,6 +507,70 @@ mod tests {
     }
 
     #[test]
+    fn w53_movie_exit_discards_old_probe_and_paint_before_same_preview_reopens() {
+        let now = Instant::now();
+        let wake = std::cell::Cell::new(0);
+        let signal = || wake.set(wake.get() + 1);
+
+        // A completed probe can already be queued when Back drops the old
+        // cover. Neither it nor the old painted-frame receipt belongs to B.
+        let (mut completed, completed_tx) = Movie::pending_fixture();
+        publish_probe_result(completed_tx, true, signal);
+        completed.record_painted_frame(now);
+        assert!(matches!(
+            completed.sample(video::Status::Ended, true, None, now),
+            Progress::Ended
+        ));
+        drop(completed);
+        let (mut failed, failure_tx) = Movie::pending_fixture();
+        assert_eq!(failed.take_probe(), None);
+        assert!(!failed.has_presented_frame());
+        publish_probe_result(failure_tx, false, signal);
+        assert_eq!(failed.take_probe(), Some(false));
+        assert!(matches!(
+            failed.sample(video::Status::Failed, true, None, now),
+            Progress::Failed
+        ));
+        drop(failed);
+
+        // Old work completing after cancel must neither wake ROOT again nor
+        // supply a successful response to the replacement.
+        let (cancelled, late_tx) = Movie::pending_fixture();
+        drop(cancelled);
+        let (mut fresh, fresh_tx) = Movie::pending_fixture();
+        publish_probe_result(late_tx, true, signal);
+        assert_eq!(wake.get(), 2, "a dropped preview cannot wake ROOT");
+        assert_eq!(fresh.take_probe(), None);
+        assert!(!fresh.rejected_local());
+        assert!(matches!(
+            fresh.sample(video::Status::Ended, true, None, now),
+            Progress::Failed
+        ));
+        publish_probe_result(fresh_tx, true, signal);
+        assert_eq!(wake.get(), 3);
+        assert_eq!(fresh.take_probe(), Some(true));
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let image = Some((egui::TextureId::User(17), egui::vec2(320., 240.)));
+        let mut audio_gate = Vec::new();
+        for (texture, expected_mute) in [(None, true), (image, false), (None, true)] {
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let painted = Cover::layout(ui, screen, 1.).unwrap().paint(1., texture);
+                    fresh.output.submit(painted, false, |mute| audio_gate.push(mute));
+                    assert_eq!(audio_gate.last(), Some(&expected_mute));
+                },
+            );
+            textures.finish(&mut frame);
+        }
+        assert_eq!(audio_gate, [true, false, true]);
+        assert!(fresh.has_presented_frame());
+    }
+
+    #[test]
     fn w51_stalled_movie_releases_cover_even_with_cached_texture() {
         let t=Instant::now();
         let limit=super::super::LOAD_LIMIT;

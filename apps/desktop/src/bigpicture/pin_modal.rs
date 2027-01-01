@@ -2812,24 +2812,42 @@ pub(in crate::bigpicture) struct PinPointerAim {
     release: Option<Rect>,
 }
 
-// Collect only the bounds of the pending primary press. A brief excursion
-// into a gutter still invalidates the click even if the pointer returns.
-fn pin_release_path(held: &mut Option<Rect>, events: &[egui::Event], primary_down: bool) -> Option<Rect> {
+// Keep one live bounding box and one optional touch identity for a pending
+// primary press. A brief excursion into a gutter still invalidates a click
+// even if the pointer returns. The touch identity retires with the press.
+#[derive(Clone, Copy)]
+struct PinPrimaryContact {
+    path: Rect,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+fn pin_release_path(held: &mut Option<PinPrimaryContact>, events: &[egui::Event], primary_down: bool) -> Option<Rect> {
     let mut release = None;
     let mut ambiguous = false;
+    let mut touch = held.as_ref().and_then(|hold| hold.touch);
     for event in events {
+        // multi_touch() describes only the final active touches. A second
+        // contact can start and finish before that sample, even in the
+        // primary release frame. Neither that mixed gesture nor its tail
+        // is a reviewed key press. Ordinary paired Touch/Pointer events
+        // with the same identity still represent exactly one contact.
+        if let egui::Event::Touch { device_id, id, .. } = *event {
+            let identity = (device_id, id);
+            ambiguous |= touch.is_some_and(|previous| previous != identity);
+            touch.get_or_insert(identity);
+        }
         match *event {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
                 ambiguous |= held.is_some() || release.is_some();
-                *held = Some(Rect::from_min_max(pos, pos));
+                *held = Some(PinPrimaryContact { path: Rect::from_min_max(pos, pos), touch: None });
             }
             egui::Event::PointerMoved(pos) |
             egui::Event::Touch { pos, phase: egui::TouchPhase::Move, .. } => {
-                if let Some(path) = held.as_mut() { path.extend_with(pos); }
+                if let Some(hold) = held.as_mut() { hold.path.extend_with(pos); }
             }
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
                 ambiguous |= release.is_some();
-                release = held.take().map(|mut path| { path.extend_with(pos); path });
+                release = held.take().map(|mut hold| { hold.path.extend_with(pos); hold.path });
             }
             egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } |
             egui::Event::WindowFocused(false) => { *held = None; ambiguous = true; }
@@ -2838,6 +2856,7 @@ fn pin_release_path(held: &mut Option<Rect>, events: &[egui::Event], primary_dow
         }
     }
     if !primary_down || ambiguous { *held = None; }
+    else if let Some(hold) = held.as_mut() { hold.touch = touch; }
     release.filter(|_| !ambiguous)
 }
 
@@ -2847,9 +2866,10 @@ impl PinPointerAim {
         let frame = ctx.cumulative_frame_nr();
         if ctx.current_pass_index() != 0 { return Self::default(); }
         let key = Id::new((domain, ctx.viewport_id(), ui.layer_id()));
-        // One live bounding box per painter, never a sequence of keys, values
-        // or positions. Do not retain a released gesture in egui memory.
-        type Hold = (u64, Id, Rect);
+        // One live bounding box and optional touch identity per painter,
+        // never a sequence of keys, values or positions. Do not retain a
+        // released gesture in egui memory.
+        type Hold = (u64, Id, PinPrimaryContact);
         let mut held = ctx.data(|d| d.get_temp::<Hold>(key))
             .filter(|(last, view, _)| last.checked_add(1) == Some(frame) && *view == surface)
             .map(|(_, _, path)| path);
@@ -2871,7 +2891,7 @@ impl PinPointerAim {
     pub(in crate::bigpicture) fn clear(ui: &Ui, domain: &'static str) {
         let ctx = ui.ctx();
         let key = Id::new((domain, ctx.viewport_id(), ui.layer_id()));
-        type Hold = (u64, Id, Rect);
+        type Hold = (u64, Id, PinPrimaryContact);
         ctx.data_mut(|d| d.remove::<Hold>(key));
     }
 
@@ -4897,6 +4917,98 @@ mod tests {
     }
 
     #[test]
+    fn m46j_pin_osk_aperture_cancel_reopen_keeps_only_the_reviewed_return_row() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0));
+        let keyboard = Rect::from_min_max(pos2(0.0, 443.0), bounds.max);
+        let surface = |osk| {
+            let (body, footer) = pin_host_layout(bounds, 1.0, osk);
+            PinEntrySurface::new(body, footer, 1.0, 1.42, true).unwrap()
+        };
+        let opener = Id::unique("m46j-synthetic-pin-opener");
+        let next = Id::unique("m46j-synthetic-pin-next");
+        let origin = PinReturnOrigin {
+            session: PinSessionScope::new(Some(7), 2),
+            family: None,
+            visit: 17,
+            viewport: egui::ViewportId::ROOT,
+            focus: Some(opener),
+        };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
+        modal.remember_settings_row(7, 2, opener, next);
+        modal.return_origin = Some(origin);
+        assert!(!modal.observe_entry_surface(1, surface(None)));
+        modal.feed_presses(&[], 1);
+        assert_eq!(modal.mandatory_frame_armed(2, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(3, true, false), (true, false));
+        // Presentation-only stand-in for a finished failed attempt. No PIN
+        // verification, policy mutation, or credential data is needed here.
+        modal.record_entry_error(PinFeedback::WrongAttempts { remaining: 2 });
+        modal.feed_presses(&[(Press::A, false)], 4);
+        assert!(modal.observe_entry_surface(4, surface(Some(keyboard))));
+        assert!(modal.feedback.is_none() && modal.pending_presses.is_empty());
+        assert!(!modal.entry_neutral(4, true));
+        assert!(modal.return_origin.is_some_and(|saved| saved.still_covers(origin)));
+
+        let repeated = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(pin_keyboard_key(&repeated), None);
+        let steps = [
+            (5, vec![repeated, egui::Event::Text("synthetic".to_owned())], true, false),
+            (6, vec![w21_pin_key_event(egui::Key::Enter, false)], false, false),
+            (7, vec![], false, true),
+        ];
+        for (frame, events, held_pad, should_release) in steps {
+            modal.feed_presses(
+                if held_pad { &[(Press::A, false)] } else { &[] }, frame,
+            );
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds),
+                time: Some(frame as f64 / 10.0),
+                focused: true,
+                events,
+                ..Default::default()
+            }, |ui| {
+                let quiet = ui.input(|i| PinKeyboardFrame::from_events(&i.events)
+                    .is_neutral(i.keys_down.is_empty() && !i.pointer.any_down()));
+                let neutral = modal.entry_neutral(frame, quiet);
+                assert_eq!(
+                    modal.mandatory_frame_armed(frame, true, neutral),
+                    (false, should_release),
+                );
+                ui.label("Synthetic PIN dialog input fence");
+            });
+            textures.finish(&mut out);
+            assert!(modal.pending_presses.is_empty());
+        }
+        assert!(modal.observe_entry_surface(8, surface(None)));
+        assert_eq!(modal.mandatory_frame_armed(9, true, true), (false, true));
+        modal.feed_presses(&[(Press::B, false)], 10);
+        assert_eq!(modal.mandatory_frame_armed(10, true, false), (true, false));
+        assert!(pin_cancel_pressed(modal.input_mode, &modal.pending_presses, false));
+        let outcome = modal.back_batch(10, false);
+        assert_eq!(outcome, PinModalOutcome::Cancelled);
+        assert_ne!(opener, next);
+        assert!(modal.return_origin.is_some_and(|saved| saved.still_covers(origin)));
+        assert_eq!(modal.return_row(outcome), Some((2, opener)));
+        assert_eq!(modal.return_row(outcome), None);
+
+        let mut reopened = PinLockModal::open(PinModalPurpose::VerifyToDisable, 0);
+        reopened.feed_presses(&[(Press::A, false)], 11);
+        assert!(reopened.feedback.is_none() && reopened.pending_presses.is_empty());
+        assert!(reopened.return_origin.is_none());
+        assert!(!reopened.entry_neutral(11, true));
+        assert_eq!(reopened.mandatory_frame_armed(12, true, true), (false, true));
+        assert_eq!(reopened.mandatory_frame_armed(13, true, false), (true, false));
+    }
+
+    #[test]
     fn w52_pin_held_confirm_is_not_rebound_across_a_separate_edit() {
         use super::super::steam_ui::modals::PinModalDrawEvents;
 
@@ -5429,6 +5541,168 @@ mod tests {
             assert!(!aim(card.left_top(), pos2(90.0 * scale, 30.0 * scale)).released_outside(screen, card));
             assert!(!aim(pos2(-2.0, 20.0), pos2(30.0, 30.0)).released_outside(screen, card));
             assert!(!PinPointerAim::default().released_outside(screen, card));
+        }
+    }
+
+    fn m42k_touch(id: u64, phase: egui::TouchPhase, pos: egui::Pos2) -> egui::Event {
+        egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None }
+    }
+    fn m42k_pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum M42kSecondTouch { None, ReleaseFrame, EarlierFrame }
+
+    fn m42k_contact_replay(secondary: M42kSecondTouch, touch_stream: bool) -> (bool, bool, bool) {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(340., 420.));
+        let key = Rect::from_min_size(pos2(40., 70.), vec2(48., 48.));
+        let point = key.center();
+        let mut tick = 0;
+        let mut run = |events: Vec<egui::Event>| {
+            tick += 1;
+            let mut result = (false, false, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events,
+                time: Some(tick as f64 * 0.02), ..Default::default()
+            }, |ui| {
+                let aim = PinPointerAim::sample(ui, "pin-isolated-contact", Id::new("surface"), true);
+                let hit = aim.target(ui, screen, key, Id::new("key"), true).1;
+                let (multi, clicked) = ui.ctx().input(|i| (i.multi_touch().is_some(), i.pointer.primary_clicked()));
+                result = (hit, multi, clicked);
+            });
+            textures.finish(&mut out);
+            result
+        };
+        run(vec![]);
+        let mut down = vec![egui::Event::PointerMoved(point), m42k_pointer(point, true)];
+        if touch_stream { down.push(m42k_touch(1, egui::TouchPhase::Start, point)); }
+        assert!(!run(down).0);
+        let other = point + vec2(2., 2.);
+        let second_touch = || [
+            m42k_touch(2, egui::TouchPhase::Start, other),
+            m42k_touch(2, egui::TouchPhase::End, other),
+        ];
+        if secondary == M42kSecondTouch::EarlierFrame {
+            // The primary remains down while the second touch disappears.
+            // A final active-touch count alone cannot invalidate its later tail.
+            let (hit, multi, clicked) = run(second_touch().to_vec());
+            assert!(!hit && !multi && !clicked);
+        }
+        let mut up = vec![];
+        if secondary == M42kSecondTouch::ReleaseFrame {
+            up.extend(second_touch());
+        }
+        if touch_stream { up.push(m42k_touch(1, egui::TouchPhase::End, point)); }
+        up.push(m42k_pointer(point, false));
+        let result = run(up);
+        // A delayed release cannot start a second action.
+        assert!(!run(vec![m42k_pointer(point, false)]).0);
+        let mut down = vec![egui::Event::PointerMoved(point), m42k_pointer(point, true)];
+        if touch_stream { down.push(m42k_touch(3, egui::TouchPhase::Start, point)); }
+        assert!(!run(down).0);
+        let mut up = vec![];
+        if touch_stream { up.push(m42k_touch(3, egui::TouchPhase::End, point)); }
+        up.push(m42k_pointer(point, false));
+        assert!(run(up).0, "fresh complete contact must still activate");
+        result
+    }
+    #[test]
+    fn m42k_pin_single_contact_and_pointer_interop() {
+        let (hit, multi, clicked) = m42k_contact_replay(M42kSecondTouch::None, true);
+        assert!(!multi && clicked && hit, "normal paired touch + pointer is exactly one click: {hit} {multi} {clicked}");
+        let (hit, multi, clicked) = m42k_contact_replay(M42kSecondTouch::None, false);
+        assert!(!multi && clicked && hit, "normal mouse remains one click");
+    }
+    #[test]
+    fn m42k_pin_transient_second_touch_retires_contact() {
+        let (hit, multi, clicked) = m42k_contact_replay(M42kSecondTouch::ReleaseFrame, true);
+        assert!(!multi && clicked, "fixture must reach same final neutral touch count and primary click: {hit} {multi} {clicked}");
+        assert!(!hit, "transient second touch must retire primary contact");
+    }
+
+    #[test]
+    fn m42k_pin_transient_second_touch_earlier_frame_retires_tail() {
+        let (hit, multi, clicked) = m42k_contact_replay(M42kSecondTouch::EarlierFrame, true);
+        assert!(!multi && clicked, "fixture must retain a real primary release");
+        assert!(!hit, "an earlier transient second touch must retire the later tail");
+    }
+
+    #[test]
+    fn m42k_pin_transient_second_touch_does_not_select_painted_key() {
+        use super::super::steam_ui::{
+            modals::{draw_pin_modal_in, PinHostEntrance, PinModalViewSpec},
+            settings_paint,
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        for text_pct in [100, 150] {
+            for dpr in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ctx.set_pixels_per_point(dpr);
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let (body, _) = pin_host_layout(screen, settings_paint::text_scale_factor(text_pct), None);
+                let spec = PinModalViewSpec {
+                    mandatory: false,
+                    purpose: PinModalPurpose::ConfigureNew,
+                    confirm_second_stage: false,
+                    input_mode: PinInputMode::Numeric,
+                    entered_len: 0,
+                    focused_cell: KeypadCell::Digit(1),
+                    locked_out: false,
+                    feedback: None,
+                    error_shake_elapsed_secs: None,
+                    family: paint::GlyphFamily::SteamDeck,
+                };
+                let mut tick = 0;
+                let mut run = |events| {
+                    tick += 1;
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, events,
+                        time: Some(tick as f64 * 0.02), ..Default::default()
+                    }, |ui| {
+                        result = Some(draw_pin_modal_in(ui, screen, body, 1.0, true, &spec,
+                            PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 }));
+                    });
+                    textures.finish(&mut out);
+                    (result.unwrap(), out)
+                };
+                run(vec![]);
+                let ((_, ready), out) = run(vec![]);
+                assert!(ready);
+                let cell = painted_pin_focus_rect(&out.shapes);
+                assert!(body.contains_rect(cell));
+                let point = cell.center();
+                let ((down, _), _) = run(vec![
+                    egui::Event::PointerMoved(point), m42k_pointer(point, true),
+                    m42k_touch(1, egui::TouchPhase::Start, point),
+                ]);
+                assert_eq!(down.clicked_cell, None);
+                let other = point + vec2(2.0, 2.0);
+                let ((ambiguous, _), _) = run(vec![
+                    m42k_touch(2, egui::TouchPhase::Start, other),
+                    m42k_touch(2, egui::TouchPhase::End, other),
+                    m42k_touch(1, egui::TouchPhase::End, point),
+                    m42k_pointer(point, false),
+                ]);
+                assert!(ambiguous.clicked_cell.is_none() && ambiguous.clicked_quick_key.is_none()
+                    && !ambiguous.dismissed_outside, "{text_pct}% DPR {dpr}: transient second contact cannot select or dismiss");
+                let ((tail, _), _) = run(vec![m42k_pointer(point, false)]);
+                assert_eq!(tail.clicked_cell, None);
+                let ((fresh_down, _), _) = run(vec![
+                    egui::Event::PointerMoved(point), m42k_pointer(point, true),
+                    m42k_touch(3, egui::TouchPhase::Start, point),
+                ]);
+                assert_eq!(fresh_down.clicked_cell, None);
+                let ((fresh, _), _) = run(vec![
+                    m42k_touch(3, egui::TouchPhase::End, point), m42k_pointer(point, false),
+                ]);
+                assert_eq!(fresh.clicked_cell, Some(KeypadCell::Digit(1)));
+            }
         }
     }
 

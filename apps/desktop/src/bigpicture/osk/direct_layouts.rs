@@ -46,6 +46,19 @@ const FR: Matrix = Matrix {
         (",", "?"), (";", "."), (":", "/"), ("!", "§")],
 };
 
+// Italian ISO QWERTY projected onto the same compact matrix as DE/ES:
+// the physical key beside Enter occupies the last column of the Q row.
+const IT: Matrix = Matrix {
+    row0: [("\\", "|"), ("1", "!"), ("2", "\""), ("3", "£"), ("4", "$"), ("5", "%"),
+        ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("'", "?"), ("ì", "^")],
+    row1: weighted([("q", "Q"), ("w", "W"), ("e", "E"), ("r", "R"), ("t", "T"),
+        ("y", "Y"), ("u", "U"), ("i", "I"), ("o", "O"), ("p", "P"), ("è", "é"), ("+", "*"), ("ù", "§")]),
+    row2: [("a", "A"), ("s", "S"), ("d", "D"), ("f", "F"), ("g", "G"),
+        ("h", "H"), ("j", "J"), ("k", "K"), ("l", "L"), ("ò", "ç"), ("à", "°")],
+    row3: [("z", "Z"), ("x", "X"), ("c", "C"), ("v", "V"), ("b", "B"),
+        ("n", "N"), ("m", "M"), (",", ";"), (".", ":"), ("-", "_")],
+};
+
 const ES: Matrix = Matrix {
     row0: [("º", "ª"), ("1", "!"), ("2", "\""), ("3", "·"), ("4", "$"), ("5", "%"),
         ("6", "&"), ("7", "/"), ("8", "("), ("9", ")"), ("0", "="), ("'", "?"), ("¡", "¿")],
@@ -195,6 +208,7 @@ pub(super) fn matrix(lang: OskInputLanguage) -> Option<&'static Matrix> {
         OskInputLanguage::DeDeQwertz => Some(&DE),
         OskInputLanguage::FrFrAzerty => Some(&FR),
         OskInputLanguage::EsEsQwerty => Some(&ES),
+        OskInputLanguage::ItItQwerty => Some(&IT),
         OskInputLanguage::DaDkQwerty => Some(&DK),
         OskInputLanguage::NbNoQwerty => Some(&NO),
         OskInputLanguage::SvSeQwerty | OskInputLanguage::FiFiQwerty => Some(&SE_FI),
@@ -212,6 +226,7 @@ pub(super) fn legends(base: &'static str, shifted: &'static str, shift: bool, ca
     let upper = match base {
         "é" => Some("É"), "è" => Some("È"), "ç" if shifted == "9" => Some("Ç"),
         "à" => Some("À"), "ù" => Some("Ù"), "ß" => Some("ẞ"),
+        "ò" => Some("Ò"), "ì" => Some("Ì"),
         // Ordinal indicators are symbols, not a case pair.
         "º" => return if shift { (shifted, base) } else { (base, shifted) },
         _ => None,
@@ -230,7 +245,7 @@ mod tests {
 
     #[test]
     fn w52_native_direct_matrix_dimensions_cases_and_symbols() {
-        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, ItItQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             let matrix = matrix(lang).unwrap();
             for (shift, caps) in [(false, false), (true, false), (false, true), (true, true)] {
                 let rows = matrix.compact_rows(shift, caps);
@@ -247,6 +262,12 @@ mod tests {
             assert!(('!'..='~').filter(|ch| ch.is_ascii_punctuation())
                 .all(|ch| base.contains(ch) || shifted.contains(ch) || rendered.contains(ch)), "{lang:?}");
         }
+        let it = matrix(ItItQwerty).unwrap();
+        assert_eq!(it.compact_rows(false, false)[1], "qwertyuiopè+ù");
+        assert_eq!(it.compact_rows(false, false)[2], "asdfghjklòà");
+        assert_eq!(it.compact_rows(true, false)[2], "ASDFGHJKLç°");
+        assert_eq!(it.compact_rows(false, true)[2], "ASDFGHJKLÒÀ");
+        assert_eq!(it.compact_rows(false, true)[0].chars().last(), Some('Ì'));
         assert_eq!(matrix(DeDeQwertz).unwrap().compact_rows(false, false)[1], "qwertzuiopü+#");
         assert_eq!(matrix(FrFrAzerty).unwrap().compact_rows(false, false)[1], "azertyuiop^$*");
         assert_eq!(matrix(EsEsQwerty).unwrap().compact_rows(false, false)[2], "asdfghjklñ´");
@@ -512,6 +533,141 @@ mod compact_runtime_tests {
             assert!(!compact.state.symbols && !compact.state.shift);
             compact.control(1);
             compact.scalar(3, 3, '\u{0387}');
+        }
+    }
+
+    // The existing re-entry test covers the literal desktop compact keyboard.
+    // This one covers the real overlay's 3x8 projection, not a focus ID
+    // jump for each symbol or a full-height, zero-origin reference screen.
+    #[test]
+    fn m44i_direct_symbols_short_auto_dock_bottom_row_real_direction_and_touch() {
+        use super::super::{Dir, OskInput, OskPositionMode, OverlayAction, SteamExtraPage, draw_overlay};
+        use super::super::tests::{m5_steam_context, w41_steam_fixture};
+        use crate::bigpicture::input::Press;
+
+        for lang in [ElGr, UkUa, DaDkQwerty] {
+            for (host_scale, osk_pct) in [(1.0,100), (1.5,100), (1.5,125)] {
+                for field_at_bottom in [false, true] {
+                    let ctx = m5_steam_context();
+                    let mut fonts = egui::FontDefinitions::default();
+                    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                    for (name, bytes, family) in [
+                        ("m44i-regular", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf")[..], egui::FontFamily::Proportional),
+                        ("m44i-medium", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Medium.ttf")[..], egui::FontFamily::Name("medium".into())),
+                        ("m44i-semibold", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf")[..], egui::FontFamily::Name("semibold".into())),
+                        ("m44i-bold", &include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf")[..], egui::FontFamily::Name("bold".into())),
+                    ] {
+                        fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+                        fonts.families.entry(family).or_insert_with(|| fallback.clone()).insert(0, name.into());
+                    }
+                    ctx.set_fonts(fonts);
+                    let screen = Rect::from_min_size(egui::pos2(19.0, 13.0), vec2(660.0, 320.0));
+                    let outer = Rect::from_min_max(Pos2::ZERO, screen.max + vec2(23.0, 17.0));
+                    let field_y = if field_at_bottom { screen.bottom() - 32.0 } else { screen.top() + 8.0 };
+                    let mut state = w41_steam_fixture();
+                    state.apply_preferences(OskPreferences {
+                        position: OskPositionMode::AutoAvoidFocus, scale_pct: osk_pct,
+                        enabled_languages: vec![lang], current_layout: Some(lang),
+                        ..Default::default()
+                    });
+                    state.allow_pinyin(false);
+                    state.sync_target(Id::unique("m44i-symbol-owner"), "");
+                    let field = Rect::from_min_size(egui::pos2(screen.left()+16.0, field_y), vec2(300.0, 24.0));
+                    state.field_rect = Some(field);
+                    state.set_steam_extra_page(SteamExtraPage::Symbols);
+                    let mut now = 1.0;
+                    let mut frame = |state: &mut OskState, events: Vec<Event>, input: OskInput| {
+                        now += 0.1;
+                        let mut pending = Some(input);
+                        let mut result = Vec::new();
+                        let mut output = ctx.run_ui(RawInput { screen_rect: Some(outer), time: Some(now),
+                            events, ..Default::default() }, |ui| {
+                            ui.set_clip_rect(screen);
+                            if let Some(input) = pending.take() {
+                                result = draw_overlay(state, ui, &Theme::default(), host_scale, screen, now, "Done", input);
+                            }
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut output);
+                        (result, output.shapes)
+                    };
+                    let idle = OskInput::default;
+                    assert!(frame(&mut state, vec![], idle()).0.is_empty());
+                    let (actions, shapes) = frame(&mut state, vec![], idle());
+                    assert!(actions.is_empty());
+                    let page = SteamExtraPage::Symbols;
+                    let key_id = |r, c| page.key_id(r, c);
+                    let rect_for = |state: &OskState, r, c| state.last_caps.iter()
+                        .find(|&&(id, _)| id == key_id(r, c)).expect("live symbol cap").1;
+                    let rects: Vec<_> = (0..3).flat_map(|r| (0..8).map(move |c| (r,c)))
+                        .map(|(r,c)| rect_for(&state,r,c)).collect();
+                    assert!(rects.iter().all(|r| r.is_positive() && r.is_finite() && screen.contains_rect(*r)
+                        && r.width() >= 43.99 && r.height() >= 43.99 && !r.intersect(field).is_positive()));
+                    for (idx, &rect) in rects.iter().enumerate() {
+                        assert!(rects[idx+1..].iter().all(|r| !rect.intersect(*r).is_positive()));
+                        let face = super::symbols(lang)[idx / 8][idx % 8].to_string();
+                        assert!(shapes.iter().any(|p| {
+                            let Shape::Text(text) = &p.shape else { return false };
+                            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            text.galley.job.text == face && !text.galley.elided
+                                && ink.is_positive() && ink.is_finite()
+                                && rect.contains_rect(ink) && p.clip_rect.contains_rect(ink)
+                        }), "{lang:?} @ {host_scale}: missing exact symbol {face:?}");
+                    }
+                    // A single initial visible anchor; all 8 bottom-row targets
+                    // are reached using ordinary directional input, never direct
+                    // per-key focus assignment. The next frame emits that key.
+                    let dir = |d| {
+                        let mut input = idle();
+                        input.handle_press(Press::Move(d), false);
+                        input
+                    };
+                    let confirm = || {
+                        let mut input = idle();
+                        input.handle_press(Press::A, false);
+                        input
+                    };
+                    state.focus.current = Some(key_id(0,0));
+                    for r in 1..=2 {
+                        assert!(frame(&mut state, vec![], dir(Dir::Down)).0.is_empty());
+                        assert_eq!(state.focus.current, Some(key_id(r,0)), "{lang:?} @ {host_scale}: row {r}");
+                    }
+                    for col in 0..8 {
+                        assert_eq!(state.focus.current, Some(key_id(2,col)));
+                        let face = super::symbols(lang)[2][col];
+                        assert_eq!(frame(&mut state, vec![], confirm()).0, [OverlayAction::Char(face)]);
+                        assert!(frame(&mut state, vec![], idle()).0.is_empty());
+                        if col != 7 {
+                            assert!(frame(&mut state, vec![], dir(Dir::Right)).0.is_empty());
+                        }
+                    }
+                    assert!(frame(&mut state, vec![], dir(Dir::Right)).0.is_empty());
+                    assert_eq!(state.focus.current, Some(key_id(2,0)), "right edge wraps within the symbol row, never to the footer");
+                    // Hit the same currently registered row by native touch
+                    // edges, not a synthetic focus selection. Press only arms.
+                    let touch = |pos, finger, pressed| vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                        Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+                    ];
+                    for col in 0..8 {
+                        let pos = rect_for(&state, 2, col).center();
+                        assert!(frame(&mut state, touch(pos, col as u64+1, true), idle()).0.is_empty());
+                        assert_eq!(frame(&mut state, touch(pos, col as u64+1, false), idle()).0,
+                            [OverlayAction::Char(super::symbols(lang)[2][col])]);
+                        assert!(frame(&mut state, vec![], idle()).0.is_empty());
+                    }
+                    // A seam is not either neighboring key; do not turn a
+                    // margin contact into a symbol or submit.
+                    let a = rect_for(&state, 2, 6);
+                    let b = rect_for(&state, 2, 7);
+                    assert!(a.right() < b.left());
+                    let seam = egui::pos2((a.right()+b.left())*0.5, a.center().y);
+                    assert!(frame(&mut state, touch(seam, 20, true), idle()).0.is_empty());
+                    assert!(frame(&mut state, touch(seam, 20, false), idle()).0.is_empty());
+                    assert!(frame(&mut state, vec![], idle()).0.is_empty());
+                }
+            }
         }
     }
 }

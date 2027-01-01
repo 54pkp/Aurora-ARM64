@@ -1453,6 +1453,12 @@ fn write_personal(path: &Path, before: &PersonalStore, next: &PersonalStore) -> 
 fn write_personal_guarded(path: &Path, before: &PersonalStore, next: &PersonalStore,
     current: &impl Fn() -> bool,
 ) -> Result<(), PersonalFailure> {
+    write_personal_at_publication(path, before, next, current, &|| true)
+}
+
+fn write_personal_at_publication(path: &Path, before: &PersonalStore, next: &PersonalStore,
+    current: &impl Fn() -> bool, begin_commit: &impl Fn() -> bool,
+) -> Result<(), PersonalFailure> {
     if !current() { return Err(PersonalFailure::Conflict); }
     if !next.valid() { return Err(PersonalFailure::Invalid); }
     let payload = serde_json::to_vec(next).map_err(|_| PersonalFailure::Invalid)?;
@@ -1472,7 +1478,7 @@ fn write_personal_guarded(path: &Path, before: &PersonalStore, next: &PersonalSt
         let _ = std::fs::remove_file(&temp);
         return Err(PersonalFailure::Conflict);
     }
-    if !current() {
+    if !current() || !begin_commit() {
         let _ = std::fs::remove_file(&temp);
         return Err(PersonalFailure::Conflict);
     }
@@ -1502,16 +1508,35 @@ pub fn save_personal_template(scope: &PersonalScope, expected: Option<&PersonalT
 pub fn overwrite_personal_template_copy(scope: &PersonalScope, expected: &PersonalTemplate,
     title: &str, origin: PersonalOrigin, content: PersonalContent, current: impl Fn() -> bool,
 ) -> Result<PersonalTemplate, PersonalFailure> {
-    overwrite_personal_template_copy_at(&personal_path(), scope, expected, title, origin, content, &current)
+    overwrite_personal_template_copy_with_commit(scope,expected,title,origin,content,current,||true)
 }
 
+pub fn overwrite_personal_template_copy_with_commit(scope: &PersonalScope, expected: &PersonalTemplate,
+    title: &str, origin: PersonalOrigin, content: PersonalContent, current: impl Fn() -> bool,
+    begin_commit: impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalFailure> {
+    overwrite_personal_template_copy_at_commit(&personal_path(), scope, expected, title, origin, content, &current, &begin_commit)
+}
+
+#[cfg(test)]
 fn overwrite_personal_template_copy_at(path: &Path, scope: &PersonalScope, expected: &PersonalTemplate,
     title: &str, origin: PersonalOrigin, content: PersonalContent, current: &impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalFailure> {
+    overwrite_personal_template_copy_at_commit(path, scope, expected, title, origin, content, current, &|| true)
+}
+
+fn overwrite_personal_template_copy_at_commit(path: &Path, scope: &PersonalScope, expected: &PersonalTemplate,
+    title: &str, origin: PersonalOrigin, content: PersonalContent, current: &impl Fn() -> bool,
+    begin_commit: &impl Fn() -> bool,
 ) -> Result<PersonalTemplate, PersonalFailure> {
     let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
     if !current() { return Err(PersonalFailure::Conflict); }
     if !personal_template_name_valid(title) { return Err(PersonalFailure::Invalid); }
-
+    // A title is only a collision key. It can never authorize conversion of
+    // a descriptive snapshot into an applicable VDF, or the reverse.
+    if std::mem::discriminant(&expected.content) != std::mem::discriminant(&content) {
+        return Err(PersonalFailure::Conflict);
+    }
     let before = read_personal(path)?;
     let folded = title.to_lowercase();
     let mut matches = before.records.iter().filter(|record|
@@ -1524,7 +1549,7 @@ fn overwrite_personal_template_copy_at(path: &Path, scope: &PersonalScope, expec
     if !saved.matches_folded_title(&folded) { return Err(PersonalFailure::Invalid); }
     // Recheck the same confirmation lease after staging/fsync, just before
     // publication. A cancelled or superseded lease cannot acquire a new target.
-    write_personal_guarded(path, &before, &next, current)?;
+    write_personal_at_publication(path, &before, &next, current, begin_commit)?;
     Ok(saved)
 }
 
@@ -1576,13 +1601,19 @@ impl PersonalStore {
 pub fn create_personal_template_copy(scope: &PersonalScope, origin: PersonalOrigin,
     content: PersonalContent, title: &str, current: impl Fn() -> bool,
 ) -> Result<PersonalTemplate, PersonalCopyFailure> {
+    create_personal_template_copy_with_commit(scope,origin,content,title,current,||true)
+}
+
+pub fn create_personal_template_copy_with_commit(scope: &PersonalScope, origin: PersonalOrigin,
+    content: PersonalContent, title: &str, current: impl Fn() -> bool, begin_commit: impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalCopyFailure> {
     let _lock = personal_lock().lock().map_err(|_| PersonalCopyFailure::Retry)?;
     if !current() { return Err(PersonalCopyFailure::Stale); }
     let path = personal_path();
     let before = read_personal(&path).map_err(|_| PersonalCopyFailure::Retry)?;
     let mut next = before.clone();
     let record = next.create_copy(scope, origin, content, title)?;
-    match write_personal_guarded(&path, &before, &next, &current) {
+    match write_personal_at_publication(&path, &before, &next, &current, &begin_commit) {
         Ok(()) => Ok(record),
         Err(_) => Err(personal_copy_failed(&before, current(), || read_personal(&path))),
     }
@@ -1870,6 +1901,48 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+
+    #[test]
+    fn m45s_copy_same_title_is_not_a_content_conversion() {
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "pad-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let mut other = scope.clone();
+        other.device.id = "pad-b".into();
+        let template = ControllerTemplateId::ALL[0];
+        let title = template.name_en();
+        let mut doc = crate::LayoutDocument::automatic();
+        doc.set_title(title);
+        let text = doc.write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Community(99), revision: 3, document: text.clone() };
+        let editable = PersonalContent::Document(text);
+        let snapshot = PersonalContent::Preview(GameControllerLayout::for_app(scope.app, template));
+        for (old_content, incoming) in [(editable.clone(),snapshot.clone()),(snapshot.clone(),editable.clone())] {
+            let mut before = PersonalStore::default();
+            let old = before.save(&scope,None,origin.clone(),old_content.clone()).unwrap();
+            let foreign = before.save(&other,None,origin.clone(),incoming.clone()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("private-copies.json");
+            write_personal(&path,&PersonalStore::default(),&before).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(overwrite_personal_template_copy_at_commit(&path,&scope,&old,title,origin.clone(),incoming,
+                &|| true,&|| panic!("a cross-kind copy must not reach publication")),Err(PersonalFailure::Conflict));
+            assert_eq!(std::fs::read(&path).unwrap(),bytes);
+            assert_eq!(read_personal(&path).unwrap(),before);
+            let saved = overwrite_personal_template_copy_at(&path,&scope,&old,title,origin.clone(),old_content,&||true).unwrap();
+            assert_eq!((saved.id,saved.revision),(old.id,old.revision+1));
+            let actual = read_personal(&path).unwrap();
+            assert_eq!(actual.records,vec![saved.clone(),foreign]);
+            let mut renamed = actual.clone();
+            let separate = renamed.create_copy(&scope,origin.clone(),editable.clone(),"Alternative").unwrap();
+            write_personal(&path,&actual,&renamed).unwrap();
+            assert_ne!(separate.id,saved.id);
+            assert_eq!(separate.revision,1);
+            let reloaded=read_personal(&path).unwrap();
+            assert_eq!(reloaded.records[0],saved);
+            assert_eq!(reloaded.records[2],separate);
+        }
     }
 
     #[test]

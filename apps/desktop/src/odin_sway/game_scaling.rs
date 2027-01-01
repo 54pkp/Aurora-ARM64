@@ -1692,6 +1692,88 @@ mod tests {
     }
 
     #[test]
+    fn w53_m44r_filtered_auto_and_output_replacement_publish_only_current_view() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let old_target = Target {
+            source: (1280, 720), destination: (1920, 1080), ..target()
+        };
+        let (old, commands) = synthetic_worker(scope, 5, old_target, now);
+        old.shared.gate.lock().unwrap().version = 3;
+        let mut c = Controller {
+            scope: Some(scope), worker: Some(old), generation: 5, ..Default::default()
+        };
+        c.expose_readback();
+        let proof = foreground_readback(scope, now).unwrap();
+        let full = Rect { x: 0, y: 0, width: 1920, height: 1080 };
+        let source = Rect { width: 1280, height: 720, ..full };
+        let submit = |c: &mut Controller, mode, filter| {
+            let sent = c.request_selection(scope, mode, Some(filter), false, now, Some(proof));
+            let q = commands.try_recv().expect("changed selection sends a new command");
+            assert_eq!(sent, Ok(Submission::Sent(q.ticket)));
+            assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode });
+            q
+        };
+        let q = submit(&mut c, Mode::Fit, Filter::Nearest);
+        let nearest = Receipt {
+            ticket: q.ticket, mode: q.mode, filter: FilterReceipt::decode(2, 2, 2),
+            source, destination: full, commit: 1,
+        };
+        let confirm = |c: &Controller, r| c.worker.as_ref().unwrap().shared
+            .gate.lock().unwrap().confirm(r, now);
+        assert!(confirm(&c, nearest));
+
+        let q = submit(&mut c, Mode::Fit, Filter::Linear);
+        let linear = Receipt {
+            ticket: q.ticket, filter: FilterReceipt::decode(1, 1, 1), commit: 2, ..nearest
+        };
+        assert!(!confirm(&c, nearest));
+        assert!(!confirm(&c, Receipt { filter: nearest.filter, ..linear }));
+        assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode: q.mode });
+        assert!(confirm(&c, linear));
+
+        let q = submit(&mut c, Mode::Auto, Filter::Native);
+        let auto = Receipt {
+            ticket: q.ticket, mode: q.mode, filter: FilterReceipt::decode(0, 1, 0),
+            destination: Rect { x: 320, y: 180, ..source }, commit: 3, ..linear
+        };
+        assert!(!confirm(&c, linear));
+        assert!(!confirm(&c, Receipt { destination: full, ..auto }));
+        assert!(confirm(&c, auto));
+        assert_eq!(readback_at(scope, now), Status::Applied(auto));
+        let filter = auto.filter.unwrap();
+        assert_eq!((filter.requested, filter.configured, filter.sampled),
+            (Filter::Native, Some(Filter::Linear), None));
+
+        let (new, next) = synthetic_worker(scope, 6, Target {
+            epoch: 24, output: 8, source: (1280, 800), ..old_target
+        }, now);
+        new.shared.gate.lock().unwrap().version = 3;
+        c.worker = Some(new);
+        c.generation = 6;
+        c.expose_readback();
+        let current = foreground_readback(scope, now).unwrap();
+        assert!(matches!(readback_at(scope, now), Status::Ready(t) if current.owns_ticket(t)));
+        assert_eq!(c.request_selection(scope, Mode::Fill, Some(Filter::Nearest), false, now, Some(proof)),
+            Err(Blocked::NoCurrentProof));
+        assert!(next.try_recv().is_err());
+        let sent = c.request_selection(scope, Mode::Fill, Some(Filter::Nearest), false, now, Some(current));
+        let q = next.try_recv().unwrap();
+        assert_eq!(sent, Ok(Submission::Sent(q.ticket)));
+        let fill = Receipt {
+            ticket: q.ticket, mode: q.mode, source: Rect { y: 40, ..source },
+            destination: full, commit: 1, filter: FilterReceipt::decode(2, 2, 2),
+        };
+        assert!(!confirm(&c, auto));
+        assert!(!confirm(&c, Receipt { ticket: Ticket { output_generation: proof.output_generation, ..q.ticket }, ..fill }));
+        assert!(!confirm(&c, Receipt { destination: Rect { x: 960, width: 960, ..full }, ..fill }));
+        assert_eq!(readback_at(scope, now), Status::Pending { ticket: q.ticket, mode: q.mode });
+        assert!(confirm(&c, fill));
+        assert_eq!(readback_at(scope, now), Status::Applied(fill));
+        assert_eq!(readback_at(scope, now + ROOT_TTL), Status::ProviderUnavailable);
+    }
+
+    #[test]
     fn w52_scale_edit_and_frame_limit_readback_do_not_follow_the_same_output_replacement() {
         let now = Instant::now();
         let a = Scope::new(1, 2, 3, 4).unwrap();
@@ -2078,6 +2160,64 @@ mod tests {
             ).unwrap();
             assert!((sx - 12.5).abs() < 1e-9 && (sy - 7.25).abs() < 1e-9);
         }
+    }
+
+
+    #[test]
+    fn w53_m46d_odd_fit_fill_receipts_reject_stale_layout_after_rotation() {
+        // Logical receipts only: the Sway presentation/input cutover belongs
+        // to the provider, not this Rust gate. These dimensions need not be
+        // integral multiples of the physical output's fractional scale.
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let landscape = Target { epoch: 23, output: 7, source: (641, 479), destination: (1353, 761) };
+        let source = Rect { x: 0, y: 0, width: 641, height: 479 };
+        let landscape_output = Rect { x: 0, y: 0, width: 1353, height: 761 };
+        let landscape_fit = Rect { x: 167, y: 0, width: 1018, height: 761 };
+        let landscape_fill = Rect { x: 0, y: 59, width: 641, height: 360 };
+        let mut gate = Gate::default();
+        assert!(gate.seal_ready(NativeForegroundProof::new(scope, 4, landscape, 71, 123).unwrap(),
+            landscape));
+        let fit = gate.begin(4, Mode::Fit, now).unwrap();
+        let fit_result = Receipt { ticket: fit.ticket, mode: fit.mode, filter: None,
+            source, destination: landscape_fit, commit: 31 };
+        assert!(!gate.confirm(Receipt {
+            destination: Rect { x: 168, ..landscape_fit }, ..fit_result
+        }, now), "odd spare pixel belongs to the trailing bar");
+        assert!(gate.confirm(fit_result, now));
+        let fill = gate.begin(4, Mode::Fill, now).unwrap();
+        let fill_result = Receipt { ticket: fill.ticket, mode: fill.mode, source: landscape_fill,
+            destination: landscape_output, commit: 32, ..fit_result };
+        assert!(!gate.confirm(fit_result, now), "late Fit commit cannot settle Fill");
+        assert!(!gate.confirm(Receipt { source, destination: landscape_fit, ..fill_result }, now),
+            "current ticket cannot launder stale geometry");
+        assert!(!gate.confirm(Receipt { commit: 31, ..fill_result }, now));
+        assert!(gate.confirm(fill_result, now));
+        let fit = gate.begin(4, Mode::Fit, now).unwrap();
+        assert!(!gate.confirm(fill_result, now));
+        let fit_result = Receipt { ticket: fit.ticket, commit: 33, ..fit_result };
+        assert!(gate.confirm(fit_result, now));
+
+        let portrait = Target { epoch: 24, output: 8, destination: (761, 1353), ..landscape };
+        let mut rotated = Gate::default();
+        assert!(rotated.seal_ready(NativeForegroundProof::new(scope, 5, portrait, 71, 123).unwrap(),
+            portrait));
+        let q = rotated.begin(5, Mode::Fill, now).unwrap();
+        let portrait_result = Receipt { ticket: q.ticket, mode: q.mode, filter: None,
+            source: Rect { x: 186, y: 0, width: 269, height: 479 },
+            destination: Rect { x: 0, y: 0, width: 761, height: 1353 }, commit: 34 };
+        assert!(!rotated.confirm(Receipt { commit: 34, ..fill_result }, now));
+        assert!(!rotated.confirm(Receipt { ticket: Ticket {
+            output_generation: 7, ..q.ticket
+        }, ..portrait_result }, now), "old output cannot retarget exact new rectangles");
+        assert!(!rotated.confirm(Receipt {
+            destination: Rect { width: 761, height: 1352, ..portrait_result.destination },
+            ..portrait_result
+        }, now), "a one-logical-pixel short destination is not Fill");
+        assert!(rotated.confirm(portrait_result, now));
+        let read = rotated.ready_ticket(5).unwrap();
+        assert_eq!(rotated.applied_for(read), Some(portrait_result));
+        assert!(gate.applied_for(read).is_none(), "old layout must not publish under new proof");
     }
 
     #[test]

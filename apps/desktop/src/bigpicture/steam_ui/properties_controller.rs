@@ -293,7 +293,7 @@
     let steam_input_id = Id::unique(("bp-props-steam-input", id));
     let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
         Some(t!("Not verified"))
-    } else if !language_write_ready || !settled || witness.is_none() {
+    } else if steam_input_access.is_none() || !settled || witness.is_none() {
         Some(t!("Busy"))
     } else if preference_key.is_none() {
         Some(t!("Unavailable"))
@@ -433,7 +433,7 @@
     };
     let input_scope = roster_scope.zip(witness).map(|(scope, witness)| scope.with(witness))
         .filter(|_| reason.is_none() && accepts_input(ui) && !restoring_outer)
-        .map(|key| key.with(input_review));
+        .map(|key| key.with((input_review, steam_input_access)));
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
         &override_title, Some(restart), ctrl_label, reason, input_scope, &mut false);
     y = bottom + if odin_body { card_gap } else { 0.0 };
@@ -713,6 +713,7 @@
                 g.state, model::InstallState::Installed | model::InstallState::UpdateRequired));
         let target_id = Id::unique(("properties-controller-target", id));
         let face_id = Id::unique(("properties-controller-face", id));
+        let face_reset_id = Id::unique(("properties-controller-face-inherit", id));
         // The exact observed copy is part of this visit. Never authorize an
         // owned-but-uninstalled title, a missing manual volume or a duplicate.
         let rows = if f.app.local.installations.is_empty() { &f.app.local.games }
@@ -767,7 +768,7 @@
         let editable = native_access && (io.read.is_some() || io.failed) && !fencing;
         let native_scope = policy_scope.filter(|_| editable && can_confirm)
             .map(|scope| scope.visit.with(scope.revision));
-        if !native_access && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
+        if !native_access && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id || key == face_reset_id) {
             bp.focus.take_press();
             bp.focus.current = Some(GamePropertiesTab::Controller.id());
             bp.focus.by_pointer = false;
@@ -782,6 +783,14 @@
         let face = io.read.as_ref().map(|v| v.effective_face());
         let face_label = face.map(game_input::face_layout_label).unwrap_or(waiting);
         let face_origin = io.read.as_ref().map(|v| v.face_scope_label());
+        let reset = io.read.as_ref().and_then(|read| read.face_reset_choice());
+        let retain_reset = bookmark.is_some_and(|saved| saved.row == face_reset_id)
+            && (io.saving || fencing || io.save_failed);
+        if native_access && io.read.is_some() && reset.is_none() && !retain_reset
+            && bp.focus.current == Some(face_reset_id) {
+            bp.focus.take_press();
+            bp.focus.current = Some(face_id);
+        }
         let mut accepted = false;
         for (row, title, readout, subtitle, row_scope) in [
             (target_id, t!("Virtual controller target"), target_value, None,
@@ -789,7 +798,11 @@
                     io.read.as_ref().and_then(|v| v.review.pref.target), target_value, &target_detail)))),
             (face_id, t!("Controller button labels"), face_label, face_origin,
                 native_scope.map(|key| key.with(("native-face", face, override_face, face_label, face_origin)))),
+            (face_reset_id, t!("Follow global"), t!("Global settings"), Some(t!("Controller button labels")),
+                native_scope.filter(|_| reset.is_some() || io.failed && failed_row == Some(face_reset_id)).map(|key| key.with(("native-face-inherit",
+                    face, override_face, face_origin)))),
         ] {
+            if row == face_reset_id && reset.is_none() && !retain_reset { continue; }
             let other_failure = failed_row.is_some_and(|origin| origin != row);
             let row_reason = if failed_row == Some(row) && fencing { Some(failure) }
                 else if other_failure { Some(t!("Not verified")) }
@@ -818,6 +831,7 @@
                 continue;
             }
             let choice = if row == target_id { io.read.as_ref().map(|v| v.next_target()) }
+                else if row == face_reset_id { reset }
                 else { face.map(|face| game_input::VirtualReviewChoice::Face(match face {
                     FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
                     FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY,

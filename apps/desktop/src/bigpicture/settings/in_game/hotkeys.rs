@@ -57,7 +57,9 @@ pub(super) fn card_value(app: &crate::app::SteamApp, key: &str) -> Option<(Strin
 fn saved_binding_label(view: &MenuChordView, which: Which) -> String {
     let chord=view.pair.get(which);
     let label = value(chord);
-    let text = if view.pending { format!("{} · {}", label, t!("Pending")) }
+    let text = if view.failed && view.pending {
+        format!("{} · {} · {}", label, t!("Failed"), t!("Pending"))
+    } else if view.pending { format!("{} · {}", label, t!("Pending")) }
         else if view.failed { format!("{} · {}",label,t!("Failed")) }
         else if chord.and_then(menu_chords::Chord::fixed_conflict).is_some() {
             // The compact original 160x40 card keeps the binding legible;
@@ -900,7 +902,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
         {
             if !capture_mark_current(ctx, witness, mark, &before_capture) { return; }
-            if draft.which.recording() && replacement == view.pair {
+            if replacement == view.pair {
                 // A valid duplicate confirmation (including clearing an
                 // already unbound key) does not warrant a preference write.
                 f.app.toast(f.now, t!("Hotkeys"), t!("Shortcut unchanged"));
@@ -984,6 +986,17 @@ mod tests {
         Draft::new(EditScope { owner: crate::app::ScreenshotUiScope::synthetic(1001, 2, Some(3)),
             visit: 4, opened: 5, viewport: egui::ViewportId::ROOT },
             Which::Guide, menu_chords::MenuChords::default(), 6)
+    }
+
+    #[test]
+    fn m45s_retry_label_keeps_previous_failure_and_committed_binding() {
+        let pair = menu_chords::MenuChords::default();
+        for which in Which::ALL {
+            let label = value(pair.get(which));
+            let view = MenuChordView { pair: pair.clone(), pending: true, failed: true };
+            assert_eq!(saved_binding_label(&view, which),
+                format!("{} · {} · {}", label, t!("Failed"), t!("Pending")));
+        }
     }
 
     #[test]

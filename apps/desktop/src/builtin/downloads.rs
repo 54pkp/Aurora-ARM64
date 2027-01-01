@@ -106,6 +106,83 @@ const MIN_CONNECTIONS: u32 = 4;
 const MAX_CONNECTIONS: u32 = 48;
 
 impl DownloadSettings {
+    fn from_persisted(data: &str) -> Option<Self> {
+        // Missing legacy fields and present-but-damaged fields are not
+        // equivalent. In particular a damaged switch is not permission to
+        // lift a persisted cap or open a download window.
+        #[derive(Default)]
+        enum Field<T> {
+            #[default]
+            Missing,
+            Invalid,
+            Valid(T),
+        }
+
+        impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Field<T> {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                let raw = serde_json::Value::deserialize(de)?;
+                Ok(T::deserialize(&raw).map_or(Self::Invalid, Self::Valid))
+            }
+        }
+
+        impl<T> Field<T> {
+            fn read(self, missing: T, invalid: T) -> T {
+                match self {
+                    Self::Missing => missing,
+                    Self::Invalid => invalid,
+                    Self::Valid(value) => value,
+                }
+            }
+        }
+
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Persisted {
+            region: Field<String>,
+            limit_bandwidth: Field<bool>,
+            limit_kbps: Field<u32>,
+            while_playing: Field<bool>,
+            schedule: Field<bool>,
+            schedule_from: Field<u8>,
+            schedule_to: Field<u8>,
+            show_bits: Field<bool>,
+            connections: Field<u32>,
+        }
+
+        let wire: Persisted = serde_json::from_str(data).ok()?;
+        let defaults = Self::default();
+        let damaged_schedule = matches!(wire.schedule, Field::Invalid);
+        let schedule = wire.schedule.read(defaults.schedule, true);
+        let (schedule_from, schedule_to) = if damaged_schedule {
+            (0, 0)
+        } else {
+            // An enabled but incomplete window cannot borrow legacy default
+            // hours. An invalid endpoint closes the whole window in sanitize().
+            let (from, to) = if schedule {
+                (u8::MAX, u8::MAX)
+            } else {
+                (defaults.schedule_from, defaults.schedule_to)
+            };
+            (
+                wire.schedule_from.read(from, u8::MAX),
+                wire.schedule_to.read(to, u8::MAX),
+            )
+        };
+        let limit_bandwidth = wire.limit_bandwidth.read(defaults.limit_bandwidth, true);
+        let missing_limit = if limit_bandwidth { MIN_LIMIT_KBPS } else { defaults.limit_kbps };
+        Some(Self {
+            region: wire.region.read(defaults.region, "auto".into()),
+            limit_bandwidth,
+            limit_kbps: wire.limit_kbps.read(missing_limit, MIN_LIMIT_KBPS),
+            while_playing: wire.while_playing.read(defaults.while_playing, false),
+            schedule,
+            schedule_from,
+            schedule_to,
+            show_bits: wire.show_bits.read(defaults.show_bits, false),
+            connections: wire.connections.read(defaults.connections, MIN_CONNECTIONS),
+        })
+    }
+
     /// Clamp persisted or externally supplied values to safe bounds so
     /// enabling a bandwidth cap can never send `0` (unlimited) or `0` workers.
     fn sanitize(&mut self) {
@@ -2166,6 +2243,17 @@ pub(crate) fn installed_verify_other_copy_label(active: bool, has_job: bool, lan
     (active && !has_job).then(|| t!("Another installation copy is being verified.", @lang lang))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_integrity_label(activity: IntegrityActivity, fraction: Option<f32>, lang: i18n::Lang) -> Option<String> {
+    if activity == IntegrityActivity::Idle { return None; }
+    let label = installed_verify_pending_label(activity, lang)
+        .unwrap_or_else(|| t!("Verifying files", @lang lang));
+    Some(match fraction.filter(|_| activity.worker_active()) {
+        Some(f) => format!("{} · {:.0}%", label, f64::from(f) * 100.0),
+        None => label.to_owned(),
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn m29yg_verify_pending_labels_and_other_copy_readout() {
@@ -2215,6 +2303,20 @@ fn m29yg_integrity_activity_uses_current_request_and_worker_phase() {
 fn integrity_fraction(progress: client::IntegrityVerifyProgress) -> Option<f32> {
     let total = progress.total_bytes.filter(|&total| total > 0)?;
     Some((progress.done_bytes.min(total) as f64 / total as f64) as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn m45v_detail_integrity_label_uses_worker_proof_and_never_invents_zero() {
+    use IntegrityActivity as A;
+    let lang = i18n::Lang::English;
+    let p = |a,frac| detail_integrity_label(a,frac,lang).unwrap();
+    assert_eq!(p(A::Waiting, Some(0.27)), "Waiting for verification acceptance");
+    assert_eq!(p(A::Running, Some(0.27)), "Verifying files · 27%");
+    assert!(!p(A::Running, None).contains('%'));
+    assert!(p(A::CancelSent, Some(0.27)).contains("Waiting for confirmation."));
+    assert!(p(A::Cancelling, Some(0.27)).starts_with("Cancelling verification"));
+    assert_eq!(detail_integrity_label(A::Idle,Some(0.27),lang), None);
 }
 
 #[cfg(test)]
@@ -3681,6 +3783,34 @@ impl Downloads {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn detail_integrity_status(&self, ctx: &Ctx, app: model::AppId, selected: &model::InstalledGame) -> Option<String> {
+        let state = ctx.state;
+        if app == 0 || selected.app_id != app || state.steam_id == 0 || state.launch_epoch == 0
+            || state.account == "demo" || state.phase != client::state::Phase::LoggedIn
+            || state.integrity_verify_epoch != Some((state.steam_id, state.launch_epoch))
+        { return None; }
+        let (active, waiting) = self.integrity_app_activity(state, app);
+        if !active && !waiting { return None; }
+        // App-wide exclusion is never a certificate for a copy. Use the same
+        // exact current inventory/volume/ticket as Installed Files for progress.
+        let exact = Self::integrity_copy(ctx, selected).map(|copy| self.integrity_view(ctx, selected, copy));
+        Some(exact.and_then(|row| detail_integrity_label(row.activity, row.fraction, i18n::language()))
+            .unwrap_or_else(|| t!("File integrity verification").to_owned()))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn integrity_app_activity(&self, state: &client::State, app: model::AppId) -> (bool, bool) {
+        let current = state.integrity_verifies.get(&app);
+        let active = current.is_some_and(|s| s.ticket.app_id() == app
+            && s.ticket.matches_context(state.steam_id, state.launch_epoch) && s.phase.active());
+        let waiting = self.integrity_pending.get(&app).is_some_and(|r| r.app_id() == app
+            && r.matches_context(state.steam_id, state.launch_epoch)
+            && state.integrity_verify_rejection(r).is_none()
+            && current.is_none_or(|s| s.ticket.request() != r));
+        (active, waiting)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn integrity_view(&self, ctx: &Ctx, game: &model::InstalledGame, copy: IntegrityCopy) -> IntegrityView {
         use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
         let snapshot = ctx.state.integrity_verify_for(game, &copy.volume);
@@ -3689,11 +3819,7 @@ impl Downloads {
         let rejected = pending.and_then(|r| ctx.state.integrity_verify_rejection(r));
         let waiting = pending.is_some_and(|r| snapshot.is_none_or(|s| s.ticket.request()!=r)) && rejected.is_none();
         let cancel_sent = snapshot.is_some_and(|s| self.integrity_cancel_sent.contains(&s.ticket));
-        let active_app = ctx.state.integrity_verifies.get(&copy.app).is_some_and(|s|
-            s.ticket.matches_context(copy.owner,copy.epoch) && s.phase.active());
-        let waiting_app = self.integrity_pending.get(&copy.app).is_some_and(|r|
-            r.matches_context(copy.owner,copy.epoch) && ctx.state.integrity_verify_rejection(r).is_none()
-            && ctx.state.integrity_verifies.get(&copy.app).is_none_or(|s| s.ticket.request()!=r));
+        let (active_app, waiting_app) = self.integrity_app_activity(ctx.state, copy.app);
         let can_start = !active_app && !waiting_app && ctx.state.playing != Some(copy.app)
             && ctx.state.launching != Some(copy.app);
         let (status, fraction, ticket, can_cancel) = if waiting {
@@ -4262,7 +4388,9 @@ impl Extension for Downloads {
     }
 
     fn load(&mut self, data: &str) {
-        self.settings = serde_json::from_str(data).unwrap_or_default();
+        if let Some(settings) = DownloadSettings::from_persisted(data) {
+            self.settings = settings;
+        }
         self.settings.sanitize();
         self.sync_policy();
         self.reset_preference_requests();
@@ -6243,6 +6371,84 @@ mod download_policy_tests {
         assert_eq!(page.settings.limit_kbps, MIN_LIMIT_KBPS);
         assert_eq!(page.settings.connections, MIN_CONNECTIONS);
         assert_eq!(page.settings.effective_limits(), (MIN_LIMIT_KBPS as u64, MIN_CONNECTIONS));
+    }
+
+    #[test]
+    fn persisted_download_preferences_isolate_bad_concurrency_across_extension_round_trip() {
+        let mut page = Downloads::new(Default::default());
+        for bad in ["-1", "null", "4294967296", "\"16\"", "[]"] {
+            let data = format!(
+                r#"{{"region":"42","limit_bandwidth":true,"limit_kbps":4096,
+                     "schedule":true,"schedule_from":23,"schedule_to":6,
+                     "while_playing":false,"show_bits":true,"connections":{bad}}}"#
+            );
+            Extension::load(&mut page, &data);
+            for _ in 0..2 {
+                let settings = &page.settings;
+                assert_eq!(settings.region, "42");
+                assert_eq!(settings.effective_limits(), (4096, MIN_CONNECTIONS));
+                assert_eq!(settings.auto_window(), Some((23, 6)));
+                assert!(settings.show_bits);
+                assert!(!settings.while_playing);
+                let policy = settings.throttle_policy(true);
+                assert!(policy.auto_updates_enabled && policy.allowed_window.is_some());
+                assert!(!admits_update(settings.auto_window(), "12:00"));
+                assert!(admits_update(settings.auto_window(), "00:00"));
+                let encoded = Extension::save(&page).unwrap();
+                Extension::load(&mut page, &encoded);
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_download_preferences_never_open_damaged_enabled_window_or_lift_cap() {
+        let mut page = Downloads::new(Default::default());
+        for data in [
+            r#"{"schedule":true,"schedule_from":23,"schedule_to":-1,"limit_bandwidth":true,"limit_kbps":-1}"#,
+            r#"{"schedule":true,"schedule_from":null,"schedule_to":6,"limit_bandwidth":true,"limit_kbps":null}"#,
+            r#"{"schedule":true,"schedule_to":6,"limit_bandwidth":true}"#,
+            r#"{"schedule":true,"schedule_from":256,"schedule_to":6,"limit_bandwidth":"broken"}"#,
+            r#"{"schedule":"false","schedule_from":23,"schedule_to":6,"limit_bandwidth":null}"#,
+        ] {
+            Extension::load(&mut page, data);
+            for _ in 0..2 {
+                assert_eq!(page.settings.auto_window(), Some((0, 0)));
+                assert!(!admits_update(page.settings.auto_window(), "03:00"));
+                let policy = page.settings.throttle_policy(true);
+                assert!(!policy.auto_updates_enabled && policy.allowed_window.is_none());
+                assert!(policy.limit_bandwidth);
+                assert_eq!(page.settings.effective_limits(), (u64::from(MIN_LIMIT_KBPS), 16));
+                let encoded = Extension::save(&page).unwrap();
+                Extension::load(&mut page, &encoded);
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_download_preferences_keep_legacy_defaults_and_respect_explicit_disable() {
+        let mut page = Downloads::new(Default::default());
+        Extension::load(&mut page, r#"{"region":" 042 ","limit_kbps":4294967295,"connections":999,"obsolete":true}"#);
+        assert_eq!(page.settings.region, "42");
+        assert_eq!(page.settings.limit_kbps, MAX_LIMIT_KBPS);
+        assert_eq!(page.settings.effective_limits(), (0, MAX_CONNECTIONS));
+        assert_eq!(page.settings.auto_window(), None);
+        assert_eq!((page.settings.schedule_from, page.settings.schedule_to), (1, 7));
+
+        Extension::load(&mut page, r#"{"region":"auto","schedule":false,"limit_bandwidth":false,"connections":0}"#);
+        assert_eq!(page.settings.region, "auto");
+        assert_eq!(page.settings.effective_limits(), (0, MIN_CONNECTIONS));
+        assert_eq!(page.settings.auto_window(), None);
+    }
+
+    #[test]
+    fn persisted_download_preferences_keep_known_policy_on_unreadable_document() {
+        let mut page = Downloads::new(Default::default());
+        Extension::load(&mut page, r#"{"region":"42","limit_bandwidth":true,"limit_kbps":4096,"schedule":true,"schedule_from":23,"schedule_to":6}"#);
+        let before = Extension::save(&page).unwrap();
+        for damaged in ["{", "null", r#"{"schedule":true,"schedule":false}"#] {
+            Extension::load(&mut page, damaged);
+            assert_eq!(Extension::save(&page).unwrap(), before);
+        }
     }
 
     #[test]

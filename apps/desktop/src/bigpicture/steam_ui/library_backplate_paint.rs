@@ -236,6 +236,7 @@ struct RailPresentation {
     frame: u64,
     sampled: f64,
     items: Vec<RailItemSpan>,
+    rail_focused: bool,
     motion: RailMotion,
 }
 
@@ -263,20 +264,21 @@ fn rebase_rail_scroll(
 
 /// CSS rail shared by every live category count. Full natural item widths are
 /// retained; only the center rail scrolls, not the fixed bumper badges.
+/// Registers each tab once in order before painting the final reported focus.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_library_rail(
     p: &Painter, origin: Pos2, s: f32, tabs: &[RailTab<'_>], active: usize,
     reveal: usize, family: GlyphFamily, flanks: [SteamGlyph; 2],
     motion_scope: Option<egui::Id>, high_contrast: bool,
     mut register_focus: impl FnMut(usize, Rect, Rect) -> bool,
-) {
+) -> [Option<Rect>; 2] {
     let ctx = p.ctx();
     let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
     let retire_motion = || ctx.data_mut(|d| { d.remove::<RailPresentation>(id); });
     if tabs.is_empty() || active >= tabs.len() || !origin.x.is_finite()
         || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 {
         retire_motion();
-        return;
+        return [None; 2];
     }
 
     let bold = FontId::new(12.0 * s, FontFamily::Name("bold".into()));
@@ -296,7 +298,7 @@ pub(crate) fn paint_library_rail(
     let width = shown_right - shown_left;
     if !width.is_finite() || width <= 0.0 {
         retire_motion();
-        return;
+        return [None; 2];
     }
     let pad = 16.0 * s;
     let gap = 2.0 * s;
@@ -309,11 +311,26 @@ pub(crate) fn paint_library_rail(
         p.layout_job(job)
     };
     let measure = |value: &str| layout(value,Color32::WHITE).size().x;
-    for (bounds, glyph) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
-        .into_iter().zip(flanks)
+    let mut shoulders = [None; 2];
+    for (i, (bounds, glyph)) in [[38.0, 58.5, 27.0, 20.5], [1289.5, 58.5, 26.0, 20.5]]
+        .into_iter().zip(flanks).enumerate()
     {
-        glyphs::paint_glyph(p, css_rect(origin, s, bounds), glyph, family,
-            GlyphStyle::FooterLight, s);
+        let cell = css_rect(origin, s, bounds);
+        // Read only this glyph's newly appended paint, including its own clip.
+        // The rounded bumper is shorter than its cell; neither that padding
+        // nor the space between the two shoulders is an obstacle.
+        let first = (ctx.viewport_id() == egui::ViewportId::ROOT && p.is_visible()
+            && p.opacity() > 0.0 && cell.intersect(p.clip_rect()).is_positive())
+            .then(|| ctx.graphics(|g| g.get(p.layer_id()).map_or(0, |list| list.next_idx().0)));
+        glyphs::paint_glyph(p, cell, glyph, family, GlyphStyle::FooterLight, s);
+        if let Some(first) = first {
+            shoulders[i] = ctx.graphics(|g| {
+                let list = g.get(p.layer_id())?;
+                list.all_entries().skip(first)
+                    .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                    .filter(|r| r.is_finite() && r.is_positive()).reduce(Rect::union)
+            });
+        }
     }
 
     let labels: Vec<_> = tabs.iter().map(|tab| {
@@ -336,6 +353,7 @@ pub(crate) fn paint_library_rail(
     }.clamp(0.0, max_scroll);
 
     let now = ctx.input(|i| i.time);
+    let mut presentation = None;
     let scroll = if let Some(scope) = motion_scope.filter(|_| visible && now.is_finite()
         && rail_clip.is_finite() && max_scroll.is_finite() && max_scroll > 0.0)
     {
@@ -358,7 +376,7 @@ pub(crate) fn paint_library_rail(
             && old.items.len() == items.len()
             && old.items.iter().zip(&items).all(|(a, b)| a.category == b.category))
         {
-            if old.items == items && old.motion.to == target {
+            let motion = if old.items == items && old.motion.to == target {
                 old.motion
             } else {
                 let sampled = old.motion.at(now);
@@ -370,14 +388,34 @@ pub(crate) fn paint_library_rail(
                 };
                 // In flight, redirect linearly from the current visible pose.
                 RailMotion { from, linear: old.motion.in_flight(now), ..settled }
+            };
+            let sampled = motion.at(now);
+            // From the body, a shoulder commits a category without moving focus
+            // onto its tab. If its face does not fit at this pose, start at the nearest
+            // offset that reveals it. Otherwise retain the exact sampled curve.
+            // A rail-owned focus is a separate browsing cursor with its own reveal.
+            if !old.rail_focused && active == reveal
+                && (if selected_w > width { sampled != target }
+                    else { sampled > prefix || sampled + width < prefix + selected_w })
+            {
+                let from = if selected_w > width {
+                    target // Preserve the leading edge of a single oversized item.
+                } else {
+                    let lo = (prefix + selected_w - width).clamp(0.0, max_scroll);
+                    let hi = prefix.clamp(lo, max_scroll);
+                    sampled.clamp(lo, hi)
+                };
+                RailMotion { from, linear: motion.linear, ..settled }
+            } else {
+                motion
             }
         } else {
             // First reveal or a different visit, geometry or set: place it directly.
             settled
         };
-        ctx.data_mut(|d| d.insert_temp(id, RailPresentation {
-            scope: rail_scope, frame, sampled: now, items, motion,
-        }));
+        presentation = Some(RailPresentation {
+            scope: rail_scope, frame, sampled: now, items, rail_focused: false, motion,
+        });
         if motion.in_flight(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                 (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
@@ -389,17 +427,36 @@ pub(crate) fn paint_library_rail(
         retire_motion();
         target
     };
-    let mut x = if max_scroll == 0.0 {
+    let start_x = if max_scroll == 0.0 {
         (cx - total * 0.5).clamp(shown_left, (shown_right - total).max(shown_left))
     } else {
         shown_left - scroll
     };
     let cy = origin.y + 69.0 * s;
+    let pill_at = |x, item_w| Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
+    // Registration can move focus (for example a pointer release on a later
+    // label). Preserve its order and exact hit geometry, then paint only the
+    // last focus reported; an earlier result may have been superseded.
+    let mut focused_item = None;
+    let mut x = start_x;
+    for (i, (_, _, _, _, item_w)) in labels.iter().enumerate() {
+        let pill = pill_at(x, *item_w);
+        let hit = Rect::from_center_size(pill.center(), vec2(*item_w, 44.0*s));
+        if register_focus(i, hit, rail_clip) {
+            focused_item = Some(i);
+        }
+        x += *item_w + gap;
+    }
+
+    if let Some(mut state) = presentation {
+        state.rail_focused = focused_item.is_some();
+        ctx.data_mut(|d| d.insert_temp(id, state));
+    }
+    let mut x = start_x;
     let painter = p.with_clip_rect(rail_clip);
     for (i, (label, count, label_w, _count_w, item_w)) in labels.into_iter().enumerate() {
-        let pill = Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
-        let hit = Rect::from_center_size(pill.center(), vec2(item_w, 44.0*s));
-        let focused = register_focus(i, hit, rail_clip);
+        let pill = pill_at(x, item_w);
+        let focused = focused_item == Some(i);
         let selected = i == active;
         let ink = if focused { Color32::from_rgb(35,38,46) }
             else if selected { Color32::WHITE } else { Color32::from_rgb(220,222,223) };
@@ -424,6 +481,7 @@ pub(crate) fn paint_library_rail(
         }
         x += item_w + gap;
     }
+    shoulders
 }
 
 pub(crate) fn paint_recent_heading(p: &Painter, origin: Pos2, s: f32, label: &str) {
@@ -1803,6 +1861,16 @@ fn paint_corner_count(
 }
 
 #[cfg(test)]
+pub(super) fn library_rail_test_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(FontFamily::Name("bold".into()), proportional);
+    ctx.set_fonts(fonts);
+    ctx
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1901,13 +1969,57 @@ mod tests {
         }
     }
 
-    fn library_rail_test_context() -> egui::Context {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        let proportional = fonts.families[&FontFamily::Proportional].clone();
-        fonts.families.insert(FontFamily::Name("bold".into()), proportional);
-        ctx.set_fonts(fonts);
-        ctx
+    #[test]
+    fn m45d_library_rail_paints_last_registration_and_clears_superseded_focus() {
+        let tabs = [
+            RailTab { category: RecentRailCategory::Installed, label: "Installed", count: Some(7) },
+            RailTab { category: RecentRailCategory::Favorites, label: "Favorites", count: Some(3) },
+        ];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let band = Rect::from_min_max(pos2(77.0, 40.0), pos2(1277.5, 98.0));
+        let crop = Rect::from_min_max(pos2(540.0, 49.0), pos2(713.0, 90.0));
+        for clip in [screen, crop] {
+            let ctx = library_rail_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            // Two true registrations in one pass occur when a later item takes
+            // focus. No reported focus on the next frame must remove that board.
+            for (reports, focused) in [
+                ([true, false], Some(0)), ([true, true], Some(1)), ([false, false], None),
+            ] {
+                let mut slots = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    paint_library_rail(
+                        &ui.painter().with_clip_rect(clip), Pos2::ZERO, 1.0, &tabs, 0, 0,
+                        GlyphFamily::SteamDeck, [SteamGlyph::Lb, SteamGlyph::Rb], None, false,
+                        |i, hit, rail_clip| {
+                            slots.push((i, hit, rail_clip));
+                            reports[i]
+                        },
+                    );
+                });
+                textures.finish(&mut out);
+                assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
+                let rail_clip = band.intersect(clip);
+                assert!(slots.iter().all(|(_, hit, actual)| hit.height() == 44.0 && *actual == rail_clip));
+                if clip == crop {
+                    assert!(slots[1].1.right() > rail_clip.right(), "exercise a partially clipped pill");
+                }
+                let boards = |fill| out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.height() == 34.0 =>
+                        Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let pill = |i: usize| {
+                    let hit = slots[i].1;
+                    (Rect::from_center_size(hit.center(), vec2(hit.width(), 34.0)), rail_clip)
+                };
+                assert_eq!(boards(Color32::WHITE), focused.map(pill).into_iter().collect::<Vec<_>>());
+                assert_eq!(boards(Color32::from_white_alpha(38)),
+                    (focused != Some(0)).then(|| pill(0)).into_iter().collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
@@ -2072,6 +2184,63 @@ mod tests {
     }
 
     #[test]
+    fn m46j_body_selection_reveals_a_lost_face_and_preserves_visible_easing() {
+        use RecentRailCategory::*;
+        let cats = [SteamOsCompatible, AllGames, Installed, Favorites,
+            Collections, NonSteam, Soundtracks, RemotePlay];
+        let ctx = library_rail_test_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1420., 650.));
+        let clip = Rect::from_min_max(pos2(444., 40.), pos2(818., 98.));
+        let scope = Some(egui::Id::unique("m46j-committed-tab"));
+        let sample = |now, label, active, crop| {
+            let tabs = cats.map(|category| RailTab { category, label, count: None });
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(now), screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                paint_library_rail(&ui.painter().with_clip_rect(crop), Pos2::ZERO, 1.,
+                    &tabs, active, active, GlyphFamily::SteamDeck, [SteamGlyph::Lb, SteamGlyph::Rb],
+                    scope, false, |_, hit, actual| { assert_eq!(actual, crop); hits.push(hit); false });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let hit = hits[active];
+            let ink = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == Color32::from_white_alpha(38)
+                && (r.rect.center() - hit.center()).length() < 0.02
+                && r.rect.intersect(s.clip_rect).is_positive()));
+            (hits, ink)
+        };
+
+        let long = "Long translated category";
+        for (now, active) in [(1., 0), (1.03, 7), (1.06, 6), (1.08, 7), (1.10, 0)] {
+            let (hits, ink) = sample(now, long, active, clip);
+            assert!(ink && clip.expand(0.02).contains_rect(hits[active]));
+        }
+        // A single oversized item cannot fit: its natural hit and first glyph
+        // stay at the leading edge without inventing a second interactive tab.
+        let narrow = Rect::from_min_max(pos2(580., 40.), pos2(680., 98.));
+        for (now, active) in [(2., 0), (2.03, 7), (2.06, 0)] {
+            let (hits, ink) = sample(now, long, active, narrow);
+            assert!(ink && hits[active].width() > narrow.width());
+            assert!((hits[active].left() - narrow.left()).abs() < 0.02);
+        }
+        // The next destination is already in view. Its original measured
+        // 200ms sine ramp must not snap or restart on subsequent samples.
+        let (start, _) = sample(3., "Short", 0, clip);
+        assert!(clip.contains_rect(start[3]));
+        let (initial, ink) = sample(3.5, "Short", 3, clip);
+        assert!(ink);
+        assert_eq!(initial, start);
+        let (quarter, _) = sample(3.55, "Short", 3, clip);
+        let (half, _) = sample(3.60, "Short", 3, clip);
+        let (end, _) = sample(3.71, "Short", 3, clip);
+        let dx = end[0].left() - start[0].left();
+        assert!(dx.abs() > 1.);
+        assert!((quarter[0].left() - start[0].left() - dx * 0.1464466).abs() < 0.02);
+        assert!((half[0].left() - start[0].left() - dx * 0.5).abs() < 0.02);
+    }
+
+    #[test]
     fn w53_library_rail_width_update_retargets_visible_sample_with_current_hit_clip() {
         use RecentRailCategory::*;
         let categories = [SteamOsCompatible, AllGames, Installed, Favorites,
@@ -2088,7 +2257,11 @@ mod tests {
         let crop = Rect::from_min_max(pos2(444.0, 40.0), pos2(818.0, 98.0));
         let scope = egui::Id::new("library-rail-live-width-update");
 
-        for hz in [60.0, 120.0] {
+        // Exercise every slot's white-board clip independently: the real rail
+        // only paints one focused slot in a frame.
+        for (hz, focus_index) in [60.0, 120.0].into_iter()
+            .flat_map(|hz| (0..categories.len()).map(move |index| (hz, index)))
+        {
             let ctx = library_rail_test_context();
             let mut textures = crate::test_textures::FrameTextures::default();
             let mut sample = |time, tabs: &[RailTab<'_>], reveal, motion_scope, scale| {
@@ -2102,13 +2275,13 @@ mod tests {
                         paint_library_rail(
                             &painter, Pos2::ZERO, scale, tabs, reveal, reveal, GlyphFamily::SteamDeck,
                             [SteamGlyph::Lb, SteamGlyph::Rb], motion_scope, false,
-                            |_, hit, clip| { hits.push((hit, clip)); true },
+                            |index, hit, clip| { hits.push((hit, clip)); index == focus_index },
                         );
                     },
                 );
                 textures.finish(&mut out);
                 assert_eq!(hits.len(), tabs.len());
-                for (hit, clip) in &hits {
+                for (index, (hit, clip)) in hits.iter().enumerate() {
                     if !clip.intersect(*hit).is_positive() { continue; }
                     let ink = out.shapes.iter().find_map(|clipped| match &clipped.shape {
                         egui::Shape::Rect(rect) if rect.fill == Color32::WHITE
@@ -2117,7 +2290,8 @@ mod tests {
                             && (rect.rect.height() - 34.0 * scale).abs() < 0.01 => Some(clipped.clip_rect),
                         _ => None,
                     });
-                    assert_eq!(ink, Some(*clip), "pill ink and hit must share the current clip");
+                    let expected = (index == focus_index).then_some(*clip);
+                    assert_eq!(ink, expected, "only the focused pill paints white with the current clip");
                 }
                 let key = key.expect("painted rail layer");
                 let state = ctx.data(|d| d.get_temp::<RailPresentation>(key));
@@ -2748,4 +2922,121 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.is_empty(), "unusable art must emit neither black textured mesh nor orphan shadow");
     }
+
+    #[test]
+    fn m46c_recent_material_retires_old_art_across_page_jump_and_focus_return() {
+        use egui::{RawInput, Shape, ViewportId, load::SizedTexture};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let clip = Rect::from_min_max(pos2(24.0, 88.0), pos2(616.0, 432.0));
+        let ink_a = Color32::from_rgb(180, 55, 30);
+        let ink_b = Color32::from_rgb(30, 100, 180);
+        let ink_b2 = Color32::from_rgb(54, 178, 91);
+        let texture = |name, ink| ctx.load_texture(name, ColorImage::filled([300, 450], ink),
+            egui::TextureOptions::LINEAR);
+        let a = texture("m46c-old-card", ink_a);
+        let a_id = a.id();
+        let mut a = Some(a);
+        let b = texture("m46c-next-card", ink_b);
+        let b_id = b.id();
+        let mut b = Some(b);
+        let mut replacement = None;
+        let base = Rect::from_min_size(pos2(87.3, 76.8), vec2(143.0, 214.5));
+        let ring = SteamFocusRingSample {
+            outline_width_px: 2.0, outline_alpha: 0.6, flash_alpha: 0.0, animating: false,
+        };
+
+        // Synthetic settled positions/final focus owner from the host, not a
+        // hardware-touch replay. Same Context, texture IDs and renderer lifetime
+        // across scroll, accessibility zoom, de-focus and re-focus.
+        for frame in 0..6 {
+            if frame == 2 { drop(a.take()); }
+            if frame == 4 {
+                drop(b.take());
+                replacement = Some(texture("m46c-replaced-card", ink_b2));
+            }
+            let dpr = if frame < 3 { 1.42 } else { 1.5 };
+            let unit = if frame < 3 { 1.0 } else { 1.5 };
+            let a_card = if frame == 0 { base } else { base.translate(vec2(0.0, -1080.0)) };
+            let b_card = if frame < 2 { base.translate(vec2(0.0, 1080.0)) }
+                else { Rect::from_min_size(base.min, base.size() * unit) };
+            let id = if frame < 4 { b_id } else { replacement.as_ref().unwrap().id() };
+            let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let focused_a = frame == 0;
+                let focused_b = matches!(frame, 3 | 5);
+                paint_recent_backplate(&p, screen, unit, false);
+                // An overscan-ready cell must report ready without putting
+                // any old art, shadow, or focus receipt into the viewport.
+                assert_eq!(try_paint_recent_card_art(&p, a_card, a_id, [300, 450], focused_a),
+                    frame < 2);
+                if frame == 2 || frame == 4 {
+                    let mut fade = p.clone();
+                    fade.multiply_opacity(0.5);
+                    if frame == 4 {
+                        assert!(!try_paint_recent_card_art(&p, b_card, b_id, [300, 450], false));
+                    }
+                    assert!(super::super::library_material_paint::paint_resting_portrait(
+                        &fade, b_card, SizedTexture::new(id, vec2(300.0, 450.0)), dpr,
+                    ));
+                } else {
+                    assert!(try_paint_recent_card_art(&p, b_card, id, [300, 450], focused_b));
+                }
+                let backdrop = ctx.data(|data|
+                    data.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(&p)));
+                let focus = if focused_a { Some((a_card, a_id)) }
+                    else if focused_b { Some((b_card, id)) } else { None };
+                if let Some((card, expected)) = focus {
+                    let shown = super::super::library_material_paint::focused_compositor_rect(card, dpr);
+                    let receipt = backdrop.expect("focused art drawn in this pass");
+                    assert_eq!((receipt.texture, receipt.card, receipt.clip, receipt.pass),
+                        (expected, shown, clip, ctx.cumulative_pass_nr()));
+                    paint_recent_focus_rim(&p, shown, unit, ring);
+                } else {
+                    assert!(backdrop.is_none_or(|old| old.pass != ctx.cumulative_pass_nr()),
+                        "defocus/fade cannot publish an old focus receipt as current");
+                }
+            });
+            textures.with_frame(&mut out, |cache, output| {
+                let merited = match frame {
+                    0 => Some((a_id, ink_a)),
+                    1 => None,
+                    2 | 3 => Some((b_id, ink_b)),
+                    _ => Some((id, ink_b2)),
+                };
+                let mut art = Vec::new();
+                let mut rims = 0;
+                let mut shadows = 0;
+                let mut backplate = 0;
+                for shape in &output.shapes {
+                    let Shape::Mesh(mesh) = &shape.shape else { continue };
+                    assert_eq!(shape.clip_rect, clip);
+                    match mesh.texture_id {
+                        key if key == a_id || key == b_id || key == id => {
+                            assert!(mesh.calc_bounds().intersect(clip).is_positive());
+                            art.push((key, mesh.vertices.len()));
+                            assert_eq!(cache.image(key).unwrap().pixels[0], merited.unwrap().1);
+                        }
+                        _ => match mesh.vertices.len() {
+                            16 => rims += 1,
+                            144 => shadows += 1,
+                            1089 => { backplate += 1; assert_eq!(mesh.calc_bounds(), screen); }
+                            _ => {}
+                        }
+                    }
+                }
+                let expected_vertices = if matches!(frame, 0 | 3 | 5) { 16 } else { 4 };
+                assert_eq!(art, merited.map(|(key, _)| (key, expected_vertices)).into_iter().collect::<Vec<_>>());
+                assert_eq!(backplate, 1);
+                assert_eq!((rims, shadows),
+                    if matches!(frame, 0 | 3 | 5) { (1, 1) } else { (0, 0) });
+            });
+            if frame >= 2 { assert!(textures.image(a_id).is_none()); }
+            if frame >= 4 { assert!(textures.image(b_id).is_none()); }
+        }
+    }
+
 }

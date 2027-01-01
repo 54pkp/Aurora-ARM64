@@ -4502,6 +4502,12 @@ fn launch_preparation_stage_active(stage: client::LaunchPreparationStage) -> boo
     )
 }
 
+// Keep the special unreaped warning, but never let advisory terminals swallow
+// the ordinary Launching/Cancel control underneath this row.
+fn preparation_shows_worker_row(stage: client::LaunchPreparationStage) -> bool {
+    launch_preparation_stage_active(stage) || stage == client::LaunchPreparationStage::ShaderReapFailed
+}
+
 fn copy_action_projection_with_prep(
     state: &client::State,
     id: AppId,
@@ -10398,13 +10404,8 @@ impl Library {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
                             }
-                            Some(g) if ctx.state.launch_preparation_for(id, &g.install_dir).is_some_and(|r| {
-                                use client::LaunchPreparationStage::*;
-                                !matches!(r.stage, ShaderCompiled | ShaderDegraded | ShaderNotStarted
-                                    | ShaderSkipped | ShaderReaped | InstallCompleted | InstallFailed
-                                    | InstallPartial { .. } | InstallExecutedUnconfirmed { .. }
-                                    | RuntimePreparing | RuntimePreparationEnded)
-                            }) => {
+                            Some(g) if ctx.state.launch_preparation_for(id, &g.install_dir)
+                                .is_some_and(|r| preparation_shows_worker_row(r.stage)) => {
                                 use client::LaunchPreparationStage::*;
                                 if let Some(receipt) = ctx.state.launch_preparation_for(id, &g.install_dir) {
                                     match receipt.stage {
@@ -12029,6 +12030,12 @@ impl Library {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let args = match volume {
+                    Some(volume) if ctx.state.account != "demo" => {
+                        let Some(mode) = self.selected_game_input(ctx.state, id) else {
+                            ctx.toast(t!("Game is unavailable")); return;
+                        };
+                        args.with_controller(mode).with_selected_copy(&g, volume)
+                    }
                     Some(volume) => args.with_selected_copy(&g, volume),
                     None => args,
                 };
@@ -12229,6 +12236,12 @@ impl Library {
         let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
             ctx.toast(t!("Game is unavailable")); return;
         };
+        // A stale Library mirror is not an owner-scoped launch receipt. Keep
+        // the original exact copy and every detail-entry argument intact.
+        let Some(mode) = self.selected_game_input(ctx.state, id) else {
+            ctx.toast(t!("Game is unavailable")); return;
+        };
+        let args = args.with_controller(mode);
         crate::launch_popup::note_library_copy(ticket.clone());
         ctx.send(Command::LaunchSelected { ticket, args });
         ctx.act(extensions::Action::LibraryLaunchSent(id));
@@ -12254,7 +12267,8 @@ impl Library {
         // A failed launch card is not a reservation. The same pure gate is
         // checked on each eligibility probe and on the actual Retry press.
         if family_launch_block(ctx.state, id).is_some() { return None; }
-        Some((game.clone(), volume, self.launch_args_for(id)))
+        let mode = self.selected_game_input(ctx.state, id)?;
+        Some((game.clone(), volume, self.launch_args_for(id).with_controller(mode)))
     }
 
     /// The game's main button, like Steam's: Play, Update, or what's running.
@@ -16055,6 +16069,8 @@ mod themed_library_tests {
             ShaderSkipped,
             ShaderCompiled,
             ShaderDegraded,
+            ShaderStorageFull,
+            ShaderInputsChanged,
             ShaderNotStarted,
             ShaderReaped,
             ShaderReapFailed,
@@ -16071,6 +16087,17 @@ mod themed_library_tests {
                 ),
                 "terminal {terminal_stage:?} must fall back to download stage"
             );
+        }
+    }
+
+    #[test]
+    fn m44j_shader_advice_preserves_the_normal_launching_cancel_row() {
+        use client::LaunchPreparationStage::*;
+        for stage in [ShaderStorageFull, ShaderInputsChanged, ShaderDegraded, ShaderCompiled, ShaderSkipped] {
+            assert!(!preparation_shows_worker_row(stage));
+        }
+        for stage in [ShaderCompiling { done: 0, total: 0 }, ShaderSkipRequested, ShaderReaping, ShaderReapFailed] {
+            assert!(preparation_shows_worker_row(stage));
         }
     }
 

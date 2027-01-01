@@ -288,6 +288,8 @@ pub struct VoicePersistenceReadback {
     session: Option<VoiceSessionScope>,
     serial: u64,
     last_result: u64,
+    last_result_settings: u64,
+    saved_through: u64,
     fields: [Option<VoicePersistEntry>; 4],
 }
 
@@ -323,8 +325,12 @@ impl VoicePersistenceReadback {
                 changed = true;
             }
         }
-        if changed || write_revision > self.last_result {
+        // The store replaces the whole preference file. Only an actual successful
+        // write certifies earlier gains; a later edit or failed retry alone does not.
+        if changed || write_revision > self.last_result || (saved && write_revision > self.saved_through) {
             self.last_result = write_revision;
+            self.last_result_settings = settings_revision;
+            if saved { self.saved_through = write_revision; }
             self.serial = serial;
             return true;
         }
@@ -351,6 +357,15 @@ impl VoicePersistenceReadback {
     }
 }
 
+/// Exact worker-applied gains in the active call; never serialize peer identities
+/// or infer a successful write from the instantaneous mixer value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VoiceMemberGainWrites {
+    call: Option<VoiceCallScope>,
+    // steam id -> (worker stream, settings revision, whole-file write revision)
+    members: HashMap<SteamId, (u64, u64, u64)>,
+}
+
 /// Actor readback travels with the existing Settings event, never on disk.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VoiceSettingsReadback {
@@ -358,6 +373,7 @@ pub struct VoiceSettingsReadback {
     pub revision: u64,
     pub receipt: Option<VoiceSettingsReceipt>,
     pub persistence: VoicePersistenceReadback,
+    pub member_gain_writes: VoiceMemberGainWrites,
     /// Only the original actor/worker response may certify these preferences
     /// as configured in a particular engine. This does not certify capture.
     pub processing_applied: Option<(VoiceCallScope, u64, VoiceGateLevel, bool)>,
@@ -377,6 +393,37 @@ pub struct VoiceSettingsReadback {
 }
 
 impl VoiceSettingsReadback {
+    pub fn stage_member_gain(&mut self, call: VoiceCallScope, who: SteamId, stream: u64, write: u64,
+        is_current: impl Fn(SteamId, u64) -> bool) {
+        if self.session != Some(call.session) || call.session.account == 0 || call.session.epoch == 0
+            || call.generation == 0 || who == 0 || who == call.session.account
+            || stream == 0 || self.revision == 0 || write == 0 || !is_current(who, stream) { return; }
+        if self.persistence.session != Some(call.session) {
+            self.persistence = VoicePersistenceReadback { session: Some(call.session), ..Default::default() };
+        }
+        let writes = &mut self.member_gain_writes;
+        if writes.call != Some(call) {
+            writes.members.clear();
+            writes.call = Some(call);
+        }
+        // Bound by the current worker-backed roster, not the lifetime number of people seen.
+        writes.members.retain(|&id, (rev, _, _)| is_current(id, *rev));
+        if writes.members.get(&who).is_none_or(|&(_, ui, disk)| ui < self.revision && disk < write) {
+            writes.members.insert(who, (stream, self.revision, write));
+        }
+    }
+
+    /// Use the monotonically merged storage receipts, even if an older Settings
+    /// snapshot arrives after a later successful write. Equal names are never identity.
+    pub fn member_gain_not_saved(&self, call: VoiceCallScope, who: SteamId, stream: u64) -> bool {
+        let p = &self.persistence;
+        self.session == Some(call.session) && p.session == Some(call.session)
+            && self.member_gain_writes.call == Some(call) && stream != 0
+            && self.member_gain_writes.members.get(&who).is_some_and(|&(rev, ui, disk)|
+                rev == stream && ui <= self.revision && ui <= p.last_result_settings
+                    && disk > p.saved_through && disk <= p.last_result)
+    }
+
     pub fn device(&self, input: bool) -> &VoiceDeviceReadback {
         if input { &self.input_device } else { &self.output_device }
     }
@@ -511,6 +558,36 @@ mod tests {
         let bytes = serde_json::to_vec(&settings).unwrap();
         let restored: VoiceSettings = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.readback.persistence, Default::default());
+    }
+
+    #[test]
+    fn m45v_member_gain_write_result_belongs_to_exact_worker_and_covered_revision() {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let call = VoiceCallScope { session, generation: 9, target: CallTarget::Room { group: 1, room: 2 } };
+        let mut rb = VoiceSettingsReadback { session: Some(session), revision: 1, ..Default::default() };
+        let live = |id, stream| [(11, 10), (12, 11)].contains(&(id, stream));
+        rb.stage_member_gain(call, 11, 10, 1, live);
+        rb.revision = 2;
+        rb.stage_member_gain(call, 12, 11, 2, live);
+        assert!(rb.persistence.settle(session, 1, 1, false));
+        assert!(rb.member_gain_not_saved(call, 11, 10));
+        assert!(!rb.member_gain_not_saved(call, 12, 11));
+        assert!(rb.persistence.settle(session, 2, 2, false));
+        assert!(rb.member_gain_not_saved(call, 12, 11));
+        let old = rb.clone();
+        rb.revision = 3;
+        rb.stage_member_gain(call, 11, 10, 3, live);
+        assert!(!rb.member_gain_not_saved(call, 11, 10));
+        assert!(rb.member_gain_not_saved(call, 12, 11), "a retry isn't a disk receipt for anybody");
+        assert!(!rb.member_gain_not_saved(call, 12, 42));
+        assert!(!rb.member_gain_not_saved(VoiceCallScope { generation: 10, ..call }, 12, 11));
+        assert!(!rb.member_gain_not_saved(VoiceCallScope { session: VoiceSessionScope { account: 8, ..session }, ..call }, 12, 11));
+        assert!(rb.persistence.settle(session, 3, 3, true));
+        assert!(!rb.member_gain_not_saved(call, 11, 10) && !rb.member_gain_not_saved(call, 12, 11));
+        assert!(!rb.persistence.settle(session, 1, 1, false));
+        let mut late = old;
+        late.persistence = late.persistence.merge_current(rb.persistence, session);
+        assert!(!late.member_gain_not_saved(call, 11, 10) && !late.member_gain_not_saved(call, 12, 11));
     }
 
     #[test]

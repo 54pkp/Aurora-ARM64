@@ -6637,6 +6637,34 @@ fn locate_shortcut_field_error(
     }
 }
 
+// Keep the original short face at normal text size. An expanded readback
+// must not determine the activation geometry (even an unbroken saved key).
+fn shortcut_runtime_compat_face<'a>(
+    ui: &Ui, full: &'a str, compact: &'a str, gear: &'a str, width: f32,
+    scale: f32, text_factor: f32,
+) -> (Option<(Option<&'a str>, &'a str)>, bool) {
+    if text_factor == 1.0 && paint::pill_width(ui, true, full, scale) <= width {
+        return (Some((Some(gear), full)), false);
+    }
+    for (icon, label) in [(Some(gear), compact), (None, compact), (Some(gear), "")] {
+        if paint::pill_width(ui, icon.is_some(), label, scale) <= width {
+            return (Some((icon, label)), true);
+        }
+    }
+    (None, true)
+}
+
+fn shortcut_runtime_status_galley(
+    painter: &egui::Painter, text: &str, color: egui::Color32, width: f32, text_scale: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(),
+        ui::widgets::font(18.0 * text_scale), color, width);
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    painter.layout_job(job)
+}
+
 fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
@@ -6822,26 +6850,44 @@ fn shortcut_properties_page(
     };
     let pin_id = editor_id(4);
     let pin_at = pos2(left, y);
-    let pin_width = paint::pill_width(ui, true, &label, s);
-    let controller_before = bp.focus.controller_press_on(pin_id);
+    let text_factor = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
+    let (face, separate_status) = shortcut_runtime_compat_face(
+        ui, &label, t!("Compatibility"), icons::GEAR, width, s, text_factor);
     let can_cycle_pin = runtime_scope && editor.runtime.fresh(now) && !editor.runtime.verifying()
         && shortcut_runtime_can_cycle(&editor.compatible, &editor.values.pin);
-    let (_, pick) = button(bp, ui, f, pin_id, pin_at, 0.0, Some(icons::GEAR), &label,
-        if can_cycle_pin { Kind::Secondary } else { Kind::Muted }, None);
-    let stamp = ShortcutActionStamp {
-        visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "property-compat",
-        control: pin_id, online: f.app.state.online(),
-        target: (editor.expected.clone(), editor.values.pin.clone(), editor.compatible.clone()),
-        name: String::new(), cover: None,
-        rect: shortcut_button_hit_rect(pin_at, pin_width, s, paint::is_steam_skin_ctx(ui.ctx())), clip,
-    };
-    if visible_shortcut_action(bp, ui, stamp, &pick, controller_before, settled,
-        live && requested.is_none() && can_cycle_pin)
-        && let Some(next_pin) = next_shortcut_runtime_pin(&editor.compatible, &editor.values.pin)
-    {
-        editor.values.pin = next_pin;
+    if let Some((icon, face_label)) = face {
+        let controller_before = bp.focus.controller_press_on(pin_id);
+        let (slot, pick) = button(bp, ui, f, pin_id, pin_at, 0.0, icon, face_label,
+            if can_cycle_pin { Kind::Secondary } else { Kind::Muted }, None);
+        if separate_status && let Some(response) = &pick.response {
+            response.widget_info(|| egui::WidgetInfo::labeled(
+                egui::WidgetType::Button, can_cycle_pin, t!("Compatibility")));
+        }
+        let stamp = ShortcutActionStamp {
+            visit: visit.clone(), page_epoch: editor.page_epoch, stage: "properties", action: "property-compat",
+            control: pin_id, online: f.app.state.online(),
+            target: (editor.expected.clone(), editor.values.pin.clone(), editor.compatible.clone()),
+            name: String::new(), cover: None,
+            rect: shortcut_button_hit_rect(slot.min, slot.width(), s, paint::is_steam_skin_ctx(ui.ctx())), clip,
+        };
+        if visible_shortcut_action(bp, ui, stamp, &pick, controller_before, settled,
+            live && requested.is_none() && can_cycle_pin)
+            && let Some(next_pin) = next_shortcut_runtime_pin(&editor.compatible, &editor.values.pin)
+        {
+            editor.values.pin = next_pin;
+        }
+    } else {
+        retire_shortcut_runtime_inputs(ui, false);
     }
     y += 76.0 * s;
+    if separate_status {
+        // Use the already-sanitized readback. It is paint only, never a hit
+        // target or a substitute for the unchanged catalog/visit witness.
+        let galley = shortcut_runtime_status_galley(ui.painter(), &label, f.t.text, width, s * text_factor);
+        let height = galley.size().y;
+        ui.painter().with_clip_rect(clip).galley(pos2(left, y), galley, f.t.text);
+        y += height + 12.0 * s;
+    }
     let id = editor_id(5);
     let at = pos2(left, y);
     let pin_changed = editor.values.pin != editor.expected.values.pin;
@@ -9552,6 +9598,130 @@ mod m29l_library_facets_tests {
     }
 
     #[test]
+    fn m46i_shortcut_runtime_separates_long_readback_from_exact_action() {
+        use crate::builtin::library::non_steam_runtime_catalog_from;
+        use crate::bigpicture::steam_skin_switch::{ActiveSkin, publish_active_skin};
+
+        let cases = [
+            ("Proton-W53", "Synthetic bilingual compatibility tool ".repeat(12), "Compatibility", false),
+            ("Proton-W53", "合成工具名称保留完整说明".repeat(26), "兼容性", false),
+            ("MISSING", "Z".repeat(128), "Compatibility", true),
+        ];
+        for (key, text, compact, missing) in cases {
+            let pin = Some(if missing { text.clone() } else { key.to_owned() });
+            let catalog = if missing {
+                non_steam_runtime_catalog_from(false, std::iter::empty())
+            } else {
+                non_steam_runtime_catalog_from(true, [(key.to_owned(), text.clone())])
+            };
+            assert!(shortcut_runtime_can_cycle(&catalog, &pin));
+            if missing {
+                assert_eq!(next_shortcut_runtime_pin(&catalog, &pin), Some(None));
+            }
+            let readback = shortcut_runtime_pin_label(&catalog, &pin);
+            assert!(readback.contains(&text));
+            let label = format!("{compact}: {readback}");
+
+            for width in [320.0, 480.0] {
+                for text_factor in [1.0, 1.5] {
+                    for skin in [ActiveSkin::LegacyCompatibility, ActiveSkin::SteamGameMode] {
+                        for touch_activation in [false, true] {
+                            let ctx = egui::Context::default();
+                            ui::install_fonts_with(&ctx, false);
+                            publish_active_skin(&ctx, skin);
+                            let mut textures = crate::test_textures::FrameTextures::default();
+                            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 400.0));
+                            let row_width = width - 48.0;
+                            let at = pos2(24.0, 108.0);
+                            let mut bp = BigPicture::default();
+                            let visit = ShortcutVisit {
+                                owner: 92_000_089, key: Id::unique("m46i-shortcut"),
+                                nonce: 11, login: 5, launch_epoch: 6,
+                            };
+                            let id = visit.property_control(4);
+                            bp.focus.current = Some(id);
+                            let mut draft = pin.clone();
+                            let mut draft_changes = 0;
+                            let target = at + vec2(40.0, 36.0);
+                            for (frame, (touch, press, settled, clip_half, owner, expected)) in [
+                                (None, false, true, false, 0, false),
+                                (Some(true), false, true, false, 0, false),
+                                (Some(false), false, true, false, 1, false), // stale release after owner change
+                                (None, false, true, false, 0, false),
+                                (None, true, false, false, 0, false), // manual scroll retires the prior ticket
+                                (None, true, true, true, 0, false), // cropped target never issues a ticket
+                                (None, true, true, false, 0, false), // first full reveal is not a new ticket + A
+                                (None, false, true, false, 0, false),
+                                (touch_activation.then_some(true), !touch_activation, true, false, 0, !touch_activation),
+                                (touch_activation.then_some(false), false, true, false, 0, touch_activation),
+                                (None, false, true, false, 0, false),
+                            ].into_iter().enumerate() {
+                                let mut events = Vec::new();
+                                if let Some(down) = touch {
+                                    events.push(egui::Event::PointerMoved(target));
+                                    events.push(egui::Event::PointerButton {
+                                        pos: target, button: egui::PointerButton::Primary, pressed: down,
+                                        modifiers: egui::Modifiers::NONE,
+                                    });
+                                    events.push(egui::Event::Touch {
+                                        pos: target, device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                                        phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                        force: None,
+                                    });
+                                }
+                                let mut out = ctx.run_ui(egui::RawInput {
+                                    screen_rect: Some(screen), time: Some(1.0 + frame as f64 * 0.04),
+                                    events, ..Default::default()
+                                }, |ui| {
+                                    let (face, separated) = shortcut_runtime_compat_face(
+                                        ui, &label, compact, icons::GEAR, row_width, 1.0, text_factor);
+                                    let (icon, face_label) = face.expect("complete bounded face");
+                                    let width = paint::pill_width(ui, icon.is_some(), face_label, 1.0);
+                                    let rect = shortcut_button_hit_rect(at, width, 1.0, paint::is_steam_skin_ctx(ui.ctx()));
+                                    assert!(separated && face_label != label);
+                                    assert!(rect.right() <= screen.right() - 24.0);
+                                    let status = shortcut_runtime_status_galley(
+                                        ui.painter(), &label, egui::Color32::WHITE, row_width, text_factor);
+                                    assert_eq!(status.text(), label);
+                                    assert!(!status.elided);
+                                    assert!(status.rows.len() > 1 && status.size().x <= row_width + 1.0);
+                                    let mut clip = screen;
+                                    if clip_half { clip.max.x = rect.center().x; }
+                                    ui.set_clip_rect(clip);
+                                    ui.painter().galley(at + vec2(0.0, 76.0), status, egui::Color32::WHITE);
+                                    bp.recording_fresh_a = press;
+                                    bp.focus.begin(ui, None, press);
+                                    let controller = bp.focus.controller_press_on(id);
+                                    let hit = bp.focus.item(ui, id, rect, clip, super::super::focus::Place::Page);
+                                    let response = hit.response.as_ref().unwrap();
+                                    assert_eq!(response.rect, rect.intersect(clip));
+                                    assert_eq!(response.interact_rect, rect.intersect(clip));
+                                    let stamp = ShortcutActionStamp {
+                                        visit: ShortcutVisit { owner: visit.owner + owner, ..visit.clone() },
+                                        page_epoch: 2, stage: "properties", action: "property-compat",
+                                        control: id, online: true, target: (draft.clone(), catalog.clone()),
+                                        name: String::new(), cover: None, rect, clip,
+                                    };
+                                    let act = visible_shortcut_action(&mut bp, ui, stamp, &hit, controller,
+                                        settled, shortcut_runtime_can_cycle(&catalog, &draft));
+                                    assert_eq!(act, expected, "{width}pt / {text_factor} / {skin:?}");
+                                    if act {
+                                        draft = next_shortcut_runtime_pin(&catalog, &draft).unwrap();
+                                        draft_changes += 1;
+                                    }
+                                });
+                                textures.finish(&mut out);
+                            }
+                            assert_eq!(draft_changes, 1);
+                            assert_eq!(draft, next_shortcut_runtime_pin(&catalog, &pin).unwrap());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn m29l_shortcut_runtime_catalog_refresh_removal_reorder_broken_pin_and_decky() {
         use crate::builtin::library::{non_steam_runtime_catalog_from, Library};
 
@@ -9660,7 +9830,26 @@ mod m29l_library_facets_tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
-        let compat_rect = shortcut_button_hit_rect(pos2(24.0, 120.0), 220.0, 1.0, true);
+        // Both a real normal short face and a narrow expanded face use the
+        // same measured row that the held/reordered controller test stamps.
+        ui::install_fonts_with(&ctx, false);
+        let mut compat_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let short = "Compatibility: GE";
+            let (face, separate) = shortcut_runtime_compat_face(
+                ui, short, "Compatibility", icons::GEAR, 432.0, 1.0, 1.0);
+            assert_eq!(face, Some((Some(icons::GEAR), short)));
+            assert!(!separate);
+            let label = format!("Compatibility: {}", "Long migrated title ".repeat(32));
+            let (face, separate) = shortcut_runtime_compat_face(
+                ui, &label, "Compatibility", icons::GEAR, 272.0, 1.0, 1.5);
+            assert!(separate);
+            let (icon, caption) = face.unwrap();
+            let width = paint::pill_width(ui, icon.is_some(), caption, 1.0);
+            compat_rect = shortcut_button_hit_rect(pos2(24.0, 120.0), width, 1.0, true);
+            assert!(compat_rect.right() <= 296.0);
+        });
+        textures.finish(&mut out);
         let save_rect = shortcut_button_hit_rect(pos2(24.0, 210.0), 140.0, 1.0, true);
         let compat_id = visit.property_control(4);
         let save_id = visit.property_control(5);

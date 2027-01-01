@@ -58,13 +58,26 @@ impl PrivateAppReadback {
     /// Call only after explicit user confirmation of this exact displayed
     /// app/DLC set and desired value; this is never an inversion or default.
     pub fn confirm_change(&self, private: bool) -> Option<ConfirmedPrivateAppIntent> {
-        self.is_live().then(|| ConfirmedPrivateAppIntent { readback: self.clone(), private })
+        self.is_live().then(|| ConfirmedPrivateAppIntent { readback: self.clone(), private, dlc: None })
+    }
+
+    /// A live full-selection receipt may authorize exactly one of its owned
+    /// children; the parent, an unrelated ID and a no-op cannot be named.
+    pub fn confirm_dlc_change(&self, id: AppId, private: bool) -> Option<ConfirmedPrivateAppIntent> {
+        (id != self.app_id() && self.is_private(id) == Some(!private))
+            .then(|| ConfirmedPrivateAppIntent { readback: self.clone(), private, dlc: Some(id) })
+    }
+
+    pub fn same_observation(&self, other: &Self) -> bool {
+        self.is_live() && other.is_live() && Weak::ptr_eq(&self.witness, &other.witness)
+            && Weak::ptr_eq(&self.view, &other.view)
     }
 }
 
 /// Owned, explicit desired intent. No public raw constructors.
 pub struct ConfirmedPrivateAppIntent {
     readback: PrivateAppReadback,
+    dlc: Option<AppId>,
     private: bool,
 }
 
@@ -311,7 +324,14 @@ impl Gate {
                 if !self.current_snapshot(&confirmed.readback, &scope) {
                     reply.finish(Err(StaleSnapshot)); return;
                 }
-                let change = (*confirmed.readback.data).clone().confirm_change(confirmed.private);
+                let snapshot = (*confirmed.readback.data).clone();
+                let change = match confirmed.dlc {
+                    Some(id) => match snapshot.confirm_dlc_change(id, confirmed.private) {
+                        Some(change) => change,
+                        None => { reply.finish(Err(StaleSnapshot)); return; }
+                    },
+                    None => snapshot.confirm_change(confirmed.private),
+                };
                 let view = self.view.as_ref().expect("observing view").clone();
                 self.current = None; // retire even clones before any send
                 view.publish(PrivateAppViewState::Applying);
@@ -445,6 +465,27 @@ mod tests {
         assert_eq!(readback.is_private(999), None);
         assert!(gate.current_snapshot(&readback, &scope));
         (gate, watch, scope, readback)
+    }
+
+    #[test]
+    fn m45l_one_dlc_never_reuses_a_closed_view_or_changed_authority() {
+        for successor in [selection(8, 10, 12).scope(11), selection(7, 11, 12).scope(11),
+            selection(7, 10, 13).scope(11), selection(7, 10, 12).scope(99), None] {
+            let (mut gate, _watch, _, read) = ready_fixture();
+            assert!(read.confirm_dlc_change(42, false).is_none());
+            assert!(read.confirm_dlc_change(999, true).is_none());
+            assert!(read.confirm_dlc_change(100, false).is_none());
+            let intent = read.confirm_dlc_change(100, true).unwrap();
+            assert_eq!(intent.dlc, Some(100));
+            gate.reconcile(successor.as_ref());
+            assert!(!read.same_observation(intent.readback()));
+            assert!(read.confirm_dlc_change(100, true).is_none());
+        }
+        let (_gate, watch, _, read) = ready_fixture();
+        drop(watch);
+        let (_next_gate, _next_watch, _, next) = ready_fixture();
+        assert!(!read.same_observation(&next));
+        assert!(read.confirm_dlc_change(100, true).is_none());
     }
 
     #[test]

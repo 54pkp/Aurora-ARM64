@@ -873,7 +873,14 @@ fn wifi_rate_readout(
 }
 
 fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
-    let mut rows = vec![readout("wired-status", t!("Ethernet"), Some(ethernet_status(sample.status)))];
+    // The Settings host may retain a physical link observation while it
+    // withdraws a pre-visit route receipt. Without a current selected route,
+    // do not turn that link observation into an Internet failure in Details.
+    let link_status = match (sample.status, sample.routes.is_some()) {
+        (EthernetStatus::NoInternet, false) => EthernetStatus::Connected,
+        (status, _) => status,
+    };
+    let mut rows = vec![readout("wired-status", t!("Ethernet"), Some(ethernet_status(link_status)))];
     if ethernet_has_link(sample.status) {
         // A link may have several usable ports but no single admitted route.
         // Keep its own fields explicitly Unknown rather than borrowing Wi-Fi
@@ -2423,8 +2430,23 @@ mod tests {
         let ambiguous=EthernetReadback{status:EthernetStatus::NoInternet,routes:None};
         let fields=ethernet_readouts(&ambiguous);
         assert_eq!(fields.len(),8);
-        assert_eq!(fields[0].value,t!("Connected without Internet"));
+        // A physical link may outlive its last route receipt. Without current
+        // route evidence it must not retain the old Internet-failure label.
+        assert_eq!(fields[0].value,t!("Connected"));
         assert!(fields[1..].iter().all(|field|field.value==t!("Unknown")));
+        let confirmed_offline = EthernetReadback {
+            status: EthernetStatus::NoInternet,
+            routes: Some(EthernetRoutes {
+                device: Some("eth-current".into()),
+                ipv4: "198.51.100.20/24".into(),
+                reachability: EthernetReachability::NoInternet,
+                ..Default::default()
+            }),
+        };
+        let fields = ethernet_readouts(&confirmed_offline);
+        assert_eq!(fields[0].value, t!("Connected without Internet"));
+        assert_eq!(fields[1].value, t!("No Internet access"));
+        assert_eq!(fields[2].value, "198.51.100.20/24");
         let stale=EthernetReadback{status:EthernetStatus::Disconnected,..invalid};
         assert_eq!(ethernet_readouts(&stale).len(),1);
         assert_eq!(retired_route_focus(Some(info_id("wired-internet")),true,Some(&stale),true),Some(info_id("wired-status")));
@@ -2705,6 +2727,77 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn w53_m45x_ethernet_visit_retires_old_offline_reason_before_new_default() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+
+        // A valid current negative receipt keeps its explicit negative label.
+        let old_port = EthernetReadback {
+            status: EthernetStatus::NoInternet,
+            routes: Some(EthernetRoutes {
+                device: Some("fixture-old".into()),
+                ipv4: "192.0.2.27/24".into(),
+                gateway4: "192.0.2.1".into(),
+                dns: vec!["192.0.2.53".into()],
+                reachability: EthernetReachability::NoInternet,
+                ..Default::default()
+            }),
+        };
+        let value = |rows: &[Readout], key: &str| {
+            rows.iter().find(|row| row.key == key).unwrap().value.clone()
+        };
+        let rows = ethernet_readouts(&old_port);
+        assert_eq!(value(&rows, "wired-status"), t!("Connected without Internet"));
+        assert_eq!(value(&rows, "wired-internet"), t!("No Internet access"));
+
+        // Same boundary as the production Settings host on a new visit:
+        // keep the carrier/activation header but retire the older route group.
+        let mut waiting = old_port.clone();
+        waiting.routes = None;
+        let new_default = [(None, true), (Some("fixture-new"), false)];
+        let rows = ethernet_readouts(&waiting);
+        let defaults = default_route_readouts(new_default);
+        assert_eq!(defaults[0].value, t!("None"));
+        assert_eq!(defaults[1].value, "fixture-new");
+        assert_eq!(value(&rows, "wired-status"), t!("Connected"));
+        for key in ["wired-internet", "wired-ipv4", "wired-gw4", "wired-ipv6",
+            "wired-gw6", "wired-dns", "wired-rate"]
+        {
+            assert_eq!(value(&rows, key), t!("Unknown"), "{key}");
+        }
+
+        let new_port = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                device: Some("fixture-new".into()),
+                ipv6: Some(("2001:db8:1::7".parse().unwrap(), 64)),
+                gateway6: Some("fe80::1".parse().unwrap()),
+                dns: vec!["fe80::53".into()],
+                reachability: EthernetReachability::Full,
+                ..Default::default()
+            }),
+        };
+        let mut rows = ethernet_readouts(&new_port);
+        for row in &mut rows {
+            settle_readout_gateway(row, Some("fixture-new"), new_default);
+        }
+        assert_eq!(value(&rows, "wired-internet"), t!("Connected"));
+        assert_eq!(value(&rows, "wired-ipv4"), t!("Unknown"));
+        assert_eq!(value(&rows, "wired-ipv6"), "2001:db8:1::7/64");
+        assert_eq!(value(&rows, "wired-gw6"), "fe80::1%fixture-new");
+        assert_eq!(value(&rows, "wired-dns"), "fe80::53%fixture-new");
+
+        for (status, expected) in [
+            (EthernetStatus::Unknown, t!("Unknown")),
+            (EthernetStatus::Connecting, t!("Connecting…")),
+            (EthernetStatus::Disconnected, t!("Disconnected")),
+        ] {
+            let rows = ethernet_readouts(&EthernetReadback { status, routes: None });
+            assert_eq!(rows.len(), 1, "an absent link has no route rows");
+            assert_eq!(rows[0].value, expected);
         }
     }
 

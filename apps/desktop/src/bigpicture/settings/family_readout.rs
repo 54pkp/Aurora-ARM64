@@ -2444,4 +2444,140 @@ mod tests {
         assert_eq!(offline_rows, vec![("Family data".into(), "Connect to Steam to manage your family.".into())]);
         assert!(!offline_rows.iter().any(|(l, v)| l.contains("Multi Copy") || v.contains("in use")));
     }
+
+    #[test]
+    fn m46j_family_settings_retires_loaded_list_on_narrowing_removal_offline_and_account_switch() {
+        let ctx = egui::Context::default();
+        let start = FamilyReceiptStamp::now();
+        let at = |seconds| advance(start, Duration::from_secs(seconds));
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let enqueue = |page: &mut FamilyReadout, state: &State, now| {
+            let mut request = None;
+            assert!(page.submit_refresh(state, now, true, |r| { request = Some(r); true }));
+            request.unwrap()
+        };
+        let report = |page: &mut FamilyReadout, state: &mut State, owner, request, value: FamilyStatus, now| {
+            apply(page, state, Event::Family { steam_id: owner, result: Ok(value.clone()) }, Some(now), now);
+            apply(page, state, Event::SettingsFamilyReadback { request, result: Ok(value) }, Some(now), now);
+        };
+        let frame = |page: &mut FamilyReadout, state: &State, now, focus| {
+            let mut pairs = Vec::new();
+            let mut retired = false;
+            let mut member_key = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+                crate::builtin::with_language(i18n::Lang::English, || {
+                    let rows = page.rows(&ctx, state, now);
+                    retired = page.retired_member_focus(&rows, focus);
+                    member_key = rows.iter().find_map(|row| match row {
+                        Row::Info { label, value } if label == "Member 2" =>
+                            page.member_focus_key(label, value),
+                        _ => None,
+                    });
+                    pairs = rows.into_iter().map(|row| match row {
+                        Row::Info { label, value } => (label, value),
+                        _ => panic!("family data must remain read-only"),
+                    }).collect();
+                });
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            (pairs, retired, member_key)
+        };
+        let pair = |label: &str, value: &str| (label.to_owned(), value.to_owned());
+        let excludes = |rows: &[(String, String)], strings: &[&str]| {
+            assert!(!rows.iter().any(|(label, value)| strings.iter()
+                .any(|s| label.contains(s) || value.contains(s))), "{rows:?}");
+        };
+
+        apply(&mut page, &mut state, login(7), None, at(0));
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at(0));
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 19 }, None, at(0));
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 7, key: std::sync::Arc::new(()),
+        }, None, at(0));
+        let old = enqueue(&mut page, &state, at(0));
+        let mut initial = fixture("Old game", 7);
+        initial.family.as_mut().unwrap().name = "Old household".into();
+        initial.family.as_mut().unwrap().invites.push((88, FamilyRole::Child));
+        report(&mut page, &mut state, 7, old.clone(), initial.clone(), at(1));
+        apply(&mut page, &mut state, Event::Personas(vec![model::Persona {
+            steam_id: 9, name: "Old alias".into(), state: PersonaState::Away, ..Default::default()
+        }]), None, at(1));
+        apply(&mut page, &mut state, Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp {
+                app_id: 71, playing_members: vec![model::FamilyPlayingMember { member: 9, owner: 7 }],
+            }],
+        }, None, at(1));
+        let (loaded, retired, key) = frame(&mut page, &state, at(1), None);
+        assert!(!retired);
+        let old_key = key.expect("verified member owns a focus key");
+        assert!(loaded.contains(&pair("Outgoing invitations", "1")));
+        assert!(loaded.contains(&pair("Member 2", "Child · Away\nOld alias")));
+        assert!(loaded.iter().any(|(k,v)| k == "Old game" && v.contains("Your copy is in use")));
+
+        let mut narrow = initial.clone();
+        narrow.role = FamilyRole::Child;
+        let group = narrow.family.as_mut().unwrap();
+        group.name = "Narrowed household".into();
+        group.members[0].role = FamilyRole::Child;
+        group.shared_available = false;
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(narrow.clone()),
+        }, Some(at(2)), at(2));
+        let (hidden, retired, key) = frame(&mut page, &state, at(2), Some(old_key));
+        assert_eq!(hidden, vec![pair("Family data", "Not verified for this session")]);
+        assert!(retired && key.is_none());
+
+        let current = enqueue(&mut page, &state, at(5));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: old.clone(), result: Ok(initial.clone()),
+        }, Some(at(6)), at(6));
+        assert_eq!(frame(&mut page, &state, at(6), None).0, vec![pair("Family data", "Loading")]);
+        report(&mut page, &mut state, 7, current, narrow.clone(), at(7));
+        let (narrowed, _, narrow_key) = frame(&mut page, &state, at(7), None);
+        assert!(narrowed.contains(&pair("Steam Family", "Narrowed household")));
+        assert!(narrowed.contains(&pair("You", "Child")));
+        assert!(narrowed.contains(&pair("Outgoing invitations", "Unavailable")));
+        assert!(narrowed.contains(&pair("Shared library", "Unavailable")));
+        excludes(&narrowed, &["Old household", "Old game", "Old alias", "in use"]);
+
+        narrow.family.as_mut().unwrap().members.retain(|m| m.steam_id != 9);
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(narrow),
+        }, Some(at(8)), at(8));
+        let (removed, retired, key) = frame(&mut page, &state, at(8), narrow_key);
+        assert_eq!(removed, vec![pair("Family data", "Not verified for this session")]);
+        assert!(retired && key.is_none());
+
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, at(9));
+        assert!(!page.submit_refresh(&state, at(9), true, |_| panic!("offline cannot enqueue")));
+        assert_eq!(frame(&mut page, &state, at(9), None).0,
+            vec![pair("Family data", "Connect to Steam to manage your family.")]);
+
+        apply(&mut page, &mut state, login(8), None, at(10));
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at(10));
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 8, epoch: 20 }, None, at(10));
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 8, key: std::sync::Arc::new(()),
+        }, None, at(10));
+        let switched = enqueue(&mut page, &state, at(10));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Ok(initial.clone()),
+        }, Some(at(11)), at(11));
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback {
+            request: old, result: Ok(initial),
+        }, Some(at(11)), at(11));
+        assert_eq!(frame(&mut page, &state, at(11), None).0, vec![pair("Family data", "Loading")]);
+        let mut next = fixture("New game", 8);
+        let group = next.family.as_mut().unwrap();
+        group.id = 42;
+        group.name = "New household".into();
+        report(&mut page, &mut state, 8, switched, next, at(12));
+        let (final_rows, _, new_key) = frame(&mut page, &state, at(12), None);
+        assert!(final_rows.contains(&pair("Steam Family", "New household")));
+        assert!(final_rows.contains(&pair("New game", "2 copies · Copy use not verified")));
+        assert_ne!(new_key, Some(old_key));
+        excludes(&final_rows, &["Old household", "Old game", "Old alias", "Narrowed household"]);
+    }
+
 }

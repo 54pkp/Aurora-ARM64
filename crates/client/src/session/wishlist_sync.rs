@@ -107,6 +107,15 @@ fn prepare_move(
     Ok(crate::wishlist::move_updates(current, app_id, to))
 }
 
+fn confirm_readback(action: Action, expected: &[(AppId, u64)], items: &[WireItem]) -> Reply {
+    let list = wishlist_in_order(items);
+    match action {
+        Action::Change(id, add) if list.iter().any(|(i, _)| *i == id) != add => Err(()),
+        Action::Move(..) if list != expected => Err(()),
+        _ => Ok(list),
+    }
+}
+
 impl Online {
     pub(super) fn start_wishlist(&mut self, ticket: Arc<()>, action: Action, sink: &Sink) {
         if self.link != Link::Online || self.me == 0 || !self.wishlist.begin(action, &ticket, sink) {
@@ -167,12 +176,7 @@ impl Online {
                     Action::Load => unreachable!(),
                 }
             }
-            let list = wishlist_in_order(&read().await?);
-            match action {
-                Action::Change(id, add) if list.iter().any(|(i, _)| *i == id) != add => Err(()),
-                Action::Move(..) if list != expected => Err(()),
-                _ => Ok(list),
-            }
+            confirm_readback(action, &expected, &read().await?)
         }));
     }
 }
@@ -321,6 +325,100 @@ mod tests {
         w.finish(checked_wishlist_items(refreshed).map(|rows| wishlist_in_order(&rows)), &sink);
         assert_eq!(w.confirmed, [(9, 19), (8, 18)]);
         assert!(matches!(w.status, Status::Ready(_)));
+    }
+
+    #[test]
+    fn wishlist_move_keeps_last_full_order_until_fresh_snapshot_and_exact_readback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let before = [(7, 17), (8, 18), (9, 19)];
+        let after = [(9, 19), (7, 17), (8, 18)];
+        let old_wire = || {
+            vec![
+                wire_item(Some(9), 3, 19),
+                wire_item(Some(7), 1, 17),
+                wire_item(Some(8), 2, 18),
+            ]
+        };
+        let exact_wire = || {
+            vec![
+                wire_item(Some(7), 2, 17),
+                wire_item(Some(9), 1, 19),
+                wire_item(Some(8), 3, 18),
+            ]
+        };
+        let project = |action, expected: &[(AppId, u64)], rows| {
+            checked_wishlist_items(rows).and_then(|rows| confirm_readback(action, expected, &rows))
+        };
+        let mut w = Worker::default();
+        w.connected(&send);
+        let Status::Initial(load) = w.status.clone() else { panic!() };
+        assert!(w.begin(Action::Load, &load, &send));
+        w.finish(project(Action::Load, &[], old_wire()), &send);
+        let published = || {
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    Event::Wishlist(rows) => Some(rows),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(published(), [before.to_vec()]);
+
+        // Reordering never interprets an index against a unique but shortened
+        // preflight response, even when the requested app is still present.
+        let mut prior = before.to_vec();
+        let mut partial = [
+            crate::wishlist::Ranked { app_id: 8, priority: 2, added: 18 },
+            crate::wishlist::Ranked { app_id: 7, priority: 1, added: 17 },
+        ];
+        assert!(prepare_move(&mut prior, &mut partial, 8, 0).is_err());
+        assert_eq!(prior, before);
+
+        let action = Action::Move(9, 0);
+        let mismatches = [
+            vec![],
+            vec![wire_item(Some(9), 1, 19), wire_item(Some(7), 2, 17)],
+            vec![
+                wire_item(Some(9), 1, 19),
+                wire_item(Some(7), 2, 17),
+                wire_item(Some(7), 3, 17),
+            ],
+            old_wire(),
+            vec![
+                wire_item(Some(9), 1, 29),
+                wire_item(Some(7), 2, 17),
+                wire_item(Some(8), 3, 18),
+            ],
+        ];
+        for bad in mismatches {
+            let Status::Ready(stale) = w.status.clone() else { panic!() };
+            assert!(w.begin(action, &stale, &send));
+            let mut expected = std::mem::take(&mut w.confirmed);
+            let mut fresh = [
+                crate::wishlist::Ranked { app_id: 9, priority: 3, added: 19 },
+                crate::wishlist::Ranked { app_id: 7, priority: 1, added: 17 },
+                crate::wishlist::Ranked { app_id: 8, priority: 2, added: 18 },
+            ];
+            assert_eq!(prepare_move(&mut expected, &mut fresh, 9, 0), Ok(vec![(9, 1), (7, 2), (8, 3)]));
+            assert_eq!(expected, after);
+            assert!(!w.begin(Action::Load, &stale, &send));
+            assert!(!w.begin(action, &stale, &send));
+            w.finish(project(action, &expected, bad), &send);
+            let Status::Unconfirmed(retry) = w.status.clone() else { panic!() };
+            assert!(published().is_empty());
+            assert!(!w.begin(action, &retry, &send));
+            assert!(w.begin(Action::Load, &retry, &send));
+            w.finish(project(Action::Load, &[], old_wire()), &send);
+            assert_eq!(published(), [before.to_vec()]);
+            assert!(!w.begin(action, &stale, &send));
+        }
+
+        let Status::Ready(current) = w.status.clone() else { panic!() };
+        assert!(w.begin(action, &current, &send));
+        w.finish(project(action, &after, exact_wire()), &send);
+        assert_eq!(published(), [after.to_vec()]);
+        assert_eq!(w.confirmed, after);
     }
 
     #[test]

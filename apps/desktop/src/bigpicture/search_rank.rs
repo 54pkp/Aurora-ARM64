@@ -95,6 +95,36 @@ mod admitted_rank_tests {
         assert_eq!(ranked_admitted_indices(" ", &rows), [0, 1, 2, 3, 4, 5, 6]);
     }
 
+
+    #[test]
+    fn mixed_han_width_and_blank_keep_exact_tier_and_same_title_ordinals() {
+        use crate::bigpicture::screens::library_search::Query;
+
+        let raw = "\u{3000}\t龍门　ＲＡＩＬ ２ \n";
+        let exact = "龍门 Rail 2";
+        let other_script = "龙門 Rail 2";
+        let prefix = "龍门 Rail 2 Deluxe";
+        let query = Query::new(raw);
+        assert!(query.matches(exact));
+        assert!(!query.matches(other_script));
+        assert!(query.matches_title_or_aliases(other_script, &[exact]));
+
+        // Provider order is given, not inferred from names or popularity.
+        // Installation only breaks ties *within* the exact tier. The two
+        // identical titles are distinct rows; one alone has the current alias.
+        let rows = [
+            ("Popular seasonal", vec![], false),
+            (prefix, vec![], true),
+            (exact, vec![], false),
+            (other_script, vec![], true),
+            (other_script, vec![exact, exact], true),
+            ("Aardvark fallback", vec![], false),
+        ];
+        assert_eq!(ranked_admitted_indices(raw, &rows), [4, 2, 1, 0, 3, 5]);
+        assert!(Query::new("\u{3000}\t\n").is_empty());
+        assert_eq!(ranked_admitted_indices("\u{3000}\t\n", &rows), [0, 1, 2, 3, 4, 5]);
+    }
+
     #[test]
     fn mixed_pinyin_terms_on_distinct_aliases_out_rank_unscored_rows_in_a_large_snapshot() {
         const FIRST: &str = "\u{661f}\u{6d77}";

@@ -110,11 +110,16 @@ impl InputGate {
             self.current.consumed=Some(self.current.frame);true
         }else{false}
     }
-    pub(super) fn finish(self,ui:&Ui){
-        // A replayed layout pass has no fresh physical input; do not erase
-        // the contact saved by the first pass in the same viewport/frame.
-        if self.presentable && self.previous.scope == self.current.scope && self.previous.frame == self.current.frame
-            && self.current.actionable { return; }
+    pub(super) fn finish(mut self,ui:&Ui){
+        // A replay has no fresh input, but its rows may be the only geometry
+        // actually displayed. Keep the first pass's gesture progress while
+        // replacing the admission witness with the retained pass's paint.
+        if self.current.actionable && self.previous.actionable
+            && self.previous.scope == self.current.scope && self.previous.frame == self.current.frame
+        {
+            self.current.tap = self.previous.tap;
+            self.current.consumed = self.previous.consumed;
+        }
         ui.data_mut(|d|d.insert_temp(self.key,self.current));
     }
 }
@@ -267,4 +272,103 @@ mod tests{
         collapse.toggle(2);collapse.observe(Some((7,8,10,1)),&[other]);assert!(collapse.ids.is_empty());
         collapse.toggle(258);collapse.observe(None,&[]);assert!(collapse.ids.is_empty());
     }
-}
+
+    #[test]
+    fn m45e_category_gate_uses_retained_pass_not_discarded_same_name_header() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 410.0));
+        let near = Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(340.0, 55.0));
+        let far = near.translate(egui::vec2(0.0, 60.0));
+        let revision = (7, 8, 9, 10);
+        let scope = Id::unique(("m45e-friends", revision));
+        let groups = [
+            Group { id: 258, name: "Same".repeat(14), members: vec![17] },
+            Group { id: 2, name: "Same".repeat(14), members: vec![17] },
+            Group { id: 514, name: "Empty".into(), members: vec![] },
+        ];
+        let selected = header_id(revision, groups[0].id);
+        let neighbor = header_id(revision, groups[1].id);
+        let mut collapsed = Collapse::default();
+        collapsed.observe(Some(revision), &groups);
+
+        for (discard, press, expected) in [(true, false, vec![false, false]),
+                                            (false, true, vec![false]),
+                                            (false, true, vec![true])] {
+            let mut accepted = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let first = ui.ctx().current_pass_index() == 0;
+                let mut gate = InputGate::begin(ui, scope, true, true);
+                let (a, b) = if discard && !first { (far, near) } else { (near, far) };
+                for (id, rect, focused) in [(selected, a, true), (neighbor, b, false)] {
+                    // Real egui widgets/geometry; only the controller A
+                    // intent is supplied by the offline fixture.
+                    let response = ui.interact(rect, id, egui::Sense::click());
+                    let hit = super::super::Hit {
+                        focused, activated: first && press && focused, glow: 0.0, response: Some(response),
+                    };
+                    if gate.allow(id, rect, screen, &hit) {
+                        collapsed.toggle(if id == selected { groups[0].id } else { groups[1].id });
+                        accepted.push(true);
+                    } else if id == selected {
+                        accepted.push(false);
+                    }
+                }
+                gate.finish(ui);
+                // The first pass had the old ordering; only the swapped
+                // boxes in the retained pass ever reach the display.
+                if discard && first { ui.ctx().request_discard("synthetic category reorder"); }
+            });
+            textures.finish(&mut out);
+            assert_eq!(accepted, expected);
+        }
+        assert_eq!(collapsed.ids, BTreeSet::from([groups[0].id]));
+    }
+    #[test]
+    fn m45e_category_retained_pass_preserves_only_live_primary_contact() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 410.0));
+        let first = Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(340.0, 55.0));
+        let lower = first.translate(egui::vec2(0.0, 60.0));
+        let pos = first.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let down = || vec![egui::Event::PointerMoved(pos), pointer(true)];
+        let up = || vec![pointer(false)];
+        let mut step = |revision, events, replay_at: Option<Rect>, expected| {
+            let scope = Id::unique(("m45e-friends-primary", revision));
+            let header = header_id(revision, 258);
+            let mut actual = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            }, |ui| {
+                let lead = ui.ctx().current_pass_index() == 0;
+                let rect = if lead { first } else { replay_at.unwrap_or(first) };
+                let mut gate = InputGate::begin(ui, scope, true, true);
+                let response = ui.interact(rect, header, egui::Sense::click());
+                let hit = super::super::Hit {
+                    focused: true, activated: response.clicked(), glow: 0.0, response: Some(response),
+                };
+                actual.push(gate.allow(header, rect, screen, &hit));
+                gate.finish(ui);
+                if lead && replay_at.is_some() { ui.ctx().request_discard("synthetic category contact repaint"); }
+            });
+            textures.finish(&mut out);
+            assert_eq!(actual, expected);
+        };
+        let visit = (7, 8, 9, 10);
+        let reopened = (7, 8, 10, 1);
+        step(visit, vec![], None, vec![false]);
+        step(visit, down(), Some(first), vec![false, false]); // no replay in the same frame
+        step(visit, up(), None, vec![true]); // identical retained box preserves the valid down
+        step(visit, down(), Some(lower), vec![false, false]);
+        step(visit, up(), None, vec![false]); // discarded, not actually painted at up's location
+        step(visit, down(), None, vec![false]);
+        step(reopened, up(), None, vec![false]); // same name and box, different visit
+        step(reopened, down(), None, vec![false]);
+        step(reopened, up(), None, vec![true]); // fresh visit can operate normally
+    }}

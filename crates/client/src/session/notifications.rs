@@ -14,6 +14,7 @@ use proto::webui::{
     CSteamNotificationSetPreferencesResponse, SteamNotificationData, SteamNotificationPreference,
 };
 use std::{
+    collections::BTreeSet,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}},
@@ -377,6 +378,47 @@ impl PendingWrite {
     }
 }
 
+// Partial hints can only fence Popup delivery. They never publish Settings
+// readback, grant a Popup, or change the Feed. Like the popup proof, the
+// fence belongs to one authenticated transport, not one Settings visit.
+#[derive(Default)]
+struct PopupHintDenials {
+    scope: Option<Scope>,
+    kinds: BTreeSet<i32>,
+    overflowed: bool,
+}
+
+impl PopupHintDenials {
+    fn update(&mut self, scope: Scope, partial: Vec<NotificationPreference>) {
+        if self.scope != Some(scope) {
+            *self = Self { scope: Some(scope), ..Self::default() };
+        }
+        for row in partial.into_iter().filter(|row| row.notification_type > 0) {
+            if NotificationDelivery::Popup.enabled(row.notification_targets) {
+                // The next genuinely new notification still needs its own
+                // Popup bit (or a current, authoritative preferences row).
+                self.kinds.remove(&row.notification_type);
+            } else if !self.overflowed {
+                self.kinds.insert(row.notification_type);
+                if self.kinds.len() > MAX_ROWS {
+                    self.kinds.clear();
+                    self.overflowed = true;
+                }
+            }
+        }
+    }
+
+    fn denies(&self, scope: Scope, kind: i32) -> bool {
+        self.scope == Some(scope) && (self.overflowed || self.kinds.contains(&kind))
+    }
+
+    fn confirmed(&mut self, scope: Scope) {
+        if self.scope == Some(scope) {
+            *self = Self::default();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gate {
     email: email::Gate,
@@ -401,11 +443,13 @@ pub(super) struct Gate {
     // Independent of Feed and its own refresh ticket. The desktop queue
     // only holds weak receipts from the matching popup preference revision.
     preview_revision: Option<(Scope, Arc<()>)>,
+    popup_hint_denials: PopupHintDenials,
 }
 
 impl Gate {
     pub(super) fn retire(&mut self) {
         self.email.retire();
+        self.popup_hint_denials = PopupHintDenials::default();
         self.retire_delivery();
     }
 
@@ -670,10 +714,13 @@ impl Gate {
             self.scope == Some(scope)
                 && write.edit.target_bit == NotificationDelivery::Popup as u32)
             .map(|write| write.edit.notification_type);
+        let hint_denials = &self.popup_hint_denials;
         let rows = self.previews.popup_previews(scope.owner, notifications, |kind| {
-            // A push racing a local Popup edit is not confirmed readback.
-            // Consume its receipt without showing it or changing the Feed.
-            if pending_popup == Some(kind) { return Some(0); }
+            // A push racing a local Popup edit or a scoped withdrawal cannot
+            // fall back to its old wire bit. Still consume the popup receipt.
+            if pending_popup == Some(kind) || hint_denials.denies(scope, kind) {
+                return Some(0);
+            }
             let preferences = preferences?;
             let index = preferences.binary_search_by_key(&kind, |row| row.notification_type).ok()?;
             Some(preferences[index].notification_targets)
@@ -690,29 +737,41 @@ impl Gate {
     }
 
     pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) -> bool {
-        let Some(scope) = live.filter(|scope| scope.uses(conn) && (
-            self.scope == Some(*scope)
-                || self.preview_revision.as_ref().is_some_and(|(current, _)| current == scope))) else {
+        let Some(scope) = live.filter(|scope| scope.uses(conn)) else {
             return false;
         };
-        if !scope.accepts_sender(packet) || packet.header.eresult.is_some_and(|r| r != eresult::OK)
-            || packet.body.len() > MAX_WIRE
-            || packet.body::<CSteamNotificationPreferencesUpdatedNotification>().is_err()
-        {
+        let Some(revoked) = self.accept_preferences_hint(scope, packet) else {
             return false;
-        }
-        // An authenticated hint revokes queued/presented old offers even
-        // without a Settings watcher. Wake a renderer which still holds one.
-        let revoked = self.preview_revision.take().is_some_and(|(_, witness)| Arc::weak_count(&witness) != 0);
-        if self.scope != Some(scope) { return revoked; }
-        // The partial hint is invalidation, not a new authoritative table.
-        self.invalidate();
-        if self.job.is_some() {
-            self.dirty = true;
-        } else {
-            self.refresh_if_observed(scope, conn);
+        };
+        if self.scope == Some(scope) {
+            if self.job.is_some() {
+                self.dirty = true;
+            } else {
+                self.refresh_if_observed(scope, conn);
+            }
         }
         revoked
+    }
+
+    fn accept_preferences_hint(&mut self, scope: Scope, packet: &Packet) -> Option<bool> {
+        if !scope.accepts_sender(packet) || packet.header.eresult.is_some_and(|r| r != eresult::OK)
+            || packet.body.len() > MAX_WIRE
+        {
+            return None;
+        }
+        let hint: CSteamNotificationPreferencesUpdatedNotification = packet.body().ok()?;
+        // Do not require an open Settings watch or a previously offered
+        // popup: the withdrawal can be the first push on this transport.
+        if let Some(partial) = rows(hint.preferences) {
+            self.popup_hint_denials.update(scope, partial);
+        }
+        // Wake a renderer still holding a revoked proof. The partial hint
+        // invalidates Settings; it is not a new authoritative table.
+        let revoked = self.preview_revision.take().is_some_and(|(_, witness)| Arc::weak_count(&witness) != 0);
+        if self.scope == Some(scope) {
+            self.invalidate();
+        }
+        Some(revoked)
     }
 
     fn observing(&self) -> bool {
@@ -769,6 +828,7 @@ impl Gate {
                 return None;
             }
         };
+        self.popup_hint_denials.confirmed(scope);
         let token = Arc::new(());
         let snapshot = NotificationPreferencesSnapshot {
             scope,
@@ -1205,6 +1265,99 @@ mod tests {
         assert!(fresh.is_current(7, 2));
         gate.retire();
         assert!(!fresh.is_current(7, 2), "transport retirement revokes presentation without editing Feed");
+    }
+
+    fn preference_hint(sender: SteamId, updates: &[(i32, u32)]) -> Packet {
+        use prost::Message;
+        Packet {
+            emsg: net::emsg::SERVICE_METHOD,
+            header: proto::CMsgProtoBufHeader { steamid: Some(sender), ..Default::default() },
+            body: CSteamNotificationPreferencesUpdatedNotification {
+                preferences: updates.iter().map(|&(kind, mask)| wire(Some(kind), Some(mask))).collect(),
+            }.encode_to_vec(),
+        }
+    }
+
+    #[test]
+    fn m44g_popup_withdrawal_without_settings_fences_replay_and_admits_first_new_opt_in() {
+        let scope = Scope::new(7, 2, 3, true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: crate::Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut gate = Gate::default();
+
+        // First packet on a transport can be a withdrawal, before either a
+        // Settings watch or an offer exists. Older wire bits cannot undo it.
+        assert_eq!(gate.accept_preferences_hint(scope, &preference_hint(7, &[(6, 1)])), Some(false));
+        let blocked = pushed(101, 6, Some(9));
+        let other = pushed(102, 8, Some(9));
+        assert!(gate.dispatch_authenticated_push(scope, &[blocked.clone(), other.clone()], &sink));
+        let crate::Event::NotificationPopupOffer { proof: queued, rows } = rx.try_recv().unwrap()
+            else { panic!("expected only the unrelated source") };
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [102]);
+        assert!(queued.is_current(7, 2));
+
+        assert_eq!(gate.accept_preferences_hint(scope, &preference_hint(8, &[(6, 9)])), None);
+        assert!(queued.is_current(7, 2), "another sender cannot retire the queued proof");
+        let late = pushed(103, 6, Some(9));
+        assert!(gate.dispatch_authenticated_push(scope, std::slice::from_ref(&late), &sink));
+        assert!(preview_ids(&rx).is_empty());
+        assert!(!crate::notify::convert(&late).read, "Popup withdrawal must not change the Feed");
+
+        assert_eq!(gate.accept_preferences_hint(scope, &preference_hint(7, &[(8, 1)])), Some(true));
+        assert!(!queued.is_current(7, 2), "withdrawal immediately revokes the queued offer");
+        // More partial hints arrive without a watch or active popup proof.
+        assert_eq!(gate.accept_preferences_hint(scope, &preference_hint(7, &[(6, 9)])), Some(false));
+        let batch = [blocked, other, late, pushed(104, 6, None),
+            pushed(105, 8, Some(9)), pushed(106, 6, Some(9))];
+        assert!(gate.dispatch_authenticated_push(scope, &batch, &sink));
+        assert_eq!(preview_ids(&rx), [106], "reenable accepts a fresh explicit Popup, never old Feed rows");
+        assert!(gate.dispatch_authenticated_push(scope, &batch, &sink));
+        assert!(preview_ids(&rx).is_empty());
+        assert!(gate.view.is_none() && gate.job.is_none(), "pushes must not open Settings or schedule a preferences GET");
+
+        // Reconnect revokes the offer but not the owner's stable receipt
+        // history. Dedupe does not cross account identity.
+        gate.retire();
+        let reconnect = Scope { transport: 4, ..scope };
+        assert!(gate.dispatch_authenticated_push(reconnect, &batch, &sink));
+        assert!(preview_ids(&rx).is_empty(), "old Feed payload is not a reconnect Popup");
+        let fresh = pushed(107, 6, Some(9));
+        assert!(gate.dispatch_authenticated_push(reconnect, &[fresh], &sink));
+        assert_eq!(preview_ids(&rx), [107]);
+        let other_account = Scope { owner: 8, epoch: 3, ..reconnect };
+        assert!(gate.dispatch_authenticated_push(other_account, &batch[5..], &sink));
+        assert_eq!(preview_ids(&rx), [106], "the same ID may belong to another account");
+    }
+
+    #[test]
+    fn m44g_popup_hint_is_not_settings_readback_and_survives_a_failed_reopen() {
+        let scope = Scope::new(7, 2, 3, true).unwrap();
+        let mut gate = Gate::default();
+        let (view, watch) = watch::channel(NotificationPreferencesState::Loading);
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        let allowed = || vec![NotificationPreference { notification_type: 6, notification_targets: 9 }];
+        let prior = gate.publish(scope, Ok(allowed())).unwrap();
+        assert_eq!(gate.accept_preferences_hint(scope, &preference_hint(7, &[(6, 1)])), Some(false));
+        assert!(!prior.is_current(7, 2));
+        assert!(matches!(&*watch.borrow(), NotificationPreferencesState::Loading));
+
+        gate.retire_delivery(); // Settings Back or a re-open, not a transport retirement.
+        let (view, _watch) = watch::channel(NotificationPreferencesState::Loading);
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        assert!(gate.publish(scope, Err(NotificationPreferencesError::ReadUnavailable)).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: crate::Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let delayed = pushed(201, 6, Some(9));
+        assert!(gate.dispatch_authenticated_push(scope, std::slice::from_ref(&delayed), &sink));
+        assert!(preview_ids(&rx).is_empty(), "failed GET does not reopen the stale wire fallback");
+
+        // A trusted GET supersedes the hint. The first eligible new ID can
+        // use the authoritative row, but old IDs stay spent.
+        assert!(gate.publish(scope, Ok(allowed())).unwrap().is_current(7, 2));
+        assert!(gate.dispatch_authenticated_push(scope, &[delayed, pushed(202, 6, Some(1))], &sink));
+        assert_eq!(preview_ids(&rx), [202]);
     }
 
     #[test]

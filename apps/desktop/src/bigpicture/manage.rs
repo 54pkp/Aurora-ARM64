@@ -1980,6 +1980,16 @@ pub(crate) struct Gap5Catalog {
     global: Option<String>,
     default: Option<client::runtime_config::CompatToolRegistration>,
     missing_runtime_entries: std::collections::HashSet<AppId>,
+    // Only an exact completed runtime starts this sheet-local, read-only recheck.
+    runtime_rechecks: std::collections::HashMap<AppId, f64>,
+    runtime_input_fence: Option<(u64, bool)>, // last fenced paint, contact still held
+}
+
+#[cfg(test)]
+impl Gap5Catalog {
+    pub(crate) fn fixture_missing_runtime(id: AppId) -> Self {
+        Self { missing_runtime_entries: [id].into_iter().collect(), ..Self::default() }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2099,6 +2109,60 @@ impl Gap5Tools {
         work.iter().copied().max().and_then(Gap5Work::label).or_else(|| {
             Some(t!("No compatible Proton installation was found. Check the library drive and installed tools."))
         })
+    }
+
+    // Done is not an entry-point receipt. Keep the opening rows/registrations
+    // frozen; only retire negative evidence after the real entry is readable.
+    // If the entry appears after Done (or after that status is consumed), retry
+    // only the same ID, at most once a second while this sheet is visible.
+    pub(crate) fn refresh_completed_runtimes(&mut self, now: f64,
+        phase: impl Fn(AppId) -> Option<model::DownloadPhase>,
+        probe: impl FnOnce(Vec<AppId>) -> std::collections::HashSet<AppId>,
+    ) -> (bool, bool) {
+        use model::DownloadPhase::Done;
+        if !now.is_finite() || self.catalog.missing_runtime_entries.is_empty() { return (false, false); }
+        let mut due = Vec::new();
+        for &id in &self.catalog.missing_runtime_entries {
+            let last = self.catalog.runtime_rechecks.get(&id).copied();
+            match phase(id) {
+                Some(Done) => {}
+                None if last.is_some() => {}
+                _ => { self.catalog.runtime_rechecks.remove(&id); continue; }
+            }
+            if last.is_none_or(|time| now < time || now - time >= 1.0) {
+                due.push(id);
+                self.catalog.runtime_rechecks.insert(id, now);
+            }
+        }
+        let mut changed = false;
+        if !due.is_empty() {
+            let missing = probe(due.clone());
+            for id in due {
+                if !missing.contains(&id) {
+                    changed |= self.catalog.missing_runtime_entries.remove(&id);
+                    self.catalog.runtime_rechecks.remove(&id);
+                }
+            }
+        }
+        (changed, !self.catalog.runtime_rechecks.is_empty())
+    }
+
+    // Applies to both the adaptive Steam picker and its legacy overlay. A
+    // release from before proof returned is never the new deliberate choice.
+    pub(crate) fn runtime_input_blocked(&mut self, restored: bool, frame: u64, held: bool, contact: bool) -> bool {
+        if restored {
+            self.catalog.runtime_input_fence = Some((frame, held));
+        }
+        let Some((seen, inherited)) = self.catalog.runtime_input_fence else { return false };
+        if seen == frame { return true; }
+        if inherited && contact {
+            // Quarantine the old release (including another pass of this frame),
+            // but not a later independent press just because there's no idle frame.
+            self.catalog.runtime_input_fence = Some((frame, held));
+            return true;
+        }
+        self.catalog.runtime_input_fence = None;
+        false
     }
 
     pub(crate) fn show_all(&self) -> bool { self.catalog.show_all }
@@ -2475,7 +2539,7 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
     );
     Gap5Tools { owner, id, path: installed.map(|g| g.install_dir.clone()), current,
         properties_generation: 0, options, registrations: visible_registrations,
-        catalog: Gap5Catalog { windows, observed, show_all, global, default, missing_runtime_entries },
+        catalog: Gap5Catalog { windows, observed, show_all, global, default, missing_runtime_entries, ..Default::default() },
         armed: false, initial_index }
 }
 

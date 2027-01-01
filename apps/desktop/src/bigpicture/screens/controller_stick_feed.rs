@@ -1,6 +1,8 @@
 //! Visit-scoped read-only calibration samples. Only the Odin caller
 //! subscribes to hardware. Tests supply observations through the same feed.
-use crate::bigpicture::steam_ui::controller::controller_calibration_paint as cal_paint;
+use crate::bigpicture::steam_ui::controller::{
+    SelectedStickCalibration, controller_calibration_paint as cal_paint,
+};
 use client::pads::NativeEndpoint;
 
 pub(super) const CAL_SAMPLE_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -79,6 +81,47 @@ pub(super) struct ReadOnlyStickSample {
     pub observation: u64,
     pub left: Option<(f32, f32)>,
     pub right: Option<(f32, f32)>,
+    pub calibration: Option<SelectedStickCalibration>,
+}
+
+// The saved key identifies the model, not a native connection.
+enum ObservedCalibrationKey {
+    Unique(String),
+    Shared,
+}
+
+pub(super) fn selected_stick_calibration(
+    key: Option<&str>,
+    read: impl FnOnce() -> client::ControllerSettings,
+) -> SelectedStickCalibration {
+    let Some(key) = key else { return SelectedStickCalibration::SharedModel };
+    let settings = read();
+    let cal = settings.calibration_for(key);
+    let fractions = [cal.left_deadzone, cal.right_deadzone];
+    if settings.device_calibrations.contains_key(key) {
+        SelectedStickCalibration::SavedDeviceKey(fractions)
+    } else {
+        // A verified, unshared key inherits through the actual lookup. This
+        // is distinct from falling back when the device is unverified.
+        SelectedStickCalibration::InheritedGlobal(fractions)
+    }
+}
+
+pub(super) trait ReadOnlyStickCalibrationSource {
+    fn selected_calibration(key: Option<&str>) -> Option<SelectedStickCalibration>;
+}
+
+impl ReadOnlyStickCalibrationSource for NativeEndpoint {
+    fn selected_calibration(key: Option<&str>) -> Option<SelectedStickCalibration> {
+        Some(selected_stick_calibration(key, client::controller_settings))
+    }
+}
+
+#[cfg(test)]
+impl ReadOnlyStickCalibrationSource for u32 {
+    fn selected_calibration(_: Option<&str>) -> Option<SelectedStickCalibration> {
+        None // Synthetic callers opt in through read_with_calibration.
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +160,7 @@ pub(super) struct ReadOnlyStickFeed<E = NativeEndpoint> {
     next_observation: u64,
     sample: Option<(std::time::Instant, ReadOnlyStickSample)>,
     selected_pad: Option<client::DetectedController>,
+    calibration_key: Option<ObservedCalibrationKey>,
 }
 
 impl<E: PartialEq> ReadOnlyStickFeed<E> {
@@ -129,6 +173,7 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
             next_observation: 0,
             sample: None,
             selected_pad: None,
+            calibration_key: None,
         }
     }
 
@@ -140,6 +185,7 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
     fn clear_report(&mut self) {
         self.sample = None;
         self.selected_pad = None;
+        self.calibration_key = None;
     }
 
     pub(super) fn revoke(&mut self) {
@@ -213,6 +259,18 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
         self.bound.get_or_insert((device.id.clone(), instance));
         if self.target.is_some() {
             self.selected_pad = Some(pad.clone());
+            // Take the membership from the same passive observation as the axes.
+            let shared = snapshot.controllers.iter().any(|other| {
+                !std::ptr::eq(other, pad)
+                    && client::pads::device_calibration_key(
+                        other.vendor_id, other.product_id, &other.name,
+                    ) == device.key
+            });
+            self.calibration_key = Some(if shared {
+                ObservedCalibrationKey::Shared
+            } else {
+                ObservedCalibrationKey::Unique(device.key.clone())
+            });
         }
         let left = cal_pad.stick(cal_paint::StickCalibrationSide::Left);
         let right = cal_pad.stick(cal_paint::StickCalibrationSide::Right);
@@ -231,6 +289,7 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
                 observation,
                 left,
                 right,
+                calibration: None,
             },
         ));
     }
@@ -240,6 +299,19 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
         now: std::time::Instant,
         generation: impl FnOnce(&str) -> Option<u32>,
         proof: impl FnOnce(&client::DetectedController) -> Option<E>,
+    ) -> Option<ReadOnlyStickSample>
+    where
+        E: ReadOnlyStickCalibrationSource,
+    {
+        self.read_with_calibration(now, generation, proof, E::selected_calibration)
+    }
+
+    pub(super) fn read_with_calibration(
+        &mut self,
+        now: std::time::Instant,
+        generation: impl FnOnce(&str) -> Option<u32>,
+        proof: impl FnOnce(&client::DetectedController) -> Option<E>,
+        lookup: impl FnOnce(Option<&str>) -> Option<SelectedStickCalibration>,
     ) -> Option<ReadOnlyStickSample> {
         if self.retired || !Self::fresh(now, self.permitted_at) {
             return None;
@@ -264,7 +336,15 @@ impl<E: PartialEq> ReadOnlyStickFeed<E> {
             },
         };
         match same_source {
-            Some(true) => Some(sample),
+            Some(true) => {
+                let calibration = self.calibration_key.as_ref().and_then(|key| {
+                    lookup(match key {
+                        ObservedCalibrationKey::Unique(key) => Some(key.as_str()),
+                        ObservedCalibrationKey::Shared => None,
+                    })
+                });
+                Some(ReadOnlyStickSample { calibration, ..sample })
+            }
             Some(false) => {
                 self.revoke(); // A confirmed replacement cannot inherit the visit.
                 None

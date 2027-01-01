@@ -2012,10 +2012,17 @@ fn paint_download_capsule_with_text(
         if focused { fg } else { ink }, true);
     paint_complete_header_text(p, number_rect, label,
         w::font_bold((SpTypography::BADGE_TINY + 1.5) * text), fg, true);
-    if network_mark && rect.width() >= 36.0*s && rect.height() >= 16.0*s {
-        let r=(1.65*s).min(rect.height()*0.085);
-        p.with_clip_rect(rect).circle_filled(rect.min+vec2(4.0*s,4.0*s),r,
-            if focused { fg } else { SpPalette::BLUE_10 });
+    if network_mark {
+        let radius = (1.65 * s).min(rect.height() * 0.085);
+        let center = rect.min + vec2(4.0 * s, 4.0 * s);
+        // The caller has already fitted the design unit. Testing 36 * s
+        // against the same cell again can round upward at fractional sizes.
+        // The dot owns only its actual circle, not the full design width.
+        let ink_bounds = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
+        if radius > 0.0 && rect.contains_rect(ink_bounds) {
+            p.with_clip_rect(rect).circle_filled(center, radius,
+                if focused { fg } else { SpPalette::BLUE_10 });
+        }
     }
 }
 
@@ -3348,6 +3355,89 @@ mod chrome_footer_material_tests {
             assert!(!rendered.contains(&"BAD%"));
             assert!(!out.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Circle(c) if c.fill==SpPalette::BLUE_10)));
+        }
+    }
+
+
+    #[test]
+    fn m46c_fractionally_compressed_download_keeps_measured_network_mark() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let flags = Re5Indicators {
+            controller: true, download: true, settings: true, support: true, bell: true,
+            chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true,
+        };
+        let mut layouts = Vec::new();
+        for (scale, factor) in [(1.42, 1.25), (1.5, 1.5)] {
+            // Keep every real badge, a long offline reason, battery text and
+            // a long clock in play. At some translated fractional widths the
+            // compressed download cell lies exactly on the fit boundary.
+            let (screen, layout) = (1600..14400).find_map(|eighth| {
+                let size = vec2(eighth as f32 * 0.125, 440.0);
+                let allocate = |screen| re5_header_layout_with_text(screen, scale, Re5Left::Icon,
+                    flags, true, Some(200.0),
+                    Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(220.0) },
+                    Re5TextSizing { factor, battery_ink_width: Some(55.0), download_ink_width: Some(61.0) });
+                let nominal_cell = allocate(Rect::from_min_size(pos2(0.0, 7.125), size)).download_rect?;
+                // A translated viewport can straddle the coordinate zero.
+                [-nominal_cell.center().x, 0.0, 13.375].into_iter().find_map(|x| {
+                    let screen = Rect::from_min_size(pos2(x, 7.125), size);
+                    let layout = allocate(screen);
+                    let cell = layout.download_rect?;
+                    let unit = primitives::fit_chrome_unit(cell, scale, vec2(36.0, 16.0))?;
+                    (unit < scale && 36.0 * unit > cell.width()).then_some((screen, layout))
+                })
+            }).unwrap_or_else(|| panic!("no round-trip overflow for {scale}, {factor}"));
+            layouts.push((screen, layout, scale));
+        }
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (screen, layout, scale) in layouts {
+            let cell = layout.download_rect.unwrap();
+            let avatar = layout.live.unwrap().avatar_hit.unwrap();
+            assert!(layout.bar_rect.contains_rect(cell));
+            assert!(!cell.intersect(avatar).is_positive());
+            assert!(!cell.intersect(layout.bell_rect).is_positive());
+            assert!(!cell.intersect(layout.battery_rect.unwrap()).is_positive());
+            assert_eq!(visible_header_target(cell, layout.bar_rect, screen), Some(cell));
+            for (phase, progress, mark) in [
+                (CapsulePhase::Network, Some((1.0, "100%")), true),
+                (CapsulePhase::Offline, Some((1.0, "100%")), false),
+                (CapsulePhase::Network, None, false),
+                (CapsulePhase::Network, Some((0.99, "99%")), true),
+                (CapsulePhase::Disk, Some((0.99, "99%")), false),
+                (CapsulePhase::Network, Some((f32::NAN, "BAD%")), false),
+            ] {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                let mut output = ctx.run_ui(raw, |ui| {
+                    let native = layout.live.unwrap().nominal_unit;
+                    paint_download_capsule_with_text(&ui.painter().with_clip_rect(cell), cell,
+                        HeaderDownload::Task { phase, progress }, false, primitives::fit_chrome_unit(cell, native, vec2(36.0, 16.0)).unwrap(),
+                        header_label_unit(&layout, native));
+                });
+                textures.with_frame(&mut output, |frame, output| {
+                    let dots = output.shapes.iter().filter_map(|item| match &item.shape {
+                        egui::Shape::Circle(dot) if dot.fill == SpPalette::BLUE_10 => Some((item, dot)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(dots.len(), usize::from(mark), "phase={phase:?} cell={cell:?}");
+                    for (item, dot) in dots {
+                        assert_eq!(item.clip_rect, cell);
+                        assert!(cell.contains_rect(Rect::from_center_size(dot.center, egui::Vec2::splat(2.0 * dot.radius))));
+                    }
+                    if matches!(phase, CapsulePhase::Network | CapsulePhase::Disk)
+                        && let Some((n, label)) = progress.filter(|(n, _)| n.is_finite()) {
+                        assert!(n > 0.0);
+                        assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(t)
+                            if t.galley.job.text == label && !t.galley.elided
+                                && cell.contains_rect(item.clip_rect))), "missing complete {label}");
+                    }
+                    let mesh = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    assert!(mesh.iter().any(|item| cell.contains_rect(item.clip_rect) && matches!(
+                        &item.primitive, egui::epaint::Primitive::Mesh(mesh) if frame.image(mesh.texture_id).is_some()
+                    )));
+                });
+            }
         }
     }
 

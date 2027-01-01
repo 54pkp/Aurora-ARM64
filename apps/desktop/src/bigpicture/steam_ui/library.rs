@@ -1996,6 +1996,7 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
 fn standard_auto_library_grid(
     view: Rect,
     scale: f32,
+    pixels_per_point: f32,
     standard_auto: bool,
     model: &LibraryModel,
 ) -> Option<LibraryGridMetrics> {
@@ -2009,7 +2010,8 @@ fn standard_auto_library_grid(
         || !model.search_query.is_empty()
         || model.drilled_collection.is_some()
         || !primitives::rect_is_finite(view)
-        || view.width() <= LIBRARY_REFERENCE_WIDTH
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
         || !scale.is_finite()
         || scale <= 0.0
     {
@@ -2017,7 +2019,18 @@ fn standard_auto_library_grid(
     }
 
     use super::library_material_paint::{INSTALLED_RECENT_CONTENT_WIDTH, installed_recent_metrics,soundtrack_six_metrics};
-    let logical_width = view.width() / scale;
+    // The fit uses Steam CSS pixels, while the measured cover is laid out
+    // in egui points. ROOT page scale is not a CSS pixel conversion: normal
+    // 1080p Auto may paint at 1.0. Convert the viewport to physical pixels
+    // exactly once. Between native CSS size and the wide reference, Auto
+    // enlarges its CSS ruler; outside that band more/fewer covers may fit.
+    let physical_width = view.width() * pixels_per_point;
+    if !physical_width.is_finite() || physical_width <= LIBRARY_REFERENCE_WIDTH {
+        return None;
+    }
+    let physical_per_css = (physical_width / INSTALLED_RECENT_CONTENT_WIDTH)
+        .clamp(1.0, WIDE_GALLERY_REFERENCE_WIDTH / INSTALLED_RECENT_CONTENT_WIDTH);
+    let logical_width = physical_width / physical_per_css;
     let reference = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH)?;
     let logical = installed_recent_metrics(logical_width)?;
     let pitch = reference.width + reference.gap;
@@ -2029,8 +2042,8 @@ fn standard_auto_library_grid(
     }
     let measured = if model.active_tab==LibraryTab::Soundtracks{soundtrack_six_metrics(view.width())?}
         else{installed_recent_metrics(view.width())?};
-    if measured.height * super::super::ui_motion::CARD_SCALE_FOCUSED
-        > gallery_body_height(view, scale)
+    if measured.width < paint::MIN_HIT_TARGET_PX
+        || measured.height * super::super::ui_motion::CARD_SCALE_FOCUSED > gallery_body_height(view, scale)
     {
         return None;
     }
@@ -2859,7 +2872,7 @@ pub(crate) fn draw(
         && bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
             .is_some_and(|mode| mode.is_auto())
         && !is_high_contrast_ctx(ui.ctx());
-    let standard_auto_grid = standard_auto_library_grid(f.view, f.s, standard_auto, model);
+    let standard_auto_grid = standard_auto_library_grid(f.view, f.s, ui.ctx().pixels_per_point(), standard_auto, model);
     let responsive = super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, available);
     // Prove the Library body belongs to this paint pass, not a game layer,
     // another modal, or a stale root. Its controls may be disabled under the sheet.
@@ -3321,7 +3334,7 @@ fn draw_inner(
     let origin = pos2(view.left(), shown_tabs.top() - RECENT_RAIL_START_CSS * css_unit);
     let rail_motion = input.motion.map(|(scope, _)| scope)
         .filter(|_| ui.is_visible() && !input.reduced_motion);
-    gallery_paint::paint_library_rail(
+    let shoulders = gallery_paint::paint_library_rail(
         ui.painter(), origin, css_unit, &tabs, active_tab_idx, reveal, family,
         [SteamGlyph::from_press(Press::Lb, family), SteamGlyph::from_press(Press::Rb, family)],
         rail_motion, high_contrast,
@@ -3335,6 +3348,7 @@ fn draw_inner(
             hit.focused
         },
     );
+    crate::shell::publish_library_shoulders(ui.ctx(), shoulders);
     if let Some(clicked_idx) = clicked && let Some(&chosen) = visible_tabs.get(clicked_idx)
         && chosen != model.active_tab
         && action.is_none()
@@ -7175,11 +7189,10 @@ fn draw_collections_grid(
         );
         let id = collection_card_id(&col_card.key);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if col_card.key.is_explicit_dynamic()
-            && let Some(response) = hit.response.as_ref()
-        {
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),
-                collection_accessible_name(col_card)));
+        if let Some(response) = hit.response.as_ref() {
+            response.widget_info(|| egui::WidgetInfo::labeled(
+                egui::Role::Button, ui.is_enabled(), collection_accessible_name(col_card),
+            ));
         }
         let qa_rect = rect.intersect(clip);
         if qa_rect.is_positive() {
@@ -10107,7 +10120,7 @@ mod tests {
                     let modes = [(1.38, true, 6), (1.50, false, 6), (1.15, false, 8)];
                     let metrics = |mode: usize| {
                         let (scale, auto, cols) = modes[mode];
-                        let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+                        let auto_grid = standard_auto_library_grid(view, scale, 1.0, auto, &model);
                         let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
                         assert_eq!(metrics.cols, cols);
                         (scale, auto_grid, metrics)
@@ -16086,7 +16099,7 @@ mod tests {
                             let mut input=base_draw_input(view,&theme);
                             input.scale=scale;
                             input.gallery_contrast=Some(false);
-                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,1.0,auto,model);
                             input.strip_unit=super::super::gap14::reference(view,1.0,scale,true);
                             action=draw_inner(&mut bp,&mut page,input,model).1;
                         });
@@ -16151,7 +16164,7 @@ mod tests {
                             let mut input=base_draw_input(view,&theme);
                             input.scale=s;
                             input.gallery_contrast=Some(false);
-                            input.standard_auto_grid=standard_auto_library_grid(view,s,auto,model);
+                            input.standard_auto_grid=standard_auto_library_grid(view,s,1.0,auto,model);
                             // No album shelf reference/Steam directory or art
                             // loader: only synthetic card and caption paint.
                             action=draw_inner(&mut bp,ui,input,model).1;
@@ -16240,7 +16253,7 @@ mod tests {
                             bp.focus.begin(&page,None,confirm);
                             let mut input=base_draw_input(view,&theme);
                             input.scale=scale;
-                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,1.0,auto,model);
                             input.family_state=Some(&state);
                             input.gallery_contrast=Some(false);
                             action=draw_inner(bp,&mut page,input,model).1;
@@ -16465,7 +16478,7 @@ mod tests {
                     bp.focus.begin(&page,None,confirm);
                     let mut input=base_draw_input(view,&theme);
                     input.scale=scale;
-                    input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,&model);
+                    input.standard_auto_grid=standard_auto_library_grid(view,scale,1.0,auto,&model);
                     input.model_source=Some(&model);
                     input.family_state=Some(&state);
                     input.gallery_contrast=Some(false);
@@ -16615,7 +16628,7 @@ mod tests {
         let m=sample_model(LibraryTab::Soundtracks);
         for scale in [1.38,1.42] {
             let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,936.0));
-            let auto=standard_auto_library_grid(view,scale,true,&m).unwrap();
+            let auto=standard_auto_library_grid(view,scale,1.0,true,&m).unwrap();
             let shelf=shelf_grid_for_model(view,scale,1.0,&m,Some(auto));
             let css=view.width()/super::super::library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH;
             assert_eq!(auto.cols,6);
@@ -16639,7 +16652,7 @@ mod tests {
             let model = sample_model(tab);
             for scale in [1.38, 1.42] {
                 assert_eq!(compute_library_grid_metrics(view, scale).cols, 7);
-                let grid = standard_auto_library_grid(view, scale, true, &model).unwrap();
+                let grid = standard_auto_library_grid(view, scale, 1.0, true, &model).unwrap();
                 assert_eq!(grid.cols, 6);
                 near(grid.gutter, 65.0);
                 near(grid.card_w, 244.0);
@@ -16647,34 +16660,56 @@ mod tests {
                 near(grid.gap, 65.5);
                 near(2.0 * grid.gutter + 6.0 * grid.card_w + 5.0 * grid.gap, view.width());
                 let fractional = Rect::from_min_size(view.min, view.size() / scale);
-                let logical = standard_auto_library_grid(fractional, 1.0, true, &model).unwrap();
+                let logical = standard_auto_library_grid(fractional, 1.0, scale, true, &model).unwrap();
                 assert_eq!(logical.cols, 6);
                 near(logical.card_w * scale, grid.card_w);
             }
         }
         let mut model = sample_model(LibraryTab::Installed);
         for scale in [1.0, 1.15, 1.30, 1.38, 1.42, 1.50] {
-            assert!(standard_auto_library_grid(view, scale, false, &model).is_none());
+            assert!(standard_auto_library_grid(view, scale, 1.0, false, &model).is_none());
         }
         for (w, h, scale) in [(1280.0, 600.0, 1.0), (1920.0, 360.0, 1.38), (2800.0, 936.0, 1.42)] {
             let outside_fit = Rect::from_min_size(view.min, vec2(w, h));
-            assert!(standard_auto_library_grid(outside_fit, scale, true, &model).is_none());
+            assert!(standard_auto_library_grid(outside_fit, scale, 1.0, true, &model).is_none());
         }
         model.active_filter_count = 1;
-        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
         model.active_filter_count = 0;
         model.ready_only = true;
-        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
         model.ready_only = false;
         model.search_open = true;
-        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
         model.search_open = false;
         model.loading_library = true;
-        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
         model.loading_library = false;
         for tab in [LibraryTab::Favorites, LibraryTab::Collections] {
             model.active_tab = tab;
-            assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+            assert!(standard_auto_library_grid(view, 1.38, 1.0, true, &model).is_none());
+        }
+    }
+
+    #[test]
+    fn m44e_installed_auto_fit_uses_physical_reference_not_root_page_scale() {
+        let model = sample_model(LibraryTab::Installed);
+        for ppp in [1.0_f32, 1.25, 1.38, 1.42, 1.5, 2.0] {
+            let view = Rect::from_min_size(pos2(11.0, 72.0), vec2(1920.0, 936.0) / ppp);
+            for scale in [1.0_f32, 1.38, 1.42] {
+                let m = standard_auto_library_grid(view, scale, ppp, true, &model)
+                    .expect("ordinary 1080p Auto, regardless of ROOT page units");
+                assert_eq!(m.cols, 6);
+                assert!((m.card_w * ppp - 244.0).abs() < 1.0);
+                assert!((m.card_h * ppp - 366.0).abs() < 1.0);
+                assert!((m.gutter * ppp - 65.0).abs() < 1.0);
+                assert!((2.0 * m.gutter + 6.0 * m.card_w + 5.0 * m.gap - view.width()).abs() < 0.01);
+                assert!(standard_auto_library_grid(view, scale, ppp, false, &model).is_none());
+            }
+            for (w, h) in [(1280.0, 650.0), (2800.0, 936.0), (1920.0, 360.0)] {
+                let resized = Rect::from_min_size(view.min, vec2(w, h) / ppp);
+                assert!(standard_auto_library_grid(resized, 1.0, ppp, true, &model).is_none());
+            }
         }
     }
 
@@ -16685,6 +16720,7 @@ mod tests {
         let theme = Theme::default();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         for (tab, scale, auto, recent, cols) in [
+            (LibraryTab::Installed, 1.0, true, false, 6),
             (LibraryTab::Installed, 1.38, true, true, 6),
             (LibraryTab::AllGames, 1.42, true, true, 6),
             (LibraryTab::AllGames, 1.38, true, false, 6),
@@ -16697,7 +16733,7 @@ mod tests {
             if recent {
                 model.sort_mode = LibrarySortMode::Recent;
             }
-            let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+            let auto_grid = standard_auto_library_grid(view, scale, 1.0, auto, &model);
             let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
             let u = super::super::gap14::reference(view, 1.0, scale, true).unwrap();
             let shelf = (gap15::candidate(&model)
@@ -16774,7 +16810,7 @@ mod tests {
 
         for (view, scale, auto) in [(wide, 1.42_f32, true), (narrow, 1.50, false)] {
             let screen = Rect::from_min_max(Pos2::ZERO, view.max + vec2(11.0, 48.0));
-            let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+            let auto_grid = standard_auto_library_grid(view, scale, 1.0, auto, &model);
             assert_eq!(auto_grid.is_some(), auto);
             let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
             if auto {
@@ -17586,7 +17622,7 @@ mod tests {
                 let (mut model, _, _) = multirow_fixture(view);
                 model.active_tab = LibraryTab::Installed;
                 model.sort_mode = LibrarySortMode::Recent;
-                let auto = standard_auto_library_grid(view, scale, scale == 1.0, &model);
+                let auto = standard_auto_library_grid(view, scale, dpr, scale == 1.0, &model);
                 let m = auto.unwrap_or_else(|| shelf_metrics_for_model(view, scale, &model));
                 let grid = shelf_grid_for_model(view, scale, 1.0, &model, auto);
                 assert_eq!(grid.installed_recent_css.is_some(), scale == 1.0, "real six-column threshold");
@@ -19412,6 +19448,65 @@ mod tests {
     }
 
     #[test]
+    fn m44m_real_grid_shoulder_shortcuts_and_shell_toast_share_only_paint_geometry() {
+        use crate::app::Toast;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.0), pos2(1920.0, 1024.0));
+        let theme = Theme::default();
+        let model = sample_model(LibraryTab::AllGames);
+        let grid_id = model.games[0].focus_id;
+        let art = model.games.iter().map(|g| (g.app_id, FixtureArt::Missing, FixtureArt::Missing)).collect::<Vec<_>>();
+        let (_texture, _) = install_fixture_covers(&ctx, &art);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(grid_id);
+        let mut toasts = (0..4).map(|i| Toast::feedback_for_test(&format!("M44M {i}"), "Saved", 5.0)).collect::<Vec<_>>();
+        for (now, lb, rb) in [(0.001, false, false), (0.15, false, true), (1.0, true, false), (4.8, false, false)] {
+            let mut shoulder = [None; 2];
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                bp.focus.begin(&child, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.lb = lb; input.rb = rb; input.now = now; input.reduced_motion = false;
+                let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
+                let next = if lb { Some(LibraryTab::GreatOnDeck) } else if rb { Some(LibraryTab::Installed) } else { None };
+                assert_eq!(action, next.map(LibraryAction::SelectTab));
+                assert_eq!(bp.focus.current, Some(grid_id));
+                shoulder = crate::shell::painted_library_shoulders(ui.ctx());
+                let before = ui.ctx().memory(|m| m.focused());
+                crate::shell::render_controller_view_toasts_for_test(&mut toasts, ui.ctx(), 1.0, false, now);
+                assert_eq!(before, ui.ctx().memory(|m| m.focused()));
+                assert_eq!(bp.focus.current, Some(grid_id));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            // The first shell Area pass is its sizing pass. On every visible
+            // frame inspect the real card faces, not a planned/swept rectangle.
+            if now > 0.01 {
+                let [Some(left), Some(right)] = shoulder else { panic!("both live glyphs must publish"); };
+                assert!(left.right() < right.left());
+                fn faces(s: &egui::Shape, clip: Rect, found: &mut Vec<Rect>) {
+                    match s {
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| faces(s, clip, found)),
+                        egui::Shape::Rect(r) if r.fill.r() > 0 && r.stroke.width > 0.0
+                            && r.blur_width == 0.0 && (r.rect.width() - 360.0).abs() < 3.0 => {
+                                let visible = r.rect.intersect(clip);
+                                if visible.is_positive() { found.push(visible); }
+                            }
+                        _ => {}
+                    }
+                }
+                let mut cards = Vec::new();
+                for s in &out.shapes { faces(&s.shape, s.clip_rect.intersect(screen), &mut cards); }
+                assert_eq!(cards.len(), 4);
+                assert!(cards.iter().all(|r| !r.intersect(left).is_positive() && !r.intersect(right).is_positive()));
+                assert!(toasts.iter().all(|t| t.until == 5.0));
+            }
+        }
+    }
+
+    #[test]
     fn lb_rb_x_y_shortcuts_and_filter_drawer_lifecycle() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -19951,6 +20046,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_root_collection_buttons_keep_full_names_and_exact_activation() {
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.games.clear();
+        model.shortcuts.clear();
+        let owner = model.filter_scope.unwrap().owner;
+        let prefix = "A very long shared collection name that must not be truncated by the visible card — ";
+        let keys = [
+            CollectionKey::AccountStatic { owner, id: "same".into() },
+            CollectionKey::LocalGroup { owner, id: 7 },
+            CollectionKey::AccountDynamic { owner, id: "same".into() },
+        ];
+        model.collections = keys.iter().cloned().zip(["account", "local", "dynamic"]).map(|(key, suffix)| {
+            LibraryCollectionCard {
+                key,
+                name: format!("{prefix}{suffix}"),
+                count: 0,
+                eligible_total: (suffix == "dynamic").then_some(6),
+                read_only_steam: suffix != "local",
+                collage_apps: Vec::new(),
+                typed_collage: Vec::new(),
+                typed_missing: 0,
+            }
+        }).collect();
+        model.counts.collections = model.collections.len();
+        let ids = keys.each_ref().map(collection_card_id);
+        assert_ne!(ids[0], ids[2], "same textual account id cannot alias the dynamic source");
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let theme = Theme::default();
+        let mut first_card_rects = Vec::new();
+        for (request_reference, missing) in [(false, 0), (true, 0), (true, 1)] {
+            model.collections[1].typed_missing = missing;
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(ids[1]);
+            for (frame, press) in [false, true, false].into_iter().enumerate() {
+                let mut raw = w52_root_raw_input(view, 1.0);
+                raw.focused = true;
+                let mut action = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.strip_unit = request_reference.then_some(1.0);
+                    action = draw_inner(&mut bp, ui, input, &model).1;
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, model.active_tab.id());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                if frame == 0 {
+                    let tree = out.platform_output.accesskit_update.as_ref().expect("real collection AccessKit frame");
+                    for (id, card) in ids.iter().zip(&model.collections) {
+                        let widget = crate::test_textures::last_pass_widget(&ctx, *id).expect("visible collection widget");
+                        assert!(view.contains_rect(widget.rect) && widget.rect.is_positive());
+                        let mut matching = tree.nodes.iter().filter(|(node_id, _)| *node_id == id.accesskit_id());
+                        let (_, node) = matching.next().expect("collection AccessKit node");
+                        assert!(matching.next().is_none(), "one semantic button per collection key");
+                        assert_eq!(node.role(), egui::Role::Button);
+                        let expected = if card.key == keys[2] {
+                            format!("{} · {} · 0/6", card.name, t!("Dynamic collections"))
+                        } else {
+                            card.name.clone()
+                        };
+                        assert_eq!(node.label(), Some(expected.as_str()));
+                    }
+                    first_card_rects.push(crate::test_textures::last_pass_widget(&ctx, ids[0]).unwrap().rect);
+                }
+                if press {
+                    match action {
+                        Some(LibraryAction::OpenCollection(key, name)) => {
+                            assert_eq!(key, keys[1], "new A opens only the focused original key");
+                            assert_eq!(name, model.collections[1].name);
+                        }
+                        other => panic!("expected exact local collection, got {other:?}"),
+                    }
+                } else {
+                    assert!(action.is_none(), "paint/release must not emit another action");
+                }
+            }
+        }
+        assert_ne!(first_card_rects[0].width(), first_card_rects[1].width(), "ordinary and reference geometry were both exercised");
+        // Missing typed membership disqualifies reference mode at its real
+        // planner gate. The UI must still expose all labels on that fallback.
+        assert_eq!(first_card_rects[0].width(), first_card_rects[2].width());
     }
 
     #[test]
@@ -21912,7 +22098,7 @@ mod m29l_library_facets_tests {
                             let mut input=base_draw_input(view,&theme);
                             input.scale=scale;
                             input.gallery_contrast=Some(false);
-                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,1.0,auto,model);
                             action=draw_inner(bp,ui,input,model).1;
                             card=ui.ctx().read_response(local).map(|r|r.interact_rect);
                         });

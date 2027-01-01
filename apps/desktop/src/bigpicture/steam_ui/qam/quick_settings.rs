@@ -170,7 +170,7 @@ pub(crate) struct QuickSettingsSectionsModel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuickSettingsSectionIntent {
-    SetBrightness(u8),
+    SetBrightness(QuickLevelChange),
     SetVolume(u8),
     SetMicrophone(u8),
     OpenAudioSettings(AudioDirection),
@@ -178,10 +178,21 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleWifi(bool),
     ToggleBluetooth(bool),
     OpenBluetoothSettings(BluetoothSettingsEntry),
+    BluetoothDevice { row: Id, publication: Id },
     OpenInGamePadOrder(u64),
     ToggleNightMode,
     ToggleAdaptiveBrightness,
     ToggleAutoScaleUi,
+}
+
+// Preserve pointer versus pad intent through native backlight quantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickLevelChange { Absolute(u8), Step(u8) }
+
+impl QuickLevelChange {
+    pub(crate) fn percent(self) -> u8 {
+        match self { Self::Absolute(pct) | Self::Step(pct) => pct }
+    }
 }
 
 /// Navigation from the two existing gain controls, not a device or gain command.
@@ -513,6 +524,15 @@ pub(crate) struct AdaptiveBrightnessControl {
     pub disabled: Option<std::borrow::Cow<'static, str>>,
 }
 
+/// Paint/focus identity is stable; per-publication identity is a separate input witness.
+#[derive(Clone, Debug)]
+pub(crate) struct QuickBtDevice {
+    pub id: Id,
+    pub publication: Id,
+    pub label: String,
+    pub icon: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct QuickSettingsAvailability<'a> {
     pub adaptive: Option<&'a AdaptiveBrightnessControl>,
@@ -522,6 +542,7 @@ pub(crate) struct QuickSettingsAvailability<'a> {
     // The host must separately prove the live, permitted Settings route;
     // a fixture or generic radio projection alone is not route authority.
     pub bluetooth_navigation_available: bool,
+    pub bt_devices: &'a [QuickBtDevice],
     /// Opaque generation of the observed game, drawer visit and controller roster.
     pub pad_order_token: Option<u64>,
     /// Actual host permits opening the existing Audio Settings visit; not gain permission.
@@ -919,6 +940,7 @@ struct QamLevelDrag {
     geometry: panel_paint::QuickSliderGeometry,
     contact: QamContact,
     position: egui::Pos2,
+    observed: u8,
     muted: Option<bool>,
     request: Option<u64>,
     frame: u64,
@@ -1178,6 +1200,47 @@ fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui:
     })
 }
 
+// Only an already admitted hold may consume the final real movement before a
+// normal release. A touch's synthetic pointer projection is never its motion.
+// The release coordinate is a boundary check, not an extra sample.
+fn ended_level_motion(
+    events: &[egui::Event], contact: QamContact, previous: egui::Pos2,
+    in_lane: impl Fn(egui::Pos2) -> bool,
+) -> Option<egui::Pos2> {
+    use egui::{Event, PointerButton, TouchPhase};
+    let mut movement = None;
+    let (mut up, mut end, mut gone) = (false, false, false);
+    for event in events {
+        match *event {
+            Event::WindowFocused(false) => return None,
+            Event::PointerGone => {
+                if !up || (contact != QamContact::Mouse && !end) || gone { return None; }
+                gone = true;
+            }
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => {
+                if pressed || up || gone || !in_lane(pos) { return None; }
+                up = true;
+            }
+            Event::PointerMoved(pos) => {
+                if up || end || gone || !in_lane(pos) { return None; }
+                if contact == QamContact::Mouse { movement = Some(pos); }
+            }
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                if contact != QamContact::Touch(device_id, id) || end || gone || !in_lane(pos) {
+                    return None;
+                }
+                match phase {
+                    TouchPhase::Move if !up => movement = Some(pos),
+                    TouchPhase::End => end = true,
+                    _ => return None,
+                }
+            }
+            _ => {}
+        }
+    }
+    movement.filter(|pos| *pos != previous && up && (contact == QamContact::Mouse || end))
+}
+
 const QUICK_ROWS: [&str; 12] = [
     "brightness", "volume", "microphone", "system-airplane", "system-wifi",
     "system-bluetooth", "night-mode", "auto-scale-ui",
@@ -1281,6 +1344,86 @@ fn draw_scoped_action(ui: &Ui, focus: &mut Focus, row: Option<QuickRow>, key: Id
         && hit.is_some_and(|h| h.activated)
 }
 
+// These real content-space rows use the same M45I hit, paint and contact guard as
+// the stock Add/Options siblings. A stable focus id alone is not a sampled target.
+#[allow(clippy::too_many_arguments)]
+fn draw_paired_bluetooth_rows(ui: &Ui, focus: &mut Focus, rows: &[QuickRow],
+    devices: &[QuickBtDevice], viewport: Rect, active: bool, partial: bool, place: Place,
+    scale: f32, scope: Option<QuickSettingsDragScope>, scrolling: bool, landing: Option<Id>,
+) -> Option<(Id, Id)> {
+    let mut selected = None;
+    for (row, dev) in rows.iter().zip(devices) {
+        if row.id == dev.id && draw_scoped_action(ui, focus, Some(*row),
+            ui.id().with((dev.id, dev.publication)), &dev.label, dev.icon, viewport, active,
+            partial, place, scale, scope, scrolling, landing) && selected.is_none() {
+            selected = Some((dev.id, dev.publication));
+        }
+    }
+    selected
+}
+
+#[test]
+fn w53_paired_qam_real_rows_require_two_paints_and_one_matching_release() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let pane = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(720.0, 200.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 340.0));
+    let dev = |id: u32, pubn: u32, label: &str| QuickBtDevice { id: Id::new(id),
+        publication: Id::new(pubn), label: label.into(), icon: "" };
+    let a = dev(1, 11, "Twin 1  Audio  Connected  74%  Settings > Disconnect");
+    let b = dev(2, 12, "Twin 2  Audio  Disconnected  Connect");
+    let mut focus = Focus::default();
+    let mut time = 10.0;
+    let rect = |n: u32| Rect::from_min_size(egui::pos2(35.0, 35.0 + n as f32 * 46.0),
+        egui::vec2(650.0, 44.0));
+    let edge = |n, down, finger| { let pos = rect(n).center(); vec![Event::PointerMoved(pos),
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+        Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger),
+            phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None }] };
+    let mut frame = |focus: &mut Focus, faces: &[QuickBtDevice], event: Vec<Event>, dpr: f32, area, active, press| {
+        time += 0.1; let mut issued = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            events: event, ..Default::default() }, |ui| {
+            focus.begin(ui, None, press);
+            let scope = QuickSettingsDragScope { account: 1, login: 2, launch_epoch: 3, game: None,
+                launch_revision: 0, drawer: 4, visit: 5, page_visit: 6, configure: Some(7),
+                viewport: ui.ctx().viewport_id(), pixels_per_point: dpr.to_bits(), bounds: pane };
+            let rows: Vec<_> = faces.iter().enumerate().map(|(i,d)| QuickRow {
+                id: d.id, rect: rect(i as u32), enabled: true }).collect();
+            issued = draw_paired_bluetooth_rows(ui, focus, &rows, faces, area, active, false,
+                Place::Page, 1.0, Some(scope), false, None);
+            focus.end(&[a.id, b.id], a.id);
+        });
+        textures.finish(&mut out);
+        let painted: Vec<_> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+            Some(t.galley.job.text.clone()) } else { None }).collect();
+        (issued, painted)
+    };
+    let both = vec![a.clone(), b.clone()];
+    let first = frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+    assert_eq!(first.0, None); assert!(first.1.contains(&a.label) && first.1.contains(&b.label));
+    assert!(focus.exists(a.id) && focus.exists(b.id));
+    focus.current=Some(b.id);
+    assert_eq!(frame(&mut focus, &both, vec![], 1.0, pane, true, true).0, Some((b.id,b.publication)));
+    assert_eq!(frame(&mut focus, &both, edge(1,true,1), 1.0, pane, true, false).0, None);
+    assert_eq!(frame(&mut focus, &both, edge(1,false,1), 1.0, pane, true, false).0, Some((b.id,b.publication)));
+    assert_eq!(frame(&mut focus, &both, vec![], 1.0, pane, true, false).0, None);
+    for mode in 0..5 {
+        let mut altered = both.clone();
+        let mut area = pane; let mut scale = 1.0; let mut active = true;
+        frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+        frame(&mut focus, &both, vec![], 1.0, pane, true, false);
+        assert_eq!(frame(&mut focus, &both, edge(1,true,2), 1.0, pane, true, false).0,None);
+        match mode { 0 => altered[1].publication = Id::new("hotplug"),
+            1 => altered.swap(0,1), 2 => scale = 1.5,
+            3 => area.max.y = rect(1).center().y, _ => active = false }
+        assert_eq!(frame(&mut focus, &altered, edge(1,false,2), scale, area, active, false).0,None);
+    }
+    let off = frame(&mut focus, &[], vec![], 1.0, pane, true, false);
+    assert!(off.0.is_none() && !off.1.iter().any(|s|s.contains("Twin")));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_pad_move(ui: &Ui, focus: &mut Focus, id: Id, label: &str, rect: Rect,
     viewport: Rect, active: bool, place: Place, scale: f32, scope: QuickSettingsDragScope) -> bool {
@@ -1329,17 +1472,24 @@ fn radio_ssh_help_id(row: Id) -> Id {
     row.with("ssh-guard-explanation")
 }
 
+// The write guard is not a readback: if the provider did not report a
+// position, the read-only description must communicate both facts.
+fn radio_ssh_help_text(label: &str, on: Option<bool>) -> String {
+    let guard = t!("Wi-Fi changes blocked while SSH is active");
+    if on.is_some() { format!("{label}: {guard}") }
+    else { format!("{label}: {} · {guard}", t!("Unknown")) }
+}
+
 // Paint above the row where possible, otherwise below/within the active
 // body. This is late, paint-only ink, not a scroll node or pointer target.
-fn paint_radio_ssh_help(p: &egui::Painter, anchor: Rect, clip: Rect, span: egui::Rangef, s: f32, label: &str) {
+fn paint_radio_ssh_help(p: &egui::Painter, anchor: Rect, clip: Rect, span: egui::Rangef, s: f32, description: &str) {
     let bounds = clip.intersect(Rect::from_x_y_ranges(span, clip.y_range()));
     let padding = 8.0 * s;
     if bounds.width() <= 2.0 * padding || bounds.height() <= 2.0 * padding { return; }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = bounds.width() - 2.0 * padding;
     job.wrap.break_anywhere = true;
-    job.append(&format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active")),
-        0.0, egui::text::TextFormat {
+    job.append(description, 0.0, egui::text::TextFormat {
             font_id: w::font(13.0 * s), color: panel_paint::QamPalette::WHITE,
             ..Default::default()
         });
@@ -1443,6 +1593,7 @@ fn place_quick_reason(
 struct QuickRowsLayout {
     headers: [Rect; 4],
     rows: [Option<QuickRow>; 12],
+    bt_devices: Vec<QuickRow>,
     notes: Vec<(Rect, QuickReasonGalley)>,
     ssh_help: [bool; 2],
     end: f32,
@@ -1480,8 +1631,6 @@ impl QuickRowsLayout {
         // actionable expanded Bluetooth routes justify denser spacing.
         // This does not change any readback, permission or note visibility.
         let expanded_bluetooth = bluetooth_navigation_visible(model, availability);
-        let section_gap = if expanded_bluetooth { panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS }
-            else { panel_paint::SECTION_GAP_CSS };
         let enabled = [
             model.brightness_pct.is_some(),
             model.volume_pct.is_some() || availability.audio_navigation_available,
@@ -1498,6 +1647,7 @@ impl QuickRowsLayout {
         ];
         let mut headers = [Rect::NOTHING; 4];
         let mut rows = [None; 12];
+        let mut bt_devices = Vec::new();
         let mut notes = Vec::new();
         for (section, (range, group)) in [&QUICK_ROW_ORDER[..2], &QUICK_ROW_ORDER[2..4],
             &QUICK_ROW_ORDER[4..11], &QUICK_ROW_ORDER[11..]]
@@ -1522,6 +1672,14 @@ impl QuickRowsLayout {
                 );
                 rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
                 y = rect.bottom();
+                if index == 5 && expanded_bluetooth {
+                    for device in availability.bt_devices {
+                        let rect = Rect::from_min_size(egui::pos2(pane.left(), y),
+                            egui::vec2(pane.width(), panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS * s));
+                        bt_devices.push(QuickRow { id: device.id, rect, enabled: true });
+                        y = rect.bottom();
+                    }
+                }
                 if let Some(note) = match index {
                     3 => radio_notes[0].take(),
                     4 => radio_notes[1].take(),
@@ -1531,7 +1689,14 @@ impl QuickRowsLayout {
                     place_quick_reason(&mut notes, &mut y, span, s, note);
                 }
             }
-            let next_section = y + section_gap * s;
+            // Keep the one compact seam required for the two native Bluetooth
+            // actions and the ordinary-size footer. Do not compact all three
+            // inter-group gaps: the later headings drift by another 12 CSS
+            // each time. Surface layout, scrolling and focus share these rects.
+            let gap = if expanded_bluetooth && section == 0 {
+                panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS
+            } else { panel_paint::SECTION_GAP_CSS };
+            let next_section = y + gap * s;
             if !group.is_empty() {
                 // A short reason may fit in the group gap. At high zoom or
                 // with a narrow pane always reserve its full measured height,
@@ -1547,7 +1712,7 @@ impl QuickRowsLayout {
         }
         let ssh_help = [availability.airplane_disabled, availability.wifi_disabled]
             .map(|reason| reason.is_some_and(is_ssh_guard_reason));
-        Self { headers, rows, notes, ssh_help, end: y }
+        Self { headers, rows, bt_devices, notes, ssh_help, end: y }
     }
 
     fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
@@ -1557,14 +1722,18 @@ impl QuickRowsLayout {
         // The host registers this real first extension card even while
         // scrolling. Returning from it must resolve the stock neighbour
         // before the visible-list fallback, which omits a clipped Auto row.
-        let ordered = QUICK_ROW_ORDER.map(|index| self.rows[index].map(|row| {
+        let mut ordered = Vec::with_capacity(QUICK_ROW_ORDER.len() + self.bt_devices.len());
+        for index in QUICK_ROW_ORDER {
+            ordered.push(self.rows[index].map(|row| {
             if matches!(index, 3 | 4) && self.ssh_help[index - 3] {
                 // A distinct read-only focus target. Never re-enable the switch.
                 QuickRow { id: radio_ssh_help_id(row.id), enabled: true, ..row }
             } else {
                 row
             }
-        }));
+            }));
+            if index == 5 { ordered.extend(self.bt_devices.iter().copied().map(Some)); }
+        }
         if dir == Dir::Up && from == row_id("system-output") {
             return ordered.iter().rev().flatten().copied().find(|r| can_reveal(*r));
         }
@@ -1818,6 +1987,8 @@ fn prepare_row_reveal(
         (from, dir?)
     };
     let target = layout.neighbor(from, direction, clip)?;
+    // A delayed reveal cannot land on a replacement at the same list position.
+    if dir.is_none() && previous.is_some_and(|p| p.target != target.id) { return None; }
     let same_move = previous.filter(|p| p.dir == Some(direction) && p.target == target.id);
     let ready = clip.contains_rect(target.rect);
     if !ready {
@@ -1970,7 +2141,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
         previous.filter(|ticket| {
-            Some(ticket.scope) == drag_scope && pointer_down && !pointer_pressed && !manual_scroll
+            Some(ticket.scope) == drag_scope && (pointer_down || pointer_released) && !pointer_pressed && !manual_scroll
                 && ticket.frame.checked_add(1) == Some(frame)
         })
     });
@@ -1984,7 +2155,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                        min_pct: u8,
                        writable: bool,
                        endpoint: Option<u64>|
-     -> Option<u8> {
+     -> Option<QuickLevelChange> {
         let QuickRow { id, rect, enabled } = layout.rows[index]?;
         let key = QUICK_ROWS[index];
         // Partial paint is still permitted during scrolling; it is never an
@@ -2170,6 +2341,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && ticket.muted == muted && writable && response.is_some()
                 && focus.current == Some(id)
         });
+        let percent_at = |pos: egui::Pos2| ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
+        let tail = prior.filter(|_| index < 2 && pointer_released && !pointer_down)
+            .filter(|p| pct == p.observed || pct == percent_at(p.position))
+            .and_then(|p| ui.input(|i| ended_level_motion(&i.raw.events, p.contact, p.position,
+                |at| geometry.contains_drag(at))).filter(|at| percent_at(*at) != percent_at(p.position)));
+        // A terminal sample is one-shot. Never grant an ordinary drag lease
+        // on an up frame, including for the microphone (which has no tail).
+        let prior = prior.filter(|_| pointer_down);
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
         let began = inside && writable && pointer_pressed && !manual_scroll
             && step_target.is_some() && prior_step == Some(step_target)
@@ -2198,7 +2377,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
                 if pointer_down {
                     drag_owner = Some(QamLevelDrag {
-                        row: id, endpoint, scope, geometry, contact, position: pos, muted,
+                        row: id, endpoint, scope, geometry, contact, position: pos, observed: pct, muted,
                         request: admitted.and_then(|hold| hold.request), frame,
                     });
                 }
@@ -2206,9 +2385,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             } else { false }
         } else { false };
         if !writable { return None; }
-        if let Some(pos) = pointer_pos.filter(|_| dragging) {
-            if !pointer_changed { return None; }
-            let next = ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
+        if let Some(pos) = tail.or_else(|| pointer_pos.filter(|_| dragging)) {
+            if tail.is_none() && !pointer_changed { return None; }
+            let next = percent_at(pos);
             focus.current = Some(id);
             focus.by_pointer = true;
             if key == "brightness" && next != pct && keep_backlight_focus
@@ -2216,7 +2395,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             {
                 backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
             }
-            return (next != pct).then_some(next);
+            return (next != pct).then_some(QuickLevelChange::Absolute(next));
         }
         // Rail dispatch computes a step from the previous focus. A same-pass
         // pointer handoff, tab switch or press/release can retire that focus
@@ -2239,7 +2418,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         {
             backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
         }
-        (next != pct).then_some(next)
+        (next != pct).then_some(QuickLevelChange::Step(next))
     };
 
     let draw_toggle = |index: usize,
@@ -2329,7 +2508,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let help = help_live.then(|| focus.item(ui, help_id, rect, clip, place));
         if let Some(response) = help.as_ref().and_then(|h| h.response.as_ref()) {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true,
-                format!("{label}: {}", t!("Wi-Fi changes blocked while SSH is active"))));
+                radio_ssh_help_text(label, on)));
         }
         let help_focused = help.as_ref().is_some_and(|h| h.focused);
         let focused = hit.as_ref().is_some_and(|h| h.focused);
@@ -2370,18 +2549,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 &painter, rect, span, icon, title, true, s,
             );
         }
-        if help_live {
-            let p = ui.painter().with_clip_rect(border_clip);
-            // A compact entry cue in the existing right margin; the readback
-            // pill still paints exactly the provider's On/Off/Unknown value.
-            if rect.right() - face.right() >= 14.0 * s {
-                p.text(egui::pos2((rect.right() + face.right()) * 0.5, rect.center().y),
-                    egui::Align2::CENTER_CENTER, "?", w::font_medium(13.0 * s),
-                    panel_paint::QamPalette::WHITE);
-            }
-            if help_focused {
-                p.rect_stroke(rect.shrink(s), 2, egui::Stroke::new(s, panel_paint::QamPalette::WHITE),
-                    egui::StrokeKind::Inside);
+        if help_live && help_focused {
+            // The gutter beyond the switch belongs to the scrollbar, not the
+            // read-only explanation. Keep its focus cue inside the content
+            // span; full wording is painted above/below the focused row.
+            let ink = rect.intersect(Rect::from_x_y_ranges(span, rect.y_range())).shrink(s);
+            if ink.is_positive() {
+                ui.painter().with_clip_rect(border_clip).rect_stroke(
+                    ink, 2, egui::Stroke::new(s, panel_paint::QamPalette::WHITE), egui::StrokeKind::Inside);
             }
         }
         let pointer_batch = pointer_pressed || pointer_down || pointer_released;
@@ -2440,7 +2615,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         drag.volume,
     ) && intent.is_none()
     {
-        intent = Some(Intent::SetVolume(next));
+        intent = Some(Intent::SetVolume(next.percent()));
     }
     if let Some(next) = draw_slider(
             2,
@@ -2453,7 +2628,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         )
         && intent.is_none()
     {
-        intent = Some(Intent::SetMicrophone(next));
+        intent = Some(Intent::SetMicrophone(next.percent()));
     }
     if intent.is_none() && let Some(direction) = audio_navigation {
         intent = Some(Intent::OpenAudioSettings(direction));
@@ -2499,6 +2674,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleBluetooth(next));
+    }
+    if let Some((row, publication)) = draw_paired_bluetooth_rows(ui, focus, &layout.bt_devices,
+        availability.bt_devices, viewport, active, allow_partial_bottom, place, s,
+        drag_scope, manual_scroll, landing) && intent.is_none() {
+        intent = Some(Intent::BluetoothDevice { row, publication });
     }
     // Paint both siblings even when a prior control owns this frame. Only
     // the first admitted intent can leave the drawer.
@@ -2566,7 +2746,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && focus.current == Some(radio_ssh_help_id(row.id))
                 && clip.contains_rect(row.rect)
             {
-                paint_radio_ssh_help(ui.painter(), row.rect, clip, span, s, label);
+                let on = [model.airplane_mode, model.wifi_enabled][slot];
+                paint_radio_ssh_help(ui.painter(), row.rect, clip, span, s, &radio_ssh_help_text(label, on));
                 break;
             }
         }
@@ -3151,7 +3332,7 @@ mod tests {
             "entering from the rail does not step the first slider");
         assert_eq!(h.focus.current, Some(brightness));
         assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2,
-            Some(QuickSettingsSectionIntent::SetBrightness(53)),
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(53))),
             "a separate Right on the focused, writable slider still steps it");
 
         let night = row_id("night-mode");
@@ -3777,6 +3958,20 @@ mod tests {
     }
 
     #[test]
+    fn m46a_readonly_radio_help_distinguishes_missing_readback() {
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let label = t!("Wi-Fi");
+                let guard = t!("Wi-Fi changes blocked while SSH is active");
+                for on in [Some(true), Some(false)] {
+                    assert_eq!(radio_ssh_help_text(label, on), format!("{label}: {guard}"));
+                }
+                assert_eq!(radio_ssh_help_text(label, None), format!("{label}: {} · {guard}", t!("Unknown")));
+            });
+        }
+    }
+
+    #[test]
     fn m43p_qam_ssh_guard_preserves_stock_layout_and_paints_only_on_readonly_focus() {
         for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(language, || {
@@ -3836,6 +4031,9 @@ mod tests {
                             egui::Shape::Text(text) if text.galley.text().contains(reason) => Some((shape, text)),
                             _ => None,
                         }).collect();
+                        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text() == "?")),
+                            "no detached guard glyph in the scrollbar gutter");
                         assert_eq!(descriptions.len(), usize::from(expected));
                         if let Some((shape, text)) = descriptions.first() {
                             assert_eq!(text.galley.text(), format!("{}: {reason}", t!("Wi-Fi")));
@@ -3993,6 +4191,11 @@ mod tests {
                         - panel_paint::SECTION_GAP_CSS * scale).abs() < 0.01);
                     assert!((on.headers[1].top() - on.rows[0].unwrap().rect.bottom()
                         - panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS * scale).abs() < 0.01);
+                    for (section, last) in [(2, 2), (3, 6)] {
+                        let gap = on.headers[section].top() - on.rows[last].unwrap().rect.bottom();
+                        assert!((gap - panel_paint::SECTION_GAP_CSS * scale).abs() < 0.01,
+                            "later headers keep the stock section spacing under expansion");
+                    }
                     for idx in [8, 9] {
                         let r = on.rows[idx].unwrap();
                         assert!(r.enabled);
@@ -4254,7 +4457,7 @@ mod tests {
         };
         let (rest, _) = sample(0.0, "system-wifi", true, 0);
         let (bright, step) = sample(0.01, "brightness", true, 1);
-        assert!(matches!(step, Some(QuickSettingsSectionIntent::SetBrightness(55))));
+        assert!(matches!(step, Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(55)))));
         assert_eq!(rest[0].0, bright[0].0);
         assert!((bright[0].1 / rest[0].1 - 1.4).abs() < 0.001);
         assert_eq!(rest[1..], bright[1..]);
@@ -4459,7 +4662,7 @@ mod tests {
         assert_eq!(frame(0.4, 1, true), None, "faded input is paint only");
         assert_eq!(frame(1.0, 1, false), None, "do not replay a step across the transition");
         assert_eq!(frame(1.0, 1, false), None, "stable paint is not a new press");
-        assert_eq!(frame(1.0, 1, true), Some(QuickSettingsSectionIntent::SetBrightness(53)));
+        assert_eq!(frame(1.0, 1, true), Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(53))));
         assert_eq!(model.brightness_pct, Some(48), "an intent does not replace backend readback");
     }
 
@@ -4558,11 +4761,11 @@ mod tests {
         assert_eq!(frame(vec![press(brightness, false)]), None);
         assert!(matches!(
             frame(vec![press(brightness, true)]),
-            Some(QuickSettingsSectionIntent::SetBrightness(_))
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(_)))
         ));
         assert!(matches!(
             frame(vec![Event::PointerMoved(brighter)]),
-            Some(QuickSettingsSectionIntent::SetBrightness(_))
+            Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(_)))
         ));
         assert_eq!(frame(vec![Event::PointerMoved(volume)]), None);
         assert_eq!(frame(vec![press(volume, false)]), None);
@@ -4570,6 +4773,125 @@ mod tests {
             frame(vec![press(volume, true)]),
             Some(QuickSettingsSectionIntent::SetVolume(_))
         ));
+    }
+
+    #[test]
+    fn m43w_terminal_motion_uses_only_a_fresh_matching_move_before_normal_up() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let prior = egui::pos2(20.0, 10.0);
+        let last = egui::pos2(80.0, 10.0);
+        let end = egui::pos2(95.0, 10.0);
+        let off = egui::pos2(20.0, 40.0);
+        let lane = |p: egui::Pos2| (0.0..=100.0).contains(&p.x) && (0.0..=20.0).contains(&p.y);
+        let held = QamContact::Touch(TouchDeviceId(8), TouchId(42));
+        let t = |id, phase, pos| Event::Touch { device_id: TouchDeviceId(8), id: TouchId(id), phase, pos, force: None };
+        let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let m = |p| Event::PointerMoved(p);
+        let mouse = |events: Vec<_>| ended_level_motion(&events, QamContact::Mouse, prior, lane);
+        let touch = |events: Vec<_>| ended_level_motion(&events, held, prior, lane);
+        assert_eq!(mouse(vec![m(last), b(end, false)]), Some(last)); // not the release coordinate
+        let moves = vec![t(42, TouchPhase::Move, last), m(last)];
+        let up = vec![t(42, TouchPhase::End, end), b(end, false), Event::PointerGone];
+        assert_eq!(touch([moves.clone(), up.clone()].concat()), Some(last));
+        assert_eq!(touch([moves.clone(), vec![b(end, false), t(42, TouchPhase::End, end), Event::PointerGone]].concat()), Some(last));
+        for batch in [up.clone(), [vec![m(last)], up.clone()].concat(),
+            [vec![t(42, TouchPhase::Move, off)], moves.clone(), up.clone()].concat(),
+            [vec![t(43, TouchPhase::Move, last)], up.clone()].concat(),
+            [moves.clone(), vec![t(43, TouchPhase::End, end), b(end, false)]].concat(),
+            [moves.clone(), vec![t(42, TouchPhase::Cancel, end), b(end, false)]].concat(),
+            [moves.clone(), vec![t(42, TouchPhase::End, end)]].concat(),
+            [moves.clone(), vec![b(end, false)]].concat(),
+            [moves.clone(), vec![Event::WindowFocused(false)], up.clone()].concat(),
+            [up.clone(), moves].concat(),
+        ] { assert_eq!(touch(batch), None); }
+        for batch in [vec![b(end, false)], vec![m(prior), b(end, false)],
+            vec![m(last), Event::PointerGone, b(end, false)],
+            vec![m(last), b(off, false)], vec![m(off), m(last), b(end, false)],
+            vec![m(last), b(end, false), b(end, false)], vec![m(last), b(end, false), m(last)],
+            vec![m(last), t(42, TouchPhase::End, end), b(end, false)],
+        ] { assert_eq!(mouse(batch), None); }
+    }
+
+    #[test]
+    fn m43w_qam_held_rail_last_move_and_up_match_split_frames_once() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        // Both physical-input projections, both rails and ends, under the same
+        // actual page focus / geometry / D-pad / texture harness as the live path.
+        for (width, scale) in [(360.0, 1.0), (570.0, 1.42), (570.0, 1.42 * 1.5)] {
+            for (index, key, icon, min) in [(0, "brightness", QamRowIcon::BrightnessSun, 5),
+                (1, "volume", QamRowIcon::VolumeSpeaker, 0)] {
+                for touch in [false, true] { for combined in [false, true] { for high in [false, true] {
+                    let mut h = RevealHarness::new(false, 280.0, width);
+                    h.scale = scale;
+                    h.viewport.max.y = h.viewport.top() + 280.0 * scale;
+                    h.brightness_endpoint = Some(8);
+                    h.volume_endpoint = Some(9);
+                    h.focus.current = Some(row_id(key));
+                    assert_eq!(h.frame(0.0, None, false, false).2, None);
+                    let span = panel_paint::qam_content_span(h.viewport, scale);
+                    let layout = QuickRowsLayout::new(h.viewport, span, h.viewport.top(), scale, &h.model, h.availability);
+                    let g = panel_paint::qam_slider_geometry(layout.rows[index].unwrap().rect, span, icon, scale);
+                    let start = g.thumb_center(0.75);
+                    let at = g.thumb_center(if high { 1.0 } else { 0.0 });
+                    let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    let t = |pos, phase| Event::Touch { device_id: TouchDeviceId(3), id: TouchId(7), phase, pos, force: None };
+                    let mut down = vec![Event::PointerMoved(start), b(start, true)];
+                    if touch { down.insert(0, t(start, TouchPhase::Start)); }
+                    let intent = |pct| if index == 0 {
+                        QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Absolute(pct))
+                    } else { QuickSettingsSectionIntent::SetVolume(pct) };
+                    assert_eq!(h.frame_with_events(0.0, None, false, false, down).2, Some(intent(75)));
+                    if index == 0 { h.model.brightness_pct = Some(75); } else { h.model.volume_pct = Some(75); }
+                    let mut movement = vec![Event::PointerMoved(at)];
+                    let mut release = vec![b(at, false)];
+                    if touch {
+                        movement.insert(0, t(at, TouchPhase::Move));
+                        release.insert(0, t(at, TouchPhase::End));
+                        release.push(Event::PointerGone);
+                    }
+                    let expected = Some(intent(if high { 100 } else { min }));
+                    if combined {
+                        movement.extend(release);
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, movement).2, expected);
+                    } else {
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, movement).2, expected);
+                        assert_eq!(h.frame_with_events(0.0, None, false, false, release).2, None);
+                    }
+                    assert_eq!(h.frame(0.0, None, false, false).2, None, "no terminal replay");
+                }}}
+            }
+        }
+    }
+
+    #[test]
+    fn m43w_qam_changed_owner_readback_or_refusal_blocks_terminal_motion() {
+        use egui::{Event, Modifiers, PointerButton};
+        for gate in ["scope", "endpoint", "missing", "readback", "mute", "refusal", "pending", "mic"] {
+            let mut h = RevealHarness::new(true, 340.0, 570.0);
+            let key = match gate { "pending" => "brightness", "mic" => "microphone", _ => "volume" };
+            h.brightness_endpoint = Some(8);
+            h.volume_endpoint = Some(9);
+            h.microphone_endpoint = Some(11);
+            h.focus.current = Some(row_id(key));
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            let r = h.focus.focused().expect("actual focused rail").0;
+            let at = |f| egui::pos2(r.left()+r.width()*f, r.center().y);
+            let b = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.bind_level_request = Some((key, 18));
+            assert!(h.frame_with_events(0.0, None, false, false, vec![Event::PointerMoved(at(0.75)), b(at(0.75), true)]).2.is_some());
+            match gate {
+                "scope" => h.visit += 1,
+                "endpoint" => h.volume_endpoint = Some(10),
+                "missing" => h.model.volume_pct = None,
+                "readback" => h.model.volume_pct = Some(13),
+                "mute" => h.model.volume_muted = true,
+                "refusal" => h.rejected_level = Some((key, Some(18))),
+                "pending" => { h.model.can_set_brightness = false; h.model.brightness_pct = None;
+                    h.availability.brightness_pending = true; }
+                _ => {}
+            }
+            assert_eq!(h.frame_with_events(0.0, None, false, false, vec![Event::PointerMoved(at(0.16)), b(at(0.16), false)]).2, None, "{gate}");
+        }
     }
 
     #[test]
@@ -4848,6 +5170,8 @@ mod tests {
                 let Some(QuickSettingsSectionIntent::SetBrightness(admitted)) = changed else {
                     panic!("{scale} {input}: actual control must propose a brightness write, got {changed:?}");
                 };
+                assert_eq!(matches!(admitted, QuickLevelChange::Step(_)), input == "dpad");
+                let admitted = admitted.percent();
                 assert_ne!(admitted, 48);
                 h.model.brightness_pct = None;
                 h.model.can_set_brightness = false;
@@ -4937,7 +5261,7 @@ mod tests {
                         );
                         if writable {
                             let expected = if key == "brightness" {
-                                QuickSettingsSectionIntent::SetBrightness(45)
+                                QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(45))
                             } else {
                                 QuickSettingsSectionIntent::SetVolume(45)
                             };
@@ -5030,7 +5354,7 @@ mod tests {
             ("brightness", header + 6.0, false, false, false, None),
             ("system-wifi", wifi_top + 6.0, false, false, false, None),
             ("system-wifi", wifi_top + 6.0, true, true, false, None),
-            ("brightness", header + 6.0, false, true, false, Some(QuickSettingsSectionIntent::SetBrightness(45))),
+            ("brightness", header + 6.0, false, true, false, Some(QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(45)))),
             ("system-wifi", wifi_top + 6.0, false, true, false, Some(QuickSettingsSectionIntent::ToggleWifi(false))),
             // Paint may retain the visible fragment; it must not register,
             // consume input, change brightness or toggle a real setting.

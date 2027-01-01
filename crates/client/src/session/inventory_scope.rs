@@ -3,6 +3,63 @@
 use super::{Command, Event, Link, Sink, SteamId};
 use std::{future::Future, pin::Pin, sync::{Arc, Weak}};
 
+/// Identity of a currency-independent inventory read. The viewer/login is
+/// implicit in the owning transport's Reads, not in the inventory owner's ID.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum ReadKey {
+    Items(SteamId, super::AppId, u64),
+    Directory(SteamId),
+}
+
+type ReadTurns = std::sync::Mutex<std::collections::HashMap<ReadKey, Arc<()>>>;
+
+#[derive(Default)]
+pub(super) struct Reads(Arc<ReadTurns>);
+
+pub(super) struct ReadTurn {
+    turns: Arc<ReadTurns>,
+    key: ReadKey,
+    token: Arc<()>,
+}
+
+impl Reads {
+    pub(super) fn begin(&self, key: ReadKey, started: impl FnOnce()) -> Option<ReadTurn> {
+        let mut turns = self.0.lock().ok()?;
+        let token = Arc::new(());
+        turns.insert(key, token.clone());
+        // The sink synchronously enqueues. Serialize this marker with every
+        // completion so an old callback cannot appear after a newer begin.
+        started();
+        Some(ReadTurn { turns: self.0.clone(), key, token })
+    }
+
+    pub(super) fn retire(&self) {
+        // No I/O or await under this lock, just turn changes and enqueue.
+        if let Ok(mut turns) = self.0.lock() {
+            turns.clear();
+        }
+    }
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl ReadTurn {
+    pub(super) fn publish(self, complete: impl FnOnce()) -> bool {
+        let Ok(mut turns) = self.turns.lock() else { return false };
+        if !turns.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.token)) {
+            return false;
+        }
+        turns.remove(&self.key);
+        complete();
+        true
+    }
+}
+
+
 #[derive(Default)]
 pub(super) struct Scope {
     owner: SteamId,
@@ -87,6 +144,52 @@ impl Scope {
 mod tests {
     use super::*;
     use std::task::{Context, Waker};
+
+    #[test]
+    fn m44g_inventory_read_turns_keep_each_context_and_drop_superseded_results() {
+        use std::cell::RefCell;
+
+        let reads = Reads::default();
+        let a = ReadKey::Items(7, 51, 2);
+        let b = ReadKey::Items(7, 51, 8);
+        let c = ReadKey::Items(7, 52, 2);
+        let directory = ReadKey::Directory(7);
+        let visible = RefCell::new(Vec::new());
+        let old = reads.begin(a, || visible.borrow_mut().push("A loading")).unwrap();
+        let other_context = reads.begin(b, || visible.borrow_mut().push("B loading")).unwrap();
+        let other_game = reads.begin(c, || visible.borrow_mut().push("C loading")).unwrap();
+        let list = reads.begin(directory, || visible.borrow_mut().push("directory loading")).unwrap();
+        let current = reads.begin(a, || visible.borrow_mut().push("A refreshing")).unwrap();
+
+        assert!(other_context.publish(|| visible.borrow_mut().push("B empty")));
+        assert!(other_game.publish(|| visible.borrow_mut().push("C rows")));
+        assert!(!old.publish(|| visible.borrow_mut().push("stale A empty")));
+        assert!(current.publish(|| visible.borrow_mut().push("A rows")));
+        assert!(list.publish(|| visible.borrow_mut().push("directory empty")));
+        assert_eq!(
+            visible.into_inner(),
+            ["A loading", "B loading", "C loading", "directory loading", "A refreshing",
+             "B empty", "C rows", "A rows", "directory empty"],
+        );
+    }
+
+    #[test]
+    fn m44g_inventory_read_turns_retire_across_offline_and_same_viewer_reconnect() {
+        let key = ReadKey::Items(7, 51, 2);
+        let reads = Reads::default();
+        let offline = reads.begin(key, || {}).unwrap();
+        let directory = reads.begin(ReadKey::Directory(7), || {}).unwrap();
+        reads.retire();
+        let old_login = reads.begin(key, || {}).unwrap();
+        assert!(!offline.publish(|| panic!("retired transport delivered to a reused key")));
+        assert!(!directory.publish(|| panic!("retired directory delivered")));
+        drop(reads);
+        let new_reads = Reads::default();
+        let new_login = new_reads.begin(key, || {}).unwrap();
+        assert!(!old_login.publish(|| panic!("previous login delivered to the same viewer")));
+        assert!(new_login.publish(|| {}));
+    }
+
 
     #[test]
     fn m29i_family_settings_read_compares_without_consuming_ticket() {

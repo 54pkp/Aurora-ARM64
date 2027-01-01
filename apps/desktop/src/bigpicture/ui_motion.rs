@@ -61,6 +61,13 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     (1.0 - inv * inv * inv).clamp(0.0, 1.0)
 }
 
+/// Compare at the pose sampler's f32 precision so a frame at the nominal
+/// end of a motion cannot request an extra repaint.
+#[inline]
+pub(super) fn motion_before_terminal(now: f64, start: f64, duration: f32) -> bool {
+    ((now - start) as f32) < duration
+}
+
 /// Evaluate a CSS `cubic-bezier(x1, y1, x2, y2)` timing function at normalized
 /// time `t` in `[0.0, 1.0]` using safeguarded Newton-Raphson + bisection.
 fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
@@ -931,6 +938,28 @@ mod tests {
                 assert_eq!(spring.advance(dt, false), Some(latest));
                 assert!(!spring.is_animating(), "retarget must not restart the clock");
                 assert_eq!(spring.advance(dt, false), Some(latest));
+            }
+        }
+    }
+
+    #[test]
+    fn m45d_motion_terminal_gate_matches_f32_pose_sampling() {
+        for (seconds, duration) in [(0.300_f64, 0.30_f32), (0.240, 0.24)] {
+            let start = 128.0;
+            let end = start + seconds;
+            // Just below the f32 endpoint in absolute time, the f32 pose
+            // has already settled. Comparing in f64 would add a wake here.
+            let quarter_ulp = f64::from(duration - duration.next_down()) * 0.25;
+            let rounded_end = start + f64::from(duration) - quarter_ulp;
+            assert!(rounded_end - start < f64::from(duration));
+            assert_eq!((rounded_end - start) as f32, duration);
+
+            for hz in [60.0, 120.0] {
+                let dt = 1.0 / hz;
+                assert!(motion_before_terminal(end - dt * 0.125, start, duration));
+                assert!(!motion_before_terminal(rounded_end, start, duration));
+                assert!(!motion_before_terminal(end, start, duration));
+                assert!(!motion_before_terminal(end + dt, start, duration));
             }
         }
     }

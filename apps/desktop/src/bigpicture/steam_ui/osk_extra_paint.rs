@@ -70,18 +70,38 @@ pub(crate) fn layout_emoji_tint_popup(
     let rows = 6usize.div_ceil(columns);
     let w = columns as f32 * cell + (columns - 1) as f32 * gap + 2.0 * pad;
     let h = rows as f32 * cell + (rows - 1) as f32 * gap + 2.0 * pad;
-    let x = (anchor.center().x - w / 2.0).clamp(clip.left(), clip.right() - w);
+    // A fitting span and its translated far edge can round in opposite
+    // directions. Keep the origin interval ordered, then trim only the
+    // outer padding to the actual clip; never enlarge or crop a hit cell.
+    let last_x = (clip.right() - w).max(clip.left());
+    let last_y = (clip.bottom() - h).max(clip.top());
+    let x = (anchor.center().x - w / 2.0).clamp(clip.left(), last_x);
     let above = anchor.top() - h - gap;
     let below = anchor.bottom() + gap;
-    let y = if above >= clip.top() { above } else if below + h <= clip.bottom() { below }
-        else { above.clamp(clip.top(), clip.bottom() - h) };
-    let panel = Rect::from_min_size(pos2(x, y), vec2(w, h));
-    let pills = (0..6).map(|i| {
-        Rect::from_min_size(panel.min + vec2(pad + (i % columns) as f32 * (cell + gap),
-            pad + (i / columns) as f32 * (cell + gap)), vec2(cell, cell))
-    }).collect::<Vec<_>>();
-    (clip.contains_rect(panel) && pills.iter().all(|r|panel.contains_rect(*r)))
-        .then_some(EmojiTintPopupLayout { panel, pills, columns })
+    let y = if above >= clip.top() {
+        above
+    } else if below + h <= clip.bottom() {
+        below
+    } else {
+        above.clamp(clip.top(), last_y)
+    };
+    let panel = Rect::from_min_size(pos2(x, y), vec2(w, h)).intersect(clip);
+    let pills = (0..6)
+        .map(|i| {
+            let offset = vec2(
+                pad + (i % columns) as f32 * (cell + gap),
+                pad + (i / columns) as f32 * (cell + gap),
+            );
+            Rect::from_min_size(panel.min + offset, vec2(cell, cell))
+        })
+        .collect::<Vec<_>>();
+    (panel.is_positive()
+        && pills.iter().enumerate().all(|(i, pill)| {
+            pill.is_positive()
+                && panel.contains_rect(*pill)
+                && pills[i + 1..].iter().all(|other| !pill.intersects(*other))
+        }))
+    .then_some(EmojiTintPopupLayout { panel, pills, columns })
 }
 
 pub(crate) fn paint_emoji_tint_popup(
@@ -113,6 +133,38 @@ fn w52_emoji_tints_wrap_inside_actual_popup_clip_without_overlapping_targets() {
             assert!(layout_emoji_tint_popup(anchor.translate(vec2(width,0.0)),clip,s).is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_emoji_tint_exact_fractional_clip_keeps_all_wrapped_targets() {
+    let scale = 1.42;
+    // A three-column, two-row popup fits in f32 point space. At this origin,
+    // subtracting its width/height from the far edge rounds below the near edge.
+    for clip in [
+        Rect::from_min_max(pos2(20.01, 19.01), pos2(252.88997, 410.0)),
+        Rect::from_min_max(pos2(20.01, 20.01), pos2(300.0, 179.04997)),
+        Rect::from_min_max(pos2(20.01, 20.01), pos2(252.88997, 179.04997)),
+    ] {
+        for x in [clip.left(), clip.right() - 28.0] {
+            for y in [clip.top(), clip.bottom() - 28.0] {
+                let anchor = Rect::from_min_size(pos2(x, y), vec2(28.0, 28.0));
+                let layout = layout_emoji_tint_popup(anchor, clip, scale).expect("six complete choices fit");
+                assert_eq!(layout.columns, 3);
+                assert_eq!(layout.pills.len(), 6);
+                assert!(clip.contains_rect(layout.panel));
+                for (i, pill) in layout.pills.iter().enumerate() {
+                    assert!(layout.panel.contains_rect(*pill));
+                    assert!((pill.width() - 48.0 * scale).abs() < 0.001);
+                    assert!((pill.height() - 48.0 * scale).abs() < 0.001);
+                    assert!(layout.pills[i + 1..].iter().all(|other| !pill.intersects(*other)));
+                }
+            }
+        }
+    }
+    let tiny = Rect::from_min_max(pos2(20.01, 20.01), pos2(90.0, 90.0));
+    let anchor = Rect::from_min_size(tiny.min, vec2(28.0, 28.0));
+    assert!(layout_emoji_tint_popup(anchor, tiny, scale).is_none());
 }
 
 /// Shared SteamOS OSK keycap action alignment (`osk.default.layout.json` & `tb1d3.osk.*`).
@@ -1851,6 +1903,99 @@ mod tests {
             .push("text".into());
         ctx.set_fonts(defs);
         ctx
+    }
+
+    #[test]
+    fn w53_emoji_tint_real_paint_tracks_docked_cells_and_clears_between_opens() {
+        let ctx = text_only();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 540.0));
+        let cases = [(1.0, 420.0), (1.42, 232.87997), (1.5, 280.0)];
+        for (scale, width) in cases {
+            let clip = Rect::from_min_size(pos2(20.01, 21.37), vec2(width, 440.0));
+            for (top, left, selected) in [(true, true, 1), (false, false, 5)] {
+                let x = if left { clip.left() } else { clip.right() - 28.0 };
+                let y = if top { clip.top() } else { clip.bottom() - 28.0 };
+                let anchor = Rect::from_min_size(pos2(x, y), vec2(28.0, 28.0));
+                let layout = layout_emoji_tint_popup(anchor, clip, scale).unwrap();
+                if top {
+                    assert!(layout.panel.top() > anchor.bottom());
+                } else {
+                    assert!(layout.panel.bottom() < anchor.top());
+                }
+                assert!(clip.contains_rect(layout.panel));
+                let colors = |i| if i == selected {
+                    (Color32::WHITE, STEAM_OSK_DARK_INK)
+                } else {
+                    (STEAM_OSK_DARK_INK, Color32::WHITE)
+                };
+                for open in [true, false] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        if !open { return; }
+                        let p = ui.painter().with_clip_rect(clip);
+                        paint_emoji_tint_popup(&p, &layout, selected, scale);
+                        for (i, pill) in layout.pills.iter().enumerate().skip(1) {
+                            let name = format!("{}{i}", i18n::tr_for_language(
+                                i18n::Lang::SimplifiedChinese, "Wave",
+                            ));
+                            let compact = format!("W{i}");
+                            paint_label_with_compact(
+                                &p, pill.shrink2(vec2(3.0 * scale, 5.0 * scale)),
+                                "", Some(&name), Some(&compact), scale, colors(i).1,
+                                FontFamily::Proportional,
+                            );
+                        }
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        let faces = output.shapes.iter().filter_map(|clipped| {
+                            if let egui::Shape::Rect(face) = &clipped.shape {
+                                Some((clipped.clip_rect, face.rect, face.fill))
+                            } else {
+                                None
+                            }
+                        }).collect::<Vec<_>>();
+                        if !open {
+                            assert!(!faces.iter().any(|&(_, rect, _)| {
+                                rect == layout.panel || layout.pills.contains(&rect)
+                            }));
+                            return;
+                        }
+                        assert_eq!(faces.len(), 7);
+                        assert_eq!(faces[0], (clip, layout.panel, STEAM_OSK_SHELL_BG));
+                        let mesh = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                        for (i, pill) in layout.pills.iter().enumerate() {
+                            let (fill, ink) = colors(i);
+                            assert_eq!(faces[i + 1], (clip, *pill, fill));
+                            assert!(mesh.iter().any(|p| {
+                                p.clip_rect == clip
+                                    && matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                                        if m.vertices.iter().any(|v| v.color == fill && pill.contains(v.pos)))
+                            }), "choice {i} has no tessellated face at {scale}");
+                            if i == 0 { continue; }
+                            let label = format!("W{i}");
+                            let inner = pill.shrink2(vec2(3.0 * scale, 5.0 * scale));
+                            assert!(output.shapes.iter().any(|clipped| {
+                                matches!(&clipped.shape, egui::Shape::Text(t)
+                                    if clipped.clip_rect == inner && t.galley.text() == label
+                                        && t.fallback_color == ink
+                                        && inner.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))
+                            }), "choice {i} lost its distinct, contrasting ink at {scale}");
+                            assert!(mesh.iter().any(|p| {
+                                p.clip_rect == inner
+                                    && matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                                        if frame.image(m.texture_id).is_some()
+                                            && m.vertices.iter().any(|v| v.color == ink && inner.contains(v.pos)))
+                            }), "choice {i} has no real glyph mesh at {scale}");
+                        }
+                    });
+                }
+            }
+        }
     }
 
     #[test]

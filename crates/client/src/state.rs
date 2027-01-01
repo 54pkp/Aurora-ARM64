@@ -5,7 +5,7 @@ use model::{
     AppId, ChatGroup, ChatMessage, ChatRoomId, GroupBanInfo, GroupChatId, GroupInviteInfo, GroupInviteLink, GroupMessage, OwnedApp, Persona,
     PersonaState, ProfileInfo, Relationship, SteamId, steam_id_to_account,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -325,6 +325,7 @@ pub struct State {
     avatar_motion_profiles: crate::read_cache::ReadCache<SteamId, (Option<String>, Option<String>), 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
+    inventory_reads: HashSet<(SteamId, AppId, u64)>,
     /// Market prices by (app, market hash name).
     pub market_prices: crate::read_cache::ReadCache<(AppId, String), Result<model::MarketPrice, String>, 128>,
     pub my_listings: Option<Result<model::MyListings, String>>,
@@ -442,6 +443,7 @@ pub struct State {
     pub fee_rules: model::fees::Rules,
     /// Games with inventories, by account.
     pub inventory_apps: HashMap<SteamId, Result<Vec<model::InventoryApp>, String>>,
+    inventory_app_reads: HashSet<SteamId>,
     /// Games on profiles (yours and friends'), or why they're hidden.
     pub player_games: crate::read_cache::ReadCache<SteamId, Result<Vec<model::PlayerGame>, String>, 32>,
     /// Your achievements per game: (unlocked, total).
@@ -586,6 +588,8 @@ pub struct State {
     /// Play time recorded while not connected: game -> (seconds in all,
     /// seconds not on Steam yet).
     pub offline_playtime: HashMap<AppId, (u64, u64)>,
+    /// Starts proven by the current owner's persisted play ledger (display only).
+    pub offline_last_played: std::collections::BTreeMap<AppId, u64>,
     /// Games whose Steam Cloud upload waits for a connection.
     pub cloud_pending: std::collections::HashSet<AppId>,
     /// For display only. Ownership of the record does not verify current files.
@@ -603,6 +607,11 @@ pub struct State {
     pub moving: HashMap<AppId, TransferProgress>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[doc(hidden)] pub move_snapshots: HashMap<AppId, crate::odin_storage::MoveSnapshot>,
+    /// Hold the serial after retirement: an older admission of either kind cannot reclaim this app.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[doc(hidden)] pub archive_jobs: HashMap<AppId, (u64, Option<std::sync::Arc<crate::ArchiveTicket>>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[doc(hidden)] pub archive_restore_serial: u64,
     /// Games currently being backed up.
     pub backing_up: HashMap<AppId, TransferProgress>,
     /// Backup currently being restored into a library folder.
@@ -662,6 +671,48 @@ fn now() -> u64 {
 }
 
 impl State {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn archive_ticket(&self, app: AppId, restoring: bool) -> Option<&crate::ArchiveTicket> {
+        self.archive_jobs.get(&app)?.1.as_deref().filter(|t| t.source.is_none() == restoring)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn apply_archive_readback(&mut self, ticket: &std::sync::Arc<crate::ArchiveTicket>, update: crate::ArchiveUpdate) {
+        use crate::ArchiveUpdate::*;
+        let app = ticket.app;
+        let restore = ticket.source.is_none();
+        let (done_bytes, total_bytes) = match update {
+            Accepted(total) => {
+                if ticket.serial <= self.archive_jobs.get(&app).map_or(0, |s| s.0)
+                    || (restore && ticket.serial <= self.archive_restore_serial) { return; }
+                if restore {
+                    self.archive_restore_serial = ticket.serial;
+                    if let Some(prior) = &self.restoring && prior.app_id != app
+                        && let Some((_, active)) = self.archive_jobs.get_mut(&prior.app_id)
+                        && active.as_ref().is_some_and(|t| t.source.is_none()) { *active = None; }
+                    self.backing_up.remove(&app);
+                } else if self.restoring.as_ref().is_some_and(|r| r.app_id == app) { self.restoring = None; }
+                self.archive_jobs.insert(app, (ticket.serial, Some(ticket.clone())));
+                (0, total)
+            }
+            update => {
+                let Some((_, Some(active))) = self.archive_jobs.get(&app) else { return; };
+                if !std::sync::Arc::ptr_eq(active, ticket) { return; }
+                match update {
+                    Bytes(done, total) => (done, total),
+                    Finished => {
+                        self.archive_jobs.insert(app, (ticket.serial, None));
+                        if restore { self.restoring = None; } else { self.backing_up.remove(&app); }
+                        return;
+                    }
+                    Accepted(_) => unreachable!(),
+                }
+            }
+        };
+        if restore { self.restoring = Some(RestoreProgress { app_id: app, name: ticket.name.clone(), done_bytes, total_bytes }); }
+        else { self.backing_up.insert(app, TransferProgress { done_bytes, total_bytes }); }
+    }
+
     fn retain_room_pages(&mut self, keep: impl Fn(&(GroupChatId, ChatRoomId)) -> bool) {
         self.group_messages.retain(|key, _| keep(key));
         self.group_more_history.retain(|key, _| keep(key));
@@ -1825,6 +1876,8 @@ impl State {
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
+                self.inventory_reads.clear();
+                self.inventory_app_reads.clear();
                 self.retire_quotes();
                 self.my_reviews.clear();
                 self.wishlist_status = Default::default();
@@ -1844,6 +1897,7 @@ impl State {
                     self.notifications = None;
                     self.reset_account_catalog();
                     self.offline_playtime.clear();
+                    self.offline_last_played.clear();
                     self.cloud.clear();
                     self.cloud_syncing.clear();
                     self.cloud_pending.clear();
@@ -1889,8 +1943,15 @@ impl State {
                 }
                 self.profiles.insert(p.steam_id, p.clone());
             }
+            Event::InventoryReadStarted { steam_id, app_id, context_id } => {
+                if self.phase == Phase::LoggedIn && self.online() {
+                    self.inventory_reads.insert((*steam_id, *app_id, *context_id));
+                }
+            }
             Event::Inventory(inv) => {
-                self.inventories.insert((inv.steam_id, inv.app_id, inv.context_id), inv.clone());
+                let key = (inv.steam_id, inv.app_id, inv.context_id);
+                self.inventory_reads.remove(&key);
+                self.inventories.insert(key, inv.clone());
             }
             Event::MarketPrice { app_id, hash_name, full, result } => {
                 let Some(currency) = self.market_currency() else { return };
@@ -2355,7 +2416,13 @@ impl State {
             // A listing can be awaiting confirmation or already reflected in
             // a newer inventory read. The UI requests a fresh snapshot once.
             Event::ItemListed { .. } | Event::ListingCancelled { .. } | Event::BuyOrderCancelled { .. } => {}
+            Event::InventoryAppsReadStarted { steam_id } => {
+                if self.phase == Phase::LoggedIn && self.online() {
+                    self.inventory_app_reads.insert(*steam_id);
+                }
+            }
             Event::InventoryApps { steam_id, result } => {
+                self.inventory_app_reads.remove(steam_id);
                 self.inventory_apps.insert(*steam_id, result.clone());
             }
             Event::PlayerGames { steam_id, result } => {
@@ -3205,13 +3272,21 @@ impl State {
             Event::MoveProgressScoped(snapshot) => self.apply_move_snapshot(snapshot, false, false),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::MoveTerminal { snapshot, .. } => self.apply_move_snapshot(snapshot, false, true),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::ArchiveReadback(t, u) => self.apply_archive_readback(t, *u),
             Event::BackupProgress { app_id, done_bytes, total_bytes } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.archive_ticket(*app_id, false).is_some() || self.archive_ticket(*app_id, true).is_some() { return; }
                 self.backing_up.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes });
             }
             Event::BackupFinished { app_id, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.archive_ticket(*app_id, false).is_some() { return; }
                 self.backing_up.remove(app_id);
             }
             Event::RestoreProgress { app_id, name, done_bytes, total_bytes } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.restoring.as_ref().is_some_and(|r| self.archive_ticket(r.app_id, true).is_some()) || self.archive_ticket(*app_id, false).is_some() { return; }
                 self.restoring = Some(RestoreProgress {
                     app_id: *app_id,
                     name: name.clone(),
@@ -3220,6 +3295,8 @@ impl State {
                 });
             }
             Event::RestoreFinished { .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.restoring.as_ref().is_some_and(|r| self.archive_ticket(r.app_id, true).is_some()) { return; }
                 self.restoring = None;
             }
             Event::DownloadFinished { app_id, result } => match result {
@@ -3467,13 +3544,24 @@ impl State {
                     self.retire_voice();
                     self.notification_access = None;
                     self.inventory_access = None;
+                    self.inventory_reads.clear();
+                    self.inventory_app_reads.clear();
                     self.retire_quotes();
                     self.my_reviews.clear();
                     self.wishlist_status = Default::default();
                     self.retire_cart();
                 }
             }
-            Event::OfflinePlaytime(list) => self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect(),
+            Event::OfflinePlaytime(list) => {
+                self.offline_playtime = list.iter().map(|&(a, total, pending)| (a, (total, pending))).collect();
+                self.offline_last_played.clear(); // Duration-only legacy snapshot.
+            }
+            Event::OfflinePlayHistory { owner, rows } => {
+                if self.phase == Phase::LoggedIn && *owner != 0 && *owner == self.steam_id && self.account != "demo" {
+                    self.offline_playtime = rows.iter().map(|&(a, total, pending, _)| (a, (total, pending))).collect();
+                    self.offline_last_played = rows.iter().filter_map(|&(a, _, _, last)| Some((a, last?))).collect();
+                }
+            }
             Event::CloudPending(list) => {
                 self.cloud_pending_owned.clear();
                 self.cloud_pending = list.iter().copied().collect();
@@ -4166,6 +4254,16 @@ impl State {
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
+    }
+
+    /// True while the admitted read has not returned; an older cache entry
+    /// (including an empty one) is not the outcome of this request.
+    pub fn inventory_refreshing(&self, steam_id: SteamId, app_id: AppId, context_id: u64) -> bool {
+        self.inventory_reads.contains(&(steam_id, app_id, context_id))
+    }
+
+    pub fn inventory_apps_refreshing(&self, steam_id: SteamId) -> bool {
+        self.inventory_app_reads.contains(&steam_id)
     }
 
     fn preparing_launch(&self, app_id: AppId) -> bool {

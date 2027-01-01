@@ -574,4 +574,69 @@ mod tests {
             stages.sample([raw(0.95); 2], changed, 0.10, false).outputs,
             [output(true, true); 2]
         );
-    }}
+    }
+
+    #[test]
+    fn m46d_exclusive_trigger_retires_command_bank_on_layer_switch_and_poll_gap() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSource as S, NativeSourceGate,
+            NativeTarget as T,
+        };
+        let a = serde_json::json!({"device":"synthetic","set":"default","layer":"base"});
+        let b = serde_json::json!({"device":"synthetic","set":"default","layer":"shift"});
+        let entries = std::collections::BTreeMap::new();
+        let program = |id, target, activator| NativeCommandProgram {
+            commands: vec![NativeCommand { id, target, activator, subcommands: vec![] }],
+        };
+        let a_bank = NativeCommandBank::from([
+            (S::LtSoft, program(1, T::A, NativeActivator::LongPress { hold_ms: 150 })),
+            (S::LtFull, program(2, T::B, NativeActivator::Press)),
+        ]);
+        let b_bank = NativeCommandBank::from([
+            (S::LtSoft, program(3, T::X, NativeActivator::Press)),
+            (S::LtFull, program(4, T::Y, NativeActivator::Press)),
+        ]);
+        let route_a = Some(((1, 2, 3, 4), Some(7), Some((&a, None)), &entries, &a_bank));
+        let route_b = Some(((1, 2, 3, 4), Some(7), Some((&b, None)), &entries, &b_bank));
+        let cfg = [config(Mode::HipFireExclusive); 2];
+        let start = ActionDeviceInstant::now();
+        let mut gate = NativeSourceGate::default();
+        let mut at = |route, travel, present: bool, ms| {
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let (down, blocked) = gate.sample_native_sources(
+                route, 0, [raw(travel), 0], cfg, 0.10, [Default::default(); 2],
+                [None; 2], [present, true], now,
+            );
+            let mut state = crate::vpad::VirtualPadState::default();
+            gate.project_programs(route, down, blocked, now).apply(&mut state);
+            assert_eq!((state.lt, state.rt), (0, 0), "digital frames cannot write analog");
+            (state.buttons, blocked & (S::LtSoft.bit() | S::LtFull.bit()) != 0)
+        };
+
+        assert_eq!(at(route_a, 0.00, true, 0), (0, true));
+        assert_eq!(at(route_a, 0.40, true, 10), (0, false));
+        assert_eq!(at(route_a, 0.40, true, 160), (T::A.mask(), false));
+        // No intermediate report: the layer changes as travel jumps to full.
+        assert_eq!(at(route_b, 0.96, true, 170), (0, true));
+        assert_eq!(at(route_b, 0.40, true, 180), (0, true));
+        assert_eq!(at(route_b, 0.00, false, 190), (0, true)); // missing != released
+        assert_eq!(at(route_b, 0.96, true, 200), (0, true));
+        assert_eq!(at(route_b, 0.00, true, 210), (0, true));
+        assert_eq!(at(route_b, 0.96, true, 220), (T::Y.mask(), false));
+        assert_eq!(at(route_b, 0.40, true, 230), (0, false)); // no soft on reversed travel
+        assert_eq!(at(route_b, 0.96, true, 240), (T::Y.mask(), false));
+        // A stale poll must not reuse the full stage, even without a route change.
+        assert_eq!(at(route_b, 0.96, true, 491), (0, true));
+        assert_eq!(at(route_b, 0.00, true, 500), (0, true));
+        assert_eq!(at(route_b, 0.40, true, 510), (T::X.mask(), false));
+        assert_eq!(at(route_b, 0.96, true, 520), (T::X.mask(), false)); // exclusive
+        assert_eq!(at(route_a, 0.96, true, 530), (0, true));
+        assert_eq!(at(route_a, 0.00, true, 540), (0, true));
+        assert_eq!(at(route_a, 0.96, true, 550), (T::B.mask(), false));
+        assert_eq!(at(route_a, 0.00, true, 560), (0, false));
+        assert_eq!(at(route_a, 0.40, true, 570), (0, false));
+        assert_eq!(at(route_a, 0.40, true, 720), (T::A.mask(), false)); // fresh clock
+    }
+
+}

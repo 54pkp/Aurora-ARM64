@@ -158,4 +158,93 @@ mod tests {
         );
         assert_eq!(age_remaining(t + MAX_AGE, t, MAX_AGE), None);
     }
+
+    #[test]
+    fn m45e_wall_rollback_across_civil_midnight_within_one_utc_minute() {
+        let t = Instant::now();
+        // A sub-minute offset puts civil midnight before the UTC boundary.
+        // A rollback across it must invalidate the cache even when utc_minute agrees.
+        let midnight = 86_400 - 30;
+        let after = Reading::from_offset(midnight + 4, 30).unwrap();
+        let before = Reading::from_offset(midnight - 1, 30).unwrap();
+        let key = |r: &Reading| Some((r.utc_minute, r.window));
+        assert_eq!(after.utc_minute, before.utc_minute);
+        assert_eq!(
+            (after.label.as_str(), before.label.as_str()),
+            ("00:00", "23:59")
+        );
+        assert_eq!(after.window.0, midnight);
+        assert_eq!(before.window.1, midnight);
+
+        let returned = t + Duration::from_secs(1);
+        assert!(!should_read(midnight, key(&after), Some(t), returned));
+        assert!(!sample_is_current(
+            midnight - 1,
+            after.utc_minute,
+            after.window
+        ));
+        assert!(should_read(midnight - 1, key(&after), Some(t), returned));
+        assert!(sample_is_current(
+            midnight - 1,
+            before.utc_minute,
+            before.window
+        ));
+        assert!(!should_read(
+            midnight - 1,
+            key(&before),
+            Some(returned),
+            returned
+        ));
+        // The next forward tick falls outside the replacement sample at the
+        // exact half-open end and must request a fresh timezone conversion.
+        assert!(should_read(
+            midnight,
+            key(&before),
+            Some(returned),
+            returned + Duration::from_secs(1),
+        ));
+    }
+
+    #[test]
+    fn m45e_same_window_offset_replacement_and_failed_read_keep_bounded_cadence() {
+        let t = Instant::now();
+        let utc = 3_620;
+        let old = Reading::from_offset(utc, 20_700).unwrap();
+        let key = |r: &Reading| Some((r.utc_minute, r.window));
+        // Another timezone with a minute-aligned offset has the exact same
+        // UTC key and civil boundaries. Only the bounded reread can find it.
+        let new = Reading::from_offset(utc + 5, -12_600).unwrap();
+        assert_eq!(key(&old), key(&new));
+        assert_eq!((old.label.as_str(), new.label.as_str()), ("06:45", "21:30"));
+        for ms in 0..5_000 {
+            let now = t + Duration::from_millis(ms);
+            assert!(!should_read(utc + ms / 1_000, key(&old), Some(t), now));
+        }
+        let reread = t + Duration::from_secs(5);
+        assert!(should_read(utc + 5, key(&old), Some(t), reread));
+        assert_eq!(
+            age_remaining(reread, t, MAX_AGE),
+            Some(Duration::from_secs(3))
+        );
+        let expiry = t + Duration::from_secs(8);
+        assert_eq!(
+            age_remaining(expiry - Duration::from_nanos(1), t, MAX_AGE),
+            Some(Duration::from_nanos(1))
+        );
+        assert_eq!(age_remaining(expiry, t, MAX_AGE), None);
+        assert_eq!(age_remaining(t, reread, MAX_AGE), None);
+
+        for ms in 0..5_000 {
+            let now = reread + Duration::from_millis(ms);
+            let wall = utc + 5 + ms / 1_000;
+            assert!(!should_read(wall, key(&new), Some(reread), now));
+            assert!(!should_read(wall, None, Some(reread), now));
+        }
+        assert!(should_read(
+            utc + 10,
+            None,
+            Some(reread),
+            reread + Duration::from_secs(5)
+        ));
+    }
 }

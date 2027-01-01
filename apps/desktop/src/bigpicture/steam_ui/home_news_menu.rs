@@ -178,7 +178,11 @@ struct Projection {
     visit: u64,
     prefs: Preference,
     hidden_in_feed: bool,
+    retry_at: Option<f64>,
+    read_frame: u64,
 }
+const HIDDEN_RETRY_SECONDS: f64 = 2.0;
+
 fn projection_id(ctx: &egui::Context) -> Id { state_id(ctx).with("projection") }
 fn sync_projection(ctx: &egui::Context, current: Option<&Scope>, root: PathBuf, model: &HomeModel,
     read: impl FnOnce(&Path, SteamId) -> io::Result<Hidden>) -> Option<Preference> {
@@ -188,14 +192,26 @@ fn sync_projection(ctx: &egui::Context, current: Option<&Scope>, root: PathBuf, 
         return None;
     };
     let session = (scope.owner, scope.login, scope.launch);
+    let now = ctx.input(|i| i.time);
     let old = ctx.data(|d| d.get_temp::<Projection>(id));
-    let prefs = match old.filter(|p| p.session == session && p.visit == scope.visit && p.prefs.root == root) {
-        Some(p) => p.prefs,
-        None => Preference { value: read(&root, scope.owner).ok().map(Arc::new), root },
-    };
-    let hidden_in_feed = prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|c|
+    let mut projected = old.filter(|p| p.session == session && p.visit == scope.visit && p.prefs.root == root)
+        .unwrap_or_else(|| Projection { session, visit: scope.visit,
+            prefs: Preference { root, value: None }, hidden_in_feed: false, retry_at: Some(now), read_frame: 0 });
+    if projected.retry_at.is_some_and(|due| now >= due) {
+        // A failed read is unknown, not empty. Read outside the Context lock;
+        // known snapshots (including a missing preference file) stay cached.
+        projected.prefs.value = read(&projected.prefs.root, scope.owner).ok()
+            .filter(|value| value.valid(scope.owner)).map(Arc::new);
+        projected.retry_at = projected.prefs.value.is_none().then_some(now + HIDDEN_RETRY_SECONDS);
+        projected.read_frame = ctx.cumulative_frame_nr();
+    }
+    if let Some(due) = projected.retry_at {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - now).max(0.0)));
+    }
+    projected.hidden_in_feed = projected.prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|c|
         v.entries.contains(&NewsKey(c.app_id, c.gid.clone()))));
-    ctx.data_mut(|d| d.insert_temp(id, Projection { session, visit: scope.visit, prefs: prefs.clone(), hidden_in_feed }));
+    let prefs = projected.prefs.clone();
+    ctx.data_mut(|d| d.insert_temp(id, projected));
     Some(prefs)
 }
 
@@ -506,16 +522,25 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     let target = news_card_id(Some(live), &model.news[i]);
     let stride = rail.card_w + rail.gap;
     if !stride.is_finite() || stride <= 0.0 { return false; }
-    let Some(dx) = article_return_gap(r.gap_columns * stride, rail.card_w, rail.width) else { return false; };
-    let body = clip.intersect(home.view);
-    if !home.scale.is_finite() || home.scale <= 0.0 || !body.is_finite() || !body.is_positive() {
+    let body = clip.intersect(home.view).intersect(ui.clip_rect());
+    let rail_clip = body.intersect(Rect::from_min_max(
+        pos2(rail.left, body.top()), pos2(rail.left + rail.width, body.bottom()),
+    ));
+    if !home.scale.is_finite() || home.scale <= 0.0 || !rail_clip.is_finite() || !rail_clip.is_positive() {
         // Zoom or layout can temporarily clip the returning rail entirely.
         // Wait for real geometry without spending the same-visit receipt.
         ctx.data_mut(|d| d.insert_temp(key, r));
         return false;
     }
+    // Keep the saved rail-relative offset whenever it still intersects the
+    // actual clip. A partially clipped rail can otherwise defer forever even
+    // though the verified card can be reached within its visible portion.
+    let inset = rail_clip.left() - rail.left;
+    let Some(dx) = article_return_gap(r.gap_columns * stride - inset, rail.card_w, rail_clip.width()) else {
+        return false;
+    };
     let Some(dy) = article_return_gap(r.gap_y * home.scale, rail.img_h + rail.meta_h, body.height()) else { return false; };
-    let x = i as f32 * stride - dx;
+    let x = i as f32 * stride - (inset + dx);
     let page_pos = bp.scroller("page").pos;
     let y = page_pos + row_top - body.top() - dy;
     if !x.is_finite() || !y.is_finite() { return false; }
@@ -526,8 +551,7 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
         pos2(rail.left + i as f32 * stride - restored_x, row_top + page_pos - y.max(0.0)),
         egui::vec2(rail.card_w, rail.img_h + rail.meta_h),
     );
-    let rail_clip = Rect::from_min_max(pos2(rail.left, body.top()), pos2(rail.left + rail.width, body.bottom()));
-    if !restored_rect.is_finite() || !restored_rect.intersect(body).intersect(rail_clip).is_positive() {
+    if !restored_rect.is_finite() || !restored_rect.intersect(rail_clip).is_positive() {
         ctx.data_mut(|d| d.insert_temp(key, r));
         return false;
     }
@@ -575,6 +599,89 @@ mod article_return_tests {
         assert_eq!(article_return_index(&[Some(9), Some(9)], &[Some(9)], 1), None);
         assert_eq!(article_return_index(&old, &[], 2), None);
         assert_eq!(article_return_index(&old, &[Some(7)], 5), None);
+    }
+
+
+    #[test]
+    fn w53_m46a_news_back_reveals_exact_survivor_inside_partially_clipped_rail() {
+        use super::*;
+        let view = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 650.0));
+        let rail = NewsRail::calibrated(40.0, 520.0, 1.0);
+        let stride = rail.card_w + rail.gap;
+        for (saved_x, left_clip, right_clip, ui_only) in [
+            (180.0, 0.0, 140.0, false),
+            (20.0, 390.0, 520.0, false),
+            (180.0, 0.0, 140.0, true),
+            (80.0, 0.0, 520.0, false),
+        ] {
+            let ctx = egui::Context::default();
+            let card = |post_index, gid: &str| HomeNewsCard {
+                app_id: 7, post_index, gid: gid.into(), title: "Duplicate title".into(),
+                summary: String::new(), source_label: String::new(), date_label: String::new(),
+                image_urls: vec![],
+            };
+            let mut model = HomeModel {
+                installed_ready: true, carousel: vec![], active_tab: HomeTab::WhatsNew,
+                show_whats_new: true, news_loading: false,
+                news: vec![card(0, "old-neighbor"), card(1, "opened"), card(2, "old-tail")],
+                updates: vec![], popular: vec![], specials: HomeSpecials::Inactive,
+                online_friends_count: 0, friends: vec![], friend_owner: None, friend_favorites: vec![],
+                friend_activity: HomeFriendActivity::Inactive, recommended: vec![],
+                store_scope: None, store_unconfirmed: false,
+            };
+            let observe = |news: &[HomeNewsCard], missing: bool| HomeNewsLive {
+                scope_valid: true, online: true, pending: false, failed: false, exhausted: false,
+                owner: 42, login_epoch: 9, country: "us".into(), language: "english",
+                articles: news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
+                missing_return_origin: missing.then(|| (7, "opened".into())),
+            };
+            let old = observe(&model.news, false);
+            let mut bp = BigPicture::default();
+            bp.tab = Tab::Home;
+            bp.page_focus_epoch = 20;
+            bp.focus.current = Some(news_card_id(Some(&old), &model.news[1]));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, ..Default::default()
+            }, |ui| {
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((42, 7)), 1.0, false, false);
+                let rect = Rect::from_min_size(pos2(rail.left + saved_x, 160.0),
+                    egui::vec2(rail.card_w, rail.img_h + rail.meta_h));
+                remember_article(ui, &old, &model, 1, rect, view, rail.left, stride);
+                seal_article(ui.ctx(), 21, 7, 1, "opened");
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+
+            bp.page_focus_epoch = 22;
+            bp.home_news_back = Some((21, 22));
+            bp.focus.current = Some(HomeTab::WhatsNew.id());
+            model.news = vec![card(1, "old-slot-replacement"), card(4, "old-neighbor"),
+                card(0, "latest"), card(8, "new-tail")];
+            let live = observe(&model.news, true);
+            let exact = news_card_id(Some(&live), &model.news[1]);
+            let clip = Rect::from_min_max(pos2(rail.left + left_clip, 30.0),
+                pos2(rail.left + right_clip, view.bottom()));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, ..Default::default()
+            }, |ui| {
+                let supplied = if ui_only { ui.set_clip_rect(clip); view } else { clip };
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((42, 7)), 1.0, false, false);
+                let stale_hit = HomeRailInput::pointer_id(ui, "steam-home-news");
+                ui.ctx().data_mut(|d| d.insert_temp(stale_hit, (Id::unique("old-card"), 1_u64)));
+                assert!(restore_article(&mut bp, ui, Some(&live), &model, rail, 230.0, supplied),
+                    "valid visible rail must restore exact surviving GID (saved_x={saved_x}, clip={clip:?}, ui_only={ui_only})");
+                assert_eq!(bp.focus.current, Some(exact));
+                let scroll = bp.scroller("steam-home-news");
+                assert_eq!(scroll.pos, scroll.target);
+                let x = rail.left + stride - scroll.pos;
+                assert!(x < clip.right() && x + rail.card_w > clip.left());
+                if right_clip == rail.width && left_clip == 0.0 {
+                    assert_eq!(x, rail.left + saved_x, "unclipped offset must not change");
+                }
+                assert!(ui.ctx().data(|d| d.get_temp::<(Id, u64)>(stale_hit).is_none()));
+                assert!(!restore_article(&mut bp, ui, Some(&live), &model, rail, 230.0, supplied));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
     }
 
     #[test]
@@ -818,11 +925,17 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
 
 fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
     current: Option<Scope>, start: bool, switching_tab: bool, root: PathBuf) {
-    let ctx = ui.ctx();
-    let prefs = sync_projection(ctx, current.as_ref(), root, model, |root, owner| {
+    begin_scoped_with_reader(bp, ui, model, live, current, start, switching_tab, root, |root, owner| {
         if cfg!(test) && root.as_os_str().is_empty() { Ok(Hidden::empty(owner)) }
         else { read_hidden(root, owner) }
     });
+}
+
+fn begin_scoped_with_reader(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
+    current: Option<Scope>, start: bool, switching_tab: bool, root: PathBuf,
+    read: impl FnOnce(&Path, SteamId) -> io::Result<Hidden>) {
+    let ctx = ui.ctx();
+    let prefs = sync_projection(ctx, current.as_ref(), root, model, read);
     let current = current.filter(|s| menu_allowed(bp) && model.show_whats_new && model.active_tab == HomeTab::WhatsNew
         && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
     if !menu_input_pass(ctx) {
@@ -996,7 +1109,7 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     let id = restore_id(p.session);
     let state = ctx.data(|d| d.get_temp::<State>(menu_state_id));
     let active = ui.is_enabled() && menu_allowed(bp) && home_art_interaction_allowed(bp, ui)
-        && state.is_some_and(|s| !s.retired && s.menu.is_none()
+        && state.as_ref().is_some_and(|s| !s.retired && s.menu.is_none()
             && (s.scope.owner, s.scope.login, s.scope.launch) == p.session
             && s.scope.visit == p.visit && s.prefs.root == p.prefs.root);
     let rect = Rect::from_min_size(pos2(left, top + 8.0*scale), vec2(width, (44.0*scale).max(32.0)));
@@ -1013,10 +1126,17 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     }
     if active && complete && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        // Restore needs a fresh contact against the current snapshot and Home
+        // visit, not just a click on the same geometry when a read recovers.
+        let presentation = id.with((p.visit, &p.prefs.root, p.read_frame));
+        let accepted = hit.as_ref().is_some_and(|h| {
+            super::super::detail::thread_action_card::home_reader_control(ui, presentation, 0,
+                id, rect, clip, h, bp.focus.last_dir.is_none(), controller && state.is_some_and(|s| s.fresh))
+        });
         ctx.data_mut(|d| {
             if let Some(mut s) = take_home_temp::<State>(d, menu_state_id) {
                 s.restore = Some((rect, s.frame));
-                if hit.as_ref().is_some_and(|h| h.activated) && s.previous_restore == Some(rect) && (!controller || s.fresh) {
+                if accepted && s.previous_restore == Some(rect) {
                     s.pending = Some(PendingEdit { scope: s.scope.clone(), edit: Edit::RestoreAll, expected: value, order: None });
                     s.retired = true;
                 }
@@ -1370,6 +1490,7 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
     let Some(mut state) = ctx.data_mut(|d| take_home_temp::<State>(d, id)) else { return; };
     if let Some(pending) = state.pending.take() {
         if scope(bp, f.app).as_ref() == Some(&pending.scope) && pending.scope == state.scope
+            && state.prefs.value.as_ref().is_some_and(|value| Arc::ptr_eq(value, &pending.expected))
             && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard()
             && !cfg!(test) {
             // Never route a local preference to a different config root.
@@ -1398,12 +1519,16 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
             // A successful write or a failed compare/readback replaces the
             // presentation snapshot too; never apply it to another session.
             let projected = projection_id(ctx);
+            let read_frame = ctx.cumulative_frame_nr();
+            let now = ctx.input(|i| i.time);
             ctx.data_mut(|d| {
                 if let Some(mut p) = d.get_temp::<Projection>(projected)
                     && p.session == (state.scope.owner, state.scope.login, state.scope.launch)
                     && p.visit == state.scope.visit && p.prefs.root == state.prefs.root
                 {
                     p.prefs = state.prefs.clone();
+                    p.retry_at = p.prefs.value.is_none().then_some(now + HIDDEN_RETRY_SECONDS);
+                    p.read_frame = read_frame;
                     d.insert_temp(projected, p);
                 }
             });
@@ -1490,6 +1615,76 @@ mod tests {
             let menu_enabled = !matches!(step, 1..=6 | 14);
             assert_eq!(sample, Some((model.news.len() - usize::from(hidden), !hidden, hidden, menu_enabled, false)),
                 "Home step {step}: hidden rows and menu authorization have independent lifetimes");
+        }
+    }
+
+    #[test]
+    fn w53_hidden_news_permission_retry_requires_current_snapshot_and_fresh_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let mut model = super::super::tests::sample_home_model(HomeTab::WhatsNew);
+        model.news[0].gid = "retry-fixture-a".into();
+        let a = model.news[0].clone();
+        let key = NewsKey(a.app_id, a.gid.clone());
+        let scope = Scope { owner: 42, login: 3, launch: 7, visit: 11, country: "us".into(), language: "english" };
+        let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: scope.owner, login_epoch: scope.login, country: scope.country.clone(),
+            language: scope.language, articles: vec![(a.app_id, a.post_index, a.gid.clone())], missing_return_origin: None };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        bp.steam_home_tab = HomeTab::WhatsNew;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let point = pos2(100.0, 48.0);
+        let mut reads = 0;
+        persist_edit(root.path(), &Hidden::empty(scope.owner), &Edit::Hide(key.clone())).unwrap();
+        for (step, time) in [0.0, 0.05, 0.1, 2.05, 4.1, 4.2, 4.3, 4.4, 4.5, 6.7, 8.8, 10.9, 13.0, 15.1].into_iter().enumerate() {
+            let mut current = scope.clone();
+            if step == 8 { current.login += 1; }
+            if step == 9 { current.launch += 1; }
+            if step == 10 { current.visit += 1; }
+            if step == 11 { current.owner += 1; }
+            let dir = if step >= 12 || step == 7 { empty.path() } else { root.path() };
+            live.login_epoch = current.login;
+            live.owner = current.owner;
+            let events = if matches!(step, 1 | 4) {
+                vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed: step == 1,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            } else { vec![] };
+            let press = matches!(step, 5 | 6 | 8..=12);
+            let mut observed = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, time: Some(time), events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, press);
+                bp.focus.current = Some(restore_id((current.owner, current.login, current.launch)));
+                bp.focus.by_pointer = false;
+                bp.recording_fresh_a = press && step != 5;
+                begin_scoped_with_reader(&mut bp, ui, &model, Some(&live), Some(current.clone()),
+                    false, false, dir.to_owned(), |root, owner| {
+                        reads += 1;
+                        if step < 4 || matches!(step, 8..=11) { Err(io::ErrorKind::PermissionDenied.into()) }
+                        else { read_hidden(root, owner) }
+                    });
+                let hidden = hidden_projection(ui.ctx(), &model)
+                    .is_some_and(|filtered| !filtered.news.iter().any(|c| c.app_id == a.app_id && c.gid == a.gid));
+                let restore = restore_row(&mut bp, ui, 30.0, 20.0, 280.0, view, 1.0) > 0.0;
+                let id = state_id(ui.ctx());
+                let pending = ui.ctx().data(|d| d.get_temp::<State>(id))
+                    .and_then(|s| s.pending)
+                    .is_some_and(|p| matches!(p.edit, Edit::RestoreAll) && p.expected.entries.contains(&key));
+                observed = Some((hidden, restore, pending));
+            });
+            textures.finish(&mut out);
+            let recovered = matches!(step, 4..=6);
+            assert_eq!(observed, Some((recovered, recovered, step == 6)), "step {step}");
+            assert_eq!(reads, [1, 1, 1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 9][step], "step {step}");
+            assert!(read_hidden(root.path(), scope.owner).unwrap().entries.contains(&key), "fixture is not mutated");
         }
     }
 

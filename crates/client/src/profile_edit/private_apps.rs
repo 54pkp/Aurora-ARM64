@@ -157,13 +157,24 @@ impl PrivateAppSnapshot {
     pub fn confirm_change(self, private: bool) -> ConfirmedPrivateAppChange {
         ConfirmedPrivateAppChange {
             scope: self.scope,
+            dlc: None,
             private,
         }
+    }
+
+    pub(crate) fn confirm_dlc_change(self, id: AppId, private: bool) -> Option<ConfirmedPrivateAppChange> {
+        if id == self.scope.app_id || self.is_private(id) != Some(!private) { return None; }
+        Some(ConfirmedPrivateAppChange {
+            scope: self.scope, dlc: Some((id, self.marked)), private,
+        })
     }
 }
 
 pub struct ConfirmedPrivateAppChange {
+    // The authority always covers the entire current personal selection. A row
+    // additionally retains the non-target states for the authoritative readback.
     scope: PrivateAppScope,
+    dlc: Option<(AppId, BTreeSet<AppId>)>,
     private: bool,
 }
 
@@ -352,6 +363,7 @@ pub async fn read(
 async fn change_once<T, R>(
     scope: &PrivateAppScope,
     private: bool,
+    dlc: Option<&(AppId, BTreeSet<AppId>)>,
     check: impl Fn() -> Result<(), PrivateAppError>,
     toggle: impl FnOnce(ToggleAppPrivacyRequest) -> T,
     readback: impl FnOnce() -> R,
@@ -361,7 +373,12 @@ where
     R: Future<Output = Result<PrivateAppListPayload, PrivateAppError>>,
 {
     use PrivateAppChangeError as Error;
-    let request = ToggleAppPrivacyRequest::for_scope(scope, private);
+    let request = match dlc {
+        None => ToggleAppPrivacyRequest::for_scope(scope, private),
+        Some((id, before)) if scope.ids[1..].contains(id) && before.contains(id) != private =>
+            ToggleAppPrivacyRequest { app_ids: vec![*id as i32], private: Some(private) },
+        Some(_) => return Err(Error::NotIssued(PrivateAppError::InvalidScope)),
+    };
     check().map_err(Error::NotIssued)?;
     let receipt = toggle(request).await;
     check().map_err(Error::ToggleUnconfirmed)?;
@@ -374,7 +391,13 @@ where
     if scope
         .ids
         .iter()
-        .all(|&id| observed.is_private(id) == Some(private))
+        .all(|&id| {
+            let expected = match dlc {
+                Some((target, before)) if id != *target => before.contains(&id),
+                _ => private,
+            };
+            observed.is_private(id) == Some(expected)
+        })
     {
         Ok(observed)
     } else {
@@ -396,6 +419,7 @@ pub async fn set_confirmed_and_read_back(
     change_once(
         scope,
         change.private,
+        change.dlc.as_ref(),
         || check_scope(conn, scope, &still_current),
         |request| async move { rpc(conn, scope.owner, TOGGLE_METHOD, &request).await },
         || rpc(conn, scope.owner, GET_METHOD, &read_request),
@@ -621,6 +645,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m45l_one_dlc_sends_one_id_and_validates_the_entire_readback() {
+        for (was, after, desired, ok) in [
+            (&[42, 101][..], &[42, 100, 101][..], true, true),
+            (&[42, 100][..], &[42][..], false, true),
+            (&[42, 101][..], &[42, 101][..], true, false),
+            (&[42, 101][..], &[100, 101][..], true, false),
+            (&[42, 101][..], &[42, 100][..], true, false),
+        ] {
+            let proof = snapshot(scope(), payload(was)).unwrap();
+            assert!(proof.clone().confirm_dlc_change(42, desired).is_none());
+            assert!(proof.clone().confirm_dlc_change(999, desired).is_none());
+            assert!(proof.clone().confirm_dlc_change(100, !desired).is_none());
+            let intent = proof.confirm_dlc_change(100, desired).unwrap();
+            let (sends, reads) = (Cell::new(0), Cell::new(0));
+            let seen = change_once(&intent.scope, desired, intent.dlc.as_ref(), || Ok(()), |req| {
+                sends.set(sends.get() + 1);
+                assert_eq!(req.app_ids, [100]); assert_eq!(req.private, Some(desired));
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            }, || { reads.set(reads.get() + 1); ready(Ok(payload(after))) }).await;
+            assert_eq!((sends.get(), reads.get()), (1, 1));
+            if ok {
+                let seen = seen.unwrap();
+                assert_eq!(seen.scope.app_ids(), &[42, 100, 101]);
+                assert_eq!(seen.is_private(100), Some(desired));
+            } else { assert!(matches!(seen, Err(PrivateAppChangeError::ReadbackMismatch))); }
+        }
+    }
+
+    #[tokio::test]
     async fn private_app_change_reads_back_every_target_and_never_retries() {
         let calls = Cell::new(0);
         for (desired, ids, verified) in [
@@ -633,6 +686,7 @@ mod tests {
             let result = change_once(
                 &scope(),
                 desired,
+                None,
                 || Ok(()),
                 |request| {
                     calls.set(calls.get() + 1);
@@ -687,6 +741,7 @@ mod tests {
         let result = change_once(
             &expected,
             true,
+            None,
             check,
             |_| {
                 toggle_called.set(true);
@@ -710,6 +765,7 @@ mod tests {
         let changed_owner_then_back = change_once(
             &expected,
             true,
+            None,
             check,
             |_| {
                 guard_state.set(Some((7, 13, 14, 12)));
@@ -733,6 +789,7 @@ mod tests {
         let changed_ownership = change_once(
             &expected,
             true,
+            None,
             check,
             |_| ready(Ok(ToggleAppPrivacyResponse {})),
             || {
@@ -760,6 +817,7 @@ mod tests {
             let result = change_once(
                 &scope(),
                 true,
+                None,
                 || Ok(()),
                 |_| ready(Err(error)),
                 || {
@@ -776,6 +834,7 @@ mod tests {
         let result = change_once(
             &scope(),
             false,
+            None,
             || Ok(()),
             |_| ready(Ok(ToggleAppPrivacyResponse {})),
             || ready(Ok(PrivateAppListPayload::default())),
@@ -790,6 +849,7 @@ mod tests {
         let result = change_once(
             &scope(),
             false,
+            None,
             || Ok(()),
             |_| ready(Ok(ToggleAppPrivacyResponse {})),
             || ready(Err(PrivateAppError::Timeout)),
@@ -853,6 +913,7 @@ mod tests {
         let before_toggle = change_once(
             &expected,
             true,
+            None,
             check,
             |_| { toggle_calls.set(toggle_calls.get() + 1); ready(Ok(ToggleAppPrivacyResponse {})) },
             || { read_calls.set(read_calls.get() + 1); ready(Ok(payload(&[42, 100, 101]))) },
@@ -865,6 +926,7 @@ mod tests {
         let after_toggle = change_once(
             &expected,
             true,
+            None,
             check,
             |_| {
                 toggle_calls.set(toggle_calls.get() + 1);
@@ -881,6 +943,7 @@ mod tests {
         let after_readback = change_once(
             &expected,
             true,
+            None,
             check,
             |_| { toggle_calls.set(toggle_calls.get() + 1); ready(Ok(ToggleAppPrivacyResponse {})) },
             || {

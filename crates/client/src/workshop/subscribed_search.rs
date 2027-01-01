@@ -109,7 +109,7 @@ where
     Fut: Future<Output = Result<CPublishedFileGetUserFilesResponse, SubscribedSearchError>>,
 {
     use SubscribedSearchError as ErrKind;
-    let needle = request.search.trim().to_lowercase();
+    let needle = search_key(request.search.trim());
     if request.owner == 0 || request.launch_epoch == 0 || request.request_id == 0
         || request.app_id == 0 || needle.is_empty()
     {
@@ -188,12 +188,23 @@ fn visible(row: &PublishedFileDetails, app_id: AppId) -> Result<bool, Subscribed
     Ok(row.file_type == Some(0) && row.visibility == Some(0))
 }
 
+fn search_key(text: &str) -> String {
+    // Lowercasing a string uses Greek final sigma at a word boundary, but
+    // a query can end in the middle of that same word in a title or summary.
+    let lower = text.to_lowercase();
+    if lower.contains('ς') {
+        lower.replace('ς', "σ")
+    } else {
+        lower
+    }
+}
+
 // Preserve the native policy: case-folded title, short description and ID.
 // Tags are display data (only non-admin tags); neither tag text nor a full
 // description is an extra search surface.
 fn matches_needle(row: &PublishedFileDetails, needle: &str) -> bool {
-    row.title().to_lowercase().contains(needle)
-        || row.short_description().to_lowercase().contains(needle)
+    search_key(row.title()).contains(needle)
+        || search_key(row.short_description()).contains(needle)
         || row.publishedfileid().to_string().contains(needle)
 }
 
@@ -528,6 +539,35 @@ mod tests {
             pending::<Result<CPublishedFileGetUserFilesResponse, Error>>()
         }, Duration::ZERO).await;
         assert_eq!(timeout.unwrap_err(), Error::Timeout);
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_finds_sigma_across_word_and_page_boundaries() {
+        let query = "  ΟΣ  ";
+        let first = || Ok(packet(Some(34), Some(0), rows(1..=30, "ΟΣ")));
+        let mut by_summary = detail(32, "no hit");
+        by_summary.short_description = Some("Δοκιμή οσα".into());
+        let mut restricted = detail(33, "ΟΣΑ");
+        restricted.banned = Some(true);
+        let last = Ok(packet(
+            Some(34),
+            Some(30),
+            vec![detail(31, "ΟΣΑ"), by_summary, restricted, detail(34, "no hit")],
+        ));
+        let second = scan(request(query, 2), [first(), last].into_iter()).await.unwrap();
+        assert_eq!((second.request_id, second.total, ids(&second)), (42, 32, vec![31, 32]));
+        assert_eq!(second.items[0].title, "ΟΣΑ");
+        assert_eq!(second.items[1].description, "Δοκιμή οσα");
+
+        // A fresh complete scan observes an unsubscribe and edited text. The
+        // old visible page is empty, not an old hit or a partially read result.
+        let refreshed = [
+            Ok(packet(Some(33), Some(0), rows(1..=30, "ΟΣ"))),
+            Ok(packet(Some(33), Some(30), rows(32..=34, "renamed"))),
+        ];
+        let fresh = SubscribedSearchRequest { request_id: 43, ..request(query, 2) };
+        let rebased = scan(fresh, refreshed.into_iter()).await.unwrap();
+        assert_eq!((rebased.request_id, rebased.total, ids(&rebased)), (43, 30, vec![]));
     }
 
     #[tokio::test]

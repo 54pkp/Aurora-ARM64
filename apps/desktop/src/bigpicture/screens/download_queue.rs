@@ -1177,15 +1177,30 @@ struct TransferSelection {
 
 fn transfer_successor(old: TransferRow, rows: impl Iterator<Item = TransferRow>) -> Option<TransferRow> {
     use TransferPlace::*;
-    let mut same = rows.filter(|row| row.app == old.app && row.app != 0);
+    if old.place == Other { return None; }
+    // An available update or a held card for the same app is not another
+    // publication of the focused transfer. Only two transfer rows are ambiguous.
+    let mut same = rows.filter(|row| row.app == old.app && row.app != 0 && row.place != Other);
     let next = same.next()?;
-    if same.next().is_some() || old.place == Other || next.place == Other { return None; }
+    if same.next().is_some() { return None; }
     let allowed = old == next || matches!((old.place, next.place),
         (Pending | PendingHero, Pending | PendingHero | Worker | History)
         | (Worker, Pending | PendingHero | History));
     // An active-to-active job replacement is not a pause/resume, even if the
     // new job reused the AppID. History must not grant focus to a new job.
     allowed.then_some(next)
+}
+
+fn transfer_waits_for_publication(
+    old: TransferRow,
+    mut rows: impl Iterator<Item = TransferRow>,
+    transitioning: bool,
+    worker: Option<AppId>,
+) -> bool {
+    // A successor worker can be painted before the previous app's pending
+    // row or completion arrives. Its presence does not settle that selection.
+    (transitioning || worker.is_some_and(|app| app != old.app))
+        && !rows.any(|row| row.app == old.app && row.place != TransferPlace::Other)
 }
 
 fn selection_continues(p: TransferSelection, scope: Id, frame: u64, current: Option<Id>, neutral: Id, manual: bool) -> bool {
@@ -1308,10 +1323,10 @@ pub(super) fn settle_transfer_selection(
                 ui.ctx().request_repaint();
             }
             return handoff;
-        } else if matches!(display, super::Re5DownloadTop::Transition)
-            && !rows().any(|r| r.app == p.row.app)
-            && f.now.is_finite()
-        {
+        } else if f.now.is_finite() && transfer_waits_for_publication(
+            p.row, rows(), matches!(display, super::Re5DownloadTop::Transition),
+            display.transfer().map(|worker| worker.app_id),
+        ) {
             // Keep the same non-interactive selection even if publication
             // races an old pointer hold/up. Dropping it here lets Focus::end
             // select a different download under the contact. Actual pointer
@@ -2159,6 +2174,34 @@ mod tests {
     }
 
     #[test]
+    fn w53_m45e_selection_does_not_adopt_the_takeover_worker_or_new_update() {
+        use TransferPlace::*;
+        let row = |app, key, place| TransferRow { app, key: Id::unique(key), place };
+        let original = row(17, "original", Worker);
+        let takeover = row(24, "next", Worker);
+        let queued = row(17, "resumed-queue", Pending);
+        let completed = row(17, "completed", History);
+        let update = row(17, "new-update", Other);
+        let replacement = row(17, "new-worker", Worker);
+
+        let gap = [takeover, update];
+        assert_eq!(transfer_successor(original, gap.into_iter()), None);
+        assert!(transfer_waits_for_publication(original, gap.into_iter(), false, Some(24)));
+        assert!(!transfer_waits_for_publication(original, gap.into_iter(), false, Some(17)));
+        assert!(!transfer_waits_for_publication(original, gap.into_iter(), false, None));
+
+        let resumed = [takeover, update, queued];
+        assert_eq!(transfer_successor(original, resumed.into_iter()), Some(queued));
+        assert!(!transfer_waits_for_publication(original, resumed.into_iter(), false, Some(24)));
+
+        let finished = [takeover, update, completed];
+        assert_eq!(transfer_successor(original, finished.into_iter()), Some(completed));
+        assert_eq!(transfer_successor(completed, finished.into_iter()), Some(completed));
+        assert_eq!(transfer_successor(completed, [replacement, update].into_iter()), None);
+        assert_eq!(transfer_successor(original, [queued, completed, update].into_iter()), None);
+    }
+
+    #[test]
     fn w52_transfer_reservation_needs_same_visit_selection_and_adjacent_paint() {
         let scope = Id::new("owner-login-visit");
         let row = TransferRow { app: 17, key: Id::new("queue-17"), place: TransferPlace::Pending };
@@ -2218,7 +2261,7 @@ mod tests {
     #[test]
     fn w53_dl_order_real_page_retains_original_across_publication_contact() {
         use super::super::{
-            Command, Re5DownloadActionContact, Tab, reset_screen_replay_state, steam_downloads,
+            Command, Re5DownloadActionContact, Re5DownloadUpdate, Tab, reset_screen_replay_state, steam_downloads,
             with_screen_fixture, with_screen_replay_app,
         };
         use crate::bigpicture::{
@@ -2296,7 +2339,8 @@ mod tests {
                 let fallback = pending_row_key(owner, queue[0]);
                 let view = Rect::from_min_size(Pos2::ZERO, vec2(1220.0, 648.0));
                 let mut render = |bp: &mut BigPicture, running: &[DownloadStatus], queued: &[AppId],
-                                  done: &[DownloadStatus], events: Vec<Event>, press: bool| {
+                                  done: &[DownloadStatus], updates: &[Re5DownloadUpdate],
+                                  events: Vec<Event>, press: bool| {
                     app.state.downloads = running.iter().chain(done).map(|v| (v.app_id, v.clone())).collect();
                     app.state.download_queue = queued.to_vec();
                     let mut actions = Vec::new();
@@ -2310,39 +2354,47 @@ mod tests {
                         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                             s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
                             lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                        steam_downloads(bp, ui, &mut f, 0.0, running, queued, &[], done, (None, vec![]));
+                        steam_downloads(bp, ui, &mut f, 0.0, running, queued, updates, done, (None, vec![]));
                         bp.focus.end(&bp.preferred.into_iter().collect::<Vec<_>>(), fallback);
                     });
                     textures.finish(&mut out);
                     assert!(actions.is_empty());
                 };
-                render(bp, &[original.clone()], &queue, &[], vec![], false);
-                render(bp, &[original], &queue, &[], vec![], true);
+                render(bp, &[original.clone()], &queue, &[], &[], vec![], false);
+                render(bp, &[original], &queue, &[], &[], vec![], true);
                 assert!(matches!(commands.try_recv(), Ok(Command::PauseDownload { app_id: 17 })));
-                render(bp, &[paused.clone()], &queue, &[], vec![], false);
-                render(bp, &[paused.clone()], &queue, &[], vec![], true);
+                render(bp, &[paused.clone()], &queue, &[], &[], vec![], false);
+                render(bp, &[paused.clone()], &queue, &[], &[], vec![], true);
                 assert!(matches!(commands.try_recv(), Ok(Command::ResumeDownload { app_id: 17 })));
 
                 // Seed an actual rendered action plate, not an arbitrary row body.
-                render(bp, &[paused.clone()], &queue, &[], vec![], false);
+                render(bp, &[paused.clone()], &queue, &[], &[], vec![], false);
                 let contact = Id::unique(("bp-download-contact", ctx.viewport_id(), hero));
                 let p = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact)).unwrap().stamp.rect.center();
                 let pointer = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
                     pressed, modifiers: Modifiers::NONE };
-                render(bp, &[paused], &queue, &[], vec![Event::PointerMoved(p), pointer(true)], false);
+                render(bp, &[paused], &queue, &[], &[], vec![Event::PointerMoved(p), pointer(true)], false);
                 assert!(ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(contact))
                     .is_some_and(|proof| proof.down.is_some()));
-                render(bp, &others, &reversed, &[], vec![], false);
+                render(bp, &others, &reversed, &[], &[], vec![], false);
                 let slot = Id::unique(("bp-download-browse-selection", ctx.viewport_id()));
                 let waiting = ctx.data(|d| d.get_temp::<TransferSelection>(slot)).unwrap();
                 assert_eq!(waiting.row.app, app_id);
                 assert!(waiting.waiting_since.is_some());
                 assert_eq!(bp.scroller("page").target, 0.0);
 
-                render(bp, &others[..1], &reversed, &[done.clone()], vec![pointer(false)], false);
+                // A definite successor can paint before the previous app's completion.
+                // A new update can also coexist with that app's retained history.
+                let updates = [(app_id, "New release".to_owned(), 512, "fixture/game".into(), true)];
+                render(bp, &others[..1], &reversed, &[], &updates, vec![], false);
+                let gap = ctx.data(|d| d.get_temp::<TransferSelection>(slot)).unwrap();
+                assert_eq!(gap.waiting_since, waiting.waiting_since);
+                assert_eq!(bp.focus.current, Some(slot.with(("unpublished", gap.scope, app_id))));
+
+                render(bp, &others[..1], &reversed, &[done.clone()], &updates, vec![pointer(false)], false);
                 assert_eq!(bp.focus.current, Some(history));
                 assert_eq!(bp.scroller("page").target, 0.0, "old up may not scroll");
-                render(bp, &others[..1], &reversed, &[done], vec![], false);
+                render(bp, &others[..1], &reversed, &[done], &updates, vec![], false);
                 assert!(bp.scroller("page").target > 0.0, "next quiet paint reveals the original row");
                 assert!(commands.try_recv().is_err());
                 assert_eq!(app.state.download_queue, reversed);

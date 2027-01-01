@@ -16,6 +16,9 @@ pub(super) struct Pending {
     // An abandoned real new event cannot renew its deadline through duplicate
     // new packets; retire the spent container only on its actual close.
     seen: std::collections::HashSet<u64>,
+    // A pure layer visit can leave two byte-identical toplevel trees. Remember
+    // just the affected views, not the input or a global "disable focus" bit.
+    menu_retired: Vec<View>,
 }
 
 #[derive(Clone)]
@@ -23,6 +26,7 @@ struct Mapping {
     view: View,
     birth: u64,
     home: View,
+    known_native: bool,
     workspace: Option<u64>,
     owner: Option<Process>,
     label: Option<u32>,
@@ -87,6 +91,51 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         })
     }
 
+    /// The compositor already delivered an explicit Guide/QAM action. This
+    /// observer only retires work witnessed *before* it; it never sends input.
+    pub(in super::super) fn native_menu_boundary(&mut self, scheduled: Option<Reason>) {
+        let late = self.late_native_target();
+        let scheduled = match scheduled {
+            Some(Reason::PromoteGameFullscreen { game } | Reason::RevealGameWindow { game })
+                if self.mapped.get(&game.id).is_some_and(|w| w.view == game && !w.xwayland
+                    && !w.ever_fullscreen && !w.process.console && w.applied.is_none()) => Some(game),
+            _ => None,
+        };
+        // One id per live reservation/mapping; close also drops its entry.
+        self.late_native.menu_retired.retain(|v| self.late_native.seen.contains(&v.id)
+            || self.mapped.get(&v.id).is_some_and(|w| w.view == *v));
+        for v in late.into_iter().chain(scheduled) {
+            self.late_native.menu_retired.retain(|old| old.id != v.id);
+            self.late_native.menu_retired.push(v);
+        }
+        if self.late_native.map.as_ref().is_some_and(|m| m.known_native) {
+            self.cancel_late_native();
+        }
+    }
+
+    // An initially unknown shell may only acquire its native identity on
+    // the next tree. Do not change XWayland policy because of a menu visit.
+    pub(in super::super) fn menu_retired_presentation(&self, root: &Value, why: Reason) -> bool {
+        let view = why.game();
+        self.late_native.menu_retired.contains(&view) && self.native_presentation(root, view)
+    }
+
+    // Only never-applied startup work belongs to the menu fence. Ordinary
+    // refocus, console and XWayland actions retain their existing contracts.
+    pub(in super::super) fn interruptible_native_start(&self, root: &Value, view: View) -> bool {
+        self.mapped.get(&view.id).is_some_and(|w| w.view == view && !w.xwayland
+            && !w.ever_fullscreen && !w.process.console && w.applied.is_none())
+            && self.native_presentation(root, view)
+    }
+
+    fn native_presentation(&self, root: &Value, view: View) -> bool {
+        let mut native = false;
+        super::visit_scene(root, None, &mut |_, node| {
+            native |= View::from(node) == Some(view) && node["shell"] == "xdg_shell";
+        });
+        native
+    }
+
     fn is_previous_game_for_late(&self, view: View, m: &Mapping) -> bool {
         view != m.view
             && view != m.home
@@ -136,7 +185,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         }
         self.late_native.seen.insert(view.id);
         self.late_native.map = Some(Mapping {
-            view, birth: started, home, workspace: None, owner, label,
+            view, birth: started, home, known_native: node["shell"] == "xdg_shell", workspace: None, owner, label,
             expires: now + WINDOW, remaining: ATTEMPTS,
         });
     }
@@ -151,8 +200,19 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 self.late_native.seen.remove(&id);
             }
         }
-        let Some(m) = &self.late_native.map else { return false };
         let view = View::from(node);
+        if let Some(v) = view
+            && self.late_native.menu_retired.contains(&v)
+            && (change == Some("close") || (change == Some("focus")
+                && node["shell"] == "xdg_shell" && node["focused"] == true
+                && node["visible"] == true && !super::is_transient_or_placeholder_focus(node)
+                && self.still_owned(v).is_some()))
+        {
+            // A fresh, visible foreground game can act on its own focus; a
+            // title, an old hidden focus packet or Home's Back cannot rearm it.
+            self.late_native.menu_retired.retain(|old| *old != v);
+        }
+        let Some(m) = &self.late_native.map else { return false };
         let same = view == Some(m.view);
         let same_home = view == Some(m.home);
         // Popup/card/IME dismissal, redundant focus on the same fullscreen Home,
@@ -224,6 +284,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     && n["focused"] == true && n["visible"] == true
                     && (!initial || n["fullscreen_mode"] == 1);
             } else if v == m.view {
+                if n["shell"] == "xdg_shell" && self.late_native.menu_retired.contains(&v) { return None; }
                 if n["focused"] != false || n["fullscreen_mode"] != 0 || n["sticky"] == true
                     || !matches!(n["shell"].as_str(), None | Some("xdg_shell" | "xwayland"))
                     || super::is_secondary_surface(n)
@@ -297,5 +358,99 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         if super::steam_app_id(target) != Some(app) || m.label != Some(app) { return None; }
         let plan = self.presentation(tree, reason)?;
         (plan.home == Some(m.home) && plan.lower_siblings.is_empty()).then_some(plan)
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    const APP: u32 = 57;
+    fn home() -> Value {
+        json!({"id":5,"pid":APP,"type":"con","shell":"xdg_shell","app_id":"SteamInRust",
+            "fullscreen_mode":1,"focused":true,"visible":true})
+    }
+    fn game(id: u64, pid: u32, label: Option<&str>) -> Value {
+        json!({"id":id,"pid":pid,"type":"con","shell":"xdg_shell","app_id":label,
+            "fullscreen_mode":0,"focused":false,"visible":false,
+            "rect":{"width":1280,"height":720}})
+    }
+    fn scene(target: &Value) -> Value {
+        json!({"id":4,"type":"workspace","name":"1","output":"DSI-1",
+            "layout":"stacked","nodes":[home(),target]})
+    }
+    fn event(change: &str, target: &Value) -> Value {
+        json!({"change":change,"container":target})
+    }
+    fn watcher(owned: &Cell<bool>, now: Instant) -> Watch<impl Fn(u32)->Option<Process> + '_> {
+        let mut watch = Watch::new(APP, |pid| (owned.get() && matches!(pid, 201|202))
+            .then(|| Process::test_game(if pid == 201 {"app.slice/app-aurora-game42-57.scope"}
+                else {"app.slice/app-aurora-game99-57.scope"}, u64::from(pid))));
+        watch.enable_late_native(|pid, launcher| (launcher == APP).then_some(u64::from(pid)));
+        assert_eq!(watch.event(&event("focus", &home()), now), None);
+        watch
+    }
+
+    #[test]
+    fn m44r_menu_visit_retires_old_visible_late_frame_not_the_next_game() {
+        for known_shell in [true, false] {
+            let now = Instant::now();
+            let owned = Cell::new(false);
+            let mut w = watcher(&owned, now);
+            let mut target = game(9, 201, None);
+            if !known_shell { target["shell"] = Value::Null; }
+            let early = event("new", &target);
+            w.reserve_late_native(&early, now);
+            assert_eq!(w.event(&early, now), None);
+            assert!(matches!(w.poll_late_native(&scene(&target), now), Poll::Wait));
+            w.native_menu_boundary(None);
+            w.native_menu_boundary(None); // open, then return; Home tree is unchanged
+            assert_eq!(w.event(&event("focus", &home()), now), None);
+            owned.set(true);
+            target = game(9, 201, Some("steam_app_42"));
+            let mature = scene(&target);
+            assert!(matches!(w.poll_late_native(&mature, now), Poll::Stop));
+            let reason = Reason::PromoteGameFullscreen { game: View::from(&target).unwrap() };
+            assert!(w.late_presentation(&mature, reason, now).is_none());
+            assert!(w.menu_retired_presentation(&mature, reason));
+            // Back does not mint a second birth. A separately witnessed new game does.
+            owned.set(false);
+            let birth = event("new", &game(10, 202, None));
+            w.reserve_late_native(&birth, now);
+            assert_eq!(w.event(&birth, now), None);
+            owned.set(true);
+            let next = game(10, 202, Some("steam_app_99"));
+            let matured = scene(&next);
+            let Poll::Ready(reason) = w.poll_late_native(&matured, now) else { panic!("fresh game blocked") };
+            assert!(!w.menu_retired_presentation(&matured, reason));
+            assert_eq!(w.late_presentation(&matured, reason, now).unwrap().target, View::from(&next).unwrap());
+        }
+    }
+
+    #[test]
+    fn m44r_measured_title_cannot_requeue_interrupted_native_start_but_real_focus_can() {
+        let now = Instant::now();
+        let owned = Cell::new(true);
+        let mut w = watcher(&owned, now);
+        let mut target = game(9, 201, Some("steam_app_42"));
+        let reason = w.event(&event("new", &target), now).unwrap();
+        let tree = scene(&target);
+        assert!(!w.menu_retired_presentation(&tree, reason));
+        assert!(w.presentation(&tree, reason).is_some());
+        w.native_menu_boundary(Some(reason));
+        assert_eq!(w.event(&event("title", &target), now), Some(reason));
+        assert!(w.menu_retired_presentation(&tree, reason));
+        w.revoke_late_native_on_event(&event("focus",&home()));
+        w.revoke_late_native_on_event(&event("focus",&target)); // stale/invisible
+        assert!(w.menu_retired_presentation(&tree, reason));
+        let mut legacy = target.clone();
+        legacy["shell"] = json!("xwayland");
+        assert!(!w.menu_retired_presentation(&scene(&legacy), reason), "XWayland policy unchanged");
+        target["focused"] = json!(true);
+        target["visible"] = json!(true);
+        w.revoke_late_native_on_event(&event("focus",&target));
+        assert!(!w.menu_retired_presentation(&tree, reason), "fresh game focus not blocked");
     }
 }

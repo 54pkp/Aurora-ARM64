@@ -5666,11 +5666,12 @@ struct DetailBodyMaterial {
 
 /// Retired local URIs must never use a previously resident texture.
 fn detail_product_art<'a>(ui: &Ui, size: egui::Vec2, selected: &'a str, stock: &'a str,
-    cover: bool) -> (w::CoverStatus, Option<(&'a str, egui::load::SizedTexture)>) {
+    local_stock: Option<&'a str>, stock_pending: bool, cover: bool)
+    -> (w::CoverStatus, Option<(&'a str, egui::load::SizedTexture)>) {
     use w::CoverStatus;
     let custom = selected != stock && !selected.is_empty() && crate::local_art::is_registered_uri(selected);
-    let mut pending = false;
-    for url in [custom.then_some(selected), Some(stock)].into_iter().flatten() {
+    let mut pending = stock_pending;
+    for url in [custom.then_some(selected), local_stock, (!stock_pending).then_some(stock)].into_iter().flatten() {
         if url.is_empty() { continue; }
         let (status, texture) = if cover {
             w::cover_texture_first_for_size(ui, size, &[url])
@@ -5714,7 +5715,17 @@ fn paint_hero_banner_with_art(
 
     let stock_hero = art::hero(model.app_id);
     let header_url = art::header(model.app_id);
-    let (hero_status, hero) = detail_product_art(ui, hero_rect.size(), selected_hero, &stock_hero, true);
+    // Resolve only the same game's bounded publisher Hero, using Home's
+    // asynchronous cache/worker. Retain Detail's original remote URL (and
+    // exact default blur proof), never a header while the local probe waits.
+    let probe = steam_art.map(|art| super::gap15::hero_stock_urls(ui, Some(art), model.app_id));
+    let stock_pending = model.app_id != 0 && probe.as_ref().is_some_and(Vec::is_empty);
+    let local_stock = probe.as_ref().and_then(|urls| urls.iter().find(|uri| uri.starts_with("file://")))
+        .map(String::as_str);
+    let (hero_status, hero) = detail_product_art(ui, hero_rect.size(), selected_hero, &stock_hero,
+        local_stock, stock_pending, true);
+    let custom_hero = hero.as_ref().is_some_and(|(url, _)| *url == selected_hero
+        && Some(*url) != local_stock && url.starts_with("file://"));
     let hero_ready = hero.is_some();
     let (front, backdrop) = if let Some((url, texture)) = hero {
         (Some(texture), Some(url))
@@ -5759,7 +5770,7 @@ fn paint_hero_banner_with_art(
     }
 
     // Layer 1: artwork-only top veil behind the transparent chrome.
-    paint_detail_top_veil(ui.painter(), layout, style, backdrop.unwrap_or(""), hero_ready, behind_gear);
+    paint_detail_top_veil(ui.painter(), layout, style, custom_hero, hero_ready, behind_gear);
 
     let underlay = if wants_underlay { soft_hero } else { None };
     let wash = if style.native_ambient && reflection.is_none() && body_visible && !behind_gear && !high_contrast {
@@ -5789,8 +5800,8 @@ fn paint_hero_banner_with_art(
     // Resolve before choosing the anchor. Pending art cannot displace stock
     // with a title or force the local left-bottom preference.
     let stock_logo = art::logo(model.app_id);
-    let (logo_status, logo) = detail_product_art(ui, layout.logo_rect.size(), selected_logo, &stock_logo, false);
-    let local_override = backdrop.is_some_and(|url| url.starts_with("file://"))
+    let (logo_status, logo) = detail_product_art(ui, layout.logo_rect.size(), selected_logo, &stock_logo, None, false, false);
+    let local_override = custom_hero
         || logo.as_ref().is_some_and(|(url, _)| url.starts_with("file://"));
     let (slot, align) = detail_logo_slot(layout, logo_anchor, local_override);
     if let Some((url, logo)) = logo {
@@ -5814,10 +5825,9 @@ fn paint_hero_banner_with_art(
 /// Do not rescale artwork or change fallback, focus/readability or modal paths.
 fn paint_detail_top_veil(
     p: &Painter, layout: &GameDetailHeroLayout, style: DetailPaintStyle,
-    hero_url: &str, hero_ready: bool, behind_gear: bool,
+    custom_hero: bool, hero_ready: bool, behind_gear: bool,
 ) {
-    let native_sharp = style.native_ambient && !style.high_contrast && hero_ready && !behind_gear
-        && !hero_url.starts_with("file://");
+    let native_sharp = style.native_ambient && !style.high_contrast && hero_ready && !behind_gear && !custom_hero;
     paint_detail_hero_veil(p, layout.hero_rect, layout.top_gradient_rect, native_sharp);
 }
 
@@ -11313,12 +11323,12 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let layout = detail_hero_layout(view, view.top(), 72.0, false, false, 1.8, true);
         let origin = layout.hero_rect.top();
-        let mut observe = |native, contrast, covered, path, ready, behind_gear, sample: &GameDetailHeroLayout| {
+        let mut observe = |native, contrast, covered, path: &str, ready, behind_gear, sample: &GameDetailHeroLayout| {
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let style = DetailPaintStyle::for_frame(ui, 1.8, Some(contrast)).with_odin_rail(
                     native, false, view, if covered { None } else { Some(contrast) },
                 );
-                paint_detail_top_veil(ui.painter(), sample, style, path, ready, behind_gear);
+                paint_detail_top_veil(ui.painter(), sample, style, path.starts_with("file://"), ready, behind_gear);
             });
             textures.finish(&mut frame);
             let meshes = frame.shapes.into_iter().filter_map(|shape| match shape.shape {
@@ -13793,6 +13803,73 @@ mod tests {
             Some(("https://example.invalid/hero.webp", false, 512, 128)));
     }
 
+
+    #[test]
+    fn m45v_detail_reset_real_banner_loads_only_this_apps_landscape_publisher_hero() {
+        use egui::load::{LoadError, SizedTexture, TexturePoll};
+        struct ColdCdn { wanted: String, foreign: String, capsule: String }
+        impl egui::load::TextureLoader for ColdCdn {
+            fn id(&self) -> &str { "m45v-cold-offline-detail" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions,
+                _: egui::load::SizeHint) -> egui::load::TextureLoadResult {
+                let id = if uri.starts_with(&self.wanted) { 651 }
+                    else if uri.starts_with(&self.foreign) || uri.starts_with(&self.capsule) { 652 }
+                    else if uri.starts_with("file:///aurora-local-art/m45v-retired") { 653 }
+                    else { return Err(LoadError::NotSupported); };
+                Ok(TexturePoll::Ready { texture: SizedTexture::new(egui::TextureId::User(id), vec2(192.0, 62.0)) })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = 46_705_194;
+        let cache = dir.path().join("appcache/librarycache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let art = cache.join(format!("{app}_library_hero.png"));
+        let other = cache.join(format!("{}_library_hero.png", app + 1));
+        let capsule = cache.join(format!("{app}_library_600x900.png"));
+        for p in [&art, &other, &capsule] { image::RgbImage::new(192, 62).save(p).unwrap(); }
+        let uri = |p: &std::path::Path| reqwest::Url::from_file_path(p).unwrap().to_string();
+        let wanted = uri(&art);
+        let ctx = egui::Context::default();
+        ctx.add_texture_loader(std::sync::Arc::new(ColdCdn {
+            wanted: wanted.clone(), foreign: uri(&other), capsule: uri(&capsule),
+        }));
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = app;
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
+        let layout = detail_hero_layout(view, view.top(), 72.0, false, false, 1.8, true);
+        let mut frame = || {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false));
+                paint_hero_banner_with_art(ui, &layout, &model, Some(LibraryLogoAnchor::CenterCenter), false, view,
+                    style, Some((dir.path(),rt.handle())), "file:///aurora-local-art/m45v-retired", "");
+            });
+            textures.finish(&mut out);
+            ctx.tessellate(out.shapes,out.pixels_per_point).into_iter().filter_map(|p| match p.primitive {
+                egui::epaint::Primitive::Mesh(m) if !m.indices.is_empty() => Some(m.texture_id),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for reset in 0..2 {
+            if reset == 1 { ctx.forget_all_images(); }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ids = frame();
+                assert!(!ids.contains(&egui::TextureId::User(652)) && !ids.contains(&egui::TextureId::User(653)));
+                if ids.contains(&egui::TextureId::User(651)) { break; }
+                assert!(std::time::Instant::now() < deadline, "offline sharp Hero never drew");
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            assert!(matches!(ctx.try_load_bytes(&wanted), Ok(egui::load::BytesPoll::Ready { .. })));
+            assert!(ctx.try_load_bytes(&uri(&other)).is_err());
+            assert!(ctx.try_load_bytes(&uri(&capsule)).is_err());
+        }
+    }
 
     #[test]
     fn w53_detail_product_art_fallback_draws_stock_and_waits_for_pending_logo() {

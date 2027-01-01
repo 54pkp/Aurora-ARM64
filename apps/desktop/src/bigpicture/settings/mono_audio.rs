@@ -268,6 +268,98 @@ mod tests {
     }
 
     #[test]
+    fn m46a_mono_unknown_readback_back_and_replug_require_fresh_activation() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::time::{Duration, Instant};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let now = Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let old = PhysicalOutput {
+            target: SettingsAudioTarget {
+                server: SettingsAudioServer { cookie: 7, socket_device: 9, socket_inode: 11 },
+                kind: SettingsAudioKind::Output, index: 3, serial: 21, name: "same-sink".into(),
+            },
+            port: Some("headset".into()), epoch, lease: Arc::new(AtomicBool::new(true)),
+            sampled_at: now,
+        };
+        let recovered = PhysicalOutput {
+            target: SettingsAudioTarget { serial: 22, ..old.target.clone() },
+            lease: Arc::new(AtomicBool::new(true)), ..old.clone()
+        };
+        let ctx = egui::Context::default();
+        let mut gate = EdgeFence::default();
+        let pos = egui::pos2(100.0, 90.0);
+        let pointer = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |id, phase| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let draw = |gate: &mut EdgeFence, page: Option<u64>, actual: Observed,
+                    output: Option<&PhysicalOutput>, events: Vec<Event>| {
+            let known = gate.observe_output(actual, output, now);
+            let mut shown = None;
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                let visit = page.filter(|_| known).map(|page| Visit::for_frame(ctx, page, page));
+                shown = gate.present_frame(visit, actual, ctx).0;
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
+            (shown, description(actual, true, page.is_some() && known))
+        };
+        let off = Observed::default();
+        draw(&mut gate, Some(1), off, Some(&old), vec![]);
+        let held = draw(&mut gate, Some(1), off, Some(&old),
+            vec![Event::PointerMoved(pos), touch(1, TouchPhase::Start), pointer(true)]).0.unwrap();
+        assert!(!held.blocked);
+        old.lease.store(false, Ordering::Release);
+        // The old route vanishes before the upstream readback supplies a new one.
+        let unavailable = draw(&mut gate, Some(1), off, Some(&old), vec![]);
+        assert!(unavailable.0.is_none() && unavailable.1.contains(t!("Unavailable")));
+        assert!(!gate.output_current(off, Some(&recovered), now));
+        assert_eq!(gate.accept(held, off, true), None);
+
+        // B/Back retires the visit while the contact is still down. The native
+        // cancel and late primary-up must not become a tap on the replacement.
+        let lost = Observed { input_epoch: 1, failure: Some(MonoFailure::Readback), ..off };
+        assert!(draw(&mut gate, None, lost, None, vec![]).0.is_none());
+        let (late, retry) = draw(&mut gate, Some(2), lost, Some(&recovered),
+            vec![touch(1, TouchPhase::Cancel), pointer(false)]);
+        let late = late.unwrap();
+        assert!(!late.actual.enabled && late.blocked);
+        assert!(retry.contains(t!("Readback unavailable")) && retry.contains(t!("Try again")));
+        assert_eq!(gate.accept(late, lost, true), None);
+
+        draw(&mut gate, Some(2), lost, Some(&recovered), vec![]);
+        let next_down = draw(&mut gate, Some(2), lost, Some(&recovered),
+            vec![Event::PointerMoved(pos), touch(2, TouchPhase::Start), pointer(true)]).0.unwrap();
+        assert!(!next_down.blocked);
+        let next_up = draw(&mut gate, Some(2), lost, Some(&recovered),
+            vec![touch(2, TouchPhase::End), pointer(false)]).0.unwrap();
+        assert!(gate.output_current(lost, Some(&recovered), now));
+        assert_eq!(gate.accept(next_up, lost, true), Some(true));
+        assert_eq!(gate.accept(next_up, lost, true), None); // duplicate dispatch
+        let pending = Observed { pending: true, input_epoch: 2, ..off };
+        let (busy, pending_copy) = draw(&mut gate, Some(2), pending, None, vec![]);
+        let busy = busy.unwrap();
+        assert!(!busy.actual.enabled && busy.blocked);
+        assert!(pending_copy.contains(t!("Pending")));
+        assert_eq!(readback_repaint(pending), Some(Duration::from_millis(100)));
+        assert_eq!(gate.accept(next_up, pending, true), None);
+        let on = Observed { enabled: true, input_epoch: 2, ..off };
+        let transition = draw(&mut gate, Some(2), on, None, vec![]).0.unwrap();
+        assert!(transition.actual.enabled && transition.blocked);
+        let stable = draw(&mut gate, Some(2), on, None, vec![]).0.unwrap();
+        assert!(stable.actual.enabled && !stable.blocked);
+        assert_eq!(readback_repaint(on), Some(Duration::from_millis(400)));
+    }
+
+    #[test]
     fn w53_mono_cleanup_retry_requires_a_fresh_admitted_edge() {
         let pending = Observed { pending: true, input_epoch: 1, ..Default::default() };
         let failed = Observed { failure: Some(MonoFailure::Cleanup), input_epoch: 2,

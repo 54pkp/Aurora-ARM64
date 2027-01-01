@@ -278,10 +278,15 @@ impl Policy {
     }
 
     pub(super) fn apply(&mut self, revision: u64, enabled: bool, disabled: Vec<AppId>) -> bool {
-        let g = self.inbox.lock();
+        let mut g = self.inbox.lock();
         if revision == 0 || !self.owns_login(&g) || g.revision != revision {
             return false;
         }
+        // The effective actor policy can be narrower than the enqueued
+        // preference (for example private QA suppresses automatic cloud).
+        // Revoke existing automatic grants under the same gate before
+        // publishing the effective value; an old transfer cannot revive.
+        g.grants.retain(|id, grant| enabled && !disabled.contains(id) && Arc::weak_count(grant) > 0);
         drop(g);
         self.accepted = revision;
         self.enabled = enabled;
@@ -560,6 +565,78 @@ mod queued_regressions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m44g_effective_readback_off_revokes_automatic_but_not_explicit_permits() {
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        assert!(!p.ready() && !p.enabled(7) && p.preflight(7).is_none());
+        let first = q.issue(Some(17), true, &[]);
+        assert!(p.apply(first, true, vec![]));
+        p.started(7, true);
+        assert!(p.finished(7));
+        let upload = p.permit(7).unwrap();
+        let waiting = p.preflight(8).unwrap();
+        let manual = p.manual_at(first).unwrap();
+        assert!(upload.valid() && waiting.valid() && manual.valid());
+
+        // Production CloudPreferences can be suppressed at consumption:
+        // session.rs supplies enabled && !store::qa_transfers_active().
+        let fallback = q.issue(Some(17), true, &[]);
+        assert!(upload.valid() && waiting.valid());
+        assert!(p.apply(fallback, false, vec![]));
+        assert!(p.ready() && !p.enabled(7) && !p.enabled(8));
+        assert!(!upload.valid(), "effective global off must retire the existing upload");
+        assert!(!waiting.valid() && p.preflight(8).is_none() && !p.can_retry(7));
+        assert_eq!(upload.interruption_issue(), crate::cloud::CloudIssue::PermissionChanged);
+        assert!(manual.valid(), "manual follows its independent existing contract");
+
+        let fresh = q.issue(Some(17), true, &[8]);
+        assert!(p.apply(fresh, true, vec![8]));
+        assert!(!p.enabled(8) && p.enabled(7) && p.preflight(8).is_none());
+        assert!(!upload.valid() && !waiting.valid() && !p.can_retry(7));
+        assert!(p.preflight(7).unwrap().valid());
+    }
+
+    #[test]
+    fn m44g_rapid_global_app_and_link_readbacks_keep_off_intent() {
+        let q = Inbox::default();
+        let mut p = q.login(17);
+        let initial = q.issue(Some(17), true, &[]);
+        assert!(p.apply(initial, true, vec![]));
+        let original = p.preflight(7).unwrap();
+        let peer = p.preflight(8).unwrap();
+        let app_off = q.issue(Some(17), true, &[7]);
+        assert!(!original.valid() && peer.valid() && !p.ready());
+        let global_off = q.issue(Some(17), false, &[7]);
+        assert!(!peer.valid() && !p.apply(app_off, true, vec![7]));
+        assert!(p.apply(global_off, false, vec![7]));
+        assert!(!p.enabled(7) && !p.enabled(8));
+
+        p.disconnect();
+        let offline = q.issue(Some(17), true, &[7]);
+        assert!(p.apply(offline, true, vec![7]));
+        assert!(!p.enabled(7) && p.enabled(8) && p.preflight(7).is_none());
+        let local = p.preflight(8).unwrap();
+        assert!(!local.valid() && p.permit(8).is_none());
+        let old_offline = q.issue(Some(17), true, &[]);
+        p.reconnect();
+        assert!(!p.apply(old_offline, true, vec![]) && !p.ready());
+        assert!(!p.enabled(7) && !p.enabled(8) && p.preflight(8).is_none());
+        assert_eq!(q.issue(None, true, &[]), 0);
+        assert_eq!(q.issue(Some(23), true, &[]), 0);
+        let fresh = q.issue(Some(17), true, &[7]);
+        assert!(p.apply(fresh, true, vec![7]));
+        assert!(!p.enabled(7) && p.enabled(8) && p.preflight(8).unwrap().valid());
+        assert!(!original.valid() && !peer.valid() && !local.valid());
+        assert!(!p.current(initial, 8) && !p.current(offline, 8));
+        let final_off = q.issue(Some(17), false, &[7]);
+        assert!(p.apply(final_off, false, vec![7]));
+        assert!(!p.enabled(7) && !p.enabled(8));
+        let next = q.login(17);
+        assert!(!p.ready() && !next.ready() && !next.enabled(7));
+    }
+
 
 
     #[test]

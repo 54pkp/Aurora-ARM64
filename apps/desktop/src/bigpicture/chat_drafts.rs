@@ -851,6 +851,15 @@ impl Drafts {
         }
     }
 
+    // If a clear did not reach the opt-in store, its known old checkpoint
+    // can revive on reopen. Treat the empty edit as unresolved, like a
+    // nonempty edit that failed to checkpoint; it is not a fresh empty room.
+    fn clear_waiting_for_checkpoint(&self, has_text: bool) -> bool {
+        !has_text
+            && self.target.is_some_and(|target| !self.retired_restore_targets.contains(&target))
+            && self.disk.as_ref().is_some_and(|disk| !disk.read_failed && has_visible_content(&disk.seen))
+    }
+
     fn observe_composer_input(&mut self, ctx: &egui::Context, scope: ComposerScope) -> bool {
         let old = self.composer_input.scope.replace(scope);
         let frame = (scope.viewport, ctx.cumulative_frame_nr());
@@ -1093,7 +1102,8 @@ impl Drafts {
         if self.draft_limit_reached { return Some(DraftProblem::Capacity); }
         if self.target != Some(visible_target) { return None; }
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
-        if self.saved.len() >= PARKED && has_visible_content(&sanitize_draft(current)) {
+        let has_text = has_visible_content(&sanitize_draft(current));
+        if self.saved.len() >= PARKED && (has_text || self.clear_waiting_for_checkpoint(has_text)) {
             return Some(DraftProblem::Capacity);
         }
         if self.send_limit_reached { return Some(DraftProblem::TooManyUnconfirmed); }
@@ -1106,12 +1116,17 @@ impl Drafts {
         self.refresh_receipts(false);
         if !self.system_preedit { self.checkpoint(true); }
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
-        let current_unsaved = has_visible_content(current) && (self.system_preedit
+        let has_text = has_visible_content(current);
+        let current_unsaved = has_text && (self.system_preedit
             || self.checkpoint_problem.is_some()
             || self.disk.as_ref().is_none_or(|disk| disk.read_failed || disk.seen != current));
-        current_unsaved
+        current_unsaved || self.clear_waiting_for_checkpoint(has_text)
             || self.saved.iter().any(|(_, text, _, expected, problem, _)| {
-                has_visible_content(text) && (problem.is_some() || expected.as_ref() != Some(text))
+                if has_visible_content(text) {
+                    problem.is_some() || expected.as_ref() != Some(text)
+                } else {
+                    expected.as_deref().is_some_and(has_visible_content)
+                }
             })
             || self.tracked.iter().any(|entry| entry.status != SendStatus::Accepted)
     }
@@ -1584,13 +1599,20 @@ impl Drafts {
         self.cancel_confirmation();
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
         let will_unpark = next.is_some_and(|dest| self.saved.iter().any(|(key, ..)| *key == self.key(dest)));
-        // Only text that could actually be parked may claim a slot.
+        let has_text = has_visible_content(&sanitize_draft(current));
+        let mut tried_clear = false;
         if self.target.is_some()
             && self.saved.len().saturating_sub(if will_unpark { 1 } else { 0 }) >= PARKED
-            && has_visible_content(&sanitize_draft(current))
         {
-            self.draft_limit_reached = true;
-            return false;
+            if self.clear_waiting_for_checkpoint(has_text) {
+                // A completed clear need not use one of the bounded slots.
+                self.checkpoint(true);
+                tried_clear = true;
+            }
+            if has_text || self.clear_waiting_for_checkpoint(has_text) {
+                self.draft_limit_reached = true;
+                return false;
+            }
         }
         self.navigation_blocked = false;
         self.draft_limit_reached = false;
@@ -1599,7 +1621,8 @@ impl Drafts {
         self.reader_needs_paint |= self.reader.is_some();
         self.composer_input.retired_ime |= self.system_preedit;
         self.system_preedit = false;
-        self.checkpoint(true);
+        if !tried_clear { self.checkpoint(true); }
+        let retain_clear = self.clear_waiting_for_checkpoint(has_text);
         let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
         let prior_problem = self.checkpoint_problem.take();
         let retired_destination = next.is_some_and(|target| self.retired_restore_targets.contains(&target));
@@ -1646,7 +1669,7 @@ impl Drafts {
             old = clean;
         }
         if let Some(key) = self.target
-            && has_visible_content(&old)
+            && (has_visible_content(&old) || retain_clear)
         {
             self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem, prior_caret));
         }
@@ -3308,6 +3331,116 @@ mod tests {
         assert!(d.bind(2));
         assert_eq!(d.resume(), None);
         assert!(!d.has(room) && d.text.is_empty());
+    }
+
+    #[test]
+    fn m46j_locked_clear_survives_close_reopen_and_reconnect() {
+        let temp = tempfile::tempdir().unwrap();
+        let room = Group(2, 3);
+        let same_room_number = Group(9, 3);
+        let mut session = Drafts::default();
+        session.bind(11);
+        let mut seed = DraftDisk::at(temp.path(), 11).unwrap();
+        let mut other_owner = DraftDisk::at(temp.path(), 22).unwrap();
+        assert!(seed.open(room).is_empty());
+        seed.checkpoint(room, "原 👩🏽‍🚀 e\u{301}", true).unwrap();
+        assert!(seed.open(same_room_number).is_empty());
+        seed.checkpoint(same_room_number, "同名房间", true).unwrap();
+        assert!(other_owner.open(room).is_empty());
+        other_owner.checkpoint(room, "另一账号 👋", true).unwrap();
+        session.disk = Some(DraftDisk::at(temp.path(), 11).unwrap());
+        assert!(session.try_select(Some(room)));
+        assert_eq!(session.text, "原 👩🏽‍🚀 e\u{301}");
+        session.render_connected(room, true);
+        let mut late = DraftDisk::at(temp.path(), 11).unwrap();
+        assert_eq!(late.open(room), "原 👩🏽‍🚀 e\u{301}");
+
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(seed.dir.join("checkpoint.lock")).unwrap();
+        lock.try_lock().unwrap();
+        session.text.clear();
+        session.render_connected(room, false);
+        assert!(session.try_select(None)); // close the chat, not the process
+        assert!(session.try_select(Some(same_room_number)));
+        assert_eq!(session.text, "同名房间");
+        assert!(session.try_select(Some(room)));
+        assert!(session.text.is_empty(), "reopen resurrected the explicitly cleared draft");
+        assert!(!session.has(room));
+        assert_eq!(session.draft_problem(room), Some(DraftProblem::CheckpointUnavailable));
+        assert_eq!(seed.read(room).unwrap(), "原 👩🏽‍🚀 e\u{301}");
+        drop(lock);
+
+        session.render_connected(room, true);
+        assert!(session.text.is_empty() && !session.has(room));
+        assert_eq!(session.draft_problem(room), None);
+        assert_eq!(late.checkpoint(room, "延迟写回", true).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists);
+        assert!(seed.read(room).unwrap().is_empty());
+        assert_eq!(seed.read(same_room_number).unwrap(), "同名房间");
+        assert_eq!(other_owner.read(room).unwrap(), "另一账号 👋");
+    }
+
+    #[test]
+    fn m46j_pending_clear_counts_at_exit_without_deleting_a_newer_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let room = Group(2, 3);
+        let mut session = Drafts::default();
+        session.bind(11);
+        let mut peer = DraftDisk::at(temp.path(), 11).unwrap();
+        peer.open(room);
+        peer.checkpoint(room, "已保存 👋", true).unwrap();
+        session.disk = Some(DraftDisk::at(temp.path(), 11).unwrap());
+        assert!(session.try_select(Some(room)));
+        session.text.clear();
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(peer.dir.join("checkpoint.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(session.exit_blocked(), "failed clear must not be discarded silently by exit");
+        assert!(session.try_select(None));
+        assert!(session.exit_blocked(), "parked clear still needs recovery");
+        drop(lock);
+
+        peer.checkpoint(room, "来自另一编辑面的新草稿", true).unwrap();
+        assert!(session.try_select(Some(room)));
+        assert!(session.text.is_empty());
+        session.render_connected(room, true);
+        assert_eq!(session.draft_problem(room), Some(DraftProblem::CheckpointConflict));
+        assert_eq!(peer.read(room).unwrap(), "来自另一编辑面的新草稿");
+        assert!(session.exit_blocked());
+    }
+
+    #[test]
+    fn m46j_unconfirmed_clear_respects_the_park_limit_without_trapping_a_confirmed_clear() {
+        let temp = tempfile::tempdir().unwrap();
+        let room = Group(2, 3);
+        let mut seed = DraftDisk::at(temp.path(), 11).unwrap();
+        seed.open(room);
+        seed.checkpoint(room, "仍在磁盘的草稿", true).unwrap();
+
+        let mut session = Drafts::default();
+        session.bind(11);
+        session.disk = Some(DraftDisk::at(temp.path(), 11).unwrap());
+        for id in 1..=PARKED as u64 {
+            assert!(session.try_select(Some(Friend(id))));
+            session.text = format!("停车草稿{id}");
+        }
+        assert!(session.try_select(Some(room)));
+        assert_eq!(session.saved.len(), PARKED);
+        assert_eq!(session.text, "仍在磁盘的草稿");
+
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(seed.dir.join("checkpoint.lock")).unwrap();
+        lock.try_lock().unwrap();
+        session.text.clear();
+        assert!(!session.try_select(None));
+        assert_eq!(session.target, Some(room));
+        assert!(session.text.is_empty());
+        assert_eq!(session.saved.len(), PARKED);
+        drop(lock);
+
+        assert!(session.try_select(None));
+        assert_eq!(session.saved.len(), PARKED);
+        assert!(seed.read(room).unwrap().is_empty());
     }
 
     #[test]

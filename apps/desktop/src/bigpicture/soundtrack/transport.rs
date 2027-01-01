@@ -2353,6 +2353,100 @@ mod tests {
     }
 
     #[test]
+    fn m45s_qam_step_fake_ipc_rejects_retired_presentation() {
+        use std::io::Cursor;
+
+        struct FakePeer {
+            replies: Cursor<Vec<u8>>,
+            requests: Vec<u8>,
+        }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        for (delta, target) in [(-1, 10_000), (1, 30_000)] {
+            for case in ["same", "corrected", "replaced", "expired", "cancelled"] {
+                let mut active = Active::new(grant.clone(), 5);
+                let seen = active.grant_seen_at;
+                let stamp = |ms| seen.plus(Duration::from_millis(ms));
+                let publish = |active: &mut Active, generation, duration, at| {
+                    let view = Snapshot { app_id: 4, title: "Fixture".into(), paused: false,
+                        can_next: false, can_previous: false, generation };
+                    assert!(active.worker_clock_readback(5, &grant, generation, Some(view),
+                        Path::new("synthetic-track"),
+                        Some(ClockValues::new(Some(20_000), Some(duration), true)), at));
+                };
+
+                publish(&mut active, 6, 120_000, stamp(1));
+                let clock = active.clock_view(stamp(1)).unwrap();
+                assert!(clock.qam_seek_step(5, 0).is_none());
+                let action = clock.qam_seek_step(5, delta).unwrap();
+                assert_eq!(action.seek_ms(), Some(target));
+                let mut queued = None;
+                assert!(enqueue_transport(&mut active, 6, action, stamp(2), |token, ticket| {
+                    assert_eq!(token, 5);
+                    queued.replace(ticket).is_none()
+                }));
+                let queued = queued.unwrap();
+                let ticket = active.consume_pending(queued, stamp(3)).unwrap();
+                assert!(active.consume_pending(queued, stamp(3)).is_none());
+
+                let duration = if case == "corrected" { 240_000 } else { 120_000 };
+                let generation = if case == "replaced" { 7 } else { 6 };
+                publish(&mut active, generation, duration, stamp(4));
+                if case == "cancelled" {
+                    assert!(active.close_readback(6));
+                }
+                let now = if case == "expired" { ticket.queued_at.plus(FRESH).plus(Duration::from_millis(1)) }
+                    else { stamp(5) };
+                if case == "expired" {
+                    // Keep the new readback fresh, but never refresh the old press.
+                    publish(&mut active, generation, duration, now);
+                }
+                let replies = [
+                    json!({"request_id": 1, "error": "success", "data": 22.5}),
+                    json!({"request_id": 2, "error": "success", "data": duration / 1000}),
+                    json!({"request_id": 3, "error": "success", "data": true}),
+                    json!({"request_id": 4, "error": "success"}),
+                ].map(|v| v.to_string() + "\n").concat();
+                let mut peer = BufReader::new(FakePeer {
+                    replies: Cursor::new(replies.into_bytes()),
+                    requests: Vec::new(),
+                });
+                let result = seek_peer(&mut peer, &mut 0, &mut PlaybackEvents::default(), target,
+                    false, |values| {
+                        assert!(values.admits(target), "{case}: old target must remain in bounds");
+                        active.seek_preflight_current(5, &grant, ticket, values, now)
+                    }).unwrap();
+                let seeks: Vec<Value> = std::str::from_utf8(&peer.get_ref().requests).unwrap().lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|v| v["command"][0] == "seek").collect();
+                if case == "same" {
+                    assert_eq!(result, SeekOutcome::Accepted(22_500));
+                    assert_eq!(seeks.len(), 1);
+                    assert_eq!(seeks[0]["command"], json!(["seek", target as f64 / 1000.0, "absolute+exact"]));
+                } else {
+                    assert_eq!(result, SeekOutcome::NotAccepted, "{case}");
+                    assert!(seeks.is_empty(), "{case}: stale Step reached fake IPC");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn m43d_natural_eof_recovers_only_exact_preflight_refusal() {
         let grant = Grant {
             owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,

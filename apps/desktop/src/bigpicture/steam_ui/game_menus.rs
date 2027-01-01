@@ -1888,6 +1888,16 @@ impl GearInputGuard {
     fn continuous(&self, witness: &GearRowWitness) -> bool {
         self.previous.iter().any(|old| old == witness)
     }
+
+    // A pad follows a shelf, not its ordinal. Only its position (not the
+    // aperture, owner, visit, group or requested membership) may change.
+    fn same_shelf_for_pad(&self, w: &GearRowWitness) -> bool {
+        w.view == GearMenuView::AddToCollection && w.row.local_collection_intent.is_some()
+            && self.previous.iter().any(|old| old.owner == w.owner && old.epoch == w.epoch
+                && old.app == w.app && old.view == w.view && old.visit == w.visit
+                && old.id == w.id && old.clip == w.clip
+                && old.row.local_collection_intent == w.row.local_collection_intent)
+    }
 }
 fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
     primitives::rect_is_finite(rect) && primitives::rect_is_finite(clip)
@@ -1918,8 +1928,14 @@ fn gear_properties_navigation(view: GearMenuView, row: &GearMenuRowSpec) -> bool
     view == GearMenuView::Root && row.key == "properties"
 }
 
+fn gear_horizontal_arrow(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
+    view == GearMenuView::Root && row.has_submenu && !row.unavailable
+        && matches!(row.key, "manage" | "collections" | "remove_collections")
+}
+
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
-    row.host_intent.is_some() || view == GearMenuView::Manage || gear_properties_navigation(view, row)
+    (view == GearMenuView::AddToCollection && row.local_collection_intent.is_some())
+        || row.host_intent.is_some() || view == GearMenuView::Manage || gear_properties_navigation(view, row)
         || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
 }
 
@@ -1984,6 +2000,7 @@ pub(crate) struct GameGearMenuState {
     pub opened_at: f64,
     pending_dir: Option<Dir>,
     pending_press: bool,
+    pub(crate) mixed_arrow_frame: Option<u64>,
     submenu_back_pending: bool,
     submenu_back_frame: Option<u64>,
     submenu_back_from_manage: bool,
@@ -2078,6 +2095,7 @@ impl GameGearMenuState {
             opened_at: if now.is_finite() { now } else { 0.0 },
             pending_dir: None,
             pending_press: false,
+            mixed_arrow_frame: None,
             submenu_back_pending: false,
             submenu_back_frame: None,
             submenu_back_from_manage: false,
@@ -3104,6 +3122,29 @@ pub(crate) fn draw_gear_menu(
     if std::mem::take(&mut state.submenu_back_pending) {
         state.submenu_back_frame = Some(frame);
     }
+    let text_pct = if !model.is_soundtrack && model.gap6_keyboard_play.is_none()
+        && !backdrop_stamp.is_some_and(|(standard, _)| detail_eligible && standard) {
+        super::settings_paint::native_text_scale_pct(ui.ctx())
+    } else { 100 };
+    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+        ui.ctx().viewport_id(), ui.layer_id(), focus::input_context_id(ui.ctx()));
+    let mixed_arrow = state.mixed_arrow_frame == Some(frame);
+    // Return through the original stack, not spatial Focus. Retire the
+    // entire edge before drawing the restored parent (including re-passes).
+    if !mixed_arrow && state.pending_dir == Some(Dir::Left) && !state.pending_press
+        && state.view != GearMenuView::Root && state.root_return_focus.is_some()
+        && state.input_guard.layout_domain == Some(domain)
+        && state.input_guard.frame.and_then(|f| f.checked_add(1)) == Some(frame)
+        && state.submenu_back_frame != Some(frame) && stick_delta == 0.0
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.smooth_scroll_delta.y != 0.0
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))) {
+        state.pop_submenu();
+        state.submenu_back_pending = false;
+        state.submenu_back_frame = Some(frame);
+    }
     let view = state.view;
     let current = cached_gear_rows_with_privacy(ui, model, view, state.account_privacy_projection);
     let rows = current.rows.as_slice();
@@ -3126,10 +3167,6 @@ pub(crate) fn draw_gear_menu(
         .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
     // A standard QA84 stamp already projects the official geometry into this
     // frame. Non-standard Detail scrims still use their live, independent T.
-    let text_pct = if !model.is_soundtrack && model.gap6_keyboard_play.is_none()
-        && !backdrop_stamp.is_some_and(|(standard, _)| detail_eligible && standard) {
-        super::settings_paint::native_text_scale_pct(ui.ctx())
-    } else { 100 };
     let text_s = s * super::settings_paint::text_scale_factor(text_pct.max(100));
     let enlarged = text_pct > 100;
     let scope_label = t!("Local only", @lang current.language);
@@ -3138,8 +3175,6 @@ pub(crate) fn draw_gear_menu(
             parent_rows.as_ref().map_or(&[], |root| root.rows.as_slice()),
             rows, header_title, scope_label, s, text_s)
     } else { (0.0, 0.0) };
-    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
-        ui.ctx().viewport_id(), ui.layer_id(), focus::input_context_id(ui.ctx()));
     if state.input_guard.layout_domain.replace(domain) != Some(domain) {
         state.input_guard.previous.clear();
         state.input_guard.observed.clear();
@@ -3292,7 +3327,8 @@ pub(crate) fn draw_gear_menu(
     let dir = state.pending_dir.take().filter(|_| !input_retired && !collection_selection_retired);
     let press = std::mem::take(&mut state.pending_press) && !input_retired && !collection_selection_retired;
     let fresh_frame = state.input_guard.begin(frame);
-    let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage);
+    let horizontal = dir.is_some_and(|d| matches!(d, Dir::Left | Dir::Right));
+    let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage | GearMenuView::AddToCollection);
     let layer = ui.layer_id();
     let live_surface = ui.is_enabled() && ui.is_visible()
         && ui.memory(|m| m.allows_interaction(layer))
@@ -3314,7 +3350,7 @@ pub(crate) fn draw_gear_menu(
         state.input_guard.drag_blocked = state.scroll.drawer_gesture(ui, &mut state.focus, body_clip, pointer_eligible);
     }
     let drag_blocked = state.input_guard.drag_blocked;
-    if !input_retired && !drag_blocked && modal_chrome.dismissed_outside {
+    if !input_retired && !mixed_arrow && !horizontal && !drag_blocked && modal_chrome.dismissed_outside {
         if side.is_some_and(|(parent, _)| ui.input(|input| {
             input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
         })) {
@@ -3327,11 +3363,12 @@ pub(crate) fn draw_gear_menu(
         return (None, true);
     }
     let before_navigation = state.focus.current;
-    state.focus.begin_drawer(ui, dir, press, |_| false, true);
+    state.focus.begin_drawer(ui, dir.filter(|_| !horizontal && !mixed_arrow),
+        press && !horizontal && !mixed_arrow, |_| false, true);
     let navigation_target = (fresh_frame && pointer_eligible && !drag_blocked
         && super::super::nav_sound::verified_focus_move(dir.is_some(), state.focus.moved,
             before_navigation, state.focus.current)).then_some(state.focus.current).flatten();
-    if local_pointer {
+    if local_pointer || horizontal || mixed_arrow {
         // Register geometry and controller edges with shared Focus, but
         // do not let its generic clicked() emit a premature confirm.
         state.focus.suppress_drawer_pointer();
@@ -3394,6 +3431,7 @@ pub(crate) fn draw_gear_menu(
         } else {
             Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h))
         };
+        let arrow = gear_horizontal_arrow(view, row);
         let guarded = gear_guarded_row(view, row);
         let properties_navigation = gear_properties_navigation(view, row);
         let fully_visible = gear_full_rect(rect, body_clip);
@@ -3417,17 +3455,21 @@ pub(crate) fn draw_gear_menu(
         // Properties enters the existing read-only-capable General page. An
         // offline overlay may prove its own current paint, not a login or
         // permission to mutate anything on that page.
-        let witness_owner = observed_login.or_else(|| properties_navigation
+        let witness_owner = observed_login.or_else(|| (properties_navigation || arrow)
             .then_some((model.steam_account, 0)));
-        let witness = witness_owner.filter(|_| gear_row_witness_eligible(
-            pointer_eligible, passive_return, enabled, stationary, drag_blocked,
+        let returning_opener = arrow && state.submenu_back_frame == Some(frame)
+            && state.focus.current == Some(id) && live_surface && ui.opacity() >= 0.99;
+        let opaque = (!arrow && row.local_collection_intent.is_none()) || ui.opacity() >= 0.99;
+        let witness = witness_owner.filter(|_| opaque && gear_row_witness_eligible(
+            pointer_eligible, passive_return || returning_opener, enabled, stationary, drag_blocked,
             !ui.ctx().will_discard(), fully_visible)).map(|(owner, epoch)| GearRowWitness {
                 owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
                 rect, clip: body_clip,
             });
         let continuous = witness.as_ref().is_some_and(|w| state.input_guard.continuous(w));
+        let same_shelf = witness.as_ref().is_some_and(|w| state.input_guard.same_shelf_for_pad(w));
         let mut released = false;
-        if guarded && pointer_eligible && let Some(w) = &witness && continuous {
+        if guarded && !mixed_arrow && !horizontal && pointer_eligible && let Some(w) = &witness && continuous {
             let existing = prior_tap.as_ref().filter(|tap| &tap.witness == w).cloned();
             if fresh_frame {
                 let (down, release) = gear_contact_edges(&events, w, existing);
@@ -3437,10 +3479,10 @@ pub(crate) fn draw_gear_menu(
                 next_tap = existing;
             }
         }
-        if guarded && let Some(w) = witness {
+        if (guarded || arrow) && let Some(w) = witness {
             state.input_guard.observed.push(w);
         }
-        let local_click = clicked && pointer_eligible && !drag_blocked;
+        let local_click = clicked && pointer_eligible && !drag_blocked && !horizontal && !mixed_arrow;
         let row_ready = pointer_eligible && fresh_frame && !state.input_guard.consumed && continuous;
         let confirmed_click = local_click && (!guarded
             || (row_ready && released && !press && dir.is_none()));
@@ -3448,7 +3490,7 @@ pub(crate) fn draw_gear_menu(
             // A projected or retired release cannot move the focus before
             // the same row/contact check that gates the action. Plain hover
             // still follows the mouse when no contact is in progress.
-            if pointer_eligible && !drag_blocked && resp.hovered() && pointer_moved
+            if pointer_eligible && !mixed_arrow && !drag_blocked && resp.hovered() && pointer_moved
                 && (!guarded || !pointer_busy)
                 && !press && dir.is_none() && state.focus.current != Some(id)
             {
@@ -3466,8 +3508,18 @@ pub(crate) fn draw_gear_menu(
         let hit = if enabled { state.focus.item(&body_ui, id, rect, body_clip, Place::Page) }
             else { focus::Hit { focused: false, activated: false, glow: 0.0, response: None } };
         let pad_edge = hit.activated && press && !pointer_busy && !repeat && dir.is_none() && !state.focus.moved;
-        let activated = if guarded {
-            let valid = row_ready && (pad_edge || confirmed_click);
+        let right = dir == Some(Dir::Right) && arrow && row_ready && hit.focused
+            && before_navigation == Some(id) && !press && !pointer_busy && !repeat
+            && !mixed_arrow && ui.opacity() >= 0.99;
+        let activated = if mixed_arrow || horizontal {
+            if right { state.input_guard.consumed = true; next_tap = None; }
+            right
+        } else if guarded {
+            // Root Manage retains its old login requirement for A/touch. Right
+            // is pure visual navigation and never grants a child write receipt.
+            let valid = (observed_login.is_some() || properties_navigation)
+                && ((row_ready && (pad_edge || confirmed_click))
+                    || (fresh_frame && pointer_eligible && !state.input_guard.consumed && same_shelf && pad_edge));
             if !valid && (hit.activated || local_click) && hit.focused {
                 state.focus.by_pointer = false;
                 state.focus.moved = true;
@@ -3813,7 +3865,7 @@ pub(crate) fn draw_gear_menu(
         );
     }
 
-    state.input_guard.tap = if input_retired || close_menu || !pointer_eligible || drag_blocked
+    state.input_guard.tap = if mixed_arrow || input_retired || close_menu || !pointer_eligible || drag_blocked
         || dir.is_some() || press || wheel != 0.0 || stick_delta != 0.0 {
         None
     } else { next_tap };
@@ -4059,6 +4111,10 @@ impl PropertiesDropdownKind {
         !matches!(self, Self::Language)
     }
 
+    fn can_present(self, writes_ready: bool, running: bool, snapshot: bool) -> bool {
+        !self.requires_idle() || snapshot && (writes_ready || self == Self::SteamInput && running)
+    }
+
     fn is_updates(self) -> bool {
         matches!(self,Self::AutoUpdate|Self::BackgroundDownloads)
     }
@@ -4096,6 +4152,7 @@ struct PropertiesDropdownSession {
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
     steam_input_review: Option<SteamInputReview>,
+    steam_input_browse_only: bool,
     // A staged file is not an applied policy. Only this exact visible sheet
     // can take its token through the final compare, rename, sync and readback.
     steam_input_pending: Option<(u64, u8)>,
@@ -4138,7 +4195,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                steam_input_review: None, steam_input_browse_only: false, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
                 resolution_parent: None, resolution_backdrop: None, resolution_return_pending: false,
                 language_review: None,
             })
@@ -4198,6 +4255,9 @@ impl PropertiesDropdownSession {
     fn with_controller_witness<R>(&self, scope: Option<Id>, live: Option<SteamInputReview>,
         read_now: impl FnOnce() -> Option<Id>, action: impl FnOnce() -> R) -> Option<R>
     {
+        // This is the common last call before both stage and finish. A sheet
+        // opened during play never gains a write ticket, even if play ends.
+        if self.steam_input_browse_only { return None; }
         self.controller_witness_state(scope, live, read_now()).when_current(action)
     }
 
@@ -4551,6 +4611,15 @@ fn properties_dropdown_choice_deliberate(
     ready: bool, moved: bool, idx: usize, controller: Option<usize>, pointer: Option<usize>,
 ) -> bool {
     ready && !moved && (controller == Some(idx) || pointer == Some(idx))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn runtime_confirmation_contact(ui: &Ui) -> (bool, bool) {
+    ui.input(|i| {
+        let held = i.pointer.any_down() || i.any_touches() || i.key_down(egui::Key::Enter);
+        (held, held || i.pointer.any_released() || i.key_released(egui::Key::Enter)
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })))
+    })
 }
 
 fn properties_dropdown_pointer(ui: &Ui) -> (bool, bool, bool) {
@@ -5821,9 +5890,72 @@ fn paint_installed_manage_option(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect
         && complete_row_clip(rect, clip) && complete_row_clip(rect, ui.clip_rect())
 }
 
-// Keep these helpers at module scope. The installed-files body is a block
-// expression included inside the Properties painter. Its nested tests cannot
-// be discovered by the Rust test harness.
+// Inventory completion is App/worker-owned rather than a Properties visit
+// temp. Presentation/input identity remains in the existing visit witnesses.
+use crate::app::InstalledScanState;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PropertiesCopyEvidence { Unobserved, Incomplete, Requested, Unconfirmed, Absent, Unverified, Verified }
+
+impl PropertiesCopyEvidence {
+    fn fallback(self) -> &'static str {
+        match self {
+            Self::Unobserved => t!("Unknown"),
+            Self::Requested => t!("Scan requested"),
+            Self::Unconfirmed => t!("Not confirmed"),
+            Self::Incomplete => t!("Scan incomplete"),
+            Self::Absent => t!("Not installed"),
+            Self::Unverified | Self::Verified => t!("Unavailable"),
+        }
+    }
+}
+
+fn properties_exact_inventory_row(app: AppId, selected: &model::InstalledGame,
+    copies: &[model::InstalledGame]) -> bool {
+    let mut matching = copies.iter().filter(|g| g.app_id == app && g.library == selected.library
+        && g.install_dir == selected.install_dir);
+    selected.app_id == app && matching.next().is_some_and(|g| g.state == selected.state
+        && g.size_on_disk == selected.size_on_disk && g.last_updated == selected.last_updated)
+        && matching.next().is_none()
+}
+
+fn properties_no_copy_evidence(received: bool, incomplete: bool, another_copy: bool) -> PropertiesCopyEvidence {
+    use PropertiesCopyEvidence::*;
+    if !received { Unobserved } else if incomplete { Incomplete } else if another_copy { Unverified } else { Absent }
+}
+
+fn properties_copy_evidence(app: AppId, selected: Option<&model::InstalledGame>,
+    copies: &[model::InstalledGame], received: bool, incomplete: bool, paired: bool) -> PropertiesCopyEvidence {
+    use PropertiesCopyEvidence::*;
+    let Some(g) = selected else {
+        return properties_no_copy_evidence(received, incomplete, copies.iter().any(|g| g.app_id == app));
+    };
+    if !received { Unobserved } else if incomplete { Incomplete }
+    else if paired && properties_exact_inventory_row(app, g, copies) { Verified } else { Unverified }
+}
+
+fn properties_published_copy(local: &local::LocalState, revision: u64, app: AppId,
+    selected: Option<&model::InstalledGame>, scan: InstalledScanState) -> PropertiesCopyEvidence {
+    match scan {
+        InstalledScanState::Requested => return PropertiesCopyEvidence::Requested,
+        InstalledScanState::Unconfirmed => return PropertiesCopyEvidence::Unconfirmed,
+        InstalledScanState::Idle => {}
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (copies, incomplete) = (&local.installations[..], selected.map_or_else(
+        || !local.incomplete_scans.is_empty(), |g| local.incomplete_scans.contains(&g.library)));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (copies, incomplete) = (&local.games[..], false);
+    let paired = revision != 0 && !incomplete && selected.is_some_and(|g| {
+        if !local.libraries.contains(&g.library) { return false; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { local.scanned_library(&g.library).is_ok() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { true }
+    });
+    properties_copy_evidence(app, selected, copies, revision != 0, incomplete, paired)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct InstalledCopy {
     account: model::SteamId,
@@ -6656,6 +6788,19 @@ fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
 // policy entries ordered independently of the backend's persisted byte.
 const STEAM_INPUT_CHOICE_ORDER: [u8; 3] = [2, 0, 1];
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum SteamInputSheetAccess { Browse, Edit }
+
+impl SteamInputSheetAccess {
+    fn current(writes_ready: bool, running: bool) -> Option<Self> {
+        if running { Some(Self::Browse) } else { writes_ready.then_some(Self::Edit) }
+    }
+
+    fn allows_write(self, opened_readonly: bool) -> bool {
+        self == Self::Edit && !opened_readonly
+    }
+}
+
 fn steam_input_choice_index(value: u8) -> Option<usize> {
     STEAM_INPUT_CHOICE_ORDER.iter().position(|&choice| choice == value)
 }
@@ -6672,6 +6817,13 @@ fn w13_properties_steam_input_sheet_has_real_policy_indices_and_cancel_never_wri
     }
     assert_eq!(steam_input_choice_value(3), None);
     assert_eq!(steam_input_choice_index(255), None);
+    let browse = SteamInputSheetAccess::current(false,true).unwrap();
+    assert_eq!(browse,SteamInputSheetAccess::Browse);
+    assert!(!browse.allows_write(false) && !browse.allows_write(true));
+    assert_eq!(SteamInputSheetAccess::current(false,false),None);
+    let idle = SteamInputSheetAccess::current(true,false).unwrap();
+    assert!(!idle.allows_write(true), "exit must not promote a running-game sheet");
+    assert!(idle.allows_write(false));
     let review = SteamInputReview { mode: 0, family_mask: 15, revision: 9 };
     for outcome in [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Selected(3),
         SpDropdownOutcome::Selected(1)] {
@@ -10847,6 +10999,35 @@ fn properties_quota_caption_galley(p: &egui::Painter, mut job: egui::text::Layou
     p.layout_job(job)
 }
 
+/// Passive proof for this frame, shared with Settings. No command or action is carried.
+#[derive(Clone)]
+pub(in crate::bigpicture) struct PropertiesCloudReadout {
+    pub(in crate::bigpicture) connection: Option<std::sync::Arc<()>>,
+    pub(in crate::bigpicture) report_turn: Option<u64>,
+    pub(in crate::bigpicture) hold: Option<&'static str>,
+}
+
+impl PropertiesCloudReadout {
+    pub(in crate::bigpicture) fn refresh_quota(&self, ctx: &egui::Context, state: &mut client::State) {
+        let key = Id::unique("properties-cloud-display-connection");
+        let same = ctx.data_mut(|d| {
+            let old = d.get_temp::<std::sync::Arc<()>>(key);
+            let same = old.as_ref().zip(self.connection.as_ref())
+                .is_some_and(|(old, now)| std::sync::Arc::ptr_eq(old, now));
+            if !same {
+                if let Some(now) = &self.connection { d.insert_temp(key, now.clone()); }
+                else { d.remove::<std::sync::Arc<()>>(key); }
+            }
+            same
+        });
+        if !same { state.retire_properties_quota(); }
+    }
+
+    pub(in crate::bigpicture) fn admits_report(&self, turn: Option<u64>) -> bool {
+        self.connection.is_some() && self.report_turn.is_some() && self.report_turn == turn
+    }
+}
+
 fn properties_cloud_status_text(state: Option<&str>, policy: Option<&str>, not_installed: bool) -> String {
     let state = state.or_else(|| policy.is_none().then(|| t!("Not verified")));
     let mut caption = String::new();
@@ -11056,10 +11237,12 @@ fn paint_property_language_face(
         (well.left() - rect.left() - 2.0 * pad).max(1.0),
     );
     let at = pos2(well.right() - inner - glyph, well.center().y);
-    p.add(egui::Shape::convex_polygon(vec![
-        at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
-        at + vec2(0.0, glyph * 0.55),
-    ], well_ink, Stroke::NONE));
+    if reason.is_none() {
+        p.add(egui::Shape::convex_polygon(vec![
+            at + vec2(-glyph, -glyph * 0.45), at + vec2(glyph, -glyph * 0.45),
+            at + vec2(0.0, glyph * 0.55),
+        ], well_ink, Stroke::NONE));
+    }
     let text_y = well.center().y - value_galley.size().y * 0.5;
     p.with_clip_rect(well.intersect(clip))
         .galley(pos2(well.left() + inner, text_y), value_galley, well_ink);
@@ -11085,10 +11268,20 @@ fn paint_property_language_entry(
                 PropertyLanguageAccess::Deferred(hold) => hold.notice(),
                 _ => detail.unwrap_or_else(|| t!("Read-only")),
             };
+            if focus.current == Some(id) { focus.take_press(); focus.current = None; }
+            let visible = rect.intersect(clip).intersect(ui.clip_rect());
+            if visible.is_positive() && ui.is_visible() && !ui.ctx().will_discard() {
+                ui.interact(visible, id.with("readout"), egui::Sense::hover())
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true,
+                        format!("{}: {value} · {reason}", t!("Language"))));
+            }
             paint_property_language_face(ui, rect, clip, value, s, false, Some(reason));
             false
         }
-        PropertyLanguageAccess::Hidden => false,
+        PropertyLanguageAccess::Hidden => {
+            if focus.current == Some(id) { focus.take_press(); focus.current = None; }
+            false
+        }
     }
 }
 
@@ -11604,6 +11797,64 @@ fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, c
     account_privacy_action_with_button(ui, focus, row, area, clip, key, label, label, card, s)
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn account_dlc_privacy_row(ui: &mut Ui, focus: &mut Focus, game: AppId, child: AppId,
+    name: &str, marked: bool, rect: Rect, clip: Rect, key: Option<Id>, card: bool, s: f32,
+    lang: i18n::Lang) -> Option<(Id, AppId, bool)> {
+    let row = Id::unique(("bp-steam-game-privacy-dlc-row", game, child));
+    let mark = if marked { t!("Private", @lang lang) } else { t!("Not marked as private", @lang lang) };
+    let action = if marked { t!("Unmark as private", @lang lang) } else { t!("Mark as private", @lang lang) };
+    account_privacy_action_with_button(ui, focus, row, rect, clip,
+        key.map(|k| k.with(("dlc-review", child, marked))), &format!("{name} ({child}): {mark}"),
+        action, card, s).then_some((row, child, !marked))
+}
+
+#[test]
+fn m45l_dlc_rows_review_only_the_painted_child_on_pad_and_touch() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 760.0));
+    let first = Id::unique(("bp-steam-game-privacy-dlc-row", 42u32, 100u32));
+    let second = Id::unique(("bp-steam-game-privacy-dlc-row", 42u32, 101u32));
+    let mut focus = Focus::default();
+    focus.current = Some(first);
+    let mut pass = |accept, events, visit| {
+        let mut raw = egui::RawInput { screen_rect: Some(view), time: Some(1.0 + ctx.cumulative_frame_nr() as f64 / 60.0),
+            focused: true, events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        let mut hits = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            focus.begin(ui, None, accept);
+            for (id, marked, top, name) in [(100, false, 50.0, "First"), (101, true, 150.0, "Second")] {
+                let rect = Rect::from_min_size(pos2(30.0, top), vec2(640.0, 60.0));
+                hits.extend(account_dlc_privacy_row(ui, &mut focus, 42, id, name, marked,
+                    rect, view, Some(Id::new(visit)), true, 1.0, i18n::Lang::English));
+            }
+            focus.end(&[first], first);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        hits
+    };
+    assert!(pass(false, vec![], 1u64).is_empty());
+    assert!(pass(false, vec![], 1).is_empty());
+    assert_eq!(pass(true, vec![], 1), [(first, 100, true)]);
+    let pos = pos2(300.0, 175.0);
+    let contact = |down| vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+            phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down,
+            modifiers: Default::default() },
+    ];
+    assert!(pass(false, contact(true), 1).is_empty());
+    assert!(pass(false, contact(false), 2).is_empty(), "a new visit cannot inherit the pressed row");
+    assert!(pass(false, vec![], 2).is_empty());
+    assert!(pass(false, vec![], 2).is_empty());
+    assert!(pass(false, contact(true), 2).is_empty());
+    assert_eq!(pass(false, contact(false), 2), [(second, 101, false)]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     area: Rect, clip: Rect, s: f32, card: bool, scope: Option<AccountPrivacyScope>) -> f32 {
@@ -11691,6 +11942,12 @@ fn paint_account_game_privacy_with_lang(
                     t!("This does not change Steam profile visibility or Steam Networking.", @lang lang),
                     t!("Owned DLC", @lang lang))
             }
+            AccountPrivacyReviewMode::Dlc(child) => {
+                let action = if desired { t!("Mark as private", @lang lang) } else { t!("Unmark as private", @lang lang) };
+                let title = state.apps.as_ref().and_then(|apps| apps.get(&child))
+                    .map(|row| row.name.as_str()).unwrap_or_default();
+                format!("{action}\n{}: {title} ({child})", t!("Owned DLC", @lang lang))
+            }
             AccountPrivacyReviewMode::AlignDlcToGame => {
                 let (align_heading, _, align_note) = account_privacy_align_copy(desired, lang);
                 format!("{align_heading}\n{align_note}\n{}\n{}: {dlc}",
@@ -11738,9 +11995,34 @@ fn paint_account_game_privacy_with_lang(
         let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
             key.map(|k| k.with("refresh")), t!("Refresh", @lang lang), card, s);
         y += row_h + gap;
+        let mut row_review = None;
+        if dlc > 0 {
+            let list_id = Id::unique(("bp-steam-game-privacy-dlc-list", id));
+            let expanded = bp.manage.account_privacy.dlc_expanded();
+            let list_label = format!("{} ({dlc})", t!("Owned DLC", @lang lang));
+            let toggle = account_privacy_action_with_button(ui, &mut bp.focus, list_id, row_at(y), clip,
+                key.map(|k| k.with(("dlc-list", expanded))), &list_label,
+                if expanded { "▾" } else { "▸" }, card, s);
+            y += row_h + gap;
+            if toggle {
+                bp.manage.account_privacy.toggle_dlc_list(scope, state);
+                bp.focus.take_press(); bp.focus.pause_frame(); ui.ctx().request_repaint();
+            } else if expanded {
+                for (child, marked) in bp.manage.account_privacy.dlc_rows(scope, state) {
+                    let name = state.apps.as_ref().and_then(|apps| apps.get(&child))
+                        .map(|row| row.name.as_str()).unwrap_or_default();
+                    if let Some(review) = account_dlc_privacy_row(ui, &mut bp.focus, id, child,
+                        name, marked, row_at(y), clip, key, card, s, lang)
+                    { row_review = Some(review); }
+                    y += row_h + gap;
+                }
+            }
+        }
         let opened = live_scope == Some(scope) && (
             (change && bp.manage.account_privacy.begin_review(scope, state, frame, action_id, !private))
             || (align && bp.manage.account_privacy.begin_review(scope, state, frame, align_id, private))
+            || row_review.is_some_and(|(opener, child, desired)|
+                bp.manage.account_privacy.begin_dlc_review(scope, state, frame, opener, child, desired))
         );
         if opened {
             if let Some(layout) = root_layout {
@@ -12602,8 +12884,15 @@ pub(crate) fn draw_properties(
     top: f32,
     id: AppId,
 ) -> f32 {
+    let proof = (bp.is_steam_skin() && !bp.in_game() && !f.app.demo)
+        .then(|| PropertiesCloudReadout::current(&f.app.state, id));
+    draw_properties_with_cloud(bp, ui, f, top, id, proof)
+}
+
+fn draw_properties_with_cloud(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>,
+    top: f32, id: AppId, cloud: Option<PropertiesCloudReadout>) -> f32 {
     let mut drawn = PropertiesDrawn::default();
-    let height = draw_properties_inner(bp, ui, f, top, id, &mut drawn);
+    let height = draw_properties_inner(bp, ui, f, top, id, &mut drawn, cloud.as_ref());
     // Every return, including soundtrack and modal early exits, must retire
     // old readouts/entrances that this draw did not actually paint.
     let same_page = bp.page() == Page::GameManage(id);
@@ -12655,8 +12944,9 @@ struct PropertiesDrawn {
 
 fn draw_properties_inner(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, top: f32, id: AppId,
-    drawn: &mut PropertiesDrawn,
+    drawn: &mut PropertiesDrawn, cloud: Option<&PropertiesCloudReadout>,
 ) -> f32 {
+    if let Some(proof) = cloud { proof.refresh_quota(ui.ctx(), &mut f.app.state); }
     let frame_s = primitives::sanitize_scale(f.s);
     let screen = ui.ctx().content_rect();
     let ppp = ui.ctx().pixels_per_point();
@@ -12773,6 +13063,7 @@ fn draw_properties_inner(
     let op_busy = op_busy || transfer_state == manage::PropertiesTransferState::Active;
     let running = f.app.state.playing == Some(id);
     let language_write_ready = !op_busy && !running && !launch_pending && f.app.state.launching != Some(id);
+    let steam_input_access = SteamInputSheetAccess::current(language_write_ready, running);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13169,6 +13460,12 @@ fn draw_properties_inner(
             && let Some((parent_extent, offset)) = property_parent_scroll(ui.ctx(), scope)
         {
             restore_properties_scroll(bp, offset);
+            let (restored, pending) = sheet.refresh_completed_runtimes(f.now,
+                |runtime| f.app.state.downloads.get(&runtime).map(|job| job.phase),
+                client::runtime_config::missing_properties_compat_runtime_entries);
+            if pending { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
+            let (held, contact) = runtime_confirmation_contact(ui);
+            let runtime_input_blocked = sheet.runtime_input_blocked(restored, frame, held, contact);
             let work: Vec<_> = sheet.options.iter().map(|(key, _)|
                 sheet.work(key.as_deref(), &f.app.state)).collect();
             let row_labels: Vec<_> = sheet.options.iter().zip(&work).map(|((_, label), work)| {
@@ -13269,7 +13566,7 @@ fn draw_properties_inner(
                 _ => false,
             };
             if matches!(outcome, SpDropdownOutcome::Open) || blocked_choice
-                || (!sheet.armed && matches!(outcome, SpDropdownOutcome::Selected(_)))
+                || ((!sheet.armed || runtime_input_blocked) && matches!(outcome, SpDropdownOutcome::Selected(_)))
             {
                 let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
                 ui.ctx().data_mut(|d| d.insert_temp(compat_back_key, back));
@@ -13362,7 +13659,7 @@ fn draw_properties_inner(
         || !sheet.auto_review_current(auto_update_review)
         || !sheet.update_raw_current(update_policy_review)
         || (sheet.kind == PropertiesDropdownKind::Language && (!language_catalog_current || active_language_hold.is_some()))
-        || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
+        || !sheet.kind.can_present(language_write_ready, running, has_manage_snapshot))
     {
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
@@ -13414,7 +13711,18 @@ fn draw_properties_inner(
             bp.focus.set_first_page_entry(false);
             bp.focus.current = Some(bp.manage.property_tab.id());
             ui.ctx().request_repaint();
-        } else if state == ControllerWitnessState::ReadOnly {
+        } else if sheet.steam_input_browse_only != running {
+            // Do not promote an informational sheet or finish a staged edit after play starts.
+            // Retire its ticket/contact; a new activation on the visible parent is required.
+            retire_properties_dropdown(ui.ctx());
+            dropdown_session = None;
+            retired_dropdown = true;
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.set_first_page_entry(false);
+            reflow_opener = Some(sheet.kind.origin(id));
+            ui.ctx().request_repaint();
+        } else if sheet.steam_input_browse_only || state == ControllerWitnessState::ReadOnly {
             steam_input_readonly = true;
             if let Some(sheet) = dropdown_session.as_mut() { sheet.steam_input_pending = None; }
             // Never consume B/Cancel as a side effect of missing producer evidence.
@@ -13534,9 +13842,12 @@ fn draw_properties_inner(
             &language_observation))
             .with((orig_view.width().to_bits(), orig_view.height().to_bits(), s.to_bits(),
                 super::settings_paint::native_text_scale_pct(ui.ctx())));
+        let readonly_steam_reason = if sheet.steam_input_browse_only {
+            t!("Changes apply when the game restarts.|controller")
+        } else { t!("Not verified") };
         let readonly_steam_labels = steam_input_readonly.then(|| [
             t!("Disable Steam Input"), t!("Use the default settings"), t!("Enable Steam Input"),
-        ].map(|label| format!("{label} · {}", t!("Not verified"))));
+        ].map(|label| format!("{label} · {}", readonly_steam_reason)));
         let language_confirmation = sheet.language_review.and_then(|review| review.index(language_signature));
         if sheet.language_review.is_some() && language_confirmation.is_none() {
             sheet.language_review = None;
@@ -13710,6 +14021,7 @@ fn draw_properties_inner(
                 && (dd_kind != PropertiesDropdownKind::SteamInput || (!ui.ctx().will_discard()
                     && ui.ctx().current_pass_index() == 0
                     && !steam_input_readonly
+                    && steam_input_access.is_some_and(|access| access.allows_write(sheet.steam_input_browse_only))
                     && sheet.controller_witness_state(roster_scope, current_steam_input_review(id),
                         current_property_pad_witness(ui.ctx(), roster_scope)) == ControllerWitnessState::Current)) =>
             {
@@ -14697,7 +15009,7 @@ fn draw_properties_inner(
                 // A later visit/switch/retry cannot consume an earlier completion.
                 // Sync preferences gate file work, not this path-free
                 // metadata read. The official disabled switch still has quota.
-                let quota_allowed = verified && !f.app.demo && live
+                let quota_allowed = verified && !f.app.demo && live && cloud.is_some_and(|c| c.connection.is_some())
                     && !cloud_hit && !pending && !syncing && !launch_pending && !op_busy && !running
                     && !activity.locks_actions() && f.app.state.launching != Some(id)
                     && f.app.state.restoring.is_none() && property_view_clear(bp, ui, id, has_inline_confirm);
@@ -14747,7 +15059,8 @@ fn draw_properties_inner(
                 let wall_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
                 let displayed=crate::builtin::library::Library::current_cloud_property_report(
-                    &f.app.state,id,report.as_ref());
+                    &f.app.state,id,report.as_ref()).filter(|_| cloud.is_none_or(|c|
+                        c.admits_report(f.app.state.cloud_readout_stamp(id).map(|s| s.turn))));
                 let notice = crate::builtin::library::Library::cloud_property_notice(
                     live,checking || syncing,pending,displayed,wall_now)
                     .or_else(|| activity.message().map(str::to_owned));
@@ -14758,7 +15071,9 @@ fn draw_properties_inner(
                 } else {
                     None
                 };
-                let state = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                let state = if let Some(reason) = cloud.and_then(|c| c.hold) {
+                    Some(reason.to_owned())
+                } else if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
                     Some(reason.to_owned())
                 } else if live && file_controls && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
                     Some(t!("The selected game installation is unavailable.").to_string())
@@ -15626,19 +15941,17 @@ fn draw_properties_inner(
 
             // Both fields correspond to the exact selected install, not the
             // public branch catalog, another copy or the wall-clock now.
-            let build_id = installed.as_ref().and_then(|_| {
-                (bp.manage.app_id == Some(id) && bp.manage.installed_build.0 > 0)
-                    .then_some(bp.manage.installed_build.0)
-            });
-            let last_update = installed.as_ref().and_then(|g| g.last_updated).filter(|&time| time > 0);
-            let install_missing = if installed.is_some() { t!("Unavailable") } else { t!("Not installed") };
+            let request = f.app.installed_scan_state(f.now);
+            let evidence = properties_published_copy(&f.app.local, f.app.local_rev, id, installed.as_ref(), request);
+            let exact = installed.as_ref().filter(|_| evidence == PropertiesCopyEvidence::Verified);
+            let build = bp.manage.installed_build_for_copy(id, exact).map(|(build, _)| build.to_string());
+            let updated = exact.and_then(|g| g.last_updated).filter(|&t| t != 0)
+                .map(|time| format!("{} UTC", ui::date_time(time)));
             let app_id = id.to_string();
-            let build = build_id.map(|build| build.to_string());
-            let updated = last_update.map(|time| format!("{} UTC", ui::date_time(time)));
             let rows = [
                 (t!("App ID"), app_id.as_str()),
-                (t!("Build ID"), build.as_deref().unwrap_or(install_missing)),
-                (t!("Installed content updated"), updated.as_deref().unwrap_or(install_missing)),
+                (t!("Build ID"), build.as_deref().unwrap_or(evidence.fallback())),
+                (t!("Installed content updated"), updated.as_deref().unwrap_or(evidence.fallback())),
             ];
             for (label, value) in rows {
                 if odin_body {
@@ -16469,7 +16782,7 @@ fn draw_properties_inner(
 
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     let new_sheet = active_dropdown.and_then(|kind| {
-        if (kind.requires_idle() && (!language_write_ready || !has_manage_snapshot))
+        if !kind.can_present(language_write_ready, running, has_manage_snapshot)
             || (kind == PropertiesDropdownKind::Language && active_language_hold.is_some())
         {
             return None;
@@ -16496,6 +16809,7 @@ fn draw_properties_inner(
                 return None;
             }
             sheet.steam_input_review = Some(review);
+            sheet.steam_input_browse_only = steam_input_access? == SteamInputSheetAccess::Browse;
             sheet.steam_input_devices = Some(devices);
             sheet.steam_input_scope = roster_scope;
         }
@@ -17455,6 +17769,17 @@ mod tests {
     // constructor chooses its transport from argv, so select its isolated demo
     // transport in a child instead of mutating process-wide config in other tests.
     #[test]
+    fn m44z_updates_and_installed_files_require_exact_published_copy() {
+        run_properties_frames_fixture(PropertiesFixture::CopyEvidence);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m44z_open_properties_runtime_recovery_requires_new_selection() {
+        run_properties_frames_fixture(PropertiesFixture::RuntimeEntry);
+    }
+
+    #[test]
     fn wave7_draw_properties_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::General);
     }
@@ -17462,6 +17787,11 @@ mod tests {
     #[test]
     fn w53_m43g_installed_unknown_acf_rescan_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::AcfRescan);
+    }
+
+    #[test]
+    fn w53_installed_files_rescan_reentry_retains_latest_inventory() {
+        run_properties_frames_fixture(PropertiesFixture::ScanReentry);
     }
 
     #[test]
@@ -17600,6 +17930,7 @@ mod tests {
                 open_controller(&mut bp, APP, 0.4, true);
                 let target = Id::unique(("properties-controller-target", APP));
                 let face = Id::unique(("properties-controller-face", APP));
+                let reset = Id::unique(("properties-controller-face-inherit", APP));
                 // Negative entry only: briefly hide this exact synthetic
                 // copy from both in-memory projections, never a real path.
                 let omit_copy = std::cell::Cell::new(false);
@@ -17681,7 +18012,9 @@ mod tests {
                         if let Some((rect, Place::Page)) = bp.focus.focused()
                             && bp.focus.current == Some(row)
                             && view.shrink2(vec2(0.0, 94.0)).contains_rect(rect) {
-                            let title = if row == target { t!("Virtual controller target") } else { t!("Controller button labels") };
+                            let title = if row == target { t!("Virtual controller target") }
+                                else if row == reset { t!("Follow global") }
+                                else { t!("Controller button labels") };
                             let explicit = crate::bigpicture::qa_state::lookup_explicit_label(Some(row), rect);
                             let shapes = frame_shapes.borrow();
                             // Stacked/card rows publish an explicit label. The inline
@@ -17768,6 +18101,42 @@ mod tests {
                 let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
                 assert_eq!(bp.focus.current, moved, "readback cannot steal explicitly moved focus");
 
+                // Exercise the actual third Properties row (not just the JSON setter).
+                let original = mailbox.pref_for_test(APP);
+                let other = mailbox.pref_for_test(OTHER);
+                assert_eq!(original.face_layout, Some(FaceButtonLayout::NintendoABXY));
+                let (scroll, _) = reveal(&mut bp, &mut tick, reset);
+                quiet(&mut bp, &mut tick, scroll);
+                let before = mailbox.counts();
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 1, before.1));
+                assert!(mailbox.reply(false));
+                let failed = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                assert!(failed.iter().any(|s| s == t!("Could not save controller settings.")));
+                assert_eq!(mailbox.pref_for_test(APP), original);
+                quiet(&mut bp, &mut tick, scroll);
+                bp.focus.current = Some(reset);
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 1, before.1 + 1), "Retry reads; it never repeats the reset");
+                assert!(mailbox.reply(true));
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                let (scroll, _) = reveal(&mut bp, &mut tick, reset);
+                quiet(&mut bp, &mut tick, scroll);
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 2, before.1 + 1));
+                assert!(mailbox.reply(true));
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                quiet(&mut bp, &mut tick, scroll);
+                let restored = mailbox.pref_for_test(APP);
+                assert_eq!(restored.face_layout, None);
+                assert_eq!(restored.target, original.target);
+                assert_eq!(mailbox.pref_for_test(OTHER), other);
+                assert_eq!(mailbox.counts(), (before.0 + 2, before.1 + 1));
+                mailbox.set_global_face_for_test(FaceButtonLayout::NintendoABXY);
+
                 for retire in 0..4 {
                     let (scroll, _) = reveal(&mut bp, &mut tick, target);
                     quiet(&mut bp, &mut tick, scroll);
@@ -17804,6 +18173,13 @@ mod tests {
                     assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
                     assert_eq!(mailbox.counts().0, before.0 + 1);
                     assert_ne!(bp.focus.current, Some(target), "new or uncovered visit cannot revive the old focus bookmark");
+                    if retire == 0 {
+                        let (s, _) = reveal(&mut bp, &mut tick, face);
+                        let ink = tick(&mut bp, Some(APP), s, None, false, false, vec![]);
+                        assert!(ink.iter().any(|x| x == face_layout_label(FaceButtonLayout::NintendoABXY)));
+                        assert!(ink.iter().any(|x| x == t!("Global settings")));
+                        assert_eq!(mailbox.pref_for_test(APP).face_layout, None);
+                    }
                 }
                 // A Controller route does not itself confer a read or write
                 // permission. Exercise a new visit with a covered real body,
@@ -18478,6 +18854,119 @@ mod tests {
     }
 
 
+    #[cfg(target_os = "linux")]
+    fn exercise_open_runtime_entry(scene: &mut PropertiesFrames<'_>) {
+        use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+        use model::DownloadPhase::{Done, Downloading, Queued};
+        const TOOL: &str = "m44z-fixture-arm64";
+        const RUNTIME: AppId = 715_001;
+        let root = local::find_steam_root().expect("isolated Steam root");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture HOME"));
+        let preview = client::store::preview_root().expect("demo-only child");
+        assert!(root.starts_with(&home) || root.starts_with(&preview));
+        let make_tool = |leaf: &str| {
+            let dir = root.join("compatibilitytools.d").join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{TOOL}" {{ "display_name" "M44Z synthetic tool" }} }} }}"#)).unwrap();
+            fs::write(dir.join("toolmanifest.vdf"), format!(
+                r#""manifest" {{ "commandline" "/proton" "require_tool_appid" "{RUNTIME}" }}"#)).unwrap();
+            // Inert ELF identity fixture; never launch the command.
+            let mut header = [0_u8; 120];
+            header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            header[16] = 3; header[18] = 183; header[20] = 1;
+            header[32] = 64; header[52] = 64; header[54] = 56; header[56] = 1;
+            fs::write(dir.join("proton"), header).unwrap();
+            fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        let original = make_tool("m44z-original");
+        let apps = root.join("steamapps"); let runtime = apps.join("common/m44z-runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(apps.join(format!("appmanifest_{RUNTIME}.acf")), format!(
+            r#""AppState" {{ "appid" "{RUNTIME}" "installdir" "m44z-runtime" "StateFlags" "4" }}"#)).unwrap();
+        let entry = runtime.join("_v2-entry-point");
+        let id = scene.id;
+        scene.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().launch = vec![
+            model::LaunchOption { executable: "fixture.exe".into(), os_list: "windows".into(), ..Default::default() }];
+        assert!(scene.app.local.games.is_empty());
+        let size = vec2(1280., 720.); let offset = Cell::new(0.0);
+        let draw = |s: &mut PropertiesFrames<'_>, a, events, reject| {
+            s.frame_events(None, a, 0, size, events, offset.get(), reject);
+        };
+        let open = |s: &mut PropertiesFrames<'_>| {
+            s.bp.manage.property_tab = GamePropertiesTab::Compatibility;
+            s.bp.focus.current = Some(GamePropertiesTab::Compatibility.id());
+            for _ in 0..3 { draw(s, false, vec![], false); }
+            s.bp.focus.current = Some(Id::unique(("bp-manage-compat-tool", id)));
+            for _ in 0..2 { draw(s, false, vec![], false); }
+            draw(s, true, vec![], false);
+            for _ in 0..2 { draw(s, false, vec![], false); }
+            assert!(s.bp.manage.gap5_tools.is_some(), "real Compatibility sheet must stay open");
+        };
+        let row = |s: &PropertiesFrames<'_>, key: Option<&str>| {
+            let sheet = s.bp.manage.gap5_tools.as_ref().unwrap();
+            let input_key = compat_picker_input_key(s.ctx());
+            let (opened, _) = s.ctx.data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(input_key)).unwrap();
+            let idx = sheet.options.iter().position(|(k, _)| k.as_deref() == key).unwrap();
+            Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,
+                &sheet.path, &sheet.options, &sheet.current, s.bp.page_since.to_bits(), opened,
+                s.app.state.launch_epoch)).with(idx)
+        };
+        let status = |s: &PropertiesFrames<'_>, expected: manage::Gap5Work| {
+            let sheet = s.bp.manage.gap5_tools.as_ref().expect("no automatic selection");
+            assert_eq!(sheet.work(Some(TOOL), &s.app.state), expected);
+            let (_, label) = sheet.options.iter().find(|(k, _)|k.as_deref() == Some(TOOL)).unwrap();
+            let shown = expected.label().map_or_else(||label.clone(), |w|format!("{label} - {w}"));
+            assert!(s.last_labels.iter().any(|s| s == &shown), "missing painted row {shown:?}: {:?}", s.last_labels);
+        };
+        let job = |s: &mut PropertiesFrames<'_>, app_id, phase| {
+            s.app.state.downloads.insert(app_id, model::DownloadStatus {app_id, phase, ..Default::default()});
+        };
+        open(scene); status(scene, manage::Gap5Work::MissingRuntime);
+        job(scene, RUNTIME + 1, Done); draw(scene, false, vec![], false);
+        status(scene, manage::Gap5Work::MissingRuntime);
+        for (phase, expected) in [(Queued, manage::Gap5Work::Queued), (Downloading, manage::Gap5Work::Downloading),
+                                  (Done, manage::Gap5Work::MissingRuntime)] {
+            job(scene, RUNTIME, phase); draw(scene, false, vec![], false); status(scene, expected);
+        }
+        let named = row(scene, Some(TOOL));
+        scene.bp.focus.current = Some(named); draw(scene, false, vec![], false);
+        assert_eq!(scene.bp.focus.current, Some(named));
+        let pos = scene.bp.focus.focused().unwrap().0.center();
+        let pointer = |down| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed: down, modifiers: egui::Modifiers::NONE };
+        let touch = |phase| egui::Event::Touch { device_id:egui::TouchDeviceId(7), id:egui::TouchId(1), phase, pos, force:None };
+        draw(scene, false, vec![egui::Event::PointerMoved(pos), touch(egui::TouchPhase::Start), pointer(true)], false);
+        fs::write(&entry, b"synthetic entry only").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        offset.set(1.1);
+        draw(scene, false, vec![touch(egui::TouchPhase::End), pointer(false)], false);
+        status(scene, manage::Gap5Work::Idle);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "pre-proof release is not consent");
+        draw(scene, false, vec![], false);
+        scene.bp.focus.current = Some(named); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], false);
+        assert_eq!(client::runtime_config::get(id).compat_tool.as_deref(), Some(TOOL), "fresh A on the original registration");
+        assert!(scene.bp.manage.gap5_tools.is_none());
+
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        open(scene); status(scene, manage::Gap5Work::MissingRuntime);
+        scene.bp.focus.current = Some(row(scene, None)); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], false);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "Automatic resets even if inherited work is blocked");
+
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        open(scene); status(scene, manage::Gap5Work::Idle);
+        let old = row(scene, Some(TOOL));
+        fs::rename(original.join("compatibilitytool.vdf"), original.join("m44z-retired.vdf")).unwrap();
+        make_tool("m44z-replacement");
+        scene.bp.focus.current = Some(old); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], true);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "same key in another directory is not the opened row");
+        assert!(scene.app.state.playing.is_none() && scene.app.state.launching.is_none());
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PropertiesFixture {
         General,
@@ -18490,7 +18979,10 @@ mod tests {
         UpdatesReturn,
         UpdatesRetire,
         UpdatesReturnEdges,
+        CopyEvidence,
+        RuntimeEntry,
         AcfRescan,
+        ScanReentry,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -18505,8 +18997,11 @@ mod tests {
                 PropertiesFixture::RailRefresh => "w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced",
                 PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
                 PropertiesFixture::Overlay => "m34q_overlay_general_readback_real_page",
+                PropertiesFixture::CopyEvidence => "m44z_updates_and_installed_files_require_exact_published_copy",
+                PropertiesFixture::RuntimeEntry => "m44z_open_properties_runtime_recovery_requires_new_selection",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::AcfRescan => "w53_m43g_installed_unknown_acf_rescan_multiframe",
+                PropertiesFixture::ScanReentry => "w53_installed_files_rescan_reentry_retains_latest_inventory",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
                 PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
@@ -18543,7 +19038,7 @@ mod tests {
         assert!(app.demo);
         #[cfg(target_os = "linux")]
         if !cloud_only && !matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire
-            | PropertiesFixture::UpdatesReturnEdges | PropertiesFixture::AcfRescan) {
+            | PropertiesFixture::UpdatesReturnEdges | PropertiesFixture::AcfRescan | PropertiesFixture::ScanReentry) {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -18579,7 +19074,7 @@ mod tests {
         } else { None };
 
         for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
-            if cloud_only && !installed { continue; }
+            if cloud_only && !installed || case == PropertiesFixture::RuntimeEntry && installed { continue; }
             app.state.apps = Some([(id, model::OwnedApp {
                 app_id: id, name: name.into(), kind: "game".into(),
                 supported_languages: if cloud_only { vec!["english".into(), "schinese".into()] } else { vec![] },
@@ -18613,8 +19108,8 @@ mod tests {
                 app.local.scanned_volumes.clear();
                 app.local.scanned_volume_gen = 0;
             }
-            if case == PropertiesFixture::AcfRescan {
-                exercise_installed_acf_rescan(&mut app, &ctx, id, profile.path());
+            if matches!(case,PropertiesFixture::AcfRescan|PropertiesFixture::ScanReentry) {
+                exercise_installed_acf_rescan(&mut app,&ctx,id,profile.path(),case==PropertiesFixture::ScanReentry);
                 println!("{DONE}");
                 return;
             }
@@ -18709,7 +19204,7 @@ mod tests {
                 println!("{DONE}");
                 return;
             }
-            if installed && !cloud_only && case != PropertiesFixture::Overlay && case != PropertiesFixture::CompatCatalog { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
+            if installed && !cloud_only && !matches!(case, PropertiesFixture::Overlay | PropertiesFixture::CompatCatalog | PropertiesFixture::CopyEvidence | PropertiesFixture::RuntimeEntry) { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -18724,11 +19219,78 @@ mod tests {
             bp.focus.current = Some(general.id());
             assert_eq!(
                 crate::test_textures::context_resident_image(&ctx, egui::TextureId::default()).is_some(),
-                !installed,
+                !installed && case != PropertiesFixture::RuntimeEntry,
                 "font atlas must stay resident across reused-Context PropertiesFrames runs"
             );
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
+            let synthetic_actor = cloud_only.then(|| (app.state.steam_id, std::sync::Arc::new(()), true));
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, synthetic_actor, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
+            if case == PropertiesFixture::CopyEvidence {
+                crate::builtin::with_language(i18n::Lang::English, || {
+                    let mut a = scene.app.local.games[0].clone();
+                    a.last_updated = Some(1_700_000_000);
+                    let mut b = a.clone(); b.library = move_dest.clone();
+                    b.install_dir = move_dest.join("steamapps/common/other"); b.last_updated = Some(1_800_000_000);
+                    let check = |scene: &mut PropertiesFrames<'_>, build: &str, stamp: &str, files: Option<&str>| {
+                        let pair = |words: &[String], label: &str, val: &str| {
+                            words.iter().any(|s| s == &format!("{label}: {val}"))
+                                || words.windows(2).any(|p| p[0] == val && p[1] == label || p[0] == label && p[1] == val)
+                        };
+                        scene.bp.manage.property_tab = GamePropertiesTab::Updates;
+                        scene.bp.focus.current = Some(GamePropertiesTab::Updates.id());
+                        scene.frame(None, false, 0);
+                        assert!(pair(&scene.last_labels, "App ID", &scene.id.to_string()), "{:?}", scene.last_labels);
+                        assert!(pair(&scene.last_labels, "Build ID", build), "{:?}", scene.last_labels);
+                        assert!(pair(&scene.last_labels, "Installed content updated", stamp), "{:?}", scene.last_labels);
+                        if let Some(status) = files {
+                            scene.bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                            scene.bp.focus.current = Some(GamePropertiesTab::InstalledFiles.id());
+                            scene.frame(None, false, 0);
+                            assert!(pair(&scene.last_labels, "Installed Files", status), "{:?}", scene.last_labels);
+                        }
+                    };
+                    scene.app.local.games.clear(); scene.app.local_rev = 0;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    scene.app.local.installations.clear();
+                    check(&mut scene, "Unknown", "Unknown", Some("Unknown"));
+                    scene.app.local_rev += 1;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        scene.app.local.incomplete_scans.push(a.library.clone());
+                        check(&mut scene, "Scan incomplete", "Scan incomplete", Some("Scan incomplete"));
+                        scene.app.local.incomplete_scans.clear();
+                        scene.app.local.installations.push(b);
+                        // There is no selected A; existence of B is not absence or A's metadata.
+                        check(&mut scene, "Unavailable", "Unavailable", Some("Unavailable"));
+                        scene.app.local.games.push(a.clone());
+                        check(&mut scene, "Unavailable", "Unavailable", None);
+                        scene.app.local.games.clear(); scene.app.local.installations.clear();
+                    }
+                    check(&mut scene, "Not installed", "Not installed", Some("Not installed"));
+                    let now=1.0+scene.ctx.cumulative_frame_nr() as f64/60.0;
+                    assert!(scene.app.reserve_installed_scan(scene.ctx,now));
+                    let first=scene.app.test_take_installed_scan(scene.ctx).expect("exact synthetic dispatch");
+                    check(&mut scene,"Scan requested","Scan requested",Some("Scan requested"));
+                    assert!(!scene.app.test_deliver_local_reload(scene.ctx,first,None));
+                    check(&mut scene,"Not confirmed","Not confirmed",Some("Not confirmed"));
+                    let now=1.0+scene.ctx.cumulative_frame_nr() as f64/60.0;
+                    assert!(scene.app.reserve_installed_scan(scene.ctx,now));
+                    let next=scene.app.test_take_installed_scan(scene.ctx).expect("fresh synthetic dispatch");
+                    let mut snapshot=scene.app.local.clone();
+                    snapshot.games.push(a.clone());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    snapshot.installations.push(a.clone());
+                    assert!(scene.app.test_deliver_local_reload(scene.ctx,next,Some(snapshot)));
+                    check(&mut scene, "17", &format!("{} UTC", ui::date_time(a.last_updated.unwrap())), None);
+                    assert_eq!(scene.app.local.games[0].install_dir, a.install_dir);
+                });
+                println!("{DONE}"); return;
+            }
+            #[cfg(target_os = "linux")]
+            if case == PropertiesFixture::RuntimeEntry {
+                crate::builtin::with_language(i18n::Lang::English, || exercise_open_runtime_entry(&mut scene));
+                println!("{DONE}"); return;
+            }
             #[cfg(target_os = "linux")]
             if case == PropertiesFixture::CompatCatalog {
                 let compat=GamePropertiesTab::Compatibility;
@@ -18974,7 +19536,7 @@ mod tests {
     }
 
     fn exercise_installed_acf_rescan(
-        app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path,
+        app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path, reentry: bool,
     ) {
         let source = profile.join("acf-rescan-source");
         let destination = profile.join("acf-rescan-destination");
@@ -18988,7 +19550,7 @@ mod tests {
         let acf = source.join("steamapps").join(format!("appmanifest_{id}.acf"));
         // Use the normal scanner on a synthetic ACF; never execute the actions
         // below or put a production client behind the isolated test frame.
-        let publish = |app: &mut crate::app::SteamApp, field: &str, expected: u64| {
+        let publish = |app: &mut crate::app::SteamApp, field: &str, expected: u64, stamp: Option<crate::app::LocalReloadStamp>| {
             std::fs::write(&acf, format!(
                 r#""AppState" {{ "appid" "{id}" "name" "{folder}" "installdir" "{folder}" "StateFlags" "4" "buildid" "17" {field} }}"#
             )).unwrap();
@@ -18999,6 +19561,7 @@ mod tests {
             assert_eq!(inventory.games[0].app_id, id);
             assert_eq!(inventory.games[0].library, source);
             assert_eq!(inventory.games[0].size_on_disk, expected);
+            let mut snapshot=app.local.clone();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 assert!(inventory.scanned_library(&source).is_ok());
@@ -19006,16 +19569,17 @@ mod tests {
                 assert!(inventory.incomplete_scans.is_empty());
                 assert_eq!(inventory.installations.len(), 1);
                 assert_eq!(inventory.installations[0].size_on_disk, expected);
-                app.local.installations = inventory.installations;
-                app.local.incomplete_scans = inventory.incomplete_scans;
-                app.local.scanned_volumes = inventory.scanned_volumes;
-                app.local.scanned_volume_gen = inventory.scanned_volume_gen;
+                snapshot.installations = inventory.installations;
+                snapshot.incomplete_scans = inventory.incomplete_scans;
+                snapshot.scanned_volumes = inventory.scanned_volumes;
+                snapshot.scanned_volume_gen = inventory.scanned_volume_gen;
             }
-            app.local.games = inventory.games;
-            app.local.libraries = inventory.libraries;
-            app.local_rev = app.local_rev.checked_add(1).unwrap();
+            snapshot.games = inventory.games;
+            snapshot.libraries = inventory.libraries;
+            let stamp=stamp.unwrap_or_else(|| app.test_begin_generic_reload());
+            assert!(app.test_deliver_local_reload(ctx,stamp,Some(snapshot)));
         };
-        publish(app, "", 0);
+        publish(app, "", 0,None);
         let rail = GamePropertiesTab::InstalledFiles;
         let move_id = Id::unique(("bp-installed-move-picker", id));
         let verify_id = Id::unique(("bp-manage-verify", id));
@@ -19033,10 +19597,12 @@ mod tests {
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
+        let offset=std::cell::Cell::new(0.0);
         let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                     textures: &mut crate::test_textures::FrameTextures, a: bool, events: Vec<egui::Event>| {
-            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0+offset.get();
             let mut actions = Vec::new();
+            let mut stamp=None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
             }, |ui| {
@@ -19048,52 +19614,163 @@ mod tests {
                     lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
                 };
                 draw_properties(bp, &mut content, &mut f, view.top(), id);
+                if f.actions.iter().any(|a|matches!(a,extensions::Action::ReloadLocal)) {
+                    stamp=f.app.test_take_installed_scan(ui.ctx());
+                }
                 bp.focus.end(&[bp.preferred.unwrap_or(rail.id())], rail.id());
             });
             textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
-            (labels, actions)
+            (labels, actions, stamp)
         };
         let has_label = |labels: &[String], label: &str| labels.iter().any(|ink| ink.contains(label));
         crate::builtin::with_language(i18n::Lang::English, || {
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(has_label(&labels, t!("Unknown")));
             assert!(has_label(&labels, t!("Rescan libraries")) && bp.focus.exists(scan));
             assert!(actions.is_empty());
 
             bp.focus.current = Some(scan);
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            let (_, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            let (_, actions, r1) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(matches!(actions.as_slice(), [extensions::Action::ReloadLocal]));
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            let r1=r1.expect("real Installed Files activation reserves exact worker");
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Scan requested")));
             assert!(actions.is_empty(), "pending scan cannot dispatch again");
 
-            publish(app, r#""SizeOnDisk" "nonnumeric""#, 0);
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            if reentry {
+                let old_visit=bp.page_focus_epoch;
+                let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
+                bp.back(now); bp.open(Page::GameManage(id),now+0.01);
+                assert_ne!(bp.page_focus_epoch,old_visit);
+                bp.manage.property_tab=rail; bp.focus.current=Some(rail.id());
+                let (labels,actions,stamp)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty() && stamp.is_none(),"old A in fresh visit cannot replay");
+                // Generic refresh publishes the same current inventory, but is
+                // not the installed request's terminal. Both Properties lanes wait.
+                let generic=app.test_begin_generic_reload();
+                let mut generic_snapshot=app.local.clone();
+                generic_snapshot.games[0].size_on_disk=4096;
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {generic_snapshot.installations[0].size_on_disk=4096;}
+                assert!(app.test_deliver_local_reload(ctx,generic,Some(generic_snapshot)));
+                bp.manage.property_tab=GamePropertiesTab::Updates;
+                bp.focus.current=Some(GamePropertiesTab::Updates.id());
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty());
+                bp.manage.property_tab=rail; bp.focus.current=Some(rail.id());
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && !has_label(&labels,&ui::bytes(4096)));
+                assert!(actions.is_empty());
+                offset.set(16.0);
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not confirmed")) && has_label(&labels,t!("Unknown")));
+                assert!(actions.is_empty());
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r2)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r2=r2.expect("fresh A after timeout creates another exact worker");
+                assert_ne!(r1,r2);
+                let mut latest=app.local.clone();
+                let stale=latest.clone();
+                latest.games[0].size_on_disk=2048;
+                latest.games[0].last_updated=Some(1_700_000_000);
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {latest.installations[0].size_on_disk=2048; latest.installations[0].last_updated=Some(1_700_000_000);}
+                assert!(app.test_deliver_local_reload(ctx,r2,Some(latest)));
+                let rev=app.local_rev;
+                assert!(!app.test_deliver_local_reload(ctx,r1,Some(stale)));
+                assert_eq!(app.local_rev,rev);
+                assert_eq!(app.local.games[0].size_on_disk,2048);
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(has_label(&labels,&ui::bytes(2048)) && !has_label(&labels,t!("Scan requested")));
+                assert!(actions.is_empty(),"held old A cannot become another action");
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                // Same-name volume replacement/missing fresh proof must not
+                // inherit the previous complete receipt. No actual remount.
+                let generic=app.test_begin_generic_reload();
+                let mut changed=app.local.clone();
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {
+                    let (_,proof)=changed.scanned_volumes.iter_mut().find(|(path,_)|path==&source).unwrap();
+                    *proof=Err(local::odin_storage::StorageError::LibraryChanged);
+                }
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+                {changed.games[0].size_on_disk=0;}
+                assert!(app.test_deliver_local_reload(ctx,generic,Some(changed)));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Unknown")) && !has_label(&labels,&ui::bytes(2048)));
+                assert!(actions.is_empty());
+                // A current exact failure retains Not confirmed, not a
+                // fabricated empty inventory or authorization.
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r3)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r3=r3.expect("fresh scan on changed/unknown copy");
+                assert!(!app.test_deliver_local_reload(ctx,r3,None));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not confirmed")) && has_label(&labels,t!("Unknown")));
+                assert!(actions.is_empty());
+                bp.focus.current=Some(scan);
+                let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(actions.is_empty());
+                let (_,actions,r4)=tick(app,&mut bp,&mut textures,true,vec![]);
+                assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
+                let r4=r4.expect("fresh retry after exact failure");
+                let mut empty=app.local.clone();
+                empty.games.clear();
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                {empty.installations.clear();empty.incomplete_scans.clear();}
+                let rev=app.local_rev;
+                app.state.steam_id+=1;
+                app.state.launch_epoch+=1;
+                assert!(!app.test_deliver_local_reload(ctx,r4,Some(empty.clone())));
+                assert_eq!(app.local_rev,rev);
+                assert_eq!(app.installed_scan_state(18.0),InstalledScanState::Idle);
+                // Exact fresh scan of a complete empty inventory for the
+                // current login: genuine absence, never inferred from failure.
+                let now=1.0+ctx.cumulative_frame_nr() as f64/60.0+offset.get();
+                assert!(app.reserve_installed_scan(ctx,now));
+                let exact_empty=app.test_take_installed_scan(ctx).unwrap();
+                assert!(app.test_deliver_local_reload(ctx,exact_empty,Some(empty)));
+                let (labels,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
+                assert!(has_label(&labels,t!("Not installed")));
+                assert!(actions.is_empty());
+                return;
+            }
+            publish(app, r#""SizeOnDisk" "nonnumeric""#, 0,Some(r1));
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, t!("Unknown")) && has_label(&labels, t!("Rescan libraries")));
             assert!(actions.is_empty(), "an old A edge cannot start a scan in the new publication");
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
             let pos = ctx.read_response(scan).expect("fully painted recovery button").rect.center();
             let button = |pressed| egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
-            let (_, actions) = tick(app, &mut bp, &mut textures, false,
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false,
                 vec![egui::Event::PointerMoved(pos), button(true)]);
             assert!(actions.is_empty());
             app.state.launch_epoch += 1;
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![button(false)]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![button(false)]);
             assert!(actions.is_empty(), "same-position release from the prior login must retire");
 
             bp.focus.current = Some(scan);
-            let (_, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (_, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert!(actions.is_empty());
-            publish(app, r#""SizeOnDisk" "2048""#, 2048);
-            let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
+            publish(app, r#""SizeOnDisk" "2048""#, 2048,None);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, &ui::bytes(2048)));
             assert!(!has_label(&labels, t!("Rescan libraries")) && !bp.focus.exists(scan));
             // Returning to an action parks its ID in preferred. The retiring
@@ -19105,7 +19782,7 @@ mod tests {
 
             // Check exactly the next input-free paint: a permanently missing
             // focus, a different row, or a deferred action is still a failure.
-            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            let (labels, actions, _) = tick(app, &mut bp, &mut textures, false, vec![]);
             assert_eq!(bp.focus.current, Some(fallback));
             assert!(bp.focus.exists(fallback) && !bp.focus.exists(scan));
             assert!(has_label(&labels, &ui::bytes(2048)) && !has_label(&labels, t!("Rescan libraries")));
@@ -20284,6 +20961,9 @@ mod tests {
     }
 
     struct PropertiesFrames<'a> {
+        // The synthetic command-channel client has no Engine actor. Supply its separately
+        // controlled transport, never infer it from a UI link or enable it in production.
+        synthetic_actor: Option<(model::SteamId, std::sync::Arc<()>, bool)>,
         ctx: &'a egui::Context,
         app: &'a mut crate::app::SteamApp,
         bp: BigPicture,
@@ -20301,12 +20981,17 @@ mod tests {
         }
 
         fn frame_on(&mut self, dir: Option<Dir>, a: bool, shoulder: i8, size: Vec2) -> bool {
+            self.frame_events(dir, a, shoulder, size, Vec::new(), 0.0, false)
+        }
+
+        fn frame_events(&mut self, dir: Option<Dir>, a: bool, shoulder: i8, size: Vec2,
+            events: Vec<egui::Event>, clock_offset: f64, expect_rejection: bool) -> bool {
             let screen = Rect::from_min_size(Pos2::ZERO, size);
             let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(),screen.bottom()-72.0));
-            let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
+            let now = 1.0 + clock_offset + self.ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut compact = false;
             let mut navigation_only = true;
-            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 self.bp.focus.begin(ui, dir, a);
                 let mut content = menu::clipped_child(ui, view, view);
@@ -20316,8 +21001,14 @@ mod tests {
                     s: 1.8, view, pad: 32.0, now, x: false, y: false, lt: false, rt: false,
                     lb: shoulder < 0, rb: shoulder > 0, start: false, stick_scroll: 0.0,
                 };
-                let height = draw_properties(&mut self.bp, &mut content, &mut f,
-                    view.top() - self.scroll.pos, self.id);
+                let top = view.top() - self.scroll.pos;
+                let height = if let Some((owner, conn, online)) = &self.synthetic_actor {
+                    let state = &f.app.state;
+                    let source = (*owner == state.steam_id && *online).then_some(conn);
+                    let proof = PropertiesCloudReadout::from_source(state.link, source,
+                        state.cloud_readout_stamp(self.id).map(|s| s.turn), state.cloud_pending.contains(&self.id));
+                    draw_properties_with_cloud(&mut self.bp, &mut content, &mut f, top, self.id, Some(proof))
+                } else { draw_properties(&mut self.bp, &mut content, &mut f, top, self.id) };
                 let margin = general_reveal_margin(self.ctx, &Page::GameManage(self.id));
                 compact = margin.is_some();
                 // Real global header Search ID, registered after Properties
@@ -20333,7 +21024,9 @@ mod tests {
                 }
                 self.scroll.clamp(height, view.height());
                 self.scroll.pos = self.scroll.target;
-                navigation_only = actions.is_empty();
+                navigation_only = if expect_rejection {
+                    matches!(actions.as_slice(), [extensions::Action::Toast(s)] if s == t!("The saved compatibility choice is unavailable for this installation."))
+                } else { actions.is_empty() };
             });
             crate::test_textures::finish_frame(self.ctx, &mut out);
             assert!(navigation_only, "navigation must not submit any action");
@@ -20834,6 +21527,22 @@ mod tests {
             let off_label=format!("{used} / {available}");
             self.w44_reveal_from_general_rail(Id::unique(("bp-manage-cloud-toggle", id)));
             assert!(self.visible_labels.iter().any(|text| text==&off_label));
+            // Keep the real UI link and account/visit unchanged. Only the synthetic actor
+            // loses transport; both card sizes must immediately drop the paired quota.
+            self.synthetic_actor.as_mut().unwrap().2=false;
+            for size in [vec2(1920.0,1080.0),vec2(960.0,720.0)] {
+                self.frame_on(None,false,0,size);
+                assert_eq!(self.app.state.link,client::Link::Online);
+                assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
+                assert!(!self.last_labels.iter().any(|v|v==&off_label));
+                assert!(self.last_labels.iter().any(|v|v.contains(t!("Not yet verified"))));
+                assert!(!self.last_labels.iter().any(|v|v.contains(t!("Cloud files are unavailable offline."))));
+                assert!(!self.app.prefs.cloud);
+                assert!(request(rx).is_none());
+            }
+            self.app.state.apply(&client::Event::Link(client::Link::Reconnecting{attempt:1,retry_in:1}));
+            self.frame(None,false,0);
+            assert!(self.last_labels.iter().any(|v|v.contains(t!("Reconnecting…"))));
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             // A later old reply after revocation cannot restore those values.
             self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off,result:Some(value)});
@@ -24203,7 +24912,7 @@ mod tests {
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None,
+                steam_input_review: None, steam_input_browse_only: false, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None,
                 auto_update_expected: (kind==PropertiesDropdownKind::AutoUpdate).then_some(0),
                 update_policy_review: kind.is_updates().then_some(UpdatePolicyReview{
                     auto:0,background:0,global_auto:Some(true),global_auto_revision:1,hard_gate:Some(true),global_background:Some(false)}),
@@ -24577,6 +25286,80 @@ mod tests {
         assert!(!pending.current(Some(scope), 3, 5, egui::ViewportId::from_hash_of("other"), 21));
         assert!(!pending.current(Some(scope), 3, 5, root, 19));
         assert!(!pending.current(Some(scope), 3, 5, root, 22));
+    }
+
+    #[test]
+    fn m45p_runtime_done_accepts_first_fresh_enter_but_not_an_inherited_touch() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use model::DownloadPhase::{Done, Downloading, Queued};
+        const RUNTIME: AppId = 1_628_350;
+        let id = Id::new("m45p-visible-properties-runtime");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let key = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed,
+            repeat: false, modifiers: Modifiers::NONE };
+        for old_touch in [false, true] {
+            let ctx = w09_h6_picker_context();
+            let mut focus = Focus::default();
+            let mut input = PropertiesDropdownInput::default();
+            let mut sheet = manage::Gap5Tools {
+                owner: 7, id: 42, path: None, current: None, properties_generation: 3,
+                options: vec![(None, "Automatic".into()), (Some("fixture".into()), "Fixture".into())],
+                registrations: vec![], catalog: manage::Gap5Catalog::fixture_missing_runtime(RUNTIME),
+                armed: true, initial_index: 0,
+            };
+            let mut entry_seen = false;
+            let mut draw = |phase, id_done, entry: bool, dir, events: Vec<Event>| {
+                let mut selected = None;
+                let mut pos = None;
+                let raw = egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let (restored, _) = sheet.refresh_completed_runtimes(frame as f64,
+                        |which| (which == id_done).then_some(phase),
+                        |ids| { assert_eq!(ids, [RUNTIME]); if entry { Default::default() }
+                                else { [RUNTIME].into_iter().collect() } });
+                    entry_seen |= restored;
+                    let (held, contact) = runtime_confirmation_contact(ui);
+                    let fenced = sheet.runtime_input_blocked(restored, frame, held, contact);
+                    let enter = crate::bigpicture::input::keyboard(ui.ctx(), false).into_iter()
+                        .any(|press| matches!(press, Press::A));
+                    focus.begin(ui, dir, enter);
+                    let labels = ["Automatic", if entry_seen { "Fixture" } else { "Fixture - waiting" }];
+                    let gesture = id.with(labels);
+                    // The named row can remain focused across the repaint; no write or launch
+                    // occurs here. The independent registration/authority check remains downstream.
+                    let outcome = show_properties_adaptive_picker_impl(ui, &mut focus, screen, id,
+                        super::super::gap5_geometry::Menu::Proton, &labels, Some(0), 1.0,
+                        "Compatibility tool", &mut input, Some((gesture, Some(1))));
+                    if entry_seen && !fenced && let SpDropdownOutcome::Selected(i) = outcome {
+                        selected = Some(i);
+                    }
+                    pos = ui.ctx().read_response(id.with(1_usize)).filter(|r| r.interact_rect.is_positive())
+                        .map(|r| r.interact_rect.center());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (selected, pos)
+            };
+            assert_eq!(draw(Queued, RUNTIME, false, None, vec![]).0, None);
+            let (_, pos) = draw(Downloading, RUNTIME, false, Some(Dir::Down), vec![]);
+            let at = pos.expect("visible named row");
+            let pointer = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(5), phase,
+                pos: at, force: None };
+            assert_eq!(draw(Done, RUNTIME + 1, true, None, vec![]).0, None);
+            let down = if old_touch { vec![Event::PointerMoved(at), pointer(true), touch(TouchPhase::Start)] }
+                else { vec![] };
+            assert_eq!(draw(Done, RUNTIME, false, None, down).0, None);
+            assert_eq!(draw(Done, RUNTIME, true, None, vec![]).0, None);
+            if old_touch {
+                assert_eq!(draw(Done, RUNTIME, true, None, vec![pointer(false), touch(TouchPhase::End)]).0, None);
+                // The adaptive sheet has its own pointer-up quarantine independent of the runtime guard.
+                assert_eq!(draw(Done, RUNTIME, true, None, vec![]).0, None);
+            }
+            assert_eq!(draw(Done, RUNTIME, true, None, vec![key(true)]).0, Some(1),
+                "new explicit Enter after the restored paint selects the original row");
+        }
     }
 
     #[test]
@@ -25198,6 +25981,7 @@ mod tests {
             let mut state = GameGearMenuState::new(model.app_id, 1.0);
             state.view = view;
             state.focus.current = Some(focused);
+            state.observe_login(model.steam_account, 1);
             assert_eq!(draw_collection_gear_test_frame(&ctx, &mut textures, &mut state, &model, 2.0), (None, false));
 
             // Equal labels and counts are not identities; only the group key is.
@@ -25208,6 +25992,117 @@ mod tests {
                 view == GearMenuView::RemoveFromCollection,
             ));
             assert_eq!(state.focus.current, Some(focused));
+        }
+    }
+
+    #[test]
+    fn tc7_gear_collection_confirm_is_bound_to_the_painted_membership() {
+        for touch in [false, true] {
+            for was_member in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut model = sample_game_gear_model(false, true);
+                model.local_collections[0].is_member = was_member;
+                let view = GearMenuView::AddToCollection;
+                let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+                gear.observe_login(model.steam_account, 1);
+                gear.view = view;
+                let rows = build_gear_menu_rows(&model, view);
+                let (idx, shelf) = rows.iter().enumerate().find(|(_, r)| r.local_collection_intent.is_some()).unwrap();
+                let selected = gear_rendered_row_id(&model, view, shelf, idx);
+                gear.focus.current = Some(selected);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+                let mut tick = 1.0;
+                let mut draw = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, events: Vec<egui::Event>, clip: Rect| {
+                    tick += 0.1;
+                    let mut result = (None, false);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick), events, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(clip);
+                        result = draw_gear_menu(gear, ui, screen, 1.0, tick, 0.0, model);
+                    });
+                    textures.finish(&mut out);
+                    result
+                };
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                let rect = gear.focus.focused().unwrap().0;
+                let pos = rect.center();
+                let contact = |down: bool| vec![
+                    egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7),
+                        phase: if down { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None },
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed: down, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE },
+                ];
+                if touch { assert_eq!(draw(&mut gear, &model, contact(true), screen), (None, false)); }
+                model.local_collections[0].is_member = !was_member;
+                if !touch { assert!(!gear.handle_press(Press::A, 2.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen),
+                    (None, false), "the old edge must not invert the requested mutation");
+                assert_eq!(gear.focus.current, Some(selected));
+                assert!(!gear.take_accepted_confirm());
+                // A partial row is not evidence for either contact family.
+                let clip = Rect::from_min_max(screen.min, pos2(screen.right(), rect.center().y));
+                if !touch { assert!(!gear.handle_press(Press::A, 2.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(true)} else {vec![]}, clip), (None, false));
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen), (None, false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false));
+                if touch { assert_eq!(draw(&mut gear, &model, contact(true), screen), (None, false)); }
+                else { assert!(!gear.handle_press(Press::A, 3.0)); }
+                assert_eq!(draw(&mut gear, &model, if touch {contact(false)} else {vec![]}, screen), (
+                    Some(GameGearAction::ToggleLocalCollection { app_id: model.app_id, group_key: 7, member: was_member }), false));
+                assert_eq!(draw(&mut gear, &model, vec![], screen), (None, false), "no replay");
+            }
+        }
+    }
+
+    #[test]
+    fn tc7_gear_collection_scope_change_and_read_only_never_emit_a_mutation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        for scenario in ["owner", "epoch", "viewport", "steam"] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut model = sample_game_gear_model(false, true);
+            model.steam_static_rows = vec![("readonly:7".into(), model.local_collections[0].name.clone(), true)];
+            let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+            let view = GearMenuView::AddToCollection;
+            gear.view = view;
+            gear.observe_login(model.steam_account, 1);
+            let rows = build_gear_menu_rows(&model, view);
+            let (idx, target) = rows.iter().enumerate().find(|(_, row)| if scenario == "steam" {
+                row.steam_key.as_deref() == Some("readonly:7")
+            } else { row.local_collection_intent.is_some() }).unwrap();
+            gear.focus.current = Some(gear_rendered_row_id(&model, view, target, idx));
+            let mut now = 2.0;
+            let mut draw = |g: &mut GameGearMenuState, m: &GameGearMenuModel, viewport: egui::ViewportId| {
+                now += 0.1;
+                let mut raw = egui::RawInput { viewport_id: viewport, screen_rect: Some(screen), time: Some(now),
+                    ..Default::default() };
+                raw.viewports.entry(viewport).or_default();
+                let mut result = (None, false);
+                textures.finish(&mut ctx.run_ui(raw, |ui| {
+                    result = draw_gear_menu(g, ui, screen, 1.0, now, 0.0, m);
+                }));
+                result
+            };
+            let root = egui::ViewportId::ROOT;
+            assert_eq!(draw(&mut gear, &model, root), (None, false));
+            assert_eq!(draw(&mut gear, &model, root), (None, false));
+            let viewport = match scenario {
+                "owner" => { model.steam_account += 1; root }
+                "epoch" => { gear.observe_login(model.steam_account, 2); root }
+                "viewport" => egui::ViewportId::from_hash_of("synthetic-other-window"),
+                _ => root,
+            };
+            assert!(!gear.handle_press(Press::A, 3.0));
+            assert_eq!(draw(&mut gear, &model, viewport), (None, matches!(scenario, "owner" | "epoch")));
+            assert!(!gear.take_accepted_confirm());
         }
     }
 
@@ -27805,10 +28700,26 @@ mod tests {
         let kind = PropertiesDropdownKind::SteamInput;
         let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: kind.tab() };
         let frame = ctx.cumulative_frame_nr();
+        assert!(kind.can_present(false, true, true));
+        assert!(!kind.can_present(false, true, false));
+        assert!(!PropertiesDropdownKind::AutoUpdate.can_present(false, true, true));
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame).unwrap();
+        sheet.steam_input_browse_only = true;
+        let roster = Some(Id::new(("roster", 42)));
+        let devices = Some(Id::new(("pad", 1)));
+        sheet.steam_input_scope = roster;
+        sheet.steam_input_devices = devices;
         sheet.back = Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42)));
         sheet.preference_key = Some(Id::new(scope));
         sheet.steam_input_review = Some(SteamInputReview { mode: 0, family_mask: 15, revision: 7 });
+        assert_eq!(sheet.controller_witness_state(roster, sheet.steam_input_review, devices),
+            ControllerWitnessState::Current, "the no-write case must start with valid evidence");
+        let mut calls = 0;
+        for _ in ["stage", "finish"] {
+            assert_eq!(sheet.with_controller_witness(roster, sheet.steam_input_review, || devices,
+                || { calls += 1; }), None);
+        }
+        assert_eq!(calls, 0);
         ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
         assert!(!dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(8)));
         assert!(dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));
@@ -27948,6 +28859,7 @@ mod tests {
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 850.0));
+        ctx.enable_accesskit();
         let row_id = Id::new("m26u-language-well");
         let one = [String::from("schinese")];
         let two = [String::from("schinese"), String::from("english")];
@@ -27976,6 +28888,11 @@ mod tests {
                     let (first_set_empty, first_free_empty) =
                         (out.textures_delta.set.is_empty(), out.textures_delta.free.is_empty());
                     textures.finish(&mut out);
+                    let tree = out.platform_output.accesskit_update.as_ref().expect("language semantics");
+                    let row = if access == PropertyLanguageAccess::Select { row_id } else { row_id.with("readout") };
+                    assert_eq!(tree.nodes.iter().filter(|(id, _)| *id == row.accesskit_id()).count(), 1);
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(p)
+                        if p.closed && p.points.len() == 3)), access == PropertyLanguageAccess::Select);
                     if first_frame {
                         assert!(!first_set_empty, "first headless pass owns the font atlas upload");
                         assert!(first_free_empty);
@@ -27994,7 +28911,7 @@ mod tests {
     }
 
     #[test]
-    fn m26b_disabled_language_has_dropdown_face_and_reason_but_no_target() {
+    fn m26b_disabled_language_has_value_well_and_reason_but_no_disclosure_or_target() {
         let size = 1.5;
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -28022,8 +28939,71 @@ mod tests {
             assert!(collect_text_strings(&out.shapes).iter().any(|text| text == reason));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
                 if rect.fill == Color32::from_rgb(0x44, 0x46, 0x4d))));
-            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                if path.closed && path.points.len() == 3)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
+                if path.closed && path.points.len() == 3)), "passive value, not a dropdown");
+        }
+    }
+
+    #[test]
+    fn m45s_language_accesskit_tracks_the_current_visible_value_only() {
+        use egui::accesskit::Action;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 330.0));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(600.0, 110.0));
+        let id = Id::new("m45s-language");
+        let mut focus = Focus::default();
+        let mut previous = String::new();
+        use PropertyLanguageAccess::{Deferred, Hidden, ReadOnly, Select};
+        for (access, value, reason, clipped) in [
+            (ReadOnly, "English", "Only one supported language is available.", false),
+            (Deferred(game_language::LanguageHold::Playing), "French", "", false),
+            (Deferred(game_language::LanguageHold::QueuedOrPaused), "German", "", false),
+            (ReadOnly, "Spanish", "Read-only", true),
+            (Hidden, "old copy", "old reason", false),
+            (Select, "Italian", "Italian", false),
+        ] {
+            let reason = match access { Deferred(hold) => hold.notice(), _ => reason };
+            let caption = format!("{}: {value} · {reason}", t!("Language"));
+            let clip = if clipped { Rect::from_min_size(pos2(0.0,250.0),vec2(600.0,60.0)) } else {screen};
+            for press in [None, Some(true), Some(false)] {
+                let events: Vec<_> = press.into_iter().flat_map(|pressed| [
+                    egui::Event::PointerMoved(rect.center()),
+                    egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() },
+                ]).collect();
+                if access != Select { focus.current = Some(id); }
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press == Some(true));
+                    let opened = paint_property_language_entry(ui, &mut focus, id, rect, clip, value, Some(reason), 1.0, access, true);
+                    if access != Select {
+                        assert!(!opened && !focus.exists(id));
+                        assert_ne!(focus.current,Some(id));
+                    }
+                });
+                textures.finish(&mut out);
+                let tree = out.platform_output.accesskit_update.as_ref().expect("AccessKit tree");
+                let passive = !clipped && matches!(access, ReadOnly | Deferred(_));
+                let labels: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.value() == Some(caption.as_str())).collect();
+                assert_eq!(labels.len(), usize::from(passive));
+                if let Some((node_id, n)) = labels.first().copied() {
+                    assert_eq!(*node_id, id.with("readout").accesskit_id());
+                    assert_eq!(n.role(), egui::Role::Label);
+                    assert_ne!(tree.focus, *node_id);
+                    assert!(!n.supports_action(Action::Click) && !n.supports_action(Action::Focus));
+                }
+                let buttons: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == egui::Role::Button).collect();
+                assert_eq!(buttons.len(),usize::from(access==Select));
+                if let Some((node_id, n))=buttons.first().copied() {
+                    assert_eq!(*node_id,id.accesskit_id()); assert!(n.supports_action(Action::Click));
+                }
+                assert!(previous.is_empty() || tree.nodes.iter().all(|(_, n)| n.value()!=Some(previous.as_str())));
+                assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path)
+                    if path.closed && path.points.len()==3)), access == Select);
+            }
+            previous = caption;
         }
     }
 
@@ -28042,6 +29022,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(480.0, 64.0));
         let row = Id::unique(("bp-manage-language", 42_u32));
+        ctx.enable_accesskit();
         for (app, snapshot, saved, installed, expected) in [
             (None, true, "english", true, Hidden), // no verified owner
             (Some(&unsupported), true, "", false, Hidden),
@@ -28059,15 +29040,20 @@ mod tests {
             assert!(!tabs.contains(&GamePropertiesTab::Feedback));
             let mut focus = Focus::default();
             focus.current = Some(row); // stale remembered focus after capability loss
-            textures.finish(&mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
                     "fixture", None, 1.0, access, true);
                 assert_eq!(focus.exists(row), expected == Select);
                 if expected != Select {
                     assert!(!action, "an unavailable or read-only row cannot open the native selector");
+                    assert_ne!(focus.current, Some(row));
                 }
-            }));
+            });
+            textures.finish(&mut out);
+            let tree = out.platform_output.accesskit_update.as_ref().expect("language semantics");
+            assert_eq!(tree.nodes.iter().any(|(id,_)| *id==row.accesskit_id()), expected==Select);
+            assert_eq!(tree.nodes.iter().any(|(id,_)| *id==row.with("readout").accesskit_id()), expected==ReadOnly);
         }
     }
 

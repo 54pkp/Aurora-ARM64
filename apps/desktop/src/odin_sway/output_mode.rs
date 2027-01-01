@@ -62,7 +62,28 @@ pub(crate) struct Snapshot {
     pub(crate) modes: Vec<Mode>, pub(crate) automatic: bool, pub(crate) ticket: Option<u64>,
     pub(crate) phase: Phase, pub(crate) remaining_ms: u32, pub(crate) detail: String,
 }
+enum TrialEnd<'a> { Restore(&'a str), ApplyFailed }
+
 impl Snapshot {
+    fn begin_applying(&mut self, ticket: u64) {
+        self.ticket = Some(ticket);
+        self.phase = Phase::Applying;
+        self.remaining_ms = WINDOW.as_millis() as u32;
+        self.detail.clear();
+    }
+
+    fn verified_rollback(&mut self, end: TrialEnd<'_>, generation: u64, current: Option<Mode>) {
+        self.generation = generation;
+        self.current = current;
+        // Proving the original output is back is not proof a preview ever ran.
+        let (phase, detail) = match end {
+            TrialEnd::Restore(reason) => (Phase::Reverted, reason),
+            TrialEnd::ApplyFailed => (Phase::Failed, "Output apply failed or expired"),
+        };
+        self.phase = phase;
+        self.detail = detail.into();
+    }
+
     fn unavailable(detail: &str) -> Self {
         Self { generation: 0, connector: String::new(), current: None, modes: Vec::new(),
             automatic: false, ticket: None, phase: Phase::Unavailable,
@@ -296,8 +317,7 @@ pub(crate) fn begin(generation: u64, target: Option<Mode>) -> Result<u64,String>
     let ticket = c.sequence.checked_add(1).ok_or("Output ticket exhausted")?;
     c.submit(Request::Begin { generation, ticket, target })?;
     c.sequence = ticket; c.awaiting = Some(ticket);
-    c.state.ticket = Some(ticket); c.state.phase = Phase::Applying;
-    c.state.remaining_ms = WINDOW.as_millis() as u32;
+    c.state.begin_applying(ticket);
     Ok(ticket)
 }
 fn command(ticket: u64, req: Request, accept: impl FnOnce(&Snapshot)->bool) -> Result<(),String> {
@@ -1069,8 +1089,7 @@ impl Guard {
         self.trial=Some(Trial{ticket,scope,original:original.clone(),requested:requested.clone(),
             automatic,original_automatic:self.state.automatic,deadline,prepared:false,scale,post_scale_generation,
             apply_may_have_landed:false,owned:None});
-        self.state.ticket=Some(ticket);self.state.phase=Phase::Applying;
-        self.state.remaining_ms=WINDOW.as_millis() as u32;self.state.detail.clear();self.publish();
+        self.state.begin_applying(ticket);self.publish();
         // Test exact original before target apply; prove rollback representability.
         let Some(original_mode)=original.head().cur.as_ref() else {
             self.trial=None;self.reject(ticket,"Original mode unavailable");return;
@@ -1090,7 +1109,7 @@ impl Guard {
                 self.state.automatic=self.trial.as_ref().unwrap().automatic;
                 self.observation=Some(actual);self.publish();
             },
-            Err(_)=>self.rollback("Output apply failed or expired"),
+            Err(_)=>self.finish_rollback(TrialEnd::ApplyFailed),
         }
     }
     fn current_trial(&mut self)->bool {
@@ -1102,6 +1121,9 @@ impl Guard {
         exact
     }
     fn rollback(&mut self,reason:&str) {
+        self.finish_rollback(TrialEnd::Restore(reason));
+    }
+    fn finish_rollback(&mut self,end:TrialEnd<'_>) {
         let Some(t)=self.trial.take() else {return;};
         let original_mode=t.original.head().cur.as_ref().cloned().zip(t.original.head().scale256);
         let mut restored=false;
@@ -1126,9 +1148,8 @@ impl Guard {
         }
         self.state.ticket=Some(t.ticket);self.state.remaining_ms=0;self.state.automatic=t.original_automatic;
         if restored {
-            self.state.generation=self.epoch.generation;
-            self.state.current=self.observation.as_ref().and_then(|o|o.head().current());
-            self.state.phase=Phase::Reverted;self.state.detail=reason.into();
+            self.state.verified_rollback(end, self.epoch.generation,
+                self.observation.as_ref().and_then(|o|o.head().current()));
         } else {
             self.state.current=None;self.state.phase=Phase::Failed;
             self.state.detail="Original output could not be proven/restored; no substitute head written".into();
@@ -1274,6 +1295,25 @@ mod tests {
         assert!(s.armed());s.phase=Phase::Confirmed;assert!(s.armed());
         s.remaining_ms=0;assert!(!s.armed());s.phase=Phase::Applying;assert!(s.armed());
     }
+    #[test]
+    fn m44r_failed_apply_retains_retry_readback_without_restore_success() {
+        let mode = Mode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut s = Snapshot { generation: 4, connector: "DP-1".into(), current: None,
+            modes: vec![mode], automatic: false, ticket: Some(7), phase: Phase::Applying,
+            remaining_ms: 0, detail: String::new() };
+        s.verified_rollback(TrialEnd::ApplyFailed, 4, Some(mode));
+        assert_eq!((s.phase, s.current, s.ticket), (Phase::Failed, Some(mode), Some(7)));
+        assert!(!s.armed() && s.detail.contains("failed"));
+        s.begin_applying(8);
+        assert_eq!((s.ticket, s.phase, s.remaining_ms), (Some(8), Phase::Applying, 15_000));
+        assert!(s.detail.is_empty() && s.armed());
+        s.remaining_ms = 0;
+        s.verified_rollback(TrialEnd::Restore("Cancelled"), 4, Some(mode));
+        assert_eq!((s.phase, s.ticket, s.generation, s.detail.as_str()),
+            (Phase::Reverted, Some(8), 4, "Cancelled"));
+        assert!(!s.armed());
+    }
+
     #[test]
     fn w47_old_terminal_ticket_does_not_keep_a_live_output_observation() {
         let mode = Mode { width: 1920, height: 1080, mhz: 59_940 };

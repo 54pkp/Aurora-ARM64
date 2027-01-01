@@ -2485,9 +2485,28 @@ pub(super) fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEn
     Ok(out)
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let clean = raw.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+']).next().unwrap_or("");
+// Accept the Store's existing optional v prefix and abbreviated numeric
+// cores, but never order opaque/malformed labels just because they differ.
+fn parse_store_version(raw: &str) -> Option<((u64, u64, u64), Option<&str>)> {
+    fn identifiers_valid(value: &str, prerelease: bool) -> bool {
+        value.split('.').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(prerelease && part.len() > 1 && part.starts_with('0')
+                    && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    }
+
+    let raw = raw.trim();
+    let clean = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+    let (version, build) = clean.split_once('+').map_or((clean, None), |(a, b)| (a, Some(b)));
+    if build.is_some_and(|value| !identifiers_valid(value, false)) {
+        return None;
+    }
+    let (core, pre) = version.split_once('-').map_or((version, None), |(a, b)| (a, Some(b)));
+    if pre.is_some_and(|value| !identifiers_valid(value, true)) {
+        return None;
+    }
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
@@ -2495,21 +2514,44 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(((major, minor, patch), pre))
+}
+
+fn compare_store_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            for (left, right) in a.split('.').zip(b.split('.')) {
+                let order = match (
+                    left.bytes().all(|byte| byte.is_ascii_digit()),
+                    right.bytes().all(|byte| byte.is_ascii_digit()),
+                ) {
+                    (true, true) => left.len().cmp(&right.len()).then_with(|| left.cmp(right)),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => left.cmp(right),
+                };
+                if !order.is_eq() {
+                    return order;
+                }
+            }
+            a.split('.').count().cmp(&b.split('.').count())
+        }
+    }
 }
 
 fn is_newer_store_version(installed: &str, latest: &str) -> bool {
-    let inst = installed.trim();
-    let lat = latest.trim();
-    if inst.is_empty() || lat.is_empty() || inst == lat {
+    let (Some((base, base_pre)), Some((next, next_pre))) =
+        (parse_store_version(installed), parse_store_version(latest))
+    else {
         return false;
-    }
-    if let (Some(a), Some(b)) = (parse_semver_tuple(inst), parse_semver_tuple(lat)) {
-        return b > a;
-    }
-    // Non-semver version strings: flag as update available when distinct.
-    true
+    };
+    next.cmp(&base).then_with(|| compare_store_prerelease(next_pre, base_pre)).is_gt()
 }
+
 
 /// Compare installed plugins `(name, version)` against the Decky Store catalog,
 /// returning actionable update candidates while unconditionally excluding
@@ -5246,6 +5288,79 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
             Some(StageError::ReadOnlyLocked)
         );
     }
+
+    fn synthetic_store_entry(name: &str, version: &str, source: &str) -> StorePluginEntry {
+        StorePluginEntry {
+            name: name.into(),
+            author: source.into(),
+            description: String::new(),
+            tags: Vec::new(),
+            version: version.into(),
+            download_url: format!("https://example.invalid/{source}/{version}.zip"),
+        }
+    }
+
+    #[test]
+    fn m46a_store_refresh_does_not_promote_incomparable_previous_version() {
+        let installed = [("Synthetic Themes".into(), "nightly-2026.02".into())];
+        let previous = [synthetic_store_entry("Synthetic Themes", "nightly-2026.01", "source-a")];
+        assert!(super::super::store_update_candidates(&installed, &previous).is_empty());
+    }
+
+    #[test]
+    fn m46a_store_prerelease_precedence_survives_refresh() {
+        let installed = [("Synthetic Themes".into(), "2.1.0-rc.2".into())];
+        let rc = synthetic_store_entry("Synthetic Themes", "2.1.0-rc.10", "source-a");
+        let stable = synthetic_store_entry("Synthetic Themes", "v2.1+release.2", "source-a");
+        for entry in [rc, stable] {
+            let updates = super::super::store_update_candidates(&installed, std::slice::from_ref(&entry));
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].available, entry);
+        }
+    }
+
+    #[test]
+    fn m46a_store_rollback_build_metadata_and_invalid_labels_are_not_updates() {
+        for (installed, offered) in [
+            ("2.1.0", "2.1.0-rc.2"),
+            ("2.1.0-rc.10", "2.1.0-rc.2"),
+            ("2.1.0+new", "v2.1+old"),
+            ("2.1.0", "2.2.0-"),
+            ("2.1.0", "2.2.0+bad+tag"),
+            ("2.1.0", "2.2.0-rc.02"),
+        ] {
+            let local = [("Synthetic Themes".into(), installed.into())];
+            let entry = synthetic_store_entry("Synthetic Themes", offered, "source-a");
+            assert!(super::super::store_update_candidates(&local, &[entry]).is_empty(),
+                "{offered} must not be presented as newer than {installed}");
+        }
+    }
+
+    #[test]
+    fn m46a_store_duplicate_sources_reorder_and_loss_do_not_substitute_updates() {
+        let installed = [("Synthetic Themes".into(), "2.1.0".into())];
+        let a = synthetic_store_entry("Synthetic Themes", "2.2.0", "source-a");
+        let old = synthetic_store_entry("synthetic themes", "2.0.0", "source-b");
+        for catalog in [vec![a.clone(), old.clone()], vec![old.clone(), a.clone()], vec![old], vec![]] {
+            assert!(super::super::store_update_candidates(&installed, &catalog).is_empty());
+        }
+        let restored = super::super::store_update_candidates(&installed, std::slice::from_ref(&a));
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].available, a);
+    }
+
+    #[test]
+    fn m46a_store_standard_update_retains_lock_and_installed_identity() {
+        let installed = [("Synthetic Themes".into(), "2.1".into()), ("Odin3 NPU Power".into(), "0.1.1".into())];
+        let update = synthetic_store_entry("synthetic themes", "v2.1.1", "source-a");
+        let protected = synthetic_store_entry("Odin3 NPU Power", "9.0.0", "source-a");
+        let updates = super::super::store_update_candidates(&installed, &[protected, update.clone()]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].plugin_name, "Synthetic Themes");
+        assert_eq!(updates[0].installed_version, "2.1");
+        assert_eq!(updates[0].available, update);
+    }
+
 
     #[test]
     fn store_zip_url_and_catalog_filter_validate_https_and_exclude_npu() {

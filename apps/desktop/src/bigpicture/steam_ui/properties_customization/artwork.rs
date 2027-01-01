@@ -327,6 +327,13 @@ fn draw_art_action_row(
     })
 }
 
+fn slot_receipt_label(kind: &str, receipt: Receipt, applied: bool, drawn: bool) -> Option<&'static str> {
+    if kind == "hero" && matches!(receipt, Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::InvalidImage)))) {
+        return Some(t!("Background not saved. Choose a valid image wider than it is tall."));
+    }
+    receipt_label(receipt, applied, drawn)
+}
+
 fn receipt_label(
     receipt: Receipt,
     applied_to_current: bool,
@@ -744,7 +751,7 @@ fn draw_bound(
         } else if picker.kind() == Some(kind) {
             Some(t!("Waiting for file selection"))
         } else {
-            receipt_label(receipt, applied_to_current, preview_ready)
+            slot_receipt_label(kind, receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available && !passive).then(|| t!("Unavailable")))
                 .or_else(|| (version.probing || refresh_row).then(|| preview_placeholder(false, true)))
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
@@ -975,6 +982,11 @@ mod tests {
 
     #[test]
     fn import_success_requires_matching_readback_and_a_painted_preview() {
+        let rejected = Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::InvalidImage)));
+        assert_eq!(slot_receipt_label("hero", rejected, false, false),
+            Some(t!("Background not saved. Choose a valid image wider than it is tall.")));
+        assert_eq!(slot_receipt_label("capsule", rejected, false, false),
+            Some(t!("Invalid or unsupported image")));
         let imported = Some((ChangeOperation::Import, ChangeStatus::Applied));
         let reset = Some((ChangeOperation::Reset, ChangeStatus::Applied));
         assert_eq!(

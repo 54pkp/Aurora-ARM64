@@ -1010,7 +1010,16 @@ mod tests {
 
         let saved = BindingChoice::Auto;
         let session = (4, 6);
+        if matches!(picker.config_review.as_ref().map(|review| review.kind),
+            Some(ReviewKind::TriggerAnalog(field, _)) if field.range_field())
+        {
+            // Start with an armed track and a staged draft, as on a held drag.
+            picker.trigger_neutral = true;
+            picker.trigger_draft = Some(3);
+        }
         assert!(picker.back());
+        assert!(!picker.trigger_neutral && picker.trigger_draft.is_none(),
+            "Back must retire both the draft and held-input admission");
         assert!(picker.view == View::Browse && picker.config_review.is_none());
         assert!(picker.config_return.is_none() && picker.private_return_drain);
         let epoch = picker.epoch;
@@ -1275,5 +1284,89 @@ fn m42h_range_edge_nudge_leaves_inheritance_unchanged() {
         assert_eq!(rows.iter().filter_map(|(_, t)| field.pct(*t)).collect::<Vec<_>>(), [25]);
         assert_eq!(field.nudge_reviewed(&rows, 25, 25, 25, -1), None);
         assert_eq!(field.nudge_reviewed(&rows, 25, 25, 25, 1), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m44i_trigger_track_and_repeated_steps_roundtrip_each_calibrated_side() {
+    use client::pads::{NativeStickSide, NativeTriggerProof, NativeTriggerRange};
+
+    let ranges = [
+        NativeTriggerRange::from_readback(0.343, 0.91).unwrap(),
+        NativeTriggerRange::from_readback(0.417, 0.94).unwrap(),
+    ];
+    let proof = NativeTriggerProof { caps: [true; 2], ranges: ranges.map(Some) };
+
+    for (right, minimum, other_start, other_end) in
+        [(false, 35, 43, 84), (true, 42, 36, 82)]
+    {
+        let side = usize::from(right);
+        let mut saved = ScopedAxisTuning::default();
+        saved.trigger_mut(!right).start_pct = Some(other_start);
+        saved.trigger_mut(!right).end_pct = Some(other_end);
+        saved.left_stick.deadzone_pct = Some(17);
+        saved.right_stick.invert_x = true;
+        saved.set_stick_invert_y(NativeStickSide::Left, true);
+
+        for (field, sibling_value, lo, hi) in [
+            (TriggerField::Start(right), 75, minimum, 74),
+            (TriggerField::End(right), minimum + 2, minimum + 3, 100),
+        ] {
+            let mut shown = saved;
+            if matches!(field, TriggerField::Start(_)) {
+                shown.trigger_mut(right).end_pct = Some(sibling_value);
+            } else {
+                shown.trigger_mut(right).start_pct = Some(sibling_value);
+            }
+            let rows = field.checked_choices(shown, proof);
+            assert_eq!(rows.iter().filter_map(|(_, row)| field.pct(*row)).collect::<Vec<_>>(),
+                (lo..=hi).collect::<Vec<_>>());
+
+            // A nonzero-origin rail at each actual UI scale must reach the
+            // exact same proposal after a held direction is reversed.
+            for scale in [1.0, 1.42, 1.5] {
+                let left = 27.25 + 39.0 * scale;
+                let right_x = left + 311.5 * scale;
+                let at = |pct: u8| {
+                    let ratio = f32::from(pct - lo) / f32::from(hi - lo);
+                    field.at_x(&rows, lo, hi, left, right_x, left + ratio * (right_x - left))
+                };
+                for (begin, end, step) in [(lo, hi, 1), (hi, lo, -1)] {
+                    let mut current = begin;
+                    let mut proposal = at(begin).unwrap();
+                    while current != end {
+                        let next = field.nudge_reviewed(&rows, lo, hi, current, step).unwrap();
+                        current = field.pct(rows[next].1).unwrap();
+                        assert_eq!(at(current), Some(next));
+                        let mut expected = shown;
+                        match field {
+                            TriggerField::Start(_) => expected.trigger_mut(right).start_pct = Some(current),
+                            TriggerField::End(_) => expected.trigger_mut(right).end_pct = Some(current),
+                            TriggerField::Output(_) => unreachable!(),
+                        }
+                        assert_eq!(rows[next].1, expected);
+                        assert!(ranges[side].effective(expected.triggers()[side]).is_some());
+                        proposal = next;
+                    }
+                    assert_eq!(field.nudge_reviewed(&rows, lo, hi, end, step), None);
+                    assert_eq!(field.pct(rows[proposal].1), Some(end));
+                }
+                for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    assert_eq!(field.at_x(&rows, lo, hi, left, right_x, invalid), None);
+                    assert_eq!(field.at_x(&rows, lo, hi, invalid, right_x, left), None);
+                    assert_eq!(field.at_x(&rows, lo, hi, left, invalid, left), None);
+                }
+                assert_eq!(field.at_x(&rows, lo, hi, right_x, left, left), None);
+            }
+            let reset = rows.iter().find(|(_, v)| field.pct(*v).is_none()).unwrap().1;
+            assert_eq!(reset, shown, "reset inherits only this bound, not its pair or opposing side");
+            let mut no_cap = proof;
+            no_cap.caps[side] = false;
+            assert!(field.checked_choices(shown, no_cap).is_empty());
+            let mut no_range = proof;
+            no_range.ranges[side] = NativeTriggerRange::from_readback(f32::NAN, 0.9);
+            assert!(field.checked_choices(shown, no_range).is_empty());
+        }
     }
 }

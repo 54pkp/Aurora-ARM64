@@ -1334,6 +1334,72 @@ mod persistence_tests {
         PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = previous);
     }
 
+
+    #[test]
+    fn m46a_security_loading_switch_fences_old_pin_row_and_restores_current_focus() {
+        use client::{Event, Link};
+
+        let previous = PERSONAL_PRESENTATION.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        let mut state = client::State::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.open_settings_at(SECURITY, 1.0);
+        let send = |bp: &mut BigPicture, state: &mut client::State, event: Event| {
+            state.apply(&event);
+            retire_personal_review(&mut bp.settings, state, &event);
+        };
+        send(&mut bp, &mut state, Event::LoggedIn { steam_id: 7, account: "fixture-a".into() });
+        send(&mut bp, &mut state, Event::LaunchEpoch { owner: 7, epoch: 2 });
+        send(&mut bp, &mut state, Event::Link(Link::Online));
+        bp.pin_session_scope = personal_scope(&state);
+        assert_eq!(bp.pin_session_scope.unwrap().owner, 7);
+
+        let old_opener = family_pin_row_id(SECURITY, "sec-pin", "unlock");
+        let mut old = family_pin::PinLockController::unconfigured();
+        old.bind_session_owner(Some(7));
+        old.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
+        old.lock();
+        bp.pin_controller = Some(old.clone());
+        assert!(bp.restore_family_pin_focus(SECURITY, old_opener, &old));
+        assert!(family_pin_rows_at(&mut bp, "sec-pin", Some(100)).iter().any(|row|
+            matches!(row, Row::Button { key, .. } if key == "sec-pin-unlock")));
+        bp.settings.root_rendered = true;
+        bp.settings.root_row_ids = vec![old_opener];
+        bp.settings.pending_step = Some((old_opener, 1));
+
+        send(&mut bp, &mut state, Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+        assert!(personal_scope(&state).is_none());
+        assert!(!bp.restore_family_pin_focus(SECURITY, old_opener, &old));
+        let rows = family_pin_rows_at(&mut bp, "sec-pin", None);
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0], Row::Info { label, value }
+            if label == t!("Family View PIN") && value == t!("Unavailable")));
+        assert!(rows.iter().all(|row| matches!(row, Row::Info { .. })));
+        assert_eq!(bp.focus.current, Some(nav_id(SECURITY)));
+        assert_eq!(bp.settings.last_focus, Some(nav_id(SECURITY)));
+        assert!(bp.settings.root_row_ids.is_empty() && bp.settings.pending_step.is_none());
+
+        send(&mut bp, &mut state, Event::LaunchEpoch { owner: 7, epoch: 2 });
+        assert!(personal_scope(&state).is_none());
+        send(&mut bp, &mut state, Event::LaunchEpoch { owner: 8, epoch: 3 });
+        // A newly received owner does not reactivate the old root before its
+        // own surface scope has caught up.
+        assert!(!bp.restore_family_pin_focus(SECURITY, old_opener, &old));
+        assert!(family_pin_rows_at(&mut bp, "sec-pin", None).iter().all(|row|
+            matches!(row, Row::Info { .. })));
+        bp.pin_session_scope = personal_scope(&state);
+        assert_eq!(bp.pin_session_scope.unwrap().owner, 8);
+        let mut current = family_pin::PinLockController::unconfigured();
+        current.bind_session_owner(Some(8));
+        bp.pin_controller = Some(current.clone());
+        let setup = family_pin_row_id(SECURITY, "sec-pin", "set");
+        assert!(bp.restore_family_pin_focus(SECURITY, setup, &current));
+        let rows = family_pin_rows_at(&mut bp, "sec-pin", Some(101));
+        assert!(rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "sec-pin-set")));
+        assert!(!rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "sec-pin-unlock")));
+        assert_eq!(bp.focus.current, Some(setup));
+        PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = previous);
+    }
+
     #[test]
     fn w39_active_security_without_confirmed_session_is_only_readout() {
         let mut bp = BigPicture { active: true, ..Default::default() };
@@ -1563,5 +1629,40 @@ impl SettingsState {
         retire_family_actions(event);
         retire_personal_review(self,state,event);
         self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m46a_security_summary_wraps_live_and_unavailable_notices_in_its_painted_row() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 1500.0));
+    let at = pos2(12.0, 32.0);
+    let long = "The current session relocks when the account changes. The device also requires its local lock screen PIN after waking or signing in.";
+    for unit in [1.0, 1.42, 1.5] {
+        for (value, open, expected_wrap) in [(long, true, true), (t!("Unavailable"), false, false)] {
+            let mut row = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                row = w201_security_summary(ui.painter(), at, 220.0, unit, value, open, false);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let mut matched = 0;
+            for clipped in &out.shapes {
+                let (clip_rect, shape) = (&clipped.clip_rect, &clipped.shape);
+                if let egui::Shape::Text(text) = shape && text.galley.job.text.contains(value) {
+                    matched += 1;
+                    assert!(!text.galley.elided);
+                    assert!(text.galley.job.text.contains(t!("Local PIN settings")));
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(row.expand(0.5).contains_rect(ink), "{row:?} vs {ink:?}");
+                    assert!(clip_rect.expand(0.5).contains_rect(ink), "{clip_rect:?} vs {ink:?}");
+                    if expected_wrap {
+                        assert!(text.galley.rows.len() >= 3);
+                        assert!(row.height() > 84.0 * unit);
+                    }
+                }
+            }
+            assert_eq!(matched, 1);
+        }
     }
 }

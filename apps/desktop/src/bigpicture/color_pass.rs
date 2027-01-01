@@ -1468,11 +1468,22 @@ pub(super) mod native_drawer {
             before: PaintOutput,
             current_native_peer: bool,
         ) {
+            self.paint_observed(ui, plan, before, PaintOutput::capture(), current_native_peer, || {
+                crate::odin_resume::recovery::global_wake_epoch() == before.wake
+                    && !live_compositor_supports_ctm()
+                    && !live_output_hdr_active()
+                    && !live_direct_scanout_active()
+            });
+        }
+
+        fn paint_observed(
+            self, ui: &Ui, plan: &ColorPassPlan, before: PaintOutput, current: PaintOutput,
+            current_native_peer: bool, still_allowed: impl FnOnce() -> bool,
+        ) {
             // The canonical ROOT plan itself can start a new broker ticket.
             // A newly pending, revoked or changed observation must not color
             // this pass using the previous output decision. Re-enter via the
             // existing native frame waker; do not start a separate poller.
-            let current = PaintOutput::capture();
             if current != (PaintOutput { tint: None, ..before }) {
                 ui.ctx().request_repaint();
                 return;
@@ -1480,11 +1491,7 @@ pub(super) mod native_drawer {
             let Some(tint) = current.visible_tint(plan, current_native_peer) else {
                 return;
             };
-            if crate::odin_resume::recovery::global_wake_epoch() == before.wake
-                && !live_compositor_supports_ctm()
-                && !live_output_hdr_active()
-                && !live_direct_scanout_active()
-            {
+            if still_allowed() {
                 self.paint_checked(ui, tint);
             } else {
                 ui.ctx().request_repaint();
@@ -1779,6 +1786,114 @@ pub(super) mod native_drawer {
                     assert_eq!(colors, current.tint.into_iter().collect::<Vec<_>>());
                     retained = colors.first().copied();
                 }
+            }
+        }
+
+        #[test]
+        fn m45e_alternating_drawers_reject_stale_hdr_exit_and_grade_once_on_fresh_sdr() {
+            let mut engine = DisplayColorEngine::default();
+            engine.settings.apply_preset(ColorPreset::Srgb);
+            let params = engine.to_pass_params(true, 0.65);
+            let plan = |hdr, ctm, direct| evaluate_color_pipeline_for_scanout(&params, hdr, ctm, direct);
+            let sdr = PaintOutput {
+                wake: 7, evidence: Some(known_composited_sdr()),
+                output: Some(ColorOutputIdentity { node: 10, activation: 1 }),
+                ctm: false, hdr_latched: false, direct_latched: false, tint: None,
+            };
+            let hdr = PaintOutput {
+                evidence: Some(ColorOutputObservation { hdr: Some(true), direct_scanout: Some(true),
+                    mapping: OutputColorMapping::NativePq, ..known_composited_sdr() }),
+                hdr_latched: true, direct_latched: true, ..sdr
+            };
+            let after = PaintOutput { output: Some(ColorOutputIdentity { node: 10, activation: 2 }), ..sdr };
+            let direct = PaintOutput { direct_latched: true, ..after };
+            let ctm = PaintOutput { ctm: true, ..after };
+            let warm = plan(false, false, false);
+            let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = warm
+                else { panic!("the confirmed SDR preset must produce a visible tint") };
+            assert_ne!(a, 0);
+            let tint = Color32::from_rgba_unmultiplied(r, g, b, a);
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut observed = None;
+            let shell = SpPalette::GREYNEUTRAL_2;
+            // One real retained ctx alternates left/right; the output can change after
+            // observe/begin but before finish/paint, even back to identical SDR flags.
+            for (i, (before, current, grade, final_ok, dirty, graded)) in [
+                (sdr, sdr, warm, true, true, true),
+                (sdr, hdr, warm, true, false, false),
+                (hdr, hdr, plan(true, false, true), true, true, false),
+                (hdr, after, plan(true, false, true), true, false, false),
+                (sdr, after, warm, true, true, false),
+                (after, direct, warm, true, true, false),
+                (after, ctm, warm, true, false, false),
+                (after, after, warm, false, false, false),
+                (after, after, warm, true, false, true),
+                (after, after, warm, true, false, true),
+            ].into_iter().enumerate() {
+                let before = before.with_plan(&grade);
+                assert_eq!(PaintOutput::observe(&mut observed, Some(before)), dirty, "observe {i}");
+                let side = if i % 2 == 0 { Side::Guide } else { Side::Qam };
+                let (sample, outside) = match side {
+                    Side::Guide => (pos2(220.0, 350.0), pos2(1450.0, 350.0)),
+                    Side::Qam => (pos2(1450.0, 350.0), pos2(220.0, 350.0)),
+                };
+                let patch = Rect::from_center_size(sample, vec2(30.0, 30.0));
+                let swatch = Color32::from_rgb(57, 103, 141);
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(band()), time: Some(i as f64 + 1.0), ..Default::default() },
+                    |ui| {
+                        let start = PaintStart::begin(ui, side).unwrap();
+                        let repeat = PaintStart::begin(ui, side).unwrap();
+                        match side {
+                            Side::Guide => { ui.painter().rect_filled(strip(0.0, 480.0), 0, shell); }
+                            Side::Qam => {
+                                ui.painter().rect_filled(strip(1260.0, 1328.0), 0, shell);
+                                ui.painter().rect_filled(strip(1328.0, 1920.0), 0, shell);
+                            }
+                        }
+                        ui.painter().rect_filled(patch, 0, swatch);
+                        for start in [start, repeat] {
+                            start.finish(ui, band()).unwrap().paint_observed(
+                                ui, &grade, before, current, true, || final_ok,
+                            );
+                        }
+                    },
+                );
+                textures.with_frame(&mut output, |frame, output| {
+                    assert!(output.shapes.iter().any(|e| matches!(&e.shape, egui::Shape::Rect(r)
+                        if r.rect == patch && r.fill == swatch && r.brush.is_none())));
+                    let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    // The probes lie strictly inside flat, white-texel triangles, away
+                    // from AA edges and shared diagonals. Blend in actual draw order.
+                    let pixel_at = |p: egui::Pos2| {
+                        let mut pixel = Color32::TRANSPARENT;
+                        for clipped in meshes.iter().filter(|m| m.clip_rect.contains(p)) {
+                            let egui::epaint::Primitive::Mesh(m) = &clipped.primitive else {
+                                panic!("unexpected paint callback in solid fixture");
+                            };
+                            for ids in m.indices.chunks_exact(3) {
+                                let [a, b, c] = [ids[0], ids[1], ids[2]].map(|j| m.vertices[j as usize]);
+                                let signs = [(a, b), (b, c), (c, a)].map(|(v, w)|
+                                    (w.pos - v.pos).rot90().dot(p - v.pos));
+                                if signs.iter().all(|v| *v > 0.0) || signs.iter().all(|v| *v < 0.0) {
+                                    let white = egui::epaint::WHITE_UV;
+                                    assert!([a, b, c].iter().all(|v| v.color == a.color && v.uv == white));
+                                    assert_eq!(frame.image(m.texture_id).unwrap().pixels[0], Color32::WHITE);
+                                    pixel = pixel.blend(a.color);
+                                }
+                            }
+                        }
+                        pixel
+                    };
+                    // Exact sRGBA on both the neutral plate and chromatic UI swatch
+                    // detects luma and chroma drift, including a doubled application.
+                    for (offset, source) in [(vec2(2.25, 1.75), swatch), (vec2(37.375, 10.875), shell)] {
+                        assert_eq!(pixel_at(sample + offset),
+                            if graded { source.blend(tint) } else { source }, "frame {i}, {source:?}");
+                    }
+                    assert_eq!(pixel_at(outside), Color32::TRANSPARENT, "game pixels outside the drawer");
+                });
             }
         }
 

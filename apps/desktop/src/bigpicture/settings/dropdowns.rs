@@ -745,6 +745,192 @@ fn w53_hdr_rails_wrap_caption_and_keep_all_detents() {
     assert!(checks.into_iter().all(|ok| ok));
 }
 
+/// Measured copy for the native Accessibility text rail. Measuring before
+/// registration keeps the painted galleys and the input aperture in the same
+/// coordinate space, including when the Settings body scrolls the row.
+struct TextScaleFace {
+    label: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    limits: [std::sync::Arc<egui::Galley>; 2],
+    pad: f32,
+    header: f32,
+    track_top: f32,
+    height: f32,
+}
+
+impl TextScaleFace {
+    fn measure(p: &Painter, width: f32, scale: f32, text: f32, enabled: bool,
+        label: &str, value: &str, note: &str, limits: [&str; 2]) -> Self {
+        let s = primitives::sanitize_scale(scale);
+        let pad = steam_skin_settings::settings_field_inset(width, s);
+        let inner = (width - 2.0 * pad).max(1.0);
+        let primary = steam_skin_settings::COLOR_TEXT_PRIMARY;
+        let secondary = steam_skin_settings::COLOR_TEXT_SECONDARY;
+        let label_ink = if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { secondary };
+        let wrap = |value: &str, font, color, width: f32| {
+            let mut job = egui::text::LayoutJob::simple(value.to_owned(), font, color, width.max(1.0));
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let value = wrap(value, w::font(12.0 * s * text), primary, inner * 0.40);
+        let gap = if value.job.text.is_empty() { 0.0 } else { 8.0 * s };
+        let label = wrap(label, w::font(16.0 * s * text), label_ink, inner - value.size().x - gap);
+        let header = label.size().y.max(value.size().y);
+        let note = (!note.is_empty()).then(|| wrap(note, w::font(12.0 * s * text), secondary, inner));
+        let limits = limits.map(|caption|
+            wrap(caption, w::font_semibold(10.75 * s * text), primary, inner * 0.48));
+        let caps_height = limits[0].size().y.max(limits[1].size().y);
+        // Reserve the space above the track used by the passive default mark;
+        // growing the captions must not cover the hit area or its thumb.
+        let upper = 12.0 * s + header + note.as_ref().map_or(0.0, |g| g.size().y + 4.0 * s);
+        let track_top = (40.0 * s).max(upper + 8.0 * s);
+        let height = settings_wide_slider_row_height(WideSliderKind::TextScale, s, true)
+            .max(track_top + (28.0 + 3.0 + 11.6) * s + caps_height);
+        Self { label, value, note, limits, pad, header, track_top, height }
+    }
+
+    fn track(&self, card: Rect, s: f32) -> Rect {
+        let (legacy, _) = settings_wide_slider_track(card, WideSliderKind::TextScale, s);
+        legacy.translate(vec2(0.0, card.top() + self.track_top - legacy.top()))
+    }
+
+    fn paint(self, p: &Painter, card: Rect, s: f32, focused: bool) {
+        let p = p.with_clip_rect(card.intersect(p.clip_rect()));
+        let left = card.left() + self.pad;
+        let right = card.right() - self.pad;
+        let top = card.top() + 12.0 * s;
+        let ink = |at, align, galley: std::sync::Arc<egui::Galley>, color| {
+            paint::line_galley(&p, at, align, &galley.job.text, galley.clone(), color);
+        };
+        ink(pos2(left, top), Align2::LEFT_TOP, self.label, steam_skin_settings::COLOR_SETTING_LABEL);
+        if focused {
+            ink(pos2(right, top), Align2::RIGHT_TOP, self.value, steam_skin_settings::COLOR_TEXT_PRIMARY);
+        }
+        if let Some(note) = self.note {
+            ink(pos2(left, top + self.header + 4.0 * s), Align2::LEFT_TOP, note, steam_skin_settings::COLOR_TEXT_SECONDARY);
+        }
+        let [smaller, larger] = self.limits;
+        let bottom = card.bottom() - 11.6 * s;
+        ink(pos2(left, bottom), Align2::LEFT_BOTTOM, smaller, steam_skin_settings::COLOR_TEXT_PRIMARY);
+        ink(pos2(right, bottom), Align2::RIGHT_BOTTOM, larger, steam_skin_settings::COLOR_TEXT_PRIMARY);
+    }
+}
+
+#[test]
+fn m45v_accessibility_text_scale_paints_full_ink_with_scaled_endpoints() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    for lang in [i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::Spanish,
+        i18n::Lang::SimplifiedChinese]
+    {
+        crate::builtin::with_language(lang, || {
+            let title = t!("UI Text Scale");
+            let limits = [t!("Smaller text"), t!("Larger text")];
+            for (view, text) in [(1.0, 1.0), (1.0, 1.5), (1.25, 1.5),
+                (1.42, 1.0), (1.42, 1.5), (1.5, 1.0), (1.5, 1.5)]
+            {
+                for width in [190.0, 520.0] {
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 540.0));
+                    let mut drawn = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let p = ui.painter();
+                        let face = TextScaleFace::measure(p, width, view, text, true, title, "150%", "", limits);
+                        let card = Rect::from_min_size(pos2(30.0, 40.0), vec2(width, face.height));
+                        let track = face.track(card, view);
+                        assert!(card.contains_rect(track));
+                        assert!((track.width() - width).abs() < 0.001 && (track.height() - 28.0 * view).abs() < 0.001);
+                        let slider = WideSlider { kind: WideSliderKind::TextScale, steps: TEXT_SCALE_STEPS.len(), enabled: true };
+                        let painted = paint_settings_wide_slider_with_face(p, card, slider, Some(1.0),
+                            title, "150%", "", true, view, true, None, Some((face, track)));
+                        assert_eq!(painted, track);
+                        drawn = Some((card, track));
+                    });
+                    textures.finish(&mut out);
+                    let (card, track) = drawn.unwrap();
+                    let find = |text: &str, font: f32| {
+                        let (glyph, clip) = out.shapes.iter().find_map(|shape| {
+                            if let egui::Shape::Text(glyph) = &shape.shape
+                                && glyph.galley.job.text == text { Some((glyph, shape.clip_rect)) }
+                            else { None }
+                        }).expect("actual painted Galley");
+                        assert!(!glyph.galley.elided, "{lang:?}: {text} was elided");
+                        assert!(glyph.galley.job.sections.iter()
+                            .all(|section| (section.format.font_id.size - font).abs() < 0.001));
+                        let ink = glyph.galley.rect.translate(glyph.pos.to_vec2());
+                        assert!(clip.expand(0.5).contains_rect(ink) && card.expand(0.5).contains_rect(ink));
+                        ink
+                    };
+                    let title = find(title, 16.0 * view * text);
+                    let lower = find(limits[0], 10.75 * view * text);
+                    let upper = find(limits[1], 10.75 * view * text);
+                    assert!(title.bottom() < track.top() && track.bottom() <= lower.top().min(upper.top()));
+                    assert!(lower.right() <= upper.left());
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn m45v_measured_text_rail_retires_old_contacts_and_accepts_one_fresh_release() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(750.0, 490.0));
+    let range = Id::new("m45v-measured-text-rail");
+    let edge = |pos, seq, down| {
+        let touch = Event::Touch { device_id: TouchDeviceId(8), id: TouchId(seq), pos,
+            phase: if down { TouchPhase::Start } else { TouchPhase::End }, force: None };
+        let button = Event::PointerButton { pos, button: PointerButton::Primary, pressed: down,
+            modifiers: Modifiers::NONE };
+        if down { vec![touch, Event::PointerMoved(pos), button] }
+        else { vec![touch, button, Event::PointerGone] }
+    };
+    let mut frame = |s: f32, text: f32, is_clipped: bool, cover: bool, events| {
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            events, ..Default::default() }, |ui| {
+            let face = TextScaleFace::measure(ui.painter(), 190.0, s, text, true,
+                "Taille du texte de l’interface", "150%", "", ["Texte plus petit", "Texte plus grand"]);
+            let card = Rect::from_min_size(pos2(30.0, 40.0), vec2(190.0, face.height));
+            let track = face.track(card, s);
+            let clip = if is_clipped {
+                Rect::from_min_max(card.min, pos2(card.right(), track.center().y))
+            } else { screen };
+            let clip = clip.intersect(ui.clip_rect());
+            let touch = track.expand2(vec2(0.0, 10.0 * s)).intersect(card).intersect(clip);
+            let body = W21BodyInput { native: true, active: !cover, scrolling: false, direction: None,
+                clip, reveal: std::cell::Cell::new(None) };
+            let scope = (!cover).then(|| Id::new(("appearance", s.to_bits(), text.to_bits())));
+            let picked = accessibility_rail_release(&body, ui, range, (card, track, touch), clip, scope);
+            face.paint(ui.painter(), card, s, true);
+            result = Some((track, picked));
+        });
+        textures.finish(&mut out);
+        result.expect("native measured text rail")
+    };
+    let (track, _) = frame(1.42, 1.5, false, false, vec![]);
+    let at = pos2(track.left() + track.width() * 0.25, track.center().y);
+    for (seq, geometry_change, clipped, covered) in [(1, false, true, false),
+        (2, false, false, true), (3, true, false, false)]
+    {
+        assert_eq!(frame(1.42, 1.5, false, false, vec![Event::PointerMoved(at)]).1, None);
+        assert_eq!(frame(1.42, 1.5, false, false, edge(at, seq, true)).1, None);
+        let (s, text) = if geometry_change { (1.5, 1.0) } else { (1.42, 1.5) };
+        assert_eq!(frame(s, text, clipped, covered, vec![]).1, None);
+        assert_eq!(frame(1.42, 1.5, false, false, edge(at, seq, false)).1, None,
+            "a clipped, covered or resized contact must not be replayed");
+    }
+    assert_eq!(frame(1.42, 1.5, false, false, vec![Event::PointerMoved(at)]).1, None);
+    assert_eq!(frame(1.42, 1.5, false, false, edge(at, 4, true)).1, None);
+    assert_eq!(frame(1.42, 1.5, false, false, edge(at, 4, false)).1, Some(at));
+    assert_eq!(frame(1.42, 1.5, false, false, vec![]).1, None);
+}
+
 struct AccessibilityScaleFace {
     label: std::sync::Arc<egui::Galley>,
     value: std::sync::Arc<egui::Galley>,
@@ -893,11 +1079,23 @@ fn accessibility_scale_text(p: &Painter) -> f32 {
     settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_wide_slider_with_focus(
     p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
+) -> Rect {
+    paint_settings_wide_slider_with_face(p, rect, slider, fraction, label, value, note,
+        focused, scale, steam_launcher, motion, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_settings_wide_slider_with_face(
+    p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
+    label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
+    motion: Option<primitives::SpSliderFocus>,
+    text_face: Option<(TextScaleFace, Rect)>,
 ) -> Rect {
     // Same pointer/dpad detents as Display, but only Accessibility owns
     // the reference recommendation. Its paint never changes either setting.
@@ -908,7 +1106,8 @@ fn paint_settings_wide_slider_with_focus(
     }
     let s = primitives::sanitize_scale(scale);
     let geometry_kind = if accessibility_view { WideSliderKind::AccessibilityViewScale } else { slider.kind };
-    let (track, show_icon) = settings_wide_slider_track(rect, geometry_kind, s);
+    let (track, show_icon) = text_face.as_ref().map_or_else(
+        || settings_wide_slider_track(rect, geometry_kind, s), |(_, track)| (*track, false));
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let left = rect.left() + pad;
     let right = rect.right() - pad;
@@ -938,7 +1137,7 @@ fn paint_settings_wide_slider_with_focus(
     let compact = matches!(slider.kind, WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth);
     let status_width = if status.is_empty() || compact { 0.0 } else { inner * 0.40 };
     let measured_accessibility = steam_launcher && accessibility_view;
-    if !measured_accessibility {
+    if !measured_accessibility && text_face.is_none() {
         paint::line(
             &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s * text_factor),
             label_color, if compact { (track.left() - left - 8.0*s).max(0.0) }
@@ -1011,6 +1210,10 @@ fn paint_settings_wide_slider_with_focus(
         {
             p.add(egui::Shape::convex_polygon(points.into(),
                 steam_skin_settings::COLOR_TEXT_SECONDARY, egui::Stroke::NONE));
+        }
+        if let Some((face, _)) = text_face {
+            face.paint(&p, rect, s, focused);
+            return track;
         }
         let (bottom_pad, font) = if steam_launcher {
             (11.6, w::font_semibold(10.75 * s))
@@ -7715,12 +7918,24 @@ fn accessibility_rail_release(
     } else { None }
 }
 
+#[cfg(test)]
 pub(super) fn draw_choice(
-    bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
+    bp: &mut BigPicture, f: &Frame, child: &Ui, y: f32,
     appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
     field_height: impl Fn(f32, f32, bool) -> f32,
     body_input: &W21BodyInput,
     mut register_row: impl FnMut(&mut BigPicture, &str, Rect) -> (Id, Hit, Rect),
+) -> (f32, Option<(StepAct, ChoiceChange)>) {
+    draw_choice_with_track(bp, f, child, y, appearance, entry, field_height, body_input,
+        |bp, key, rect, _| register_row(bp, key, rect))
+}
+
+pub(super) fn draw_choice_with_track(
+    bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
+    appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
+    field_height: impl Fn(f32, f32, bool) -> f32,
+    body_input: &W21BodyInput,
+    mut register_row: impl FnMut(&mut BigPicture, &str, Rect, Option<Rect>) -> (Id, Hit, Rect),
 ) -> (f32, Option<(StepAct, ChoiceChange)>) {
     let ChoicePresentation { reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
         section, x, width, control_scale, row_gap, row_clip, s, dir, field_label_font, field_note_font } = appearance;
@@ -7759,7 +7974,7 @@ pub(super) fn draw_choice(
         }
         let target = selector.expand2(vec2(0.0,
             (paint::MIN_HIT_TARGET_PX - selector.height()).max(0.0) * 0.5)).intersect(pair.band);
-        let (id, hit, _) = register_row(bp, &key, target);
+        let (id, hit, _) = register_row(bp, &key, target, None);
         // Left from the end time should move spatially to the start. Neither
         // selector belongs to choice_ids, so directions never edit the hours.
         if !start { bp.settings.choice_can_step_left.insert(id); }
@@ -7801,7 +8016,7 @@ pub(super) fn draw_choice(
             let inset = 14.0*u;
             let rect = Rect::from_min_size(pos2(x,y), vec2(width,text.height));
             let choice_key = format!("rec-mode-option-{token}");
-            let (id, hit, shown) = register_row(bp, &choice_key, rect);
+            let (id, hit, shown) = register_row(bp, &choice_key, rect, None);
             let p = q.with_clip_rect(shown.intersect(row_clip));
             let bg = if hit.focused || selected { Color32::from_rgb(47,52,61) } else { Color32::from_rgb(35,38,46) };
             p.rect_filled(shown, paint::radius(2.0*u), bg);
@@ -7860,7 +8075,7 @@ pub(super) fn draw_choice(
         // Enter cycles it, and touch selects the exact segment. No hardware writes.
         let u = style.unit;
         let band = Rect::from_min_size(pos2(x, y), vec2(width, 74.0*u));
-        let (id, hit, _) = register_row(bp, &key, band);
+        let (id, hit, _) = register_row(bp, &key, band, None);
         let selected = menu.selected.unwrap_or(0).min(1);
         let chips = controller_preview_chips(band, u);
         let pointer_pick = controller_preview_pointer(body_input, child, id, bp.page_focus_epoch,
@@ -7917,7 +8132,12 @@ pub(super) fn draw_choice(
         let hdr = matches!(slider.kind, WideSliderKind::HdrPreview { .. }).then(||
             HdrRailCaption::measure(q, width, control_scale, accessibility_scale_text(q),
                 slider.enabled, &label, &value, &note));
-        let height = if let Some(face) = &hdr { face.height } else if keyboard.is_some() {
+        let text_face = (steam_launcher && section == ACCESSIBILITY && key == "disp-acc-text-scale"
+            && slider.kind == WideSliderKind::TextScale).then(||
+                TextScaleFace::measure(q, width, control_scale, accessibility_scale_text(q),
+                    slider.enabled, &label, &value, &note, [t!("Smaller text"), t!("Larger text")]));
+        let height = if let Some(face) = &text_face { face.height }
+        else if let Some(face) = &hdr { face.height } else if keyboard.is_some() {
             keyboard_rails::height(q,width,control_scale,&label,&note,field_label_font,field_note_font)
         } else if steam_launcher && slider.kind == WideSliderKind::AccessibilityViewScale {
             AccessibilityScaleFace::measure(q, width, control_scale, accessibility_scale_text(q),
@@ -7925,7 +8145,9 @@ pub(super) fn draw_choice(
         } else { settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher) };
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
-        let (id, hit, shown) = register_row(bp, &key, r);
+        let text_track = text_face.as_ref().map(|face| face.track(r, control_scale));
+        let (id, hit, shown) = register_row(bp, &key, r, text_track);
+        let text_face = text_face.zip(text_track.map(|track| track.translate(shown.min - r.min)));
         let motion = (!skin_overlay && child.is_enabled()).then_some(
             primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
         let mut keyboard_paint=None;
@@ -7935,9 +8157,9 @@ pub(super) fn draw_choice(
             keyboard_paint=keyboard_rails::draw(q,shown,slider,slider_fraction,&label,&note,&value,hit.focused,control_scale,
                 field_label_font,field_note_font,motion);
             keyboard_paint.map_or(Rect::NOTHING,|g|g.field)
-        }else{paint_settings_wide_slider_with_focus(
+        }else{paint_settings_wide_slider_with_face(
             q, shown, slider, slider_fraction, &label, &value, &note, hit.focused, control_scale,
-            steam_launcher, motion,
+            steam_launcher, motion, text_face,
         )};
         let keyboard_admitted=!matches!(slider.kind,WideSliderKind::Keyboard(_))
             || (keyboard.is_some() && track.is_positive() && track.is_finite());
@@ -8205,7 +8427,7 @@ pub(super) fn draw_choice(
         }
         (download_region_row_id(),Hit{focused:false,activated:false,glow:0.0,response:None},r)
     } else {
-        let (id, hit, shown) = register_row(bp, &key, theme_hit);
+        let (id, hit, shown) = register_row(bp, &key, theme_hit, None);
         (id, hit, if preview.is_some() { r } else { shown })
     };
     if steam_skin && preview.is_some_and(|button| r.contains_rect(button)) {
@@ -8363,7 +8585,7 @@ pub(super) fn draw_choice(
         }
         if let Some(button) = preview {
             if button.top() >= r.bottom() { y = button.bottom() + row_gap; }
-            let (preview_id, preview_hit, _) = register_row(bp, osk_position_dropdown::THEME_PREVIEW_ROW_KEY, button);
+            let (preview_id, preview_hit, _) = register_row(bp, osk_position_dropdown::THEME_PREVIEW_ROW_KEY, button, None);
             let scope = keyboard_preview::scope(bp, f, child.ctx());
             let eligible = scope.is_some() && !settings_dropdown_open(bp)
                 && !settings_dropdown_closed_this_frame(bp, child.ctx());

@@ -1059,12 +1059,39 @@ pub(super) fn favorite_compact_preference_row(
         }))
 }
 
+// Device-wide startup text lives with this native row, like the system-language row below.
+fn friends_startup_text(lang: i18n::Lang) -> (&'static str, &'static str) {
+    match lang {
+        i18n::Lang::English => ("Sign in to Friends when this device starts", "Takes effect the next time the client starts. Your current status is unchanged."),
+        i18n::Lang::SimplifiedChinese => ("此设备启动时登录好友列表", "下次启动客户端时生效，不会更改当前好友状态。"),
+        i18n::Lang::French => ("Se connecter à la liste d’amis au démarrage de cet appareil", "Prend effet au prochain démarrage du client, sans modifier votre statut actuel."),
+        i18n::Lang::Spanish => ("Iniciar sesión en la lista de amigos al arrancar este dispositivo", "Se aplicará la próxima vez que inicies el cliente. Tu estado actual no cambiará."),
+        i18n::Lang::Russian => ("Входить в список друзей при запуске этого устройства", "Изменение вступит в силу при следующем запуске клиента. Ваш текущий статус не изменится."),
+    }
+}
+
 pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
     flags:AppFlags,steam_launcher:bool)->Vec<Row>
 {
     if steam_launcher {
         if let Some(review)=chat_filter::rows(bp,f,ctx){return review;}
         let mut rows=friends_chat_rows(&f.app.prefs,flags);
+        // A device preference, not a request to change this session's persona or link.
+        let before = f.app.prefs.sign_in_to_friends_on_startup;
+        let origin = (bp.page_focus_epoch, f.app.state.steam_id, f.app.qam_identity_epochs().0);
+        let (label, note) = friends_startup_text(i18n::language());
+        rows.insert(0, toggle_enabled("friends-chat-sign-in-on-startup", label, note,
+            before, !f.app.demo && !f.app.exiting, act(move |bp, f, ctx| {
+                if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                    && !f.app.demo && !f.app.exiting && !ctx.will_discard()
+                    && ctx.current_pass_index() == 0 && super::super::handoff::focused(ctx)
+                    && origin == (bp.page_focus_epoch, f.app.state.steam_id, f.app.qam_identity_epochs().0)
+                    && f.app.prefs.sign_in_to_friends_on_startup == before
+                {
+                    f.app.prefs.sign_in_to_friends_on_startup = !before;
+                    ctx.request_repaint();
+                }
+            })));
         let scope=(!f.app.demo && !f.app.exiting && f.app.state.launch_epoch!=0)
             .then(||crate::offline_ui::session_owner(&f.app.state)).flatten()
             .filter(|owner|*owner!=0).map(|owner|(owner,f.app.state.launch_epoch,bp.page_focus_epoch));

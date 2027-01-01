@@ -216,4 +216,68 @@ mod tests {
         assert!(w.older(old, 6).is_none());
         assert!(w.recent(10, 5, 10, 7).is_none());
     }
+
+    #[test]
+    fn m44d_refresh_at_same_cut_does_not_revive_a_stale_receipt_or_skip_an_older_page() {
+        let (mut actor, mut view) = (Window::default(), Window::default());
+        let cut = (50, 7);
+        let first = actor.recent(10, 4, 20, 1).unwrap();
+        assert!(view.observe(first));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(first, Some(cut), true, true), Some(true));
+        }
+        let obsolete_frontier = view.at(cut).unwrap();
+        let obsolete_page = actor.older(obsolete_frontier, 2).unwrap();
+        assert!(view.observe(obsolete_page));
+
+        // A new recent read ends the old visit even if the server reports the same cut.
+        let refresh = actor.recent(10, 4, 20, 3).unwrap();
+        assert!(view.observe(refresh));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(obsolete_page, Some((50, 6)), false, true), None);
+            assert!(w.pending(refresh));
+            assert_eq!(w.finish(refresh, Some(cut), true, true), Some(true));
+            assert!(w.older(obsolete_frontier, 4).is_none());
+            assert_eq!(w.revision(), Some(3));
+        }
+        let current_frontier = view.at(cut).unwrap();
+        let overlap = actor.older(current_frontier, 4).unwrap();
+        assert!(view.observe(overlap));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(first, Some((1, 0)), false, true), None);
+            assert_eq!(w.finish(refresh, None, false, true), None);
+            assert!(w.pending(overlap));
+            // An alleged terminal at the same ordinal cannot exhaust the history.
+            assert_eq!(w.finish(overlap, Some(cut), false, true), Some(false));
+            assert_eq!(w.view(), (Some(cut), true, Some(4)));
+            assert_eq!(w.at(cut), Some(current_frontier));
+        }
+        let empty = actor.older(current_frontier, 5).unwrap();
+        assert!(view.observe(empty));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(empty, None, true, true), Some(false));
+            assert_eq!(w.view(), (Some(cut), true, Some(5)));
+        }
+        let advancing = actor.older(current_frontier, 6).unwrap();
+        assert!(view.observe(advancing));
+        let older_cut = (50, 0);
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(empty, None, false, true), None);
+            assert_eq!(w.finish(advancing, Some(older_cut), true, true), Some(true));
+            assert_eq!(w.finish(advancing, Some((49, 9)), false, true), None);
+            assert_eq!(w.view(), (Some(older_cut), true, None));
+            assert_eq!(w.revision(), Some(6));
+            assert!(w.older(current_frontier, 7).is_none());
+        }
+        let last_frontier = view.at(older_cut).unwrap();
+        let end = actor.older(last_frontier, 7).unwrap();
+        assert!(view.observe(end));
+        for w in [&mut actor, &mut view] {
+            assert_eq!(w.finish(end, None, false, true), Some(true));
+            assert_eq!(w.view(), (Some(older_cut), false, None));
+            assert!(w.at(older_cut).is_none());
+            assert!(w.older(last_frontier, 8).is_none());
+        }
+    }
+
 }

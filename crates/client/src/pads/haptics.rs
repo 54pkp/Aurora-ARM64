@@ -2770,3 +2770,73 @@ mod tests {
         assert_eq!(full.scale_motor(u16::MAX), u16::MAX);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn w53_sleep_reconnect_and_gain_restore_dont_replay_or_wake_idle_input() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let hot = Duration::from_millis(250);
+    let revision = AtomicU64::new(1);
+    let cfg = RumbleConfig { intensity_pct: 30, ..Default::default() };
+    let permit_for = |config| {
+        let stamp = revision.load(Ordering::Acquire);
+        DiagnosticGainPermit::capture(stamp, stamp, true, config)
+    };
+    let scope = |generation, born, permit| DiagnosticPulseScope {
+        name: "Same model".into(),
+        backend: "SDL3",
+        transport: super::ConnectionKind::Wired,
+        ids: (1, 2),
+        generation: Some((generation, born)),
+        permit,
+    };
+    let old_gain = permit_for(cfg).unwrap();
+    let mut queue = InstancePulses::default();
+    let old = queue.request_inner("reader-a", at(0), Some(scope(7, at(0), old_gain))).unwrap();
+    assert_eq!(queue.take(at(0)).get("reader-a"), Some(&old));
+    let waiting = queue.request_inner("reader-b", at(1), Some(scope(8, at(1), old_gain))).unwrap();
+    // Legacy Identify is deliberately not canceled at sleep; its original
+    // age still expires without reader progress. Do not alter that contract.
+    let identify = queue.request_inner("legacy", at(1), None).unwrap();
+
+    let mut old_idle = super::idle::Activity::default();
+    old_idle.observe(at(2), true);
+    assert!(old_idle.is_recent(at(3), hot));
+    old_idle.reset();
+    queue.cancel_scoped_for_sleep();
+    advance_gain_revision(&revision);
+    assert!(permit_for(RumbleConfig { intensity_pct: 0, ..cfg }).is_none());
+    advance_gain_revision(&revision);
+    let restored = permit_for(cfg).unwrap();
+    assert_eq!(restored.motors, old_gain.motors);
+    assert_ne!(restored, old_gain);
+
+    assert!(queue.active_for("legacy", identify, at(2000)));
+    assert!(!queue.active_for("legacy", identify, at(2001)));
+    assert!(queue.take(at(2001)).is_empty());
+    queue.record(old, true, at(2001));
+    queue.record(waiting, true, at(2001));
+    queue.record(identify, true, at(2001));
+    for id in ["reader-a", "reader-b", "legacy"] {
+        assert_eq!(queue.feedback(id, at(2001)), Some(PulseFeedback::NotDelivered));
+    }
+    assert!(!old_idle.is_recent(at(2001), hot));
+
+    let mut replacement_idle = super::idle::Activity::default();
+    replacement_idle.observe(at(2001), false);
+    let next = queue.request_inner("reader-c", at(2002), Some(scope(9, at(2001), restored))).unwrap();
+    assert!(next > old && next > waiting);
+    assert_eq!(queue.take(at(2002)), [("reader-c".to_owned(), next)].into_iter().collect());
+    assert!(queue.source_with_motors(old, at(2002), restored.motors).is_none());
+    queue.record(next, true, at(2002)); // Synthetic driver acknowledgment, not a physical input.
+    assert_eq!(queue.accepted_entry(next, at(2002)).map(|(id, _)| id), Some("reader-c"));
+    replacement_idle.observe(at(2002), false);
+    assert_eq!(replacement_idle.last_input(), None);
+    assert!(!replacement_idle.is_recent(at(2002), hot));
+    replacement_idle.observe(at(2003), true); // An actual input edge in the synthetic reader.
+    assert!(replacement_idle.is_recent(at(2003), hot));
+    assert!(!replacement_idle.is_recent(at(2253), hot));
+}

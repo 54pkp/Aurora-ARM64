@@ -438,6 +438,17 @@ fn steam_support_row(
         w::font((19.0 * icon_s).min(rect.height() * 0.75)),
         icon_color,
     );
+    paint_support_row_text(&p, rect, &layout, ink, sub_ink);
+    hit
+}
+
+fn paint_support_row_text(
+    p: &egui::Painter,
+    rect: Rect,
+    layout: &SupportRowLayout,
+    ink: Color32,
+    sub_ink: Color32,
+) {
     let x = rect.left() + layout.label_x;
     let cy = rect.center().y;
     let paint_text = |at: Pos2, g: &std::sync::Arc<egui::Galley>, color| {
@@ -470,6 +481,52 @@ fn steam_support_row(
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_support_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    theme: &ui::Theme,
+    view: Rect,
+    pad: f32,
+    s: f32,
+    id: Id,
+    y: &mut f32,
+    icon: &str,
+    label: &str,
+    badge: &str,
+) -> Hit {
+    let left = view.left() + pad;
+    let width = (view.width() - 2.0 * pad).max(1.0);
+    // Use the entire aperture for fit, not the part of the row already visible.
+    // Keep it in directional navigation while clipped, but require the same
+    // full-row visibility as Steam styling before confirming an action.
+    let layout = layout_support_row(ui.painter(), width, s, ui.clip_rect().height(), label, badge);
+    let row = Rect::from_min_size(pos2(left, *y), vec2(width, layout.height));
+    *y = row.bottom() + (12.0 * s).max(8.0);
+    let hit = support_hit(&mut bp.focus, ui, id, row);
+    let visible = row.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        p.rect_filled(
+            row,
+            paint::radius(10.0 * s),
+            w::mix(theme.surface, theme.surface_hover, hit.glow),
+        );
+        let icon_scale = layout.icon_scale;
+        p.text(
+            pos2(left + 18.0 * icon_scale, row.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            w::font((19.0 * icon_scale).min(row.height() * 0.75)),
+            theme.accent,
+        );
+        paint_support_row_text(&p, row, &layout, theme.text, theme.text_dim);
+        if hit.focused {
+            bp.focus.ring_around(row, 10.0 * s);
+        }
+    }
     hit
 }
 
@@ -484,13 +541,7 @@ fn support_row(
     badge: &str,
 ) -> Hit {
     if !f.is_steam_skin() {
-        let s = f.s;
-        let left = f.view.left() + f.pad;
-        let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-        let gap = (12.0 * s).max(8.0);
-        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, paint::row_height(62.0, s)));
-        *y = rect.bottom() + gap;
-        return compact_row(bp, ui, f, id, rect, icon, label, badge);
+        return compact_support_row(bp, ui, &f.t, f.view, f.pad, f.s, id, y, icon, label, badge);
     }
     steam_support_row(bp, ui, f.view, f.pad, f.s, id, y, icon, label, badge)
 }
@@ -1715,6 +1766,57 @@ mod tests {
                 assert_eq!(focus.focused(), Some((rect, Place::Page)));
             });
             textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn m46a_compact_support_reveals_translated_actions_before_activation() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(512.0, 340.0));
+        let clip = Rect::from_min_size(pos2(28.0, 60.0), vec2(220.0, 76.0));
+        let scale = 1.5;
+        assert!(paint::row_height(62.0, scale) > clip.height());
+        for (tag, label, badge) in [
+            ("back", "Back", "Aurora"),
+            ("back", "Zurück", "Aurora"),
+            ("cancel", "Annuler", "Aurora"),
+            ("open", "Im Browser öffnen", "↗"),
+            ("copy", "Copier le lien", "Aurora"),
+        ] {
+            let id = support_key((7, Some(42)), tag);
+            let mut height = None;
+            for (top, expected) in [(clip.top() + 45.0, false), (clip.top(), true)] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                        child.set_clip_rect(clip);
+                        let mut y = top;
+                        bp.focus.current = Some(id);
+                        bp.focus.begin(&child, None, true);
+                        let hit = compact_support_row(
+                            &mut bp, &child, &theme, clip, 0.0, scale, id, &mut y, "i", label, badge,
+                        );
+                        let (row, place) = bp.focus.focused().expect("registered support action");
+                        assert_eq!(place, Place::Page);
+                        assert!(hit.focused);
+                        assert_eq!(clip.contains_rect(row), expected);
+                        assert_eq!(hit.activated, expected);
+                        assert!((paint::MIN_HIT_TARGET_PX..=clip.height()).contains(&row.height()));
+                        assert_eq!(*height.get_or_insert(row.height()), row.height());
+                        bp.focus.end(&[id], id);
+                    },
+                );
+                textures.finish(&mut out);
+            }
         }
     }
 

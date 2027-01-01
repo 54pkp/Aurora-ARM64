@@ -273,6 +273,82 @@ mod account_snapshot_reader_tests {
     }
 
     #[test]
+    fn a_complete_looking_prefix_is_not_an_offline_snapshot_after_a_read_failure() {
+        use std::io::{ErrorKind, Read};
+
+        struct FaultAfterPrefix<'a>(Cursor<&'a [u8]>);
+
+        impl Read for FaultAfterPrefix<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let read = self.0.read(buf)?;
+                if read == 0 {
+                    return Err(ErrorKind::Other.into());
+                }
+                Ok(read)
+            }
+        }
+
+        let wire = serde_json::to_vec(&fixture(OWNER, "sample")).unwrap();
+        for budget in [wire.len(), wire.len() + 1] {
+            let input = FaultAfterPrefix(Cursor::new(wire.as_slice()));
+            assert_eq!(
+                read_account_snapshot(input, budget, 1, OWNER, Some("sample")).unwrap_err(),
+                OfflineUnavailable::CorruptCache,
+            );
+            let exact_owner = read_account_snapshot(
+                wire.as_slice(), budget, 1, OWNER, Some("SAMPLE"),
+            ).unwrap();
+            assert_eq!(exact_owner.saved, 1);
+            assert!(exact_owner.apps.is_empty());
+        }
+    }
+
+    #[test]
+    fn offline_preview_and_empty_history_never_replace_a_live_refresh_receipt() {
+        let mut old = fixture(OWNER, "sample");
+        old.apps.push(OwnedApp { app_id: 42, ..Default::default() });
+        let old_wire = serde_json::to_string(&old).unwrap();
+        let mut refresh = CacheRefresh::default();
+        let abandoned = refresh.begin(true);
+        refresh.disconnected();
+
+        let preview = read_account_snapshot(
+            old_wire.as_bytes(), 4096, 0, OWNER, Some("SAMPLE"),
+        ).unwrap();
+        assert_eq!(preview.saved, 1);
+        assert!(preview.apps.iter().map(|app| app.app_id).eq([42]));
+        let empty_wire = serde_json::to_vec(&fixture(OWNER, "sample")).unwrap();
+        let empty = read_account_snapshot(
+            empty_wire.as_slice(), 4096, 0, OWNER, Some("sample"),
+        ).unwrap();
+        assert!(empty.apps.is_empty());
+        assert!(!can_replace(&empty, &old_wire, false));
+        for bad in [b"".as_slice(), br#"{"steam_id":1,"account":"sample","apps":null,"saved":1}"#] {
+            assert_eq!(
+                read_account_snapshot(bad, 4096, 0, OWNER, Some("sample")).unwrap_err(),
+                OfflineUnavailable::CorruptCache,
+            );
+        }
+
+        let declined = refresh.begin(false);
+        assert!(!refresh.received(declined));
+        let current = refresh.begin(true);
+        assert!(!refresh.received(abandoned));
+        assert!(!refresh.can_publish(true));
+        assert!(refresh.received(current));
+        assert!(!refresh.can_publish(false));
+        assert!(refresh.can_publish(true));
+        assert!(!refresh.received(current));
+        assert!(refresh.can_publish(true));
+        refresh.disconnected();
+        assert!(!refresh.received(current));
+        assert!(!refresh.can_publish(true));
+    }
+
+    #[test]
     fn a_large_valid_historical_library_loads_in_full_without_an_age_gate() {
         let mut source = fixture(OWNER, "test");
         source.apps = (1..=16_384)
@@ -945,13 +1021,29 @@ fn reconcile_play_receipts(recorded: &[PlaySession], sent: &[PlaySession]) -> Ve
 /// Per game: (seconds played while not connected, of those not on Steam yet).
 /// Use the same coverage as upload: checkpoints and late receipts must not inflate the UI.
 pub fn playtime_totals(sessions: &[PlaySession]) -> Vec<(AppId, u64, u64)> {
-    let mut by_app: BTreeMap<AppId, (u64, u64)> = BTreeMap::new();
+    persisted_play_history(sessions, None).into_iter()
+        .map(|(app, total, pending, _)| (app, total, pending)).collect()
+}
+
+/// For display from one owner's persisted ledger, never from a running timer.
+/// Duration accounting stays independent of the clock or the availability of a start.
+pub fn persisted_play_history(sessions: &[PlaySession], now: Option<u64>) -> Vec<(AppId, u64, u64, Option<u64>)> {
+    let mut by_app: BTreeMap<AppId, (u64, u64, Option<u64>)> = BTreeMap::new();
+    let mut end_by_mode = BTreeMap::new();
     for s in merge_play_sessions(&[], sessions) {
         let e = by_app.entry(s.app_id).or_default();
         e.0 = e.0.saturating_add(s.seconds);
         if !s.reported { e.1 = e.1.saturating_add(s.seconds); }
+        if let Some(start) = local::valid_personal_last_played(Some(s.start), now) {
+            let (lo, hi) = play_span(&s);
+            // A partial upload can split one play into adjacent pending/ack spans.
+            // A boundary touching a receipt is not proof of another game launch.
+            let prev = end_by_mode.insert((s.app_id, s.offline), (hi, s.reported));
+            let receipt_boundary = prev.is_some_and(|(end, ack)| end == lo && (ack || s.reported));
+            if !receipt_boundary { e.2 = e.2.max(Some(start)); }
+        }
     }
-    by_app.into_iter().map(|(a, (total, pending))| (a, total, pending)).collect()
+    by_app.into_iter().map(|(app, (total, pending, last))| (app, total, pending, last)).collect()
 }
 
 /// Newest independently validated personal time. Callers first bind both
@@ -959,6 +1051,33 @@ pub fn playtime_totals(sessions: &[PlaySession]) -> Vec<(AppId, u64, u64)> {
 /// contain no timestamp evidence; never synthesize a date from their seconds.
 pub fn latest_personal_last_played(remote: Option<u64>, local: Option<u64>, now: Option<u64>) -> Option<u64> {
     local::valid_personal_last_played(remote, now).max(local::valid_personal_last_played(local, now))
+}
+
+#[test]
+fn m45v_reload_separate_owner_ledgers_keeps_starts_but_not_ack_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.json");
+    let b = tmp.path().join("b.json");
+    let row = |app_id, start, seconds| PlaySession { app_id, start, seconds, offline: true, reported: false };
+    record_play_at(&a, row(42, 390, 60));
+    record_play_at(&b, row(41, 100, 60));
+    record_play_at(&b, row(42, 300, 60));
+    // Sent duration is removed from the pending total without changing the proved start.
+    mark_reported_at(&b, &[row(42, 320, 20)]);
+    assert_eq!(persisted_play_history(&play_sessions_at(&a), Some(400)), [(42, 60, 60, Some(390))]);
+    assert_eq!(persisted_play_history(&play_sessions_at(&b), Some(400)),
+        [(41, 60, 60, Some(100)), (42, 60, 40, Some(300))]);
+}
+
+#[test]
+fn m45v_persisted_start_is_not_a_receipt_boundary_or_an_invalid_clock() {
+    let row = |app_id, start, seconds, reported| PlaySession { app_id, start, seconds, reported, offline: true };
+    let sessions = [row(41, 50, 20, false), row(41, 100, 120, false), row(41, 120, 60, true),
+        row(41, 600, 30, false), row(42, 0, 180, false), row(43, 700, 60, true), row(44, 99, 0, false)];
+    assert_eq!(persisted_play_history(&sessions, Some(400)),
+        [(41, 170, 110, Some(100)), (42, 180, 180, None), (43, 60, 0, None)]);
+    assert!(persisted_play_history(&sessions, None).iter().all(|r| r.3.is_none()));
+    assert_eq!(playtime_totals(&sessions), [(41, 170, 110), (42, 180, 180), (43, 60, 0)]);
 }
 
 #[test]
