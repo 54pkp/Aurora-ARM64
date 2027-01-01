@@ -2244,7 +2244,13 @@ impl Recovery {
                 (
                     GameReconciliation::BigPictureActive,
                     pad_refresh,
-                    !game_running_now && snapshot.bigpicture_active && current.bigpicture_active && current.launcher_hidden,
+                    // A reconnected monitor can recheck devices, but hidden UI alone
+                    // does not prove a sleep that should bring it to the foreground.
+                    (!monitor_reconnect || had_prepare)
+                        && !game_running_now
+                        && snapshot.bigpicture_active
+                        && current.bigpicture_active
+                        && current.launcher_hidden,
                 )
             }
             PreSleepActivity::DesktopUi => {
@@ -2956,6 +2962,44 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m46y_monitor_gap_after_game_exit_cannot_focus_a_hidden_launcher_again() {
+        let now = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let hidden = CurrentState { launcher_hidden: true, ..big_picture_state(None, true) };
+
+        for coalesced in [false, true] {
+            let mut recovery = Recovery::default();
+            recovery.on_prepare_for_sleep(game.as_snapshot());
+            let wake = recovery.on_wake(now, game, false);
+            assert!(!wake.restore_bigpicture_focus);
+            // The child exited while the launcher still reports hidden. Its
+            // thaw waiter owns one restore; an awake logind owner change does not.
+            recovery.observe_awake(hidden.as_snapshot());
+            let exit = recovery.tick_game_reconciliation(now, hidden).unwrap();
+            assert_eq!(exit.app_id, Some(620));
+            assert!(exit.restore_bigpicture_focus);
+            assert!(recovery.tick_game_reconciliation(now, hidden).is_none());
+            if !coalesced {
+                recovery.on_monitor_lost();
+            }
+            let gap = recovery.on_reconnected(now, hidden);
+            assert_eq!(gap.reconciliation, GameReconciliation::BigPictureActive);
+            assert!(!gap.restore_bigpicture_focus, "a monitor gap requested a second restore");
+            assert!(gap.needs_neutral_pad_flush);
+            assert!(gap.display.verify_drm_readonly && !gap.display.allow_dpms_toggle);
+            assert!(recovery.next_reconcile_wait(now).is_none());
+
+            // A genuine prepare snapshot is still evidence for focus recovery,
+            // both through a normal wake and through a lost monitor.
+            recovery.on_prepare_for_sleep(hidden.as_snapshot());
+            assert!(recovery.on_wake(now, hidden, false).restore_bigpicture_focus);
+            recovery.on_prepare_for_sleep(hidden.as_snapshot());
+            recovery.on_monitor_lost();
+            assert!(recovery.on_reconnected(now, hidden).restore_bigpicture_focus);
+        }
+    }
 
     #[test]
     fn m43j_old_deadline_cannot_consume_current_reconciliation() {

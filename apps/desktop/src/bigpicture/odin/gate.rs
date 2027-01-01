@@ -293,6 +293,15 @@ impl Gate {
             if level == Some(false) {
                 self.target_held &= !key.mask();
             }
+            if self.blocked & key.mask() != 0 {
+                // The outgoing drawer still owns this partner. Remember a
+                // sampled high level without treating it as a new chord edge.
+                if level == Some(true) {
+                    self.target_held |= key.mask();
+                }
+                self.target_down_at[i] = None;
+                continue;
+            }
             if (level == Some(true) && !known)
                 || (recent && (key == Key::West || (known && level != Some(false))))
             {
@@ -1092,6 +1101,68 @@ impl MultiPadRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_blocked_qam_partner_snapshot_cannot_cross_into_host_popup() {
+        for (action, snapshot, plain, chord) in [
+            ("ui_action", (true, false, false), Key::West, Key::Keyboard),
+            ("ui_accept", (false, true, false), Key::South, Key::Quick),
+            ("ui_r1", (false, false, true), Key::R1, Key::Screenshot),
+        ] {
+            for timeout_before_host in [false, true] {
+                let t = Instant::now();
+                let at = |ms| t + Duration::from_millis(ms);
+                let mut g = Gate::default();
+                assert_eq!(g.profile_event("ui_quick", 1.0, at(0)), Step::Acquire);
+                assert_eq!(g.profile_event("ui_quick", 0.0, at(1)), Step::Key(Key::Quick));
+                g.mapped();
+                // The ordered profile reports the press while its raw twin
+                // has not been consumed. It belongs to the outgoing QAM.
+                assert_eq!(g.profile_event(action, 1.0, at(2)), Step::Key(plain));
+                g.ack();
+                assert_eq!(g.closed(at(3)), Step::Ignore);
+                assert!(g.draining());
+
+                let host = if timeout_before_host {
+                    let end = at(3) + RELEASE_DRAIN_LIMIT;
+                    assert_eq!(g.due(end), Step::Release);
+                    end + Duration::from_millis(1)
+                } else {
+                    at(4)
+                };
+                assert_eq!(g.acquire(host), if timeout_before_host { Step::Acquire } else { Step::Ignore });
+                g.mapped();
+                assert!(!g.draining());
+
+                // A fresh Guide obtains a synchronized high level for the old
+                // partner before the raw twin. The level is not a new shortcut.
+                let now = host + Duration::from_millis(1);
+                assert_eq!(
+                    g.profile_event_with_target_chords("ui_guide", 1.0, now, Some(snapshot)),
+                    Step::Ignore,
+                    "{action}, timeout={timeout_before_host}"
+                );
+                assert_eq!(g.profile_event(action, 1.0, now), Step::Ignore);
+                assert_eq!(g.profile_event("ui_guide", 0.0, now), Step::Ignore);
+                assert_eq!(g.due(now + GUIDE_CHORD_WINDOW), Step::Key(Key::Guide));
+                g.ack();
+
+                // A complete neutral-to-press transition still allows the chord.
+                let fresh = now + Duration::from_secs(1);
+                assert_eq!(g.profile_event(action, 0.0, fresh), Step::Ignore);
+                let shadow = |g: &mut Gate, down, at| match action {
+                    "ui_action" => g.target_x_shadow(down, at),
+                    "ui_accept" => g.target_south_shadow(down, at),
+                    _ => g.target_tr_shadow(down, at),
+                };
+                assert_eq!(shadow(&mut g, false, fresh), Step::Ignore);
+                assert_eq!(g.profile_event_with_target_chords(
+                    "ui_guide", 1.0, fresh, Some((false, false, false)),
+                ), Step::Ignore);
+                assert_eq!(shadow(&mut g, true, fresh), Step::Key(chord));
+            }
+        }
+    }
 
     #[test]
     fn g10_guide_release_before_x_in_chord_window_upgrades_once_without_menu_leak() {

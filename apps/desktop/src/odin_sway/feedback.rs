@@ -2314,6 +2314,98 @@ mod tests {
         assert_eq!(full.fresh_ring(17,22,start,start+120_000_000).unwrap().len(),60);
     }
 
+    fn m46z_frame_feedback_output(
+        mhz: u32, activation: u64, epoch: u64, output: u32, frames: &[(u64, u32, u64)],
+    ) -> Value {
+        let (commit, at, direct) = frames.last().map_or((0, 0, None),
+            |&(_, commit, at)| (commit, at, Some(true)));
+        let mut data = live_fixture(activation, commit, at, direct);
+        data[0]["current_mode"]["refresh"] = json!(mhz);
+        data[0]["aurora_game_present_series"] = json!({
+            "version": 1, "valid": !frames.is_empty(), "activation": activation,
+            "resource_epoch": 17, "output_generation": output, "series_epoch": epoch,
+            "ttl_ns": GAME_PRESENT_TTL_NS,
+            "frames": frames.iter().map(|&(source, commit, at)| json!({
+                "source_seq": source, "commit_seq": commit, "present_ns": at,
+            })).collect::<Vec<_>>(),
+        });
+        data
+    }
+
+    #[test]
+    fn m46z_frame_feedback_drop_and_mode_switch_show_only_recovered_intervals() {
+        let t = 3_000_000_000_u64;
+        let recv = std::time::Instant::now();
+        let old = m46z_frame_feedback_output(120_000, 5, 3, 22,
+            &[(1, 11, t), (2, 13, t + 8_000_000)]);
+        let old_seen = t + 9_000_000;
+        let (obs, _) = timed_display_observation(&old, &old, old_seen, old_seen, t, recv).unwrap();
+        let old_ring = obs.game_series.unwrap().fresh_ring(17, 22, t, old_seen).unwrap();
+        assert_eq!((old_ring.len(), old_ring.latest()), (1, Some(8.0)));
+
+        // The producer reset the series after an unpresented attachment.
+        // New output evidence can be valid while the game history is not.
+        let resumed_at = t + 200_000_000;
+        let first = m46z_frame_feedback_output(120_000, 5, 4, 22, &[(1, 28, resumed_at)]);
+        let (crossed_drop, _) =
+            timed_display_observation(&old, &first, old_seen, resumed_at, t, recv).unwrap();
+        assert_eq!(crossed_drop.direct_scanout, Some(true));
+        assert!(crossed_drop.game_series.is_none());
+        let (one_frame, _) =
+            timed_display_observation(&first, &first, resumed_at, resumed_at, t, recv).unwrap();
+        assert!(one_frame.game_series.unwrap().fresh_ring(17, 22, t, resumed_at).is_none());
+        let resumed = m46z_frame_feedback_output(120_000, 5, 4, 22,
+            &[(1, 28, resumed_at), (2, 30, resumed_at + 9_000_000)]);
+        let resumed_seen = resumed_at + 9_000_000;
+        let (obs, _) =
+            timed_display_observation(&first, &resumed, resumed_at, resumed_seen, t, recv).unwrap();
+        let ring = obs.game_series.unwrap().fresh_ring(17, 22, t, resumed_seen).unwrap();
+        assert_eq!((ring.len(), ring.latest()), (1, Some(9.0)));
+
+        // A real modeset changes activation. Nominal refresh and a measured
+        // interval are separate evidence; 59.94 Hz does not synthesize a frame.
+        let switch = resumed_seen + 20_000_000;
+        let blank = m46z_frame_feedback_output(59_940, 6, 5, 23, &[]);
+        assert!(timed_display_observation(&resumed, &blank, resumed_seen, switch, t, recv).is_none());
+        let (obs, _) = timed_display_observation(&blank, &blank, switch, switch, t, recv).unwrap();
+        assert_eq!(obs.target.mode.refresh_mhz, 59_940);
+        assert!(obs.game_series.is_none());
+        let new_first = m46z_frame_feedback_output(59_940, 6, 5, 23, &[(1, 31, switch)]);
+        let new_second = m46z_frame_feedback_output(59_940, 6, 5, 23,
+            &[(1, 31, switch), (2, 34, switch + 20_000_000)]);
+        let now = switch + 20_000_000;
+        let (obs, _) = timed_display_observation(&new_first, &new_second, switch, now, t, recv).unwrap();
+        let series = obs.game_series.unwrap();
+        assert!(series.fresh_ring(17, 22, t, now).is_none());
+        assert!(series.fresh_ring(17, 23, switch + 1, now).is_none());
+        let ring = series.fresh_ring(17, 23, switch, now).unwrap();
+        assert_eq!((ring.len(), ring.latest()), (1, Some(20.0)));
+    }
+
+    #[test]
+    fn m46z_frame_feedback_invalid_game_clock_never_poison_independent_output() {
+        let start = 5_000_000_000_u64;
+        let now = start + 40_000_000;
+        let recv = std::time::Instant::now();
+        let good = m46z_frame_feedback_output(120_000, 5, 3, 22,
+            &[(1, 11, start), (2, 13, start + 8_000_000), (3, 14, start + 17_000_000)]);
+        let (obs, _) = timed_display_observation(&good, &good, now, now, start, recv).unwrap();
+        assert!(obs.game_series.unwrap().fresh_ring(17, 22, start, now - 1).is_none());
+        for at in [start - 1, start, now + 1, u64::MAX] {
+            let mut bad = good.clone();
+            bad[0]["aurora_game_present_series"]["frames"][1]["present_ns"] = json!(at);
+            let (obs, _) = timed_display_observation(&good, &bad, now, now, start, recv).unwrap();
+            assert!(obs.game_series.is_none(), "invalid game stamp {at}");
+            assert_eq!((obs.target.mode.refresh_mhz, obs.direct_scanout), (120_000, Some(true)));
+        }
+        let (obs, _) = timed_display_observation(&good, &good, now, now, start, recv).unwrap();
+        let series = obs.game_series.unwrap();
+        let expires = start + GAME_PRESENT_TTL_NS;
+        assert_eq!(series.fresh_ring(17, 22, start, expires - 1).unwrap().len(), 2);
+        assert_eq!(series.fresh_ring(17, 22, start, expires).unwrap().latest(), Some(9.0));
+        assert!(series.fresh_ring(17, 22, start, expires + 8_000_000).is_none());
+    }
+
     #[test]
     fn w52_dsi_mapping_is_same_real_flip_not_hdr_bool_inventory_or_request() {
         let recv = std::time::Instant::now();

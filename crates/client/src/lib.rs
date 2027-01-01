@@ -3708,8 +3708,9 @@ pub enum Event {
     UnreadFriendMessages(Vec<(SteamId, usize)>),
     /// Direct-message read receipt confirmed locally or via multi-device echo.
     FriendMessagesAcked { friend: SteamId, timestamp: u32 },
-    /// Localized rich presence status resolved for a friend's active game.
-    FriendRichPresence { steam_id: SteamId, app_id: AppId, rich_status: String },
+    /// Localized status returned to the session actor and accepted for the
+    /// exact current activity request. Not a new persona or permission grant.
+    FriendRichPresence { owner: SteamId, epoch: u64, steam_id: SteamId, app_id: AppId, rich_status: String },
     GroupMemberChanged { group_id: GroupChatId, member: ChatGroupMember, change: i32 },
     GroupRoomsChanged { group_id: GroupChatId, default_chat_id: ChatRoomId, rooms: Vec<ChatRoomChannel> },
     GroupInviteResolved { key: String, result: Result<GroupInviteInfo, String> },

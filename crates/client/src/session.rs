@@ -9377,6 +9377,8 @@ struct Online {
     store_recs_attempt: u64,
     family_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     rich_presence: std::sync::Arc<crate::rich_presence::RichPresenceCache>,
+    rich_presence_pending: FriendRichPresenceRequests,
+    rich_presence_tx: mpsc::UnboundedSender<FriendRichPresenceReply>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
     inbox: Inbox,
@@ -10627,6 +10629,96 @@ impl Drop for CatalogRetryState {
     }
 }
 
+/// The worker only posts to this session's mailbox. It cannot publish
+/// localized text to the UI, since activity may have changed while awaiting
+/// tokens, even if the friend is playing the same AppID again.
+struct FriendRichPresenceReply {
+    scope: friend_request::FriendRequestScope,
+    peer: SteamId,
+    app: AppId,
+    nonce: std::sync::Arc<()>,
+    text: Option<String>,
+}
+
+#[derive(Default)]
+struct FriendRichPresenceRequests(HashMap<SteamId, std::sync::Arc<()>>);
+
+impl FriendRichPresenceRequests {
+    fn begin(&mut self, peer: SteamId) -> std::sync::Arc<()> {
+        let nonce = std::sync::Arc::new(());
+        self.0.insert(peer, nonce.clone());
+        nonce
+    }
+
+    fn retire(&mut self, peer: SteamId) {
+        self.0.remove(&peer);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn finish(
+        &mut self,
+        reply: FriendRichPresenceReply,
+        current: Option<friend_request::FriendRequestScope>,
+        people: &mut HashMap<SteamId, Persona>,
+    ) -> Option<Event> {
+        if current != Some(reply.scope) || !self.0.get(&reply.peer)
+            .is_some_and(|pending| std::sync::Arc::ptr_eq(pending, &reply.nonce))
+        {
+            return None;
+        }
+        self.retire(reply.peer);
+        let p = people.get_mut(&reply.peer)?;
+        if crate::state::visible_rich_presence_app(p) != Some(reply.app) {
+            return None;
+        }
+        let rich_status = reply.text?;
+        p.rich_status = Some(rich_status.clone());
+        Some(Event::FriendRichPresence {
+            owner: reply.scope.owner, epoch: reply.scope.login, steam_id: reply.peer,
+            app_id: reply.app, rich_status,
+        })
+    }
+}
+
+
+#[cfg(test)]
+mod m46v_rich_presence_regression {
+    use super::*;
+
+    #[test]
+    fn same_app_requires_the_latest_request_not_merely_the_latest_persona() {
+        let scope = friend_request::FriendRequestScope { owner: 7, login: 8, generation: 0 };
+        let mut pending = FriendRichPresenceRequests::default();
+        let mut people = HashMap::from([(9, Persona {
+            steam_id: 9, state: PersonaState::Online, game_app_id: Some(42), ..Default::default()
+        })]);
+        let reply = |nonce, s: &str| FriendRichPresenceReply {
+            scope, peer: 9, app: 42, nonce, text: Some(s.to_owned())
+        };
+        let old = pending.begin(9);
+        pending.retire(9); // explicit zero/offline or a removed relationship
+        let current = pending.begin(9);
+        assert!(pending.finish(reply(old, "old room"), Some(scope), &mut people).is_none());
+        assert!(matches!(
+            pending.finish(reply(current.clone(), "current room"), Some(scope), &mut people),
+            Some(Event::FriendRichPresence { owner: 7, epoch: 8, steam_id: 9, app_id: 42, .. })
+        ));
+        assert!(pending.finish(reply(current, "duplicate"), Some(scope), &mut people).is_none());
+        assert_eq!(people[&9].rich_status.as_deref(), Some("current room"));
+
+        let late = pending.begin(9);
+        let reconnected = friend_request::FriendRequestScope { generation: 1, ..scope };
+        assert!(pending.finish(reply(late, "old transport"), Some(reconnected), &mut people).is_none());
+
+        let hidden = pending.begin(9);
+        people.get_mut(&9).unwrap().state = PersonaState::Invisible;
+        assert!(pending.finish(reply(hidden, "not visible"), Some(scope), &mut people).is_none());
+    }
+}
+
 enum CatalogUpdate {
     ManualMembership { owned:HashSet<AppId>, complete:bool },
     RetryWithdrawn(HashSet<AppId>),
@@ -10647,6 +10739,24 @@ struct CatalogReceipt {
 }
 
 impl CatalogReceipt {
+    fn current(&self, owner: SteamId, online: bool, refresh: &offline::CacheRefresh) -> bool {
+        owner != 0 && self.owner == owner && online && refresh.accepts(self.turn)
+    }
+
+    /// Negative evidence can remove a stale preview row; never replace the
+    /// open catalogue or advance the checkpoint as if the receipt were complete.
+    fn preview_withdrawals(
+        &self, owner: SteamId, online: bool, refresh: &offline::CacheRefresh,
+    ) -> Option<&HashSet<AppId>> {
+        if !self.current(owner, online, refresh) { return None; }
+        match &self.update {
+            CatalogUpdate::RetryWithdrawn(ids) => Some(ids),
+            CatalogUpdate::Resolved(Ok(catalog)) if !catalog.gaps.is_empty() =>
+                Some(&catalog.withdrawn),
+            _ => None,
+        }.filter(|ids| !ids.is_empty())
+    }
+
     #[cfg(test)]
     fn accept(
         self, owner: SteamId, online: bool, refresh: &mut offline::CacheRefresh,
@@ -10663,7 +10773,7 @@ impl CatalogReceipt {
         self, owner: SteamId, online: bool, refresh: &mut offline::CacheRefresh,
         apps: &mut HashMap<AppId, OwnedApp>,
     ) -> CatalogAcceptOutcome {
-        if owner == 0 || self.owner != owner || !online || !refresh.accepts(self.turn) {
+        if !self.current(owner, online, refresh) {
             return CatalogAcceptOutcome::Ignored;
         }
         match self.update {
@@ -12101,6 +12211,7 @@ async fn online(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let qa_login = qa_verify::begin_login(me);
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
+    let (rich_presence_tx, mut rich_presence_rx) = mpsc::unbounded_channel::<FriendRichPresenceReply>();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
     let mut direct_reader = crate::friend_history_cursor::Window::default();
@@ -12237,6 +12348,8 @@ async fn online(
         store_recs_attempt: 0,
         family_gate: family_gate.clone(),
         rich_presence: Default::default(),
+        rich_presence_pending: Default::default(),
+        rich_presence_tx,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
         inbox: Inbox::default(),
@@ -15988,23 +16101,28 @@ async fn online(
                     }
                 }
             }
+            Some(reply) = rich_presence_rx.recv() => {
+                let live = st.friend_request_scope();
+                if let Some(event) = st.rich_presence_pending.finish(reply, live, &mut st.personas) {
+                    sink(event);
+                }
+            }
             Some(receipt) = apps_rx.recv() => {
                 let license_turn = receipt.turn;
+                let live = st.live_social();
                 // The normal catalog receipt still owns the withdrawal
                 // authority; retire any matching temporary install proof
                 // before a withdrawn app could start on its preview.
-                if receipt.owner==st.me && st.link==Link::Online && st.cache_refresh.accepts(receipt.turn) {
-                    match &receipt.update{
-                        CatalogUpdate::RetryWithdrawn(ids)=> {
-                            st.manual_catalog.withdraw(ids);
-                            if !ids.is_empty() {
-                                sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::withdrawn(
-                                    st.me, st.launch_epoch, st.generation, license_turn)));
-                            }
-                        }
-                        CatalogUpdate::Resolved(Ok(catalog))=>st.manual_catalog.withdraw(&catalog.withdrawn),
-                        _=>{},
+                if receipt.current(st.me, st.link == Link::Online, &st.cache_refresh) {
+                    match &receipt.update {
+                        CatalogUpdate::RetryWithdrawn(ids) => st.manual_catalog.withdraw(ids),
+                        CatalogUpdate::Resolved(Ok(catalog)) => st.manual_catalog.withdraw(&catalog.withdrawn),
+                        _ => {},
                     }
+                }
+                if let Some(ids) = receipt.preview_withdrawals(st.me, live, &st.cache_refresh) {
+                    sink(Event::StoreOsCatalogWitness(crate::state::StoreOsCatalogWitness::withdrawn(
+                        st.me, st.launch_epoch, st.generation, license_turn, ids.clone())));
                 }
                 let result = match receipt.accept_detailed(
                     st.me,
@@ -17660,6 +17778,8 @@ impl Online {
                 for id in prior_voice_friends {
                     if self.friends.get(&id) != Some(&Relationship::Friend) {
                         self.voice.revoke_friend(id);
+                        self.rich_presence_pending.retire(id);
+                        if let Some(p) = self.personas.get_mut(&id) { p.rich_status = None; }
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
@@ -17777,30 +17897,6 @@ impl Online {
                     if f.persona_state.is_some() || f.game_played_app_id.is_some() || app_changed
                         || (game64 && (f.game_lobby_id.is_some() || f.game_server_ip.is_some() || !f.rich_presence.is_empty()))
                     {
-                        let status = f.rich_presence.iter().find(|kv| kv.key() == "status").map(|kv| kv.value().trim().to_string());
-                        if let Some(raw) = status.as_deref().filter(|s| s.starts_with('#')) {
-                            entry.rich_status = None;
-                            if let Some(app_id) = entry.game_app_id {
-                                let params: HashMap<String, String> = f
-                                    .rich_presence
-                                    .iter()
-                                    .map(|kv| (kv.key().to_owned(), kv.value().to_owned()))
-                                    .collect();
-                                let raw = raw.to_owned();
-                                let (conn, cache, sink_rp) = (self.conn.clone(), self.rich_presence.clone(), sink.clone());
-                                let language = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
-                                tokio::spawn(async move {
-                                    let tokens = cache.fetch(&conn, app_id, &language).await;
-                                    if let Some(tokens) = tokens
-                                        && let Some(resolved) = crate::rich_presence::resolve_rich_presence(&raw, &params, &tokens)
-                                    {
-                                        sink_rp(Event::FriendRichPresence { steam_id: id, app_id, rich_status: resolved });
-                                    }
-                                });
-                            }
-                        } else {
-                            entry.rich_status = status.filter(|s| !s.is_empty());
-                        }
                         entry.broadcasting = f.broadcast_id.is_some_and(|b| b != 0);
                     }
                     if let Some(nick) = self.nicknames.get(&id) {
@@ -17817,6 +17913,36 @@ impl Online {
                     // Presence updates are partial. An explicit logoff/hide supersedes
                     // any game cached from a previous update; an omitted state does not.
                     crate::state::clear_explicit_hidden_game(entry, f.persona_state);
+                    let activity = crate::state::visible_rich_presence_app(entry);
+                    let status = f.rich_presence.iter().find(|kv| kv.key() == "status")
+                        .map(|kv| kv.value().trim());
+                    // Omitted status on a same-activity delta is not a newer
+                    // request. An explicit replacement, exit or hide is.
+                    if app_changed || activity.is_none() || status.is_some() {
+                        self.rich_presence_pending.retire(id);
+                        entry.rich_status = None;
+                        if let (Some(app), Some(status)) = (activity, status.filter(|s| !s.is_empty())) {
+                            if status.starts_with('#') {
+                                if let Some(scope) = library_scope.filter(|_| id != 0) {
+                                    let nonce = self.rich_presence_pending.begin(id);
+                                    let params: HashMap<String, String> = f.rich_presence.iter()
+                                        .map(|kv| (kv.key().to_owned(), kv.value().to_owned())).collect();
+                                    let raw = status.to_owned();
+                                    let (conn, cache, tx) = (self.conn.clone(), self.rich_presence.clone(), self.rich_presence_tx.clone());
+                                    let language = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
+                                    tokio::spawn(async move {
+                                        let text = cache.fetch(&conn, app, &language).await.and_then(|tokens|
+                                            crate::rich_presence::resolve_rich_presence(&raw, &params, &tokens));
+                                        // The select arm cannot receive until this CM batch
+                                        // has published the current Persona synchronously.
+                                        let _ = tx.send(FriendRichPresenceReply { scope, peer: id, app, nonce, text });
+                                    });
+                                }
+                            } else {
+                                entry.rich_status = Some(status.to_owned());
+                            }
+                        }
+                    }
                     if let Some(h) = f.avatar_hash {
                         entry.avatar_hash = Some(hex(&h));
                     }
@@ -22150,6 +22276,7 @@ impl Online {
             self.downloads_restored = false;
             self.publish_held(sink);
         }
+        self.rich_presence_pending.clear();
         crate::state::retire_presence(self.me, self.personas.values_mut());
         self.retire_nickname();
         self.conn = Connection::closed();

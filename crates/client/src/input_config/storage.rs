@@ -450,6 +450,75 @@ mod w42_storage_tests {
     }
 
     #[test]
+    fn w53_old_named_layout_cancel_and_retry_preserve_other_bindings() {
+        use vdf::controller::LayoutDocument;
+
+        let root = tempfile::tempdir().unwrap();
+        // Same display title, but different controller metadata, different
+        // immutable private layout IDs, and a second game with the same file ID.
+        let previous = concat!(
+            "\u{feff}\"controller_mappings\" {\r\n",
+            " \"title\" \"Shared layout\" \"controller_type\" \"controller_xboxone\"\r\n",
+            " \"preset\" { \"id\" \"0\" \"name\" \"Default\" }\r\n",
+            " \"future_metadata\" \"keep me\"\r\n",
+            "}\r\n",
+        );
+        let peer = r#""controller_mappings" {
+            "title" "Shared layout" "controller_type" "controller_ps4"
+            "preset" { "id" "0" "name" "Default" }
+        }"#;
+        let other_game = r#""controller_mappings" {
+            "title" "Shared layout" "controller_type" "controller_switch_pro"
+            "preset" { "id" "0" "name" "Default" }
+        }"#;
+        let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.vdf";
+        let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.vdf";
+        let game_a = ["controller-bindings", "655", "42", "custom"];
+        let game_b = ["controller-bindings", "655", "43", "custom"];
+        {
+            let dir = Directory::open(root.path(), &game_a, true).unwrap();
+            dir.commit_new(id_a, previous.as_bytes()).unwrap();
+            dir.commit_new(id_b, peer.as_bytes()).unwrap();
+            let dir = Directory::open(root.path(), &game_b, true).unwrap();
+            dir.commit_new(id_a, other_game.as_bytes()).unwrap();
+        }
+        let dir = Directory::open(root.path(), &game_a, false).unwrap();
+        let original = dir.read(id_a).unwrap();
+        assert_eq!(original, previous);
+        let original_doc = LayoutDocument::parse(&original).unwrap();
+        let peer_doc = LayoutDocument::parse(&dir.read(id_b).unwrap()).unwrap();
+        assert_eq!(original_doc.title(), peer_doc.title());
+        assert_eq!(peer_doc.title(), Some("Shared layout"));
+        assert_ne!(
+            original_doc.mappings().str("controller_type"),
+            peer_doc.mappings().str("controller_type"),
+        );
+        let mut edited = original_doc.clone();
+        edited.set_title("Shared layout (edited)");
+        let staged = edited.write();
+        assert_eq!(
+            dir.replace_checked_guarded(id_a, &original, staged.as_bytes(), || false)
+                .unwrap_err().to_string(),
+            "controller layout publication retired",
+        );
+        assert_eq!(dir.read(id_a).unwrap(), previous);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+
+        dir.replace_checked_guarded(id_a, &original, staged.as_bytes(), || true).unwrap();
+        drop(dir);
+        let dir = Directory::open(root.path(), &game_a, false).unwrap();
+        let reloaded = LayoutDocument::parse(&dir.read(id_a).unwrap()).unwrap();
+        assert_eq!(reloaded, edited);
+        assert_eq!(reloaded.mappings().str("future_metadata"), Some("keep me"));
+        assert!(dir.replace_checked(id_a, &original, staged.as_bytes()).is_err());
+        assert_eq!(dir.read(id_a).unwrap(), staged);
+        assert_eq!(dir.read(id_b).unwrap(), peer);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        let dir = Directory::open(root.path(), &game_b, false).unwrap();
+        assert_eq!(dir.read(id_a).unwrap(), other_game);
+    }
+
+    #[test]
     fn w42_contended_private_replace_fails_without_modifying_original() {
         let root = std::env::temp_dir().join(format!("w42-private-store-{}",crate::ipc::os_random_hex(16)));
         let dir = Directory::open(&root,&["custom"],true).unwrap();

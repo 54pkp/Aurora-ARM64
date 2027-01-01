@@ -4198,3 +4198,86 @@ mod login_focus_safety_tests {
         assert!(count_ring_strokes(false) > 0, "AuroraDefault Login keeps its outer focus ring");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m46u_back_then_expired_code_refresh_retires_the_old_presentation() {
+    use crate::login::{QrFailure, qr_failure};
+
+    let ctx = egui::Context::default();
+    let restore = (13, None, false);
+    let lost = (12, Some(7), false);
+    let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 320.0));
+    let back = Rect::from_min_max(pos2(32.0, 210.0), pos2(196.0, 256.0));
+    let mut input_witness = None;
+    let mut old_recovery = None;
+    let mut layout_witness = None;
+
+    // Error card, then the same form with an explicitly expired code;
+    // requesting a replacement changes the form visit, not its screen kind.
+    for (visit, screen, input_expected) in [
+        (12, LoginScreen::ConnectionError, false),
+        (12, LoginScreen::ConnectionError, true),
+        (13, LoginScreen::Form, false),
+        (13, LoginScreen::Form, true),
+        (14, LoginScreen::Form, false),
+        (14, LoginScreen::Form, true),
+        (15, LoginScreen::ConnectionError, false),
+    ] {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            let (next, armed) = LoginInputPaint::observe(input_witness, visit, screen, frame);
+            input_witness = Some(next);
+            assert_eq!(armed, input_expected);
+            if !armed {
+                clear_recovery_paint(ctx);
+            }
+            match (screen, visit) {
+                (LoginScreen::ConnectionError, 12) => {
+                    let marker = recovery_paint_key(ctx);
+                    let recovered = RecoveryPaint::observe(read_recovery_paint(ctx), lost, frame);
+                    ctx.data_mut(|d| d.insert_temp(marker, recovered));
+                    assert_eq!(recovered.armed(lost, frame), input_expected);
+                    assert_eq!(preferred_recovery_id(lost), err_retry_id().with(lost));
+                    assert_eq!(qr_failure(Some("request timed out"), false), QrFailure::FirstConnection);
+                    old_recovery = Some(recovered);
+                }
+                (LoginScreen::Form, 13) => {
+                    assert_eq!(read_recovery_paint(ctx), None);
+                    let expired = qr_failure(Some("The login session expired, try again"), false);
+                    assert_eq!(expired, QrFailure::Expired);
+                    assert_ne!(expired.labels().0, QrFailure::FirstConnection.labels().0);
+                    assert!(!login_enter_isolated(true, armed, false, false, true),
+                        "a pointer edge on the refresh control cannot also submit the form");
+                }
+                (LoginScreen::Form, 14) => {
+                    assert_eq!(read_recovery_paint(ctx), None);
+                    assert_eq!(login_enter_isolated(true, armed, false, false, false), input_expected);
+                }
+                (LoginScreen::ConnectionError, 15) => {
+                    assert_eq!(read_recovery_paint(ctx), None);
+                    assert!(!old_recovery.unwrap().armed(restore, frame));
+                    assert_eq!(preferred_recovery_id(restore), err_cancel_id().with(restore));
+                    assert_eq!(recovery_button_id(restore, err_retry_id(), false), None);
+                }
+                _ => unreachable!(),
+            }
+            if screen == LoginScreen::ConnectionError {
+                let scope = if visit == 12 { lost } else { restore };
+                let stamp = RecoveryLayoutStamp {
+                    screen, scope, scale: 1.0_f32.to_bits(), dpr: 1.0_f32.to_bits(),
+                    clip, rows: [Some(back), None, None, None],
+                };
+                // The end of a contact from the previous viewport visit
+                // is not an action on the replacement recovery screen.
+                let (next, hit_armed) = RecoveryLayoutPaint::observe(
+                    layout_witness, stamp, frame, false, visit == 15,
+                );
+                layout_witness = Some(next);
+                assert_eq!(hit_armed, input_expected);
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+}

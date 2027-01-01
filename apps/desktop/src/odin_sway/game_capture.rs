@@ -1547,6 +1547,64 @@ mod tests {
     }
 
     #[test]
+    fn w53_m46z_overlay_focus_loss_and_close_retire_one_shot_before_or_after_delivery() {
+        use std::io::Read;
+        // Freeze only the fixture's lease clock; no game, device, account or capture.
+        let _clock = ScopedLeaseClock::start(Instant::now());
+        for expected in [StreamStatus::Occluded, StreamStatus::Lost, StreamStatus::Closed] {
+            for already_held in [false, true] {
+                let (mut worker, scope) = fixture_worker();
+                let m = Meta { width: 1, height: 1, stride: 4, ..meta() };
+                let eligible = Eligible::new(m.epoch, 1, 1).unwrap();
+                worker.observed.lock().unwrap().as_mut().unwrap().eligible = eligible;
+                let (commands, starts) = mpsc::channel();
+                worker.commands = commands;
+                let mut shot = worker.open_snapshot(&scope).unwrap();
+                let Command::Start { epoch, frames } = starts.try_recv().unwrap() else {
+                    panic!("expected the original one-shot grant");
+                };
+                assert_eq!(epoch, m.epoch);
+                assert!(!shot.wait_frame(Duration::ZERO).unwrap());
+                assert!(shot.frame().is_none()); // no fabricated image or old output fallback
+                let mut state = State { app: scope.app_id, pid: 20, global: None, proxy: None,
+                    registry_done: true, probed: true, eligible: Some(eligible), started_at_ns: Some(1),
+                    live: worker.live.clone(), sequence: Sequence::default(), pending: None };
+                assert_eq!(state.sequence.admit(eligible, 1, m), Some(4));
+                // The frame owns the only sender of this probe: Empty vs Disconnected
+                // distinguishes an outstanding frame from one dropped without Release.
+                let (probe, releases) = mpsc::channel();
+                let pixels = [29, 13, 71, 255];
+                state.publish(&frames, GameFrame::pending(m, synthetic_pixels(&pixels),
+                    probe, worker.live.clone())).unwrap();
+                if already_held {
+                    assert!(shot.wait_frame(Duration::ZERO).unwrap());
+                    let mut actual = [0; 4];
+                    shot.frame().unwrap().file().read_exact(&mut actual).unwrap();
+                    assert_eq!(actual, pixels);
+                }
+                assert!(matches!(releases.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                match expected {
+                    StreamStatus::Occluded => state.compositor_revoke(epoch, WEnum::Value(Reason::Occluded)),
+                    StreamStatus::Lost => state.compositor_revoke(epoch, WEnum::Value(Reason::SourceLost)),
+                    StreamStatus::Closed => worker.cancel(),
+                    StreamStatus::Live => unreachable!(),
+                }
+                assert!(!shot.is_live() && shot.frame().is_none());
+                if !already_held {
+                    assert_eq!(shot.wait_frame(Duration::ZERO).unwrap_err().kind(), expected.frame_error().kind());
+                    assert!(matches!(releases.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                }
+                assert_eq!(worker.live.status(), expected);
+                assert!(worker.open_snapshot(&scope).is_err()); // no implicit reopen
+                drop(shot);
+                assert_eq!(worker.live.status(), expected); // Drop cannot overwrite the original reason
+                assert!(matches!(releases.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                assert!(starts.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn w51_game_capture_foreign_descriptor_does_not_ack_or_revoke_other_stream(){
         let (worker,scope)=fixture_worker();
         let (other,other_scope)=fixture_worker();

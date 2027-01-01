@@ -667,6 +667,143 @@ mod layout_tests {
         assert_eq!(x_edge(EV_KEY, 0x134, 1), None);
     }
 
+    // Replay the decoder's samples at the same Gate boundary as the shadow
+    // reader. No fd, physical controller, or D-Bus lease is used.
+    fn m46z_gate_shadow(gate: &mut super::super::gate::Gate, sample: Sample, now: std::time::Instant) -> super::super::gate::Step {
+        use super::super::gate::Step;
+        match sample {
+            Sample::X(down) => gate.target_x_shadow(down, now),
+            Sample::South(down) => gate.target_south_shadow(down, now),
+            Sample::Tr(down) => gate.target_tr_shadow(down, now),
+            Sample::Baseline(levels) => {
+                gate.reset_target_chords(levels);
+                Step::Ignore
+            }
+        }
+    }
+
+    fn m46z_replay(
+        gate: &mut super::super::gate::Gate,
+        now: std::time::Instant,
+        pending: &mut VecDeque<Sample>,
+        dropping: &mut bool,
+        supports_tr: bool,
+        mut snapshot: impl FnMut() -> io::Result<(bool, bool, bool)>,
+        events: &[(u16, u16, i32)],
+    ) -> Vec<super::super::gate::Step> {
+        for &(kind, code, value) in events {
+            if !enqueue(kind, code, value, supports_tr, dropping, pending, &mut snapshot).unwrap() {
+                break;
+            }
+        }
+        let mut steps = Vec::new();
+        while let Some(sample) = take_verified_sample(pending, dropping, Ok(())).unwrap() {
+            steps.push(m46z_gate_shadow(gate, sample, now));
+        }
+        steps
+    }
+
+    #[test]
+    fn m46z_partial_drop_retires_latched_rb_and_keeps_snapshot_neutral_until_fresh_edge() {
+        use super::super::gate::{Gate, Key, Step};
+        let now = std::time::Instant::now();
+        let mut gate = Gate::default();
+        let mut pending = VecDeque::new();
+        let mut dropping = false;
+        let no_snapshot = || panic!("unexpected snapshot request");
+        assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1.0, now, None), Step::Acquire);
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, no_snapshot, &[(EV_KEY, BTN_TR, 1)]),
+            [Step::Ignore],
+        );
+
+        // Consumer sees the invalidation before SYN_REPORT arrives in a later
+        // batch. The in-flight capture must not commit the old screenshot.
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, no_snapshot, &[
+                (EV_SYN, SYN_DROPPED, 0), (EV_KEY, BTN_TR, 0), (EV_KEY, BTN_SOUTH, 1),
+            ]),
+            [Step::Ignore],
+        );
+        assert!(dropping);
+        assert_eq!(gate.captured_chord(now), Step::Ignore);
+        assert!(gate.is_captured());
+
+        // Snapshot says RB is still down; neither that level nor a buffered
+        // trailing key or repeat may be interpreted as a new chord.
+        let mut snapshots = 0;
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, || {
+                snapshots += 1;
+                Ok((false, false, true))
+            }, &[(EV_SYN, SYN_REPORT, 0), (EV_KEY, BTN_SOUTH, 1)]),
+            [Step::Ignore],
+        );
+        assert_eq!(snapshots, 1);
+        assert!(!dropping);
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, no_snapshot, &[
+                (EV_KEY, BTN_TR, 2), (EV_KEY, BTN_TR, 1), (EV_KEY, BTN_TR, 0), (EV_KEY, BTN_TR, 1),
+            ]),
+            [Step::Ignore, Step::Ignore, Step::Key(Key::Screenshot)],
+        );
+        assert!(gate.draining());
+        assert_eq!(gate.profile_event("ui_guide", 0.0, now), Step::Ignore);
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, no_snapshot, &[
+                (EV_KEY, BTN_TR, 2), (EV_KEY, BTN_TR, 0), (EV_KEY, BTN_TR, 0),
+            ]),
+            [Step::Release, Step::Ignore],
+        );
+        assert!(!gate.is_captured());
+    }
+
+    #[test]
+    fn m46z_replacement_drops_old_queue_and_never_treats_a_trigger_axis_as_rb() {
+        use super::super::gate::{Gate, Key, Step};
+        const EV_ABS: u16 = 3;
+        const ABS_RZ: u16 = 5;
+        let now = std::time::Instant::now();
+        let mut gate = Gate::default();
+        let mut pending = VecDeque::new();
+        let mut dropping = false;
+        let no_snapshot = || panic!("unexpected snapshot request");
+        assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1.0, now, None), Step::Acquire);
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, true, no_snapshot, &[(EV_KEY, BTN_TR, 1)]),
+            [Step::Ignore],
+        );
+        assert!(enqueue(EV_KEY, BTN_SOUTH, 1, true, &mut dropping, &mut pending, no_snapshot).unwrap());
+        let old = FileIdentity { dev: 11, ino: 20 };
+        let new = FileIdentity { dev: 11, ino: 21 };
+        assert!(!binding_matches(true, old, Some(new)));
+        let retired = Err(io::Error::from(io::ErrorKind::NotConnected));
+        assert_eq!(take_verified_sample(&mut pending, &mut dropping, retired).unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert!(pending.is_empty());
+        // Match the reader's retirement and rebind boundaries. The new target
+        // has no digital RB even though its analog right trigger emits samples.
+        gate.reset_target_chords((false, false, false));
+        let mut bits: KeyMap = [0; 0x300 / WORD_BITS];
+        let tr = usize::from(BTN_TR);
+        bits[tr / WORD_BITS] |= 1 << (tr % WORD_BITS);
+        let levels = chord_state(&bits, false);
+        assert_eq!(levels, (false, false, false));
+        gate.reset_target_chords(levels);
+        assert_eq!(gate.captured_chord(now), Step::Ignore);
+        assert!(binding_matches(true, new, Some(new)));
+        assert!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, false, no_snapshot, &[
+                (EV_ABS, ABS_RZ, 0), (EV_ABS, ABS_RZ, 255), (EV_ABS, ABS_RZ, 0),
+                (EV_KEY, BTN_TR, 1), (EV_KEY, BTN_TR, 2), (EV_KEY, BTN_TR, 0),
+            ]).is_empty()
+        );
+        // A supported, fresh face-button chord still works on the new target.
+        assert_eq!(
+            m46z_replay(&mut gate, now, &mut pending, &mut dropping, false, no_snapshot, &[(EV_KEY, BTN_SOUTH, 1)]),
+            [Step::Key(Key::Quick)],
+        );
+    }
+
     fn bitmap_with_keys(codes: &[u16]) -> String {
         let mut words: KeyMap = [0; 0x300 / WORD_BITS];
         for &code in codes {

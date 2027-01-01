@@ -818,6 +818,61 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn captured_release_from_retired_login_cancels_once_and_new_notice_needs_fresh_press() {
+        // Draw on the same native egui context before and after a same-account
+        // relogin. The retired input was collected before the session update.
+        let ctx = Context::default();
+        let mut watch = LoginWatch::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 11;
+        assert!(watch.observe(&state));
+
+        let key = |key, pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default(),
+        };
+        let draw = |gate: &mut Consent, id, stamp, events| {
+            let mut input = Input { login: Some(stamp), ..Default::default() };
+            let mut result = None;
+            ctx.run_unrendered(egui::RawInput { events, ..Default::default() }, |_| {
+                let modal = egui::Modal::new(egui::Id::unique(("handoff-login-transition", id)))
+                    .show(&ctx, |ui| (ui.button("Cancel"), ui.button("Open Steam")));
+                let pass_input = std::mem::take(&mut input);
+                result = result.or_else(|| gate.decide_for_request(id, pass_input, &modal, Color32::WHITE));
+            });
+            result
+        };
+
+        let mut old = Consent::default();
+        for _ in 0..4 {
+            assert_eq!(draw(&mut old, 19, watch.stamp(), vec![]), None);
+        }
+        assert_eq!(draw(&mut old, 19, watch.stamp(), vec![key(Key::ArrowRight, true), key(Key::ArrowRight, false)]), None);
+        assert_eq!(draw(&mut old, 19, watch.stamp(), vec![key(Key::Enter, true)]), None);
+        assert!(old.selected.is_some() && old.held.is_some());
+
+        let captured = watch.stamp();
+        watch.retire();
+        assert!(watch.observe(&state));
+        assert_eq!(draw(&mut old, 19, captured.clone(), vec![key(Key::Enter, false)]), Some(false));
+        assert!(old.selected.is_none() && old.held.is_none());
+        assert_eq!(draw(&mut old, 19, captured, vec![]), None);
+
+        let mut new = Consent::default();
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::Enter, false)]), None);
+        for _ in 0..4 {
+            assert_eq!(draw(&mut new, 20, watch.stamp(), vec![]), None);
+        }
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::ArrowRight, true), key(Key::ArrowRight, false)]), None);
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::Enter, false)]), None);
+        assert!(new.selected.is_some() && new.held.is_none());
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::Enter, true)]), None);
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::Enter, false)]), Some(true));
+        assert_eq!(draw(&mut new, 20, watch.stamp(), vec![key(Key::Enter, false)]), None);
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum W53Cover { None, Popup, Higher, Discard, SmallForegroundArea }
 

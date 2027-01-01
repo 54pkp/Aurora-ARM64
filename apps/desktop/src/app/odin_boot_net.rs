@@ -20,48 +20,90 @@ fn cold(uptime: &str) -> bool {
         .is_some_and(|seconds| (0.0..90.0).contains(&seconds))
 }
 
-fn usable(interface: &str, flags: &str) -> bool {
-    // RTF_UP, without RTF_REJECT. Point-to-point routes need no gateway.
-    interface != "lo" && u32::from_str_radix(flags, 16).is_ok_and(|bits| bits & 0x201 == 1)
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RouteSample {
+    Ready,
+    Missing,
+    Unknown,
 }
 
-// Unknown input is not evidence that the system lacks a route.
-fn missing(v4: &str, v6: &str) -> bool {
+fn usable(interface: &str, flags: &str) -> Option<bool> {
+    // RTF_UP, without RTF_REJECT. Point-to-point routes need no gateway.
+    let bits = u32::from_str_radix(flags, 16).ok()?;
+    Some(interface != "lo" && bits & 0x201 == 1)
+}
+
+fn ipv4_default(v4: &str) -> Option<bool> {
     let mut lines = v4.lines();
-    if !lines.next().is_some_and(|h| h.split_ascii_whitespace().take(2).eq(["Iface", "Destination"])) {
-        return false;
+    if !lines.next()?.split_ascii_whitespace().take(2).eq(["Iface", "Destination"]) {
+        return None;
     }
+    let mut readable = true;
     for line in lines {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        let [iface, dest, _, flags, _, _, _, mask, ..] = fields.as_slice() else { return false };
-        if *dest == "00000000" && *mask == "00000000" && usable(iface, flags) {
-            return false;
+        let [iface, dest, _, flags, _, _, _, mask, ..] = fields.as_slice() else {
+            readable = false;
+            continue;
+        };
+        if *dest == "00000000" && *mask == "00000000" {
+            match usable(iface, flags) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => readable = false,
+            }
         }
     }
+    readable.then_some(false)
+}
+
+fn ipv6_default(v6: &str) -> Option<bool> {
+    let mut readable = true;
     for line in v6.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        let [dest, prefix, _, _, _, _, _, _, flags, iface] = fields.as_slice() else { return false };
-        if *dest == "00000000000000000000000000000000" && *prefix == "00" && usable(iface, flags) {
-            return false;
+        let [dest, prefix, _, _, _, _, _, _, flags, iface] = fields.as_slice() else {
+            readable = false;
+            continue;
+        };
+        if *dest == "00000000000000000000000000000000" && *prefix == "00" {
+            match usable(iface, flags) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => readable = false,
+            }
         }
     }
-    true
+    readable.then_some(false)
 }
 
-fn no_route() -> bool {
-    let Ok(v4) = fs::read_to_string("/proc/self/net/route") else { return false };
+fn route_sample(v4: Option<&str>, v6: Option<&str>) -> RouteSample {
+    match (v4.and_then(ipv4_default), v6.and_then(ipv6_default)) {
+        (Some(true), _) | (_, Some(true)) => RouteSample::Ready,
+        (Some(false), Some(false)) => RouteSample::Missing,
+        _ => RouteSample::Unknown,
+    }
+}
+
+fn read_route_sample() -> RouteSample {
+    let v4 = fs::read_to_string("/proc/self/net/route").ok();
     let v6 = match fs::read_to_string("/proc/self/net/ipv6_route") {
-        Ok(v6) => v6,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), // IPv6 disabled
-        Err(_) => return false,
+        Ok(v6) => Some(v6),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(String::new()), // IPv6 disabled
+        Err(_) => None,
     };
-    missing(&v4, &v6)
+    route_sample(v4.as_deref(), v6.as_deref())
 }
 
-/// Non-blocking read-only check for a usable non-loopback IPv4/IPv6 default route.
-/// Reused by post-wake reconnect grace to share boot-time route settling discipline.
+/// The post-wake caller uses a fail-open gate: only a proven absence delays its attempt.
+/// It must not be used as positive route evidence for the boot settling check.
 pub(super) fn has_default_route() -> bool {
-    !no_route()
+    read_route_sample() != RouteSample::Missing
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RouteSettle {
+    UnobservedAtStart,
+    NeedReady,
+    SeenReady,
 }
 
 pub(super) struct Wait {
@@ -69,7 +111,7 @@ pub(super) struct Wait {
     owner: u64,
     next: Instant,
     deadline: Instant,
-    seen_route: bool,
+    route_settle: RouteSettle,
     dispatched: bool,
     retry_deadline: Instant,
     retry_attempts: usize,
@@ -100,11 +142,7 @@ impl Wait {
             return None;
         }
         let now = Instant::now();
-        if no_route() {
-            Some(Self::new(account, owner, now))
-        } else {
-            Some(Self::with_ready_route(account, owner, now))
-        }
+        Some(Self::for_initial_sample(account, owner, now, read_route_sample()))
     }
 
     #[cfg(test)]
@@ -121,7 +159,7 @@ impl Wait {
             owner,
             next: now + CHECK,
             deadline: now + LIMIT,
-            seen_route: false,
+            route_settle: RouteSettle::NeedReady,
             dispatched: false,
             retry_deadline: now + TLS_GRACE,
             retry_attempts: 0,
@@ -129,10 +167,19 @@ impl Wait {
         }
     }
 
-    fn with_ready_route(account: &str, owner: u64, now: Instant) -> Self {
+    fn for_initial_sample(account: &str, owner: u64, now: Instant, initial: RouteSample) -> Self {
         let mut wait = Self::new(account, owner, now);
-        wait.seen_route = true;
-        wait.next = now;
+        match initial {
+            RouteSample::Missing => {}
+            RouteSample::Ready => {
+                wait.route_settle = RouteSettle::SeenReady;
+                wait.next = now;
+            }
+            RouteSample::Unknown => {
+                wait.route_settle = RouteSettle::UnobservedAtStart;
+                wait.next = now;
+            }
+        }
         wait
     }
 
@@ -214,16 +261,19 @@ impl Wait {
             && form.offline_once == crate::login::OfflineOnce::Normal
     }
 
-    fn check(&mut self, now: Instant, no_route: impl FnOnce() -> bool) -> Option<Duration> {
+    fn check(&mut self, now: Instant, sample: impl FnOnce() -> RouteSample) -> Option<Duration> {
         if now >= self.deadline {
             return None; // allow the original attempt and normal offline/error handling
         }
         if now >= self.next {
-            let ready = !no_route();
-            if ready && self.seen_route {
-                return None;
-            }
-            self.seen_route = ready;
+            self.route_settle = match (self.route_settle, sample()) {
+                (RouteSettle::SeenReady, RouteSample::Ready) => return None,
+                // Preserve the original fast fallback when route information is
+                // unavailable from the start. This is not a positive sample.
+                (RouteSettle::UnobservedAtStart, RouteSample::Unknown) => return None,
+                (_, RouteSample::Ready) => RouteSettle::SeenReady,
+                (_, RouteSample::Missing | RouteSample::Unknown) => RouteSettle::NeedReady,
+            };
             self.next = now + CHECK;
         }
         Some(self.next.min(self.deadline) - now)
@@ -285,7 +335,7 @@ pub(super) fn finish_frame(app: &mut super::SteamApp, ctx: &egui::Context) {
         }
         return;
     }
-    if let Some(delay) = wait.check(now, no_route) {
+    if let Some(delay) = wait.check(now, read_route_sample) {
         app.boot_net = Some(wait);
         ctx.request_repaint_after(delay);
         return;
@@ -332,21 +382,21 @@ mod tests {
     #[test]
     fn either_ip_family_can_start_without_waiting() {
         let row = "wlan0 00000000 0100000A 0003 0 0 600 00000000 0 0 0\n";
-        assert!(!missing(&format!("{HEADER}{row}"), ""));
-        assert!(!missing(HEADER, V6));
-        assert!(!missing(&format!("{HEADER}{}", row.replace("0003", "0001")), ""));
-        assert!(!missing("", ""));
-        assert!(!missing(HEADER, "bad line"));
+        assert_eq!(route_sample(Some(&format!("{HEADER}{row}")), Some("")), RouteSample::Ready);
+        assert_eq!(route_sample(Some(HEADER), Some(V6)), RouteSample::Ready);
+        assert_eq!(route_sample(Some(&format!("{HEADER}{}", row.replace("0003", "0001"))), Some("")), RouteSample::Ready);
+        assert_eq!(route_sample(Some(""), Some("")), RouteSample::Unknown);
+        assert_eq!(route_sample(Some(HEADER), Some("bad line")), RouteSample::Unknown);
     }
 
     #[test]
     fn local_down_and_rejected_routes_do_not_release_the_wait() {
         let local = "wlan0 0000000A 00000000 0001 0 0 600 00FFFFFF 0 0 0\n";
         let down = "wlan0 00000000 0100000A 0000 0 0 600 00000000 0 0 0\n";
-        assert!(missing(HEADER, ""));
-        assert!(missing(&format!("{HEADER}{local}{down}"), &V6.replace("wlan0", "lo")));
-        assert!(missing(HEADER, &V6.replace("00000003", "00000201")));
-        assert!(missing(HEADER, &V6.replacen(" 00 ", " 40 ", 1)));
+        assert_eq!(route_sample(Some(HEADER), Some("")), RouteSample::Missing);
+        assert_eq!(route_sample(Some(&format!("{HEADER}{local}{down}")), Some(&V6.replace("wlan0", "lo"))), RouteSample::Missing);
+        assert_eq!(route_sample(Some(HEADER), Some(&V6.replace("00000003", "00000201"))), RouteSample::Missing);
+        assert_eq!(route_sample(Some(HEADER), Some(&V6.replacen(" 00 ", " 40 ", 1))), RouteSample::Missing);
     }
 
     #[test]
@@ -354,13 +404,48 @@ mod tests {
         let start = Instant::now();
         let mut wait = Wait::new("fixture", 7, start);
         assert_eq!(wait.check(start, || panic!("early probe")), Some(CHECK));
-        assert_eq!(wait.check(start + CHECK, || false), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK, || RouteSample::Ready), Some(CHECK));
         assert_eq!(wait.check(start + CHECK, || panic!("duplicate probe")), Some(CHECK));
-        assert_eq!(wait.check(start + CHECK * 2, || true), Some(CHECK));
-        assert_eq!(wait.check(start + CHECK * 3, || false), Some(CHECK));
-        assert_eq!(wait.check(start + CHECK * 4, || false), None);
+        assert_eq!(wait.check(start + CHECK * 2, || RouteSample::Missing), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK * 3, || RouteSample::Ready), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK * 4, || RouteSample::Ready), None);
         let mut never_ready = Wait::new("fixture", 7, start);
         assert_eq!(never_ready.check(start + LIMIT, || panic!("late probe")), None);
+    }
+
+    #[test]
+    fn m46z_unknown_probe_cannot_be_second_positive_boot_sample() {
+        let start = Instant::now();
+        let mut wait = Wait::new("fixture", 7, start);
+        let ready = || route_sample(Some(HEADER), Some(V6));
+        let unknown = || route_sample(Some(HEADER), Some("read interrupted"));
+        assert_eq!(wait.check(start + CHECK, ready), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK * 2, unknown), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK * 3, ready), Some(CHECK));
+        assert_eq!(wait.check(start + CHECK * 4, ready), None);
+    }
+
+    #[test]
+    fn m46z_initial_unknown_is_fail_open_without_becoming_a_ready_sample() {
+        let start = Instant::now();
+        let mut unavailable = Wait::for_initial_sample("fixture", 7, start, RouteSample::Unknown);
+        assert_eq!(unavailable.check(start, || RouteSample::Unknown), None);
+        let mut recovering = Wait::for_initial_sample("fixture", 7, start, RouteSample::Unknown);
+        assert_eq!(recovering.check(start, || RouteSample::Ready), Some(CHECK));
+        assert_eq!(recovering.check(start + CHECK, || RouteSample::Ready), None);
+        let mut flapping = Wait::for_initial_sample("fixture", 7, start, RouteSample::Ready);
+        assert_eq!(flapping.check(start, || RouteSample::Unknown), Some(CHECK));
+        assert_eq!(flapping.check(start + LIMIT, || panic!("late probe")), None);
+    }
+
+    #[test]
+    fn m46z_either_family_can_prove_ready_without_an_unreadable_peer() {
+        let row = "wlan0 00000000 0100000A 0003 0 0 600 00000000 0 0 0\n";
+        assert_eq!(route_sample(None, Some(V6)), RouteSample::Ready);
+        assert_eq!(route_sample(Some(&format!("{HEADER}{row}")), None), RouteSample::Ready);
+        assert_eq!(route_sample(None, Some("")), RouteSample::Unknown);
+        assert_eq!(route_sample(Some(HEADER), None), RouteSample::Unknown);
+        assert_eq!(route_sample(Some(&format!("{HEADER}{}", row.replace("0003", "garbage"))), Some("")), RouteSample::Unknown);
     }
 
     #[test]
@@ -389,7 +474,7 @@ mod tests {
     const TLS: &str = "TLS error: certificate verify failed";
 
     fn failed(at: Instant, message: &str) -> (Wait, crate::login::LoginForm) {
-        let mut wait = Wait::with_ready_route("fixture", 7, at);
+        let mut wait = Wait::for_initial_sample("fixture", 7, at, RouteSample::Ready);
         wait.mark_dispatched();
         let mut form = crate::login::LoginForm::default();
         form.saved_focus = Some(7);

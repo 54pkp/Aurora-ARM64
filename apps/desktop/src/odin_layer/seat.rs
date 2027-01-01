@@ -159,13 +159,15 @@ impl Input {
         if self.touch_down(id, at) {
             self.game_touch = if active_game_field { GameTouch::Single } else { GameTouch::None };
             vec![Event::PointerMoved(at), click(at, PointerButton::Primary, true)]
-        } else if second && active_game_field {
+        } else if second {
             self.game_touch = GameTouch::Draining;
+            // Keep the policy of the admitted first contact even if the field
+            // status has changed since its Down. Do not let the overlap
+            // downgrade that capture into an in-place release.
             // Gone first retires raw caret/cancel captures, then motion
             // disarms egui's click. Balance the button only on the last Up.
             vec![Event::PointerGone, Event::PointerMoved(neutral_position()), Event::PointerGone]
         } else {
-            if second { self.game_touch = GameTouch::None; }
             Vec::new()
         }
     }
@@ -745,6 +747,89 @@ mod tests {
         assert!(matches!(seat.project_touch_up(40).as_slice(), [
             Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone
         ] if *pos == neutral_position()));
+    }
+
+
+    fn m46z_frame(ctx: &egui::Context, events: Vec<Event>) -> (bool, bool) {
+        let mut observed = (false, false);
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            observed = ui.input(|i| (i.pointer.primary_down(), i.pointer.any_click()));
+        });
+        crate::test_textures::finish_frame(ctx, &mut output);
+        observed
+    }
+
+    #[test]
+    fn m46z_retiring_field_cannot_downgrade_an_admitted_game_overlap() {
+        for primary_first in [true, false] {
+            let ctx = egui::Context::default();
+            let mut input = Input::for_draft_route(true);
+            let a = pos(200.0, 250.0);
+            let b = pos(320.0, 260.0);
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(7, a, true)), (true, false));
+            // A duplicate packet after the status transition is still not overlap.
+            assert!(input.project_touch_down(7, a, false).is_empty());
+            let overlap = input.project_touch_down(8, b, false);
+            let retired = matches!(overlap.as_slice(), [
+                Event::PointerGone, Event::PointerMoved(p), Event::PointerGone
+            ] if *p == neutral_position());
+            assert_eq!(m46z_frame(&ctx, overlap), (true, false));
+            let forwarded_old_motion = input.touch_motion(7, a).is_some();
+            let (early, late) = if primary_first { (7, 8) } else { (8, 7) };
+            let early_result = m46z_frame(&ctx, input.project_touch_up(early));
+            let late_result = m46z_frame(&ctx, input.project_touch_up(late));
+            assert!(
+                retired && !forwarded_old_motion && early_result == (true, false)
+                    && late_result == (false, false),
+                "old capture was not neutralized: primary_first={primary_first}, \
+                 retired={retired}, old_motion={forwarded_old_motion}, early={early_result:?}, late={late_result:?}"
+            );
+            // Only a fresh contact can click once the entire sequence drains.
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(9, a, true)), (true, false));
+            assert_eq!(m46z_frame(&ctx, input.project_touch_up(9)), (false, true));
+        }
+    }
+
+    #[test]
+    fn m46z_touch_cancel_or_capability_loss_balances_after_a_partial_lift() {
+        let a = pos(200.0, 250.0);
+        let b = pos(320.0, 260.0);
+        for early in [7, 8] {
+            let ctx = egui::Context::default();
+            let mut input = Input::for_draft_route(true);
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(7, a, true)), (true, false));
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(8, b, true)), (true, false));
+            assert!(input.project_touch_up(early).is_empty());
+            assert!(input.pointer_removed().is_empty(), "independent mouse loss cannot end touch");
+            // The Cancel packet and Touch capability removal use this exact reducer.
+            let cancel = input.touch_cancel();
+            assert!(matches!(cancel.as_slice(), [Event::PointerGone, Event::PointerMoved(p),
+                Event::PointerButton { pos, pressed: false, .. }, Event::PointerGone]
+                if *p == neutral_position() && *pos == neutral_position()));
+            assert_eq!(m46z_frame(&ctx, cancel), (false, false));
+            assert!(input.touch_cancel().is_empty());
+            assert!(input.touch_motion(7, a).is_none() && input.touch_motion(8, b).is_none());
+            assert!(input.project_touch_up(7).is_empty() && input.project_touch_up(8).is_empty());
+            // A replacement capability can begin a real new sequence, including id reuse.
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(7, a, true)), (true, false));
+            assert_eq!(m46z_frame(&ctx, input.project_touch_up(7)), (false, true));
+        }
+    }
+
+    #[test]
+    fn m46z_overlap_does_not_enroll_a_passive_or_noneditable_first_touch() {
+        let a = pos(200.0, 250.0);
+        let b = pos(320.0, 260.0);
+        for (ordinary, first_active, second_active) in [
+            (false, true, false), (false, true, true), (true, false, true)
+        ] {
+            let ctx = egui::Context::default();
+            let mut input = Input::for_draft_route(ordinary);
+            assert_eq!(m46z_frame(&ctx, input.project_touch_down(7, a, first_active)), (true, false));
+            assert!(input.project_touch_down(8, b, second_active).is_empty());
+            assert!(input.project_touch_up(8).is_empty());
+            assert_eq!(m46z_frame(&ctx, input.project_touch_up(7)), (false, true));
+        }
     }
 
     #[test]

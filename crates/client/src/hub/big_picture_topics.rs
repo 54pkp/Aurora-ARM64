@@ -715,6 +715,43 @@ mod tests {
     }
 
     #[test]
+    fn m46z_topics_reloading_last_page_uses_fresh_totals_and_stable_ids() {
+        let root = Read::root(Language::from_steam("french").unwrap());
+        let rows = (1..=15).map(|id| row(id, "Title")).collect::<Vec<_>>().join("");
+        let Page::Topics(first) = parse(root, &list(1, 15, 18, &rows)).unwrap() else {
+            panic!("first list page");
+        };
+        let last = first.next.unwrap();
+        let old_rows = format!("{}{}{}", row(16, "Same"), row(17, "Same"), row(18, "Same"));
+        let Page::Topics(before) = parse(last, &list(16, 18, 18, &old_rows)).unwrap() else {
+            panic!("last list page");
+        };
+        let selected = before.rows[1].id;
+        assert_eq!(selected.get(), 17);
+        assert_eq!(before.rows[1].replies, 3);
+
+        // A normal reload after the board shrinks and the remaining topic moves.
+        let fresh_rows = row(17, "Renamed").replace(">3</div>", ">1&#8239;205</div>");
+        let body = list(16, 16, 16, &fresh_rows);
+        let Page::Topics(after) = parse(last, &body).unwrap() else {
+            panic!("reloaded list page");
+        };
+        assert_eq!(after.read, last);
+        assert_eq!(after.total, 16);
+        assert_eq!(after.rows.len(), 1);
+        assert_eq!(after.rows[0].id, selected);
+        assert_eq!(after.rows[0].title.as_str(), "Renamed");
+        assert_eq!(after.rows[0].replies, 1205);
+        assert!(!after.has_more && after.next.is_none());
+        assert!(parse(last, &body).unwrap() == Page::Topics(after));
+
+        let Page::Topics(empty) = parse(root, &list(0, 0, 0, "")).unwrap() else {
+            panic!("empty list");
+        };
+        assert!(empty.rows.is_empty() && empty.total == 0 && !empty.has_more && empty.next.is_none());
+    }
+
+    #[test]
     fn w52_qam_group_empty_login_blocked_and_wrong_board_are_distinct() {
         let r = Read::root(en());
         let Page::Topics(empty)=parse(r,&list(0,0,0,"")).unwrap() else { panic!("list"); };
