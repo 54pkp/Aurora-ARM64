@@ -250,12 +250,12 @@ impl FocusArbitratorState {
     /// A native game-window restore is safe only if removing the matching
     /// overlay leaves that game itself in front, never a QAM, modal, or OSK.
     pub(crate) fn should_restore_after_game_overlay_close(&self, app_id: u32) -> bool {
-        if app_id == 0 || self.active_game_app_id() != Some(app_id) {
-            return false;
-        }
-        self.stack.iter().rev()
-            .find(|&&layer| layer != (ForegroundLayer::InGameOverlay { app_id }))
-            .copied() == Some(ForegroundLayer::InGameActive { app_id })
+        // Restore on the actual overlay -> game edge, not on a replay after
+        // that overlay has already retired and the game is already in front.
+        app_id != 0 && self.stack.ends_with(&[
+            ForegroundLayer::InGameActive { app_id },
+            ForegroundLayer::InGameOverlay { app_id },
+        ])
     }
 
     /// Returns the running game `app_id` when the game itself is topmost again
@@ -1056,4 +1056,79 @@ mod tests {
         assert_eq!(after_menu.intercept_desired, InterceptDesired::Passthrough0);
         assert_eq!(in_game.active_game_for_focus_restore(), Some(730));
     }
+
+    #[test]
+    fn w53_m45e_stale_left_close_and_modal_reconciliation_keep_the_live_parent() {
+        use ForegroundLayer::{InGameActive, LeftSteamMenu, OnScreenKeyboard, RightQam};
+        for keyboard in [false, true] {
+            let mut state = FocusArbitratorState::new();
+            state.apply_event(FocusEvent::GameStarted { app_id: 17 });
+            state.apply_event(FocusEvent::OpenLeftMenu);
+            if keyboard {
+                state.apply_event(FocusEvent::OpenOsk);
+                state.reconcile_modal_owner(true, true);
+                assert_eq!(state.routing_target(), InputRoutingTarget::OskCapture);
+            } else {
+                state.reconcile_modal_owner(true, false);
+                assert_eq!(state.active_layer(), ForegroundLayer::ModalDialog);
+            }
+            state.apply_event(FocusEvent::OpenRightQam);
+            state.apply_event(FocusEvent::OpenRightQam);
+            for _ in 0..2 {
+                let close = state.apply_event(FocusEvent::CloseNativeDrawer(LeftSteamMenu));
+                assert_eq!(close.active_layer, RightQam);
+                assert!(!close.layer_changed && !close.routing_changed && !close.intercept_changed);
+                // The retired dialog is no longer visible in the settled view.
+                state.reconcile_modal_owner(false, false);
+                assert_eq!(state.active_layer(), RightQam);
+                assert_eq!(state.routing_target(), InputRoutingTarget::AuroraUi);
+                assert_eq!(state.intercept_desired(), InterceptDesired::InterceptUi2);
+                assert_eq!(state.active_game_for_focus_restore(), None);
+            }
+            let mut last = state.apply_event(FocusEvent::CloseTopOverlay);
+            if keyboard {
+                assert_eq!(last.active_layer, OnScreenKeyboard);
+                assert_eq!(last.routing_target, InputRoutingTarget::OskCapture);
+                assert_eq!(last.intercept_desired, InterceptDesired::InterceptUi2);
+                assert_eq!(state.active_game_for_focus_restore(), None);
+                last = state.apply_event(FocusEvent::CloseNativeDrawer(OnScreenKeyboard));
+            }
+            assert_eq!(last.active_layer, InGameActive { app_id: 17 });
+            assert_eq!(last.routing_target, InputRoutingTarget::RunningGame);
+            assert_eq!(last.intercept_desired, InterceptDesired::Passthrough0);
+            assert!(last.routing_changed && last.intercept_changed);
+            let late = state.apply_event(FocusEvent::CloseNativeDrawer(RightQam));
+            assert!(!late.layer_changed && !late.routing_changed && !late.intercept_changed);
+        }
+    }
+
+    #[test]
+    fn w53_m45e_native_game_restore_requires_the_matching_live_overlay_edge() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 11 });
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 11 });
+        state.apply_event(FocusEvent::GameStarted { app_id: 22 });
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 22 });
+        state.apply_event(FocusEvent::OpenRightQam);
+        state.reconcile_modal_owner(true, false);
+        assert!(!state.should_restore_after_game_overlay_close(11));
+        assert!(!state.should_restore_after_game_overlay_close(22));
+        let stale = state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 11 });
+        assert!(!stale.layer_changed && !stale.routing_changed && !stale.intercept_changed);
+        state.reconcile_modal_owner(false, false);
+        assert_eq!(state.active_layer(), ForegroundLayer::RightQam);
+        assert_eq!(state.routing_target(), InputRoutingTarget::AuroraUi);
+        assert_eq!(state.intercept_desired(), InterceptDesired::InterceptUi2);
+        state.apply_event(FocusEvent::CloseTopOverlay);
+        // Only a real close of the matching foreground surface can issue native restore.
+        assert!(state.should_restore_after_game_overlay_close(22));
+        let close = state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 22 });
+        assert_eq!(close.routing_target, InputRoutingTarget::RunningGame);
+        assert!(close.routing_changed && close.intercept_changed);
+        assert!(!state.should_restore_after_game_overlay_close(22));
+        let replay = state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 22 });
+        assert!(!replay.layer_changed && !replay.routing_changed && !replay.intercept_changed);
+        assert_eq!(state.active_game_for_focus_restore(), Some(22));
+    }
+
 }
