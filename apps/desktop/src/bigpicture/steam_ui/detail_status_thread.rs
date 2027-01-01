@@ -481,22 +481,15 @@ impl Reader {
         self.actions.pending.is_some()
     }
 
-    fn cancel_action(&mut self) -> Id {
+    fn cancel_action(&mut self, scroll: Option<(Scroller, f32)>) -> Id {
         let screen = self.origin.screen();
-        self.visit.cancel_actions();
-        self.intent = None;
         if self.actions.sending {
-            self.actions.cancel();
-            #[cfg(test)]
-            { self.test_transient = (false, false); self.test_access = None; }
-            self.suspended = None;
-            self.rows.clear(); self.cursor = None; self.access = None;
-            self.reading_anchor = None;
-            self.reading_reload = false;
-            self.stage = Stage::Unknown;
+            self.finish_unconfirmed_publish(scroll);
             self.revision = self.revision.saturating_add(1);
             return screen.with("heading");
         }
+        self.visit.cancel_actions();
+        self.intent = None;
         if self.has_offer() || self.has_pending() {
             self.actions.cancel_transient(None);
             #[cfg(test)]
@@ -524,8 +517,15 @@ impl Reader {
         self.stage = stage;
     }
 
+    fn can_suspend_local_reply(&self) -> bool {
+        // Only Rating has proved that its outstanding receipt does not
+        // represent the text in this editor. An uncertain Reply never does.
+        (matches!(self.intent, Some(ActionIntent::Rating(_))) && card::valid_reply(&self.actions.draft))
+            || may_suspend_draft(&self.actions)
+    }
+
     fn suspend_for_readback(&mut self, fallback_scroll: (Scroller, f32)) {
-        let suspended = may_suspend_draft(&self.actions).then(|| SuspendedReply {
+        let suspended = self.can_suspend_local_reply().then(|| SuspendedReply {
             text: std::mem::take(&mut self.actions.draft),
             cursor: self.actions.cursor.take(),
             scroll: self.editor_scroll.unwrap_or(fallback_scroll),
@@ -534,8 +534,35 @@ impl Reader {
         self.suspended = suspended;
     }
 
+    fn finish_unconfirmed_publish(&mut self, scroll: Option<(Scroller, f32)>) {
+        if let Some(scroll) = scroll && matches!(self.intent, Some(ActionIntent::Rating(_))) {
+            self.suspend_for_readback(scroll);
+        } else {
+            self.suspended = None;
+            self.fail(Stage::Unknown);
+        }
+        self.actions.feedback = Some("Action unconfirmed. Reload before trying again.");
+    }
+
+    fn accept_confirmed_action(&mut self, sending: bool, effect: FriendThreadActionEffect) -> bool {
+        if !self.intent.is_some_and(|kind| kind.accepts(sending, effect)) { return false; }
+        self.intent = None;
+        match effect {
+            FriendThreadActionEffect::ReplyPosted { .. } => {
+                self.actions.draft.clear();
+                self.actions.cursor = None;
+                self.suspended = None;
+            }
+            FriendThreadActionEffect::RatingChanged { upvoted, upvotes } => {
+                self.actions.availability.1 = Some(FriendThreadRating { upvoted, upvotes });
+                self.actions.feedback = Some("Rating confirmed");
+            }
+        }
+        true
+    }
+
     fn lose_visibility(&mut self, stage: Stage, scroll: Scroller) {
-        if stage == Stage::Unknown && may_suspend_draft(&self.actions) {
+        if stage == Stage::Unknown && self.can_suspend_local_reply() {
             self.suspend_for_readback((scroll, self.scale));
         } else {
             self.fail(stage);
@@ -643,13 +670,9 @@ impl Reader {
                 bp.focus.take_press();
                 bp.recording_fresh_a=false;
             }
-            Some(FriendThreadActionReply::Confirmed(effect)) if self.intent.is_some_and(|kind| kind.accepts(sending, effect))=>{
-                self.intent=None;
+            Some(FriendThreadActionReply::Confirmed(effect)) if self.accept_confirmed_action(sending, effect)=>{
                 match effect {
                     FriendThreadActionEffect::ReplyPosted{..}=>{
-                        self.actions.draft.clear();
-                        self.actions.cursor=None;
-                        self.suspended=None;
                         // The action receipt is authoritative; only the ordinary
                         // scoped reader may fetch and display the actual new row.
                         self.rows.clear(); self.cursor=None; self.access=None;
@@ -663,9 +686,7 @@ impl Reader {
                         self.actions.feedback=Some("Reply posted");
                         bp.focus.current=Some(screen.with("heading"));
                     }
-                    FriendThreadActionEffect::RatingChanged{upvoted,upvotes}=>{
-                        self.actions.availability.1=Some(FriendThreadRating{upvoted,upvotes});
-                        self.actions.feedback=Some("Rating confirmed");
+                    FriendThreadActionEffect::RatingChanged{..}=>{
                         bp.focus.current=Some(self.actions.focus(screen));
                     }
                 }
@@ -676,8 +697,7 @@ impl Reader {
             _=>{
                 let scroll = (*bp.scroller("page"), self.scale);
                 let reason = if sending {
-                    self.suspended=None;
-                    self.fail(Stage::Unknown);
+                    self.finish_unconfirmed_publish(Some(scroll));
                     "Action unconfirmed. Reload before trying again."
                 } else {
                     self.actions.offer=None;
@@ -702,7 +722,7 @@ impl Reader {
             || self.pending.is_some() || self.stage.retries_older() {return;}
         let screen=self.origin.screen();
         if choice==Choice::Cancel {
-            let focus=self.cancel_action();
+            let focus=self.cancel_action(Some((*bp.scroller("page"), self.scale)));
             bp.focus.current=Some(focus);
             bp.focus.by_pointer=false;
             bp.focus.take_press();
@@ -965,7 +985,8 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
     // frame cannot skip its popup/IME or erase the draft underneath it.
     if reader.actions.editor.is_some() {return Some(FriendOverflowBack::Duplicate);}
     if reader.has_pending() || reader.has_offer() || reader.actions.sending {
-        let restore=reader.cancel_action();
+        let scroll = current_source(&reader, app).then(|| (*bp.scroller("page"), reader.scale));
+        let restore=reader.cancel_action(scroll);
         let fence=BackFence {nav: reader.origin.nav, frame, keyboard:from_keys};
         ctx.data_mut(|d|d.insert_temp(back_key,fence));
         bp.focus.take_press();
@@ -2788,6 +2809,100 @@ mod tests {
                     assert!(r.rows.is_empty());
                     assert_eq!(r.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
                 }
+                // (E) A reaction is independent of the local Reply draft. A pending
+                // review cancels in place; an already-dispatched rating requires
+                // a new read before either text or cursor is made editable again.
+                for wanted in [true, false] {
+                    for (i, (sending, via_back)) in [(false, true), (false, false), (true, true), (true, false)].into_iter().enumerate() {
+                        let now = if wanted { 40.0 } else { 50.0 } + i as f64;
+                        step_frame(now);
+                        let (stored, cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                        {
+                            let mut r = stored.lock().unwrap();
+                            r.actions.set_return(Choice::PrepareRating(wanted));
+                            r.actions.sending = sending;
+                            r.actions.availability.1 = Some(FriendThreadRating { upvoted: !wanted, upvotes: 7 });
+                            r.intent = Some(ActionIntent::Rating(wanted));
+                            r.test_transient = (false, true);
+                        }
+                        if via_back {
+                            assert!(matches!(consume_back(bp, &ctx, app, false, scale),
+                                Some(FriendOverflowBack::Collapsed(_))));
+                            assert!(matches!(consume_back(bp, &ctx, app, false, scale),
+                                Some(FriendOverflowBack::Duplicate)));
+                        } else {
+                            let mut actions = Vec::new();
+                            let f = Frame {
+                                app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                                view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                                lt: false, rt: false, start: false, stick_scroll: 0.0,
+                            };
+                            stored.lock().unwrap().action_choice(Choice::Cancel, bp, &f, &ctx);
+                            assert!(actions.is_empty(), "rating cancel is not another dispatch");
+                        }
+                        let r = stored.lock().unwrap();
+                        assert!(r.intent.is_none() && !r.has_pending() && !r.has_offer() && !r.actions.sending);
+                        if sending {
+                            let saved = r.suspended.as_ref().expect("independent local Reply");
+                            assert_eq!(saved.text, draft);
+                            assert_eq!(saved.cursor, cursor);
+                            assert!(r.actions.draft.is_empty() && r.actions.cursor.is_none());
+                            assert!(r.rows.is_empty() && r.pending.is_none() && !r.access_current());
+                            assert_eq!(r.stage, Stage::Unknown);
+                        } else {
+                            assert_eq!(r.actions.draft, draft);
+                            assert_eq!(r.actions.cursor, cursor);
+                            assert_eq!(r.stage, Stage::Ready);
+                            assert!(r.suspended.is_none());
+                        }
+                    }
+
+                    // Synthetic replies enter the same narrow result handlers
+                    // as action_poll, without a network client or a send offer.
+                    let (stored, cursor) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                    let mut r = stored.lock().unwrap();
+                    r.intent = Some(ActionIntent::Rating(wanted));
+                    assert!(!r.accept_confirmed_action(true, FriendThreadActionEffect::RatingChanged {
+                        upvoted: !wanted, upvotes: 7,
+                    }));
+                    let receipt = FriendThreadActionEffect::RatingChanged { upvoted: wanted, upvotes: 8 };
+                    assert!(r.accept_confirmed_action(true, receipt));
+                    assert!(!r.accept_confirmed_action(true, receipt), "the same receipt is retired");
+                    assert_eq!(r.actions.availability.1, Some(FriendThreadRating { upvoted: wanted, upvotes: 8 }));
+                    assert_eq!(r.actions.draft, draft);
+                    assert_eq!(r.actions.cursor, cursor);
+                    assert!(r.suspended.is_none());
+
+                    r.intent = Some(ActionIntent::Rating(wanted));
+                    // action_poll has taken the pending token and sending bit
+                    // when an unknown/mismatched response is classified.
+                    r.finish_unconfirmed_publish(Some((Scroller::default(), scale)));
+                    assert_eq!(r.suspended.as_ref().unwrap().text, draft);
+                    assert_eq!(r.suspended.as_ref().unwrap().cursor, cursor);
+                    assert_eq!(r.stage, Stage::Unknown);
+                    assert!(!may_restore_suspended_reply(Some(true), false, false));
+                    assert!(!may_restore_suspended_reply(Some(true), true, true));
+                    assert!(!may_restore_suspended_reply(Some(false), true, false));
+                    assert!(may_restore_suspended_reply(Some(true), true, false));
+                    r.lose_visibility(Stage::Unavailable, Scroller::default());
+                    assert!(r.suspended.is_none(), "different title/account must not retain the draft");
+                }
+
+                step_frame(60.0);
+                let (stored, _) = install_synthetic_reader(&ctx, app, origin, scale, draft, false, true);
+                {
+                    let mut r = stored.lock().unwrap();
+                    r.origin.snapshot = r.origin.snapshot.wrapping_add(1);
+                    r.actions.sending = true;
+                    r.intent = Some(ActionIntent::Rating(true));
+                    r.test_transient = (false, true);
+                }
+                assert!(matches!(consume_back(bp, &ctx, app, false, scale),
+                    Some(FriendOverflowBack::Collapsed(_))));
+                let r = stored.lock().unwrap();
+                assert!(r.suspended.is_none() && r.actions.draft.is_empty(),
+                    "a changed source may not park the draft on Back");
+
             });
         }
     }
