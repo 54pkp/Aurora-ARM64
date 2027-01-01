@@ -2657,6 +2657,84 @@ mod tests {
     }
 
     #[test]
+    fn m43q_recent_backplate_is_pinned_when_tail_cover_is_clipped_or_evicted() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let ink = Color32::from_rgb(52, 100, 156);
+        let mut cover = Some(ctx.load_texture(
+            "m43q-recent-tail", ColorImage::filled([8, 12], ink), egui::TextureOptions::LINEAR,
+        ));
+        let cover_id = cover.as_ref().unwrap().id();
+        let mut narrow_backplate: Option<Vec<egui::epaint::Vertex>> = None;
+        let origin = pos2(12.0, 24.0);
+        // Same viewport visit: reference-sized Auto, then a smaller manual
+        // viewport at both scroll ends. Evict the cover before the last pass.
+        for (width, dpr, tail_y, ready) in [
+            (1353.5_f32, 1.42_f32, 350.0_f32, true),
+            (640.0, 1.50, 700.0, true),
+            (640.0, 1.50, 380.0, true),
+            (640.0, 1.50, 380.0, false),
+        ] {
+            if !ready {
+                drop(cover.take());
+            }
+            let screen = Rect::from_min_size(origin, vec2(width, 540.0));
+            let unit = width / RECENT_REFERENCE_WIDTH;
+            // The card begins within the body but exceeds the narrowed
+            // painter's right edge. Clipping must not move the backdrop.
+            let clip = Rect::from_min_max(origin, screen.max - vec2(8.0, 10.0));
+            let tail = Rect::from_min_size(
+                pos2(clip.right() - 78.0 * unit, origin.y + tail_y),
+                vec2(172.0 * unit, 258.0 * unit),
+            );
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut accepted = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_recent_backplate(&p, screen, unit, false);
+                accepted = try_paint_recent_card_art(&p, tail, cover_id, [8, 12], true);
+            });
+            textures.with_frame(&mut out, |cache, output| {
+                let visible_cover = ready && tail.intersect(clip).is_positive();
+                assert_eq!(accepted, ready, "offscreen-ready must not select the fallback");
+                if ready {
+                    assert_eq!(cache.image(cover_id).unwrap().pixels[0], ink);
+                }
+                let backdrop = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() == 33 * 33 => {
+                        assert_eq!(shape.clip_rect, clip);
+                        Some(mesh)
+                    }
+                    _ => None,
+                }).expect("viewport-sized live backdrop mesh");
+                assert_eq!(backdrop.calc_bounds(), screen);
+                assert_ne!(backdrop.vertices[0].color, backdrop.vertices[33 * 33 - 1].color);
+                if width == 640.0 {
+                    if let Some(old) = &narrow_backplate {
+                        assert_eq!(&backdrop.vertices, old, "scroll/eviction shifted the backdrop");
+                    } else {
+                        narrow_backplate = Some(backdrop.vertices.clone());
+                    }
+                }
+                let painted = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                assert_eq!(painted.iter().any(|p| matches!(&p.primitive,
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == cover_id
+                        && p.clip_rect == clip && mesh.calc_bounds().intersect(clip).is_positive()
+                )), visible_cover);
+                if !visible_cover {
+                    assert_eq!(output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count(), 1,
+                        "a clipped or evicted cover must not leave an orphan shadow");
+                }
+            });
+            if !ready {
+                assert!(textures.image(cover_id).is_none(), "the real free retired the old cover");
+            }
+        }
+    }
+
+
+    #[test]
     fn m27a_try_paint_recent_card_art_rejects_unregistered_managed_texture_without_black_flash() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0));

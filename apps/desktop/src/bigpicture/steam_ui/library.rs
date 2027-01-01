@@ -16747,6 +16747,141 @@ mod tests {
     }
 
     #[test]
+    fn m43q_recent_live_grid_reflows_sparse_tail_between_auto_and_manual_scroll_bounds() {
+        let wide = Rect::from_min_size(pos2(11.0, 48.0), vec2(1920.0, 936.0));
+        let narrow = Rect::from_min_size(wide.min, vec2(1050.0, 624.0));
+        let (mut model, _, _) = multirow_fixture(wide);
+        model.sort_mode = LibrarySortMode::Recent;
+        model.games.truncate(19);
+        model.counts.all_games = model.games.len();
+        let last = model.games.last().unwrap();
+        let missing = last.focus_id;
+        let missing_title = last.title.clone();
+        let covers: Vec<_> = model.games.iter().map(|game| {
+            let cover = if game.focus_id == missing { FixtureArt::Missing } else { FixtureArt::Ready };
+            (game.app_id, cover, FixtureArt::Missing)
+        }).collect();
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let (ready_texture, _) = install_fixture_covers(&ctx, &covers);
+        let theme = Theme::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut bp = BigPicture::default();
+        let close = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() < 0.75, "{actual} vs {expected}");
+        };
+
+        for (view, scale, auto) in [(wide, 1.42_f32, true), (narrow, 1.50, false)] {
+            let screen = Rect::from_min_max(Pos2::ZERO, view.max + vec2(11.0, 48.0));
+            let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+            assert_eq!(auto_grid.is_some(), auto);
+            let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
+            if auto {
+                assert_eq!(metrics.cols, 6);
+            } else {
+                assert!((2..6).contains(&metrics.cols), "narrow manual viewport must reflow");
+            }
+            let tail_col = (model.games.len() - 1) % metrics.cols;
+            assert_ne!(model.games.len() % metrics.cols, 0);
+            let css = view.width() / gallery_paint::RECENT_REFERENCE_WIDTH;
+            let shelf = auto.then(|| shelf_grid_for_model(view, scale, css, &model, auto_grid));
+
+            let mut first_row_left = 0.0;
+            let mut stable_height = None;
+            let mut stable_backplate = None;
+            // From either old scroll endpoint, the live height determines the
+            // new bound. Land exactly on the target rather than testing animation.
+            for (phase, delta) in [-100_000.0_f32, 0.0, 100_000.0, 0.0, -100_000.0, 0.0]
+                .into_iter().enumerate()
+            {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut receipt = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    page.set_clip_rect(view);
+                    bp.preferred = None;
+                    bp.focus.begin(&page, None, false);
+                    let mut input = base_draw_input(view, &theme);
+                    input.top -= bp.scroller("page").pos;
+                    input.scale = scale;
+                    input.gallery_contrast = Some(false);
+                    input.standard_auto_grid = auto_grid;
+                    input.strip_unit = auto.then_some(css);
+                    input.shelf = shelf.map(|grid| gap15::Reference {
+                        grid, steam_root: std::path::Path::new(""), runtime: runtime.handle(), installed: &[],
+                    });
+                    input.stick_scroll = delta;
+                    let (height, action) = draw_inner(&mut bp, &mut page, input, &model);
+                    let scroller = bp.scroller("page");
+                    scroller.target += delta;
+                    scroller.clamp(height, view.height());
+                    receipt = Some((height, scroller.target, action, ctx.content_rect()));
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, model.active_tab.id());
+                });
+                textures.with_frame(&mut out, |cache, output| {
+                    let (height, target, action, content_rect) = receipt.take().expect("live Library draw");
+                    assert_eq!(action, None, "scroll and reflow must not activate a card");
+                    if let Some(old) = stable_height { close(height, old); }
+                    stable_height = Some(height);
+                    assert!(height > view.height());
+                    close(target, if matches!(phase, 2 | 3) { height - view.height() } else { 0.0 });
+
+                    let backdrop = output.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Mesh(mesh) if mesh.calc_bounds().left() == (if auto { content_rect.left() } else { view.left() })
+                            && mesh.calc_bounds().right() == (if auto { content_rect.right() } else { view.right() })
+                            && (mesh.calc_bounds().bottom() - (if auto { content_rect.bottom() } else { view.bottom() })).abs() < 0.01
+                            && mesh.vertices.first().is_some_and(|v| v.color == SpPalette::GREYNEUTRAL_1) =>
+                        {
+                            Some(&mesh.vertices)
+                        }
+                        _ => None,
+                    }).expect("the live viewport backdrop");
+                    if let Some(old) = &stable_backplate {
+                        assert_eq!(backdrop, old, "the background mesh must not scroll with the covers");
+                    } else {
+                        stable_backplate = Some(backdrop.clone());
+                    }
+                    let rect = |index: usize| crate::test_textures::last_pass_widget(&ctx, model.games[index].focus_id)
+                        .expect("current-frame production card registration").rect;
+                    if matches!(phase, 1 | 5) {
+                        let first = rect(0);
+                        let full_end = rect(metrics.cols - 1);
+                        first_row_left = first.left();
+                        close(first.left(), view.left() + metrics.gutter);
+                        close(first.width(), metrics.card_w);
+                        close(full_end.right(), view.right() - metrics.gutter);
+                        close(full_end.left() - first.left(), (metrics.cols - 1) as f32 * (metrics.card_w + metrics.gap));
+                        close(full_end.top(), first.top());
+                        assert!(cache.image(ready_texture.id()).is_some());
+                        assert!(output.shapes.iter().any(|shape| shape.shape.texture_id() == ready_texture.id()));
+                        assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                            Shape::Text(text) if text.galley.text() == missing_title)));
+                    }
+                    if phase == 3 {
+                        let tail = rect(model.games.len() - 1);
+                        close(tail.left(), first_row_left + tail_col as f32 * (metrics.card_w + metrics.gap));
+                        close(tail.width(), metrics.card_w);
+                        assert!(view.contains_rect(tail), "tail card {tail:?} must clear both viewport edges");
+                        let labels: Vec<_> = output.shapes.iter().filter(|s| matches!(&s.shape,
+                            Shape::Text(text) if text.galley.text() == missing_title)).collect();
+                        assert_eq!(labels.len(), 1, "only the actual missing cover gets its clipped fallback");
+                        assert!(tail.expand(1.0).contains_rect(labels[0].clip_rect));
+                        assert!(view.contains_rect(labels[0].clip_rect));
+                        assert!(!output.shapes.iter().any(|shape| shape.shape.texture_id() == ready_texture.id()
+                            && shape.clip_rect.contains(tail.center())
+                            && shape.shape.visual_bounding_rect().contains(tail.center())));
+                    }
+                    bp.scroller("page").pos = target;
+                });
+            }
+        }
+    }
+
+
+    #[test]
     fn w52w_installed_recent_six_column_shelf_matches_dsh44_boxes() {
         let mut model = sample_model(LibraryTab::Installed);
         model.sort_mode = LibrarySortMode::Recent;
