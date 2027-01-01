@@ -290,6 +290,10 @@ fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_t
             let pos = panel_paint::qam_slider_geometry(row, span, glyph, scale).icon_rect(row, span).unwrap().center();
             let mut focus = Focus::default();
             let mut now = 1.;
+            // Host device refreshes publish exact endpoint identity. Equal
+            // display names do not imply that the current endpoint survived.
+            let selected = std::cell::Cell::new(Some(("Synthetic headset", 1_u64)));
+            let active = std::cell::Cell::new(true);
             let mut frame = |focus: &mut Focus, visit: u64, viewport: Rect, press: bool, step: i32,
                 events: Vec<Event>| {
                 now += 0.1;
@@ -297,14 +301,22 @@ fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_t
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
                     events, ..Default::default() }, |ui| {
                     focus.begin(ui, None, press);
+                    let endpoint = selected.get();
+                    let generation = observe_qam_endpoint(
+                        ui.ctx(),
+                        match direction { AudioDirection::Output => "output", AudioDirection::Input => "microphone" },
+                        endpoint.as_ref(),
+                    );
                     let drag = QuickSettingsDragTargets { scope: Some(QuickSettingsDragScope {
                         account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
                         drawer: 4, visit, page_visit: 5, configure: None,
                         viewport: ui.ctx().viewport_id(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
                         bounds: viewport,
-                    }), volume: Some(7), microphone: Some(8), ..Default::default() };
+                    }), volume: if direction == AudioDirection::Output { generation } else { Some(7) },
+                        microphone: if direction == AudioDirection::Input { generation } else { Some(8) },
+                        ..Default::default() };
                     got = draw_scoped_quick_settings_sections(ui, focus, (step != 0).then_some(direction.row_id()), step,
-                        pane, viewport, pane.top(), scale, true, false, Place::Page, &model, availability, drag).1;
+                        pane, viewport, pane.top(), scale, active.get(), false, Place::Page, &model, availability, drag).1;
                     focus.end(&[row_id("brightness")], row_id("brightness"));
                 });
                 textures.finish(&mut out);
@@ -333,6 +345,43 @@ fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_t
             assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(3, true)), None);
             let clip = Rect::from_min_max(pane.min, egui::pos2(pane.right(), row.center().y));
             assert_eq!(frame(&mut focus, 8, clip, false, 0, edge(3, false)), None);
+
+            // A synthetic list refresh can expose another endpoint under
+            // the same user-visible name. Press/release must not migrate.
+            let a = ("Synthetic headset", 1_u64);
+            let b = ("Synthetic headset", 2_u64);
+            let devices = [a, b];
+            selected.set(Some(devices[0]));
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(4, true)), None);
+            let reordered = [devices[1], devices[0]];
+            selected.set(Some(reordered[0]));
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(4, false)), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            focus.current = Some(direction.row_id());
+            assert_eq!(frame(&mut focus, 8, pane, true, 0, vec![]), expected);
+
+            // Even a transient disappearance followed by a new publication
+            // of the original endpoint retires the held touch.
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(5, true)), None);
+            selected.set(None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            selected.set(Some(reordered[0]));
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(5, false)), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            focus.current = Some(direction.row_id());
+            assert_eq!(frame(&mut focus, 8, pane, true, 0, vec![]), expected);
+
+            // No underlying navigation while the drawer has lost input
+            // ownership; uncovering is not the missing release edge.
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(6, true)), None);
+            active.set(false);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            active.set(true);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(6, false)), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            focus.current = Some(direction.row_id());
+            assert_eq!(frame(&mut focus, 8, pane, true, 0, vec![]), expected);
         }
     }
 }
@@ -652,6 +701,24 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
                         Event::PointerGone,
                     ]), None);
                 }
+            }
+            // Losing the entire navigation row for a single publication,
+            // coverage or bottom clip must retire ownership even when the
+            // same row is fully visible again before the original release.
+            for (active, on, clipped) in [
+                (true, None, false),
+                (false, Some(true), false),
+                (true, Some(true), true),
+            ] {
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(4, true)), None);
+                let view = if clipped { Rect::from_min_max(pane.min, egui::pos2(pane.right(), rect.center().y)) } else { pane };
+                assert_eq!(frame(&mut focus, 7, active, false, on, view, vec![]), None);
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(4, false)), None);
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+                focus.current = Some(entry.id());
+                assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]),
+                    Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
             }
             // The switch's established A still emits only its original toggle,
             // not the new Settings navigation.
