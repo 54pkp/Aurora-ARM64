@@ -6621,6 +6621,9 @@
 "Couldn't connect to Steam. Still offline." = "无法连接 Steam，仍处于离线状态。"
 "Left stick deadzone (this controller)" = "左摇杆死区（此控制器）"
 "Request no longer current." = "请求已失效。"
+"Reset global controller calibration" = "重置控制器的全局校准"
+"Global calibration; per-controller overrides stay unchanged." = "仅重置全局校准，不会更改各控制器的覆盖设置。"
+"Confirm reset" = "确认重置"
 "Reset calibration for this controller" = "重置此控制器的校准"
 "Right stick deadzone (this controller)" = "右摇杆死区（此控制器）"
 "Sign in again to go online." = "请重新登录以切换至在线模式。"
@@ -7657,6 +7660,7 @@
 "Searched {count} fetched plugins" = "已搜索 {count} 个获取到的插件"
 "Shortcut unchanged" = "热键未更改"
 "Release the modifier keys to continue." = "请松开修饰键以继续。"
+"Release the keys to continue." = "请松开按键后继续。"
 "Choose a different key combination." = "请选择其他按键组合。"
 "Not marked as private" = "未标记为私密"
 

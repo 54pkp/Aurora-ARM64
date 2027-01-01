@@ -841,6 +841,17 @@ fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fixture_fonts(false, None));
 }
 
+// The shared Home text regression uses the desktop font-install entry point.
+// In this independent crate install its real bundled weights and CJK fixture.
+#[cfg(test)]
+mod ui {
+    pub(super) mod theme {
+        pub(crate) fn install_fonts(ctx: &egui::Context) {
+            ctx.set_fonts(super::super::fixture_fonts(true, None));
+        }
+    }
+}
+
 #[cfg(test)]
 use self::install_chrome_footer_test_fonts as install_main_menu_test_fonts;
 
@@ -850,6 +861,8 @@ include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 type AppId = u32;
 type SteamId = u64;
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
+// Keep the shared shadow/background/keyline at scene scope for existing callers.
+use primitives::rect_is_finite;
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");
 
 // Validate the real localized labels as well as the synthetic Han smoke titles.
@@ -1422,6 +1435,7 @@ fn image_cover_tinted(p: &Painter, shown: Rect, index: usize, [w, h]: [usize; 2]
 
 mod primitives {
     use egui::{Color32, CornerRadius, Painter, Rect, pos2};
+    pub(super) use super::paint_missing_home_capsule_title;
     use super::paint_capsule_resting_shadow;
     include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_geometry.rs");
     pub(crate) mod library_projection_paint {
@@ -1492,6 +1506,22 @@ mod paint {
         let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    }
+
+    // Match desktop paint::wrapped_galley: wrap at word boundaries when possible,
+    // retain the row budget and ellipsis, and measure without emitting a shape.
+    pub(super) fn wrapped_galley(
+        p: &Painter,
+        text: &str,
+        font: FontId,
+        color: Color32,
+        max_width: f32,
+        rows: usize,
+    ) -> std::sync::Arc<egui::Galley> {
+        let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
+        job.wrap.max_rows = rows;
         job.wrap.overflow_character = Some('…');
         p.layout_job(job)
     }

@@ -6745,6 +6745,9 @@
 "Couldn't connect to Steam. Still offline." = "Не удалось подключиться к Steam. Вы всё ещё в автономном режиме."
 "Left stick deadzone (this controller)" = "Мёртвая зона левого стика (этот контроллер)"
 "Request no longer current." = "Запрос больше не актуален."
+"Reset global controller calibration" = "Сбросить общую калибровку контроллеров"
+"Global calibration; per-controller overrides stay unchanged." = "Будет сброшена только общая калибровка. Индивидуальные настройки контроллеров не изменятся."
+"Confirm reset" = "Подтвердить сброс"
 "Reset calibration for this controller" = "Сбросить калибровку этого контроллера"
 "Right stick deadzone (this controller)" = "Мёртвая зона правого стика (этот контроллер)"
 "Sign in again to go online." = "Войдите снова, чтобы перейти в сеть."
@@ -7777,6 +7780,7 @@
 "Searched {count} fetched plugins" = "Поиск по полученным плагинам: {count}"
 "Shortcut unchanged" = "Сочетание клавиш не изменено"
 "Release the modifier keys to continue." = "Отпустите клавиши-модификаторы, чтобы продолжить."
+"Release the keys to continue." = "Отпустите клавиши, чтобы продолжить."
 "Choose a different key combination." = "Выберите другое сочетание клавиш."
 "Not marked as private" = "Не отмечено как приватное"
 

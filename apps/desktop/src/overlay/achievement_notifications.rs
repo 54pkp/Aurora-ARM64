@@ -975,7 +975,7 @@ mod tests {
         use crate::builtin::settings::FpsCorner;
         use crate::bigpicture::steam_skin_overlay::{COLOR_PANEL_BG, TOAST_HEIGHT, TOAST_MARGIN};
         use egui::{FontDefinitions, FontFamily, Shape};
-        use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
+        use super::super::{HudQuiet, managed_hud_appearance, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
 
         fn card(out: &egui::FullOutput, label: &str) -> Option<Rect> {
             card_in(&out.shapes, label)
@@ -1039,7 +1039,7 @@ mod tests {
                             let mut out = ctx.run_ui(raw, |ui| {
                                 let ctx = ui.ctx();
                                 panel = paint_hook_perf_panel(ctx, &mut picture, level, &capture,
-                                    FpsCorner::TopRight, (7, 9), [None; 2]).map(|draw| draw.panel_rect);
+                                    managed_hud_appearance(level, FpsCorner::TopRight, false), (7, 9), [None; 2]).map(|draw| draw.panel_rect);
                                 let mut placement = ToastPlacement::new(ctx.content_rect(), Align2::RIGHT_TOP, false);
                                 placement.hook_perf = panel;
                                 stack = paint_game_notice_stack(notices, true, Some(observation),
@@ -2439,7 +2439,7 @@ mod tests {
         use crate::bigpicture::perf_hud_layout::{PerfHudSnapshot, PerfOverlayLevel};
         use crate::builtin::settings::FpsCorner;
         use crate::bigpicture::steam_skin_overlay::{self as skin, GuideScreenshotHint, TOAST_HEIGHT};
-        use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
+        use super::super::{HudQuiet, managed_hud_appearance, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
         use client::{Event, State};
         use egui::{FontData, FontDefinitions, FontFamily, Shape};
         use std::sync::Arc;
@@ -2522,7 +2522,8 @@ mod tests {
                         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
                         let mut out = ctx.run_ui(raw, |ui| {
                             panel = paint_hook_perf_panel(ui.ctx(), &mut picture, PerfOverlayLevel::FpsOnly,
-                                &perf, FpsCorner::TopRight, observation.scope.map_or((A, 9), |s| (s.app, s.launch)),
+                                &perf, managed_hud_appearance(PerfOverlayLevel::FpsOnly, FpsCorner::TopRight, false),
+                                observation.scope.map_or((A, 9), |s| (s.app, s.launch)),
                                 [None; 2]).map(|draw| draw.panel_rect);
                             let mut placement = ToastPlacement::new(ui.ctx().content_rect(), Align2::RIGHT_TOP, false);
                             placement.hook_perf = panel;

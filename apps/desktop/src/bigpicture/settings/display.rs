@@ -9127,7 +9127,7 @@ mod refresh_subtitle_tests {
             for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
                 crate::builtin::with_language(lang, || {
                     for mode in [dock_profile::ScalingMode::Auto, dock_profile::ScalingMode::Integer] {
-                        let mut receipt = for_route(&replaced);
+                        let mut receipt = for_route(&replaced, &same_name);
                         receipt.requested.as_mut().unwrap().scaling = mode;
                         receipt.detail = format!("DP-1: 1920x1080@59.940Hz, {mode:?}");
                         for expanded in [true, false, true] {

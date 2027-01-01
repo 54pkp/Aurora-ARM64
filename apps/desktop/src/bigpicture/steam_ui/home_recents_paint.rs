@@ -747,9 +747,16 @@ mod home_recents_paint_tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
-        let card = Rect::from_min_size(pos2(40.0, 20.0), vec2(120.0, 180.0));
         let partial = Rect::from_min_max(pos2(90.0, 0.0), screen.max);
-        for title in ["An intentionally long game title", ""] {
+        let long_title = "An intentionally long game title";
+        // Scroll clips the laid-out ink; only card dimensions may change the row count.
+        for (title, height, expected_rows) in [
+            (long_title, 180.0, 2),
+            ("", 180.0, 1),
+            ("Go", 180.0, 1),
+            (long_title, 43.0, 1),
+        ] {
+            let card = Rect::from_min_size(pos2(40.0, 20.0), vec2(120.0, height));
             let mut frame = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
@@ -775,7 +782,17 @@ mod home_recents_paint_tests {
             assert_eq!(full.pos, clipped.pos);
             assert_eq!(full.galley.size(), clipped.galley.size());
             assert_eq!(full.galley.job.text, clipped.galley.job.text);
-            assert_eq!(full.galley.rows.len(), 1);
+            let expected_text = if title.is_empty() { icons::CONTROLLER } else { title };
+            assert_eq!(full.galley.job.text, expected_text);
+            for shape in [full, clipped] {
+                assert_eq!(
+                    shape.galley.rows.len(), expected_rows,
+                    "fallback for {title:?} in a {height}pt-tall card",
+                );
+                assert!(shape.galley.rows.iter().all(|row| !row.glyphs.is_empty()));
+                let ink_box = shape.galley.rect.translate(shape.pos.to_vec2());
+                assert!(full_clip.expand(0.001).contains_rect(ink_box));
+            }
         }
     }
 

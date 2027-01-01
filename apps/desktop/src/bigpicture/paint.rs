@@ -18,20 +18,7 @@ pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx)
 }
 
-/// Returns `true` when reduced-motion / instant-menus mode is active in `ctx` temp storage.
-#[inline]
-pub(crate) fn is_reduced_motion_ctx(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<bool>(egui::Id::unique("aurora_reduced_motion"))
-            .unwrap_or(false)
-    })
-}
-
-/// Publishes the current `bigpicture_instant_menus` / reduced-motion preference to `ctx`.
-#[inline]
-pub(crate) fn set_reduced_motion_ctx(ctx: &egui::Context, enabled: bool) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_reduced_motion"), enabled));
-}
+pub(crate) use super::ui_motion::{is_reduced_motion_ctx, set_reduced_motion_ctx};
 
 /// A child Ui over `rect` drawn at `opacity` (for fades).
 pub fn faded(ui: &mut Ui, rect: Rect, opacity: f32) -> Ui {
