@@ -871,8 +871,15 @@ impl ActionSetContext {
             &format!("{install:?}"), &format!("{endpoint:?}"), identity)
     }
 
-    fn action_set_focus_proof(&self, visit: Visit, anchor: Id) -> Option<Id> {
-        let mut matches = (0..self.sets.len()).filter(|&i| self.action_set_focus_key(visit, i) == Some(anchor));
+    fn action_set_focus_identity(&self, index: usize) -> Option<serde_json::Value> {
+        let mut identity = self.identity(index)?;
+        identity.as_object_mut()?.remove("index");
+        Some(identity)
+    }
+
+    fn action_set_focus_proof(&self, visit: Visit, identity: &serde_json::Value) -> Option<Id> {
+        let mut matches = (0..self.sets.len()).filter(|&i|
+            self.action_set_focus_identity(i).as_ref() == Some(identity));
         let index = matches.next()?;
         if matches.next().is_some() { return None; }
         self.overview_set_proof(visit, index)
@@ -1415,6 +1422,11 @@ fn displayed_rear_identity(
     display_context(bp, ui, f, scope, saved, selected).ready()?.rear_identity(scope.game, cfg)
 }
 fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>)->DisplayState{
+    #[cfg(test)]
+    if let Some(fixture) = ui.ctx().data(|data|
+        data.get_temp::<ActionSetReturnPaintFixture>(Id::new("fixture-action-set-return-paint"))) {
+        return fixture.shown;
+    }
     display_context_for(bp,ui,f,scope,saved,selected,None,None)
 }
 fn display_context_for(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,
@@ -1761,6 +1773,143 @@ fn action_set_return_key(visit: Visit, actor_login: u64, ui_login: u64, root: &P
     identity.as_object_mut()?.remove("index");
     Some(Id::unique(("bp-action-set-focus-return", (visit.owner, visit.game, visit.opened),
         actor_login, ui_login, root, install, endpoint, identity.to_string())))
+}
+
+// A pending return is only a navigation witness. Never keep/replay the write
+// proof or accept another visit while its display worker is checking.
+struct ActionSetFocusSource {
+    visit: Visit,
+    actor_login: u64,
+    ui_login: u64,
+    root: PathBuf,
+    copy: Option<super::controller_view::SelectedInstallation>,
+    choice: BindingChoice,
+    endpoint: Option<NativeEndpoint>,
+    digest: String,
+    identity: serde_json::Value,
+}
+
+impl ActionSetFocusSource {
+    fn capture(source: &ActionSetContext, visit: Visit, proof: Id) -> Option<Self> {
+        let index = action_index_for_overview(source, visit, proof)?;
+        // Still require exactly the original non-authorizing native key:
+        // neither the synthetic index nor a display-only set can mint it.
+        source.action_set_focus_key(visit, index)?;
+        Some(Self {
+            visit,
+            actor_login: source.actor_login,
+            ui_login: source.ui_login,
+            root: source.root.clone(),
+            copy: source.install.clone(),
+            choice: source.choice.clone(),
+            endpoint: source.endpoint.clone(),
+            digest: source.digest.clone(),
+            identity: source.action_set_focus_identity(index)?,
+        })
+    }
+
+    fn resolve(&self, key: Option<&DisplayKey>, display: &DisplayState) -> ActionSetFocusDecision {
+        use ActionSetFocusDecision as Decision;
+        let Some(key) = key.filter(|key| key.visit == self.visit && key.actor_login == self.actor_login
+            && key.ui_login == self.ui_login && key.root == self.root
+            && key.copy == self.copy && key.choice == self.choice
+            && key.endpoint == self.endpoint
+            && key.selected.as_ref().is_none_or(|selected| Some(selected) == self.endpoint.as_ref())
+            && key.auto_source.as_ref().is_none_or(|(_, _, _, digest)| digest == &self.digest))
+        else {
+            return Decision::Neutral;
+        };
+        match display {
+            DisplayState::Checking => Decision::Checking,
+            DisplayState::Ready(shown) if shown.actor_login == self.actor_login
+                && shown.ui_login == self.ui_login && shown.root == self.root
+                && shown.install == self.copy && shown.choice == self.choice
+                && shown.endpoint == self.endpoint && shown.digest == self.digest
+                && shown.revision == key.revision && shown.preferences == key.preferences =>
+            {
+                shown.action_set_focus_proof(self.visit, &self.identity)
+                    .map_or(Decision::Neutral, Decision::Exact)
+            }
+            DisplayState::Ready(_) | DisplayState::Missing | DisplayState::Failed => Decision::Neutral,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActionSetFocusDecision { Checking, Exact(Id), Neutral }
+
+struct ActionSetFocusReturn {
+    overview: bool,
+    source: Option<ActionSetFocusSource>,
+    waiting: bool,
+}
+
+impl ActionSetFocusReturn {
+    fn capture(review: &ConfigReview) -> Option<Self> {
+        let (overview, proof) = match review.origin {
+            ReviewOrigin::OverviewActionSet(proof) => (true, proof),
+            ReviewOrigin::EditorActionSetGear(proof) => (false, proof),
+            _ => return None,
+        };
+        Some(Self {
+            overview,
+            source: review.sets.as_ref().and_then(|source|
+                ActionSetFocusSource::capture(source, review.scope, proof)),
+            waiting: false,
+        })
+    }
+
+    fn user_navigated(&self, bp: &BigPicture, ui: &Ui, neutral: Id) -> bool {
+        self.waiting && (bp.focus.last_dir.is_some()
+            || bp.focus.current.is_some_and(|current| current != neutral)
+            || ui.input(|i| i.pointer.primary_pressed() || i.raw.events.iter().any(|event|
+                matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO))))
+    }
+
+    fn decide(&self, key: Option<&DisplayKey>, display: &DisplayState) -> ActionSetFocusDecision {
+        self.source.as_ref().map_or(ActionSetFocusDecision::Neutral, |source| source.resolve(key, display))
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct ActionSetReturnPaintFixture {
+    key: Option<DisplayKey>,
+    shown: DisplayState,
+}
+
+fn action_set_return_display_key(bp: &BigPicture, ui: &Ui, f: &Frame, visit: Visit,
+    saved: &BindingChoice, endpoint: Option<&NativeEndpoint>) -> Option<DisplayKey> {
+    #[cfg(test)]
+    if let Some(fixture) = ui.ctx().data(|data|
+        data.get_temp::<ActionSetReturnPaintFixture>(Id::new("fixture-action-set-return-paint"))) {
+        return fixture.key;
+    }
+    let _ = ui;
+    display_key(bp, f, visit, saved, endpoint)
+}
+
+fn fence_action_set_return_paint(bp: &mut BigPicture, ui: &Ui, retired: &mut bool) {
+    *retired |= ui.input(|i| i.pointer.primary_down());
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.moved = true;
+}
+
+fn drain_action_set_return_contact(bp: &mut BigPicture, ui: &Ui, retired: &mut bool) {
+    if !*retired { return; }
+    let (blocked, down) = ui.input(|i| {
+        let down = i.pointer.primary_down();
+        let (blocked, _) = community_browse::review_contact_fence(
+            *retired, down, i.pointer.primary_pressed(), i.pointer.primary_released());
+        (blocked, down)
+    });
+    *retired = blocked && down;
+    if blocked {
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.moved = true;
+    }
 }
 
 fn action_index_for_overview(ctx: &ActionSetContext, visit: Visit, proof: Id) -> Option<usize> {
@@ -5094,9 +5243,9 @@ pub(in crate::bigpicture) struct Picker {
     gyro_native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
     native_command_return:Option<NativeCommandReturn>,
-    // (overview origin, optional exact non-authorizing source anchor).
-    // None anchor deliberately resolves to the safe rail/chooser.
-    action_set_focus_return: Option<(bool, Option<Id>)>,
+    action_set_focus_return: Option<ActionSetFocusReturn>,
+    action_set_return_contact: bool,
+    action_set_overview_drain: bool,
     private_set_edit: Option<PrivateSetEdit>,
     private_save: Option<personal_save::Pending>,
     private_set_return: Option<PrivateSetOperation>,
@@ -5919,6 +6068,8 @@ impl Picker {
         self.trigger_return = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
+        self.action_set_return_contact = false;
+        self.action_set_overview_drain = false;
         self.native_command_return = None;
         self.private_return_drain = false;
         if matches!(view, View::R5(_)) {
@@ -6085,7 +6236,11 @@ impl Picker {
         }
         self.config_return = None;
         self.native_command_return = None;
-        self.action_set_focus_return = None;
+        if let Some(ticket) = self.action_set_focus_return.as_mut() {
+            // Retain the neutral return owner but never the old connection.
+            ticket.source = None;
+            ticket.waiting = false;
+        }
         self.key_return = None;
     }
 
@@ -6134,7 +6289,8 @@ impl Picker {
             || (self.return_catalog.is_some() && self.view == View::Templates)
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
-            || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
+            || self.action_set_focus_return.as_ref().is_some_and(|ticket| self.return_to_entry
+                || if ticket.overview { !ticket.waiting } else { self.displayed != Some(self.epoch) })
             || ((self.private_set_return.is_some() || self.private_cancel_origin.is_some())
                 && self.displayed != Some(self.epoch))
             || ((self.native_command_return.is_some() || self.stick_return.is_some() || self.trigger_return.is_some()) && self.displayed != Some(self.epoch)) {
@@ -6142,6 +6298,9 @@ impl Picker {
             return true;
         }
         if self.view == View::Closed {
+            self.action_set_focus_return = None;
+            self.action_set_overview_drain = false;
+            self.action_set_return_contact = false;
             return false;
         }
         if self.view == View::Browse && (self.private_set_return.is_some() || self.private_cancel_origin.is_some()) {
@@ -6173,16 +6332,7 @@ impl Picker {
             let native_return=if trigger_return.is_none(){review.as_ref().and_then(NativeCommandReturn::capture)}else{None};
             let stick=review.as_ref().is_some_and(|r|matches!(r.kind,ReviewKind::Stick(_)));
             let stick_return=review.as_ref().and_then(StickReturn::capture);
-            let action_return=review.as_ref().and_then(|r| {
-                let (overview, proof)=match r.origin {
-                    ReviewOrigin::OverviewActionSet(proof)=>(true,proof),
-                    ReviewOrigin::EditorActionSetGear(proof)=>(false,proof),
-                    _=>return None,
-                };
-                let anchor=r.sets.as_ref().and_then(|ctx| action_index_for_overview(ctx,r.scope,proof)
-                    .and_then(|index| ctx.action_set_focus_key(r.scope,index)));
-                Some((overview,anchor))
-            });
+            let action_return = review.as_ref().and_then(ActionSetFocusReturn::capture);
             if matches!(origin, Some(ReviewOrigin::OverviewAxis(_) | ReviewOrigin::OverviewActionSet(_))) {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
@@ -6194,6 +6344,10 @@ impl Picker {
                 self.stick_return=stick_return;
                 self.trigger_return=trigger_return;
                 if scoped { self.private_return_drain=true; }
+            }
+            if let Some(ticket) = action_return.as_ref() {
+                if ticket.overview { self.action_set_overview_drain = true; }
+                else { self.private_return_drain = true; }
             }
             self.action_set_focus_return=action_return;
             return true;
@@ -9109,13 +9263,33 @@ fn draw_steam_configurator_editor(
             let display=cancel_display.take().unwrap_or_else(||
                 display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()));
             let action_sets=display.ready();
-            if let Some((false,anchor))=picker.action_set_focus_return.take() {
-                let proof=anchor.and_then(|anchor| action_sets.and_then(|ctx| ctx.action_set_focus_proof(scope,anchor)));
-                let target=proof.map(|proof| ReviewOrigin::EditorActionSetGear(proof).id(scope,epoch))
-                    .unwrap_or_else(|| Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx)));
-                picker.config_return=None;
-                bp.focus.take_press();
-                restore_template_focus(bp,target);
+            if let Some(mut ticket) = picker.action_set_focus_return.take().filter(|ticket| !ticket.overview) {
+                let rail = Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, tab_idx));
+                picker.config_return = None;
+                if !ticket.user_navigated(bp, ui, rail) {
+                    let current = action_set_return_display_key(bp, ui, f, scope, saved, picker.native_endpoint.as_ref());
+                    let decision = ticket.decide(current.as_ref(), &display);
+                    match decision {
+                        ActionSetFocusDecision::Checking => {
+                            if !ticket.waiting {
+                                fence_action_set_return_paint(bp, ui, &mut picker.action_set_return_contact);
+                                restore_template_focus(bp, rail);
+                            }
+                            ticket.waiting = true;
+                            picker.action_set_focus_return = Some(ticket);
+                        }
+                        ActionSetFocusDecision::Exact(proof) => {
+                            fence_action_set_return_paint(bp, ui, &mut picker.action_set_return_contact);
+                            restore_template_focus(bp, ReviewOrigin::EditorActionSetGear(proof).id(scope, epoch));
+                            ui.ctx().request_repaint();
+                        }
+                        ActionSetFocusDecision::Neutral if !ticket.waiting => {
+                            fence_action_set_return_paint(bp, ui, &mut picker.action_set_return_contact);
+                            restore_template_focus(bp, rail);
+                        }
+                        ActionSetFocusDecision::Neutral => {}
+                    }
+                }
             }
             let action_reason=display.action_set_reason(cfg);
             if f.app.state.playing == Some(scope.game) && action_sets.as_ref()
@@ -11488,14 +11662,26 @@ fn w52_local_r5_requires_unscoped_auto_without_failed_or_pending_source() {
 pub(super) fn overview_summary_scoped(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
 ) -> super::super::steam_ui::controller::ControllerQuickSummary {
-    let returning=if !bp.settings.layout.return_to_entry
-        && bp.settings.layout.view==View::Closed
-        && matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
-        let pending=bp.settings.layout.action_set_focus_return.take();
-        // Another actual return owner wins; never resurrect this anchor on
-        // a later, unrelated visit.
-        if bp.preferred==Some(super::super::steam_ui::controller::choose_layout_id(id)) {pending}
-        else {None}
+    let chooser = super::super::steam_ui::controller::choose_layout_id(id);
+    let returning = if bp.settings.layout.view == View::Closed && !bp.settings.layout.return_to_entry {
+        let mut retired = std::mem::take(&mut bp.settings.layout.action_set_return_contact);
+        drain_action_set_return_contact(bp, ui, &mut retired);
+        bp.settings.layout.action_set_return_contact = retired;
+        if bp.settings.layout.action_set_overview_drain {
+            let pad_neutral = bp.pads == 0 || observed.is_some_and(|snapshot|
+                !snapshot.controllers.is_empty() && command_editor::face_neutral(
+                    snapshot.controllers.iter().map(|pad| (pad.live.raw_buttons, pad.live.buttons))));
+            let (neutral, _) = command_editor::raw_neutral(ui, pad_neutral);
+            bp.focus.take_press();
+            if neutral && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                bp.settings.layout.action_set_overview_drain = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        // The chooser marks this return. Another owner or new user
+        // navigation defeats it permanently, even during Checking.
+        bp.settings.layout.action_set_focus_return.take().filter(|ticket| ticket.overview
+            && bp.preferred == Some(chooser) && !ticket.user_navigated(bp, ui, chooser))
     } else { None };
     let record=overview_config_readback(id);
     let mut out = overview_summary(&record);
@@ -11572,12 +11758,6 @@ pub(super) fn overview_summary_scoped(
             }
         }
         if let Some(ctx) = display.ready() {
-            if let Some((true,Some(anchor)))=returning {
-                if let Some(proof)=ctx.action_set_focus_proof(scope,anchor) {
-                    restore_template_focus(bp,
-                        super::super::steam_ui::controller::overview_action_set_id(id,Some(proof)));
-                }
-            }
             let selected = ctx.selected(&cfg);
             for (i, label) in ctx.overview_set_labels().into_iter().enumerate() {
                 if !ctx.presentable(i) { continue; }
@@ -11603,6 +11783,28 @@ pub(super) fn overview_summary_scoped(
             out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
             // Gyro readiness is projected once below from the host observer,
             // never an independent capability guess/paint-time repoll.
+        }
+        if let Some(mut ticket) = returning {
+            let current = action_set_return_display_key(bp, ui, f, scope, &saved, bp.settings.layout.native_endpoint.as_ref());
+            match ticket.decide(current.as_ref(), &display) {
+                ActionSetFocusDecision::Checking => {
+                    ticket.waiting = true;
+                    bp.settings.layout.action_set_focus_return = Some(ticket);
+                }
+                ActionSetFocusDecision::Exact(proof) if out.action_sets.iter()
+                    .filter(|pill| pill.proof == Some(proof)).count() == 1 =>
+                {
+                    let mut retired = std::mem::take(&mut bp.settings.layout.action_set_return_contact);
+                    fence_action_set_return_paint(bp, ui, &mut retired);
+                    bp.settings.layout.action_set_return_contact = retired;
+                    // The normal focus reconciliation checks that the real
+                    // pill registered, then reveals it if scrolled offscreen.
+                    restore_template_focus(bp,
+                        super::super::steam_ui::controller::overview_action_set_id(id, Some(proof)));
+                    ui.ctx().request_repaint();
+                }
+                ActionSetFocusDecision::Exact(_) | ActionSetFocusDecision::Neutral => {}
+            }
         }
     }
     if client::STANDALONE_ARM {
@@ -12459,10 +12661,13 @@ pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
     use super::super::steam_ui::controller::choose_layout_id;
     if interactive(bp, ui) && std::mem::take(&mut bp.settings.layout.return_to_entry) {
         let mut opener = bp.settings.layout.overview_opener.take().unwrap_or_else(|| choose_layout_id(id));
-        if matches!(bp.settings.layout.action_set_focus_return,Some((true,_))) {
+        if bp.settings.layout.action_set_focus_return.as_ref().is_some_and(|ticket| ticket.overview) {
             // The current overview summary can replace this safe choice with
             // a freshly proven same-source pill, never the captured write ID.
             opener=choose_layout_id(id);
+            let mut retired = std::mem::take(&mut bp.settings.layout.action_set_return_contact);
+            fence_action_set_return_paint(bp, ui, &mut retired);
+            bp.settings.layout.action_set_return_contact = retired;
         }
         if let Some(anchor) = bp.settings.layout.rear_anchor.take() {
             let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
@@ -12851,6 +13056,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.focus.moved = true;
         ui.ctx().request_repaint();
     }
+    if first_view_frame && picker.action_set_focus_return.as_ref().is_some_and(|ticket| !ticket.overview) {
+        fence_action_set_return_paint(bp, ui, &mut picker.action_set_return_contact);
+    }
+    drain_action_set_return_contact(bp, ui, &mut picker.action_set_return_contact);
     let mut ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
     let first_view_geometry = community_tail_first_view_fence(first_view_frame, r5_ready,
@@ -13017,7 +13226,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // admitted current display snapshot; do not spend the obsolete write ID.
     let action_tab=picker.steam_nav_tab.unwrap_or_else(|| nav_tab_for_section(picker.steam_section))
         == cfg_paint::ConfiguratorNavTab::ActionSets;
-    let pending_action_return=matches!(picker.action_set_focus_return,Some((false,_)));
+    let pending_action_return = picker.action_set_focus_return.as_ref()
+        .is_some_and(|ticket| !ticket.overview);
     let native_return=picker.native_command_return.take();
     let config_return = if picker.trigger_return.is_some() {
         // The trigger painter itself will resolve the original bank using
@@ -13055,7 +13265,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             ui.ctx().request_repaint();
             target.or(rail)
         }
-    } else if pending_action_return && action_tab { None }
+    } else if pending_action_return && action_tab && uses_full_steam_editor(bp, ui, f) { None }
         else if pending_action_return {
             picker.action_set_focus_return=None;
             picker.config_return=None;
@@ -20082,6 +20292,235 @@ mod tests {
         let mut missing=identity;
         missing.as_object_mut().unwrap().remove("device");
         assert_eq!(key(visit,10,"copy-one","device-generation-nine",missing),None);
+    }
+
+    /// Real editor/overview registration after Back. Only the asynchronous
+    /// projection and opaque native evidence are synthetic; no writer runs.
+    #[test]
+    fn w53_action_set_review_back_waits_for_the_same_painted_source() {
+        use crate::app::SteamApp;
+        use crate::bigpicture::{focus::Dir, steam_ui::controller as overview};
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        const GAME: AppId = 4242;
+        const NAME: &str = "w53_action_set_review_back_waits_for_the_same_painted_source";
+        const CHILD: &str = "AURORA_M43L_ACTION_SET_RETURN_CHILD";
+        const DONE: &str = "M43L_ACTION_SET_RETURN_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &format!("{module}::{NAME}"), "--nocapture", "--skip",
+                "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.demo = false;
+        app.state = client::State::default();
+        app.state.link = client::Link::Online;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = model::account_to_steam_id(91);
+        app.state.account = "m43l-synthetic".into();
+        app.state.launch_epoch = 7;
+        let document = LayoutDocument::automatic();
+        let names = ["Walk", "Pilot"];
+        let source = ActionSetContext {
+            document, digest: "synthetic-layout".into(), device: None, endpoint: None,
+            sets: names.into_iter().map(|name| client::ActionSetSummary {
+                name: name.into(), title: name.into(), is_layer: false,
+                bindings: Vec::new(),
+            }).collect(),
+            choice: BindingChoice::Auto, revision: 1,
+            scope: serde_json::json!({"account":91,"game":GAME,"device":{"id":"synthetic"},
+                "layout_sha256":"synthetic-layout"}),
+            install: None, root: PathBuf::from("m43l-synthetic-root"),
+            preferences: 1, actor_login: 7, ui_login: 8,
+        };
+        let ready = |context: ActionSetContext| DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot {
+            shared_document: std::sync::Arc::new(context.document.clone()),
+            context, browse_default: false, personal: None,
+        }));
+        let cfg = GameControllerConfig::default();
+        let template = GameControllerLayout::for_app(GAME, ControllerTemplateId::GamepadWithJoystickTrackpad);
+        let spec = ControllerLayoutSummarySpec {
+            game_title: "Synthetic controller fixture".into(), active_template_name: "Synthetic layout".into(),
+            target_device_label: "Synthetic pad".into(), steam_input_enabled: true,
+            gyro_supported: false, action_set_names: vec![], active_action_set: 0, binding_rows: vec![],
+        };
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 1300.0));
+        let frame_base = ctx.cumulative_frame_nr();
+        for overview_mode in [false, true] {
+            for case in 0..8 {
+                // Success with real index reordering, or explicit failure/absence,
+                // changed visit/digest, invalid scope, user direction or fresh Back.
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.surface = crate::bigpicture::PictureSurface::Launcher;
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Controller(GAME), (frame_base + ctx.cumulative_frame_nr()) as f64 + 1.0);
+                let visit = Visit { owner: app.state.steam_id, game: GAME, opened: bp.page_since.to_bits() };
+                let old_proof = source.overview_set_proof(visit, 0).unwrap();
+                let origin = if overview_mode { ReviewOrigin::OverviewActionSet(old_proof) }
+                    else { ReviewOrigin::EditorActionSetGear(old_proof) };
+                let mut picker = Picker {
+                    view: View::ConfigChoice, steam_nav_tab: Some(Tab::ActionSets),
+                    config_review: Some(ConfigReview {
+                        native_scope: None, endpoint: None, axis_ticket: None, native_epochs: (7, 8, 1),
+                        kind: ReviewKind::ActionSet, origin, scope: visit, saved: BindingChoice::Auto,
+                        revision: 1, expected: cfg.clone(), devices: vec![], document: None,
+                        sets: Some(source.clone()), virtual_pref: None, deadzone: DeadzoneReadback::Inherited,
+                        trigger_committed: false, gyro_activation: Default::default(),
+                    }), ..Default::default()
+                };
+                assert!(picker.back());
+                let ticket = picker.action_set_focus_return.as_mut().expect("real review Back");
+                assert_eq!(ticket.overview, overview_mode);
+                // A fixture cannot mint a real native ticket (no installation
+                // or device). Supply only the otherwise opaque admitted scope.
+                assert!(ticket.source.is_none());
+                ticket.source = Some(ActionSetFocusSource {
+                    visit, actor_login: 7, ui_login: 8, root: source.root.clone(),
+                    copy: None, choice: source.choice.clone(), endpoint: None,
+                    digest: source.digest.clone(), identity: source.action_set_focus_identity(0).unwrap(),
+                });
+                let key = DisplayKey {
+                    visit, actor_login: 7, ui_login: 8, preferences: 1, revision: 1,
+                    root: source.root.clone(), copy: None, choice: source.choice.clone(),
+                    selected: None, endpoint: None, roster: vec![], auto_source: None, personal_turn: None,
+                };
+                let tab = Tab::ALL.iter().position(|&item| item == Tab::ActionSets).unwrap();
+                let neutral = if overview_mode { overview::choose_layout_id(GAME) } else {
+                    Id::unique(("bp-steam-cfg-rail", visit.owner, GAME, visit.opened, picker.epoch, tab))
+                };
+                let mut reordered = source.clone();
+                reordered.sets.swap(0, 1);
+                reordered.revision += 1;
+                let fresh = reordered.overview_set_proof(visit, 1).unwrap();
+                assert_ne!(fresh, old_proof, "restore uses the current paint proof, not old write ID");
+                let target = if overview_mode { overview::overview_action_set_id(GAME, Some(fresh)) }
+                    else { ReviewOrigin::EditorActionSetGear(fresh).id(visit, picker.epoch) };
+                bp.settings.layout = picker;
+                let frames = if case == 0 && overview_mode { 5 } else { 4 };
+                for frame in 0..frames {
+                    let mut key = Some(key.clone());
+                    let shown = match frame {
+                        0 | 1 => DisplayState::Checking,
+                        2 if case == 1 => DisplayState::Failed,
+                        2 if case == 2 => DisplayState::Missing,
+                        2 if case == 3 => {
+                            key.as_mut().unwrap().visit.opened += 1;
+                            DisplayState::Checking
+                        }
+                        2 if case == 4 => { key = None; DisplayState::Checking }
+                        2 if case == 5 => {
+                            let mut changed = reordered.clone();
+                            changed.digest = "replacement".into();
+                            changed.scope["layout_sha256"] = serde_json::json!("replacement");
+                            ready(changed)
+                        }
+                        _ => ready(reordered.clone()),
+                    };
+                    if let Some((live, shown)) = key.as_mut().zip(shown.ready()) {
+                        live.revision = shown.revision;
+                        live.preferences = shown.preferences;
+                    }
+                    ctx.data_mut(|d| d.insert_temp(Id::new("fixture-action-set-return-paint"),
+                        ActionSetReturnPaintFixture { key, shown }));
+                    let mut events = Vec::new();
+                    if frame < 2 {
+                        let pos = pos2(3.0, 350.0);
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                            pressed: frame == 0, modifiers: egui::Modifiers::NONE });
+                        events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(53), id: egui::TouchId(1),
+                            phase: if frame == 0 { egui::TouchPhase::Start } else { egui::TouchPhase::End }, pos, force: None });
+                    }
+                    let now = 20.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
+                    let mut intent = None;
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
+                        events, focused: true, ..Default::default() }, |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        bp.preferred = None;
+                        bp.focus.begin(ui, (case == 6 && frame == 2).then_some(Dir::Down),
+                            frame < 3 || frame == 4);
+                        if overview_mode {
+                            prepare_overview_return(&mut bp, ui, GAME);
+                            bp.preferred = bp.preferred.or(Some(neutral));
+                            let quick = overview_summary_scoped(&mut bp, ui, &f, GAME, None);
+                            let model = overview::ControllerOverviewModel {
+                                app_id: GAME, game_title: "Synthetic fixture",
+                                steam_input_preference: overview::ControllerInputPreference::FollowDefault,
+                                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                                device_preset_label: None, observed: None, layout_name: "Synthetic",
+                                can_edit: true, can_view: false, can_open_input: false, can_open_calibration: false,
+                                rumble_enabled: false, quick: Some(quick),
+                            };
+                            let (_, action, _) = overview::draw_controller_overview_mode(
+                                ui, &mut bp.focus, view, 0.0, 1.0, &model, None);
+                            intent = action;
+                        } else {
+                            let mut picker = std::mem::take(&mut bp.settings.layout);
+                            let first = picker.displayed.replace(picker.epoch) != Some(picker.epoch);
+                            if first { fence_action_set_return_paint(&mut bp, ui, &mut picker.action_set_return_contact); }
+                            drain_action_set_return_contact(&mut bp, ui, &mut picker.action_set_return_contact);
+                            let input_ready = !first && !bp.focus.moved;
+                            draw_steam_configurator_editor(&mut bp, ui, &mut f, &mut picker, visit, GAME,
+                                0.0, input_ready, &BindingChoice::Auto, &template, &cfg, &cfg,
+                                None, &spec, &[]);
+                            bp.settings.layout = picker;
+                        }
+                        bp.focus.end(&bp.preferred.into_iter().collect::<Vec<_>>(), Id::NULL);
+                    });
+                    textures.finish(&mut output);
+                    if frame == 4 {
+                        assert_eq!(intent, Some(overview::ControllerOverviewAction::SelectActionSet(Some(fresh))),
+                            "a fresh overview confirm uses only the new paint proof");
+                    } else {
+                        assert!(intent.is_none(), "an inherited A or touch must not activate: {overview_mode} {case} {frame}");
+                    }
+                    assert!(matches!((overview_mode,bp.settings.layout.view), (true,View::Closed)|(false,View::Browse)));
+                    if frame < 2 {
+                        assert!(bp.settings.layout.action_set_focus_return.is_some());
+                        assert_eq!(bp.focus.current, Some(neutral), "{overview_mode} {case} {frame}");
+                    } else {
+                        assert!(bp.settings.layout.action_set_focus_return.is_none());
+                        assert_eq!(bp.focus.current == Some(target), case == 0, "{overview_mode} {case} {frame}");
+                        if case == 0 {
+                            let (rect, place) = bp.focus.focused().expect("same source registered in real paint");
+                            assert_eq!(place, Place::Page);
+                            assert!(view.contains_rect(rect), "real focus target not visible");
+                        }
+                    }
+                    assert!(commands.try_recv().is_err(), "focus return must not send a configuration command");
+                    if case == 7 && frame == 1 { break; }
+                }
+                if overview_mode {
+                    assert!(!bp.settings.layout.back(), "fresh Back already belongs to the overview");
+                } else {
+                    assert!(bp.settings.layout.back(), "fresh Back can leave the first displayed editor");
+                    assert!(bp.settings.layout.view == View::Closed);
+                }
+                assert!(bp.settings.layout.action_set_focus_return.is_none());
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]
