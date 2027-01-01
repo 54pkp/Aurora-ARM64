@@ -467,17 +467,6 @@ impl RailRange {
         // for the nominal duration.
         requested.clamp(0.0, (self.duration - 0.000_001).max(0.0))
     }
-
-    fn with_presentable_end(self, decoded_end: Option<f64>) -> Self {
-        if let Some(end) = decoded_end.filter(|end| end.is_finite()
-            && *end >= self.position && *end > 0.0 && *end <= self.duration)
-        {
-            // The duration of the rail is not the current presented PTS.
-            // Keep the actual submitted frame until the player reaches EOF.
-            return Self { duration: end, ..self };
-        }
-        self
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -488,6 +477,24 @@ struct ProvedPlaybackTail {
 }
 
 impl ProvedPlaybackTail {
+    fn ordinary_timeline(
+        witness: &mut Option<Self>, verified: Version, pts: f64, nominal: f64,
+        terminal: Option<f64>, decoded_end: Option<f64>,
+    ) -> Option<RailRange> {
+        let rail = Self::timeline(witness, verified, pts, nominal, terminal)?;
+        // A new submitted picture can prove a different drained-video bound
+        // after a seek. Compare that bound to the current source duration,
+        // not the previous EOF's shortened rail. It is not a new EOF or PTS.
+        if terminal.is_none()
+            && let Some(end) = decoded_end.filter(|end| end.is_finite()
+                && *end > 0.0 && *end >= rail.position && *end <= nominal)
+        {
+            if witness.is_some_and(|old| old.end != end) { *witness = None; }
+            return Some(RailRange { duration: end, ..rail });
+        }
+        Some(rail)
+    }
+
     fn timeline(
         witness: &mut Option<Self>,
         verified: Version,
@@ -495,14 +502,17 @@ impl ProvedPlaybackTail {
         nominal: f64,
         terminal: Option<f64>,
     ) -> Option<RailRange> {
+        // A changed source/window invalidates its predecessor even when the
+        // first picture no longer fits the refreshed nominal duration.
+        if witness.is_some_and(|old| old.verified != verified || old.nominal_bits != nominal.to_bits()) {
+            *witness = None;
+        }
         let presented = RailRange::from_presented(pts, nominal, terminal)?;
         if let Some(end) = terminal.filter(|end| *end > 0.0) {
             *witness = Some(Self { verified, nominal_bits: nominal.to_bits(), end });
         }
         if let Some(tail) = *witness {
-            if tail.verified == verified && tail.nominal_bits == nominal.to_bits()
-                && presented.position <= tail.end
-            {
+            if presented.position <= tail.end {
                 // Keep the actual decoded end through seek/replay of this
                 // same verified source. Container duration may include a
                 // tail for which the decoder has no picture.
@@ -609,8 +619,7 @@ impl OrdinaryReadback {
         let ended = player.status() == video::Status::Ended;
         let terminal = ended.then(|| player.position());
         let timeline = presented.and_then(|(proof, pts, end)| {
-            ProvedPlaybackTail::timeline(tail, proof.verified, pts, nominal, terminal)
-                .map(|rail| rail.with_presentable_end(end))
+            ProvedPlaybackTail::ordinary_timeline(tail, proof.verified, pts, nominal, terminal, end)
         });
         // Reproof seeks a paused picture, not the terminal audio clock.
         // Preserve Replay as an obligation without inventing an EOF timestamp.
@@ -4186,11 +4195,11 @@ use crate::test_textures::FrameTextures;
         // before the nominal boundary. The rail is a submitted frame
         // readback, not another place to repeat the requested seek clock.
         let decoded=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,None).unwrap();
-        let proved = decoded.with_presentable_end(Some(7.23));
+        let proved = ProvedPlaybackTail::ordinary_timeline(&mut witness,verified,7.2,nominal,None,Some(7.23)).unwrap();
         assert_eq!(proved.position, 7.2);
         assert_eq!(proved.duration, 7.23);
         assert_eq!((proved.seek_position(7.90) * 1e6).round() as i64, 7_229_999);
-        assert_eq!(decoded.with_presentable_end(Some(7.1)).duration, nominal);
+        assert_eq!(ProvedPlaybackTail::ordinary_timeline(&mut witness,verified,7.2,nominal,None,Some(7.1)).unwrap().duration, nominal);
         assert_eq!(decoded.position,7.2);
         assert!(decoded.position<asked && witness.is_none());
         let end=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,Some(7.23)).unwrap();
@@ -4199,6 +4208,88 @@ use crate::test_textures::FrameTextures;
         let other=ProvedPlaybackTail::timeline(&mut witness,replacement,0.037,nominal,None).unwrap();
         assert_eq!(other.duration,nominal);
         assert!(witness.is_none());
+    }
+
+
+    #[test]
+    fn m43c_replay_and_repeat_scrubs_use_the_current_picture_bound_not_the_previous_eof() {
+        let source = Version(1, 2, 3, 4, 5);
+        let mut tail = None;
+        let nominal = 8.0;
+        for (old_end, fresh_end) in [(6.0, 7.25), (7.25, 5.5), (5.5, 8.0)] {
+            let terminal = ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, source, old_end - 0.04, nominal, Some(old_end), None,
+            ).unwrap();
+            assert_eq!((terminal.position, terminal.duration), (old_end, old_end));
+            for invalid in [f64::NAN, 8.5, 0.0, 0.01] {
+                let ignored = ProvedPlaybackTail::ordinary_timeline(
+                    &mut tail, source, 0.04, nominal, None, Some(invalid),
+                ).unwrap();
+                assert_eq!((ignored.position, ignored.duration), (0.04, old_end));
+            }
+            // Replay / seek back to the start: a current frame, not the old
+            // last frame or its terminal clock, supplies the displayed PTS.
+            let fresh = ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, source, 0.04, nominal, None, Some(fresh_end),
+            ).unwrap();
+            assert_eq!((fresh.position, fresh.duration), (0.04, fresh_end));
+            assert_eq!(fresh.seek_request(nominal, video::Status::Paused).unwrap(),
+                OrdinarySeek { position: fresh_end - 0.000_001, pause_before_seek: false });
+            assert!(tail.is_none(), "a superseded EOF must not resurface on a later scrub");
+            let next = ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, source, 1.0, nominal, None, None,
+            ).unwrap();
+            assert_eq!((next.position, next.duration), (1.0, nominal));
+        }
+    }
+
+    #[test]
+    fn m43c_invalid_first_picture_of_a_refreshed_window_does_not_rearm_old_eof() {
+        let source = Version(1, 2, 3, 4, 5);
+        let changed_source = Version(1, 2, 3, 4, 6);
+        for (observed, nominal, pts) in [(source, 4.0, 5.96), (changed_source, 8.0, f64::NAN)] {
+            let mut tail = None;
+            ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, source, 5.96, 8.0, Some(6.0), None,
+            ).unwrap();
+            assert!(ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, observed, pts, nominal, None, None,
+            ).is_none(), "do not publish an invalid or out-of-window picture");
+            let replay = ProvedPlaybackTail::ordinary_timeline(
+                &mut tail, source, 0.04, 8.0, None, None,
+            ).unwrap();
+            assert_eq!((replay.position, replay.duration), (0.04, 8.0),
+                "returning to old metadata cannot resurrect its retired EOF");
+        }
+    }
+
+    #[test]
+    fn m43c_updated_tail_rejects_old_seek_release_even_before_the_picture_epoch_changes() {
+        let proof = FrameProof { ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
+        let nominal = 8.0;
+        let mut tail = None;
+        ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, proof.verified, 5.96, nominal, Some(6.0), None,
+        ).unwrap();
+        let old = SeekWindow::new(ButtonIntent::Play, nominal, ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, proof.verified, 0.04, nominal, None, None,
+        ));
+        let current = SeekWindow::new(ButtonIntent::Play, nominal, ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, proof.verified, 0.04, nominal, None, Some(7.25),
+        ));
+        let seek = PlaybackAction::Seek(6.0);
+        assert!(!seek.receipt_current(Some(proof), Some(proof), old, Some(current)));
+        assert!(seek.receipt_current(Some(proof), Some(proof), current, Some(current)));
+        // Even identical rail geometry and nominal duration cannot authorize
+        // a release across a second seek or a rapid switch to another clip.
+        for replaced in [FrameProof { decode_epoch: 4, ..proof }, FrameProof { ticket: 12, ..proof }] {
+            assert!(!seek.receipt_current(Some(proof), Some(replaced), current, Some(current)));
+        }
+        let ended = ProvedPlaybackTail::ordinary_timeline(
+            &mut tail, proof.verified, 7.0, nominal, Some(7.1), Some(7.25),
+        ).unwrap();
+        assert_eq!((ended.position, ended.duration), (7.1, 7.1),
+            "a real current EOF still wins over a picture-only bound");
     }
 
     #[test]
