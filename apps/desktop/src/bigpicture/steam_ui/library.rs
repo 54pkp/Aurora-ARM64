@@ -7189,11 +7189,10 @@ fn draw_collections_grid(
         );
         let id = collection_card_id(&col_card.key);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if col_card.key.is_explicit_dynamic()
-            && let Some(response) = hit.response.as_ref()
-        {
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),
-                collection_accessible_name(col_card)));
+        if let Some(response) = hit.response.as_ref() {
+            response.widget_info(|| egui::WidgetInfo::labeled(
+                egui::Role::Button, ui.is_enabled(), collection_accessible_name(col_card),
+            ));
         }
         let qa_rect = rect.intersect(clip);
         if qa_rect.is_positive() {
@@ -20047,6 +20046,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_root_collection_buttons_keep_full_names_and_exact_activation() {
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.games.clear();
+        model.shortcuts.clear();
+        let owner = model.filter_scope.unwrap().owner;
+        let prefix = "A very long shared collection name that must not be truncated by the visible card — ";
+        let keys = [
+            CollectionKey::AccountStatic { owner, id: "same".into() },
+            CollectionKey::LocalGroup { owner, id: 7 },
+            CollectionKey::AccountDynamic { owner, id: "same".into() },
+        ];
+        model.collections = keys.iter().cloned().zip(["account", "local", "dynamic"]).map(|(key, suffix)| {
+            LibraryCollectionCard {
+                key,
+                name: format!("{prefix}{suffix}"),
+                count: 0,
+                eligible_total: (suffix == "dynamic").then_some(6),
+                read_only_steam: suffix != "local",
+                collage_apps: Vec::new(),
+                typed_collage: Vec::new(),
+                typed_missing: 0,
+            }
+        }).collect();
+        model.counts.collections = model.collections.len();
+        let ids = keys.each_ref().map(collection_card_id);
+        assert_ne!(ids[0], ids[2], "same textual account id cannot alias the dynamic source");
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let theme = Theme::default();
+        let mut first_card_rects = Vec::new();
+        for (request_reference, missing) in [(false, 0), (true, 0), (true, 1)] {
+            model.collections[1].typed_missing = missing;
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(ids[1]);
+            for (frame, press) in [false, true, false].into_iter().enumerate() {
+                let mut raw = w52_root_raw_input(view, 1.0);
+                raw.focused = true;
+                let mut action = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.strip_unit = request_reference.then_some(1.0);
+                    action = draw_inner(&mut bp, ui, input, &model).1;
+                    let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                    bp.focus.end(&preferred, model.active_tab.id());
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                if frame == 0 {
+                    let tree = out.platform_output.accesskit_update.as_ref().expect("real collection AccessKit frame");
+                    for (id, card) in ids.iter().zip(&model.collections) {
+                        let widget = crate::test_textures::last_pass_widget(&ctx, *id).expect("visible collection widget");
+                        assert!(view.contains_rect(widget.rect) && widget.rect.is_positive());
+                        let mut matching = tree.nodes.iter().filter(|(node_id, _)| *node_id == id.accesskit_id());
+                        let (_, node) = matching.next().expect("collection AccessKit node");
+                        assert!(matching.next().is_none(), "one semantic button per collection key");
+                        assert_eq!(node.role(), egui::Role::Button);
+                        let expected = if card.key == keys[2] {
+                            format!("{} · {} · 0/6", card.name, t!("Dynamic collections"))
+                        } else {
+                            card.name.clone()
+                        };
+                        assert_eq!(node.label(), Some(expected.as_str()));
+                    }
+                    first_card_rects.push(crate::test_textures::last_pass_widget(&ctx, ids[0]).unwrap().rect);
+                }
+                if press {
+                    match action {
+                        Some(LibraryAction::OpenCollection(key, name)) => {
+                            assert_eq!(key, keys[1], "new A opens only the focused original key");
+                            assert_eq!(name, model.collections[1].name);
+                        }
+                        other => panic!("expected exact local collection, got {other:?}"),
+                    }
+                } else {
+                    assert!(action.is_none(), "paint/release must not emit another action");
+                }
+            }
+        }
+        assert_ne!(first_card_rects[0].width(), first_card_rects[1].width(), "ordinary and reference geometry were both exercised");
+        // Missing typed membership disqualifies reference mode at its real
+        // planner gate. The UI must still expose all labels on that fallback.
+        assert_eq!(first_card_rects[0].width(), first_card_rects[2].width());
     }
 
     #[test]
