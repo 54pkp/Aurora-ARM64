@@ -9335,8 +9335,20 @@ mod tests {
         }
     }
 
-    fn dismiss_focus_fixture() -> (BigPicture, Drawer, TextRequestKey, PendingDismissFocus) {
+    // Keep the root constructor in its own frame. Building the drawer below
+    // constructs a second BigPicture for its sheet; the scenario loop must
+    // not also reserve a by-value root in its fixture return slot.
+    #[inline(never)]
+    fn dismiss_focus_root(app_id: u32) -> Box<BigPicture> {
         use super::super::focus_arbitrator::FocusEvent;
+        let mut root = Box::<BigPicture>::default();
+        root.active = true;
+        root.apply_focus_event(FocusEvent::GameStarted { app_id });
+        root.apply_focus_event(FocusEvent::OpenOsk);
+        root
+    }
+
+    fn dismiss_focus_fixture() -> (Box<BigPicture>, Drawer, TextRequestKey, PendingDismissFocus) {
         let req = SteamworksTextInputRequest {
             app_id: 17, token: "dismiss-fixture".into(), pid: 71, request_id: 18, floating: false,
             password: false, multiline: false, description: String::new(),
@@ -9346,10 +9358,7 @@ mod tests {
         let pending = PendingDismissFocus { scope: DismissFocusScope {
             app_id: req.app_id, owner: (77, true, 3), launch_epoch: 12, session: (5, 6), wake: 7,
         }, ticket: 24 };
-        let mut root = BigPicture::default();
-        root.active = true;
-        root.apply_focus_event(FocusEvent::GameStarted { app_id: req.app_id });
-        root.apply_focus_event(FocusEvent::OpenOsk);
+        let root = dismiss_focus_root(req.app_id);
         let drawer = test_steamworks_drawer(req);
         (root, drawer, key, pending)
     }
