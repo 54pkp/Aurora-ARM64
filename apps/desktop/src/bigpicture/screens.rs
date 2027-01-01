@@ -12516,6 +12516,7 @@ pub(crate) fn apply_library_action(
     if view.shortcut_login!=f.app.state.launch_epoch{view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();}
     library_sort_prefs::restore(bp, ui, f, &mut view);
     let mut dirty_view = false;
+    let mut cold_clear_before = None;
 
     match action {
         LibraryAction::SelectTab(tab) => {
@@ -12851,6 +12852,7 @@ pub(crate) fn apply_library_action(
             dirty_view = true;
         }
         LibraryAction::ClearFilters => {
+            cold_clear_before = Some(view.steam_filter.clone());
             view.steam_filter.clear_filters();
             dirty_view = true;
         }
@@ -12860,7 +12862,15 @@ pub(crate) fn apply_library_action(
     }
 
     if dirty_view {
+        let cold_clear_after = cold_clear_before.as_ref().map(|_| view.steam_filter.clone());
         ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
+        if let (Some(before), Some(after)) = (cold_clear_before, cold_clear_after) {
+            // The view has actually accepted and stored this exact change.
+            // Only a prior genuine controller Clear paint can arm the focus-only handoff.
+            super::steam_ui::library::accept_cold_clear_focus(
+                bp, ui, library_filter_scope(bp, f), f.app.state.launch_epoch, &before, &after,
+            );
+        }
     }
     ui.ctx().request_repaint();
 }
@@ -19645,6 +19655,236 @@ mod m30zp_screens_anchor_tests {
         });
         textures.finish(&mut out);
         result.unwrap()
+    }
+
+    #[test]
+    fn w53_cold_clear_real_applied_focus_handoff_preserves_sort_and_retires_old_input() {
+        isolated_process("w53_cold_clear_real_applied_focus_handoff_preserves_sort_and_retires_old_input",
+            None, |_, app, commands| {
+            use super::super::steam_ui::library::{self, FilterDraft, LibraryAction};
+            use library_search::LibrarySortMode as Sort;
+            use super::super::focus::Dir;
+
+            fn has_label(shape: &egui::Shape, label: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text() == label,
+                    egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_label(s, label)),
+                    _ => false,
+                }
+            }
+
+            // No real application, recording, artwork, local data or contact:
+            // this is the existing fresh isolated preview profile / fake client.
+            app.demo = true;
+            for (case, tab, scale, lang) in [
+                ("accepted", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("accepted", LibraryTab::Installed, 1.25, i18n::Lang::SimplifiedChinese),
+                ("unaccepted", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("covered", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("sort", LibraryTab::Installed, 1.0, i18n::Lang::English),
+                ("query", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("visit", LibraryTab::Installed, 1.0, i18n::Lang::English),
+                ("login", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("owner", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("tab", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("manual", LibraryTab::Installed, 1.0, i18n::Lang::English),
+                ("release", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+                ("no-complete-card", LibraryTab::Installed, 1.0, i18n::Lang::English),
+                ("old-anchor", LibraryTab::AllGames, 1.0, i18n::Lang::English),
+            ] {
+                crate::builtin::with_language(lang, || {
+                    reset_screen_replay_state(app);
+                    login(&mut app.state, OWNER, 4);
+                    app.state.apps = Some((101..=124).map(|id| (id, model::OwnedApp {
+                        app_id:id, name:format!("Fixture {id}"), kind:"game".into(),
+                        categories:vec![2], supported_languages:vec!["english".into()],
+                        ..Default::default()
+                    })).collect());
+                    app.local.games = (101..=124).map(|id| model::InstalledGame {
+                        app_id:id, name:format!("Fixture {id}"),
+                        install_dir:format!("synthetic/common/{id}").into(),
+                        library:"synthetic".into(), size_on_disk:u64::from(id) * 100,
+                        last_updated:None,last_update_bytes:None,last_played:None,
+                        playtime_minutes:None,state:model::InstallState::Installed,
+                    }).collect();
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    { app.local.installations=app.local.games.clone(); }
+                    let ctx=egui::Context::default();
+                    ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                    ui::install_fonts_with(&ctx, false);
+                    publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+                    let mut textures=crate::test_textures::FrameTextures::default();
+                    let mut bp=boxed_screen_replay_page();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.active=true;
+                    bp.switch_tab(Tab::Library, 1.0, true);
+                    bp.steam_library_tab=tab;
+                    bp.focus.current=Some(tab.id());
+                    let screen=Rect::from_min_size(pos2(0.,0.),if scale==1.0 {vec2(1536.,900.)} else {vec2(1600.,1000.)});
+                    let clear=Id::unique("bp-steam-lib-empty-clear-filters");
+                    let mut draft=FilterDraft::default();
+                    draft.gap16_facets.language=Some("KO".into());
+                    draft.gap16_facets.categories=vec![2];
+                    let badge=t!("Filters ({n})", n=2).to_string();
+                    let mut now=1.0;
+                    // Real projection, draw, and action owner; no fabricated
+                    // card, action, Clear ID or focus receipt in the positive.
+                    let mut frame = |bp:&mut BigPicture,app:&mut SteamApp,view:Rect,
+                        dir:Option<Dir>,press:bool,covered:bool,events:Vec<egui::Event>,
+                        setup:Vec<LibraryAction>,apply_drawn:bool,replace_without_receipt:bool| {
+                        now+=0.2;
+                        let (mut result,mut action,mut before_end,mut side_effects)=(None,None,None,0);
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events:events.clone(),..Default::default()},|ui| {
+                            let mut page=ui.new_child(egui::UiBuilder::new().max_rect(view));
+                            page.set_clip_rect(view);
+                            bp.preferred=None;
+                            if covered {page.disable();bp.focus.pause_frame();}
+                            else {bp.focus.begin(&page,dir,press);}
+                            let mut actions=Vec::new();
+                            let mut f=Frame{app:&mut *app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,pad:24.,now,
+                                x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                            for change in setup.iter().cloned() {
+                                let scope=library_filter_scope(bp,&f).unwrap();
+                                apply_library_action(bp,&page,&mut f,LibraryAction::ScopedFilter{scope,collection:None,change:Box::new(change)});
+                            }
+                            let owner=super::super::identity::viewer(&f.app.state).unwrap_or(0);
+                            let (_,current)=load_library_view(bp,&page,owner);
+                            let rows=folder_rows(f.app);
+                            let folders=FolderCheck{folder_observations:Default::default(),
+                                probe_stamp:FolderProbeStamp{steam_id:owner,local_rev:f.app.local_rev,launch_epoch:f.app.state.launch_epoch,
+                                    demo:true,apps_rev:f.app.apps_rev,apps_len:Some(24),rows_ptr:rows.as_ptr() as usize,rows_len:rows.len()},
+                                fingerprint:1,ready:Default::default(),all_ready:Default::default(),
+                                #[cfg(all(target_os="linux",target_arch="aarch64"))]ready_volumes:Default::default(),
+                                home_builds:Default::default(),hash_passes:1};
+                            let _=folders.ready.set(rows.iter().enumerate().map(|(i,row)|(row.app_id,i)).collect());
+                            let sources=SteamLibrarySources {
+                                collections_snapshot:Arc::new(crate::builtin::library::BpCollectionSnapshot {
+                                    generation:1,collection_rev:1,favorites:Arc::new(BTreeSet::new()),
+                                    hidden:Arc::new(BTreeSet::new()),collections:Arc::new(Vec::new()),
+                                    #[cfg(all(target_os="linux",target_arch="aarch64"))] dynamic:Arc::new(Vec::new()),
+                                }),
+                                imported:None,discovered:Arc::new(Vec::new()),discovered_generation:0,
+                                discovery_read:library::ShortcutDiscoveryRead::NoCapability,
+                                shortcut_rows:Vec::new(),shortcut_sort_names:HashMap::new(),shortcut_stops:Vec::new(),
+                                shortcut_history:HashMap::new(),
+                                #[cfg(all(target_os="linux",target_arch="aarch64"))]collection_catalog:None,
+                                #[cfg(all(target_os="linux",target_arch="aarch64"))]collection_catalog_version:0,
+                                #[cfg(all(target_os="linux",target_arch="aarch64"))]manual_catalog:None,
+                            };
+                            let model=Arc::new(build_steam_library_projection(bp,&mut page,&mut f,false,SteamLibraryInputs {
+                                folders,sources,draw_deck_badges:false,steam_filter:current.steam_filter,
+                                explicit_search_sort:None,ready_apps:BTreeSet::new(),shortcut_view:Default::default(),
+                                shortcut_revision:0,sort_now:None,
+                            }));
+                            let top=view.top()-bp.scroller("page").pos;
+                            let (_,drawn)=library::draw(bp,&mut page,&mut f,top,&model);
+                            // Do not execute any OpenGame, even if a regression
+                            // accidentally returns one. Only Clear is applied.
+                            if apply_drawn && matches!(&drawn,Some(LibraryAction::ScopedFilter{change,..})
+                                if matches!(&**change,LibraryAction::ClearFilters)) {
+                                apply_library_action(bp,&page,&mut f,drawn.clone().unwrap());
+                            }
+                            if replace_without_receipt {
+                                // Negative control: external fixture replacement
+                                // paints the same cleared state without accepting
+                                // the real Clear at the actual action owner.
+                                let (key,mut v)=load_library_view(bp,&page,owner);
+                                v.steam_filter.clear_filters();
+                                page.data_mut(|d| d.insert_temp(key,v));
+                            }
+                            before_end=bp.focus.current;
+                            let preferred:Vec<_>=bp.preferred.into_iter().collect();
+                            bp.focus.end(&preferred,model.active_tab.id());
+                            action=drawn;
+                            result=Some(model);
+                            side_effects=actions.len();
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(side_effects,0,"{case}: no actual commands or toasts");
+                        let has_badge=out.shapes.iter().any(|c|has_label(&c.shape,&badge));
+                        (result.unwrap(),action,before_end,has_badge)
+                    };
+                    let noop=vec![];
+                    let mut original=None;
+                    if case=="old-anchor" {
+                        let (initial,_,_,_)=frame(&mut bp,app,screen,None,false,false,vec![],
+                            vec![LibraryAction::SetSort(Sort::Size)],false,false);
+                        assert!(initial.games.len()>3);
+                        let old=initial.games[2].focus_id;
+                        bp.focus.current=Some(old);
+                        frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false);
+                        assert!(bp.focus.exists(old));
+                        original=Some(old);
+                    }
+                    let (empty,act,_,shown)=frame(&mut bp,app,screen,None,false,false,vec![],
+                        vec![LibraryAction::SetSort(Sort::Size),LibraryAction::ApplyFilters(draft.clone())],false,false);
+                    assert_eq!(act,None);
+                    assert_eq!(empty.games.len(),0);
+                    assert_eq!(empty.active_filter_count,2);
+                    assert_eq!(empty.sort_mode,Sort::Size);
+                    assert!(shown,"{case}: real applied badge");
+                    for _ in 0..2 {frame(&mut bp,app,screen,None,false,false,vec![],noop.clone(),false,false);}
+                    if original.is_none() {
+                        assert!(bp.focus.exists(tab.id()) && bp.focus.exists(clear));
+                        frame(&mut bp,app,screen,Some(Dir::Down),false,false,vec![],vec![],false,false);
+                    }
+                    assert_eq!(bp.focus.current,Some(clear),"{case}: controller owns actual Clear");
+                    frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false);
+                    let old_rect=bp.focus.focused().unwrap().0;
+                    let (_,clear_action,_,_)=frame(&mut bp,app,screen,None,true,false,vec![],vec![],
+                        case!="unaccepted",case=="unaccepted");
+                    assert!(matches!(clear_action,Some(LibraryAction::ScopedFilter{change,..})
+                        if matches!(&*change,LibraryAction::ClearFilters)),"{case}: real scoped Clear returned");
+
+                    let mut setup=Vec::new();let mut dir=None;let mut events=Vec::new();let mut view=screen;
+                    match case {
+                        "sort"=>setup.push(LibraryAction::SetSort(Sort::Title)),
+                        "query"=>bp.library_query="Fixture".into(),
+                        "visit"=>bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1),
+                        "login"=>app.state.apply(&client::Event::LaunchEpoch{owner:OWNER,epoch:5}),
+                        "owner"=>{
+                            let apps=app.state.apps.clone();
+                            login(&mut app.state,OTHER,5);
+                            app.state.apps=apps;
+                        }
+                        "tab"=>bp.steam_library_tab=LibraryTab::Installed,
+                        "manual"=>dir=Some(Dir::Up),
+                        "release"=>events.push(egui::Event::PointerButton {
+                            pos:old_rect.center(),button:egui::PointerButton::Primary,pressed:false,
+                            modifiers:egui::Modifiers::NONE}),
+                        "no-complete-card"=>view=Rect::from_min_size(screen.min,vec2(screen.width(),96.0)),
+                        _=>{},
+                    }
+                    let (full,act,before_end,shown)=frame(&mut bp,app,view,dir,true,case=="covered",events,setup,false,false);
+                    assert_eq!(act,None,"{case}: old/same-frame A cannot open a new result");
+                    assert_eq!(full.active_filter_count,0);
+                    assert!(!shown,"{case}: applied badge is gone");
+                    if case=="accepted" {
+                        assert!(full.games.len()>3);
+                        assert_eq!(full.sort_mode,Sort::Size);
+                        let first=full.games[0].focus_id;
+                        assert_eq!(before_end,None,"real accepted Clear retires absent opener, not nearest geometry");
+                        assert_eq!(bp.focus.current,Some(first));
+                        assert!(!bp.focus.exists(clear));
+                        let first_dist=bp.focus.focused().unwrap().0.center().distance_sq(old_rect.center());
+                        let closer=full.games.iter().skip(1).any(|card|{
+                            bp.focus.current=Some(card.focus_id);
+                            bp.focus.focused().is_some_and(|(rect,_)|rect.center().distance_sq(old_rect.center())<first_dist)
+                        });
+                        bp.focus.current=Some(first);
+                        assert!(closer,"a real closer registered non-first card is required");
+                        assert_eq!(frame(&mut bp,app,screen,None,false,false,vec![],vec![],false,false).1,None);
+                        assert_eq!(frame(&mut bp,app,screen,None,true,false,vec![],vec![],false,false).1,
+                            Some(LibraryAction::OpenGame(full.games[0].app_id)));
+                    } else if let Some(old)=original {
+                        assert_eq!(bp.focus.current,Some(old),"real old card anchor retains priority after Clear");
+                    } else {
+                        assert!(before_end.is_some(),"{case}: no explicit cold Clear handoff");
+                    }
+                });
+            }
+            assert!(commands.try_recv().is_err(),"no real or fake external game/network commands");
+        });
     }
 
     // Build and move the wide reducer result before any page, painter or pointer
