@@ -581,17 +581,43 @@ impl TestOpenProof {
     }
 
     fn matches_at(&self, command: &crate::Command, now: impl FnOnce() -> std::time::Instant) -> bool {
+        self.inspect_open(command, |work| work.life.strong_count() != 0
+            && now() < work.deadline && !work.outbox.is_closed())
+    }
+
+    // Identity and the one-claim cell are common to both test verdicts.
+    // This helper is never exposed as an independent payload accessor.
+    fn inspect_open(&self, command: &crate::Command, inspect: impl FnOnce(&Work) -> bool) -> bool {
         let crate::Command::CompatibilityFeedback(dispatch) = command else { return false; };
-        // The same mutex used by the actor's sole claim. Observe only a
-        // currently present, unclaimed Open, and drop the guard on return.
+        // The same mutex used by the actor's sole claim. No take, upgrade,
+        // payload, or retained guard escapes either observation.
         dispatch.0.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(|work|
             matches!(&work.action, Action::Open)
                 && (work.scope.owner, work.scope.epoch, work.scope.app)
                     == (self.scope.owner, self.scope.epoch, self.scope.app)
                 && Weak::ptr_eq(&self.life, &work.life)
-                && work.life.strong_count() != 0
-                && work.deadline == self.deadline && now() < work.deadline
-                && !work.outbox.is_closed()))
+                && work.deadline == self.deadline && inspect(work)))
+    }
+
+    /// Historical exact still-unclaimed Open, already retired by its
+    /// original View. Test telemetry only: it is never a live match.
+    /// Caller must independently witness the original live enqueue and
+    /// the same-frame competing retirement. Expiry alone does not qualify.
+    pub fn matches_retired(&self, command: &crate::Command) -> bool {
+        self.matches_retired_at(command, std::time::Instant::now)
+    }
+
+    fn matches_retired_at(&self, command: &crate::Command, now: impl FnOnce() -> std::time::Instant) -> bool {
+        self.inspect_open(command, |work| work.life.strong_count() == 0
+            && work.outbox.is_closed() && now() < work.deadline)
+    }
+
+    /// Non-owning identity check for the live View about to be retired.
+    /// No access to the command or private payload is returned.
+    pub fn matches_live_view(&self, view: &View) -> bool {
+        view.test_open_proof(self.scope.owner, self.scope.epoch, self.scope.app)
+            .is_some_and(|other| Weak::ptr_eq(&self.life, &other.life)
+                && self.deadline == other.deadline)
     }
 }
 
@@ -1183,6 +1209,49 @@ mod tests {
         withdrawn.withdraw();
         assert!(!stale_proof.matches(&stale));
         assert!(withdrawn.test_open_proof(OWNER, 11, APP).is_none());
+    }
+
+    #[tokio::test]
+    async fn w53_retired_open_proof_is_history_not_a_live_admission() {
+        let s = page_state(OWNER, 11);
+        let (mut original, open) = s.open_compatibility_feedback(APP).unwrap();
+        let (mut other, foreign) = s.open_compatibility_feedback(APP).unwrap();
+        let proof = original.test_open_proof(OWNER, 11, APP).unwrap();
+        assert!(proof.matches_live_view(&original));
+        assert!(!proof.matches_live_view(&other));
+        assert!(proof.matches(&open));
+        assert!(!proof.matches_retired(&open));
+        assert!(!proof.matches_retired(&foreign));
+        let deadline = original.deadline;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(open.clone()).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(original.withdraw(), Event::Cancelled);
+        assert!(!proof.matches_live_view(&original));
+        other.withdraw();
+        let queued = rx.try_recv().unwrap();
+        assert!(rx.is_empty());
+        assert!(proof.matches_retired(&queued) && proof.matches_retired(&queued));
+        assert!(!proof.matches(&queued));
+        assert!(!proof.matches_retired(&foreign));
+        assert!(!proof.matches_retired_at(&queued, || deadline));
+        // Actual actor admission rejects this exact retired, still-queued
+        // Open, then its single claim is gone. No RPC is performed.
+        assert!(dispatch_of(queued).admit(OWNER, 11, true).is_none());
+        assert!(!proof.matches_retired(&open));
+        assert!(!proof.matches(&open));
+
+        let (mut reviewed, opening) = s.open_compatibility_feedback(APP).unwrap();
+        let reviewed_proof = reviewed.test_open_proof(OWNER, 11, APP).unwrap();
+        let tape = Arc::new(Tape::new(&[FRESH]));
+        drive(opening.clone(), OWNER, 11, true, &tape).await;
+        let review = reviewed.review(&s, APP, Choice::Agree).unwrap();
+        let confirmed = reviewed.confirm(&s, APP, review).unwrap();
+        reviewed.withdraw();
+        assert!(!reviewed_proof.matches_retired(&confirmed)); // same View's real sealed Confirm is never Open
+        assert!(!reviewed_proof.matches_retired(&opening)); // prior claim
+        assert!(!reviewed_proof.matches(&confirmed));
+        tape.check(&[Call::Read]); // zero SET
     }
 
     #[tokio::test]
