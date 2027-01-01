@@ -563,9 +563,15 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
             p.ctx().request_repaint();
             return true;
         }
+        // The body aperture can stay unchanged while its caller loses
+        // ownership of the header. Don't keep the earlier full-root mask.
+        let reserved = old.reserved && old.root == root && p.clip_rect().contains_rect(root);
         if old.root == root && old.glass == glass && old.scale_bits == scale.to_bits()
-            && old.opacity_bits == p.opacity().to_bits() { return true; }
-        (old.slots, old.reserved && old.root == root && p.clip_rect().contains_rect(root))
+            && old.opacity_bits == p.opacity().to_bits() && old.reserved == reserved
+        {
+            return true;
+        }
+        (old.slots, reserved)
     } else {
         let reserve = preset_slots_key(p);
         let reserved = p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(reserve))
@@ -2608,4 +2614,90 @@ fn m48b_last_glass_pass_keeps_scratch_and_next_closed_root_schedules_release() {
     assert_eq!(run(false, &mut textures), 1, "first closed root must retire scratch on its GL owner");
     state.lock().unwrap().resources = None;
     assert_eq!(run(false, &mut textures), 0, "already retired: no repeated callback");
+}
+#[cfg(test)]
+#[test]
+fn m49v_reserved_glass_downgrades_when_same_aperture_loses_header_clip() {
+    use crate::test_textures::FrameTextures;
+    use egui::{Color32, RawInput, Shape, pos2};
+
+    for glow in [true, false] {
+        for zoom in [1.0, 1.42, 1.50] {
+            let ctx = Context::default();
+            ctx.set_zoom_factor(zoom);
+            let mut frames = FrameTextures::default();
+            let _owner = PowerBackdrop::new(&ctx, glow);
+            for (step, size) in [(0, [1001., 643.]), (1, [1001., 643.]), (2, [997., 641.])] {
+                let mut root = Rect::NOTHING;
+                let mut aperture = Rect::NOTHING;
+                let mut accepted = Vec::new();
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_max(pos2(0., 0.), pos2(size[0], size[1]))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        root = ui.ctx().content_rect();
+                        let body = root.shrink2(egui::vec2(0., 36.));
+                        aperture = root.with_min_y(body.top());
+                        let p = ui.painter().with_clip_rect(root);
+                        if step != 1 {
+                            reserve_qam_preset_glass(&p, root);
+                        }
+                        p.rect_filled(root.with_max_y(25.), 0., Color32::GREEN);
+                        if step != 1 {
+                            accepted.push(paint_root_qam_preset_backdrop(&p, root, body, zoom));
+                            if step == 0 {
+                                // Same layer, geometry, scale and opacity; only
+                                // ownership of the header strip was withdrawn.
+                                let clipped = p.with_clip_rect(aperture);
+                                accepted.push(paint_root_qam_preset_backdrop(
+                                    &clipped, root, body, zoom,
+                                ));
+                                accepted.push(paint_root_qam_preset_backdrop(
+                                    &clipped, root, body, zoom,
+                                ));
+                            }
+                        }
+                    },
+                );
+                frames.finish(&mut out);
+                assert_eq!(out.pixels_per_point, zoom);
+                assert!(accepted.iter().all(|v| *v));
+                let masks: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill == Color32::from_black_alpha(217) => {
+                            Some((r.rect, s.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let callbacks: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Callback(cb) => Some((cb.rect, s.clip_rect)),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = match step {
+                    0 => vec![(aperture, aperture)],
+                    1 => vec![],
+                    _ => vec![(root, root)],
+                };
+                assert_eq!(masks, expected, "glow={glow}, zoom={zoom}, step={step}");
+                assert_eq!(callbacks, if glow { expected } else { Vec::new() });
+                assert_eq!(
+                    out.shapes
+                        .iter()
+                        .filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == Color32::GREEN))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 }

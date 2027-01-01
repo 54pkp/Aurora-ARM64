@@ -2230,4 +2230,80 @@ mod tests {
             write_ppm(&out_dir.join(format!("{name}.ppm")), &rgba);
         }
     }
+
+    #[test]
+    fn w53_m49s_localized_reverse_axis_marker_and_back_cue_stay_in_own_lanes() {
+        let mut fonts = egui::FontDefinitions::default();
+        let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.font_data.insert("m49s-inter-bold".into(), egui::FontData::from_static(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf",
+        ))).into());
+        fallback.insert(0, "m49s-inter-bold".into());
+        fonts.families.insert(w::font_bold(1.0).family, fallback);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut textures = FrameTextures::default();
+        let locales=[
+            ("Calibration & Advanced Settings", ["Left Stick", "Right Stick"],
+                "Joystick Deadzone", "Adjust the deadzone, then save. Back discards unsaved changes.",
+                ["Menu", "Select", "Back"]),
+            ("Калибровка и расширенные настройки", ["Левый стик", "Правый стик"],
+                "Мёртвая зона стика",
+                "Настройте мёртвую зону и сохраните. При возврате несохранённые изменения будут отменены.",
+                ["Меню", "Выбрать", "Назад"]),
+        ];
+        for (width, scale, dpr) in [(1280.0,0.85,1.0), (600.0,1.42,1.42), (456.0,1.5,1.0)] {
+            let view=Rect::from_min_size(pos2(41.0,13.0),vec2(width,920.0));
+            for (title,tabs,subject,hint,footer) in locales {
+                for (side,raw) in [(StickCalibrationSide::Left,0),(StickCalibrationSide::Right,CALIBRATION_SLIDER_MAX_RAW)] {
+                    for sample in [Some((0.62,-0.45)),Some((-0.62,0.45)),None] {
+                        let mut page=None;
+                        let mut input=egui::RawInput {screen_rect:Some(view),..Default::default()};
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(dpr);
+                        let mut out=ctx.run_ui(input, |ui| {
+                            page=Some(paint_calibration_page(ui.painter(),view,scale,title,side,false,
+                                sample.is_some(),&tabs,raw,sample.unwrap_or((f32::NAN,f32::NAN)),subject,hint));
+                            paint_calibration_footer_prompts(ui.painter(),view,scale,paint::GlyphFamily::Xbox,
+                                footer[0],footer[1],footer[2]);
+                        });
+                        textures.finish(&mut out);
+                        let (layout,gauge)=page.expect("painted page");
+                        let slider=CalibrationSliderRail::new(layout.slider_card,scale).expect("slider");
+                        let text_box=|label:&str| out.shapes.iter().find_map(|item| match &item.shape {
+                            Shape::Text(t) if t.galley.text()==label => {
+                                let placed=t.galley.rect.translate(t.pos.to_vec2());
+                                assert!(!t.galley.elided && item.clip_rect.expand(0.5).contains_rect(placed),
+                                    "{label:?} at {width}/{scale}: {placed:?}");
+                                Some(placed)
+                            }
+                            _ => None,
+                        }).expect("painted localized label");
+                        let footer_text=text_box(&footer[2].to_uppercase());
+                        let hint=text_box(hint);
+                        assert!(layout.slider_card.contains_rect(hint));
+                        assert!(hint.top()>slider.track.bottom() && hint.bottom()<footer_text.top());
+                        let red_back=out.shapes.iter().find_map(|item| match &item.shape {
+                            Shape::Circle(c) if c.fill==SpPalette::DANGER => Some(c.visual_bounding_rect()),
+                            _=>None,
+                        }).expect("visible red Back badge");
+                        assert!(red_back.right()<footer_text.left() && red_back.top()>layout.slider_card.bottom());
+                        let dots=out.shapes.iter().filter_map(|item| match &item.shape {
+                            Shape::Circle(c) if c.fill==CALIBRATION_DOT_FILL &&
+                                (c.radius-gauge.dot_radius).abs()<0.02=>Some(c),
+                            _=>None,
+                        }).collect::<Vec<_>>();
+                        if let Some((x,y))=sample {
+                            let [dot]=dots[..] else {panic!("one principal axis marker")};
+                            let travel=gauge.outer_radius-gauge.dot_radius;
+                            assert!(dot.center.distance(gauge.center+vec2(x,y)*travel)<0.02,
+                                "marker direction changed for {side:?}: {sample:?}");
+                            assert!(gauge.stage.contains_rect(dot.visual_bounding_rect()));
+                        } else {
+                            assert!(dots.is_empty(),"unavailable axis fabricated a marker");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

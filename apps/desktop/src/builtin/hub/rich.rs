@@ -803,10 +803,24 @@ fn layout_blocks(blocks: &[Block], flatten_quotes: bool) -> impl Iterator<Item =
     })
 }
 
+fn visible_body_text(text: &str) -> bool {
+    // A reply made only of zero-width formatting still needs the reader's
+    // unavailable label. Do not strip the controls: they can be meaningful
+    // inside actual text, for example a joiner or variation selector in emoji.
+    text.chars().any(|ch| {
+        !ch.is_whitespace()
+            && !matches!(ch,
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+            )
+    })
+}
+
 pub(super) fn has_visible_body(doc: &Doc) -> bool {
     layout_blocks(&doc.blocks, true).any(|block| match block {
-        Block::Para(spans) => spans.iter().any(|span| !span.text.trim().is_empty()),
-        Block::Code(code) => !code.trim().is_empty(),
+        Block::Para(spans) => spans.iter().any(|span| visible_body_text(&span.text)),
+        Block::Code(code) => visible_body_text(code),
         Block::Image(_) => true,
         Block::Video(id) => crate::links::valid_youtube_id(id).is_some(),
         Block::Quote(_) | Block::Hr => false,
@@ -1156,6 +1170,31 @@ mod tests {
         let Block::Para(spans) = &first.blocks[0] else { panic!() };
         assert_eq!(visible_link(spans[0].style, false), None);
         assert_eq!(visible_link(spans[0].style, true), Some(0));
+    }
+
+
+    #[test]
+    fn w53_native_rich_blank_reply_needs_visible_body() {
+        for raw in [
+            "",
+            "[hr][/hr][quote]<br>&nbsp;&#x200B;[/quote]",
+            "<blockquote><p>&#x2060;&#xFEFF;</p></blockquote>",
+            "[code] \u{200C}\u{200D}\u{FE0F} [/code]",
+        ] {
+            assert!(!has_visible_body(&parse(raw)), "format-only reply: {raw:?}");
+        }
+        let emoji = "\u{2764}\u{FE0F} \u{1F469}\u{200D}\u{1F4BB}";
+        let raw = format!("[b]First {emoji}[/b][quote][i]Second &amp; last[/i][/quote]");
+        let doc = parse(&raw);
+        assert!(has_visible_body(&doc));
+        let plain = text(&doc);
+        assert!(plain.contains(emoji));
+        assert!(plain.contains("Second & last"));
+        assert!(doc.blocks.len() >= 2);
+        // Admission classifies text without rewriting meaningful controls or
+        // changing the existing decision for verified media/ordinary code.
+        assert!(has_visible_body(&parse("[code]\u{200B}let x = 1;[/code]")));
+        assert!(has_visible_body(&parse("[img]https://example.invalid/test.png[/img]")));
     }
 
     #[test]

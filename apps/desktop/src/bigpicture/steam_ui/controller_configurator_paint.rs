@@ -2260,14 +2260,22 @@ pub(crate) fn paint_binding_row_card_icon(
     let mut left_x = card.left() + pad;
     if let Some(ic) = icon {
         let lane = (controls.label_max_right - left_x).max(0.0);
-        let gap = if row_label.is_empty() { 0.0 } else { ROW_GLYPH_LABEL_GAP_CSS * s };
         // The paddle glyph is a cue, not a substitute for the field identity.
         // At high zoom the cue yields rather than clipping the entire label.
         let caption_reserve = if row_label.is_empty() { 0.0 } else { 32.0 * s };
+        let min_glyph = 12.0 * s;
+        let gap = if row_label.is_empty() {
+            0.0
+        } else {
+            // Use spare space for the full gap. In a compact row, keep
+            // both the readable caption reserve and a viable stick cue.
+            (lane - caption_reserve - min_glyph)
+                .clamp(2.0 * s, ROW_GLYPH_LABEL_GAP_CSS * s)
+        };
         let g_side = (ROW_GLYPH_SIZE_CSS * s)
             .min((lane - caption_reserve - gap).max(0.0))
             .min(card.height().max(0.0));
-        if g_side >= 12.0 * s {
+        if g_side >= min_glyph {
             let g_rect = Rect::from_min_size(
                 pos2(left_x, card.center().y - g_side * 0.5),
                 vec2(g_side, g_side),
@@ -4568,5 +4576,60 @@ mod tests {
         });
         textures.finish(&mut out);
         assert!(out.shapes.len() >= icons.len() * 2);
+    }
+
+    #[test]
+    fn w53_m49s_disabled_stick_rows_keep_localized_caption_and_cues_in_separate_lanes() {
+        let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
+        let locales=[
+            (["Left joystick outer-ring command","Right joystick outer-ring command"],
+                "Unavailable for the current controller layout"),
+            (["Команда внешней зоны левого стика","Команда внешней зоны правого стика"],
+                "Недоступно в текущей конфигурации контроллера"),
+        ];
+        for (width,scale,dpr) in [(1280.0,0.85,1.0),(660.0,1.42,1.42),(510.0,1.5,1.0)] {
+            let view=Rect::from_min_size(pos2(41.0,13.0),vec2(width,540.0));
+            let shell=EditorShellLayout::compute(view,scale);
+            for (captions,reason) in locales {
+                for (i,icon) in [ConfiguratorIcon::StickTouchLeft,ConfiguratorIcon::StickTouchRight].into_iter().enumerate() {
+                    let card=shell.card_rect(shell.first_content_y(),EDITOR_CARD_H_CSS);
+                    let mut controls=None;
+                    let mut input=egui::RawInput {screen_rect:Some(view),..Default::default()};
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(dpr);
+                    let mut out=ctx.run_ui(input, |ui| {
+                        controls=Some(paint_binding_row_card_icon(ui.painter(),card,scale,false,Some(icon),
+                            paint::GlyphFamily::Xbox,captions[i],reason,false,
+                            ControlVisualState::Disabled,ControlVisualState::Disabled));
+                    });
+                    textures.finish(&mut out);
+                    let controls=controls.expect("painted row");
+                    assert_eq!(controls,BindingRowControlLayout::compute(card,scale));
+                    let painted=|label:&str| out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text()==label => Some((
+                            t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect),
+                            t.galley.rows.iter().map(|row| row.glyphs.len()).sum::<usize>())),
+                        _=>None,
+                    }).expect("localized row text");
+                    let (caption,n)=painted(captions[i]);
+                    let (value,m)=painted(reason);
+                    assert!(n>=3 && m>=3 && caption.is_positive() && value.is_positive());
+                    assert!(caption.right()<=controls.label_max_right+0.01);
+                    assert!(controls.primary_btn.expand(0.01).contains_rect(value));
+                    assert!(caption.right()<value.left() && value.right()<controls.gear_btn.left());
+                    for rect in [controls.primary_btn,controls.gear_btn] {
+                        assert!(out.shapes.iter().any(|item| matches!(&item.shape,Shape::Rect(shape)
+                            if shape.rect==rect && shape.fill==CONTROL_DISABLED_BG)),
+                            "disabled paint does not own its original hit rectangle");
+                    }
+                    assert!(out.shapes.iter().any(|item| {
+                        let box_=item.shape.visual_bounding_rect();
+                        !matches!(item.shape,Shape::Text(_)) && box_.is_positive() &&
+                            box_.left()>=card.left() && box_.right()<=caption.left()-0.5 &&
+                            card.contains_rect(box_)
+                    }),"stick glyph absent or crossing the localized caption at {width}/{scale}: caption={caption:?}, card={card:?}, controls={controls:?}");
+                }
+            }
+        }
     }
 }
