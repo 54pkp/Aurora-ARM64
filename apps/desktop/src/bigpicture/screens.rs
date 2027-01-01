@@ -38224,7 +38224,7 @@ struct FriendJoinReview {
 fn friend_join_review(persona: &model::Persona, current: bool) -> Option<FriendJoinReview> {
     Some(FriendJoinReview {
         app: friend_public_game(persona, current)?,
-        args: persona.join_args()?,
+        args: client::session::friend_join_args(persona)?,
         rich_connect: persona.connect.clone(),
         server: persona.server.clone(),
         lobby: persona.lobby,
@@ -38291,6 +38291,38 @@ fn w52_friend_public_presence_retires_game_and_last_seen_without_evidence() {
     state.apply(&client::Event::Link(client::Link::Offline));
     assert_eq!(live_friend_owner(&state, 100), None);
     assert_eq!(friend_public_status(&state, &friend, false), t!("Unknown"));
+}
+
+#[test]
+fn m44g_friend_page_join_review_only_selects_a_current_valid_destination() {
+    let mut friend = model::Persona {
+        steam_id: 100,
+        game_app_id: Some(7),
+        state: model::PersonaState::Online,
+        lobby: Some(12),
+        ..Default::default()
+    };
+    let prior = friend_join_review(&friend, true).unwrap();
+    assert_eq!(prior.args, "+connect_lobby 12");
+
+    friend.lobby = Some(0);
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.lobby = None;
+    friend.connect = Some("+invite 0".into());
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.connect = None;
+    assert!(friend_join_review(&friend, true).is_none());
+
+    friend.lobby = Some(13);
+    friend.connect = Some("+connect_lobby 12".into());
+    assert!(friend_join_review(&friend, true).is_none());
+    friend.connect = None;
+    assert!(friend_join_review(&friend, false).is_none());
+    let fresh = friend_join_review(&friend, true).unwrap();
+    assert_eq!(fresh.args, "+connect_lobby 13");
+    assert!(prior != fresh);
+    friend.game_app_id = None; // A destination string alone is not a game.
+    assert!(friend_join_review(&friend, true).is_none());
 }
 
 #[test]
