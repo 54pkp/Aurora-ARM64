@@ -193,13 +193,18 @@ impl Receipts {
 
     fn active_games(
         &self, online: bool, actor_active: impl IntoIterator<Item = AppId>,
+        mut current_turn: impl FnMut(AppId) -> Option<u64>,
     ) -> std::collections::BTreeSet<AppId> {
         if !online { return Default::default(); }
         // An admitted actor can already be busy before its begin event has
         // reached this observer. Count the same unique positive busy evidence
         // used to suppress check/review controls, not only our local turns.
-        self.working.keys().copied().chain(actor_active)
-            .filter(|id| *id != 0).collect()
+        // An exact exit-upload retirement can remove the State begin without
+        // a report. A cached begin alone no longer proves that game is busy.
+        let local_active = self.working.iter().filter_map(|(&id, &turn)| {
+            (current_turn(id) == Some(turn)).then_some(id)
+        });
+        local_active.chain(actor_active).filter(|id| *id != 0).collect()
     }
 
     fn retire_success_for_remote_play(&mut self, app: AppId) {
@@ -479,7 +484,9 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     let (connection, receipts) = receipts.for_display(visit.link, visit.transport.current_actor_online());
     let online = connection == CloudConnection::Online;
     let hold_reason = connection.hold_reason();
-    let active = receipts.active_games(online, s.active.iter().copied());
+    let active = receipts.active_games(online, s.active.iter().copied(), |id| {
+        state.cloud_pending_readout_stamp(id).map(|stamp| stamp.turn)
+    });
     rows.push(info(t!("Cloud connection"), connection.label()));
     if let Some(reason) = hold_reason {
         rows.push(info(t!("Cloud activity"), reason));
@@ -1534,6 +1541,44 @@ mod tests {
     }
 
     #[test]
+    fn w53_m43n_cloud_retired_exit_keeps_only_live_games_syncing() {
+        let mut state = online_state(7, 8);
+        let mut page = Receipts::default();
+        let begin = |state: &mut State, page: &mut Receipts, app_id, read| {
+            let event = Event::CloudSyncing { app_id };
+            state.apply(&event);
+            page.observe(state, &event);
+            state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 8, app_id, read });
+        };
+        let active = |state: &State, page: &Receipts, actor: &[AppId]| {
+            page.active_games(true, actor.iter().copied(), |id| {
+                state.cloud_pending_readout_stamp(id).map(|stamp| stamp.turn)
+            })
+        };
+        let retire = |state: &mut State, app_id, read| {
+            state.apply(&Event::CloudExitUploadRetired { owner: 7, epoch: 8, app_id, read });
+        };
+        begin(&mut state, &mut page, 41, 1);
+        begin(&mut state, &mut page, 73, 2);
+        // 99 is actor-only; 41 and 73 are each counted once despite overlap.
+        assert_eq!(active(&state, &page, &[41, 73, 99]), [41, 73, 99].into_iter().collect());
+        retire(&mut state, 41, 77);
+        assert_eq!(active(&state, &page, &[73, 99]), [41, 73, 99].into_iter().collect());
+        retire(&mut state, 41, 1);
+        assert_eq!(active(&state, &page, &[73, 99]), [73, 99].into_iter().collect(),
+            "the admitted exit retirement must not leave a ghost syncing game");
+        // A late retirement from the same game must not unlock its fresh attempt.
+        begin(&mut state, &mut page, 41, 3);
+        retire(&mut state, 41, 1);
+        assert_eq!(active(&state, &page, &[73]), [41, 73].into_iter().collect());
+        retire(&mut state, 41, 3);
+        retire(&mut state, 73, 2);
+        assert!(active(&state, &page, &[]).is_empty());
+        assert!(page.last.is_none() && page.last_transfer.is_none(),
+            "retirement is not a successful check or transfer");
+    }
+
+    #[test]
     fn w52_cloud_actor_busy_before_ui_begin_counts_same_union_as_locked_rows() {
         let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
         let pending = CloudPendingReadout::Ready { key, apps: [41, 73, 99].into_iter().collect() };
@@ -1544,7 +1589,7 @@ mod tests {
         };
         // 73 is genuinely busy in the current actor, before its observer begin.
         // Coincident actor/UI evidence for 41 is not counted twice.
-        let active = page.active_games(true, [41, 73, 73, 0]);
+        let active = page.active_games(true, [41, 73, 73, 0], |id| (id == 41).then_some(1));
         assert_eq!(active, [41, 73].into_iter().collect());
         let mut built = Vec::new();
         let (_, rows) = pending_readout(CloudConnection::Online, &pending, &active, |_, id| {
@@ -1553,10 +1598,10 @@ mod tests {
         });
         assert_eq!(built, vec![99]);
         assert_eq!(rows.iter().filter(|row| matches!(row, Row::Info { value, .. } if value == t!("Syncing…"))).count(), 2);
-        assert!(page.active_games(false, [41, 73]).is_empty());
-        let (_, offline) = pending_readout(CloudConnection::Offline, &pending, &page.active_games(false, [41,73]), |_, _| panic!("offline never constructs check"));
+        assert!(page.active_games(false, [41, 73], |_| panic!("offline never verifies turns")).is_empty());
+        let (_, offline) = pending_readout(CloudConnection::Offline, &pending, &page.active_games(false, [41,73], |_| None), |_, _| panic!("offline never constructs check"));
         assert!(offline.is_empty());
-        assert_eq!(Receipts::default().active_games(true, [73]).len(), 1);
+        assert_eq!(Receipts::default().active_games(true, [73], |_| None).len(), 1);
     }
 
     #[test]
@@ -2820,7 +2865,7 @@ mod tests {
                 assert_ne!(original, t!("App {id}", id = a), "the valid timestamp is visible");
                 // B's unrelated activity never masks A's existing success.
                 apply(&mut page, &mut state, begin(b));
-                assert_eq!(values(&page, page.active_games(true, []), BTreeMap::new(), None).1, original);
+                assert_eq!(values(&page, page.active_games(true, [], |id| state.cloud_pending_readout_stamp(id).map(|s| s.turn)), BTreeMap::new(), None).1, original);
                 apply(&mut page, &mut state, finish(b, 101, 0, false));
                 assert_eq!(page.last_transfer, Some(old));
 
@@ -2830,7 +2875,7 @@ mod tests {
                 assert_eq!(values(&page, BTreeSet::new(), attempts(waiting), None).1,
                     shown(t!("Waiting for confirmation")));
                 apply(&mut page, &mut state, begin(a));
-                assert_eq!(values(&page, page.active_games(true, []), attempts(waiting), None).1,
+                assert_eq!(values(&page, page.active_games(true, [], |id| state.cloud_pending_readout_stamp(id).map(|s| s.turn)), attempts(waiting), None).1,
                     shown(t!("Syncing…")));
                 apply(&mut page, &mut state, finish(a, 102, 0, true));
                 let (last, transfer) = values(&page, BTreeSet::new(), attempts(retry), None);
