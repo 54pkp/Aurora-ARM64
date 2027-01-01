@@ -7652,6 +7652,18 @@ pub(super) struct GpuEditProof {
 
 impl GpuEditProof {
     pub(super) fn writable(&self) -> bool { self.capability.is_some() && !self.pending }
+
+    // A local accepted rail step may update the configured value on the next
+    // paint. Retain the exact other readback/proof fields; a different owner,
+    // capability, pending state or external target may not borrow that hold.
+    pub(super) fn after_rail_target(&self, index: usize) -> Option<Self> {
+        if !self.writable() { return None; }
+        let (_, _, targets) = self.capability.as_ref()?;
+        let next = super::super::steam_ui::qam::performance::gpu_notch_target(targets, index)?;
+        let mut proof = self.clone();
+        proof.configured = Some(next);
+        Some(proof)
+    }
 }
 
 // These capabilities have different owners. A telemetry getter, an Odin power
@@ -12168,6 +12180,140 @@ mod tests {
         assert_eq!(frame(2, &[501, 616], 0, vec![pointer(false)]), Some(1),
             "fresh same-generation real rail release still selects the target");
     }
+
+    #[test]
+    fn w53_gpu_notch_physical_hold_cannot_cross_profiles_and_respects_sparse_bounds() {
+        use crate::bigpicture::{focus::{Dir, Place}, input, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use crate::bigpicture::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target};
+        use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.25, 1.5] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                    let mut pad = input::qam_fps_test_sender(&ctx);
+                    let right = client::LauncherPadSample { id: 19, buttons: 0x0008, ..Default::default() };
+                    let neutral = client::LauncherPadSample { buttons: 0, ..right };
+                    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 850.0));
+                    let item = qa_id("perf-gpu-mhz");
+                    let targets = [345, 515, 724, 975, 1150];
+                    let labels: Vec<_> = targets.iter().map(|mhz| telemetry_quantity(mhz, "MHz")).collect();
+                    let ticks: Vec<_> = labels.iter().map(String::as_str).collect();
+                    let title = t!("GPU clock target");
+                    let mut draw = |game: AppId, selected: u16, focused: bool, delta: i32,
+                        from_pad: bool, events: Vec<Event>| {
+                        let scope = ProfileScope::PerGame(game);
+                        let view = armada_fixture_view(PresetOwner {
+                            user: 7, active_app: Some(game), running: Some(game), revision: 1, scope,
+                        });
+                        let cap = armada_power::GpuCapability::fixture(&targets, 1, true);
+                        let index = gpu_exact_notch(&targets, selected).expect("real saved target");
+                        let caption = telemetry_quantity(selected, "MHz");
+                        let theme = ui::Theme::daylight();
+                        let mut focus = Focus::default();
+                        let mut result = None;
+                        let mut rail = None;
+                        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                            focus.current = focused.then_some(item);
+                            focus.begin(ui, None, false);
+                            let pad_dir = (from_pad && delta != 0)
+                                .then_some(if delta < 0 { Dir::Left } else { Dir::Right });
+                            qa::begin_qam_perf_edits(ui.ctx(), Id::new("w53-gpu-same-drawer"), bounds,
+                                qa::QamPerfEditInput {
+                                    eligible: true, focus: focused.then_some(item), track_pad: true, pad_dir,
+                                    touch: delta == 0, ..Default::default()
+                                });
+                            qa::qam_perf_edit_profile(ui.ctx(), scope, false, false);
+                            qa::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
+                                capability: Some((view, cap.generation.clone(), targets.to_vec())),
+                                configured: Some(selected), observed_manual: Some((true, targets[0])),
+                                pending: false, preview: None, wake: view.wake,
+                            });
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                                span: Rangef::new(60.0, 60.0 + 600.0 * scale), y: 100.0,
+                                s: scale, active: true, place: Place::Page, open_style: true,
+                            };
+                            result = profile_notch_slider(&mut rows, Step { item: Some(item), delta },
+                                ProfileNotch::GpuClock, title, &caption, targets.len(), index, Some(&ticks))
+                                .and_then(|next| gpu_notch_target(&targets, next));
+                            rail = rows.ui.ctx().data(|d| {
+                                d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key())
+                                    .and_then(|gate| gate.current).and_then(|frame| frame.gpu_rail)
+                            });
+                            let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+                        });
+                        textures.finish(&mut out);
+                        let (painted_item, bar, visible) = rail.expect("production GPU rail");
+                        assert_eq!(painted_item, item);
+                        assert!(bar.is_positive() && visible.contains_rect(bar));
+                        for (i, expected) in labels.iter().enumerate() {
+                            assert_eq!(gpu_notch_target(&targets, i), Some(targets[i]));
+                            assert!(visible.contains(pos2(bar.left() + bar.width() * i as f32
+                                / (targets.len() - 1) as f32, bar.center().y)));
+                            assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == expected.as_str() =>
+                                    !text.galley.elided && shape.clip_rect.expand(0.1)
+                                        .contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())),
+                                _ => false,
+                            }), "exact sparse target label must remain visible: {expected}");
+                        }
+                        assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == title =>
+                                !text.galley.elided && shape.clip_rect.expand(0.1)
+                                    .contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())),
+                            _ => false,
+                        }), "localized GPU title remains visible");
+                        result
+                    };
+                    assert_eq!(draw(101, 515, true, 0, false, vec![]), None);
+                    pad(&right, true);
+                    assert_eq!(draw(101, 515, true, 1, true, vec![]), Some(724));
+                    pad(&right, true);
+                    assert_eq!(draw(101, 724, true, 1, true, vec![]), None, "own edit settles first");
+                    pad(&right, true);
+                    assert_eq!(draw(101, 724, true, 1, true, vec![]), Some(975), "same rail keeps its own hold");
+
+                    // Equal-looking rail in another game, then return. All
+                    // old directional packets remain ineligible after both
+                    // views have painted, not merely the transition frame.
+                    for game in [202, 101] {
+                        for _ in 0..3 {
+                            pad(&right, true);
+                            assert_eq!(draw(game, 975, true, 1, true, vec![]), None);
+                        }
+                    }
+                    pad(&neutral, false);
+                    pad(&right, true);
+                    assert_eq!(draw(101, 975, true, 1, true, vec![]), Some(1150));
+                    pad(&right, true);
+                    assert_eq!(draw(101, 1150, true, 1, true, vec![]), None);
+                    pad(&right, true);
+                    assert_eq!(draw(101, 1150, true, 1, true, vec![]), None, "manual cap never wraps");
+                    assert_eq!(draw(101, 1150, false, 0, false, vec![]), None);
+                    assert_eq!(draw(101, 975, true, 0, false, vec![]), None);
+                    pad(&right, true);
+                    assert_eq!(draw(101, 975, true, 1, true, vec![]), None, "focus return cannot revive that hold");
+                    pad(&neutral, false);
+
+                    let key = |pressed, repeat| Event::Key {
+                        key: Key::ArrowLeft, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+                    };
+                    assert_eq!(draw(101, 975, true, -1, false, vec![key(true, false)]), Some(724));
+                    for _ in 0..3 {
+                        assert_eq!(draw(202, 724, true, -1, false, vec![key(true, true)]), None);
+                    }
+                    assert_eq!(draw(202, 724, true, 0, false, vec![key(false, false)]), None);
+                    assert_eq!(draw(202, 724, true, -1, false, vec![key(true, false)]), Some(515));
+                }
+            });
+        }
+    }
+
 
     #[test]
     fn w40_gpu_pending_native_row_allows_only_removing_the_saved_override() {
