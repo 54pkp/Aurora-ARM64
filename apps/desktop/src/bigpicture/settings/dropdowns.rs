@@ -5646,7 +5646,80 @@ fn w21_first_edge(slot: &mut Option<u64>, frame: u64) -> bool {
     slot.replace(frame) != Some(frame)
 }
 
+// Geometry witness for the ordinary Settings owner's retained-row return.
+// This is paint evidence only: it grants no pointer/confirm/direction edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum W21ResumeRow {
+    Visible,
+    WaitingForScroll,
+    Offscreen(Rect),
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+struct W21ResumeProbe {
+    row: Id,
+    stamp: (u64, u64),
+    hits: u8,
+    observed: W21ResumeRow,
+}
+
+fn w21_resume_probe_key(ctx: &egui::Context) -> Id {
+    Id::unique(("m39v-settings-resume-row", ctx.viewport_id()))
+}
+
+pub(super) fn begin_w21_resume_probe(ctx: &egui::Context, row: Option<Id>) {
+    let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    let key = w21_resume_probe_key(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<W21ResumeProbe>(key);
+        if let Some(row) = row {
+            d.insert_temp(key, W21ResumeProbe { row, stamp, hits: 0, observed: W21ResumeRow::Invalid });
+        }
+    });
+}
+
+pub(super) fn take_w21_resume_probe(ctx: &egui::Context) -> Option<W21ResumeRow> {
+    let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+    let key = w21_resume_probe_key(ctx);
+    ctx.data_mut(|d| {
+        let p = d.get_temp::<W21ResumeProbe>(key);
+        d.remove::<W21ResumeProbe>(key);
+        p.filter(|p| p.stamp == stamp && p.hits == 1).map(|p| p.observed)
+    })
+}
+
 impl W21BodyInput {
+    fn observe_resume_row(&self, focus: &Focus, ui: &Ui, id: Id, rect: Rect, clip: Rect, hit: &Hit) {
+        if !hit.focused { return; }
+        let ctx = ui.ctx();
+        let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+        let key = w21_resume_probe_key(ctx);
+        let clip = clip.intersect(self.clip).intersect(ui.clip_rect());
+        let finite = [rect.min.x, rect.min.y, rect.max.x, rect.max.y, clip.min.x, clip.min.y,
+            clip.max.x, clip.max.y].into_iter().all(f32::is_finite);
+        let observed = if !self.active || !ui.is_enabled() || !ui.is_visible() || !finite
+            || !rect.is_positive() || !clip.is_positive() || focus.current != Some(id) || focus.by_pointer {
+            W21ResumeRow::Invalid
+        } else if rect.intersect(clip).is_positive() {
+            if self.scrolling { W21ResumeRow::WaitingForScroll } else { W21ResumeRow::Visible }
+        } else if rect.left() < clip.right() && rect.right() > clip.left()
+            && focus.moved && self.direction.is_none() {
+            // Focus::item just requested a reveal for this retained logical
+            // row. Never mark it visible or change its existing clip here.
+            W21ResumeRow::Offscreen(rect)
+        } else { W21ResumeRow::Invalid };
+        ctx.data_mut(|d| {
+            if let Some(mut p) = d.get_temp::<W21ResumeProbe>(key)
+                && p.stamp == stamp && p.row == id
+            {
+                p.hits = p.hits.saturating_add(1);
+                p.observed = observed;
+                d.insert_temp(key, p);
+            }
+        });
+    }
+
     pub(super) fn visible(&self, row: Rect, control: Option<Rect>) -> bool {
         !self.native || w21_body_visible(row, control, self.clip)
     }
@@ -5661,7 +5734,10 @@ impl W21BodyInput {
         let sounds = ui.input(|i| i.pointer.primary_released() || i.key_pressed(egui::Key::Enter)
             || i.key_pressed(egui::Key::Space));
         let _mute_generic = sounds.then(|| crate::bigpicture::nav_sound::mute_generic_focus_cues(ui.ctx()));
-        focus.item(ui, id, rect, if accept_pointer { clip } else { Rect::NOTHING }, Place::Bar)
+        let hit = focus.item(ui, id, rect, if accept_pointer { clip } else { Rect::NOTHING }, Place::Bar);
+        drop(_mute_generic);
+        self.observe_resume_row(focus, ui, id, rect, clip, &hit);
+        hit
     }
 
     pub(super) fn display_reveal_target(&self, row: Rect, control: Option<Rect>) -> Option<Rect> {
