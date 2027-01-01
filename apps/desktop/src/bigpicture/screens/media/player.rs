@@ -720,6 +720,20 @@ impl PlaybackAction {
 
 /// This keeps only navigation intent while a current session has no verified
 /// picture. It never preserves a draft, gesture or a press across the gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerExit {
+    Back,
+    DecoderFailure(PlaybackNotice),
+}
+
+fn player_exit(action: Option<PlaybackAction>, failure: Option<PlaybackNotice>) -> Option<PlayerExit> {
+    if matches!(action, Some(PlaybackAction::Back)) {
+        Some(PlayerExit::Back)
+    } else {
+        failure.map(PlayerExit::DecoderFailure)
+    }
+}
+
 #[derive(Default)]
 struct RailFocusRecovery(Option<Id>);
 
@@ -1578,6 +1592,15 @@ impl Session {
         self.stop(None);
     }
 
+    fn exit_after_controls(&mut self, action: Option<PlaybackAction>, failure: Option<PlaybackNotice>) -> bool {
+        match player_exit(action, failure) {
+            Some(PlayerExit::Back) => self.close(),
+            Some(PlayerExit::DecoderFailure(notice)) => self.stop(Some(notice)),
+            None => return false,
+        }
+        true
+    }
+
     fn button_intent(&self, slot: usize) -> Option<ButtonIntent> {
         match slot {
             0 => Some(ButtonIntent::transport(
@@ -2154,6 +2177,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         s.close();
     }
     let mut authorized = false;
+    let mut decoder_failure = None;
     if s.closing.is_none() {
         let verdict = s.check_publication(ui.ctx(), Instant::now());
         if let Authorization::Revoked(reason) = verdict {
@@ -2167,9 +2191,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             } else if s.player.status() == video::Status::Failed {
                 // A frame/worker from the retired proof cannot become an
                 // error receipt for its replacement. Leave the session closed.
-                let reason = if s.reproof.is_some() { PlaybackNotice::CheckUnavailable }
-                    else { PlaybackNotice::DecodeFailed };
-                s.stop(Some(reason));
+                // A failed decoder authorizes no picture or transport. Keep
+                // the independent Back receipt until the current controls can
+                // resolve an explicit cancel, then close in this same pass.
+                decoder_failure = Some(if s.reproof.is_some() { PlaybackNotice::CheckUnavailable }
+                    else { PlaybackNotice::DecodeFailed });
             } else {
                 // The decoder poll is outside the proof snapshot. Never
                 // publish a picture without a fresh check after polling.
@@ -2188,7 +2214,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // source picture spanning the selection start; no outside picture may
     // be presented merely because that packet was a decode predecessor.
     let frame = authorized.then(|| s.authorized_frame()).flatten();
-    if let Some(preview) = &s.selection && s.closing.is_none() {
+    if let Some(preview) = &s.selection && s.closing.is_none() && decoder_failure.is_none() {
         if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
             s.stop(Some(PlaybackNotice::SourceChanged));
         } else if s.reproof.is_none() && !s.held_eof {
@@ -2415,11 +2441,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             }
         }
         // System B follows Gallery::cancel_playback, exactly like Back.
-        let mut retired_picture = false;
-        if matches!(chosen, Some(PlaybackAction::Back)) {
-            s.close();
-            retired_picture = true;
-        } else if let Some(action) = chosen {
+        let mut retired_picture = s.exit_after_controls(chosen, decoder_failure);
+        if !retired_picture && let Some(action) = chosen {
             if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
                 s.close();
                 retired_picture = true;
@@ -2502,6 +2525,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             )
         {
             f.app.toast(f.now, message, "");
+        }
+        if s.closing.is_some() {
+            leave_player(&mut s, bp, f, ui);
+            return true;
         }
         bp.media.local_player = Some(s);
         ui.ctx().request_repaint_after(SETTLE);
@@ -2649,10 +2676,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
     }
 
-    let mut retired_picture=false;
-    match action {
-        Some(PlaybackAction::Back) => s.close(),
-        Some(action) => {
+    let mut retired_picture = s.exit_after_controls(action, decoder_failure);
+    if !retired_picture {
+        if let Some(action) = action {
             // Do not commit a gesture after selection, owner, index proof
             // or decode generation changed, even in the release frame.
             if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
@@ -2700,7 +2726,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 }
             }
         }
-        None => {}
     }
 
     // The picture was submitted earlier in this pass. Back or a late
@@ -3465,6 +3490,110 @@ use crate::test_textures::FrameTextures;
         assert_eq!(current.seek_position(current.pointer_target(axis, axis.right() + 30.0).unwrap()),
             current.seek_position(current.duration));
         assert_eq!((current.seek_position(current.duration) * 1e6).round() as u64, 430_999);
+    }
+
+    // Exercise the installed hit path, not a synthetic PlaybackAction::Back.
+    // A poll failure is injected on the physical release frame: no video,
+    // decoder, application, account or persistent state is required.
+    #[test]
+    fn m42b_current_back_release_wins_late_failure_but_replaced_ticket_cannot_cancel_it() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 400.0));
+        for (selection, scale) in [(false, 1.0), (true, 1.5)] {
+            for successor in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let layout = PlayerLayout::new(screen, screen, scale, selection).unwrap();
+                let rect = layout.button_rect(layout.ordinary_buttons_top(), 5, 4, 2.0 * scale);
+                let at = rect.center();
+                let mut receipt = TimelinePointer::default();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: at, button: egui::PointerButton::Primary, pressed,
+                    modifiers: Default::default(),
+                };
+                let failure = Some(PlaybackNotice::DecodeFailed);
+                let mut paint = |ticket, events, error| {
+                    let id = Id::new(("managed-clip", ticket, 3usize));
+                    let mut exit = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        let response = ui.interact(rect, id, egui::Sense::click());
+                        let back = player_back_action(&mut receipt, ui, rect, screen, scale,
+                            ticket, selection, media_d01_visible(ui, rect, screen),
+                            false, Some(&response));
+                        exit = player_exit(back.then_some(PlaybackAction::Back), error);
+                    });
+                    textures.finish(&mut out);
+                    exit
+                };
+                assert_eq!(paint(21, vec![], None), None);
+                assert_eq!(paint(21, vec![egui::Event::PointerMoved(at), button(true)], None), None);
+                let (ticket, expected) = if successor {
+                    (22, PlayerExit::DecoderFailure(PlaybackNotice::DecodeFailed))
+                } else {
+                    (21, PlayerExit::Back)
+                };
+                assert_eq!(paint(ticket, vec![button(false)], failure), Some(expected));
+                assert_eq!(paint(ticket, vec![], None), None, "old release must not replay");
+                assert_eq!(paint(ticket, vec![button(true)], None), None);
+                assert_eq!(paint(ticket, vec![button(false)], None), Some(PlayerExit::Back));
+            }
+        }
+    }
+
+    #[test]
+    fn m42b_restarted_clip_rail_rejects_prior_pointer_and_keeps_current_cursor() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
+        let rail = Rect::from_min_size(pos2(30.0, 100.0), vec2(260.0, 46.0));
+        let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).track;
+        let target = pos2(axis.center().x, rail.center().y);
+        let old = FrameProof { ticket: 71, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
+        // Reopening the same displayed name can repeat duration, decode epoch,
+        // publication version and coordinates. The playback ticket cannot repeat.
+        let new = FrameProof { ticket: 72, ..old };
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut pointer = TimelinePointer::default();
+        let mut draft = None;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: target, button: egui::PointerButton::Primary, pressed,
+            modifiers: Default::default(),
+        };
+        let mut paint = |ticket: u64, proof: Option<FrameProof>, position: f64, events| {
+            let id = Id::new(("managed-clip", ticket, 7usize));
+            let timeline = RailRange::from_readback(position, 8.0).unwrap();
+            let presentation = proof.filter(|proof| proof.ticket == ticket);
+            let window = SeekWindow::new(ButtonIntent::Play, 8.0, Some(timeline));
+            let mut seek = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                (_, _, seek) = edit_rail(&mut draft, &mut pointer, &mut focus, ui, id,
+                    rail, axis, screen, 1.0, presentation, Some(timeline), Some(window));
+                draw_seek_rail(ui.painter(), rail, rail, 1.0, "", presentation.map(|_| timeline),
+                    draft, false, Color32::WHITE);
+                focus.end(&[id], id);
+            });
+            textures.finish(&mut out);
+            (seek, draft.map(|value| value.view.proof), out.shapes)
+        };
+        assert_eq!(paint(71, Some(old), 2.0, vec![]).0, None);
+        let (_, active, _) = paint(71, Some(old), 2.0,
+            vec![egui::Event::PointerMoved(target), button(true)]);
+        assert_eq!(active, Some(old));
+        assert_eq!(paint(72, Some(old), 2.0, vec![button(false)]).0, None);
+        let (seek, active, shapes) = paint(72, Some(new), 0.0, vec![]);
+        assert_eq!((seek, active), (None, None));
+        let new_cursor = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).handle_center;
+        assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle)
+            if circle.center == new_cursor && circle.fill != Color32::TRANSPARENT)));
+        let (seek, active, _) = paint(72, Some(new), 0.0, vec![button(true)]);
+        assert_eq!((seek, active), (None, Some(new)));
+        assert_eq!(paint(72, Some(new), 0.0, vec![button(false)]).0,
+            RailRange::from_readback(0.0, 8.0).unwrap().pointer_target(axis, target.x));
+        assert_eq!(paint(72, Some(new), 0.0, vec![]).0, None);
     }
 
     #[test]
