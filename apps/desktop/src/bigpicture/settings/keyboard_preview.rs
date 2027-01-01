@@ -547,6 +547,11 @@ mod tests {
         }
     }
 
+    struct PreviewFrame {
+        shapes: Vec<egui::epaint::ClippedShape>,
+        notices: [Option<Rect>; 4],
+    }
+
     /// Use the real Settings button, capture and modal painter. The host has
     /// an isolated synthetic viewer, no real owner, prefs writer or network.
     struct PreviewHarness<'a> {
@@ -754,7 +759,7 @@ mod tests {
 
         fn frame_on_surface(&mut self, events: Vec<egui::Event>, press: Option<Press>,
             root_confirm: Option<bool>, view: Rect, drawer: Rect,
-        ) -> Vec<egui::epaint::ClippedShape> {
+        ) -> PreviewFrame {
             self.ui_locale.assert_current();
             self.now += 0.15;
             let mut raw = egui::RawInput {
@@ -766,6 +771,7 @@ mod tests {
             let mut root_edge = root_confirm.unwrap_or(false);
             let mut actions = Vec::new();
             let mut live_osk = false;
+            let mut notices = [None; 4];
             let mut out = self.ctx.run_ui(raw, |ui| {
                 crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(
                     ui.ctx(), self.bp.settings.accessibility_cfg.ui_text_scale_pct);
@@ -788,12 +794,15 @@ mod tests {
                     draw_settings_dropdown(&mut self.bp, ui, &mut f, drawer, &input, |_| {});
                 }
                 live_osk = osk::painted_keyboard_rect(ui.ctx()).is_some();
+                // Notice regions expire at pass end. Replace the entire snapshot
+                // on each rerun so only the pass producing the shapes survives.
+                notices = crate::shell::painted_keyboard_notice_regions(ui.ctx());
             });
             self.textures.finish(&mut out);
             self.ui_locale.assert_current();
             assert!(!live_osk, "no live OSK output");
             assert!(actions.is_empty(), "the local sample may not emit an app action");
-            out.shapes
+            PreviewFrame { shapes: out.shapes, notices }
         }
 
         fn settle(&mut self) {
@@ -934,7 +943,7 @@ mod tests {
                     assert!(drawer.height() * 0.06 < header, "old card actually encroaches");
 
                     h.frame_on_surface(vec![], None, None, safe, drawer);
-                    let shapes = h.frame_on_surface(vec![], None, None, safe, drawer);
+                    let PreviewFrame { shapes, notices } = h.frame_on_surface(vec![], None, None, safe, drawer);
                     let card = shapes.iter().find_map(|s| match &s.shape {
                         egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6
                             && r.rect.width() > drawer.width() * 0.90 => Some(r.rect),
@@ -957,7 +966,8 @@ mod tests {
                     let painted = h.paint();
                     assert!(safe.contains_rect(painted.panel_rect()) && !painted.hits.is_empty());
                     assert!(painted.hits.iter().all(|hit| card.contains_rect(hit.rect)));
-                    let [keys, back_notice, sample_notice, dropdown] = painted_keyboard_notice_regions(&h.ctx);
+                    let [keys, back_notice, sample_notice, dropdown] = notices;
+                    assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
                     let (keys, back_notice, sample_notice) = (keys.unwrap(), back_notice.unwrap(), sample_notice.unwrap());
                     assert!(dropdown.is_none());
                     assert!([keys, back_notice, sample_notice].into_iter().all(|r| card.contains_rect(r)));
@@ -1007,7 +1017,8 @@ mod tests {
                     h.frame_on_surface(vec![], None, None, reshaped, drawer);
                     let before = h.bp.settings.osk_prefs.clone();
                     let scroll = h.bp.settings.keyboard_preview.visit.as_ref().unwrap().scroll;
-                    h.frame_on_surface(vec![], Some(Press::B), None, reshaped, drawer);
+                    let closed = h.frame_on_surface(vec![], Some(Press::B), None, reshaped, drawer);
+                    assert_eq!(closed.notices, [None; 4]);
                     assert!(!h.bp.settings.keyboard_preview.is_open());
                     assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
                     assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), scroll);
@@ -1031,9 +1042,10 @@ mod tests {
                         let origin = h.bp.settings.keyboard_preview.visit.as_ref().expect("reopen from scrolled Keyboard").scroll;
                         assert!(origin.0 > 0.0);
                         h.frame_on_surface(vec![], None, None, safe, drawer);
-                        h.frame_on_surface(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                        let closed = h.frame_on_surface(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
                             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
                         }], None, None, safe, drawer);
+                        assert_eq!(closed.notices, [None; 4]);
                         assert!(!h.bp.settings.keyboard_preview.is_open());
                         assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
                         assert_eq!((h.bp.scroller("rows").pos, h.bp.scroller("rows").target), origin);
@@ -1044,7 +1056,8 @@ mod tests {
             PreviewHarness::with_open(i18n::Lang::English, OskInputLanguage::EnUsQwerty, 1.0, |h| {
                 let screen = h.screen;
                 let empty = Rect::from_min_max(screen.max, screen.max);
-                h.frame_on_surface(vec![], None, None, empty, screen);
+                let closed = h.frame_on_surface(vec![], None, None, empty, screen);
+                assert_eq!(closed.notices, [None; 4]);
                 assert!(!h.bp.settings.keyboard_preview.is_open(), "empty safe body must return, not trap Back");
                 assert_eq!(h.bp.settings.last_focus, Some(osk_position_dropdown::theme_preview_focus_id()));
                 assert_eq!(painted_keyboard_notice_regions(&h.ctx), [None; 4]);
