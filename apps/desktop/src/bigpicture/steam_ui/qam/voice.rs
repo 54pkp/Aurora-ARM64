@@ -262,11 +262,23 @@ impl Gestures {
     }
 }
 
-fn action_row(
+struct ActionDetail<'a> {
+    visible: &'a str,
+    spoken: &'a str,
+}
+
+impl<'a> From<&'a str> for ActionDetail<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { visible: text, spoken: text }
+    }
+}
+
+fn action_row<'a>(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
-    action: Action, label: &str, detail: &str, actionable: bool,
+    action: Action, label: &str, detail: impl Into<ActionDetail<'a>>, actionable: bool,
     presented: bool, can_act: bool,
 ) -> Option<Action> {
+    let detail = detail.into();
     let id = action.id();
     let rect = steam_qam_field_rect(rows, 48.0);
     let clip = rows.clip.intersect(rows.ui.clip_rect());
@@ -279,10 +291,10 @@ fn action_row(
     let focusable = full || complete && rows.focus.current == Some(id) && matches!(action, Action::Leave(_));
     let hit = rows.focus.item(rows.ui, id, rect, if focusable { clip } else { Rect::NOTHING }, rows.place);
     let p = rows.ui.painter().with_clip_rect(rect.intersect(clip));
-    steam_skin_panels::paint_qam_action_row(&p, rect, icons::CHAT, label, detail, hit.focused && focusable,
+    steam_skin_panels::paint_qam_action_row(&p, rect, icons::CHAT, label, detail.visible, hit.focused && focusable,
         matches!(action, Action::Leave(_)) && actionable, rows.s, &SteamSkinPalette::steam_deck_dark());
     if hit.focused && focusable {
-        let spoken = if detail.is_empty() { label.to_owned() } else { format!("{label}, {detail}") };
+        let spoken = if detail.spoken.is_empty() { label.to_owned() } else { format!("{label}, {}", detail.spoken) };
         offer_reader_label(rows.ui.ctx(), id, true, &spoken);
     }
     let (press, previously_presented) =
@@ -427,17 +439,22 @@ fn paint_media_caption(rows: &mut DrawerRows<'_>, label: &str, max_rows: usize) 
         SteamSkinPalette::steam_deck_dark().text_secondary);
 }
 
-fn call_name(state: &State, target: CallTarget) -> Option<String> {
-    match target {
-        CallTarget::Friend(peer) if state.friends.get(&peer) == Some(&Relationship::Friend) =>
-            Some(state.persona(peer).display_name()),
-        CallTarget::Room { group, room } =>
-            crate::bigpicture::screens::qam_party_name(state, group, room),
-        _ => None,
-    }
+fn friend_identity(state: &State, peer: u64) -> Option<(String, String)> {
+    if state.friends.get(&peer) != Some(&Relationship::Friend) { return None; }
+    let name = state.persona(peer).display_name();
+    // Public individual Steam accounts have distinct account IDs. If a scoped
+    // peer isn't in that form, keep the full identity rather than aliasing it
+    // to the low 32 bits of another account. These are display-only witnesses.
+    let account = model::account_id(peer);
+    let code = if model::account_to_steam_id(account) == peer {
+        format!("#{account}")
+    } else {
+        format!("#{peer:016X}")
+    };
+    Some((name, code))
 }
 
-fn party_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, sound_off: bool) {
+fn identity_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, sound_off: bool) -> Rect {
     let palette = SteamSkinPalette::steam_deck_dark();
     let painter = rows.ui.painter();
     let width = rows.span.span().max(1.0);
@@ -469,12 +486,13 @@ fn party_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, soun
     };
     let rect = rows.next_rect((height / rows.s + 6.0).max(26.0));
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
-    if !clip.is_positive() || !rows.ui.is_rect_visible(clip) { return; }
+    if !clip.is_positive() || !rows.ui.is_rect_visible(clip) { return rect; }
     let p = rows.ui.painter().with_clip_rect(clip);
     let at = rect.left_top() + egui::vec2(0.0, 3.0 * rows.s);
     p.galley(at - name.rect.min.to_vec2(), name, name_color);
     // Private display names are never registered as QA labels or as action IDs.
     p.galley(at + egui::vec2(status_x, status_y) - status.rect.min.to_vec2(), status, activity_color);
+    rect
 }
 
 fn paint_playback_caption(rows: &mut DrawerRows<'_>, fallback: &str,
@@ -507,7 +525,14 @@ fn paint_call(
             live_room(scope.session, group, room),
         CallTarget::Friend(_) => true,
     };
-    let owner = call_action_owner(owner, current.phase, live_target).with(leave_pending);
+    let friend = match scope.target {
+        CallTarget::Friend(peer) if live_target => friend_identity(state, peer),
+        _ => None,
+    };
+    // Visibility of the exact friend witness is part of the presentation
+    // identity. Losing it doesn't disable the current call's safety actions.
+    let owner = call_action_owner(owner, current.phase, live_target)
+        .with((leave_pending, friend.is_some()));
     let party_call = matches!(scope.target, CallTarget::Room { .. });
     let media = (!leave_pending).then(||
         crate::bigpicture::screens::current_call_media(state, scope, |_, _, _| live_target)
@@ -518,7 +543,12 @@ fn paint_call(
         presented_phase(current.phase, media.is_some(),
             state.voice_settings.readback.session == Some(scope.session))
     });
-    if live_target && let Some(name) = call_name(state, scope.target) {
+    if let Some((name, code)) = friend {
+        identity_readout_row(rows, &name, &code, false);
+    } else if live_target
+        && let CallTarget::Room { group, room } = scope.target
+        && let Some(name) = crate::bigpicture::screens::qam_party_name(state, group, room)
+    {
         qa_caption(rows, &name);
     }
     let mic = MicrophoneReadout::read(state, scope, media.as_ref().map(|m| m.local_talking()))?;
@@ -547,7 +577,7 @@ fn paint_call(
         if let Some(media) = media.as_ref() {
             paint_playback_caption(rows, &media.playback_label(), playback.as_ref());
             for person in media.party_roster(state, scope) {
-                party_readout_row(rows, &person.name, person.activity, person.sound_off);
+                identity_readout_row(rows, &person.name, person.activity, person.sound_off);
             }
         }
         open
@@ -580,9 +610,16 @@ pub(super) fn paint(
         View::Incoming(tickets) => {
             let mut selected = None;
             for &ticket in tickets {
-                let name = state.persona(ticket.peer).display_name();
+                let Some((name, code)) = friend_identity(state, ticket.peer) else { continue; };
+                // Keep the identity out of the button's narrow value column:
+                // a long name must not elide either the friend code or action.
+                let identity = identity_readout_row(rows, &name, &code, false);
+                let identity_visible =
+                    rail::complete_activity_row(identity, rows.clip.intersect(rows.ui.clip_rect())).is_some();
+                let spoken = format!("{name}, {code}");
                 let picked = action_row(rows, gestures, owner, Action::Review(ticket),
-                    t!("Incoming voice call"), &name, true, presented, can_act);
+                    t!("Incoming voice call"), ActionDetail { visible: "", spoken: &spoken },
+                    identity_visible, presented, can_act);
                 if selected.is_none() { selected = picked; }
             }
             selected
@@ -731,6 +768,149 @@ mod tests {
             }
         }
         println!("M33V_QAM_OUTPUT_OK");
+    }
+
+    #[test]
+    fn m43p_qam_friend_voice_distinguishes_peers_and_retires_old_painted_actions() {
+        const CHILD: &str = "AURORA_M43P_QAM_FRIEND_VOICE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::m43p_qam_friend_voice_distinguishes_peers_and_retires_old_painted_actions");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("M43P_QAM_FRIEND_OK"), "{out:?}");
+            return;
+        }
+        i18n::set_language(i18n::Lang::English);
+        let (mut state, session) = session();
+        state.voice_settings.readback.session = Some(session);
+        let account_a = 1_234_567_891;
+        let account_b = 1_234_567_892;
+        let a = model::account_to_steam_id(account_a);
+        let b = model::account_to_steam_id(account_b);
+        // Deliberately identical, extremely long nicknames, including a prefix
+        // every fixed-width abbreviation would share.
+        for peer in [a, b] {
+            state.friends.insert(peer, Relationship::Friend);
+            state.personas.insert(peer, model::Persona {
+                steam_id: peer, nickname: Some("Same long nickname ".repeat(32)),
+                ..Default::default()
+            });
+        }
+        let ticket = |peer, generation| VoiceInviteTicket { session, peer, voice_chat: 40 + generation, generation };
+        let call_state = |state: &mut State, peer, generation, phase| {
+            let scope = with_call(state, session, generation, phase);
+            let scope = VoiceCallScope { target: CallTarget::Friend(peer), ..scope };
+            state.voice.call.as_mut().unwrap().target = scope.target;
+            state.voice_call_scope = Some(scope);
+            scope
+        };
+        let retire_call = |state: &mut State| {
+            state.voice.call = None;
+            state.voice_call_scope = None;
+        };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut gestures = Gestures::default();
+        let theme = super::super::Theme::default();
+        let bounds = Rect::from_min_size(pos2(0., 0.), vec2(335., 680.));
+        let visible_clip = std::cell::Cell::new(bounds);
+        let mut frame = |state: &State, view: &View, select: Option<Action>, events| {
+            let mut result = None;
+            let mut rect = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(bounds), focused: true, events, ..Default::default()
+            }, |ui| {
+                if let Some(action) = select { focus.current = Some(action.id()); }
+                focus.begin(ui, None, select.is_some());
+                let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme,
+                    clip: visible_clip.get(), span: egui::Rangef::new(24., 310.), y: 20., s: 1.5,
+                    active: true, place: crate::bigpicture::focus::Place::Page, open_style: true };
+                result = paint(&mut rows, &mut gestures, Id::new("m43p-friend-voice"), view,
+                    state, |_, _, _| false, 1., true, true, true);
+                rect = match view {
+                    View::Call(scope) => gestures.shown.iter().find(|row|
+                        row.id == Action::Leave(*scope).id()).map(|row| row.rect),
+                    View::Incoming(_) => None,
+                };
+            });
+            textures.finish(&mut out);
+            let mut painted = Vec::new();
+            fn collect(shape: &egui::Shape, items: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::Shape::Text(shape) => items.push((
+                        shape.galley.rows.iter().flat_map(|row| row.row.glyphs.iter().map(|g| g.chr))
+                            .collect(),
+                        shape.pos.y,
+                    )),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes { collect(shape, items); }
+                    }
+                    _ => {}
+                }
+            }
+            for shape in &out.shapes { collect(&shape.shape, &mut painted); }
+            (result, rect, painted)
+        };
+        let has = |text: &[(String, f32)], label: &str| text.iter().any(|(line, _)| line == label);
+        let code_a = format!("#{account_a}");
+        let code_b = format!("#{account_b}");
+        let a_ticket = ticket(a, 2);
+        let b_ticket = ticket(b, 3);
+        state.voice.incoming_tickets = vec![b_ticket, a_ticket];
+        let inbox = View::current(&state).unwrap();
+        let (_, _, incoming) = frame(&state, &inbox, None, vec![]);
+        for code in [&code_a, &code_b] { assert!(has(&incoming, code), "{incoming:?}"); }
+        assert_eq!(incoming.iter().filter(|(line, _)| line == t!("Incoming voice call")).count(), 2);
+        assert_eq!(frame(&state, &inbox, Some(Action::Review(b_ticket)), vec![]).0,
+            Some(Action::Review(b_ticket)));
+        let clipped_at = incoming.iter().find(|(ink, _)| ink == &code_b).unwrap().1 + 1.0;
+        visible_clip.set(Rect::from_min_max(pos2(0., clipped_at), bounds.max));
+        assert_eq!(frame(&state, &inbox, Some(Action::Review(b_ticket)), vec![]).0,
+            None, "a clipped identity cannot activate the visually exposed Review");
+        visible_clip.set(bounds);
+        assert_eq!(frame(&state, &inbox, Some(Action::Review(b_ticket)), vec![]).0,
+            None, "freshly revealed identity must establish a new press witness");
+        state.voice.incoming_tickets.clear();
+
+        let old = call_state(&mut state, a, 5, CallPhase::Connecting);
+        let old_view = View::Call(old);
+        let (_, rect, connecting) = frame(&state, &old_view, None, vec![]);
+        assert!(has(&connecting, &code_a) && !has(&connecting, &code_b), "{connecting:?}");
+        assert!(has(&connecting, t!("Microphone mute")) && has(&connecting, t!("Leave voice chat")));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Ringing;
+        let (_, _, ringing) = frame(&state, &old_view, None, vec![]);
+        assert!(has(&ringing, &code_a) && !has(&ringing, &code_b));
+        let point = rect.expect("complete Leave row").center();
+        let click = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        frame(&state, &old_view, None, vec![Event::PointerMoved(point), click(true)]);
+
+        let new = call_state(&mut state, b, 6, CallPhase::InCall);
+        let new_view = View::Call(new);
+        let (release, next_rect, connected) = frame(&state, &new_view, None, vec![click(false)]);
+        assert_eq!(next_rect.map(|r| r.center()), Some(point), "same physical hit target");
+        assert_eq!(release, None, "old pointer release cannot request new Leave");
+        assert!(has(&connected, &code_b) && !has(&connected, &code_a), "{connected:?}");
+        assert!(has(&connected, &t!("In voice chat").to_uppercase()) || has(&connected, t!("In voice chat")));
+        assert!(has(&connected, t!("Microphone mute")) && has(&connected, t!("Leave voice chat")));
+        assert!(Action::Mute(old).resolve(&state).is_none());
+        assert!(Action::Leave(old).resolve(&state).is_none());
+        assert_eq!(frame(&state, &new_view, Some(Action::Mute(new)), vec![]).0, Some(Action::Mute(new)));
+        assert_eq!(frame(&state, &new_view, None, vec![Event::PointerMoved(point), click(true)]).0, None);
+        assert_eq!(frame(&state, &new_view, None, vec![click(false)]).0, Some(Action::Leave(new)));
+
+        let (_, _, stale) = frame(&state, &old_view, None, vec![]);
+        assert!(stale.is_empty(), "stale frame must not draw either identity");
+        retire_call(&mut state);
+        assert!(View::current(&state).is_none());
+        let (_, _, ended) = frame(&state, &new_view, None, vec![]);
+        assert!(ended.is_empty(), "ended call must not leave a stale identity or action");
+        assert!(Action::Mute(new).resolve(&state).is_none());
+        assert!(Action::Leave(new).resolve(&state).is_none());
+        println!("M43P_QAM_FRIEND_OK");
     }
 
     #[test]
