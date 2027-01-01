@@ -148,7 +148,7 @@ enum EditorStep { Wait, Retire, Read }
 struct Active {
     scope: Scope, pane: Pane, serial: u64, revision: u64, rendered_revision: u64,
     viewport: egui::ViewportId, ctx: egui::Context, frame: u64, pass: u64,
-    opener: Id, old_scroll: (f32,f32), values: Option<Values>, pending: Option<Pending>, notice: Notice,
+    opener: Id, old_scroll: (f32,f32), snapshot: Option<client::DiscoveryPreferencesReadback>, pending: Option<Pending>, notice: Notice,
     account_values: Option<client::StoreAccountPreferences>,
     account_pending: Option<AccountPending>,
     account_refresh: client::state::StorePreferencesRefresh,
@@ -218,7 +218,7 @@ fn reconcile(kind: u8, change: Option<(u8, bool)>, read: client::DiscoveryPrefer
     })
 }
 struct QueueDispatch {
-    owner: model::SteamId, launch_epoch: u64, kind: u8, change: Option<(u8,bool)>,
+    owner: model::SteamId, launch_epoch: u64, kind: u8, change: Option<client::DiscoveryPreferenceEdit>,
     request: std::sync::Weak<()>,
     reply: oneshot::Sender<Result<client::DiscoveryPreferencesReadback,String>>,
 }
@@ -236,17 +236,19 @@ fn request_queue(view:&mut Active,expected:Option<(u64,u64)>,change:Option<(u8,b
     if view.pending.is_some() || expected.is_some_and(|stamp| stamp!=(view.serial,view.revision)) {
         return false;
     }
-    if let Some((index,wanted))=change {
-        // Only a current known wire flag, explicitly toggled by the human.
-        if view.values.as_ref().and_then(|v|v.get(index as usize)).copied().flatten()!=Some(!wanted) {
-            return false;
-        }
-    }
+    let edit = if let Some((index, wanted)) = change {
+        let Some(shown) = view.snapshot else { return false; };
+        // A painted toggle is never an unconditional "set". Keep its queue,
+        // region and observed old value together all the way to preflight.
+        if shown.values.get(usize::from(index)).copied().flatten() != Some(!wanted) { return false; }
+        let Some(bound) = shown.bind_edit(kind, index, wanted) else { return false; };
+        Some(bound)
+    } else { None };
     let lease=Arc::new(());
     let (tx,reply)=oneshot::channel();
     let deadline=Instant::now()+MAX_REQUEST;
     send(QueueDispatch {
-        owner,launch_epoch:view.scope.epoch,kind,change,request:Arc::downgrade(&lease),reply:tx,
+        owner,launch_epoch:view.scope.epoch,kind,change:edit,request:Arc::downgrade(&lease),reply:tx,
     });
     view.pending=Some(Pending{_lease:lease,reply,scope:view.scope,pane:view.pane,serial:view.serial,change,deadline});
     view.notice=Notice::Checking;
@@ -360,7 +362,7 @@ fn poll_with_clock(view:&mut Active,mut clock:impl FnMut()->Instant){
         || pending.pane != view.pane || pending.serial != view.serial
         || view.pane.queue().is_none()
     {
-        view.pending=None;view.values=None;view.notice=Notice::Failed;
+        view.pending=None;view.snapshot=None;view.notice=Notice::Failed;
         view.revision=view.revision.saturating_add(1);
         view.ctx.request_repaint();
         return;
@@ -391,15 +393,15 @@ fn poll_with_clock(view:&mut Active,mut clock:impl FnMut()->Instant){
     view.revision=view.revision.saturating_add(1);
     let settled=outcome.ok().and_then(|read|
         view.pane.queue().and_then(|kind| reconcile(kind,change,read))
-            .map(|notice| (notice,read.values)));
+            .map(|notice| (notice,read)));
     match settled {
-        Some((notice,values)) => {
+        Some((notice,read)) => {
             // Match, conflict and unverified target all get their *current*
             // independent snapshot. A missing/ambiguous field remains None.
             view.notice=notice;
-            view.values=Some(values);
+            view.snapshot=Some(read);
         }
-        None=>{view.notice=Notice::Failed;view.values=None;}
+        None=>{view.notice=Notice::Failed;view.snapshot=None;}
     }
     view.ctx.request_repaint();
 }
@@ -450,7 +452,7 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     scroll.pos=0.0;scroll.target=0.0;
     let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
-        values:None,pending:None,notice:Notice::Idle,
+        snapshot:None,pending:None,notice:Notice::Idle,
         account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),
         account_refresh:client::state::StorePreferencesRefresh::with_revision(f.app.state.store_preferences_revision),refresh_focus:RefreshFocus::default()};
     // Explicit Manage opens its exact kind. The two sources do not proxy
@@ -511,7 +513,7 @@ pub(super) fn consume_back(bp:&mut BigPicture)->bool{
         // only the old child; immediately drop every capability/value, but
         // defer anchor recovery until panel_rows sees the real current login.
         // Never restore another account's focus or forward this B to the root.
-        view.pending=None;view.account_pending=None;view.values=None;view.account_values=None;
+        view.pending=None;view.account_pending=None;view.snapshot=None;view.account_values=None;
         view.account_editor=AccountEditor::Idle;view.editor_lease=Arc::new(());
         view.notice=Notice::Idle;view.revision=view.revision.saturating_add(1);
         bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
@@ -556,7 +558,7 @@ fn queue_rows(view:&Active)->Vec<Row>{
     let serial=view.serial;let revision=view.revision;
     let status=if view.scope.remote().is_none(){t!("This page needs a connection to Steam.")}
         else {match view.notice{
-            Notice::Idle=>if view.values.is_some_and(|v|v.iter().any(Option::is_some)){t!("Ready")}else{t!("Unknown")},
+            Notice::Idle=>if view.snapshot.is_some_and(|r|r.values.iter().any(Option::is_some)){t!("Ready")}else{t!("Unknown")},
             Notice::Checking=>t!("Checking"),
             Notice::Failed | Notice::Unverified => t!("Steam has not confirmed this queue preference."),
             Notice::Mismatch=>t!("Steam returned a different queue preference."),
@@ -565,7 +567,7 @@ fn queue_rows(view:&Active)->Vec<Row>{
     let mut rows=vec![info(view.pane.title(),status)];
     for index in 0..6u8 {
         let title=field_label(index as usize);
-        let known=view.scope.remote().and_then(|_|view.values.and_then(|v|v[index as usize]));
+        let known=view.scope.remote().and_then(|_|view.snapshot.and_then(|r|r.values[index as usize]));
         if let Some(on)=known {
             let enabled=view.pending.is_none() && view.scope.remote().is_some();
             rows.push(toggle_enabled(child_key(serial,revision,&format!("flag-{index}")),&title,
@@ -913,7 +915,7 @@ fn rebind_queue_controls(active:&mut Active,bp:&mut BigPicture) {
     let retry = refresh_target(active, RefreshAnchor::QueueRetry, pending, refresh);
     let target=parked_refresh_target(active, bp, &[retry], false)
         .or_else(|| queue_revision_focus(
-            serial,active.rendered_revision,active.revision,bp.focus.current,active.values,refresh,
+            serial,active.rendered_revision,active.revision,bp.focus.current,active.snapshot.map(|r|r.values),refresh,
         ));
     if active.rendered_revision != active.revision {
         // Old controls are retired, even when the new value has the
@@ -1098,7 +1100,7 @@ mod tests {
             let value=client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()};
             let mut v=Active{scope,pane:Pane::Platform,serial:7,revision:4,rendered_revision:4,viewport:ctx.viewport_id(),ctx:ctx.clone(),
                 frame:0,pass:0,opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
-                values:None,pending:None,notice:Notice::Checking,account_values:None,
+                snapshot:None,pending:None,notice:Notice::Checking,account_values:None,
                 account_pending:Some(AccountPending{_lease:lease,reply:rx,deadline:now+MAX_REQUEST}),
                 account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
             assert!(tx.send(Ok(value)).is_ok());
@@ -1144,7 +1146,7 @@ mod tests {
         let mut view=Active{scope:live,pane:Pane::Platform,serial:7,revision:4,rendered_revision:4,
             viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
             opener:row_id(&live.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
-            values:None,pending:None,notice:Notice::Checking,
+            snapshot:None,pending:None,notice:Notice::Checking,
             account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
             account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
             account_editor:AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST },editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
@@ -1188,7 +1190,7 @@ mod tests {
             NAV.with(|slot|*slot.borrow_mut()=Some(Active{
                 scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
-                old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
+                old_scroll:(32.0,49.0),snapshot:None,pending:pending.take(),notice:Notice::Checking,
                 account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default(),
             }));
             let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
@@ -1230,12 +1232,12 @@ mod tests {
             let mut view=Active{scope,pane:Pane::Discovery,serial:7,revision:4,rendered_revision:4,
                 viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
-                values:Some([Some(false);6]),notice:Notice::Checking,
+                snapshot:Some(passive_snapshot(0,client::DiscoveryQueueRegion::LEGACY_DEFAULT,[Some(false);6])),notice:Notice::Checking,
                 pending:Some(Pending{_lease:lease,reply:receiver,scope,pane:Pane::Discovery,serial:7,
                     change:Some((4,true)),deadline:now+MAX_REQUEST}),
                 account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
             if send_reply { assert!(reply.send(Ok(client::DiscoveryPreferencesReadback {
-                kind:0,change:Some((4,true)),values,
+                kind:0,region:client::DiscoveryQueueRegion::LEGACY_DEFAULT,change:Some((4,true)),values,
                 verification:client::DiscoveryPreferencesVerification::Matched,
             })).is_ok()); }
             else {
@@ -1248,7 +1250,7 @@ mod tests {
                 poll_with_clock(&mut view,||times.next().unwrap());
             }else{poll_at(&mut view,read_at);}
             assert_eq!(view.notice,want);
-            assert_eq!(view.values,(want==Notice::Saved).then_some(values));
+            assert_eq!(view.snapshot.map(|r|r.values),(want==Notice::Saved).then_some(values));
             assert!(view.pending.is_none() && weak.upgrade().is_none());
             assert_eq!(view.revision,5);
             poll_at(&mut view,now+MAX_REQUEST+MAX_REQUEST);
@@ -1364,7 +1366,7 @@ mod tests {
             NAV.with(|slot|*slot.borrow_mut()=Some(Active{
                 scope,pane:Pane::Platform,serial:24,revision:0,rendered_revision:0,
                 viewport:c.viewport_id(),ctx:c.clone(),frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),
-                opener,old_scroll:(42.0,47.0),values:None,pending:None,notice:Notice::Checking,
+                opener,old_scroll:(42.0,47.0),snapshot:None,pending:None,notice:Notice::Checking,
                 account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
                 account_pending:pending.take(),account_editor:AccountEditor::Idle,
                 editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default(),
@@ -1396,7 +1398,7 @@ mod tests {
         let known=client::StoreAccountPreferences{platform_windows:Some(true),platform_linux:Some(false),..Default::default()};
         let mut view=Active{scope,pane:Pane::Platform,serial:12,revision:3,rendered_revision:3,
             viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
-            opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(32.0,49.0),values:None,
+            opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(32.0,49.0),snapshot:None,
             pending:None,notice:Notice::Checking,account_values:Some(known),
             account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
             account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
@@ -1418,7 +1420,7 @@ mod tests {
             scope, pane: Pane::Exclusions, serial, revision: 0, rendered_revision: 0,
             viewport: ctx.viewport_id(), ctx, frame: 0, pass: 0,
             opener: row_id(&scope.root_key(Pane::Exclusions)), old_scroll: (0.0, 0.0),
-            values: None, pending: None, notice: Notice::Idle, account_values: None,
+            snapshot:None, pending: None, notice: Notice::Idle, account_values: None,
             account_pending: None, account_editor: AccountEditor::Idle,
             editor_lease: Arc::new(()), account_refresh: Default::default(), refresh_focus: RefreshFocus::default(),
         }
@@ -1765,13 +1767,17 @@ mod tests {
                 (Some((4,true)),result,V::Unverified,None),
                 (None,result,V::Matched,None),
             ] {
-                let read=client::DiscoveryPreferencesReadback{kind,change,values,verification};
+                let read=client::DiscoveryPreferencesReadback{kind,region:client::DiscoveryQueueRegion::LEGACY_DEFAULT,change,values,verification};
                 assert_eq!(reconcile(kind,change,read),expected);
                 assert_eq!(reconcile(3-kind,change,read),None);
                 if change.is_some(){assert_eq!(reconcile(kind,None,read),None);}
             }
         }
     }
+    fn passive_snapshot(kind:u8,region:client::DiscoveryQueueRegion,values:Values) -> client::DiscoveryPreferencesReadback {
+        client::DiscoveryPreferencesReadback{kind,region,change:None,values,verification:client::DiscoveryPreferencesVerification::Read}
+    }
+
     fn queue_fixture(scope:Scope, pane:Pane, serial:u64) -> Active {
         let mut view=exclusion_fixture(scope,serial);
         view.pane=pane;
@@ -1799,21 +1805,21 @@ mod tests {
                 (None,V::Unverified,Notice::Unverified),
             ] {
                 let mut view=queue_fixture(scope,pane,7);
-                view.values=Some([Some(false);6]);
+                view.snapshot=Some(passive_snapshot(kind,client::DiscoveryQueueRegion::explicit("JP").unwrap(),[Some(false);6]));
                 let stamp=(view.serial,view.revision);
                 let original=row_id(&child_key(stamp.0,stamp.1,"flag-4"));
                 let dispatch=capture_queue(&mut view,Some(stamp),Some((4,true)));
-                assert_eq!((dispatch.owner,dispatch.launch_epoch,dispatch.kind,dispatch.change),
+                assert_eq!((dispatch.owner,dispatch.launch_epoch,dispatch.kind,dispatch.change.map(|e|e.intent())),
                     (7,scope.epoch,kind,Some((4,true))));
                 assert!(dispatch.request.upgrade().is_some());
                 assert!(queue_rows(&view).iter().all(|row|!matches!(row,Row::Button{..}|Row::Toggle{enabled:true,..})));
                 assert!(!request_queue(&mut view,None,Some((4,true)),|_|panic!("duplicate write")));
                 let values=[None,None,None,Some(true),actual,None];
                 let weak=dispatch.request;
-                dispatch.reply.send(Ok(Readback{kind,change:Some((4,true)),values,verification})).unwrap();
+                dispatch.reply.send(Ok(Readback{kind,region:client::DiscoveryQueueRegion::explicit("JP").unwrap(),change:Some((4,true)),values,verification})).unwrap();
                 poll(&mut view);
                 assert!(weak.upgrade().is_none() && view.pending.is_none());
-                assert_eq!((view.notice,view.values),(notice,Some(values)));
+                assert_eq!((view.notice,view.snapshot.map(|r|r.values)),(notice,Some(values)));
                 let retry=row_id(&child_key(view.serial,view.revision,"retry"));
                 // The same production row builder reads all independent
                 // values; the known other field changes even on conflict.
@@ -1911,10 +1917,10 @@ mod tests {
                 let fresh=(view.serial,view.revision);
                 let read=capture_queue(&mut view,Some(fresh),None);
                 assert_eq!(read.change,None);
-                assert!(read.reply.send(Ok(Readback{kind,change:None,values,verification:V::Read})).is_ok());
+                assert!(read.reply.send(Ok(Readback{kind,region:client::DiscoveryQueueRegion::explicit("JP").unwrap(),change:None,values,verification:V::Read})).is_ok());
                 poll(&mut view);
                 assert_eq!(view.notice,Notice::Idle);
-                assert_eq!(view.values,Some(values));
+                assert_eq!(view.snapshot.map(|r|r.values),Some(values));
                 let fresh=(view.serial,view.revision);
                 if actual.is_none() {
                     assert!(!request_queue(&mut view,Some(fresh),Some((4,true)),|_|panic!("unknown write")));
@@ -1926,7 +1932,7 @@ mod tests {
                     assert!(take_retired_panel(&mut panel,None).is_some());
                     assert!(lease.upgrade().is_none() && fresh_write.reply.is_closed());
                     let mut reopened=queue_fixture(scope,pane,8);
-                    assert!(reopened.values.is_none());
+                    assert!(reopened.snapshot.is_none());
                     let read=capture_queue(&mut reopened,None,None);
                     assert_eq!(read.change,None);
                     assert!(!request_queue(&mut reopened,Some(fresh),Some((4,true)),|_|panic!("old visit write")));
@@ -1937,9 +1943,9 @@ mod tests {
             // or stale scope/serial/category cannot refresh even another flag.
             for stale in 0..8 {
                 let mut view=queue_fixture(scope,pane,7);
-                view.values=Some([Some(false);6]);
+                view.snapshot=Some(passive_snapshot(kind,client::DiscoveryQueueRegion::explicit("JP").unwrap(),[Some(false);6]));
                 let dispatch=capture_queue(&mut view,None,Some((4,true)));
-                let mut read=Readback{kind,change:Some((4,true)),values:[Some(true);6],verification:V::Matched};
+                let mut read=Readback{kind,region:client::DiscoveryQueueRegion::explicit("JP").unwrap(),change:Some((4,true)),values:[Some(true);6],verification:V::Matched};
                 let outcome=match stale {
                     0=>Err("synthetic ACK or region error".into()),
                     1=>{read.kind=3-kind;Ok(read)},
@@ -1953,8 +1959,96 @@ mod tests {
                 dispatch.reply.send(outcome).unwrap();
                 poll(&mut view);
                 assert!(dispatch.request.upgrade().is_none());
-                assert_eq!((view.notice,view.values),(Notice::Failed,None));
+                assert_eq!((view.notice,view.snapshot),(Notice::Failed,None));
                 assert!(queue_rows(&view).iter().all(|row|!matches!(row,Row::Toggle{..})));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_discovery_preflight_drift_requires_new_input_in_current_visit() {
+        let us = client::DiscoveryQueueRegion::explicit("us").unwrap();
+        let jp = client::DiscoveryQueueRegion::explicit("JP").unwrap();
+        for pane in [Pane::Discovery, Pane::NewOnSteam] {
+            let kind = pane.queue().unwrap();
+            let scope = exclusion_scope();
+            let mut view = queue_fixture(scope, pane, 7);
+            let shown = passive_snapshot(kind, us, [Some(false); 6]);
+            let first = capture_queue(&mut view,None,None);
+            first.reply.send(Ok(shown)).unwrap();
+            poll(&mut view);
+            let old = (view.serial,view.revision);
+            let action = capture_queue(&mut view,Some(old),Some((4,true)));
+            assert_eq!(action.change,shown.bind_edit(kind,4,true));
+            action.reply.send(Err("synthetic preflight drift".into())).unwrap();
+            poll(&mut view);
+            assert_eq!((view.notice,view.snapshot),(Notice::Failed,None));
+            assert!(view.pending.is_none());
+            let after = (view.serial,view.revision);
+            assert!(!request_queue(&mut view,Some(old),Some((4,true)),|_|panic!("old input retried")));
+            assert!(!request_queue(&mut view,Some(after),Some((4,true)),|_|panic!("no current snapshot")));
+            // A new explicit refresh alone still cannot apply the old edit.
+            let retry = capture_queue(&mut view,Some(after),None);
+            assert!(retry.change.is_none());
+            let refreshed = passive_snapshot(kind,jp,[Some(false);6]);
+            retry.reply.send(Ok(refreshed)).unwrap();
+            poll(&mut view);
+            assert_eq!((view.notice,view.snapshot),(Notice::Idle,Some(refreshed)));
+            assert!(!request_queue(&mut view,Some(old),Some((4,true)),|_|panic!("retired row")));
+            let now = (view.serial,view.revision);
+            let new_action = capture_queue(&mut view,Some(now),Some((4,true)));
+            assert_eq!(new_action.change,refreshed.bind_edit(kind,4,true));
+            assert_ne!(new_action.change,action.change);
+            // Closing, switching category, or revisiting the original creates
+            // a distinct lease. No old terminal can populate the new panel.
+            drop(view);
+            assert!(new_action.request.upgrade().is_none() && new_action.reply.is_closed());
+            let other = if pane == Pane::Discovery { Pane::NewOnSteam } else { Pane::Discovery };
+            for dest in [other,pane] {
+                let mut next = queue_fixture(scope,dest,8);
+                assert!(next.snapshot.is_none());
+                assert!(!request_queue(&mut next,Some(now),Some((4,true)),|_|panic!("old visit reused")));
+                let read = capture_queue(&mut next,None,None);
+                assert!(read.change.is_none());
+                assert_eq!(read.kind,dest.queue().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_drift_panel_paints_unknown_until_explicit_refresh() {
+        use crate::bigpicture::steam_ui::primitives::sp_row_info;
+        for pane in [Pane::Discovery, Pane::NewOnSteam] {
+            let kind=pane.queue().unwrap();
+            let mut view=queue_fixture(exclusion_scope(),pane,12);
+            view.snapshot=Some(passive_snapshot(kind,client::DiscoveryQueueRegion::explicit("US").unwrap(),[Some(false);6]));
+            let stale=capture_queue(&mut view,None,Some((4,true)));
+            stale.reply.send(Err("preflight changed to JP".into())).unwrap();
+            poll(&mut view);
+            for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::French] {
+                crate::builtin::with_language(lang,|| {
+                    let rows=queue_rows(&view);
+                    assert_eq!(rows.len(),8);
+                    assert!(matches!(&rows[0],Row::Info{value,..} if value==t!("Steam has not confirmed this queue preference.")));
+                    assert!(rows[1..7].iter().all(|r|matches!(r,Row::Info{value,..} if value==t!("Unknown"))));
+                    assert!(matches!(&rows[7],Row::Button{label,..} if label==t!("Retry")));
+                    for scale in [1.0,1.5] {
+                        let ctx=egui::Context::default();
+                        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(900.0,620.0));
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
+                            for (i,row) in rows.iter().enumerate() {
+                                if let Row::Info{label,value}=row {
+                                    let rect=Rect::from_min_size(pos2(16.0,12.0+i as f32*50.0*scale),vec2(850.0,46.0*scale));
+                                    sp_row_info(ui.painter(),rect,label,value,scale);
+                                }
+                            }
+                        });
+                        crate::test_textures::finish_frame(&ctx,&mut out);
+                        let unknown=t!("Unknown");
+                        let count=out.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text==unknown)).count();
+                        assert_eq!(count,6,"six unknown labels must reach the painter, not old checkboxes");
+                    }
+                });
             }
         }
     }
