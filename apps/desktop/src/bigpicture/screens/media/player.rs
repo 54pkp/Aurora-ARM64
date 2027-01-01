@@ -2157,7 +2157,7 @@ fn leave_player(s: &mut Session, bp: &mut BigPicture, f: &mut Frame, ui: &Ui) {
         } else {
             // B returns to the initiating control, not the mutable
             // selection. Only a tile's own exact anchor may rescan
-            // for its previous position; it may have moved or gone.
+            // for its previous position. Missing means neutral shelf focus.
             let anchor = s.origin_is_tile && super::is_steam_skin(ui.ctx())
                 && bp.media.asset_return.as_ref().is_some_and(|anchor| {
                     matching_player_return(anchor, &s.scope, f.app.state.launch_epoch,
@@ -3726,6 +3726,7 @@ use crate::test_textures::FrameTextures;
         let path = scope.2.join("clip-a");
         let stamp = FileStamp(1, 2, 3, 4, 5, (6, 7));
         let anchor = MediaAssetReturn {
+            policy: super::super::MediaAssetReturnPolicy::NearestDistinct,
             scope: scope.clone(), login: 13, visit: 17, path: path.clone(), stamp,
             index: 3, offset: 50.0, anchor_fraction: Some(0.25),
         };

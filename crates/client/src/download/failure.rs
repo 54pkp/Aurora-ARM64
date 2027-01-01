@@ -355,6 +355,16 @@ fn http_download_failure_kind(
 
 impl From<depot::Error> for Failure {
     fn from(error: depot::Error) -> Self {
+        // The installer reports these two local filesystem conflicts as Format.
+        // Preserve its diagnostic without treating a blocking file as corrupt data.
+        if matches!(&error, depot::Error::Format(detail)
+            if detail.strip_prefix("not a directory: ").is_some_and(|path| !path.is_empty())
+                || detail.strip_prefix("non-directory ancestor in \"")
+                    .and_then(|path| path.strip_suffix('"'))
+                    .is_some_and(|path| !path.is_empty()))
+        {
+            return Self::from(error.to_string());
+        }
         let class = error.classify();
         if class == depot::ErrorClass::Integrity {
             return Self {
@@ -499,6 +509,51 @@ fn m29r_depot_directory_conflict_is_not_a_space_or_interruption_failure() {
         let failure = Failure::from(depot::Error::Io(io::Error::from_raw_os_error(no_space)));
         assert_eq!(failure.kind, FailureKind::Storage);
         assert!(!failure.is_resumable_hold());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m47e_depot_non_directory_ancestor_preserves_path_failure() {
+    let detail = r#"non-directory ancestor in "No Space/Interrupted/Game""#;
+    let failure = Failure::from(depot::Error::Format(detail.into()));
+    assert_eq!(failure.kind, FailureKind::Other);
+    assert!(!failure.is_storage());
+    assert!(!failure.is_resumable_hold());
+    assert!(!failure.is_transient_network());
+    assert!(failure.preserves_verified_files());
+    assert_eq!(
+        Failure::finish_worker::<()>(Err(failure), false),
+        Err(crate::DownloadFinishError::Failed(format!("bad data: {detail}")))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn m47e_depot_collision_does_not_change_corruption_or_typed_io_class() {
+    for detail in [
+        "chunk checksum does not match its manifest",
+        "not a directory: ",
+        "non-directory ancestor in an unquoted diagnostic",
+        r#"unsafe manifest path: "not a directory: bogus""#,
+        "refusing symlink directory: path",
+    ] {
+        let failure = Failure::from(depot::Error::Format(detail.into()));
+        assert_eq!(failure.kind, FailureKind::Integrity, "{detail}");
+        assert_eq!(failure.message, "Download data could not be verified.");
+        assert!(!failure.is_resumable_hold());
+    }
+    let misleading_text = "not a directory: No Space/Interrupted/Game";
+    for (kind, expected) in [
+        (io::ErrorKind::NotADirectory, FailureKind::Other),
+        (io::ErrorKind::StorageFull, FailureKind::Storage),
+        (io::ErrorKind::Interrupted, FailureKind::InterruptedTransfer),
+    ] {
+        let failure = Failure::from(depot::Error::Io(io::Error::new(kind, misleading_text)));
+        assert_eq!(failure.kind, expected);
+        assert!(!failure.is_transient_network());
+        assert_eq!(failure.is_storage(), expected == FailureKind::Storage);
+        assert_eq!(failure.is_resumable_hold(), expected == FailureKind::InterruptedTransfer);
     }
 }
 

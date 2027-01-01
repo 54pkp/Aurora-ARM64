@@ -19259,7 +19259,7 @@ mod tests {
                 "font atlas must stay resident across reused-Context PropertiesFrames runs"
             );
             let synthetic_actor = cloud_only.then(|| (app.state.steam_id, std::sync::Arc::new(()), true));
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, synthetic_actor, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, synthetic_actor, scroll: Scroller::default(), content_height: 0.0, last_labels: Vec::new(), visible_labels: Vec::new() };
 
             if case == PropertiesFixture::CopyEvidence {
                 crate::builtin::with_language(i18n::Lang::English, || {
@@ -19571,6 +19571,17 @@ mod tests {
         println!("{DONE}");
     }
 
+    // Frame tests settle the real focus scroller at its bounded reveal target.
+    // Reuse the actual registered row and measured scroll extent, not a fixed
+    // scroll increment or a synthetic hit rectangle.
+    fn reveal_properties_fixture_row(scroll: &mut Scroller, painted_scroll: f32,
+        row: Rect, view: Rect, content_height: f32) {
+        let top = row.top() - view.top() + painted_scroll;
+        scroll.reveal(top, top + row.height(), view.height(), view.height() * 0.5);
+        scroll.clamp(content_height, view.height());
+        scroll.pos = scroll.target;
+    }
+
     fn exercise_installed_acf_rescan(
         app: &mut crate::app::SteamApp, ctx: &egui::Context, id: AppId, profile: &std::path::Path, reentry: bool,
     ) {
@@ -19634,6 +19645,8 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(screen.right(), screen.bottom() - 72.0));
         let offset=std::cell::Cell::new(0.0);
+        let page_scroll = std::cell::Cell::new(Scroller::default());
+        let content_height = std::cell::Cell::new(0.0);
         let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                     textures: &mut crate::test_textures::FrameTextures, a: bool, events: Vec<egui::Event>| {
             let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0+offset.get();
@@ -19649,7 +19662,7 @@ mod tests {
                     s: 1.8, view, pad: 32.0, now, x: false, y: false,
                     lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
                 };
-                draw_properties(bp, &mut content, &mut f, view.top(), id);
+                content_height.set(draw_properties(bp, &mut content, &mut f, view.top() - page_scroll.get().pos, id));
                 if f.actions.iter().any(|a|matches!(a,extensions::Action::ReloadLocal)) {
                     stamp=f.app.test_take_installed_scan(ui.ctx());
                 }
@@ -19751,6 +19764,25 @@ mod tests {
                 bp.focus.current=Some(scan);
                 let (_,actions,_)=tick(app,&mut bp,&mut textures,false,vec![]);
                 assert!(actions.is_empty());
+                assert_eq!(bp.focus.current, Some(scan));
+                let (row, Place::Page) = bp.focus.focused().expect("registered replacement-inventory Rescan")
+                    else { panic!("Rescan must be a form action") };
+                // A changed native drive can add a reason and move Rescan below
+                // the fold. An A on the clipped row is reveal-only, never a scan.
+                if !view.contains_rect(row) {
+                    let (_, actions, stamp) = tick(app, &mut bp, &mut textures, true, vec![]);
+                    assert!(actions.is_empty() && stamp.is_none(), "clipped A is not a reload");
+                    assert!(bp.focus.moved, "the clipped row requested reveal");
+                    let mut scroll = page_scroll.get();
+                    let painted = scroll.pos;
+                    reveal_properties_fixture_row(&mut scroll, painted, row, view, content_height.get());
+                    page_scroll.set(scroll);
+                    let (_, actions, stamp) = tick(app, &mut bp, &mut textures, false, vec![]);
+                    assert!(actions.is_empty() && stamp.is_none());
+                }
+                let (row, place) = bp.focus.focused().expect("current Rescan after reveal");
+                assert_eq!((bp.focus.current, place), (Some(scan), Place::Page));
+                assert!(view.contains_rect(row));
                 let (_,actions,r3)=tick(app,&mut bp,&mut textures,true,vec![]);
                 assert!(matches!(actions.as_slice(),[extensions::Action::ReloadLocal]));
                 let r3=r3.expect("fresh scan on changed/unknown copy");
@@ -19836,10 +19868,11 @@ mod tests {
         app.client = client::Client::from_sender(tx);
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             i18n::set_language(lang); // This runs only in the isolated child.
-            let unavailable = if lang == i18n::Lang::English {
-                "Could not check the code."
+            let (unavailable, offline) = if lang == i18n::Lang::English {
+                ("Could not check the code right now. Enter the code again to retry.",
+                 "Could not check the code. Try again when online.")
             } else {
-                "暂时无法检查代码"
+                ("暂时无法检查代码。如需重试，请重新输入代码。", "暂时无法检查代码。请联网后重试。")
             };
             for pct in [100, 130, 150] {
                 let scale = pct as f32 / 100.0;
@@ -19897,11 +19930,14 @@ mod tests {
                         // Only this paint's registered row can own a new Check or editor gesture.
                         let row = |name| {
                             let id = slot.with(name);
-                            ctx.read_response(id).filter(|_| bp.focus.exists(id)).map(|r| r.interact_rect)
+                            crate::test_textures::last_pass_widget(&ctx, id)
+                                .filter(|_| bp.focus.exists(id)).map(|r| r.interact_rect)
                         };
                         let editing = private_beta_editor_active(bp, &ctx, Some(owner), epoch);
-                        let unavailable = collect_text_strings(&out.shapes)
-                            .iter().any(|line| line.contains(unavailable));
+                        let labels = collect_text_strings(&out.shapes);
+                        assert!(labels.iter().all(|line| line != offline),
+                            "a rejected local send is not proof the online account went offline");
+                        let unavailable = labels.iter().any(|line| line == unavailable);
                         (row("field"), row("check"), editing, unavailable)
                     };
                     let button = |p, pressed| egui::Event::PointerButton {
@@ -21005,6 +21041,7 @@ mod tests {
         bp: BigPicture,
         id: AppId,
         scroll: Scroller,
+        content_height: f32,
         last_labels: Vec<String>,
         visible_labels: Vec<String>,
     }
@@ -21058,6 +21095,7 @@ mod tests {
                     let top = row.top() - view.top() + self.scroll.pos;
                     self.scroll.reveal(top, top + row.height(), view.height(), margin.unwrap_or(view.height()*0.2));
                 }
+                self.content_height = height;
                 self.scroll.clamp(height, view.height());
                 self.scroll.pos = self.scroll.target;
                 navigation_only = if expect_rejection {
@@ -21565,13 +21603,25 @@ mod tests {
             assert!(self.visible_labels.iter().any(|text| text==&off_label));
             // Keep the real UI link and account/visit unchanged. Only the synthetic actor
             // loses transport; both card sizes must immediately drop the paired quota.
-            self.synthetic_actor.as_mut().unwrap().2=false;
-            for size in [vec2(1920.0,1080.0),vec2(960.0,720.0)] {
+            let cloud_switch = Id::unique(("bp-manage-cloud-toggle", id));
+            for size in [vec2(960.0,720.0),vec2(1920.0,1080.0)] {
+                // A retained focus does not request another reveal on resize. Position
+                // the registered switch and its passive status inside this viewport;
+                // do not count an offscreen galley or retry after losing transport.
+                let painted_scroll = self.scroll.pos;
+                self.frame_on(None,false,0,size);
+                assert_eq!(self.bp.focus.current, Some(cloud_switch));
+                let (switch, Place::Page) = self.bp.focus.focused().expect("registered cloud switch")
+                    else { panic!("cloud switch must stay in the form") };
+                let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(size.x, size.y - 72.0));
+                reveal_properties_fixture_row(&mut self.scroll, painted_scroll, switch, view, self.content_height);
+                self.synthetic_actor.as_mut().unwrap().2=false;
                 self.frame_on(None,false,0,size);
                 assert_eq!(self.app.state.link,client::Link::Online);
                 assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
                 assert!(!self.last_labels.iter().any(|v|v==&off_label));
-                assert!(self.last_labels.iter().any(|v|v.contains(t!("Not yet verified"))));
+                assert!(self.visible_labels.iter().any(|v|v.contains(t!("Not yet verified"))),
+                    "the held status must be fully visible at {size:?}");
                 assert!(!self.last_labels.iter().any(|v|v.contains(t!("Cloud files are unavailable offline."))));
                 assert!(!self.app.prefs.cloud);
                 assert!(request(rx).is_none());
@@ -24311,8 +24361,12 @@ mod tests {
                 let (a,b) = (well(lang_rect), well(res_rect));
                 assert!((a.width()-b.width()).abs()<0.05 && (a.right()-b.right()).abs()<0.05,
                     "language and resolution wells share the native width for short values at {s}");
-                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                    if path.closed && path.points.len()==3 && path.points.iter().all(|point|a.contains(*point)))));
+                let disclosures = |well: Rect| output.shapes.iter().filter(|shape|
+                    matches!(&shape.shape, egui::Shape::Path(path) if path.closed && path.points.len() == 3
+                        && path.points.iter().all(|point| well.contains(*point) && shape.clip_rect.contains(*point)))).count();
+                assert_eq!(disclosures(a), usize::from(access == PropertyLanguageAccess::Select),
+                    "only a selectable language advertises a dropdown");
+                assert_eq!(disclosures(b), 1, "the separate resolution well retains its native disclosure");
             }
         }
     }

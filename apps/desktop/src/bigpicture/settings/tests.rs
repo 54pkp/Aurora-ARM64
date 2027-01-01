@@ -3404,20 +3404,11 @@ fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
             ] {
                 let id = Id::unique(("bp-set-row", ACCESSIBILITY, key));
                 let slider = WideSlider { kind, steps, enabled: true };
-                let row = Rect::from_min_size(area.min, vec2(area.width(),
-                    settings_wide_slider_row_height(kind, scale, true)));
-                let (track, _) = settings_wide_slider_track(row, kind, scale);
-                let point = pos2(egui::lerp(track.left()..=track.right(), 0.83), track.center().y);
+                let geometry = std::cell::Cell::<Option<(Rect, Rect)>>::new(None);
+                let point_on_rail = |track: Rect| {
+                    pos2(egui::lerp(track.left()..=track.right(), 0.83), track.center().y)
+                };
                 let font = w::font(16.0 * scale);
-                let moves = || vec![egui::Event::PointerMoved(point)];
-                let contact = |pressed| vec![
-                    egui::Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
-                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
-                        pos: point, force: None },
-                    egui::Event::PointerMoved(point),
-                    egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
-                        pressed, modifiers: egui::Modifiers::NONE },
-                ];
                 let mut frame = |events: Vec<egui::Event>, shown: u8, receipt: u64, clipped: bool, confirm: bool, step: bool| {
                     now += 0.05;
                     let label = match key {
@@ -3426,7 +3417,12 @@ fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
                         "disp-reader-pitch" => i18n::steam_loc_or("#Settings_ScreenReader_Pitch", "Reader Pitch"),
                         _ => t!("UI Text Scale").to_owned(),
                     };
-                    let clip = if clipped { Rect::from_min_max(area.min, pos2(area.right(), point.y - 2.0)) } else { area };
+                    let clip = if clipped {
+                        let (_, track) = geometry.get().expect("painted rail before clipping");
+                        Rect::from_min_max(area.min, pos2(area.right(), point_on_rail(track).y - 2.0))
+                    } else {
+                        area
+                    };
                     let mut changes = Vec::new();
                     let mut revealed = None;
                     let mut actions = Vec::new();
@@ -3470,8 +3466,8 @@ fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
                             let witness = seen.clone();
                             let appearance = ChoicePresentation {
                                 reference: None, gap_style: None, gap2_system: false, skin_overlay: false,
-                                steam_skin: true, steam_launcher: true, section: ACCESSIBILITY, x: row.left(),
-                                width: row.width(), control_scale: scale, row_gap: 2.0, row_clip: clip, s: scale,
+                                steam_skin: true, steam_launcher: true, section: ACCESSIBILITY, x: area.left(),
+                                width: area.width(), control_scale: scale, row_gap: 2.0, row_clip: clip, s: scale,
                                 dir, field_label_font: &font, field_note_font: &font,
                             };
                             let entry = ChoiceEntry {
@@ -3479,10 +3475,21 @@ fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
                                 at_start: false, at_end: false, slider_fraction: Some(fraction), wide_slider: Some(slider),
                                 step: StepAct { menu: None, run: Box::new(move |_, _, _, change| witness.borrow_mut().push(change)) },
                             };
-                            let (_, picked) = draw_choice(&mut bp, &f, ui, row.top(), appearance, entry,
-                                |_, _, _| 0.0, &body, |_, name, actual| {
+                            let (_, picked) = draw_choice_with_track(&mut bp, &f, ui, area.top(), appearance, entry,
+                                |_, _, _| 0.0, &body, |_, name, actual, measured_track| {
                                     assert_eq!(name, key);
-                                    assert_eq!(actual, row, "fixture must keep equal geometry");
+                                    let track = if kind == WideSliderKind::TextScale {
+                                        measured_track.expect("native text rail registers its measured track")
+                                    } else {
+                                        settings_wide_slider_track(actual, kind, scale).0
+                                    };
+                                    if let Some(expected) = geometry.get() {
+                                        assert_eq!((actual, track), expected, "{key}: fixture must keep equal geometry");
+                                    } else {
+                                        assert!(actual.is_positive() && actual.is_finite());
+                                        assert!(track.is_positive() && track.is_finite());
+                                        geometry.set(Some((actual, track)));
+                                    }
                                     (id, Hit { focused: true, activated: confirm, glow: 1.0, response: None }, actual)
                                 });
                             if let Some((action, change)) = picked {
@@ -3496,6 +3503,19 @@ fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
                     assert!(actions.is_empty());
                     (changes, revealed)
                 };
+                // The native text rail lays out localized copy before registering the row.
+                // Aim at the painted field, not at the nominal minimum-height card.
+                assert!(frame(vec![], old, 7, false, false, false).0.is_empty());
+                let point = point_on_rail(geometry.get().expect("painted rail geometry").1);
+                let moves = || vec![egui::Event::PointerMoved(point)];
+                let contact = |pressed| vec![
+                    egui::Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos: point, force: None },
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE },
+                ];
                 // One held input sees the row change while its geometry stays identical.
                 assert!(frame(moves(), old, 7, false, false, false).0.is_empty());
                 assert!(frame(contact(true), old, 7, false, false, false).0.is_empty());

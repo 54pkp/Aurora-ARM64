@@ -998,6 +998,30 @@ mod tests {
             bp.switch_tab(Tab::Friends, 0.1, true);
             bp.focus.current = Some(row_id(old[2]));
 
+            // Tab arrival cleared the previous page's hit geometry. Its first
+            // paint must reveal the logical opener without spending a press;
+            // only then does the replacement scenario start on a settled list.
+            let mut arrival = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(clip), focused: true, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, true);
+                assert!(bp.focus.moved, "the unpainted opener requests its initial reveal");
+                assert_eq!(bp.focus.current, Some(row_id(old[2])));
+                for (i, &sid) in old.iter().enumerate() {
+                    let rect = Rect::from_min_size(
+                        pos2(clip.left(), layout.top + layout.rows.top(i)),
+                        vec2(clip.width(), layout.row_height),
+                    );
+                    let hit = bp.focus.item(ui, row_id(sid), rect, clip, Place::Page);
+                    assert!(!hit.activated, "arrival cannot spend the old confirm");
+                    if i == 2 {
+                        assert!(hit.focused && clip.contains_rect(rect));
+                    }
+                }
+                assert!(!bp.focus.take_press());
+            });
+            textures.finish(&mut arrival);
+
             let mut painted = Vec::new();
             for (step, ids) in [old.as_slice(), live, live].into_iter().enumerate() {
                 if step == 1 && new_visit {
@@ -1017,6 +1041,14 @@ mod tests {
                     let repaired = repair_live_refresh(
                         &mut bp, ui, Some(owner), 7, ids, shown, manual, false,
                     );
+                    for (i, &sid) in ids.iter().enumerate() {
+                        let rect = Rect::from_min_size(
+                            pos2(clip.left(), shown.top + shown.rows.top(i)),
+                            vec2(clip.width(), shown.row_height),
+                        );
+                        let hit = bp.focus.item(ui, row_id(sid), rect, clip, Place::Page);
+                        assert!(!hit.activated, "refresh cannot lend a press to a live row");
+                    }
                     painted.push((repaired, bp.focus.current, bp.focus.moved, bp.focus.take_press()));
                 });
                 textures.finish(&mut out);

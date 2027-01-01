@@ -3602,10 +3602,13 @@ impl Entry {
         let mut ext = ui.ctx().data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap_or_default();
         let account_changed = visit.account_changed(&owner);
         let session_changed = visit.sync_session(search_session(f));
+        let local_detail_back = ext.local_detail.take().filter(|exit| exit.returned(bp, ext.tab));
         if account_changed || session_changed {
             bp.query.clear();
             bp.submitted.clear();
-            bp.search_osk_open=false;
+            // Only a verified local detail Back can keep the blank keyboard
+            // already opened by arrive; never retain the retired editor state.
+            bp.search_osk_open = bp.search_osk_open && local_detail_back.is_some();
             bp.osk.reset_focus();
             bp.query_changed=f.now;
         }
@@ -3670,8 +3673,8 @@ impl Entry {
             editor_fenced, bp.query.trim(), &mut bp.submitted,
         );
         let arrival = bp.page_since.to_bits();
-        let detail_back = ext.local_detail.take().filter(|exit|
-            exit.returned(bp, ext.tab) && !account_changed && !session_changed
+        let detail_back = local_detail_back.filter(|_|
+            !account_changed && !session_changed
             && visit.store_authority_changed(&owner, bp.query.trim(), prepared_edit_epoch));
         if detail_back.is_some() {
             // arrive opens the editor for a new Search. This pop is instead
@@ -8684,8 +8687,16 @@ mod w53_search_frames {
                     assert!(e.return_from_result && !bp.search_osk_open);
                     assert_eq!(e.ext.tab, SearchTab::Hidden);
                 } else {
-                    assert!(bp.search_osk_open && e.ext.grid_focus.is_none());
+                    assert!(bp.search_osk_open && e.ext.grid_focus.is_none(),
+                        "Hidden detail Back after authority change, case {case}");
                     assert_eq!(e.ext.tab, SearchTab::All);
+                    if case == 6 || case == 7 {
+                        assert!(bp.query.is_empty() && bp.submitted.is_empty());
+                        assert!(!e.return_from_result);
+                        assert!(e.visit.focus_anchor().is_none());
+                        assert_eq!(bp.focus.current, Some(top_search_id()));
+                        assert!(!e.visit.current(old, &e.owner, bp.query.trim(), bp.query_changed.to_bits()));
+                    }
                 }
                 if case <= 3 {
                     assert_ne!(e.visit.key(Source::Hidden, TARGET), old);
@@ -8693,7 +8704,10 @@ mod w53_search_frames {
                 }
                 let top = f.view.top() - bp.scroller("page").pos;
                 let browse = !bp.search_osk_open;
-                e.draw(bp, ui, f, top, top + 10., browse, |_, _, _, _| None);
+                e.draw(bp, ui, f, top, top + 10., browse, |_, _, _, _| {
+                    assert!(case != 6 && case != 7, "retired Store submission must not poll");
+                    None
+                });
                 if browse {
                     let tab = if case == 3 { SearchTab::All } else { SearchTab::Hidden };
                     bp.focus.end(&[tab_focus_id(tab)], top_search_id());

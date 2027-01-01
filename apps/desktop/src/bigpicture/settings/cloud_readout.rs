@@ -1642,6 +1642,31 @@ mod tests {
 
     #[test]
     fn m45s_properties_actor_loss_retires_quota_and_scoped_report_together() {
+        // Native discovery is process-global. Run this exact test in a
+        // private child on ARM so neither a concurrent test's scan nor the
+        // user's configured libraries can supply the source identity.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            const CHILD: &str = "AURORA_M47G_CLOUD_RETURN_FIXTURE_CHILD";
+            let module = module_path!().split_once("::").unwrap().1;
+            let exact = format!("{module}::m45s_properties_actor_loss_retires_quota_and_scoped_report_together");
+            if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new(&exact)) {
+                let home = tempfile::tempdir().unwrap();
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", &exact, "--nocapture"]).env(CHILD, &exact)
+                    .current_dir(home.path());
+                for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT",
+                    "TMPDIR", "TEMP", "TMP"] {
+                    command.env(key, home.path());
+                }
+                let output = command.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("M47G_CLOUD_RETURN_FIXTURE_OK"),
+                    "isolated cloud return fixture did not finish: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+                return;
+            }
+        }
         use crate::bigpicture::steam_ui::game_menus::PropertiesCloudReadout as Display;
         use client::cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::Ready};
         let mut state = online_state(7, 20);
@@ -1662,8 +1687,30 @@ mod tests {
         let fixture=tempfile::tempdir().unwrap();
         let copy=fixture.path().join("steamapps/common/synthetic-copy-A");
         std::fs::create_dir_all(&copy).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // A folder named like an install must be rejected until native
+            // discovery has attested this exact synthetic library. The ACF
+            // supplies actual app/folder identity for the production checks.
+            assert!(local::odin_storage::scanned_library(fixture.path()).is_err(),
+                "exact-test child starts without this library's discovery receipt");
+            assert!(client::CloudReportSource::capture(state.steam_id, state.launch_epoch, app, &copy).is_none(),
+                "an undiscovered directory is not an authorized source");
+            std::fs::write(fixture.path().join("steamapps").join(format!("appmanifest_{app}.acf")),
+                format!(r#""AppState" {{ "appid" "{app}" "name" "Synthetic cloud title" "installdir" "synthetic-copy-A" "StateFlags" "4" "SizeOnDisk" "1" }}"#)).unwrap();
+            let scanned = local::load(Some(fixture.path().to_owned())).expect("scan only the isolated synthetic library");
+            assert_eq!(scanned.libraries, vec![fixture.path().to_owned()]);
+            assert!(scanned.accounts.is_empty());
+            assert!(scanned.incomplete_scans.is_empty());
+            assert_eq!(scanned.installations.len(), 1);
+            assert!(scanned.installations.iter().any(|game|
+                game.app_id == app && game.library == fixture.path() && game.install_dir == copy));
+            assert!(local::odin_storage::scanned_library(fixture.path()).is_ok(),
+                "real discovery receipt is required for source capture");
+        }
         let apply_report = |state: &mut State, receipts: &mut Receipts, transport: TransportObservation, when| {
             let source = client::CloudReportSource::capture(state.steam_id, state.launch_epoch, app,&copy).unwrap();
+            assert!(source.still_current(), "captured source must identify the same synthetic installed copy");
             let report=model::CloudReport { app_id: app, finished: when, up_to_date: 1, ..Default::default() };
             for event in [Event::CloudSyncing { app_id: app },
                 Event::CloudQuotaReadStarted { owner: state.steam_id, epoch: state.launch_epoch, app_id: app, read: when },
@@ -1715,6 +1762,8 @@ mod tests {
         state.apply(&Event::LaunchEpoch{owner:8,epoch:22}); state.apply(&Event::PropertiesQuotaResult {ticket:fresh,result:Some(zero)});
         assert!(state.properties_quota_status(app,visit).is_none());
         assert!(!Display::current(&state,app).admits_report(Some(turn)));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        println!("M47G_CLOUD_RETURN_FIXTURE_OK");
     }
 
     #[test]

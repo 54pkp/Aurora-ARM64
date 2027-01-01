@@ -16647,8 +16647,7 @@ mod tests {
             child.args(["--exact", &format!("{module}::{NAME}"), "--nocapture", "--skip",
                 "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
                 .env(CHILD, "1")
-                .env("AURORA_WAYLAND_PROBE", "1")
-                .env("RUST_MIN_STACK", "8388608");
+                .env("AURORA_WAYLAND_PROBE", "1");
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
                 child.env(key, home.path());
@@ -16660,10 +16659,10 @@ mod tests {
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
 
-        struct Replay {
+        struct Replay<'a> {
             ctx: egui::Context,
-            app: SteamApp,
-            bp: BigPicture,
+            app: &'a mut SteamApp,
+            bp: &'a mut BigPicture,
             commands: tokio::sync::mpsc::UnboundedReceiver<client::Command>,
             scale: f32,
             lang: i18n::Lang,
@@ -16742,44 +16741,47 @@ mod tests {
                 controller_type: controller_type.into(), votes_up: 4, votes_down: 0, sessions: 6,
                 content_handle: Some(id + 1), updated_at: Some(1234) }
         }
-        impl Replay {
-            fn new(scale: f32, lang: i18n::Lang) -> Self {
+        impl Replay<'_> {
+            fn with(scale: f32, lang: i18n::Lang, run: impl FnOnce(Replay<'_>)) {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
-                let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-                // Startup selects the host/profile language. Every nested
-                // chooser must paint in the matrix language of this replay.
-                i18n::set_language(lang);
-                assert!(app.demo && app.local.games.is_empty());
-                let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
-                app.client = client::Client::from_sender(tx);
-                // The real predicates only see this invented logged-in
-                // projection after detaching the transport.
-                app.demo = false;
-                app.state = client::State::default();
-                app.state.phase = client::state::Phase::LoggedIn;
-                app.state.link = client::Link::Online;
-                app.state.steam_id = model::account_to_steam_id(91);
-                app.state.account = "m29zr-fixture".into();
-                app.state.launch_epoch = LOGIN;
-                ui::install_fonts(&ctx);
-                let mut bp = BigPicture::default();
-                bp.active = true;
-                bp.surface = crate::bigpicture::PictureSurface::Launcher;
-                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
-                bp.open(Page::Controller(GAME), 1.0);
-                bp.pads = 1;
-                let d = device(false);
-                let picker = &mut bp.settings.layout;
-                picker.switch(View::Templates);
-                picker.choose_tab = 3;
-                let _ = picker.sync_device_roster(1, Some(roster(&d)));
-                picker.catalog_search.set_query(TERMS.into());
-                Self { ctx, app, bp, commands, scale, lang, device: d, saved: BindingChoice::Auto,
-                    evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
-                    chooser_height: 0.0, chooser_offset: 0.0, couple_chooser_scroll: false, last_paint_frame: 0,
-                    visible_galleys: Vec::new(),
-                    textures: crate::test_textures::FrameTextures::default() }
+                // Keep both full-size fixtures in their own heap frames on the libtest thread.
+                super::super::with_screen_replay_app(ctx.clone(), |app| {
+                    // Startup selects the host/profile language. Every nested
+                    // chooser must paint in the matrix language of this replay.
+                    i18n::set_language(lang);
+                    assert!(app.demo && app.local.games.is_empty());
+                    let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+                    app.client = client::Client::from_sender(tx);
+                    // The real predicates only see this invented logged-in
+                    // projection after detaching the transport.
+                    app.demo = false;
+                    super::super::reset_screen_replay_state(app);
+                    app.state.phase = client::state::Phase::LoggedIn;
+                    app.state.link = client::Link::Online;
+                    app.state.steam_id = model::account_to_steam_id(91);
+                    app.state.account = "m29zr-fixture".into();
+                    app.state.launch_epoch = LOGIN;
+                    ui::install_fonts(&ctx);
+                    super::super::with_screen_fixture(BigPicture::default, |bp| {
+                        bp.active = true;
+                        bp.surface = crate::bigpicture::PictureSurface::Launcher;
+                        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                        bp.open(Page::Controller(GAME), 1.0);
+                        bp.pads = 1;
+                        let d = device(false);
+                        let picker = &mut bp.settings.layout;
+                        picker.switch(View::Templates);
+                        picker.choose_tab = 3;
+                        let _ = picker.sync_device_roster(1, Some(roster(&d)));
+                        picker.catalog_search.set_query(TERMS.into());
+                        run(Replay { ctx, app, bp, commands, scale, lang, device: d, saved: BindingChoice::Auto,
+                            evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
+                            chooser_height: 0.0, chooser_offset: 0.0, couple_chooser_scroll: false, last_paint_frame: 0,
+                            visible_galleys: Vec::new(),
+                            textures: crate::test_textures::FrameTextures::default() });
+                    });
+                });
             }
             fn owner(&self) -> model::SteamId { self.app.state.steam_id }
             fn seek_chooser_tail(&mut self) {
@@ -16800,6 +16802,7 @@ mod tests {
                 let Self { ctx, app, bp, scale, device, saved, evidence, review_width, chooser_width,
                     chooser_height, chooser_offset, couple_chooser_scroll, last_paint_frame,
                     visible_galleys: drawn, textures, .. } = self;
+                let (app, bp) = (&mut **app, &mut **bp);
                 // Wide enough that the Auto cap, if present, exceeds all
                 // three multipliers; exercise the requested logical scales.
                 let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { *chooser_width };
@@ -16914,7 +16917,7 @@ mod tests {
             fn page_result(&mut self, key: client::LayoutRequest, result: Result<client::CommunityPage, String>) {
                 use crate::builtin::settings::Settings;
                 let mut actions = Vec::new();
-                let app = &mut self.app;
+                let app = &mut *self.app;
                 let event = client::Event::ControllerLayouts { key, result };
                 app.registry.with_ext::<Settings, _>("settings", extensions::Env {
                     state: &app.state, local: &app.local, theme: &app.prefs.theme,
@@ -16974,11 +16977,11 @@ mod tests {
                 // Deliver a new version on the same production query/visit,
                 // without giving paint an intervening frame to retire the row.
                 let mut actions = Vec::new();
-                let f = &mut Frame { app: &mut self.app, actions: &mut actions, t: ui::Theme::default(),
+                let f = &mut Frame { app: self.app, actions: &mut actions, t: ui::Theme::default(),
                     s: self.scale, view: Rect::from_min_size(pos2(0.0, 0.0), vec2(2048.0, 1152.0)),
                     pad: 24.0, now: 9.0, x: false, y: false, lb: false, rb: false, lt: false, rt: false,
                     start: false, stick_scroll: 0.0 };
-                let scope = visit(&self.bp, f, GAME).unwrap();
+                let scope = visit(self.bp, f, GAME).unwrap();
                 assert!(self.bp.settings.layout.live_community.as_mut().unwrap().request(f, scope, true));
                 let (key, _) = self.query(client::CommunitySort::Votes);
                 self.page(key, row);
@@ -17012,13 +17015,11 @@ mod tests {
         }
 
         let actual_first_fence_shift = std::cell::Cell::new(false);
-        for (lang, heading) in [(i18n::Lang::English, "Choose Layout"),
-            (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
-            for scale in [1.0, 1.42, 1.5] {
-                crate::builtin::with_language(lang, || {
-                    // Real ROOT painter: X keeps an exact still-visible card in
-                    // both catalog sources, but never reuses the previous revision.
-                    let mut filter = Replay::new(scale, lang);
+        let matrix = |lang: i18n::Lang, heading: &str, scale: f32| {
+            crate::builtin::with_language(lang, || {
+                // Real ROOT painter: X keeps an exact still-visible card in
+                // both catalog sources, but never reuses the previous revision.
+                Replay::with(scale, lang, |mut filter| {
                     filter.frame(Edges::default());
                     let (head, _) = filter.query(client::CommunitySort::Votes);
                     let kept = remote_row(71001, "compatibility retained fixture", "controller_xboxone");
@@ -17057,9 +17058,9 @@ mod tests {
                     assert_eq!(filter.bp.scroller("page").pos, 0.0);
                     assert!(filter.commands.try_recv().is_err(), "retired card cannot select its neighbor");
                     assert_eq!(filter.bp.settings.layout.catalog_search.query, TERMS);
-                    drop(filter);
+                });
 
-                    let mut official = Replay::new(scale, lang);
+                Replay::with(scale, lang, |mut official| {
                     official.bp.settings.layout.choose_tab = 4;
                     official.bp.settings.layout.catalog_search.set_query("opaque official".into());
                     official.frame(Edges::default());
@@ -17083,9 +17084,9 @@ mod tests {
                     assert!(matches!(official.bp.settings.layout.view, View::Templates));
                     assert!(official.commands.try_recv().is_err());
                     assert_eq!(official.bp.settings.layout.catalog_search.query, "opaque official");
-                    drop(official);
+                });
 
-                    let mut r = Replay::new(scale, lang);
+                Replay::with(scale, lang, |mut r| {
                     assert_eq!(r.bp.focus.current, None, "fresh Controller visit has no old focus");
                     let first = r.frame(Edges::default());
                     assert_eq!(r.bp.preferred, None, "no opener was restored on this neutral first frame");
@@ -17208,12 +17209,13 @@ mod tests {
                     assert!(matches!(r.bp.settings.layout.view, View::CachedCommunity), "expected the read-only descriptor view");
                     assert!(sees(&r.frame(Edges::default()), "controller_ps5"));
                     assert!(r.commands.try_recv().is_err(), "no download, apply or other actual command");
+                });
 
+                {
                     // A detached client provides synthetic receipts; real
                     // chooser, focus, broker, cursor and Settings reducer
                     // carry exactly one continuation across multiple frames.
-                    {
-                        let mut tail = Replay::new(scale, lang);
+                    Replay::with(scale, lang, |mut tail| {
                         tail.chooser_width = if scale == 1.5 { 680.0 } else { 2048.0 };
                         if scale == 1.0 || scale == 1.5 {
                             use crate::bigpicture::system::{accessibility::AccessibilityConfig,
@@ -17341,10 +17343,11 @@ mod tests {
                         assert!(!tail.sees_visible(t!("Retry")) && !tail.sees_visible(t!("Load more")));
                         tail.frame(Edges { confirm: true, ..Default::default() });
                         assert!(tail.commands.try_recv().is_err(), "completed tail is not an action");
-                    }
+                    });
+                }
 
-                    if lang == i18n::Lang::English && scale == 1.0 {
-                        let mut recovery = Replay::new(scale, lang);
+                if lang == i18n::Lang::English && scale == 1.0 {
+                    Replay::with(scale, lang, |mut recovery| {
                         recovery.frame(Edges::default());
                         let (initial, visit) = recovery.query(client::CommunitySort::Votes);
                         let cursor = client::CommunityCursor::m35k_desktop_fixture_next(
@@ -17388,14 +17391,15 @@ mod tests {
                         recovery.frame(Edges::default());
                         assert_eq!(recovery.bp.preferred, Some(recovery.remote_card(&b)));
                         assert!(recovery.commands.try_recv().is_err(), "no implicit retry, review or apply");
-                    }
+                    });
+                }
 
-                    // Each inverse starts with an actual accepted More and a
-                    // full focused current row, not a manually seeded ticket.
-                    if lang == i18n::Lang::English && scale == 1.5 {
-                        for interruption in ["target", "offset", "pointer", "modal", "gap",
-                            "epoch", "device", "login", "sort", "revision", "visit"] {
-                            let mut n = Replay::new(scale,lang);
+                // Each inverse starts with an actual accepted More and a
+                // full focused current row, not a manually seeded ticket.
+                if lang == i18n::Lang::English && scale == 1.5 {
+                    for interruption in ["target", "offset", "pointer", "modal", "gap",
+                        "epoch", "device", "login", "sort", "revision", "visit"] {
+                        Replay::with(scale, lang, |mut n| {
                             n.chooser_width = 680.0;
                             n.frame(Edges::default());
                             let (key, visit_token) = n.query(client::CommunitySort::Votes);
@@ -17487,12 +17491,14 @@ mod tests {
                                 n.paint_frame(touch(more,false));
                                 assert!(n.commands.try_recv().is_err(),"old press/release during waiting is inert");
                             }
-                        }
+                        });
                     }
+                }
 
-                    // Fresh chooser: empty/whitespace query and an all-incompatible
-                    // complete page, followed by real compatibility toggle edges.
-                    let mut blank = Replay::new(scale, lang);
+                // Fresh chooser: empty/whitespace query and an all-incompatible
+                // complete page, followed by real compatibility toggle edges.
+                Replay::with(scale, lang, |mut blank| {
+                    let empty = i18n::tr("No matching layouts.");
                     blank.bp.settings.layout.catalog_search.set_query(String::new());
                     let pending = blank.frame(Edges::default());
                     assert!(!sees(&pending, empty) && sees(&pending, t!("Loading…")));
@@ -17576,11 +17582,12 @@ mod tests {
                     blank.frame(Edges::default());
                     assert_eq!(blank.bp.focus.current, Some(blank.remote_card(&b)));
                     assert!(blank.commands.try_recv().is_err(), "no write, download or apply");
+                });
 
-                    // A is the attested Current row; B has the same legal long
-                    // title but a different published ID/version and author.
-                    // Follow the actual B card, not a synthetic review widget.
-                    let mut origin = Replay::new(scale, lang);
+                // A is the attested Current row; B has the same legal long
+                // title but a different published ID/version and author.
+                // Follow the actual B card, not a synthetic review widget.
+                Replay::with(scale, lang, |mut origin| {
                     use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
                     origin.bp.settings.set_accessibility_for_test(AccessibilityConfig {
                         ui_view_scale: Some(if scale == 1.5 { V::Manual(1.5) } else { V::Auto { restore: 1.0 } }),
@@ -17670,6 +17677,12 @@ mod tests {
                     assert!(origin.bp.settings.layout.view == View::Templates && origin.bp.settings.layout.remote_review.is_none());
                     assert!(origin.commands.try_recv().is_err(), "no download, save or apply");
                 });
+            });
+        };
+        for (lang, heading) in [(i18n::Lang::English, "Choose Layout"),
+            (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
+            for scale in [1.0, 1.42, 1.5] {
+                matrix(lang, heading, scale);
             }
         }
         assert!(actual_first_fence_shift.get(),"matrix must exercise a real displaced row corrected on the displayed fence");

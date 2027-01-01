@@ -3555,24 +3555,35 @@ fn recorded_storage_entry(bp: &BigPicture, f: &Frame, ctx: &egui::Context, open:
         }))
 }
 
-fn current_recorded_storage_rank(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
-    -> Option<(Instant, RecordedStorageRank)>
+fn current_recorded_storage_rank(bp: &BigPicture, f: &Frame, ctx: &egui::Context, state: RootStorageState)
+    -> Result<(Instant, RecordedStorageRank), &'static str>
 {
+    // The root also calls an unusable Ready inventory "Scanning". Only a
+    // fresh, same-request Ready response may distinguish that from work in flight.
+    let no_receipt = match state {
+        RootStorageState::Refreshing | RootStorageState::Preview => return Err(t!("Scanning…")),
+        RootStorageState::Failed => return Err(t!("Unavailable")),
+        RootStorageState::Scanning => t!("Scanning…"),
+        RootStorageState::Ready | RootStorageState::Empty => t!("Unavailable"),
+    };
     let now = Instant::now();
-    let (receipt, entries) = usable_storage_cache(&bp.settings, &f.app.local.libraries, now)?;
-    let state = storage_probe_state(ctx)?;
+    let (receipt, entries) = fresh_storage_cache(&bp.settings, now).ok_or(no_receipt)?;
+    let probe = storage_probe_state(ctx).ok_or(no_receipt)?;
     // Consume the observation already made by this frame's Storage host.
     // An absent/aged mount receipt is not permission to start a fresh
     // filesystem operation from the ranking view.
-    let (_, mounts) = ctx.data(|d| d.get_temp::<(Instant, Option<Arc<str>>)>(Id::unique(STORAGE_MOUNTS)))
-        .filter(|(at, _)| now.checked_duration_since(*at).is_some_and(|age| age < MOUNT_CHECK_INTERVAL))?;
+    let mounts = ctx.data(|d| d.get_temp::<(Instant, Option<Arc<str>>)>(Id::unique(STORAGE_MOUNTS)))
+        .filter(|(at, _)| now.checked_duration_since(*at).is_some_and(|age| age < MOUNT_CHECK_INTERVAL))
+        .and_then(|(_, mounts)| mounts);
     let expected = storage_scan_scope_from_mounts(bp, f, mounts);
-    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
-    let ProbePhase::Ready { identities, readouts, .. } = &scan.phase else { return None; };
+    let scan = probe.lock().unwrap_or_else(|e| e.into_inner());
+    let ProbePhase::Ready { identities, readouts, .. } = &scan.phase else { return Err(no_receipt); };
     if expected.mounts.is_none() || !same_receipt_scope(&scan.scope, &expected, receipt, scan.ticket) {
-        return None;
+        return Err(t!("Unavailable"));
     }
-    Some((receipt, recorded_storage_projection(receipt, &f.app.local.libraries, entries, identities, readouts)))
+    let roots = &f.app.local.libraries;
+    if !storage_entries_match_roots(entries, roots) { return Err(t!("Unknown")); }
+    Ok((receipt, recorded_storage_projection(receipt, roots, entries, identities, readouts)))
 }
 
 pub(in crate::bigpicture) fn recorded_storage_status_label() -> &'static str {
@@ -3594,10 +3605,8 @@ fn recorded_storage_rows(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
     let key = recorded_storage_key(ctx);
     // A preview/retained refresh is useful for the volume labels but is
     // never a current aggregate receipt. No stale totals survive this view.
-    let current = if matches!(state, RootStorageState::Ready | RootStorageState::Empty) {
-        current_recorded_storage_rank(bp, f, ctx)
-    } else { None };
-    visit.presented = current.as_ref().map(|(receipt, rank)| (*receipt,
+    let current = current_recorded_storage_rank(bp, f, ctx, state);
+    visit.presented = current.as_ref().ok().map(|(receipt, rank)| (*receipt,
         rank.apps.iter().map(|a| a.app_id).collect()));
     let selection_gone = visit.selected_app.is_some_and(|id|
         visit.presented.as_ref().is_none_or(|(_, ids)| !ids.contains(&id)));
@@ -3618,14 +3627,13 @@ fn recorded_storage_rows(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
     }
     ctx.data_mut(|d| d.insert_temp(key, visit.clone()));
 
-    let Some((receipt, rank)) = current else {
-        let status = if matches!(state, RootStorageState::Scanning | RootStorageState::Refreshing | RootStorageState::Preview) {
-            t!("Scanning…")
-        } else { t!("Unavailable") };
-        // Explanatory text and empty-state status are one passive row, not
-        // two targets with the same localized bp-status/reveal identity.
-        out.push(recorded_storage_status_row(Some(status)));
-        return out;
+    let (receipt, rank) = match current {
+        Ok(rank) => rank,
+        Err(status) => {
+            // One passive read-only status, no AppID or disclosure receipt.
+            out.push(recorded_storage_status_row(Some(status)));
+            return out;
+        }
     };
     let complete = rank.verified == rank.expected && rank.unresolved == 0;
     let empty_status = rank.apps.is_empty().then(|| if complete { t!("None found") } else { t!("Unknown") });
@@ -7331,21 +7339,25 @@ pub(super) fn show_eject_confirm_modal(
     true
 }
 
+fn fresh_storage_cache(settings: &SettingsState, now: Instant) -> Option<(Instant, &[StorageEntry])> {
+    if settings.storage_rx.is_some() || settings.cache_clearing { return None; }
+    let (receipt, entries, _) = settings.storage_cache.as_ref()?;
+    now.checked_duration_since(*receipt)
+        .filter(|age| *age <= STORAGE_DETAILS_MAX_AGE)
+        .map(|_| (*receipt, entries.as_slice()))
+}
+
+fn storage_entries_match_roots(entries: &[StorageEntry], current_roots: &[PathBuf]) -> bool {
+    entries.len() == current_roots.len()
+        && entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
+        && current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
+}
+
 pub(super) fn usable_storage_cache<'a>(
     settings: &'a SettingsState, current_roots: &[PathBuf], now: Instant,
 ) -> Option<(Instant, &'a [StorageEntry])> {
-    if settings.storage_rx.is_some() || settings.cache_clearing {
-        return None;
-    }
-    let (receipt, entries, _) = settings.storage_cache.as_ref()?;
-    if now.checked_duration_since(*receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE)
-        || entries.len() != current_roots.len()
-        || !entries.iter().all(|entry| current_roots.iter().filter(|root| **root == entry.path).count() == 1)
-        || !current_roots.iter().all(|root| entries.iter().filter(|entry| entry.path == *root).count() == 1)
-    {
-        return None;
-    }
-    Some((*receipt, entries))
+    let (receipt, entries) = fresh_storage_cache(settings, now)?;
+    storage_entries_match_roots(entries, current_roots).then_some((receipt, entries))
 }
 
 pub(super) fn storage_entry_root(entry: &StorageEntry) -> &std::path::Path {
@@ -8342,7 +8354,8 @@ mod volume_snapshot_tests {
                             _ => None,
                         }).collect();
                         assert_eq!(notes.len(), 1, "the only localized status is one focus/reveal target");
-                        assert!(notes[0].contains(status) && notes[0].contains(t!("Read-only")));
+                        assert!(notes[0].contains(status) && notes[0].contains(t!("Read-only")),
+                            "expected {status:?} and a read-only note, got {:?}", notes[0]);
                         assert!(ranked_keys(rows).is_empty(), "no stale AppID or action is available");
                     };
 
@@ -8465,6 +8478,13 @@ mod volume_snapshot_tests {
                     seed(&mut bp,&app,vec![a.clone(),a.clone()],at,identities,phase,None,true);
                     let duplicated_root=draw(&mut bp,&mut app,None);
                     assert_single_rank_status(&duplicated_root, t!("Unknown"));
+
+                    // The same contradictory rows from another request are not
+                    // even evidence of an unknown result for this request.
+                    let previous = at - Duration::from_secs(1);
+                    assert_ne!(previous, at);
+                    bp.settings.storage_cache.as_mut().unwrap().0 = previous;
+                    assert_single_rank_status(&draw(&mut bp,&mut app,None), t!("Unavailable"));
 
                     let at=Instant::now();
                     let (identities,phase,_)=make_ready(at,0);

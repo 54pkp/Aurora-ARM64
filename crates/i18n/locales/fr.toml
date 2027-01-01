@@ -7819,3 +7819,5 @@
 "Replay was not saved: the MP4 duration does not match the decoded video." = "Le replay n’a pas été sauvegardé : la durée du MP4 ne correspond pas à celle de la vidéo décodée."
 "Not enough storage for the Vulkan shader cache." = "Espace de stockage insuffisant pour le cache de shaders Vulkan."
 "Vulkan shader inputs or their verification record changed." = "Les données d’entrée des shaders Vulkan ou leur registre de vérification ont changé."
+"Background not saved. Choose a valid image wider than it is tall." = "L’arrière-plan n’a pas été enregistré. Choisissez une image valide plus large que haute."
+"On Steam’s Store Preferences page, find Feedback Preferences. Aurora does not read or save this setting." = "Sur la page des préférences du magasin Steam, recherchez les préférences de commentaires. Aurora ne lit ni n’enregistre ce paramètre."

@@ -16787,11 +16787,29 @@ mod tests {
         state.apply(&w16_detail_catalog(7, 41, 2, None));
         state.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
         report(&mut state, vec![]);
+        // A fresh Family report still cannot name a lender while the
+        // personal catalogue disagrees about the same app.
+        assert!(state.has_current_catalog_license(app));
+        assert!(client::family::copy_occupancy(&state, app).is_some());
+        let disputed = frame(&state).0.unwrap();
+        assert!(!disputed.source.contains("#8"));
+        assert_ne!(disputed.source, own);
+
+        // The app remains visible in the shared library, but the next
+        // completed personal catalogue confirms the withdrawn licence.
+        state.apply(&w16_detail_catalog(7, 41, 3, None));
+        state.apply(&w16_detail_catalog(7, 41, 3, Some(&[])));
+        state.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
+        assert!(!state.has_current_catalog_license(app));
+        report(&mut state, vec![]);
         let borrowed = frame(&state);
-        assert!(borrowed.0.as_ref().unwrap().source.contains("#8"));
+        let source = &borrowed.0.as_ref().unwrap().source;
+        assert!(source.contains("#8"));
+        assert_eq!(source, &t!("Borrowed from {member}", member = "#8"));
         assert_eq!(borrowed.1, None);
 
         report(&mut state, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        assert!(client::family::inspect(&state, app).is_busy());
         let occupied = frame(&state);
         assert!(!occupied.2 && occupied.1.is_some());
         state.apply(&Event::Link(Link::Offline));

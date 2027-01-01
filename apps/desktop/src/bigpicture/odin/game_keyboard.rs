@@ -189,6 +189,34 @@ fn stable_floating_dock(
     current
 }
 
+/// The last row carries Cancel. When an extremely short native floating
+/// viewport clips the top dock's tail, keep the bottom dock's tail instead.
+/// This doesn't squash keys or claim visibility below the physical hit floor.
+fn floating_dock_with_visible_tail(clip: Rect, panels: [Rect; 2], top: bool) -> bool {
+    if top && clip.is_finite() && clip.is_positive()
+        && panels[1].bottom() > clip.bottom()
+        && panels[0].bottom() <= clip.bottom() && panels[0].bottom() > clip.top()
+    {
+        false
+    } else {
+        top
+    }
+}
+
+/// read_response alone can fall back to the preceding pass for a moved or
+/// now-clipped cap. The native cancel owner needs the current registration.
+fn current_cancel_response(ctx: &egui::Context, id: Id) -> Option<egui::Response> {
+    let registered = ctx.viewport(|v| v.this_pass.widgets.get(id).copied())?;
+    if !registered.enabled || !registered.visible || !registered.rect.is_finite()
+        || !registered.rect.is_positive() || registered.interact_rect != registered.rect
+    {
+        return None;
+    }
+    let response = ctx.read_response(id)?;
+    (response.enabled() && response.rect == registered.rect
+        && response.interact_rect == registered.interact_rect).then_some(response)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DraftBarMetrics {
     compact: bool,
@@ -1531,12 +1559,17 @@ impl Editor {
         let preferred_dock = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
         // Only the active native text-input path uses this plan. XWayland
         // fallback, modal and protected paths keep their previous positioning.
+        let native_floating = self.steamworks.as_ref().is_some_and(|sw| sw.session.is_floating());
+        let panel_clip = screen.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        let keep_tail = |top, panels| if steam_skin && native_floating {
+            floating_dock_with_visible_tail(panel_clip, panels, top)
+        } else { top };
         let planned_dock = if game_layer && self.status == Status::Active && !self.fallback && !self.is_password() {
             let viewport = ui.ctx().viewport_id();
             let previous = self.floating_dock.filter(|(id, _)| *id == viewport).map(|(_, top)| top);
             if let Some(field) = self.osk.avoid_rect {
                 let panels = osk::game_overlay_panels(ui.ctx(), screen, overlay_s, &self.osk);
-                let top = stable_floating_dock(screen, field, panels, box_h, draft_s, preferred_dock, previous);
+                let top = keep_tail(stable_floating_dock(screen, field, panels, box_h, draft_s, preferred_dock, previous), panels);
                 if previous.is_some_and(|old| old != top) {
                     // A reflow or candidate-height change can move the keys
                     // without a new compositor placement message.
@@ -1547,7 +1580,17 @@ impl Editor {
             } else {
                 // A transient loss of geometry is not a new field. Keep only
                 // the same editor's visual side, never the old avoid rectangle.
-                previous
+                // A now-short viewport still needs its actual Cancel tail.
+                let top = previous.unwrap_or(preferred_dock);
+                if steam_skin && native_floating {
+                    let panels = osk::game_overlay_panels(ui.ctx(), screen, overlay_s, &self.osk);
+                    let safe = keep_tail(top, panels);
+                    if safe != top {
+                        self.retire_dock_input();
+                        self.floating_dock = Some((viewport, safe));
+                        Some(safe)
+                    } else { previous }
+                } else { previous }
             }
         } else {
             self.floating_dock = None;
@@ -1791,9 +1834,10 @@ impl Editor {
         let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
         let cancel_response = (game_layer && ui.is_enabled() && ui.is_visible()
             && super::super::handoff::focused(ui.ctx()) && self.osk.focus.exists(cancel_id))
-            .then(|| ui.ctx().read_response(cancel_id)).flatten()
+            .then(|| current_cancel_response(ui.ctx(), cancel_id)).flatten()
             .filter(|r| r.rect.is_positive() && r.rect.is_finite()
-                && screen.intersect(ui.clip_rect()).expand(0.01).contains_rect(r.rect));
+                && screen.intersect(ui.clip_rect()).expand(0.01).contains_rect(r.rect)
+                && osk::painted_keyboard_rect(ui.ctx()).is_some_and(|panel| panel.contains_rect(r.rect)));
         let current_cap = cancel_response.as_ref().map(|r| GameCancelCap {
             rect: r.rect, screen, scale: overlay_s, pixels_per_point: ui.ctx().pixels_per_point(), steam_skin,
         });
@@ -4010,10 +4054,14 @@ mod tests {
             let (out, hit) = draw(&mut editor, now, &mut vec![]);
             let field = editor.osk.avoid_rect.expect("current verified field");
             let panel = hit.expect("current painted keyboard panel");
-            let cancel = ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap();
+            // end_pass swaps the widget buffers. read_response can return the
+            // old bottom dock when the current painted top dock just reflowed.
+            // Inspect the actual final pass rather than weakening containment.
+            let cancel = crate::test_textures::last_pass_widget(&ctx, Id::unique(("bp-osk-k", 4usize, 6usize))).unwrap();
             assert_eq!(out.pixels_per_point, 1.5);
             assert_eq!(panel.center().y < screen.center().y, expected_top);
             assert!(panel.contains_rect(cancel.rect));
+            assert!(cancel.enabled && cancel.visible && cancel.interact_rect == cancel.rect);
             assert!(!panel.intersect(field).is_positive());
             let scale = editor.effective_draft_scale(&ctx, screen, 0.72, true);
             let band = draft_band(screen, panel.height(), 168.0 * scale, expected_top, Some(field), scale).unwrap();
@@ -4036,6 +4084,79 @@ mod tests {
         let _ = draw(&mut reopened, 3.2, &mut vec![]);
         let (_, hit) = draw(&mut reopened, 3.5, &mut vec![]);
         assert!(hit.unwrap().center().y > screen.center().y);
+    }
+
+    #[test]
+    fn m47g_native_floating_short_viewport_keeps_real_cancel_tail_and_click() {
+        use crate::bigpicture::{osk_prefs::OskPositionMode, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+        for pct in [100, 125, 150] {
+            let ctx = egui::Context::default();
+            let theme = Theme::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(12.0, 40.0), vec2(360.0, 100.0));
+            let prefs = OskPreferences {
+                scale_pct: pct, position: OskPositionMode::AutoAvoidFocus,
+                overlay_position: Some(OskPositionMode::AutoAvoidFocus),
+                key_hover_haptics: false, ..Default::default()
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs);
+            });
+            let req = SteamworksTextInputRequest {
+                app_id: 42, token: "m47g-short-fixture".into(), pid: 123, request_id: 7,
+                floating: true, password: false, multiline: true,
+                description: String::new(), char_max: 0, existing_text: String::new(),
+                rect: Some((100, 100, 120, 24)),
+            };
+            let key = req.key();
+            let mut editor = Editor::for_steamworks(req);
+            assert!(editor.set_floating_placement(&key, Some(FloatingPlacement {
+                output_size_px: [540, 150], window_origin_px: [0, 0],
+                window_size_px: [540, 150], max_game_pixel_scale: 1,
+            })));
+            editor.change(Status::Active);
+            editor.draft = "fixture".into();
+            editor.osk.nav_sounds = false;
+            let mut draw = |ed: &mut Editor, now: f64, events: Vec<Event>| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    focused: true, events, ..Default::default() };
+                let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+                vp.native_pixels_per_point = Some(1.5);
+                vp.focused = Some(true);
+                let mut panel = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ed.frame(ui, screen, 0.72, &theme, now, &mut vec![]);
+                    panel = osk::painted_keyboard_rect(ui.ctx());
+                });
+                textures.finish(&mut out);
+                panel
+            };
+            let _ = draw(&mut editor, 1.0, vec![]);
+            let _ = draw(&mut editor, 1.4, vec![]);
+            let panel = draw(&mut editor, 1.8, vec![]).expect("painted short dock");
+            assert_eq!(panel.bottom(), screen.bottom());
+            let id = Id::unique(("bp-osk-k", 4usize, 6usize));
+            let cancel = crate::test_textures::last_pass_widget(&ctx, id).expect("real current Cancel cap");
+            assert!(panel.contains_rect(cancel.rect), "{pct}% {panel:?} {cancel:?}");
+            assert!(cancel.enabled && cancel.visible && cancel.interact_rect == cancel.rect);
+            assert!(editor.osk.focus.exists(id));
+            assert_eq!(editor.draft, "fixture");
+            let pos = cancel.rect.center();
+            let edge = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let _ = draw(&mut editor, 2.0, vec![Event::PointerMoved(pos), edge(true)]);
+            assert!(!editor.closed && editor.draft == "fixture");
+            let _ = draw(&mut editor, 2.2, vec![edge(false)]);
+            assert!(editor.closed && editor.draft.is_empty());
+            let result = editor.take_submission().expect("one native cancellation reply");
+            assert!(result.wayland_commit.is_none() && result.virtual_keyboard_commit.is_none());
+            let reply = result.steamworks_reply.unwrap();
+            assert_eq!(reply.key, key);
+            assert!(reply.floating && !reply.submitted && reply.text.is_empty());
+            assert!(editor.take_submission().is_none());
+        }
     }
 
     #[test]

@@ -9444,8 +9444,16 @@ use crate::test_textures::FrameTextures;
                     assert!(blurred.is_none() && !inward.active() && !mixer.owns_receipt(&inward));
                     assert!(texts.iter().any(|s| s == "100%"), "blur retains the known readback");
                     assert_eq!(focus.current, Some(b));
-                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1,
-                        None, vec![Event::WindowFocused(true)]).0.is_none());
+                    // egui clears keys_down on blur. Press Left on the refocus
+                    // paint (which only rebinds B), so the next press is a real
+                    // held repeat rather than the first down in this window.
+                    let regain = vec![
+                        Event::WindowFocused(true),
+                        Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true,
+                            repeat: false, modifiers: Modifiers::NONE },
+                    ];
+                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1, None, regain).0.is_none());
+                    assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1, None, vec![]).0.is_none());
                     assert!(draw(&mut mixer, &mut focus, at_bounds, true, -1,
                         None, fixture_direction_key_edge(Key::ArrowLeft, true)).0.is_none());
                     let restored = draw(&mut mixer, &mut focus, at_bounds, true, -1,

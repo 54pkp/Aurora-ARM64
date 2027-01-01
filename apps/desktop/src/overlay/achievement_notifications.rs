@@ -810,9 +810,14 @@ impl Notifications {
     }
 
     fn visible_signature_at(&self, now: Instant) -> [u64; MAX_VISIBLE_TOASTS] {
+        self.visible_signature_with_boot_at(now, presentation_boottime())
+    }
+
+    fn visible_signature_with_boot_at(
+        &self, now: Instant, boot: Option<Duration>,
+    ) -> [u64; MAX_VISIBLE_TOASTS] {
         let mut ids = [0; MAX_VISIBLE_TOASTS];
         if !self.quiet {
-            let boot = presentation_boottime();
             for (slot, toast) in ids.iter_mut().zip(
                 self.active.iter().filter(|toast| !toast.remaining_at(now, boot).is_zero())
             ) {
@@ -905,13 +910,19 @@ impl Notifications {
     }
 
     fn show_stack_at_time(
-        &self, ctx: &egui::Context, theme: &Theme, mut placement: ToastPlacement,
+        &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement,
         reduced_motion: bool, now: Instant,
+    ) -> StackFootprint {
+        self.show_stack_with_boot_at(ctx, theme, placement, reduced_motion, (now, presentation_boottime()))
+    }
+
+    fn show_stack_with_boot_at(
+        &self, ctx: &egui::Context, theme: &Theme, mut placement: ToastPlacement,
+        reduced_motion: bool, (now, boot): (Instant, Option<Duration>),
     ) -> StackFootprint {
         let mut stack = StackFootprint::default();
         if self.quiet { return stack; }
         let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx);
-        let boot = presentation_boottime();
         for active in &self.active {
             if active.remaining_at(now, boot).is_zero() {
                 if let Some(root) = &self.root_ctx { root.request_repaint_of(egui::ViewportId::ROOT); }
@@ -1350,10 +1361,18 @@ mod tests {
                     name:format!("Synthetic award {id}"), unlocked:true, ..Default::default()
                 })).collect();
                 notices.enqueue_at(7, 100, &burst, at, 100);
-                assert_eq!(notices.advance(at, true), Some(at + PENDING_TOAST_TTL));
+                // Drive both presentation clocks in the replay. Sampling real
+                // CLOCK_BOOTTIME on every synthetic frame makes equal Instants
+                // disagree on Linux and can turn the zero-age entry nonzero.
+                let boot_start = notices.queue.front()
+                    .and_then(|toast| toast.admission_boot_deadline)
+                    .and_then(|deadline| deadline.checked_sub(PENDING_TOAST_TTL))
+                    .unwrap_or(Duration::from_secs(100));
+                let boot_at = |time: Instant| Some(boot_start + time.duration_since(at));
+                assert_eq!(notices.advance_with_boot_at(at, true, boot_at(at)), Some(at + PENDING_TOAST_TTL));
                 assert_eq!(notices.active.len(), MAX_VISIBLE_TOASTS);
                 assert_eq!(notices.waiting.len(), 2);
-                let first_signature = notices.visible_signature_at(at);
+                let first_signature = notices.visible_signature_with_boot_at(at, boot_at(at));
                 let slots = notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>();
                 assert_eq!(slots, [0, 1, 2]);
                 let hud = [crate::app::Toast::feedback_for_test("Extra HUD card", "", 5.0)];
@@ -1362,7 +1381,9 @@ mod tests {
                     let mut footprint = StackFootprint::default();
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, false);
-                        footprint = n.show_stack_at_time(ui.ctx(), &theme, placement, reduced_motion, time);
+                        footprint = n.show_stack_with_boot_at(
+                            ui.ctx(), &theme, placement, reduced_motion, (time, boot_at(time)),
+                        );
                         render_toasts_hud_view_budget(
                             HudQuiet::default().allowed(&hud), false, steam, ui.ctx(), &theme,
                             1.0, true, placement.after(footprint.occupied), reduced_motion, false,
@@ -1397,6 +1418,7 @@ mod tests {
                     let (entry, ink, _) = paint_motion(&notices, at, 120.0, false);
                     assert_eq!(entry.count, tiny.count);
                     assert!(ink.iter().all(Option::is_none), "normal entry still fades in");
+                    assert_eq!(notices.active[0].visible_boot_deadline.get(), boot_at(at + TOAST_DURATION));
                     let (_, ink, _) = paint_motion(&notices, at + Duration::from_millis(250), 120.0, false);
                     assert!(ink[0].is_some() && ink[1..].iter().all(Option::is_none));
                     assert_eq!(notices.active[0].deadline(), at + TOAST_DURATION);
@@ -1417,8 +1439,9 @@ mod tests {
                 assert_eq!(b.center().y < c.center().y, corner.y() == Align::Min);
                 assert_eq!(notices.active[1].visible_until.get(), Some(larger + TOAST_DURATION));
 
-                notices.advance(at + TOAST_DURATION, true);
-                let next_signature = notices.visible_signature_at(at + TOAST_DURATION);
+                let expiry = at + TOAST_DURATION;
+                notices.advance_with_boot_at(expiry, true, boot_at(expiry));
+                let next_signature = notices.visible_signature_with_boot_at(expiry, boot_at(expiry));
                 assert_ne!(first_signature, next_signature);
                 assert_eq!(notices.active.len(), 3);
                 assert_eq!(notices.waiting.len(), 1);

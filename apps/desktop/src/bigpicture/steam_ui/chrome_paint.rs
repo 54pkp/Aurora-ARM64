@@ -2008,21 +2008,29 @@ fn paint_download_capsule_with_text(
     let right = rect.right() - (6.0 * s).min(rect.width() * 0.12);
     let icon_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(divider, rect.bottom()));
     let number_rect = Rect::from_min_max(pos2(divider, rect.top()), pos2(right, rect.bottom()));
-    paint_complete_header_text(p, icon_rect, icon, w::font(13.0 * s),
-        if focused { fg } else { ink }, true);
-    paint_complete_header_text(p, number_rect, label,
-        w::font_bold((SpTypography::BADGE_TINY + 1.5) * text), fg, true);
-    if network_mark {
+    let dot = network_mark.then(|| {
         let radius = (1.65 * s).min(rect.height() * 0.085);
         let center = rect.min + vec2(4.0 * s, 4.0 * s);
-        // The caller has already fitted the design unit. Testing 36 * s
-        // against the same cell again can round upward at fractional sizes.
         // The dot owns only its actual circle, not the full design width.
-        let ink_bounds = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
-        if radius > 0.0 && rect.contains_rect(ink_bounds) {
-            p.with_clip_rect(rect).circle_filled(center, radius,
-                if focused { fg } else { SpPalette::BLUE_10 });
-        }
+        let bounds = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
+        (center, radius, bounds)
+    }).filter(|(_, radius, bounds)| *radius > 0.0 && rect.contains_rect(*bounds));
+    let number_font = w::font_bold((SpTypography::BADGE_TINY + 1.5) * text);
+    // If the measured reading cannot fit in the split cell, let it use the
+    // phase icon's width. Keep the real network dot in its own vertical band.
+    // Truly unfit readings still yield to the phase icon, never partial text.
+    let split_fits = paint_complete_header_text(p, number_rect, label,
+        number_font.clone(), fg, true);
+    let compact_fits = !split_fits && paint_complete_header_text(p,
+        Rect::from_min_max(pos2(left, dot.map_or(rect.top(), |(_, _, ink)| ink.bottom())),
+            pos2(right, rect.bottom())), label, number_font, fg, false);
+    if split_fits || !compact_fits {
+        paint_complete_header_text(p, icon_rect, icon, w::font(13.0 * s),
+            if focused { fg } else { ink }, true);
+    }
+    if let Some((center, radius, _)) = dot {
+        p.with_clip_rect(rect).circle_filled(center, radius,
+            if focused { fg } else { SpPalette::BLUE_10 });
     }
 }
 
@@ -3391,6 +3399,7 @@ mod chrome_footer_material_tests {
             layouts.push((screen, layout, scale));
         }
         let mut textures = crate::test_textures::FrameTextures::default();
+        let mut compact_readings = 0;
         for (screen, layout, scale) in layouts {
             let cell = layout.download_rect.unwrap();
             let avatar = layout.live.unwrap().avatar_hit.unwrap();
@@ -3428,7 +3437,7 @@ mod chrome_footer_material_tests {
                         _ => None,
                     }).collect::<Vec<_>>();
                     assert_eq!(dots.len(), usize::from(mark), "phase={phase:?} cell={cell:?}");
-                    for (item, dot) in dots {
+                    for (item, dot) in &dots {
                         assert_eq!(item.clip_rect, cell);
                         assert!(cell.contains_rect(Rect::from_center_size(dot.center, egui::Vec2::splat(2.0 * dot.radius))));
                     }
@@ -3438,6 +3447,20 @@ mod chrome_footer_material_tests {
                         assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(t)
                             if t.galley.job.text == label && !t.galley.elided
                                 && cell.contains_rect(item.clip_rect))), "missing complete {label}");
+                        if mark && label == "100%" {
+                            let unit = primitives::fit_chrome_unit(cell, layout.live.unwrap().nominal_unit,
+                                vec2(36.0, 16.0)).unwrap();
+                            let divider = cell.left() + (24.0 * unit).min(cell.width() * 0.46);
+                            let reading = output.shapes.iter().find(|item| matches!(&item.shape,
+                                egui::Shape::Text(text) if text.galley.job.text == label)).unwrap();
+                            if reading.clip_rect.left() < divider {
+                                compact_readings += 1;
+                                assert!(dots.iter().all(|(_, dot)| reading.clip_rect.top()
+                                    >= dot.center.y + dot.radius), "complete reading covers network mark");
+                                assert!(!output.shapes.iter().any(|item| matches!(&item.shape,
+                                    egui::Shape::Text(text) if text.galley.job.text == icons::DOWNLOAD)));
+                            }
+                        }
                     }
                     let mesh = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
                     assert!(mesh.iter().any(|item| cell.contains_rect(item.clip_rect) && matches!(
@@ -3445,6 +3468,53 @@ mod chrome_footer_material_tests {
                     )));
                 });
             }
+        }
+        assert!(compact_readings > 0, "test must cover the measured fallback");
+    }
+
+
+    #[test]
+    fn m47e_download_keeps_short_reading_and_rejects_unfit_or_invalid_reading() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 100.0));
+        let impossible = format!("{}%", "9".repeat(200));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (width, fraction, label, show_number, show_icon, show_dot) in [
+            (30.375, 0.0, "0%", true, true, true),
+            (11.375, 0.8, impossible.as_str(), false, true, true),
+            (11.375, f32::NAN, "BAD%", false, true, false),
+        ] {
+            let cell = Rect::from_min_size(pos2(14.375, 8.125), vec2(width, 32.0));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.5);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let unit = primitives::fit_chrome_unit(cell, 1.5, vec2(36.0, 16.0)).unwrap();
+                paint_download_capsule_with_text(&ui.painter().with_clip_rect(cell), cell,
+                    HeaderDownload::Task { phase: CapsulePhase::Network, progress: Some((fraction, label)) },
+                    false, unit, 2.25);
+            });
+            textures.with_frame(&mut output, |_, output| {
+                let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) => Some((s.clip_rect, text)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(texts.iter().filter(|(_, t)| t.galley.job.text == label).count(),
+                    usize::from(show_number), "{label}");
+                assert_eq!(texts.iter().any(|(_, t)| t.galley.job.text == icons::DOWNLOAD),
+                    show_icon, "{label}");
+                assert!(texts.iter().all(|(clip, t)| !t.galley.elided && cell.contains_rect(*clip)
+                    && (t.galley.job.text == label || t.galley.job.text == icons::DOWNLOAD)));
+                let dot = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Circle(dot) if dot.fill == SpPalette::BLUE_10 => Some(dot),
+                    _ => None,
+                });
+                assert_eq!(dot.is_some(), show_dot, "{label}");
+                if let Some(dot) = dot {
+                    let ink = Rect::from_center_size(dot.center, egui::Vec2::splat(2.0 * dot.radius));
+                    assert!(cell.contains_rect(ink));
+                }
+            });
         }
     }
 

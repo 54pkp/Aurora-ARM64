@@ -1372,13 +1372,34 @@ impl GameShotReadCoverage {
         }
     }
 
-    fn finish(self, has_verified_rows: bool) -> std::io::Result<bool> {
+    fn finish(self, has_independent_coverage: bool) -> std::io::Result<bool> {
         match self.error {
             None => Ok(false),
-            Some(_) if self.verified_directory || has_verified_rows => Ok(true),
+            Some(_) if self.verified_directory || has_independent_coverage => Ok(true),
             Some(e) => Err(e),
         }
     }
+}
+
+// A gallery-directory error is coverage, not permission to read through the
+// failed component. Only cancellation and malformed scope abort other sources.
+fn open_gallery_primary<D>(
+    relative: &Path, coverage: &mut GameShotReadCoverage, current: &impl Fn() -> bool,
+    open_root: impl FnOnce() -> std::io::Result<D>,
+    open_child: impl Fn(&D, &std::ffi::OsStr) -> std::io::Result<D>,
+) -> std::io::Result<Option<D>> {
+    viewer_checkpoint(current)?;
+    if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let Some(mut dir) = coverage.optional(open_root()) else { return Ok(None); };
+    for part in relative.components() {
+        viewer_checkpoint(current)?;
+        let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()); };
+        let Some(next) = coverage.optional(open_child(&dir, name)) else { return Ok(None); };
+        dir = next;
+    }
+    Ok(Some(dir))
 }
 
 // Coverage is presentation only. These rows still pass all existing
@@ -1465,38 +1486,23 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
     }).ok_or(std::io::ErrorKind::InvalidInput)?;
     let root = base.as_path();
 
-    let mut primary_dir = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root) {
-        Ok(d) => Some(d),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+    let mut game_shot_coverage = GameShotReadCoverage::default();
+    let relative = path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut primary_dir = if game == 0 && tab == MediaTab::Clips {
+        // The all-games Clips shelf has no Steam screenshot/primary rows.
+        None
+    } else {
+        open_gallery_primary(relative, &mut game_shot_coverage, current,
+            || OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(root),
+            |dir, name| open_game_shot_dir(&fd(dir).join(name)))?
     };
-    if let Some(mut dir) = primary_dir.take() {
-        let mut found = true;
-        for part in path.strip_prefix(root).map_err(|_| std::io::ErrorKind::InvalidInput)?.components() {
-            viewer_checkpoint(current)?;
-            let Component::Normal(name) = part else { return Err(std::io::ErrorKind::InvalidInput.into()) };
-            match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(fd(&dir).join(name))
-            {
-                Ok(next) => dir = next,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    found = false;
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if found {
-            primary_dir = Some(dir);
-        }
-    }
 
     let mut files = Vec::new();
     let mut game_shots = Vec::new();
-    let mut game_shot_coverage = GameShotReadCoverage::default();
     if game == 0 {
         // Only enumerate the active account's numeric app directories. Keep the open
         // dir alongside its absolute path: two games may have the same basename.
-        if let Some(remote) = primary_dir.take().filter(|_| tab != MediaTab::Clips) {
+        if let Some(remote) = primary_dir.take() {
             let remote_before = dirs.opened(&remote);
             let remote_fd = fd(&remote);
             let mut games = Vec::new();
@@ -1581,18 +1587,28 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
             }
         }
     }
-    if let Some(ref dir) = primary_dir {
-        let before = dirs.opened(dir);
-        for entry in std::fs::read_dir(fd(dir))? {
+    if let Some(dir) = primary_dir.take() {
+        let before = dirs.opened(&dir);
+        let mut complete = true;
+        let listing = match std::fs::read_dir(fd(&dir)) {
+            Ok(entries) => Some(entries),
+            Err(error) => { game_shot_coverage.error(error); complete = false; None }
+        };
+        let listed = listing.is_some();
+        let first = files.len();
+        for entry in listing.into_iter().flatten() {
             viewer_checkpoint(current)?;
-            let Ok(entry) = entry else { continue };
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => { game_shot_coverage.error(error); complete = false; continue; }
+            };
             if !matches_media_tab(&entry.path(), tab) {
                 continue;
             }
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => continue,
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => { game_shot_coverage.error(error); complete = false; continue; }
             };
             if meta.is_file() {
                 let name = entry.file_name();
@@ -1601,7 +1617,7 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
                     let Some(expected) = thumb_stamp else { continue; };
                     let Ok(mut file) = OpenOptions::new().read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(fd(dir).join(&name)) else { continue; };
+                        .open(fd(&dir).join(&name)) else { continue; };
                     if file.metadata().ok().and_then(|m| entry_stamp(&name, &m)) != Some(expected)
                         || !local::media_manager::clip_has_media_payload(&mut file) {
                         continue;
@@ -1609,7 +1625,7 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
                     viewer_checkpoint(current)?;
                     let duration = local::media_manager::clip_trim_limit_ms(&mut file);
                     viewer_checkpoint(current)?;
-                    if std::fs::symlink_metadata(fd(dir).join(&name)).ok()
+                    if std::fs::symlink_metadata(fd(&dir).join(&name)).ok()
                         .and_then(|m| entry_stamp(&name, &m)) != Some(expected) {
                         continue;
                     }
@@ -1622,7 +1638,20 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
                 });
             }
         }
-        dirs.primary = dirs.unchanged(dir, before);
+        if listed {
+            // A detached or changed named source cannot contribute rows.
+            match game_shot_dir_still_named(&dir, &path) {
+                Ok(()) => {
+                    game_shot_coverage.verified_directory |= complete;
+                    dirs.primary = dirs.unchanged(&dir, before);
+                    primary_dir = Some(dir);
+                }
+                Err(error) => {
+                    files.truncate(first);
+                    game_shot_coverage.error(error);
+                }
+            }
+        }
     }
 
     // Merge Aurora local recordings (`$XDG_DATA_HOME/aurora/recordings/`) under
@@ -1717,7 +1746,8 @@ fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::Di
     viewer_checkpoint(current)?;
     // Keep independent recording failure in the same scoped reply even if
     // the screenshot scan was also incomplete.
-    let incomplete_game_shots = game_shot_coverage.finish(!files.is_empty() || recording_read != RecordingRead::Complete)?;
+    let incomplete_game_shots = game_shot_coverage.finish(
+        !files.is_empty() || recordings_dir.is_some() || recording_read != RecordingRead::Complete)?;
     if primary_dir.is_none() && files.is_empty() && !incomplete_game_shots && recording_read == RecordingRead::Complete {
         return Ok(None);
     }
@@ -2539,6 +2569,22 @@ impl Album {
                 |path, stamp| extract_or_load_clip_thumbnail_while(path, stamp, current), current));
         let prepared = image.is_ok() && target.is_some_and(|origin| origin.is_prepared(self));
         (Some(image), prepared)
+    }
+
+    fn load_asset_return(&mut self, anchor: &MediaAssetReturn, deleted: bool, current: &impl Fn() -> bool)
+        -> (PreviewImage, bool)
+    {
+        let index = if deleted { anchor.resolve_after_action(self, true) } else { anchor.resolve(self) };
+        if let Some(index) = index { self.at = index; }
+        let origin = index.and_then(|i| MediaD01Origin::capture(self, i));
+        let selection = self.load_gallery_selection_while(origin.as_ref(), current);
+        if anchor.policy == MediaAssetReturnPolicy::ExactOnly && !selection.1 {
+            // Keep neutral selection across later passive refresh, including
+            // the case where the first return scan had no rows at all.
+            self.clear_trim_selection();
+            return (Some(Err(ShotError::Missing)), false);
+        }
+        selection
     }
 
     // Unlike normal browsing, a modal's preparation must never walk to another
@@ -3455,11 +3501,22 @@ fn all_game_shot_scan_notice(same: bool, game: AppId, tab: MediaTab, failed: boo
     else { None }
 }
 
+fn local_primary_scan_notice(same: bool, game: AppId, tab: MediaTab, failed: bool, album: Option<&Album>)
+    -> Option<&'static str>
+{
+    if game == 0 { return all_game_shot_scan_notice(same, game, tab, failed, album); }
+    if !same { return None; }
+    if failed { Some(t!("Unavailable")) }
+    else if album.is_some_and(|a| a.incomplete_game_shots) { Some(t!("Scan incomplete")) }
+    else { None }
+}
+
 fn local_scan_notice(same: bool, game: AppId, shared: bool, tab: MediaTab, failed: bool,
     album: Option<&Album>) -> Option<String>
 {
-    let shots = all_game_shot_scan_notice(same, game, tab, failed, album)
-        .map(|message| format!("{} · {message}", t!("Screenshots")));
+    let shots = local_primary_scan_notice(same, game, tab, failed, album)
+        .map(|message| format!("{} · {message}",
+            if game != 0 && tab != MediaTab::Screenshots { t!("Local media") } else { t!("Screenshots") }));
     let recording = if same && !shared && tab != MediaTab::Screenshots {
         album.and_then(|a| match a.recording_read {
             RecordingRead::Unavailable => Some(t!("Unavailable")),
@@ -6913,6 +6970,9 @@ fn frame_controls(same_scope: bool, shared: bool, has_shot: bool) -> (bool, bool
     (same_scope && shared, same_scope && has_shot)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaAssetReturnPolicy { ExactOnly, NearestDistinct }
+
 // A tile index is a paint address, not identity. Preserve the qualified
 // original asset and its stamp across the private player/trim child.
 #[derive(Clone)]
@@ -6925,11 +6985,19 @@ struct MediaAssetReturn {
     index: usize,
     offset: f32,
     anchor_fraction: Option<f32>,
+    policy: MediaAssetReturnPolicy,
 }
 
 fn media_asset_return_index(
     path: &Path, stamp: FileStamp, previous: usize,
     rows: impl IntoIterator<Item=(usize, PathBuf, FileStamp)>,
+) -> Option<usize> {
+    media_asset_return_index_with_policy(path, stamp, previous, MediaAssetReturnPolicy::NearestDistinct, rows)
+}
+
+fn media_asset_return_index_with_policy(
+    path: &Path, stamp: FileStamp, previous: usize, policy: MediaAssetReturnPolicy,
+    rows: impl IntoIterator<Item = (usize, PathBuf, FileStamp)>,
 ) -> Option<usize> {
     let mut exact=None;
     let mut ambiguous=false;
@@ -6940,8 +7008,10 @@ fn media_asset_return_index(
             // Never treat a replacement at the same path as the original file.
             continue;
         }
-        let key=(index.abs_diff(previous),index);
-        if nearest.is_none_or(|old|key<old){nearest=Some(key);}
+        if policy == MediaAssetReturnPolicy::NearestDistinct {
+            let key=(index.abs_diff(previous),index);
+            if nearest.is_none_or(|old|key<old){nearest=Some(key);}
+        }
     }
     if !ambiguous&&exact.is_some(){exact}else{nearest.map(|(_,i)|i)}
 }
@@ -6959,14 +7029,23 @@ impl MediaAssetReturn {
     }
 
     fn resolve_after_action(&self, album: &Album, deleted: bool) -> Option<usize> {
-        media_asset_return_index(&self.path,self.stamp,self.index,
+        media_asset_return_index_with_policy(&self.path,self.stamp,self.index,self.policy,
             (0..album.names.len()).filter_map(|i| {
+                if self.policy == MediaAssetReturnPolicy::ExactOnly
+                    && album.sources.get(i) != Some(&EntrySource::Recordings) { return None; }
                 let path = album.entry_path(i)?;
                 // A completed deletion cannot select a newly occupied path,
                 // even if its apparent metadata is indistinguishable.
                 if deleted && path == self.path { return None; }
                 Some((i,path,album.thumb_stamps.get(i).copied().flatten()?))
             }))
+    }
+
+    fn exact_recording_selected(&self, album: &Album) -> bool {
+        album.sources.get(album.at) == Some(&EntrySource::Recordings)
+            && album.inspected == Some(self.stamp)
+            && album.entry_path(album.at).as_ref() == Some(&self.path)
+            && album.publication_clip_current()
     }
 }
 
@@ -7943,7 +8022,7 @@ impl Gallery {
                 .find_map(|(id, y)| (id == tile).then_some(y));
             Some(MediaAssetReturn{scope:self.scope.clone()?,login,visit,
                 path:album.entry_path(album.at)?,stamp,index:album.at,
-                offset:self.steam_grid_offset,anchor_fraction})
+                offset:self.steam_grid_offset,anchor_fraction,policy:MediaAssetReturnPolicy::NearestDistinct})
         })();
     }
 
@@ -7959,7 +8038,10 @@ impl Gallery {
     }
 
     fn schedule_player_asset_return(&mut self) -> bool {
-        if self.asset_return.is_none() { return false; }
+        let Some(anchor) = self.asset_return.as_mut() else { return false; };
+        // A decoder child owns only its previously selected recording. The
+        // generic action return may recover a distinct neighbour; Player may not.
+        anchor.policy = MediaAssetReturnPolicy::ExactOnly;
         // A player return changes navigation only. An older recording/trim
         // publication or Delete refocus must not override this opened asset.
         // The operation and its separate terminal receipt are not changed.
@@ -8336,6 +8418,11 @@ impl Gallery {
 
     fn reveal_trim_output(&mut self, tile: Id) {
         self.reveal_trim_return(Some(tile));
+    }
+
+    fn exact_player_return_pending(&self) -> bool {
+        self.asset_return_pending && self.asset_return.as_ref()
+            .is_some_and(|anchor| anchor.policy == MediaAssetReturnPolicy::ExactOnly)
     }
 
     fn trim_selection_absent(&self) -> bool {
@@ -8871,6 +8958,15 @@ impl Gallery {
                         self.asset_return_pending=false;self.asset_return.take()
                     }else{None};
                     if let Some(anchor)=returned{
+                        if anchor.policy == MediaAssetReturnPolicy::ExactOnly
+                            && (!focus_new_clip || !anchor.exact_recording_selected(&album))
+                        {
+                            // The independently prepared row may have changed
+                            // between worker completion and same-visit delivery.
+                            album.clear_trim_selection();
+                            image = Some(Err(ShotError::Missing));
+                            focus_new_clip = false;
+                        }
                         let tile = (focus_new_clip && album.inspected.is_some() && !album.names.is_empty())
                             .then(|| album.tile_focus_id(album.at));
                         self.finish_steam_asset_return(anchor, tile);
@@ -8925,7 +9021,8 @@ impl Gallery {
                     self.install_album_scan(ctx, order, album, image);
                 }
                 Ok(None) => {
-                    let missing_trim = filter_reply || self.pending_trim_focus || self.trim_selection_absent();
+                    let missing_selection = filter_reply || self.pending_trim_focus
+                        || self.trim_selection_absent() || self.exact_player_return_pending();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -8939,10 +9036,11 @@ impl Gallery {
                         }
                         self.d01_cancel_edge = true;
                     }
-                    self.publish_empty_scan(false, missing_trim);
+                    self.publish_empty_scan(false, missing_selection);
                 }
                 _ => {
-                    let missing_trim = filter_reply || self.pending_trim_focus || self.trim_selection_absent();
+                    let missing_selection = filter_reply || self.pending_trim_focus
+                        || self.trim_selection_absent() || self.exact_player_return_pending();
                     if self.pending_trim_focus && !tab_changed && !sort_changed
                         && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
                     {
@@ -8956,7 +9054,7 @@ impl Gallery {
                         }
                         self.d01_cancel_edge = true;
                     }
-                    self.publish_empty_scan(true, missing_trim);
+                    self.publish_empty_scan(true, missing_selection);
                 }
             }
             // Worker wake caused this frame; update runs after painting. Repaint the installed
@@ -9178,11 +9276,7 @@ impl Gallery {
                         return (a, Some(image), focused);
                     }
                     let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)));
-                    let return_index=returning.as_ref().and_then(|anchor|
-                        if refocus { anchor.resolve_after_action(&a, true) } else { anchor.resolve(&a) });
                     a.at = if let Some(i) = wanted {
-                        i
-                    } else if let Some(i)=return_index {
                         i
                     } else if let Some(target_idx) = locate(&mut selected_path) {
                         target_idx
@@ -9216,11 +9310,10 @@ impl Gallery {
                     {
                         return (a, Some(Ok(image)), true);
                     }
-                    if returning.is_some() {
-                        // No fallback decode after a stale return. A nearest
-                        // distinct row must also prove its own current version.
-                        let origin = return_index.and_then(|i| MediaD01Origin::capture(&a, i));
-                        let (image, prepared) = a.load_gallery_selection(origin.as_ref());
+                    if let Some(anchor) = returning.as_ref() {
+                        // Once a child owns the return, ordinary browsing may
+                        // not inspect the new ordinal after a stale witness.
+                        let (image, prepared) = a.load_asset_return(anchor, refocus, &current);
                         return (a, image, prepared);
                     }
                     if steam && select_index.is_some() {
@@ -9236,7 +9329,7 @@ impl Gallery {
                         let (image, _) = a.load_gallery_selection_while(exact.as_ref(), &current);
                         return (a, image, false);
                     }
-                    // A failed trim return has no selected asset at all.
+                    // A failed trim or exact player return has no selected asset.
                     // Fresh passive inventories (including a sort or a later
                     // arrival in an empty inventory) cannot manufacture one.
                     // A real explicit row selection/new scope still works.
@@ -10799,7 +10892,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     // This legacy stage retains its existing action; recording errors use an
     // explicit Y refresh, not a newly actionable generic stage.
     let retry_shot_scan = bp.media.pending.is_none()
-        && all_game_shot_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref()).is_some();
+        && local_primary_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref()).is_some();
     if same && hit.activated && !bp.focus.moved {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
         if let Some(pos) = pointer {
@@ -15375,6 +15468,7 @@ mod tests {
         let original = MediaD01Origin::capture(&album, 0).unwrap();
         let original_path = album.entry_path(0).unwrap();
         let anchor = MediaAssetReturn {
+            policy: MediaAssetReturnPolicy::NearestDistinct,
             scope: (7, 42, temp.path().to_path_buf()), login: 3, visit: 4,
             path: original_path, stamp: a, index: 0, offset: 137.0, anchor_fraction: None,
         };
@@ -18042,6 +18136,7 @@ mod tests {
             (original.focus_id(), Some(1), Some(0.25)));
         assert_eq!(request.resolve(&[&original, &original], false).1, None, "duplicate identity is not a destination");
         let anchor = MediaAssetReturn {
+            policy: MediaAssetReturnPolicy::NearestDistinct,
             scope: (7, 42, PathBuf::from("fake")), login: 6, visit: 5,
             path: PathBuf::from("fake/clip.mp4"), stamp: original.thumb.as_ref().unwrap().stamp,
             index: 2, offset: 720.0, anchor_fraction: Some(0.25),
@@ -18128,6 +18223,7 @@ mod tests {
     fn w52_media_strip_player_return_supersedes_old_navigation_without_new_mutation() {
         let path = PathBuf::from("fake/original.mp4");
         let anchor = MediaAssetReturn {
+            policy: MediaAssetReturnPolicy::NearestDistinct,
             scope: (7, 42, PathBuf::from("fake")), login: 6, visit: 5,
             path: path.clone(), stamp: FileStamp(1, 13, 3, 4, 5, (0, 0)),
             index: 22, offset: 720.0, anchor_fraction: Some(0.25),
@@ -18146,6 +18242,70 @@ mod tests {
         assert!(!gallery.focus_after_delete && !gallery.pending_passive_scan && !gallery.pending_recording_focus);
         assert!(gallery.select_index.is_none() && gallery.confirm.is_none() && gallery.trim.is_none());
         assert!(!gallery.selection_ready(true) && !gallery.can_follow_recording_arrival());
+    }
+
+    #[test]
+    fn m47f_player_back_does_not_adopt_a_new_screenshot_or_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let reviewed = FileStamp(1, 13, 1, 4, 5, (0, 0));
+        let new = FileStamp(1, 17, 1, 4, 5, (0, 0));
+        let mut original = w44_option_album(root, [new, reviewed]);
+        original.recordings_dir = original.dir.clone();
+        original.recordings_path = Some(root.to_owned());
+        original.names = vec!["unrelated.png".into(), "opened.mp4".into()];
+        original.sources = vec![EntrySource::Primary, EntrySource::Recordings];
+        original.at = 1;
+        original.inspected = Some(reviewed);
+        original.selected_id = Some(FileIdentity(reviewed.0, reviewed.1));
+        let mut gallery = Gallery {
+            scope: Some((7, 42, root.to_owned())), album: Some(original.clone()),
+            steam_grid_offset: 137.0, ..Default::default()
+        };
+        gallery.remember_asset_return(6, 5);
+        let ordinary = gallery.asset_return.clone().unwrap();
+        assert!(gallery.schedule_player_asset_return() && gallery.exact_player_return_pending());
+        let anchor = gallery.asset_return.clone().unwrap();
+        assert!(anchor.current(gallery.scope.as_ref(), 6, 5));
+        assert!(!anchor.current(gallery.scope.as_ref(), 7, 5));
+        assert!(!anchor.current(gallery.scope.as_ref(), 6, 8));
+
+        let mut moved = original.clone();
+        moved.names.swap(0, 1);
+        moved.sources.swap(0, 1);
+        moved.thumb_stamps.swap(0, 1);
+        assert_eq!(anchor.resolve(&moved), Some(0), "same recording may move");
+        assert_eq!(anchor.resolve_after_action(&moved, true), None);
+        assert_eq!(ordinary.resolve_after_action(&moved, true), Some(1), "ordinary deletion keeps its nearest distinct row");
+
+        for mode in 0..5 {
+            let mut next = original.clone();
+            next.names[0] = "new-screenshot.png".into();
+            match mode {
+                0 => { next.names.truncate(1); }
+                1 => { next.thumb_stamps[1] = Some(new); } // same path, different file
+                2 => { next.sources[1] = EntrySource::Primary; } // unsigned row, same path/stamp
+                3 => {
+                    next.names.push("opened.mp4".into());
+                    next.sources.push(EntrySource::Recordings);
+                    next.thumb_stamps.push(Some(reviewed)); // ambiguous even with the original stamp
+                }
+                4 => next.names.clear(),
+                _ => unreachable!(),
+            }
+            assert_eq!(anchor.resolve(&next), None);
+            // This is the Gallery worker's return branch with no real files;
+            // metadata must reject before any decode/thumbnail is possible.
+            let (image, prepared) = next.load_asset_return(&anchor, false, &|| true);
+            assert!(!prepared && matches!(image, Some(Err(ShotError::Missing))));
+            assert!(next.inspected.is_none() && next.selected_id.is_none() && next.label.is_empty());
+            assert_eq!(next.at, usize::MAX);
+            assert!(next.current_kind().is_none());
+            gallery.finish_steam_asset_return(anchor.clone(), None);
+            let plan = gallery.steam_shelf_return.take().unwrap();
+            assert!(plan.live_for(5) && !plan.live_for(8) && plan.tile.is_none());
+            assert_eq!(gallery.steam_grid_offset, 137.0);
+        }
     }
 
     #[test]
@@ -18837,6 +18997,50 @@ mod tests {
     }
 
 
+    #[inline(never)]
+    fn m47f_media_fixture_storage<T>(
+        make: impl FnOnce() -> T, use_fixture: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            use_fixture(&mut value);
+        })
+    }
+
+    #[inline(never)]
+    fn m47f_with_media_fixture<T>(make: impl FnOnce() -> T, use_fixture: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut fixture = m47f_media_fixture_storage(make, use_fixture);
+        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+    }
+
+    #[inline(never)]
+    fn m47f_media_offline_replay(
+        replay: fn(&mut SteamApp, &mut BigPicture, &egui::Context), no_commands: &'static str,
+    ) {
+        let ctx = egui::Context::default();
+        m47f_with_media_fixture(
+            || SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| {
+                assert!(app.demo, "must start without a live client");
+                let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
+                app.client = client::Client::from_sender(commands);
+                app.demo = false;
+                // Preserve the same page value, but borrow it from a
+                // separate pinned allocation instead of mem::take on the
+                // already large replay stack. Restore it after painting.
+                m47f_with_media_fixture(BigPicture::default, |bp| {
+                    std::mem::swap(&mut app.bigpicture, bp);
+                    replay(app, bp, &ctx);
+                    std::mem::swap(&mut app.bigpicture, bp);
+                });
+                assert!(observed.try_recv().is_err(), "{no_commands}");
+            },
+        );
+    }
+
     #[test]
     fn m44a_media_card_activation_owns_same_frame_over_page_trigger() {
         const CHILD: &str = "AURORA_TEST_M44A_MEDIA_PAGE_CHILD";
@@ -18861,23 +19065,9 @@ mod tests {
             return;
         }
 
-        use super::*;
-        use std::future::Future;
-        use std::task::{Context, Waker};
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut fixture = Box::pin(async {
-            let ctx = egui::Context::default();
-            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-            std::future::ready(()).await;
-            assert!(app.demo, "must start without a live client");
-            let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
-            app.client = client::Client::from_sender(commands);
-            app.demo = false;
-            m44a_media_page_replay(&mut app, &ctx);
-            assert!(observed.try_recv().is_err(), "offline replay must not send a client command");
-        });
-        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        m47f_media_offline_replay(m44a_media_page_replay, "offline replay must not send a client command");
         println!("{DONE}");
     }
 
@@ -18905,28 +19095,14 @@ mod tests {
             return;
         }
 
-        use super::*;
-        use std::future::Future;
-        use std::task::{Context, Waker};
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut fixture = Box::pin(async {
-            let ctx = egui::Context::default();
-            let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-            std::future::ready(()).await;
-            assert!(app.demo, "must start without a live client");
-            let (commands, mut observed) = tokio::sync::mpsc::unbounded_channel();
-            app.client = client::Client::from_sender(commands);
-            app.demo = false;
-            m44w_media_deny_replay(&mut app, &ctx);
-            assert!(observed.try_recv().is_err(), "denial cannot send any client command");
-        });
-        assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        m47f_media_offline_replay(m44w_media_deny_replay, "denial cannot send any client command");
         println!("{DONE}");
     }
 
     #[inline(never)]
-    fn m44w_media_deny_replay(app: &mut super::SteamApp, ctx: &egui::Context) {
+    fn m44w_media_deny_replay(app: &mut super::SteamApp, bp: &mut BigPicture, ctx: &egui::Context) {
         use super::*;
         use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::accessibility::AccessibilityConfig};
         use egui::{Event, Modifiers, PointerButton, TouchPhase};
@@ -18960,7 +19136,6 @@ mod tests {
         app.state.launch_epoch = 11;
         app.state.link = client::Link::Offline;
         app.local.steam_root = root.path().to_owned();
-        let mut bp = std::mem::take(&mut app.bigpicture);
         bp.active = true;
         bp.open(Page::Media(GAME), 0.0);
         bp.skin.set_skin_and_apply_ctx(ctx, ActiveSkin::SteamGameMode);
@@ -18994,7 +19169,7 @@ mod tests {
                         let mut frame = Frame { app, actions: &mut actions, t: ui::Theme::default(),
                             s: 1.42, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
                             lb: false, rb: false, start: false, stick_scroll: 0.0 };
-                        page_steam(&mut bp, ui, &mut frame, GAME, view, same, true);
+                        page_steam(bp, ui, &mut frame, GAME, view, same, true);
                         bp.focus.end(&[], chosen);
                     });
                     textures.finish(&mut out);
@@ -19023,11 +19198,10 @@ mod tests {
                 assert_eq!(paint(true, false, vec![]), 1, "an old scope cannot produce another notice");
             }
         }
-        app.bigpicture = bp;
     }
 
     #[inline(never)]
-    fn m44a_media_page_replay(app: &mut super::SteamApp, ctx: &egui::Context) {
+    fn m44a_media_page_replay(app: &mut super::SteamApp, bp: &mut BigPicture, ctx: &egui::Context) {
         use super::*;
         use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::accessibility::AccessibilityConfig};
         use egui::{Event, Modifiers, PointerButton, TouchPhase};
@@ -19052,7 +19226,6 @@ mod tests {
         app.state.launch_epoch = 11;
         app.state.link = client::Link::Offline;
         app.local.steam_root = root.path().to_owned();
-        let mut bp = std::mem::take(&mut app.bigpicture);
         bp.active = true;
         bp.open(Page::Media(GAME), 0.0);
         bp.skin.set_skin_and_apply_ctx(ctx, ActiveSkin::SteamGameMode);
@@ -19101,19 +19274,19 @@ mod tests {
                     };
                     // Obtain the real other endpoint with the very same projection,
                     // including the real layout and clipping for the active view.
-                    setup(&mut bp);
-                    for _ in 0..3 { paint(&mut bp, false, false, false, vec![]); }
+                    setup(bp);
+                    for _ in 0..3 { paint(bp, false, false, false, vec![]); }
                     assert_eq!(bp.focus.current, Some(chosen));
-                    paint(&mut bp, false, true, true, vec![]);
+                    paint(bp, false, true, true, vec![]);
                     assert_eq!(bp.focus.current, Some(chosen), "dual triggers are neutral");
                     assert!(bp.media.pending.is_none(), "neutral triggers must not inspect");
-                    paint(&mut bp, false, touch, !touch, vec![]);
+                    paint(bp, false, touch, !touch, vec![]);
                     let other = bp.media.pending_focus.expect("independent trigger must admit a page destination");
                     assert_ne!(other, chosen, "{mode:?} {scale} must contain a distinct page target");
                     assert!(bp.media.pending.is_some(), "page target must be a selectable local row");
 
-                    setup(&mut bp);
-                    for _ in 0..3 { paint(&mut bp, false, false, false, vec![]); }
+                    setup(bp);
+                    for _ in 0..3 { paint(bp, false, false, false, vec![]); }
                     let hit = ctx.read_response(chosen).expect("chosen row must be painted");
                     assert!(hit.interact_rect.is_positive(), "chosen row must be interactive");
                     let pos = hit.interact_rect.center();
@@ -19125,13 +19298,13 @@ mod tests {
                         let button = |pressed| Event::PointerButton {
                             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
                         };
-                        paint(&mut bp, false, false, false,
+                        paint(bp, false, false, false,
                             vec![contact(TouchPhase::Start), Event::PointerMoved(pos), button(true)]);
                         assert!(bp.media.pending.is_none(), "down alone must not inspect");
-                        paint(&mut bp, false, true, false,
+                        paint(bp, false, true, false,
                             vec![contact(TouchPhase::End), button(false)]);
                     } else {
-                        paint(&mut bp, true, false, true, vec![]);
+                        paint(bp, true, false, true, vec![]);
                     }
                     assert_eq!(bp.focus.current, Some(chosen), "{mode:?} {scale}: preserve A, not {other:?}");
                     assert!(bp.media.pending.is_some(), "accepted A must reach Gallery::update");
@@ -19149,7 +19322,7 @@ mod tests {
                     let (tx, rx) = oneshot::channel();
                     assert!(tx.send(reply).is_ok());
                     bp.media.pending = Some(rx);
-                    paint(&mut bp, false, false, false, vec![]);
+                    paint(bp, false, false, false, vec![]);
                     let inspected = bp.media.album.as_ref().unwrap();
                     assert_eq!(inspected.entry_path(inspected.at).as_ref(), Some(&path));
                     assert_eq!(inspected.inspected, Some(stamp), "only the exact activated version was read");
@@ -19158,7 +19331,6 @@ mod tests {
                 }
             }
         }
-        app.bigpicture = bp;
     }
 
 
@@ -20055,6 +20227,7 @@ mod tests {
         let mut gallery = Gallery::default();
         gallery.begin_trim(&mut focus, draft.clone());
         gallery.asset_return = Some(MediaAssetReturn {
+            policy: MediaAssetReturnPolicy::NearestDistinct,
             scope: (7, 42, PathBuf::from("synthetic-root")),
             login: 3,
             visit: 4,
@@ -21665,6 +21838,57 @@ mod tests {
         let mut out = ebml_header;
         out.extend_from_slice(&segment);
         out
+    }
+
+    #[test]
+    fn m47f_failed_screenshot_source_keeps_only_the_independent_owned_recording() {
+        use std::io::ErrorKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let rec = base.join("recordings");
+        let fake_target = base.join("not-the-owner-screenshot-root");
+        std::fs::create_dir_all(&fake_target).unwrap();
+        std::fs::write(fake_target.join("do-not-follow.png"), b"synthetic filename metadata").unwrap();
+        std::fs::create_dir(&rec).unwrap();
+        let saved = rec.join("aurora_clip_42_100.mkv");
+        let foreign = rec.join("aurora_clip_43_200.mkv");
+        for clip in [&saved, &foreign] { std::fs::write(clip, synthetic_mkv(Some(2500))).unwrap(); }
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 1, output: "fixture".into() };
+        recording::persist_fixture_recording_asset(&rec, &scope, 1, &saved, 2500).unwrap();
+        let assets = recording::owned_recording_assets(&rec, 7);
+
+        let denied_root = base.join("not-a-directory");
+        std::fs::write(&denied_root, b"regular file, not a directory").unwrap();
+        let denied_child = base.join("child-anchor");
+        let denied_remote = source(&denied_child, 7, 0, false, || unreachable!()).unwrap().1;
+        std::fs::create_dir_all(denied_remote.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&fake_target, &denied_remote).unwrap();
+        let scan = |root: &Path, owner, game, tab, current: &dyn Fn() -> bool| {
+            scan_filtered_with_readers(root, owner, game, false, SortOrder::Name, tab, Some(&rec),
+                Some(&assets), &mut ViewerDirs::default(), &|| current(), &open_game_shot_dir,
+                &|p| {
+                    assert_ne!(tab, MediaTab::Screenshots, "Screenshots never opens private recordings");
+                    open_dir_no_symlinks(p)
+                }, &|p| std::fs::read_dir(p))
+        };
+
+        for (root, game) in [(&denied_root, 0), (&denied_root, 42), (&denied_child, 42)] {
+            let album = scan(root, 7, game, MediaTab::All, &|| true).unwrap().unwrap();
+            assert!(album.incomplete_game_shots && album.recording_read == RecordingRead::Complete);
+            assert_eq!(album.sources.as_slice(), &[EntrySource::Recordings]);
+            assert_eq!(album.entry_path(0).as_ref(), Some(&saved));
+            assert!(local_scan_notice(true, game, false, MediaTab::All, false, Some(&album))
+                .is_some_and(|message| message.contains(t!("Scan incomplete"))));
+            assert!(scan(root, 7, game, MediaTab::Screenshots, &|| true).is_err());
+        }
+        let clips = scan(&denied_root, 7, 0, MediaTab::Clips, &|| true).unwrap().unwrap();
+        assert!(!clips.incomplete_game_shots && clips.entry_path(0).as_ref() == Some(&saved));
+        let wrong_game = scan(&denied_root, 7, 43, MediaTab::All, &|| true).unwrap().unwrap();
+        assert!(wrong_game.names.is_empty() && wrong_game.incomplete_game_shots);
+        let wrong_owner = scan(&denied_root, 8, 42, MediaTab::All, &|| true).unwrap().unwrap();
+        assert!(wrong_owner.names.is_empty() && wrong_owner.incomplete_game_shots);
+        assert_eq!(scan(&denied_root, 7, 42, MediaTab::All, &|| false).err().unwrap().kind(), ErrorKind::Interrupted);
+        assert_eq!(scan(&denied_root, 0, 42, MediaTab::All, &|| true).err().unwrap().kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

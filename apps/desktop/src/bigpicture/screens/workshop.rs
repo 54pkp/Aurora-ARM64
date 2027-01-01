@@ -9896,8 +9896,10 @@ mod tests {
         assert!(!bp.focus.by_pointer);
     }
 
-    fn m42h_managed_subscriptions() -> BigPicture {
-        let mut bp = BigPicture::default();
+    // Independent reconnect scenarios must not keep full UI owners in the libtest frame.
+    #[inline(never)]
+    fn m42h_managed_subscriptions() -> Box<BigPicture> {
+        let mut bp = Box::<BigPicture>::default();
         bp.workshop.bind(41);
         bp.workshop.set_language("english");
         bp.open(Page::GameManage(620), 1.0);
@@ -10001,7 +10003,7 @@ mod tests {
         assert!(bp.workshop.catalog_return.is_none());
     }
 
-    fn m45j_reconnecting_subscriptions() -> (BigPicture, u64) {
+    fn m45j_reconnecting_subscriptions() -> (Box<BigPicture>, u64) {
         let mut bp = m42h_managed_subscriptions();
         let tab = WorkshopTab::Subscribed;
         bp.workshop.observe_detail_epoch(41, 12);

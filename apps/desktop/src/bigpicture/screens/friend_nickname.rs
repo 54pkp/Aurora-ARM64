@@ -818,16 +818,32 @@ mod tests {
             for old_outcome in [client::NicknameOutcome::Observed, client::NicknameOutcome::Rejected] {
                 let mut bp = BigPicture::default();
                 bp.open(Page::Friend(13), 1.0);
-                let current = scope(&bp, app, 13).expect("synthetic live page");
+                // Go through the real, witnessed friend action before seeding
+                // the demo-only receipt. An unpainted page return can reveal
+                // focus but cannot witness a Back, even if it paints the text.
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                bp.focus.current = Some(opener);
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+                assert!(close_keyboard(&mut bp));
                 let (reply, receipt) = std::sync::mpsc::channel();
-                let mut edit = Editor::new(current, ctx.cumulative_frame_nr(), None, opener);
-                edit.keyboard = false;
+                let edit = bp.friend_nickname.as_mut().expect("witnessed nickname opener");
+                assert_eq!(edit.scope.friend.recipient, 13);
                 edit.text = "first private draft".to_owned();
                 edit.advance(Stage::Pending(PendingReceipt::Synthetic(receipt), Instant::now() + Duration::from_secs(15)));
-                bp.focus.current = Some(edit.id("cancel"));
-                bp.friend_nickname = Some(edit);
+                let cancel = edit.id("cancel");
+                redirect(&mut bp, cancel);
                 let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
                 assert!(labels.iter().any(|label| label == t!("Waiting for confirmation")));
+                let edit = bp.friend_nickname.as_ref().expect("Pending before receipt");
+                let cache = Id::unique(("bp-friend-invite-witness", ctx.viewport_id(), 14u8));
+                let witness = ctx.data(|d| {
+                    d.get_temp::<FriendInviteWitness<(u64, u64, u64, &'static str)>>(cache)
+                }).expect("Pending Back was fully presented");
+                assert!(witness.focused);
+                assert_eq!(witness.frame.checked_add(1), Some(ctx.cumulative_frame_nr()));
+                assert!(witness.shown.scope == edit.scope.friend);
+                assert_eq!(witness.shown.action, (edit.instance, edit.revision, edit.final_revision, "cancel"));
                 reply.send(old_outcome).unwrap();
                 nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
                 assert!(bp.friend_nickname.is_none(), "presented Back must beat a result in that frame");

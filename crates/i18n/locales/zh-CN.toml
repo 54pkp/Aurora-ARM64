@@ -7927,3 +7927,5 @@
 "Replay was not saved: the MP4 duration does not match the decoded video." = "回放未保存：MP4 时长与解码后的视频时长不一致。"
 "Not enough storage for the Vulkan shader cache." = "Vulkan 着色器缓存的可用存储空间不足。"
 "Vulkan shader inputs or their verification record changed." = "Vulkan 着色器的输入或验证记录已发生变化。"
+"Background not saved. Choose a valid image wider than it is tall." = "背景未保存。请选择宽度大于高度的有效图片。"
+"On Steam’s Store Preferences page, find Feedback Preferences. Aurora does not read or save this setting." = "在 Steam 的商店偏好设置页面中找到“反馈偏好设置”。Aurora 不读取或保存此设置。"

@@ -2658,11 +2658,18 @@ impl OskState {
         pending.ticket.take(ctx)
     }
 
+    fn candidate_reader_owner_live(&self, owner: LauncherCaretScope) -> bool {
+        self.active_target == Some(owner.field.target()) && !self.local_draft && !self.cancel_owner
+            && !self.game_layer_back && !self.preview_only && self.pinyin_enabled && self.composing()
+            && self.extended_popup.is_none() && self.emoji_tint_popup.is_none() && !self.emoji_mode
+            && !self.symbols && self.steam_extra_page == SteamExtraPage::Keyboard
+            && self.opened_at.is_some()
+    }
+
     fn candidate_reader_semantic(&self, owner: LauncherCaretScope, slot_id: Id) -> Option<Id> {
-        if self.active_target != Some(owner.field.target()) || self.local_draft || self.cancel_owner
-            || self.game_layer_back || self.preview_only || !self.pinyin_enabled || !self.composing()
-            || self.extended_popup.is_some() || self.emoji_tint_popup.is_some() || self.emoji_mode || self.symbols
-            || self.steam_extra_page != SteamExtraPage::Keyboard || self.focus.current != Some(slot_id) { return None; }
+        if !self.candidate_reader_owner_live(owner) || self.focus.current != Some(slot_id) {
+            return None;
+        }
         Some(Id::unique(("public-osk-position", owner.field.target(), self.reader_visit, self.opened_at?.to_bits(),
             self.native_layout_revision, self.pinyin.revision(), self.pinyin.page(), slot_id)))
     }
@@ -9785,8 +9792,9 @@ fn draw_panel(
     // Space, Done and number keys can also confirm a word on release.
     let holding_word = pointer_down_cap.is_some_and(|id| caps.iter().any(|cap| cap.id == id && cap.op.confirms_word()));
     let previous_revision = state.pinyin.revision();
-    let reader_quiet = operations.is_empty() && shortcut.is_none() && !native_extended_competing
-        && !pressed && !released && !stale_pointer && !retired_candidate_touch && !pointer_scrolled;
+    let reader_input = operations.is_empty() && shortcut.is_none() && !native_extended_competing
+        && !released && !stale_pointer && !retired_candidate_touch && !pointer_scrolled;
+    let reader_quiet = reader_input && !pressed;
     for (id, op) in operations {
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
@@ -9825,6 +9833,20 @@ fn draw_panel(
     // controller types a letter. A click is reported only on release.
     if holding_word && state.pinyin.revision() != previous_revision {
         state.ignore_pointer_release = true;
+    }
+    if reader_input && actions.is_empty() && pressed && down
+        && candidate_reader_field(ui.ctx()).is_some_and(|owner| state.candidate_reader_owner_live(owner))
+        && let Some(id) = candidate_reader_native_focus(
+            state.native_candidate_press, candidate_frame, candidate_view, pointer_down_cap,
+            caps, cap_scope, &state.focus,
+        )
+    {
+        // Native touch may arrive with no preceding cursor position. Move only
+        // logical focus; the reader must still wait for freshly painted evidence.
+        state.focus.current = Some(id);
+        state.focus.by_pointer = true;
+        state.focus.changed_at = now;
+        ui.ctx().request_repaint();
     }
     if reader_quiet && actions.is_empty() && let Some((owner, id, semantic, pos)) = reader_paint
         && (!down || state.native_candidate_press.is_some_and(|press|
@@ -10016,6 +10038,26 @@ struct NativeCandidatePress {
     clip: Rect,
     view: Id,
     frame: u64,
+}
+
+// Caller has already run the native guard for this frame. A captured page
+// arrow, a projected mouse hold, and an old composition cannot move speech focus.
+fn candidate_reader_native_focus(
+    capture: Option<NativeCandidatePress>,
+    frame: u64,
+    view: Id,
+    projected_down: Option<Id>,
+    caps: &[RenderedCap],
+    scope: CapScope,
+    focus: &Focus,
+) -> Option<Id> {
+    let press = capture?;
+    (press.frame == frame && press.view == view && press.clip == scope.clip
+        && projected_down == Some(press.cap) && focus.exists(press.cap)
+        && focus.current != Some(press.cap)
+        && caps.iter().any(|c| c.id == press.cap && c.rect == press.rect
+            && scope.live(c.rect) && matches!(c.op, KeyOp::Candidate(_))))
+        .then_some(press.cap)
 }
 
 /// Native contact identity is a second, negative gate on the projected
@@ -19341,11 +19383,15 @@ mod tests {
         frame(&mut state, neutral, allowed, None, vec![], false);
         frame(&mut state, neutral, allowed, None, vec![], false);
         let point = w41_cap_rect(&state, key(1)).center();
-        // The real projected pointer and native finger move focus. Keep its ordinary
-        // click/release path intact: speaking must neither commit nor synthesize a key.
+        // A fresh native contact has no preceding mouse position. Its validated
+        // capture moves focus without committing a word, reusing a prior painted
+        // position, or making the press frame speak.
+        assert!(ctx.input(|i| i.pointer.latest_pos()).is_none());
         let start = w52_native_extended_edge(point, 71, egui::TouchPhase::Start);
         let (actions, spoken) = frame(&mut state, neutral, allowed, None, start, false);
         assert!(actions.is_empty() && spoken.is_empty());
+        assert_eq!(state.native_candidate_press.map(|press| press.cap), Some(key(1)));
+        assert_eq!(state.focus.current, Some(key(1)));
         let moved = || w52_native_extended_edge(point, 71, egui::TouchPhase::Move);
         let held1 = frame(&mut state, neutral, allowed, None, moved(), false);
         let held2 = frame(&mut state, neutral, allowed, None, moved(), false);
