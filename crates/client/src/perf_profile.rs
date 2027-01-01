@@ -3365,3 +3365,81 @@ fn w52_new_disabled_game_inherits_the_resume_cap_once() {
     assert_eq!(reopened.remembered_fps(game), None);
     assert_eq!(reopened.remembered_fps(None), Some(FpsLimit::Fps120));
 }
+
+#[cfg(test)]
+#[test]
+fn m45g_dormant_off_profile_survives_global_edits_and_late_save_receipt() {
+    use FpsLimit::{Fps24, Fps120, Off};
+    use ProfilePersistenceStatus::{Pending, Verified};
+
+    let id = 42;
+    let app = Some(id);
+    let mut store = ProfileStore::default();
+    assert!(store.set_per_game_enabled(id, true));
+    assert!(store.update_active(app, |p| {
+        p.fps_limit = Fps120;
+        p.refresh_target = RefreshTarget::Hz120;
+        p.scaling_mode = ScalingMode::Integer;
+        p.overlay_level = OverlayLevel::Detailed;
+    }));
+    assert!(store.update_active(app, |p| p.fps_limit = Off));
+    let game = store.active_profile(app);
+    assert_eq!(
+        (game.fps_limit, game.scaling_mode, game.overlay_level),
+        (Off, ScalingMode::Integer, OverlayLevel::Detailed)
+    );
+    assert_eq!(game.refresh_target, RefreshTarget::Hz120);
+    let mut saves = ProfilePersistenceTracker::default();
+    saves.load(&store, LoadStatus::Loaded, 10);
+
+    assert!(store.set_per_game_enabled(id, false));
+    saves.record_selection(11, &store, false);
+    let dormant = store.clone();
+    assert!(store.update_active(app, |p| {
+        p.fps_limit = Fps24;
+        p.refresh_target = RefreshTarget::Hz60;
+        p.scaling_mode = ScalingMode::Fit;
+        p.overlay_level = OverlayLevel::HorizontalBar;
+    }));
+    assert!(store.update_active(app, |p| p.fps_limit = Off));
+    assert_eq!(dormant.changed_scopes(&store), [ProfileScope::Global]);
+    saves.record_selection(12, &store, false);
+
+    let mut reopened: ProfileStore =
+        serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+    reopened.sanitize();
+    let global = reopened.active_profile(None);
+    assert!(!reopened.is_per_game_enabled(app));
+    assert_eq!(
+        (global.fps_limit, global.scaling_mode, global.overlay_level),
+        (Off, ScalingMode::Fit, OverlayLevel::HorizontalBar)
+    );
+    assert_eq!(global.refresh_target, RefreshTarget::Hz60);
+    assert_eq!(reopened.active_profile(app), global);
+    assert_eq!(reopened.remembered_fps(app), Some(Fps24));
+    assert_eq!(reopened.launch_profile(app, None), global);
+    let closed = reopened.clone();
+    assert!(reopened.set_per_game_enabled(id, true));
+    saves.record_selection(13, &reopened, false);
+
+    // Both caps are Off. A verified save of the closed game and updated
+    // global settings can certify Global, not the newly reopened override.
+    assert!(saves.accept_verified(12, closed));
+    assert_eq!(saves.status(&reopened, None), Verified);
+    assert_eq!(saves.status(&reopened, app), Pending);
+    assert!(!saves.accept_verified(11, dormant));
+    assert_eq!(reopened.active_profile(app), game);
+    assert_eq!(
+        reopened.launch_profile(app, Some(ScalingMode::Stretch)),
+        game
+    );
+    assert_eq!(reopened.remembered_fps(app), Some(Fps120));
+    assert!(saves.accept_verified(13, reopened.clone()));
+    assert_eq!(saves.status(&reopened, app), Verified);
+
+    let resume = reopened.remembered_fps(app).unwrap();
+    assert!(reopened.update_active(app, |p| p.fps_limit = resume));
+    assert_eq!(reopened.launch_profile(app, None).fps_limit, Fps120);
+    assert_eq!(reopened.active_profile(None), global);
+    assert_eq!(reopened.remembered_fps(None), Some(Fps24));
+}
