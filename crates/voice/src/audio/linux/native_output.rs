@@ -2690,6 +2690,78 @@ mod tests {
     }
 
     #[test]
+    fn m43t_short_preproof_silence_does_not_count_across_quantum_change() {
+        use super::super::{Pull, Signal};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let base = PcmTime::now();
+        let signal = Signal::default();
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let mut playout = Playout::new(0);
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let calls = pulls.clone();
+        let mut pull: Pull = Box::new(move |out| {
+            let frame = calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(out.len(), FRAME);
+            for (i, value) in out.iter_mut().enumerate() {
+                // Exact digital zero from a valid mixed period is not the
+                // forced silence submitted before route proof.
+                *value = if frame == 0 { 0.0 } else { (frame * FRAME + i + 1) as f32 / 32768.0 };
+            }
+        });
+        let mut pcm = [i16::MIN; 1024 * 2];
+
+        // The driver accepts this short startup quantum, but there is no
+        // admitted mixer output and it must not contribute to readiness.
+        let startup = FRAME - 60;
+        let proof = &mut pcm[..startup * 2];
+        let mut chunk = playout.staged.fill_checked(&mut pull, &signal, &q, 0, false, proof, || base);
+        playout.prepare_submit(&signal, &q, base, &mut chunk, proof);
+        assert!(!chunk.media_ok);
+        assert!(proof.iter().all(|&s| s == 0));
+        assert!(playout.complete_submit(&signal, &q, &chunk, proof, startup, NS, base).unwrap());
+        assert!(pcm[startup * 2..].iter().all(|&s| s == i16::MIN));
+        assert_eq!(pulls.load(Ordering::Relaxed), 0);
+        assert_eq!(playout.accepted, startup as u64);
+        assert_eq!(playout.stable_samples, 0);
+        assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 1);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+        assert!(playout.history.ticket.is_none());
+
+        signal.arm_pcm_watch(at(base, 1));
+        assert!(signal.verify());
+        let mut mixed = 0;
+        for (index, n) in [127, 1024, 64, 705].into_iter().enumerate() {
+            let ms = 2 + index as u64 * 10;
+            let now = at(base, ms);
+            pcm.fill(i16::MIN);
+            let buf = &mut pcm[..n * 2];
+            let mut chunk = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, buf, || now);
+            playout.prepare_submit(&signal, &q, now, &mut chunk, buf);
+            assert!(chunk.media_ok && chunk.contiguous && chunk.ticket.is_some());
+            for (i, stereo) in buf.chunks_exact(2).enumerate() {
+                let pos = mixed + i;
+                let expected = if pos < FRAME { 0 } else { (pos + 1) as i16 };
+                assert_eq!(stereo, &[expected; 2], "mixed sample {pos}");
+            }
+            assert!(playout.complete_submit(&signal, &q, &chunk, buf, n, NS + ms * 1_000_000, now).unwrap());
+            assert!(pcm[n * 2..].iter().all(|&s| s == i16::MIN));
+            mixed += n;
+            assert_eq!(pulls.load(Ordering::Relaxed), mixed.div_ceil(FRAME));
+            assert_eq!(playout.accepted, (startup + mixed) as u64);
+            assert_eq!(playout.history.start, startup as u64);
+            assert_eq!(playout.history.end, playout.accepted);
+            assert_eq!(playout.stable_samples, mixed % FRAME);
+            assert_eq!(signal.io_pulse.load(Ordering::Relaxed), (index + 2) as u64);
+            assert_eq!(signal.pulse.load(Ordering::Relaxed), (mixed / FRAME) as u64);
+        }
+        assert_eq!(mixed, FRAME * 2);
+        // Queue accounting isn't a playback-clock receipt.
+        assert!(q.try_copy(scope(14), at(base, 40), &mut [0.0; PLAYED_WINDOW]).is_none());
+    }
+
+    #[test]
     fn m42v_same_name_replacement_first_partial_mute_and_late_old_return() {
         use super::super::{OutputRetirement, Pull, Signal};
         use crate::audio::DeviceRoute;
