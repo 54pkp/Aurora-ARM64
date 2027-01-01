@@ -4187,9 +4187,17 @@ impl<M> SteamModelCache<M> {
 }
 
 type HomeModelCache = SteamModelCache<super::steam_ui::home::HomeModel>;
+type PendingCollectionKeys = std::sync::Arc<[super::steam_ui::library::CollectionKey]>;
+
+struct LibraryModelAndPending {
+    model: std::sync::Arc<super::steam_ui::library::LibraryModel>,
+    pending: PendingCollectionKeys,
+}
+
 #[derive(Clone)]
 struct LibraryModelCache {
     fingerprint: u64,
+    pending: PendingCollectionKeys,
     model: std::sync::Arc<super::steam_ui::library::LibraryModel>,
     installed: InstalledCardProjection,
 }
@@ -11166,6 +11174,11 @@ fn w53_library_projection_retires_when_unpainted_personal_date_becomes_valid() {
 
 pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
+    cached_library_model_and_pending(bp, ui, f, collect_languages).model
+}
+
+fn cached_library_model_and_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+    -> LibraryModelAndPending {
     let inputs = steam_library_inputs(bp, ui, f);
     let fp = steam_library_fingerprint(bp, ui, f, &inputs, collect_languages);
     let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
@@ -11186,9 +11199,9 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         if !current_stamp.demo {
             super::steam_ui::library::publish_installed_card_copies(ui, &cache.model, copies);
         }
-        return cache.model;
+        return LibraryModelAndPending { model: cache.model, pending: cache.pending };
     }
-    let (model, installed) = build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs);
+    let (model, installed, pending) = build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs);
     let model = std::sync::Arc::new(model);
     let clock = library_projection_sort_clock(sort_now, &model.games, &model.shortcuts, library_raw_personal_dates(f.app));
     let copies = if f.app.exiting { Default::default() }
@@ -11197,10 +11210,10 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
         super::steam_ui::library::publish_installed_card_copies(ui, &model, copies);
     }
     ui.ctx().data_mut(|d| {
-        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone(), installed });
+        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone(), installed, pending: pending.clone() });
         d.insert_temp(clock_key, clock);
     });
-    model
+    LibraryModelAndPending { model, pending }
 }
 
 // The Filter/Sort overlay owns its return type; do not deep-clone a cached grid
@@ -11678,7 +11691,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 }
 
 fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
-    -> (super::steam_ui::library::LibraryModel, InstalledCardProjection) {
+    -> (super::steam_ui::library::LibraryModel, InstalledCardProjection, PendingCollectionKeys) {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
         LibraryTab, LibraryTabCounts,
@@ -11706,6 +11719,10 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
     let dynamic = collections_snapshot.dynamic.as_slice();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
+    // Only keys observed in this very Shelf enumeration can be pending. Never
+    // preserve a count, member list, name, or action for an unresolved card.
+    #[allow(unused_mut)]
+    let mut pending = Vec::new();
     let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
     insert_authorized_static_collections(&mut collection_index, owner, steam_collections, hidden);
@@ -11735,6 +11752,10 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
                 // header and a safe Back, never its cached members or count.
                 collection_index.insert(key, name, BTreeSet::new(), true);
                 local_drill_pending = true;
+            } else if super::identity::viewer(&f.app.state) == Some(owner)
+                && f.app.state.launch_epoch != 0 && bp.steam_library_tab == LibraryTab::Collections
+                && bp.steam_library_collection.is_none() {
+                pending.push(key);
             } else if bp.steam_library_tab != LibraryTab::Collections {
                 // Other tab headers count groups, not unresolved members.
                 collection_index.insert(key, name, BTreeSet::new(), true);
@@ -12302,7 +12323,7 @@ fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &
         loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam),
-    }, installed)
+    }, installed, pending.into())
 }
 
 #[derive(Clone)]
@@ -12312,6 +12333,7 @@ struct CollectionReturn {
     key: super::steam_ui::library::CollectionKey,
     opener: Id,
     scroll: super::focus::Scroller,
+    waiting: bool,
 }
 
 fn collection_return_slot(bp: &BigPicture) -> Id {
@@ -12321,7 +12343,7 @@ fn collection_return_slot(bp: &BigPicture) -> Id {
 fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, login:u64, key: &super::steam_ui::library::CollectionKey) {
     let slot = collection_return_slot(bp);
     let saved = bp.focus.current.filter(|_|login!=0).map(|opener| CollectionReturn {
-        visit: bp.page_focus_epoch, login, key: key.clone(), opener, scroll: *bp.scroller("page"),
+        visit: bp.page_focus_epoch, login, key: key.clone(), opener, scroll: *bp.scroller("page"), waiting: false,
     });
     ctx.data_mut(|data| {
         data.remove::<CollectionReturn>(slot);
@@ -12334,17 +12356,29 @@ fn remember_collection_return(bp: &mut BigPicture, ctx: &egui::Context, login:u6
 fn restore_collection_return(
     bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId, login:u64,
     parent_interactive: bool, cards: &[super::steam_ui::library::LibraryCollectionCard],
+    pending: &[super::steam_ui::library::CollectionKey],
 ) -> Option<Option<Id>> {
     if !parent_interactive { return None; }
     let slot = collection_return_slot(bp);
-    let saved = ctx.data_mut(|d| {
-        let saved = d.get_temp::<CollectionReturn>(slot)?;
-        d.remove::<CollectionReturn>(slot);
-        Some(saved)
-    })?;
-    if saved.visit != bp.page_focus_epoch { return None; }
-    let valid = login!=0 && login==saved.login && saved.key.owner() == owner
-        && cards.iter().filter(|card| card.key == saved.key).count()==1;
+    let mut saved = ctx.data(|d| d.get_temp::<CollectionReturn>(slot))?;
+    if saved.visit != bp.page_focus_epoch {
+        ctx.data_mut(|d| d.remove::<CollectionReturn>(slot));
+        return None;
+    }
+    let same = login != 0 && login == saved.login && saved.key.owner() == owner;
+    let matches = cards.iter().filter(|card| card.key == saved.key).count();
+    if same && matches == 0 && pending.iter().filter(|key| **key == saved.key).count() == 1 {
+        if saved.waiting { return None; } // warm waiting frames do not block fresh navigation
+        saved.waiting = true;
+        ctx.data_mut(|d| d.insert_temp(slot, saved));
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.current = None;
+        *bp.scroller("page") = Default::default();
+        return Some(None); // reject the departing child's action on the first root paint
+    }
+    ctx.data_mut(|d| d.remove::<CollectionReturn>(slot));
+    let valid = same && matches == 1 && !pending.contains(&saved.key);
     *bp.scroller("page") = if valid { saved.scroll } else { Default::default() };
     bp.focus.current = valid.then_some(saved.opener);
     bp.focus.by_pointer = false;
@@ -12399,25 +12433,65 @@ fn collection_return_restores_exact_card_and_scroll_once() {
         remember_collection_return(&mut bp, &ctx, 9, &source);
         bp.focus.current = None;
         *bp.scroller("page") = Default::default();
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, false, &cards), None);
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), Some(expect_restore.then_some(opener)));
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, false, &cards, &[]), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards, &[]), Some(expect_restore.then_some(opener)));
         assert_eq!(bp.focus.current, expect_restore.then_some(opener));
         let s = bp.scroller("page");
         assert_eq!((s.pos, s.target), if expect_restore { (412.0, 435.0) } else { (0.0, 0.0) });
-        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards), None);
+        assert_eq!(restore_collection_return(&mut bp, &ctx, owner, 9, true, &cards, &[]), None);
     }
     bp.focus.current = Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 10, true, &[card(source.clone())]), Some(None));
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 10, true, &[card(source.clone())], &[]), Some(None));
     bp.focus.current=Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source.clone()),card(source.clone())]), Some(None));
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source.clone()),card(source.clone())], &[]), Some(None));
     bp.focus.current=Some(opener);
     remember_collection_return(&mut bp, &ctx, 9, &source);
     bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
     bp.focus.current = None;
-    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source)]), None);
+    assert_eq!(restore_collection_return(&mut bp, &ctx, 7, 9, true, &[card(source)], &[]), None);
     assert_eq!(bp.focus.current, None);
+}
+
+#[test]
+fn w53_pending_local_collection_return_requires_the_original_projected_key() {
+    use super::steam_ui::library::{CollectionKey, LibraryCollectionCard, collection_card_id};
+    let key = CollectionKey::LocalGroup { owner: 7, id: 13 };
+    let other = CollectionKey::LocalGroup { owner: 7, id: 14 };
+    let make_card = |key| LibraryCollectionCard { key, name: "Same title".into(), count: 0,
+        eligible_total: Some(0), read_only_steam: false, collage_apps: vec![],
+        typed_collage: vec![], typed_missing: 0 };
+    for outcome in ["ready-empty", "deleted", "filtered", "same-title", "owner", "login", "visit"] {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let opener = collection_card_id(&key);
+        bp.focus.current = Some(opener);
+        bp.scroller("page").pos = 210.0;
+        bp.scroller("page").target = 244.0;
+        remember_collection_return(&mut bp, &ctx, 9, &key);
+        // A retained drill paint must not consume the eventual root return.
+        let absent = [make_card(other.clone())];
+        let unresolved = std::slice::from_ref(&key);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,false,&absent,unresolved),None);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&absent,unresolved),Some(None));
+        assert_ne!(bp.focus.current,Some(opener));
+        assert_eq!(bp.scroller("page").pos,0.0);
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&absent,unresolved),None);
+        let cards = match outcome {
+            "deleted" | "filtered" => vec![],
+            "same-title" => vec![make_card(other.clone())],
+            _ => vec![make_card(other.clone()),make_card(key.clone())],
+        };
+        if outcome=="visit" { bp.page_focus_epoch+=1; }
+        let current = restore_collection_return(&mut bp,&ctx,if outcome=="owner" { 8 } else { 7 },
+            if outcome=="login" { 10 } else { 9 },true,&cards,&[]);
+        let valid = outcome == "ready-empty";
+        assert_eq!(current, (outcome!="visit").then_some(valid.then_some(opener)), "{outcome}");
+        let sc = bp.scroller("page");
+        assert_eq!((sc.pos,sc.target),if valid { (210.0,244.0) } else { (0.0,0.0) }, "{outcome}");
+        assert_eq!(restore_collection_return(&mut bp,&ctx,7,9,true,&[make_card(key.clone())],&[]),None);
+    }
 }
 
 /// A new facet collection is a child of the *actual* filter drawer. An
@@ -13239,7 +13313,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             *bp.scroller("page") = saved.scroll;
             invalidate_import_discovery(ui.ctx());
         }
-        let model = cached_library_model(bp, ui, f, false);
+        let LibraryModelAndPending { model, pending } = cached_library_model_and_pending(bp, ui, f, false);
         let import_transition = super::shortcuts::library_import_transition(ui.ctx());
         if import_transition {
             bp.focus.pause_frame();
@@ -13251,7 +13325,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             && model.active_tab == super::steam_ui::library::LibraryTab::Collections
             && model.drilled_collection.is_none();
         let restored = restore_collection_return(bp, ui.ctx(), super::identity::viewer(&f.app.state).unwrap_or(0),
-            f.app.state.launch_epoch, collection_interactive, &model.collections);
+            f.app.state.launch_epoch, collection_interactive, &model.collections, &pending);
         // The host sampled the (possibly deleted) child offset before this call.
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
@@ -19026,10 +19100,22 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         client::device_emulation::effective_policy(id).preset));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let device_preset_label = None;
+    // Read only the existing scoped Library receipt. In particular, observing
+    // a changed global family never schedules a write or grants device access.
+    let steam_input_preference = if can_open_input {
+        with_library(f.app, f.actions, |lib, cx| {
+            let revision = client::preferences_revision();
+            let config = client::controller_settings();
+            let ready = lib.game_input_ready(cx.state, owner, id);
+            let observed = client::app_controller(id);
+            ControllerInputPreference::from_readback(ready && revision == client::preferences_revision(),
+                config.app_overrides.get(&id).copied().unwrap_or(0), observed, &config.families)
+        }).unwrap_or(ControllerInputPreference::Unknown)
+    } else { ControllerInputPreference::Unknown };
     let model = ControllerOverviewModel {
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
-        steam_input_preference: ControllerInputPreference::from_override(client::app_controller(id)),
+        steam_input_preference,
         virtual_target_label: target.as_ref().map(|t| t.0.as_str()),
         virtual_face_label: target.as_ref().map(|t| t.1),
         virtual_target_hint: target.as_ref().map(|t| t.2), device_preset_label,
@@ -20510,7 +20596,7 @@ mod m30zp_screens_anchor_tests {
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]collection_catalog_version:0,
                                 #[cfg(all(target_os="linux",target_arch="aarch64"))]manual_catalog:None,
                             };
-                            let (model,installed)=build_steam_library_projection_with_copies(bp,&mut page,&mut f,false,SteamLibraryInputs {
+                            let (model,installed,_)=build_steam_library_projection_with_copies(bp,&mut page,&mut f,false,SteamLibraryInputs {
                                 folders:folders.clone(),sources,draw_deck_badges:false,steam_filter:current.steam_filter,
                                 explicit_search_sort:None,ready_apps:BTreeSet::new(),shortcut_view:Default::default(),
                                 shortcut_revision:0,sort_now:None,

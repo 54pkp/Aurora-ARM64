@@ -380,9 +380,39 @@ pub(crate) enum ControllerInputPreference {
     Enabled,
     Disabled,
     Unknown,
+    // The legacy fixture values above describe only a choice. These also carry
+    // the effective launch policy from the same verified settings snapshot.
+    CurrentDefault(bool),
+    CurrentEnabled(bool),
 }
 
 impl ControllerInputPreference {
+    pub(crate) fn from_readback(ready: bool, configured: u8, observed: u8,
+        families: &client::FamilyToggles) -> Self {
+        if !ready || configured != observed { return Self::Unknown; }
+        match observed {
+            0 => Self::CurrentDefault(client::resolve_steam_input(0, families).enabled),
+            1 => Self::CurrentEnabled(client::resolve_steam_input(1, families).enabled),
+            2 => Self::Disabled,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn row_labels(self) -> (String, String) {
+        let preference = match self {
+            Self::FollowDefault | Self::CurrentDefault(_) => t!("Use global setting"),
+            Self::Enabled | Self::CurrentEnabled(_) => t!("Enabled"),
+            Self::Disabled => t!("Disabled"),
+            Self::Unknown => t!("Unknown"),
+        };
+        let effective = match self {
+            Self::CurrentDefault(true) | Self::CurrentEnabled(true) => t!("Enabled"),
+            Self::CurrentDefault(false) | Self::CurrentEnabled(false) | Self::Disabled => t!("Disabled"),
+            _ => t!("Unknown"),
+        };
+        (format!("{}: {preference}", t!("Per-game")), format!("{}: {effective}", t!("Current")))
+    }
+
     pub(crate) fn from_override(value: u8) -> Self {
         match value {
             0 => Self::FollowDefault,
@@ -2806,12 +2836,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
             quick_left, quick_width, y, s, &mut intent,
         );
     }
-    let input = match model.steam_input_preference {
-        ControllerInputPreference::FollowDefault => t!("Use the default settings"),
-        ControllerInputPreference::Enabled => t!("Enabled"),
-        ControllerInputPreference::Disabled => t!("Disabled"),
-        ControllerInputPreference::Unknown => t!("Unknown"),
-    };
+    let input = model.steam_input_preference.row_labels();
     {
         let projection=model.quick.as_ref().map(|quick|overview_quick_proof(ui,model,quick));
         let positional_release=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
@@ -2819,16 +2844,17 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
             |egui::Event::Touch{phase:egui::TouchPhase::End,..})));
         let mut quick_row = |key: &'static str, label: &str, value: &str, action| {
             let rect = Rect::from_min_size(pos2(left, y), vec2(section_w, quick_h));
+            let subtitle = (key == "steaminput").then_some(input.0.as_str());
             let hit = primitives::sp_row_action(
                 ui, focus, quick_id(id, key), rect, clip,
-                label, None, Some(value), false, s,
+                label, subtitle, Some(value), false, s,
             );
             // A rear-grid expansion or newly wrapped bank name moves the row.
             // A release must not activate a different row or its new geometry.
             let target=Rect::from_center_size(rect.center(),vec2(
                 rect.width().max(paint::MIN_HIT_TARGET_PX),rect.height().max(paint::MIN_HIT_TARGET_PX)));
             let stable=rear_sub_witness(ui,quick_id(id,key),target,clip,
-                Id::new((projection,key,value)),ui.is_enabled(),false);
+                Id::new((projection,key,subtitle,value)),ui.is_enabled(),false);
             if ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated && intent.is_none()
                 && (!positional_release || stable) {
                 intent = Some(action);
@@ -2838,7 +2864,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         quick_row("rumble", t!("Controller vibration (rumble)"),
             if model.rumble_enabled { t!("On") } else { t!("Off") }, Action::OpenControllerSettings);
         if model.can_open_input {
-            quick_row("steaminput", t!("Steam Input"), input, Action::OpenSteamInput);
+            quick_row("steaminput", t!("Steam Input"), &input.1, Action::OpenSteamInput);
         }
         if let Some(preset) = model.device_preset_label {
             quick_row("device-preset", t!("Device emulation preset"), preset, Action::OpenDevicePreferences);
@@ -3113,6 +3139,45 @@ mod tests {
         assert_eq!(device_glyph_family(&generic), Some(GlyphFamily::SteamDeck));
         generic.name = "\u{202e}\n\t".into();
         assert_eq!(safe_device_label(&generic), t!("Controller"));
+    }
+
+    #[test]
+    fn w53_controller_input_preference_and_current_policy_share_one_real_row() {
+        let mut families = client::FamilyToggles { xbox:false, playstation:false, switch_pro:false, generic:false };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1400.0));
+        let row = quick_id(42,"steaminput");
+        for (ready,configured,observed,allow,choice,status) in [
+            (true,1,1,false,t!("Enabled"),t!("Disabled")),
+            (true,1,1,true,t!("Enabled"),t!("Enabled")),
+            (true,2,2,true,t!("Disabled"),t!("Disabled")),
+            (true,0,0,true,t!("Use global setting"),t!("Enabled")),
+            (true,0,0,false,t!("Use global setting"),t!("Disabled")),
+            (false,0,0,true,t!("Unknown"),t!("Unknown")),
+            (true,0,1,true,t!("Unknown"),t!("Unknown")),
+            (true,7,7,true,t!("Unknown"),t!("Unknown")),
+            (true,1,1,false,t!("Enabled"),t!("Disabled")),
+        ] {
+            families.xbox=allow;
+            let model=ControllerOverviewModel { app_id:42, game_title:"Synthetic game",
+                steam_input_preference:ControllerInputPreference::from_readback(ready,configured,observed,&families),
+                virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+                observed:None,layout_name:"Synthetic layout",can_edit:false,can_view:false,can_open_input:true,
+                can_open_calibration:false,rumble_enabled:false,quick:None };
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                assert_eq!(draw_controller_overview(ui,&mut focus,view,0.0,1.0,&model).1,None);
+                assert!(ui.ctx().read_response(row).is_some());
+            });
+            textures.finish(&mut out);
+            let rect=ctx.read_response(row).unwrap().rect;
+            for expected in [format!("{}: {choice}",t!("Per-game")),format!("{}: {status}",t!("Current"))] {
+                assert!(out.shapes.iter().any(|item| matches!(&item.shape,egui::Shape::Text(text)
+                    if text.galley.text()==expected && rect.contains(text.pos))), "{expected}");
+            }
+        }
     }
 
     fn test_action_sets() -> Vec<ActionSetPill> {
