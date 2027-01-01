@@ -421,6 +421,61 @@ mod duplex_tests {
         assert!(resumed);
     }
 
+
+    #[test]
+    fn w53_m43h_sub_analysis_silence_retires_noise_floor_before_gate() {
+        let train = || {
+            let mut filters = DuplexFilters::default();
+            let mut last_applied = false;
+            for k in 0..12 {
+                last_applied = filters.noise(&mut sequence(18_201 + 57 * k, 0.045));
+            }
+            assert!(last_applied, "stationary test background must be learned");
+            filters
+        };
+        let first_voice = sequence::<FRAME>(341_005, 0.038);
+        let tiny = sequence::<FRAME>(77_443, 1.0e-8);
+        assert!(tiny.iter().any(|&sample| sample != 0.0));
+        let gate = || {
+            let mut input = InputProcessor::default();
+            input.configure(InputProcessingConfig {
+                noise_gate: NoiseGateLevel::Medium,
+                auto_gain_control: false,
+            });
+            input
+        };
+        let mut expected = first_voice;
+        assert!(!DuplexFilters::default().noise(&mut expected));
+        gate().process(&mut expected, 1.0);
+        assert!(expected[FRAME / 2..].iter().any(|&sample| sample != 0.0));
+
+        // One quiet packet is not a new source. A real quiet run at the
+        // existing analysis floor is, even without any exact digital zeros.
+        for silence_frames in [1, 6] {
+            let mut filters = train();
+            for _ in 0..silence_frames {
+                let mut silence = tiny;
+                assert!(!filters.noise(&mut silence));
+                assert_eq!(silence, tiny);
+            }
+            let mut actual = first_voice;
+            let applied = filters.noise(&mut actual);
+            gate().process(&mut actual, 1.0);
+            if silence_frames == 1 {
+                assert!(applied, "a short pause discarded the learned filter");
+                assert_ne!(actual, expected);
+            } else {
+                assert!(!applied, "old floor still suppressed the first new frame");
+                assert_eq!(actual, expected);
+                let mut recovered = false;
+                for k in 0..12 {
+                    recovered |= filters.noise(&mut sequence(12_331 + 57 * k, 0.012));
+                }
+                assert!(recovered, "noise suppression did not re-prime");
+            }
+        }
+    }
+
     #[test]
     fn w52_invalid_echo_window_keeps_mic_dry_and_forgets_the_previous_path() {
         for bad in [f32::NAN, f32::INFINITY, 1.01] {

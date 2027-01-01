@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 const N: usize = 32;
 const EDGE_RAMP: usize = 3;
+const QUIET_RESET_FRAMES: u8 = 6; // 120 ms at the existing analysis floor
 type Basis = [[f32; N]; N];
 fn basis() -> &'static Basis {
     static TABLE: OnceLock<Basis> = OnceLock::new();
@@ -27,6 +28,7 @@ pub(crate) struct Noise {
     gain: [f32; N],
     learned: bool,
     priming: u8,
+    quiet_frames: u8,
     last_power: f32,
     trailing_zeros: usize,
 }
@@ -37,6 +39,7 @@ impl Default for Noise {
             gain: [1.0; N],
             learned: false,
             priming: 0,
+            quiet_frames: 0,
             last_power: 0.0,
             trailing_zeros: 0,
         }
@@ -81,10 +84,19 @@ impl Noise {
         }
         let total: f32 = power.iter().sum();
         if total <= 1e-9 {
-            self.priming = 0;
-            self.gain.fill(1.0);
+            // Repeated sub-analysis frames are an effective input gap, not
+            // observations of the old background. Keep short pauses cheap
+            // and dry, but after sustained silence start with a fresh floor.
+            self.quiet_frames += 1;
+            if self.quiet_frames == QUIET_RESET_FRAMES {
+                *self = Self::default();
+            } else {
+                self.priming = 0;
+                self.gain.fill(1.0);
+            }
             return false;
         }
+        self.quiet_frames = 0;
         // Isolated transients must survive; never use them to prime the floor.
         if peak2 * FRAME as f32 > 28.0 * total {
             self.priming = 0;
