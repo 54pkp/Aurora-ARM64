@@ -2020,6 +2020,14 @@ struct View {
     retired: bool,
 }
 
+/// Same axis-presence/finite/range checks as the passive tester. No default
+/// zero and no trigger requirement for a two-axis stick reading.
+pub(super) fn calibration_stick_axes(live: &LiveInput) -> [Option<[f32; 4]>; 2] {
+    details::Side::pair_from_live(live).map(|side| Some([
+        side.raw[0]?, side.raw[1]?, side.calibrated[0]?, side.calibrated[1]?,
+    ]))
+}
+
 fn owned_target(device: &Device) -> Option<EmulatedDevice> {
     use EmulatedDevice::*;
     if !device.id.ends_with("#ip=odin-0") || is_sysfs(device.backend) { return None; }
@@ -2971,6 +2979,9 @@ fn activate_with_generation(
         let key = wizard_gyro_cancel_key(ctx);
         ctx.data_mut(|data| data.remove::<super::controller_wizard::WizardVisit>(key));
     }
+    // The independent tester is never a device-settings editor; it owns its
+    // own reader until Back. Drop the suspended parent's input subscription.
+    bp.settings.retire_selected_stick_readback();
     bp.settings.input_test = Some(begin(request));
     if from_calibration {
         bp.focus.current = Some(row_id);
@@ -3536,6 +3547,7 @@ impl BigPicture {
     /// not a name or slot. An unidentified or exclusive inspector never
     /// lends a guessed device to the passive release fence.
     pub(in crate::bigpicture) fn finish_input_test_boundary(&mut self, ctx: &Context) -> bool {
+        self.settings.retire_selected_stick_readback();
         let Some(test) = self.settings.input_test.as_ref() else { return false; };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let source = {
@@ -3563,6 +3575,7 @@ impl BigPicture {
     }
 
     pub(in crate::bigpicture) fn preempt_input_test_for_modal(&mut self, ctx: &Context) -> bool {
+        super::controller::suspend_hidden_stick_readback(self, ctx);
         (self.pin_modal_open() || self.cloud_conflict.is_open()
             || self.activate_product.is_open() || self.launch_dialog)
             && self.finish_input_test_boundary(ctx)
