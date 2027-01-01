@@ -328,16 +328,23 @@ impl Cache {
         };
         match if timely { validated } else { Err(AmbientIssue::Stale) } {
             Ok(sample) => {
+                let sample_gap = self.last.and_then(|(_, previous)| {
+                    at.checked_duration_since(previous.sampled_at)
+                });
                 let continuous = self.last.is_some_and(|(source, previous)| {
                     sample.source == source
-                        && at.checked_duration_since(previous.sampled_at)
-                            .is_some_and(|age| !age.is_zero() && age < VALID)
+                        && sample_gap.is_some_and(|age| !age.is_zero() && age < VALID)
                         && completed.checked_duration_since(previous.sampled_at)
                             .is_some_and(|age| age < VALID)
                 });
                 if !continuous {
                     self.retire_source();
                     self.generation = self.generation.saturating_add(1);
+                } else if sample_gap.is_some_and(|age| age >= PERIOD * 2) {
+                    // One full poll was missed. Keep the verified source and
+                    // settled advice, but the next read must corroborate any
+                    // change instead of counting the old candidate.
+                    self.suggestion.candidate = None;
                 }
                 self.last = Some((sample.source, AmbientSnapshot {
                     lux: sample.lux,
@@ -915,5 +922,43 @@ mod tests {
         c.complete(fresh2, rec2, rec2, Ok(Sample { source: A, lux: 120.0 }));
         assert!(matches!(c.adaptive_sample(rec2), Some((A, s, true))
             if s.source_generation == 3 && s.suggested_percent == Some(44)));
+    }
+}
+
+#[cfg(test)]
+mod m43r_ambient_gap_tests {
+    use super::*;
+
+    #[test]
+    fn m43r_ambient_missed_poll_restarts_unconfirmed_swing_without_losing_settled_advice() {
+        let source = Source { directory: (8, 1), attribute: (8, 2), calibration: None };
+        let t = Instant::now();
+        let publish = |cache: &mut Cache, at: Instant, lux: f64| {
+            let ticket = cache.request(at).expect("poll due");
+            cache.complete(ticket, at, at, Ok(Sample { source, lux }));
+            let (actual, snap, stable) = cache.adaptive_sample(at).expect("timely sample");
+            assert_eq!(actual, source);
+            assert_eq!(snap.sampled_at, at);
+            assert_eq!(snap.lux, lux);
+            (snap.source_generation, snap.suggested_percent, stable)
+        };
+
+        for gap in [PERIOD * 2 - Duration::from_millis(1), PERIOD * 2, VALID - Duration::from_millis(1)] {
+            let mut cache = Cache::default();
+            let (generation, _, false) = publish(&mut cache, t, 120.0) else {
+                panic!("first ordinary read is not stable");
+            };
+            assert_eq!(publish(&mut cache, t + PERIOD, 120.0), (generation, Some(44), true));
+            let flash = t + PERIOD * 2;
+            assert_eq!(publish(&mut cache, flash, 10_000.0), (generation, Some(44), false));
+            let next = flash + gap;
+            let missed = gap >= PERIOD * 2;
+            assert_eq!(
+                publish(&mut cache, next, 10_000.0),
+                (generation, Some(if missed { 44 } else { 100 }), !missed),
+                "consecutive proof across {gap:?}",
+            );
+            assert_eq!(publish(&mut cache, next + PERIOD, 10_000.0), (generation, Some(100), true));
+        }
     }
 }
