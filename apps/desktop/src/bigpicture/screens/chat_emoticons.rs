@@ -1254,8 +1254,13 @@ fn favorite_id(scope: Id, item: &PickerItem) -> Id {
     scope.with(("favorite", item))
 }
 
-fn tray_input_stamp(composition: Id, query: &str, editing: bool, available: &[PickerItem], search: bool) -> Id {
-    composition.with((query, editing, available, search))
+fn tray_input_stamp(
+    composition: Id, query: &str, editing: bool, available: &[PickerItem], search: bool,
+    pixels_per_point: f32,
+) -> Id {
+    // Equal point-space layout is not proof of the same physical hit targets
+    // after a compositor density change. Keep item/focus IDs independent.
+    composition.with((query, editing, available, search, pixels_per_point.to_bits()))
 }
 
 fn tray_projection_stamp(draft: Id, projected: &[PickerItem]) -> Id {
@@ -1626,7 +1631,7 @@ pub(super) fn draw_tray(
         if tab == TrayTab::All { &available } else { history_available.as_deref().unwrap_or(&available) }
     };
     let draft_base = tray_input_stamp(composition.with((cell_scope, history_available.as_deref())),
-        &query, editing, &available, layout.search);
+        &query, editing, &available, layout.search, ui.ctx().pixels_per_point());
     let mut tab = prior.as_ref().map_or(TrayTab::All, |c| c.tab);
     let initial_tab = tab;
     let filtered = !default_query;
@@ -3102,10 +3107,10 @@ mod tests {
         assert!(!exact_cell(Some(&cursor), 11, Id::new(("synthetic draft", 3)), id, rect));
         assert!(!exact_cell(Some(&cursor), 11, draft, id, rect.translate(vec2(0.0, 1.0))));
         let available = [a.clone()];
-        let before = tray_input_stamp(draft, "a", false, &available, true);
-        let changed_query = tray_input_stamp(draft, "aa", false, &available, true);
-        let changed_mode = tray_input_stamp(draft, "a", true, &available, true);
-        let removed_inventory = tray_input_stamp(draft, "a", false, &[], true);
+        let before = tray_input_stamp(draft, "a", false, &available, true, 1.0);
+        let changed_query = tray_input_stamp(draft, "aa", false, &available, true, 1.0);
+        let changed_mode = tray_input_stamp(draft, "a", true, &available, true, 1.0);
+        let removed_inventory = tray_input_stamp(draft, "a", false, &[], true, 1.0);
         let search_cursor = TrayCursor { draft: before, ..cursor.clone() };
         assert!(exact_cell(Some(&search_cursor), 11, before, id, rect));
         assert!(!exact_cell(Some(&search_cursor), 11, changed_query, id, rect));
@@ -3294,8 +3299,8 @@ mod tests {
         assert_eq!(tap.events(&[(old, rect)], &[contact(egui::TouchPhase::Start)],
             |p| p, true, Some(at)), None);
         let draft = Id::new("synthetic-draft");
-        let old_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&old_item), true);
-        let new_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&new_item), true);
+        let old_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&old_item), true, 1.0);
+        let new_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&new_item), true, 1.0);
         let previous = TrayCursor { scope, frame: 10, layout: fixture_tray_layout(), tab,
             item: Some(old_item), selection: TrayAnchors::default(), focus: Some(old), painted: vec![(old, rect)], draft: old_draft,
             tap, inventory_requested_at: None };
@@ -3531,6 +3536,8 @@ mod tests {
             let cache = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT));
             let history = Id::unique(("bp-chat-picker-history", egui::ViewportId::ROOT));
             let shoulders = std::cell::Cell::new((false, false));
+            let density = std::cell::Cell::new(1.0);
+            let confirm = std::cell::Cell::new(false);
             let stock = std::cell::RefCell::new(None::<model::Inventory>);
             let mut paint = |bp: &mut BigPicture, events: Vec<Event>| {
                 let (lb, rb) = shoulders.replace((false, false));
@@ -3540,9 +3547,12 @@ mod tests {
                 }
                 let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                 let mut actions = Vec::new();
-                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
-                    events, focused: true, ..Default::default() }, |ui| {
-                    bp.focus.begin(ui, None, false);
+                let mut raw = RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, focused: true, ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(density.get());
+                let mut out = ctx.run_ui(raw, |ui| {
+                    bp.focus.begin(ui, None, confirm.replace(false));
                     let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
                         s: scale, view, pad: 0.0, now, x: false, y: false,
                         lt: false, rt: false, lb, rb, start: false, stick_scroll: 0.0 };
@@ -3617,6 +3627,7 @@ mod tests {
                 }).collect(),
                 total: 2, error: None,
             };
+            density.set(1.42);
             stock.replace(Some(inventory("fixture_second")));
             let mut bp = BigPicture::default();
             bp.active = true;
@@ -3665,7 +3676,35 @@ mod tests {
             }
             let current = paint(&mut bp, vec![]).0.unwrap();
             assert_eq!(current.item.as_ref(), Some(&second));
-            let at = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1.center();
+            let cell = current.painted.iter().find(|(id, _)| *id == second_id).unwrap().1;
+            let at = cell.center();
+
+            // Density can change while logical bounds, selected item and
+            // cell rectangle all stay fixed. Old physical contact must retire.
+            let (pressed, recent_before) = paint(&mut bp, vec![touch(Start, at)]);
+            assert!(pressed.unwrap().tap.armed.is_some());
+            density.set(1.5);
+            let (after, recent_after) = paint(&mut bp, vec![touch(End, at)]);
+            let after = after.expect("stale touch must keep the picker open");
+            assert_eq!(ctx.pixels_per_point(), 1.5);
+            assert_eq!(after.item.as_ref(), Some(&second));
+            assert_eq!(after.focus, Some(second_id));
+            assert_eq!(after.painted.iter().find(|(id, _)| *id == second_id).unwrap().1, cell);
+            assert!(after.tap.armed.is_none());
+            assert_eq!(bp.drafts.text, original);
+            assert_eq!(recent_before, recent_after);
+
+            // A confirm based on the last painted density is equally stale.
+            density.set(1.42);
+            confirm.set(true);
+            let (after, recent_after) = paint(&mut bp, vec![]);
+            let after = after.expect("stale confirm must keep the picker open");
+            assert_eq!(ctx.pixels_per_point(), 1.42);
+            assert_eq!(after.item.as_ref(), Some(&second));
+            assert_eq!(after.focus, Some(second_id));
+            assert_eq!(bp.drafts.text, original);
+            assert_eq!(recent_before, recent_after);
+
             let (pressed, recent_before) = paint(&mut bp, vec![touch(Start, at)]);
             assert!(pressed.unwrap().tap.armed.is_some());
             stock.replace(Some(inventory("fixture_replacement")));
