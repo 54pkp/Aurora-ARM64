@@ -28,6 +28,7 @@
 
 //! The encrypted audio connection to a voice server.
 
+use crate::audio::PcmTime;
 use crate::codec::MAX_PACKET_BYTES;
 use crate::sdp::{AUDIO_MID, Description, LocalOffer, Setup, is_sha256_fingerprint};
 use std::collections::HashMap;
@@ -246,7 +247,7 @@ struct MediaId { seq: u16, timestamp: u32 }
 
 #[derive(Default)]
 struct SendGate {
-    pending: std::collections::VecDeque<(MediaId, Instant)>,
+    pending: std::collections::VecDeque<(MediaId, PcmTime)>,
     last_seq: Option<u64>,
     last_timestamp: Option<u32>,
     timestamp_span: u64,
@@ -254,7 +255,14 @@ struct SendGate {
 }
 impl SendGate {
     fn discard(&mut self) { self.pending.clear(); }
-    fn queue(&mut self, seq: u64, timestamp: u32, now: Instant) -> bool {
+    // Linux Instant can pause inside Link::step during system suspend. Check
+    // the wall witness at final admission, even when the poll only sends control.
+    fn retain_fresh(&mut self, now: PcmTime) {
+        self.pending.retain(|(_, queued)| {
+            now.monotonic >= queued.monotonic && !now.exceeds(*queued, OUTBOUND_MAX_AGE)
+        });
+    }
+    fn queue(&mut self, seq: u64, timestamp: u32, now: PcmTime) -> bool {
         if self.invalid { return false; }
         // Prevent old wire identity reuse, even around 16-bit seq wrap.
         // Timestamp wrap itself is normal. Refuse a full 32-bit timestamp span
@@ -274,12 +282,13 @@ impl SendGate {
         }
         self.last_seq = Some(seq);
         self.last_timestamp = Some(timestamp);
-        self.pending.retain(|(_, at)| now.saturating_duration_since(*at) < OUTBOUND_MAX_AGE);
+        self.retain_fresh(now);
         if self.pending.len() >= OUTBOUND_WINDOW { self.pending.pop_front(); }
         self.pending.push_back((MediaId{seq:seq as u16,timestamp},now));
         true
     }
-    fn allow(&mut self, data: &[u8], ssrc: u32, pt: u8, media_allowed: bool, now: Instant) -> bool {
+    fn allow(&mut self, data: &[u8], ssrc: u32, pt: u8, media_allowed: bool, now: PcmTime) -> bool {
+        self.retain_fresh(now);
         // Never let an RTP packet with the negotiated PT take a control shortcut.
         let matches_rtp = data.len() >= 2 && data[0] >> 6 == 2 && (data[1] & 0x7f) == pt;
         if !matches_rtp && is_control_datagram(data) { return true; }
@@ -289,7 +298,6 @@ impl SendGate {
         }
         let id = MediaId{seq:u16::from_be_bytes(data[2..4].try_into().unwrap()),
             timestamp:u32::from_be_bytes(data[4..8].try_into().unwrap())};
-        self.pending.retain(|(_, at)| now.saturating_duration_since(*at) < OUTBOUND_MAX_AGE);
         let Some(index) = self.pending.iter().position(|(allowed,_)| *allowed == id) else { return false; };
         // One admission per packet; an RTP/NACK retransmission is never allowed
         // to resurrect speech from an old authorization (even within this call).
@@ -326,7 +334,7 @@ mod voice_egress_tests {
     }
     #[test]
     fn voice_egress_revoke_before_wire_and_after_regrant() {
-        let now=Instant::now();
+        let now=PcmTime::now();
         let mut g=SendGate::default();
         assert!(g.queue(65535,u32::MAX-100,now));
         let old=rtp(65535,u32::MAX-100,7,111);
@@ -345,8 +353,51 @@ mod voice_egress_tests {
         assert!(g.invalid);
     }
     #[test]
+    fn m42v_egress_expiry_catches_suspend_with_frozen_monotonic_clock() {
+        use std::time::SystemTime;
+        let now = PcmTime { monotonic: Instant::now(), wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100) };
+        for wall in [now.wall + OUTBOUND_MAX_AGE, now.wall - OUTBOUND_MAX_AGE] {
+            let mut gate = SendGate::default();
+            let old = rtp(20, 960, 7, 111);
+            let fresh = rtp(21, 1920, 7, 111);
+            let resumed = PcmTime { monotonic: now.monotonic, wall };
+            assert!(gate.queue(20, 960, now));
+            assert!(!gate.allow(&old, 7, 111, true, resumed),
+                "pre-suspend speech survived at the actual wire gate");
+            assert!(gate.queue(21, 1920, resumed));
+            let later = tick(resumed, Duration::from_millis(1));
+            assert!(!gate.allow(&old, 7, 111, true, later));
+            assert!(gate.allow(&fresh, 7, 111, true, later));
+            assert!(!gate.allow(&fresh, 7, 111, true, later));
+        }
+    }
+
+    #[test]
+    fn m42v_egress_queue_and_control_observation_retire_old_tokens() {
+        use std::time::SystemTime;
+        let now = PcmTime { monotonic: Instant::now(), wall: SystemTime::UNIX_EPOCH };
+        let resumed = PcmTime { wall: now.wall + OUTBOUND_MAX_AGE, ..now };
+        let control = [0x80, 201, 0, 1, 0, 0, 0, 0];
+        let mut gate = SendGate::default();
+        assert!(gate.queue(20, 960, now));
+        assert!(gate.allow(&control, 7, 111, false, resumed));
+        assert!(gate.pending.is_empty(), "a control-only poll still observes the discontinuity");
+
+        let mut gate = SendGate::default();
+        assert!(gate.queue(20, 960, now));
+        assert!(gate.queue(21, 1920, resumed));
+        assert_eq!(gate.pending.len(), 1, "retired token must not share the fresh queue");
+        assert!(!gate.allow(&rtp(20, 960, 7, 111), 7, 111, true, resumed));
+        assert!(gate.allow(&rtp(21, 1920, 7, 111), 7, 111, true, resumed));
+    }
+
+    fn tick(time: PcmTime, elapsed: Duration) -> PcmTime {
+        PcmTime { monotonic: time.monotonic + elapsed, wall: time.wall + elapsed }
+    }
+
+    #[test]
     fn voice_egress_controls_survive_and_unknown_packets_deny() {
-        let now=Instant::now();let mut g=SendGate::default();
+        let now=PcmTime::now();let mut g=SendGate::default();
         let mut stun=[0u8;20];stun[4..8].copy_from_slice(&[0x21,0x12,0xa4,0x42]);
         let mut dtls=[0u8;13];dtls[0]=22;dtls[1]=0xfe;dtls[2]=0xfd;
         let rtcp=[0x80,201,0,1,0,0,0,0];
@@ -355,7 +406,7 @@ mod voice_egress_tests {
         for seq in 1..30 {assert!(g.queue(seq,seq as u32*960,now));}
         assert!(g.pending.len()<=OUTBOUND_WINDOW);
         assert!(!g.allow(&rtp(1,960,7,111),7,111,true,now));
-        assert!(!g.allow(&rtp(29,29*960,7,111),7,111,true,now+OUTBOUND_MAX_AGE));
+        assert!(!g.allow(&rtp(29,29*960,7,111),7,111,true,tick(now,OUTBOUND_MAX_AGE)));
     }
 }
 
@@ -553,7 +604,7 @@ impl Link {
         let (ssrc, pt) = (self.ssrc, self.opus_pt.into());
         if payload.is_empty() || payload.len()>500 { return; }
         if let Some(stream) = self.rtc.direct_api().stream_tx(&ssrc)
-            && self.egress.queue(seq,time,Instant::now())
+            && self.egress.queue(seq,time,PcmTime::now())
         {
             stream.write_rtp(RtpWrite::new(pt, seq.into(), time, Instant::now(), payload.to_vec()));
         }
@@ -629,7 +680,7 @@ impl Link {
                 Output::Timeout(at) => return Ok(at),
                 Output::Transmit(t) => {
                     let allowed = self.egress.allow(&t.contents,*self.ssrc,self.opus_pt,
-                        self.phase == LinkPhase::Online,Instant::now());
+                        self.phase == LinkPhase::Online,PcmTime::now());
                     if allowed && let Err(e) = socket.send_to(&t.contents, t.destination) {
                         tracing::debug!("voice: send failed: {e}");
                     }

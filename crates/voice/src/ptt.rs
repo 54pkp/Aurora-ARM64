@@ -389,6 +389,48 @@ mod tests {
     }
 
     #[test]
+    fn m42v_cross_source_rejoin_rejects_old_edges_without_blocking_fresh_press() {
+        let old_call = PadCall { owner: 7, epoch: 8, generation: 9,
+            target: PadTarget::Room { group: 1, room: 2 } };
+        let rejoined = PadCall { generation: 10, ..old_call };
+        let mut held = Held::new();
+        let old_pad = held.pad_generation;
+        assert!(held.publish_pad(old_pad, old_call, "PadR3", true));
+        let old_edge = held.state("PadR3");
+
+        held.reset(); // leave while still held
+        let root = held.replace_root_binding(held.root_generation, Some("Mouse4")).unwrap();
+        assert!(held.publish_root(root, "Mouse4", true));
+        let mouse_edge = held.state("Mouse4");
+        assert!(held.publish_root(root, "Mouse4", true));
+        assert_eq!(held.state("Mouse4"), mouse_edge, "duplicate down cannot mint an edge");
+        assert!(!held.publish_pad(old_pad, old_call, "PadR3", true));
+        assert!(!held.publish_pad(old_pad, old_call, "PadR3", false));
+        assert!(!held.state("PadR3").down);
+        assert!(held.activity_is_current("Mouse4", rejoined, mouse_edge.epoch));
+
+        held.reset(); // switch from mouse to pad while the mouse is still held
+        let new_pad = held.pad_generation;
+        assert!(!held.publish_root(root, "Mouse4", true));
+        assert!(!held.publish_root(root, "Mouse4", false));
+        assert!(!held.state("Mouse4").down);
+        assert!(held.publish_pad(new_pad, rejoined, "PadR3", false)); // new reader's neutral
+        assert!(held.publish_pad(new_pad, rejoined, "PadR3", true));
+        let fresh = held.state("PadR3");
+        assert_ne!(fresh.epoch, old_edge.epoch);
+        assert!(held.activity_is_current("PadR3", rejoined, fresh.epoch));
+        assert!(!held.publish_pad(old_pad, old_call, "PadR3", false));
+        assert!(!held.publish_pad(new_pad, old_call, "PadR3", false));
+        assert_eq!(held.state("PadR3"), fresh);
+        assert!(held.publish_pad(new_pad, rejoined, "PadR3", true));
+        assert_eq!(held.state("PadR3"), fresh);
+        assert!(held.publish_pad(new_pad, rejoined, "PadR3", false));
+        assert!(!held.activity_is_current("PadR3", rejoined, fresh.epoch));
+        assert!(held.publish_pad(new_pad, rejoined, "PadR3", true));
+        assert_ne!(held.state("PadR3").epoch, fresh.epoch);
+    }
+
+    #[test]
     fn w36_pad_revoke_discards_held_identity_and_old_edges() {
         let mut h = Held::new();
         let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Room {group: 1, room: 2} };
