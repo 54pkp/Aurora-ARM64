@@ -355,19 +355,27 @@ pub(super) fn transport_stage(state: &State, expected: model::voice::VoiceSessio
 /// Paint-only aliases for identical visible names. IDs decide the stable
 /// order but are never printed, and the labels never decide an action target.
 pub(super) fn member_labels(rows: &mut [(u64, String)]) {
-    let mut names = std::collections::HashMap::<String, Vec<u64>>::new();
-    for (id, label) in rows.iter() {
-        names.entry(label.clone()).or_default().push(*id);
+    // Both the full page's gain/mute rows and the passive QAM readout
+    // use these captions. Keep literal names (including "#1 · Sam") out
+    // of the pool of aliases; a label must never identify two people.
+    let mut names = std::collections::HashMap::<String, Vec<(u64, usize)>>::new();
+    for (index, (id, label)) in rows.iter().enumerate() {
+        names.entry(label.clone()).or_default().push((*id, index));
     }
-    for ids in names.values_mut().filter(|ids| ids.len() > 1) {
-        ids.sort_unstable();
+    for members in names.values_mut().filter(|members| members.len() > 1) {
+        members.sort_unstable();
     }
-    for (id, label) in rows {
-        if let Some(ids) = names.get(label).filter(|ids| ids.len() > 1)
-            && let Ok(index) = ids.binary_search(id)
-        {
-            // Put the ordinal first so a narrow galley cannot elide it.
-            *label = format!("#{} · {label}", index + 1);
+    for (name, members) in names.iter().filter(|(_, members)| members.len() > 1) {
+        let mut ordinal = 0usize;
+        for &(_, index) in members {
+            loop {
+                ordinal += 1;
+                let alias = format!("#{ordinal} · {name}");
+                if !names.contains_key(&alias) {
+                    rows[index].1 = alias;
+                    break;
+                }
+            }
         }
     }
 }
@@ -482,6 +490,22 @@ mod tests {
         assert_eq!(before[1].1, "Fixture 1");
         assert_eq!(before[190].1, "#96 · Même nom • 同名");
         assert!(!before[190].1.contains("1190"));
+    }
+
+    #[test]
+    fn m42b_member_action_captions_do_not_shadow_literal_member_after_reorder() {
+        let roster = vec![(9004, "Sam".to_owned()), (9001, "#1 · Sam".to_owned()),
+            (9002, "Sam".to_owned()), (9005, "#3 · Sam".to_owned())];
+        let mut expected = vec![(9004, "#4 · Sam".to_owned()), (9001, "#1 · Sam".to_owned()),
+            (9002, "#2 · Sam".to_owned()), (9005, "#3 · Sam".to_owned())];
+        expected.sort_unstable();
+        for reverse in [false, true] {
+            let mut observed = roster.clone();
+            if reverse { observed.reverse(); }
+            member_labels(&mut observed);
+            observed.sort_unstable();
+            assert_eq!(observed, expected);
+        }
     }
 
     #[test]

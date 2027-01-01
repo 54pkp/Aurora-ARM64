@@ -90,9 +90,14 @@ impl Action {
             (Self::Leave(expected), View::Call(scope)) if expected == scope =>
                 Some(Resolved::Leave(scope)),
             (Self::OpenParty(expected), View::Call(scope)) if expected == scope => {
-                let CallTarget::Room { group, .. } = scope.target else { return None; };
-                let route = VoiceRoute::Group(group);
-                steam_ui::voice_route_available(state, route).then_some(Resolved::Review(route))
+                let CallTarget::Room { group, room } = scope.target else { return None; };
+                // Unlike the general voice route (which deliberately preserves
+                // Leave/Mute), People must still name this exact visible channel.
+                // The independently published actor lease is rechecked at dispatch.
+                let roster = state.chat_groups.get(&group).filter(|g| g.id == group)?;
+                steam_ui::unique_group_voice_channels(roster)
+                    .any(|channel| channel.id == room)
+                    .then_some(Resolved::Review(VoiceRoute::Group(group)))
             }
             (Self::Review(expected), View::Incoming(tickets)) if tickets.contains(&expected) => {
                 let route = VoiceRoute::Friends(Some(expected.peer));
@@ -1159,6 +1164,49 @@ mod tests {
         state.voice.call.as_mut().unwrap().deaf = true;
         assert_eq!(fallback_sound_caption(true, false), Some(t!("Sound off")));
         assert!(matches!(Action::Leave(scope).resolve(&state), Some(Resolved::Leave(current)) if current == scope));
+    }
+
+    #[test]
+    fn m42b_party_action_rechecks_exact_visible_room_independently_of_safety_route() {
+        let (mut s, old) = party_fixture();
+        let opens = |s: &State, scope| matches!(Action::OpenParty(scope).resolve(s),
+            Some(Resolved::Review(VoiceRoute::Group(group)))
+                if matches!(scope.target, CallTarget::Room { group: id, .. } if id == group));
+        let room = s.chat_groups[&20].rooms[0].clone();
+        assert!(opens(&s, old));
+        // The call and actor may outlast the UI's permission for this exact
+        // channel. Another voice room in this group isn't its replacement.
+        s.chat_groups.get_mut(&20).unwrap().rooms[0].id = 32;
+        assert!(steam_ui::voice_route_available(&s, VoiceRoute::Group(20)));
+        assert!(!opens(&s, old));
+        assert!(matches!(Action::Mute(old).resolve(&s), Some(Resolved::Mute(v)) if v == old));
+        assert!(matches!(Action::Leave(old).resolve(&s), Some(Resolved::Leave(v)) if v == old));
+        s.chat_groups.get_mut(&20).unwrap().rooms.push(room.clone());
+        assert!(opens(&s, old));
+        // Ambiguous text/voice rows must not enable a People action either.
+        let mut text_twin = room.clone();
+        text_twin.voice_allowed = false;
+        s.chat_groups.get_mut(&20).unwrap().rooms.push(text_twin);
+        assert!(!opens(&s, old));
+
+        // Immediate rejoin of another group reusing room 31. Keep even a
+        // delayed first-call gesture inert; retain the new call's one-way mute.
+        let next = VoiceCallScope { target: CallTarget::Room { group: 21, room: 31 },
+            generation: old.generation + 1, ..old };
+        s.voice_call_scope = Some(next);
+        let call = s.voice.call.as_mut().unwrap();
+        call.target = next.target;
+        call.muted = true;
+        call.phase = CallPhase::Reconnecting;
+        s.chat_groups.insert(21, model::ChatGroup {
+            id: 21, rooms: vec![room], ..Default::default()
+        });
+        assert!(!opens(&s, old));
+        assert!(Action::Mute(old).resolve(&s).is_none());
+        assert!(opens(&s, next), "valid room navigation does not require live audio");
+        assert!(matches!(Action::Mute(next).resolve(&s), Some(Resolved::Mute(v)) if v == next));
+        assert!(crate::bigpicture::screens::current_call_media(&s, next, |_, _, _| true)
+            .is_none(), "late speaking data during reconnect is not current media");
     }
 
     #[test]
