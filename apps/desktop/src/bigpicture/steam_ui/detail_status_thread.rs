@@ -752,6 +752,34 @@ pub(super) fn owns_page(bp: &BigPicture, ctx: &Context) -> bool {
         && bp.page_focus_epoch == r.origin.nav.visit && bp.steam_detail_tab == DetailTab::Activity))
 }
 
+// Both tab invalidation and bookmark retirement must see the same input,
+// ownership and source checks. Only the original Back frame may override a
+// generic shape landing; the existing next-frame gap lifetime is unchanged.
+fn live_return_gap(bp: &BigPicture, ui: &Ui, f: &Frame, anchor: ReturnGap) -> bool {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let input = f.stick_scroll != 0.0 || f.lb || f.rb || f.start || bp.focus.last_dir.is_some()
+        || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
+            || i.pointer.any_pressed() || i.pointer.any_released()
+            || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y != 0.0))
+            || i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true,
+                key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
+                    | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, .. })));
+    !input && active_surface(bp, ui, f) && anchor.origin.same_page(bp, f.app)
+        && bp.focus.current == Some(anchor.origin.focus()) && frame.saturating_sub(anchor.frame) <= 1
+        && anchor.origin.source(&f.app.state).is_some_and(|post|
+            DetailFriendThreadVisit::source_revision(&f.app.state, post, anchor.origin.nav.language)
+                == Some(anchor.origin.snapshot))
+}
+
+pub(super) fn owns_shape_return(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    let ctx = ui.ctx();
+    let key = gap_key(ctx, true);
+    let anchor = ctx.data(|d| d.get_temp::<ReturnGap>(key));
+    anchor.is_some_and(|a| a.frame == ctx.cumulative_frame_nr() && real_pass(ctx)
+        && live_return_gap(bp, ui, f, a))
+}
+
 // Called even if a different ordinary page is about to paint. No read can
 // renew when covered, switched or expired; explicitly drop the attempt/lease.
 pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> Option<f32> {
@@ -759,20 +787,7 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
     if !real_pass(ctx) { return None; }
     let gap_slot = gap_key(ctx, true);
     if let Some(anchor) = ctx.data(|d| d.get_temp::<ReturnGap>(gap_slot)) {
-        let frame = ctx.cumulative_frame_nr();
-        let input = f.stick_scroll != 0.0 || f.lb || f.rb || f.start || bp.focus.last_dir.is_some()
-            || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
-                || i.pointer.any_pressed() || i.pointer.any_released()
-                || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if delta.y != 0.0))
-                || i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true,
-                    key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
-                        | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, .. })));
-        if input || !active_surface(bp, ui, f) || !anchor.origin.same_page(bp, f.app)
-            || bp.focus.current != Some(anchor.origin.focus()) || frame.saturating_sub(anchor.frame) > 1
-            || !anchor.origin.source(&f.app.state).is_some_and(|post|
-                DetailFriendThreadVisit::source_revision(&f.app.state, post, anchor.origin.nav.language)
-                    == Some(anchor.origin.snapshot))
-        {
+        if !live_return_gap(bp, ui, f, anchor) {
             ctx.data_mut(|d| d.remove::<ReturnGap>(gap_slot));
         }
     }
@@ -1763,6 +1778,262 @@ mod tests {
         }
     }
 
+    fn offline_reader_model(app_id: u32) -> GameDetailModel {
+        GameDetailModel {
+            app_id,
+            name: "Synthetic game".into(),
+            is_soundtrack: false,
+            full_game: None,
+            favorite: false,
+            active_tab: DetailTab::Activity,
+            primary_cta: super::super::PrimaryCtaKind::Play,
+            exit_problem: None,
+            cloud_status: String::new(),
+            cloud_syncing: false,
+            cloud_requires_attention: false,
+            last_played: String::new(),
+            last_played_unix: None,
+            play_time: String::new(),
+            compat_badge: super::super::DetailCompatBadge::Verified,
+            compat_summary: String::new(),
+            install_launch_preview: None,
+            game_info_features: [false; 3],
+            achievements_unlocked: 0,
+            achievements_total: 0,
+            achievements: Vec::new(),
+            dlc_count: 0,
+            collections: Vec::new(),
+            category_badges: Vec::new(),
+            friends_playing: Vec::new(),
+            activities: Vec::new(),
+            has_media_page: false,
+            has_workshop_page: false,
+            has_community_news_page: false,
+            controller_summary: String::new(),
+            developer_publisher: String::new(),
+            game_info_summary: None,
+        }
+    }
+
+    // Replay the root Back owner, screen retirement/preparation, normal Activity
+    // draw (including its real opener and finish), and the root extent clamp.
+    // The only injected edge is the physical controller confirmation bit.
+    #[derive(Default)]
+    struct LandingPaint {
+        row: Option<Rect>, body: Option<Rect>, title: Option<f32>, painted_pos: f32,
+        height: f32, enabled: bool, collapsed: Option<Id>, duplicate: bool,
+        visible_focus: Option<Id>, action: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LandingCase { Resize, Scale, Dpr, Unchanged, Revision, Missing, Language, Visit }
+
+    #[inline(never)]
+    fn landing_frame(ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut SteamApp, bp: &mut BigPicture, model: &GameDetailModel, target: Id,
+        size: egui::Vec2, scale: f32, dpr: f32, fresh_a: bool, back: bool) -> LandingPaint {
+        use crate::bigpicture::steam_ui::detail;
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let view = screen.shrink2(vec2(0.0, 32.0));
+        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+        let mut input = RawInput { screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default() };
+        let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp.focused = Some(true);
+        vp.native_pixels_per_point = Some(dpr);
+        if back {
+            input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        }
+        let mut sample = LandingPaint::default();
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_clip_rect(view);
+            let mut press = fresh_a;
+            if back {
+                if let Some(FriendOverflowBack::Collapsed(id)) =
+                    detail::consume_friend_overflow_back(bp, ctx, app, true, scale) {
+                    sample.collapsed = Some(id);
+                    bp.focus.current = Some(id);
+                    bp.focus.by_pointer = false;
+                    press = false; // same batch as B: root never forwards A to the parent
+                    sample.duplicate = matches!(detail::consume_friend_overflow_back(bp, ctx, app, true, scale),
+                        Some(FriendOverflowBack::Duplicate));
+                }
+            }
+            bp.recording_fresh_a = press;
+            bp.focus.begin(ui, None, press);
+            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(), s: scale, view,
+                pad: 24.0, now, x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                start: false, stick_scroll: 0.0 };
+            let pos = bp.scroller("page").pos;
+            sample.painted_pos = detail::retire_status_reader_elsewhere(bp, ui, &mut f)
+                .unwrap_or_else(|| detail::prepare_detail_tab_resume(bp, ui, &mut f, pos));
+            sample.enabled = ui.is_enabled();
+            let (height, action) = detail::draw(bp, ui, &mut f, view.top() - sample.painted_pos, model);
+            sample.height = height;
+            sample.action = action.is_some();
+            if let Some(g) = detail::resume_geometry(bp, ctx, model.app_id, DetailTab::Activity) {
+                sample.body = Some(g.body);
+                sample.title = Some(g.title);
+            }
+            bp.focus.end(&[DetailTab::Activity.id()], DetailTab::Activity.id());
+            if bp.focus.current == Some(target) {
+                sample.row = bp.focus.focused().map(|(r, _)| r);
+            }
+            sample.visible_focus = bp.focus.reader_visible_focus(ctx);
+            if saved(ctx).is_none() && !detail::detail_tab_transition_frame(bp, ctx) {
+                bp.scroller("page").clamp(height, view.height());
+            }
+        });
+        textures.finish(&mut out);
+        sample
+    }
+
+    // Use only the synthetic detail feed and in-memory command sink. A long
+    // leading status changes the actual measured row when the viewport narrows.
+    #[inline(never)]
+    fn replay_landing_case(case: LandingCase) {
+        use crate::bigpicture::steam_ui::detail;
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        with_reader_env(&ctx, 42, |app, bp, mut origin, _| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            app.client = client::Client::from_sender(tx);
+            let actor = origin.target.actor;
+            let post = AppUserNewsEvent { actor, app_id: 42, time: 101,
+                kind: model::detail_social::AppUserNewsKind::UserStatus("Same-language wrapping status. ".repeat(36)) };
+            let publish = |state: &mut client::State, rows| {
+                let Some(client::Command::LoadAppUserNews { read, .. }) = state.refresh_app_user_news(42, origin.nav.language)
+                    else { panic!("expected synthetic detail ticket"); };
+                state.apply(&client::Event::DetailUserNews { read, result: Ok(rows) });
+            };
+            let mut feed = vec![post.clone()];
+            for index in 0..12 {
+                feed.push(AppUserNewsEvent { actor, app_id: 42, time: 80 - index,
+                    kind: model::detail_social::AppUserNewsKind::UserStatus(format!("Offline trailing post {index}")) });
+            }
+            publish(&mut app.state, feed.clone());
+            origin.target = DetailActivityTarget::from_event(&post);
+            origin.snapshot = DetailFriendThreadVisit::source_revision(&app.state, origin.source(&app.state).unwrap(), origin.nav.language).unwrap();
+            let target = origin.focus();
+            let tab = DetailTab::Activity.id();
+            let old = vec2(720.0, 820.0);
+            let (size, scale, dpr) = match case {
+                LandingCase::Unchanged => (old, 1.0, 1.0),
+                LandingCase::Scale => (old, 1.15, 1.0),
+                LandingCase::Dpr => (old, 1.0, 1.25),
+                _ => (vec2(530.0, 780.0), 1.0, 1.0),
+            };
+            let model = offline_reader_model(42);
+            bp.focus.current = Some(target);
+            bp.focus.by_pointer = false;
+            let mut paint = |bp: &mut BigPicture, app: &mut SteamApp, size, s, d, fresh, back| {
+                landing_frame(&ctx, &mut textures, app, bp, &model, target, size, s, d, fresh, back)
+            };
+            let seed = paint(bp, app, old, 1.0, 1.0, false, false);
+            let title = seed.title.expect("normal Activity registered its actual tab geometry");
+            let scroll = bp.scroller("page");
+            scroll.pos = (title - 80.0).max(0.0); scroll.target = scroll.pos;
+            let marked = paint(bp, app, old, 1.0, 1.0, false, false);
+            let key = detail::resume_slot(&ctx);
+            let old_memory = ctx.data(|d| d.get_temp::<detail::DetailTabResume>(key)).expect("normal Activity wrote tab memory");
+            assert!(old_memory.points[DetailTab::Activity.index()].is_some());
+            let p = marked.painted_pos + marked.row.unwrap().top() - marked.body.unwrap().top() - 180.0;
+            let scroll = bp.scroller("page");
+            scroll.pos = p; scroll.target = p;
+            scroll.clamp(marked.height, old.y - 64.0);
+            let neutral = paint(bp, app, old, 1.0, 1.0, false, false);
+            assert_eq!(neutral.visible_focus, Some(target), "the original row really fits");
+            let original_gap = neutral.row.unwrap().top() - neutral.body.unwrap().top();
+            assert!(original_gap > 0.0);
+            paint(bp, app, old, 1.0, 1.0, true, false);
+            let reader = saved(&ctx).expect("real controller A opened the actual Comments row");
+            {
+                let mut reader = reader.lock().unwrap();
+                assert_eq!(reader.origin.snapshot, origin.snapshot);
+                assert!((reader.parent_gap.unwrap() - original_gap).abs() < 0.51);
+                reader.test_access = Some(true);
+                reader.stage = Stage::Ready;
+                reader.rows.push(FriendThreadComment { id: 11, author: actor, timestamp: 101,
+                    text: "offline reply".into() });
+            }
+            paint(bp, app, old, 1.0, 1.0, false, false);
+            assert!(saved(&ctx).is_some());
+            let old_language = client::ipc::preferred_steam_ui_language();
+            match case {
+                LandingCase::Revision => publish(&mut app.state, feed),
+                LandingCase::Missing => publish(&mut app.state, vec![]),
+                LandingCase::Language => { client::ipc::set_preferred_steam_ui_language(Some("german")); }
+                LandingCase::Visit => {
+                    bp.open(Page::Game(43), 1.5); bp.open(Page::Game(42), 1.75);
+                    bp.steam_detail_tab = DetailTab::Activity;
+                }
+                _ => {}
+            }
+            let first = paint(bp, app, size, scale, dpr, true, true);
+            let first_scroll = *bp.scroller("page");
+            assert!(saved(&ctx).is_none() && !first.action, "{case:?}: no A escaped to parent");
+            if matches!(case, LandingCase::Revision | LandingCase::Missing | LandingCase::Language | LandingCase::Visit) {
+                assert_ne!(first.collapsed, Some(target));
+                assert_eq!(bp.focus.current, Some(tab), "{case:?}: unsafe row never owns landing");
+                let next = paint(bp, app, size, scale, dpr, false, false);
+                assert_eq!(bp.focus.current, Some(tab));
+                assert!(saved(&ctx).is_none() && !next.action);
+                client::ipc::set_preferred_steam_ui_language(old_language);
+                return;
+            }
+            assert_eq!(first.collapsed, Some(target), "{case:?}");
+            assert!(first.enabled && first.duplicate && bp.focus.current == Some(target));
+            let body = first.body.expect("first parent actually painted");
+            let row = first.row.expect("first parent registered the original Comments row");
+            let gap = row.top() - body.top();
+            let wanted = (original_gap * scale).clamp(0.0, (body.height() - row.height()).max(0.0));
+            let expected = (first.painted_pos + gap - wanted).clamp(0.0, (first.height - size.y + 64.0).max(0.0));
+            assert!((first_scroll.pos - expected).abs() < 0.51 && first_scroll.target == first_scroll.pos, "{case:?}");
+            if case == LandingCase::Resize { assert!((first_scroll.pos - first.painted_pos).abs() > 1.0, "actual rewrap moved row"); }
+            let gap_key = gap_key(&ctx, true);
+            assert!(ctx.data(|d| d.get_temp::<ReturnGap>(gap_key)).is_none(), "consumed once");
+            let next = paint(bp, app, size, scale, dpr, false, false);
+            assert_eq!(next.visible_focus, Some(target), "{case:?}: neutral repaint restored real hit");
+            assert!(next.body.unwrap().contains_rect(detail_secondary_hit_rect(next.row.unwrap())));
+            assert!(((next.row.unwrap().top() - next.body.unwrap().top()) - (gap - expected + first.painted_pos)).abs() < 0.51);
+            assert_eq!(bp.scroller("page").pos, first_scroll.pos, "no second correction");
+            paint(bp, app, size, scale, dpr, true, false);
+            assert!(saved(&ctx).is_some(), "{case:?}: fresh A after neutral reopened the reader");
+        });
+    }
+
+    #[test]
+    fn w53_m39z_reader_back_on_first_changed_activity_shape() {
+        const CHILD: &str = "AURORA_M39Z_OFFLINE_READER_CHILD";
+        const DONE: &str = "M39Z_READER_REPLAY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_m39z_reader_back_on_first_changed_activity_shape");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login"]).env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1")
+                .env_remove("AURORA_ODIN_SESSION").env_remove("AURORA_SWAY_PID").env_remove("SWAYSOCK");
+            for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME",
+                "XDG_CACHE_HOME","STEAM_ROOT","TMP","TEMP","TMPDIR"] { child.env(key, home.path()); }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap()
+            .expect("all three offline startup flags required");
+        store::disable_for_preview().unwrap();
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for case in [LandingCase::Resize, LandingCase::Scale, LandingCase::Dpr, LandingCase::Unchanged,
+                LandingCase::Revision, LandingCase::Missing, LandingCase::Language, LandingCase::Visit] {
+                replay_landing_case(case);
+            }
+        });
+        println!("{DONE}");
+    }
+
     #[test]
     fn w53_detail_thread_return_uses_open_scale_after_live_reader_frames() {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -1830,40 +2101,7 @@ mod tests {
                         lb: false, rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
                     // A local presentation fixture: don't request achievements,
                     // store art or other account data from the normal model builder.
-                    let model = GameDetailModel {
-                        app_id: origin.nav.app,
-                        name: "Synthetic game".into(),
-                        is_soundtrack: false,
-                        full_game: None,
-                        favorite: false,
-                        active_tab: DetailTab::Activity,
-                        primary_cta: super::super::PrimaryCtaKind::Play,
-                        exit_problem: None,
-                        cloud_status: String::new(),
-                        cloud_syncing: false,
-                        cloud_requires_attention: false,
-                        last_played: String::new(),
-                        last_played_unix: None,
-                        play_time: String::new(),
-                        compat_badge: super::super::DetailCompatBadge::Verified,
-                        compat_summary: String::new(),
-                        install_launch_preview: None,
-                        game_info_features: [false; 3],
-                        achievements_unlocked: 0,
-                        achievements_total: 0,
-                        achievements: Vec::new(),
-                        dlc_count: 0,
-                        collections: Vec::new(),
-                        category_badges: Vec::new(),
-                        friends_playing: Vec::new(),
-                        activities: Vec::new(),
-                        has_media_page: false,
-                        has_workshop_page: false,
-                        has_community_news_page: false,
-                        controller_summary: String::new(),
-                        developer_publisher: String::new(),
-                        game_info_summary: None,
-                    };
+                    let model = offline_reader_model(origin.nav.app);
                     let mut painted = false;
                     let mut out = ctx.run_ui(input(read_scale, f.now), |ui| {
                         bp.focus.begin(ui, None, false);
