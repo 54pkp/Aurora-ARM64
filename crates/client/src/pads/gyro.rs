@@ -917,11 +917,15 @@ impl GyroProcessor {
             return [0.0; 2];
         }
         let dt = dt_secs.min(f64::from(MAX_DT_SECS));
+        self.mouse_counts_per_second(rate_x, rate_y).map(|rate| rate * dt)
+    }
+
+    fn mouse_counts_per_second(&self, rate_x: f32, rate_y: f32) -> [f64; 2] {
         let max_rate = f64::from(MAX_MOUSE_DELTA) / f64::from(MAX_DT_SECS);
         let gain = f64::from(self.config.mouse_counts_per_deg);
         [rate_x, -rate_y].map(|rate| {
             let counts_per_sec = f64::from(rate) * gain;
-            counts_per_sec.clamp(-max_rate, max_rate) * dt
+            counts_per_sec.clamp(-max_rate, max_rate)
         })
     }
 }
@@ -1165,6 +1169,7 @@ pub(super) struct AimStream {
     // The current clock's high water survives motion resets, unlike the
     // integration anchor: a stale report cannot seed a fresh activation.
     high_water: Option<(MotionClock, u64)>,
+    // Fraction of a pointer count, carried in nanocounts (1 count = 1e9).
     remainder: [f64; 2],
     live_activation: LiveActivation,
 }
@@ -1369,21 +1374,23 @@ impl AimStream {
         }
         let processor = self.processor.as_ref().expect("active relative processor");
         let (rate_x, rate_y) = processor.projected_rates(sample.degrees_per_second);
-        // Retain source-nanosecond precision through quantization. Casting
-        // each interval to f32 before summing biases high-rate subcounts.
+        // Weight rates by the original integer nanoseconds. Dividing every
+        // interval by 1e9 first can move an exact half-count across the
+        // rounding boundary when the same elapsed time is partitioned anew.
+        const NANOCOUNTS_PER_COUNT: f64 = 1_000_000_000.0;
         let mut counts = [0; 2];
-        for ((remainder, count), delta) in self.remainder.iter_mut().zip(&mut counts)
-            .zip(processor.mouse_delta(rate_x, rate_y, delta.as_secs_f64()))
+        for ((remainder, count), rate) in self.remainder.iter_mut().zip(&mut counts)
+            .zip(processor.mouse_counts_per_second(rate_x, rate_y))
         {
-            if delta == 0.0 {
+            if rate == 0.0 {
                 continue;
             }
-            let sum = *remainder + delta;
-            let rounded = sum.round() as i32;
+            let sum = *remainder + rate * delta_ns as f64;
+            let rounded = (sum / NANOCOUNTS_PER_COUNT).round() as i32;
             // At a half-count, carry the opposite-signed fraction
             // without letting a stationary axis or a reversal emit it.
-            *count = if delta > 0.0 { rounded.max(0) } else { rounded.min(0) };
-            *remainder = sum - f64::from(*count);
+            *count = if rate > 0.0 { rounded.max(0) } else { rounded.min(0) };
+            *remainder = sum - f64::from(*count) * NANOCOUNTS_PER_COUNT;
         }
         (crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }, false)
     }
@@ -1933,7 +1940,7 @@ mod tests {
         // accumulated counts, rather than replaying the previous bias's tail.
         aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsMouse, ..cfg }), GyroBias::default());
         aim.stamp = Some((MotionClock::Sdl, 123));
-        aim.remainder = [0.4, -0.4];
+        aim.remainder = [400_000_000.0, -400_000_000.0]; // ±0.4 pointer counts
         assert!(aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsMouse, ..cfg }), bias));
         assert_eq!(aim.stamp, None);
         assert_eq!(aim.remainder, [0.; 2]);
@@ -2000,6 +2007,69 @@ mod tests {
         }
         let counts = aim.relative_batch((5..=9).map(|tick| sample(tick, [1., -4., 0.])), input);
         assert_eq!(counts, crate::vpad::RelativeMotion { dx: 1, dy: 0 });
+    }
+
+    #[test]
+    fn m43h_same_half_count_is_independent_of_sample_cadence() {
+        let cfg = GyroConfig { orientation: GyroOrientation::ControllerFlat,
+            inversion: AxisInversion { invert_x: true, invert_y: false }, ..mouse_cfg() };
+        let bias = GyroBias { calibrated: true, offset_deg_s: [1., -2., 0.5] };
+        let trigger = GyroTriggerState::default();
+        for sign in [-1, 1] {
+            let rate = 2.5 * sign as f32;
+            let raw = [1. + rate, -2., 0.5 + rate];
+            for (elapsed, magnitude) in [(999_999_999_u64, 2), (1_000_000_000, 3),
+                                           (1_000_000_001, 3)] {
+                for (first, second) in [(30_u64, 30_u64), (60, 60), (120, 120), (30, 120), (120, 30)] {
+                    let mut aim = AimStream::default();
+                    aim.configure(42, Some(cfg), bias);
+                    let start = 1_u64;
+                    let split = elapsed / 2;
+                    let times = (0..=first).map(|i| start + split * i / first)
+                        .chain((1..=second).map(|i| start + split + (elapsed - split) * i / second));
+                    let mut total = crate::vpad::RelativeMotion::default();
+                    for ns in times {
+                        let s = motion(ns, MotionClock::SdlDevice, raw);
+                        total.accumulate(aim.relative_batch([s, s].into_iter(), trigger));
+                    }
+                    assert_eq!((total.dx, total.dy), (sign * magnitude, -sign * magnitude),
+                        "half-count boundary: elapsed={elapsed}, cadence=({first},{second}), sign={sign}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m43h_gain_switch_and_gap_never_reuse_a_clock_or_fraction() {
+        let cfg = GyroConfig { orientation: GyroOrientation::ControllerFlat,
+            inversion: AxisInversion { invert_x: true, invert_y: false }, ..mouse_cfg() };
+        let bias = GyroBias { calibrated: true, offset_deg_s: [1., -2., 0.5] };
+        let mut aim = AimStream::default();
+        let trigger = GyroTriggerState::default();
+        let at = |ms: u64, speed: f32| motion(1 + ms * 1_000_000, MotionClock::SdlDevice,
+            [1. + speed, -2., 0.5 + speed]);
+        assert!(aim.configure(42, Some(cfg), bias));
+        assert!(aim.relative(at(0, 4.), trigger).is_empty());
+        assert!(aim.relative(at(100, 4.), trigger).is_empty()); // both axes hold 0.4
+        let faster = GyroConfig { sensitivity: 2., ..cfg };
+        assert!(aim.configure(42, Some(faster), bias));
+        assert!(aim.relative(at(100, 4.), trigger).is_empty()); // cached, not an anchor
+        assert!(aim.relative(at(110, 4.), trigger).is_empty());
+        assert!(aim.relative(at(160, 4.), trigger).is_empty()); // no old fraction
+        assert!(aim.relative(at(160, 4.), trigger).is_empty());
+        let fresh = aim.relative(at(210, 4.), trigger);
+        assert_eq!((fresh.dx, fresh.dy), (1, -1));
+        // One delivery straddles expiry: retire any preceding integrated
+        // counts, do not pay for the gap, and start counting anew.
+        let gap = aim.relative_batch([at(260, 40.), at(410, 40.)].into_iter(), trigger);
+        assert!(gap.is_empty());
+        assert!(aim.relative(at(460, 0.), trigger).is_empty()); // calibrated rest
+        assert!(aim.relative(at(510, 4.), trigger).is_empty());
+        let next = aim.relative(at(560, 4.), trigger);
+        assert_eq!((next.dx, next.dy), (1, -1));
+        let active = aim.processor.as_ref().unwrap();
+        assert_eq!(active.bias(), bias);
+        assert_eq!(active.config(), faster);
     }
 
     #[test]
