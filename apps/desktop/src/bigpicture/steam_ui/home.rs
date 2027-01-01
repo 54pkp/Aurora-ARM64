@@ -12070,9 +12070,33 @@ mod tests {
         shapes.iter().any(|clipped| visible_dot(&clipped.shape, hit, clipped.clip_rect))
     }
 
+    // Drive the same two observations as Home::draw. A projected or cached card is
+    // not a current publication, and the first successful read seeds its source slot.
+    fn publish_tab_news_read(ctx: &egui::Context, live: &HomeNewsLive,
+        snapshots: &[(AppId, Option<&[&str]>)], serial: u64) {
+        let scope = Id::unique(("tab-news-read", live.owner, live.login_epoch, &live.country, live.language));
+        // None is an unconfirmed source; Some(&[]) is an identified, successfully
+        // empty publication. Do not manufacture these receipts from projected cards.
+        let sources = snapshots.iter().map(|&(app, gids)| {
+            let (publication, current) = match gids {
+                Some(gids) => (Ok(serial), Some(gids.iter().map(|&g| g.to_owned()).collect())),
+                None => (Err(None), None),
+            };
+            (app, u64::from(app), publication, current)
+        }).collect();
+        publish_news_tail(ctx, scope, sources);
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+    }
+
     #[test]
     fn w53_home_whats_new_dot_respects_hidden_projection_and_scaled_active_pane() {
         use i18n::Lang::{English, French, SimplifiedChinese};
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step {
+            EmptySources, HiddenOnly, Friends, Recommended, Drawer, EnterNews, Card, Store,
+            Scrolled, Restore, OfflineCache, Waiting, LocaleSeed, Clipped, Visible, Read,
+        }
+        use Step::*;
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
         for scale in [1.0, 1.42, 1.5] {
             for (text_pct, contrast) in [(100, false), (150, false), (100, true), (150, true)] {
@@ -12088,37 +12112,66 @@ mod tests {
                 let mut hidden = model.news[0].clone();
                 hidden.gid = "fixture-retired".into();
                 let mut other = hidden.clone();
-                other.app_id += 1; // A background sync for another game is not a read receipt.
-                for step in 0..10 {
-                    let lang = match step { 0..=5 => SimplifiedChinese, 6..=7 => English, _ => French };
+                other.app_id += 1; // The same GID in the other app is not hidden.
+                other.title = "Long release notes / 更新说明 / Notes de mise à jour. ".repeat(5);
+                for (n, step) in [EmptySources, HiddenOnly, Friends, Recommended, Drawer,
+                    EnterNews, Card, Store, Scrolled, Restore, OfflineCache, Waiting, LocaleSeed, Clipped,
+                    Visible, Read].into_iter().enumerate() {
+                    let lang = match step {
+                        Scrolled | Restore => English,
+                        OfflineCache | Waiting | LocaleSeed | Clipped | Visible | Read => French,
+                        _ => SimplifiedChinese,
+                    };
                     crate::builtin::with_language(lang, || {
-                        model.active_tab = match step { 0 | 1 => HomeTab::Friends, 2 => HomeTab::Recommended, _ => HomeTab::WhatsNew };
-                        model.news = vec![hidden.clone()];
-                        if step != 0 && step != 3 { model.news.push(other.clone()); }
-                        model.news_loading = step == 8;
+                        model.active_tab = match step {
+                            EmptySources | HiddenOnly | Friends => HomeTab::Friends,
+                            Recommended => HomeTab::Recommended,
+                            _ => HomeTab::WhatsNew,
+                        };
+                        if step == Clipped { other.gid = "fixture-french-successor".into(); }
+                        model.news.clear();
+                        if step != EmptySources { model.news.push(hidden.clone()); }
+                        let has_other = !matches!(step, EmptySources | HiddenOnly | Drawer);
+                        if has_other { model.news.push(other.clone()); }
+                        let cache_only = matches!(step, OfflineCache | Waiting);
+                        model.news_loading = cache_only;
                         bp.steam_home_tab = model.active_tab;
-                        bp.menu = (step == 3).then(|| crate::bigpicture::menu::Menu::new(1.0));
-                        let live = HomeNewsLive { scope_valid: true, online: step != 8, pending: false, failed: false,
+                        bp.menu = (step == Drawer).then(|| crate::bigpicture::menu::Menu::new(1.0));
+                        let live = HomeNewsLive { scope_valid: true, online: step != OfflineCache, pending: step == Waiting, failed: false,
                             exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: lang.steam_name(),
                             articles: model.news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect(),
                             missing_return_origin: None };
                         let mut action = None;
+                        let mut projection = Vec::new();
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
-                            time: Some(step as f64), focused: true, ..Default::default() }, |ui| {
-                            ui.set_clip_rect(screen);
+                            time: Some(n as f64), focused: true, ..Default::default() }, |ui| {
+                            // The strip remains fully visible; the story cannot earn a receipt
+                            // while the body is clipped. The next two complete draws expose it.
+                            let mut clip = screen;
+                            if step == Clipped { clip.max.y = 225.0; }
+                            ui.set_clip_rect(clip);
+                            let hidden_gid = [hidden.gid.as_str()];
+                            let peer_gid = [other.gid.as_str()];
+                            let hidden_now: &[&str] = if step == EmptySources { &[] } else { &hidden_gid };
+                            let peer_now: &[&str] = if has_other { &peer_gid } else { &[] };
+                            publish_tab_news_read(ui.ctx(), &live, &[
+                                (hidden.app_id, (!cache_only).then_some(hidden_now)),
+                                (other.app_id, (!cache_only).then_some(peer_now)),
+                            ], n as u64 + 1);
                             news_menu::with_synthetic_hidden(ui.ctx(), &model, &hidden);
                             let filtered = news_menu::hidden_projection(ui.ctx(), &model);
                             let projected = filtered.as_ref().unwrap_or(&model);
-                            ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+                            projection = projected.news.iter().map(|c| (c.app_id, c.gid.clone())).collect();
                             bp.focus.begin(ui, None, false);
                             bp.focus.current = match step {
-                                4 => Some(news_card_id(Some(&live), &other)),
-                                5 => Some(news_store_id()),
-                                7 => news_menu::restore_focus(ui.ctx()),
+                                Card => Some(news_card_id(Some(&live), &other)),
+                                Store => Some(news_store_id()),
+                                Restore => news_menu::restore_focus(ui.ctx()),
+                                Clipped | Visible | Read => Some(HomeTab::WhatsNew.id()),
                                 _ => Some(model.carousel[0].focus_id),
                             };
-                            let input = HomeDrawInput { view: screen, top: if step == 6 { -80.0 } else { 0.0 },
-                                scale, now: step as f64, lb: false, rb: false, start: false,
+                            let input = HomeDrawInput { view: screen, top: if step == Scrolled { -80.0 } else { 0.0 },
+                                scale, now: n as f64, lb: false, rb: false, start: false,
                                 glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: !contrast };
                             let css = (!contrast).then(|| home_calibrated_css_unit(
                                 screen, screen, scale, ui.ctx().pixels_per_point(), text_pct)).flatten();
@@ -12129,7 +12182,15 @@ mod tests {
                         let cell = crate::test_textures::last_pass_widget(&ctx, HomeTab::WhatsNew.id())
                             .expect("actual news tab in the completed paint").interact_rect;
                         let dot = news_dot_in_hit(&out.shapes, cell);
-                        assert_eq!(dot, matches!(step, 1 | 2 | 8 | 9), "{scale}/{text_pct}/{contrast} step {step}");
+                        assert_eq!(projection, if has_other { vec![(other.app_id, other.gid.clone())] } else { vec![] },
+                            "hide the exact story, not the peer with the same GID");
+                        if cache_only {
+                            let cached = crate::test_textures::last_pass_widget(&ctx, news_card_id(Some(&live), &other));
+                            assert!(cached.is_some_and(|w| w.interact_rect.is_positive()),
+                                "cached article is still visible offline or awaiting a new source, not another hidden story");
+                        }
+                        assert_eq!(dot, matches!(step, Friends | Recommended | EnterNews | Clipped | Visible),
+                            "{scale}/{text_pct}/{contrast} {step:?}");
                         assert!(action.is_none());
                     });
                 }
@@ -12156,13 +12217,26 @@ mod tests {
                 language: i18n::Lang::English.steam_name(),
                 articles: model.news.iter().map(|c|(c.app_id,c.post_index,c.gid.clone())).collect(),
                 missing_return_origin: None };
+            // A real, successful empty publication seeds this slot; do not put an
+            // invented seen/unread list into egui state. No tab widget is drawn here.
+            let mut empty = live.clone();
+            empty.articles.clear();
+            let mut cold_dot = false;
+            let mut setup = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                time: Some(0.0), focused: true, ..Default::default() }, |ui| {
+                publish_tab_news_read(ui.ctx(), &empty, &[(model.news[0].app_id, Some(&[]))], 1);
+                cold_dot = home_news_unread_dot(ui.ctx(), screen, true, &[]);
+            });
+            textures.finish(&mut setup);
+            assert!(!cold_dot, "a cold source does not invent an unread mark");
             let mut paint = |entered: bool, now: f64| {
                 let mut action = None;
                 let mut observed = false;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     time: Some(now), focused: true, ..Default::default() }, |ui| {
                     ui.set_clip_rect(screen);
-                    ui.ctx().data_mut(|data| data.insert_temp(home_news_live_id(),live.clone()));
+                    let publication = [model.news[0].gid.as_str()];
+                    publish_tab_news_read(ui.ctx(), &live, &[(model.news[0].app_id, Some(&publication))], 2);
                     bp.focus.begin(ui, None, false);
                     let focus = if entered { news_card_id(Some(&live), &model.news[0]) }
                         else { model.carousel[0].focus_id };
@@ -12186,10 +12260,10 @@ mod tests {
 
             // Exactly two adjacent actual draws of draw_lower_tabs. No
             // extra stabilization frame, different id or substitute widget.
-            let (quiet,quiet_shapes) = paint(false,0.0);
+            let (quiet,quiet_shapes) = paint(false,1.0);
             assert!(news_dot_in_hit(&quiet_shapes,quiet.interact_rect),
                 "resting News feed with a retained article shows the real dot");
-            let (entered,mut entered_shapes) = paint(true,1.0);
+            let (entered,mut entered_shapes) = paint(true,2.0);
             assert!(!news_dot_in_hit(&entered_shapes,entered.interact_rect),
                 "entered News pane has no current dot");
             assert_ne!(quiet.rect,entered.rect,"calibrated layouts must really differ");
