@@ -1708,15 +1708,36 @@ fn notification_preview_channels_for(
 fn notification_rule_preview(
     policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, flags: AppFlags, in_game: bool,
 ) -> &'static str {
-    notification_rule_preview_for(policy, category, flags, in_game, None)
+    let Some(policy) = policy else { return t!("Unavailable"); };
+    notification_channel_label(notification_preview_channels(policy, category, flags, in_game))
 }
 
-fn notification_rule_preview_for(
-    policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, flags: AppFlags,
-    in_game: bool, key: Option<AppNotificationKey>,
-) -> &'static str {
-    let Some(policy) = policy else { return t!("Unavailable"); };
-    notification_channel_label(notification_preview_channels_for(policy, category, flags, in_game, key))
+#[cfg(test)]
+fn preview_playback(ui_nav_sounds: bool) -> crate::bigpicture::nav_sound::PlaybackPolicy {
+    crate::bigpicture::nav_sound::PlaybackPolicy {
+        ui_nav_sounds, ..crate::bigpicture::nav_sound::PlaybackPolicy::SILENT
+    }
+}
+
+fn notification_preview_status_row(
+    label: &str, policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory,
+    flags: AppFlags, in_game: bool, key: Option<AppNotificationKey>,
+    playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+) -> (Row, bool) {
+    let mut navigation_mutes = false;
+    let value = policy.map_or(t!("Unavailable"), |policy| {
+        let (popup, sound) = notification_preview_channels_for(policy, category, flags, in_game, key);
+        // Achievement uses its independent cue, not the navigation playback path.
+        if category == EventCategory::AchievementUnlocked {
+            return notification_channel_label((popup, sound));
+        }
+        navigation_mutes = sound && !playback.ui_nav_sounds
+            && (crate::bigpicture::nav_sound::PlaybackPolicy {
+                ui_nav_sounds: true, ..playback
+            }).allows_playback();
+        notification_channel_label((popup, sound && playback.allows_playback()))
+    });
+    (Row::Info { label: label.into(), value: value.into() }, navigation_mutes)
 }
 
 fn notification_channel_label(channels: (bool, bool)) -> &'static str {
@@ -1796,7 +1817,7 @@ fn notification_preview_rows(
     ctx: &egui::Context,
     policy: Option<&notif_rules::NotificationPolicy>,
     flags: AppFlags,
-    ui_nav_sounds: bool,
+    playback: crate::bigpicture::nav_sound::PlaybackPolicy,
 ) -> Vec<Row> {
     let (state, selected) = notification_preview_selection(ctx);
     let (category, _, label) = NOTIFICATION_PREVIEW_EVENTS[selected];
@@ -1826,19 +1847,13 @@ fn notification_preview_rows(
             !available || selected + 1 == NOTIFICATION_PREVIEW_EVENTS.len(), step,
         ),
     ];
-    // These previews describe the real chat/download dispatch path: policy
-    // eligibility comes first, then the live user playback preference. This
-    // does not query audio hardware or change the independent achievement cue.
-    let nav_sounds_off = !ui_nav_sounds
-        && matches!(category, EventCategory::ChatMessage | EventCategory::DownloadComplete);
     let mut navigation_mutes_preview = false;
     for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
-        let value = policy.map_or(t!("Unavailable"), |policy| {
-            let (popup, sound) = notification_preview_channels_for(policy, category, flags, in_game, None);
-            navigation_mutes_preview |= sound && nav_sounds_off;
-            notification_channel_label((popup, sound && !nav_sounds_off))
-        });
-        rows.push(Row::Info { label: label.into(), value: value.into() });
+        let (row, muted) = notification_preview_status_row(
+            label, policy, category, flags, in_game, None, playback,
+        );
+        navigation_mutes_preview |= muted;
+        rows.push(row);
     }
     if matches!(category, EventCategory::ChatMessage | EventCategory::ChatRoomMessage) {
         rows.push(Row::Info {
@@ -2093,11 +2108,11 @@ fn notification_app_rows(
         rows.push(choice(row, label, note, app_rule_label(stored).into(),
             selected == 0, selected + 1 == options.len(), step));
     }
+    let playback = bp.nav_sound_policy(frame.app);
     for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
-        rows.push(Row::Info {
-            label: label.into(),
-            value: notification_rule_preview_for(Some(&observed.policy), category, flags, in_game, Some(key)).into(),
-        });
+        rows.push(notification_preview_status_row(
+            label, Some(&observed.policy), category, flags, in_game, Some(key), playback,
+        ).0);
     }
     rows
 }
@@ -2312,7 +2327,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     rows.push(local_chat_preview_privacy_row(policy, observation.as_ref(), flags.hide_chat_previews));
     if bp.is_steam_skin() {
         rows.extend(notification_preview_rows(ctx, observation.as_ref().map(|receipt| &receipt.policy),
-            flags, f.app.prefs.ui_nav_sounds));
+            flags, bp.nav_sound_policy(f.app)));
         rows.push(notification_playing_override_row(ctx, observation.as_ref()));
         if launcher {
             rows.extend(notification_app_rows(bp, f, ctx, observation.as_ref(), flags));
@@ -4760,7 +4775,7 @@ mod notif_persist_tests {
         ctx.data_mut(|data| data.insert_temp(state, chat));
         let before = policy.clone();
         let hidden = AppFlags { hide_chat_previews: true, ..flags };
-        let mut rows = notification_preview_rows(&ctx, Some(&policy), hidden, true);
+        let mut rows = notification_preview_rows(&ctx, Some(&policy), hidden, preview_playback(true));
         assert!(matches!(&rows[0], Row::Choice { key, step, .. }
             if key == "notif-preview-category" && step.menu.as_ref().is_some_and(|menu|
                 menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
@@ -4779,14 +4794,14 @@ mod notif_persist_tests {
         assert!(picker.is_open());
         assert_eq!(picker.close(&ctx), Some((NOTIFICATIONS, origin)));
         assert_eq!(notification_preview_selection(&ctx).1, chat);
-        let unavailable = notification_preview_rows(&ctx, None, hidden, true);
+        let unavailable = notification_preview_rows(&ctx, None, hidden, preview_playback(true));
         assert!(matches!(&unavailable[0], Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == "notif-preview-category" && step.menu.is_none()));
         assert!(unavailable[1..].iter().all(|row|
             matches!(row, Row::Info { value, .. } if value == t!("Unavailable"))));
         // Losing a receipt disables the picker, not its origin or viewed
         // category. A new receipt restores that exact selected event.
-        let recovered = notification_preview_rows(&ctx, Some(&policy), flags, true);
+        let recovered = notification_preview_rows(&ctx, Some(&policy), flags, preview_playback(true));
         assert!(matches!(&recovered[0], Row::Choice { step, .. } if step.menu.as_ref()
             .is_some_and(|menu| menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
         assert!(matches!(&recovered[3], Row::Info { value, .. } if value == t!("Visible")));
@@ -4876,7 +4891,7 @@ mod notif_persist_tests {
                             let (state, selected) = notification_preview_selection(ui.ctx());
                             apply_notification_preview_selection(ui.ctx(), state, selected, ChoiceChange::Pick(next));
                         }
-                        let mut rows = notification_preview_rows(ui.ctx(), readable.then_some(&policy), flags, true);
+                        let mut rows = notification_preview_rows(ui.ctx(), readable.then_some(&policy), flags, preview_playback(true));
                         if let Row::Choice { key, label, value, step, .. } = rows.remove(0) {
                             let selected = step.menu.as_ref().and_then(|menu| menu.selected);
                             let selected_event = notification_playing_category(ui.ctx());
@@ -5089,7 +5104,7 @@ mod notif_persist_tests {
             for quiet in [AppFlags { do_not_disturb: true, ..flags }, AppFlags { toast_notifications: false, ..flags }] {
                 assert_eq!(notification_preview_channels(&policy, RecordingSaved, quiet, false), (popup, false));
             }
-            let rows = notification_preview_rows(&ctx, Some(&policy), flags, true);
+            let rows = notification_preview_rows(&ctx, Some(&policy), flags, preview_playback(true));
             assert!(matches!(&rows[0], Row::Choice { step, .. } if step.menu.as_ref()
                 .is_some_and(|m| m.selected == Some(index) && m.entries[index].0 == "recording")));
             assert!(matches!(&rows[2], Row::Info { value, .. }
@@ -5152,7 +5167,7 @@ mod notif_persist_tests {
 
     #[test]
     fn w53_chat_download_preview_reads_live_navigation_sound_preference_each_frame() {
-        use EventCategory::{AchievementUnlocked, ChatMessage, DownloadComplete};
+        use EventCategory::*;
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
@@ -5160,7 +5175,7 @@ mod notif_persist_tests {
                     let ctx = egui::Context::default();
                     let mut textures = FrameTextures::default();
                     let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
-                    let mut frame = |policy: &notif_rules::NotificationPolicy, category, flags, ui_nav_sounds,
+                    let mut frame = |policy: &notif_rules::NotificationPolicy, category, flags, playback,
                                      outside: &str, playing: &str, nav_note: bool| {
                         let mut input = egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 320.0))),
@@ -5171,7 +5186,7 @@ mod notif_persist_tests {
                             let (id, _) = notification_preview_selection(ui.ctx());
                             let index = NOTIFICATION_PREVIEW_EVENTS.iter().position(|entry| entry.0 == category).unwrap();
                             ui.ctx().data_mut(|data| data.insert_temp(id, index));
-                            let rows = notification_preview_rows(ui.ctx(), Some(policy), flags, ui_nav_sounds);
+                            let rows = notification_preview_rows(ui.ctx(), Some(policy), flags, playback);
                             for (row, expected_label, expected_value) in [
                                 (&rows[1], t!("Outside games"), outside),
                                 (&rows[2], t!("While playing"), playing),
@@ -5192,31 +5207,78 @@ mod notif_persist_tests {
                         });
                         textures.with_frame(&mut output, |_, output| assert!(!output.shapes.is_empty()));
                     };
-                    for category in [ChatMessage, DownloadComplete] {
+                    for category in [ChatMessage, DownloadComplete, ChatRoomMessage,
+                        FriendOnline, FriendInGame, ScreenshotSaved, RecordingSaved, ControllerLowBattery]
+                    {
                         let mut policy = notif_rules::NotificationPolicy::default();
+                        if policy.cell_value(category, Channel::Sound) == Some(false) {
+                            assert!(policy.toggle_cell(category, Channel::Sound));
+                        }
                         assert!(policy.toggle_cell(category, Channel::Popup));
                         if policy.cell_value(category, Channel::WhilePlaying) == Some(false) {
                             assert!(policy.toggle_cell(category, Channel::WhilePlaying));
                         }
-                        let saved = policy.clone();
-                        frame(&policy, category, flags, true, t!("Sound only"), t!("Sound only"), false);
-                        frame(&policy, category, flags, false, t!("Off"), t!("Off"), true);
+                        let saved = serde_json::to_vec(&policy).unwrap();
+                        let on = preview_playback(true);
+                        let off = preview_playback(false);
+                        frame(&policy, category, flags, on, t!("Sound only"), t!("Sound only"), false);
+                        frame(&policy, category, flags, off, t!("Off"), t!("Off"), true);
                         let quiet = AppFlags { do_not_disturb: true, ..flags };
-                        frame(&policy, category, quiet, false, t!("Off"), t!("Off"), false);
-                        frame(&policy, category, flags, true, t!("Sound only"), t!("Sound only"), false);
-                        assert_eq!(policy, saved);
+                        frame(&policy, category, quiet, off, t!("Off"), t!("Off"), false);
+                        for blocked in [
+                            crate::bigpicture::nav_sound::PlaybackPolicy { system_muted: true, ..on },
+                            crate::bigpicture::nav_sound::PlaybackPolicy { volume_percent: Some(0), ..on },
+                            crate::bigpicture::nav_sound::PlaybackPolicy { do_not_disturb: true, ..on },
+                        ] {
+                            frame(&policy, category, flags, blocked, t!("Off"), t!("Off"), false);
+                        }
+                        frame(&policy, category, flags, on, t!("Sound only"), t!("Sound only"), false);
+                        assert_eq!(serde_json::to_vec(&policy).unwrap(), saved);
 
                         assert!(policy.toggle_cell(category, Channel::Popup));
                         assert!(policy.toggle_cell(category, Channel::WhilePlaying));
-                        let channels = policy.clone();
-                        frame(&policy, category, flags, false, t!("Pop-ups only"), t!("Off"), true);
-                        assert_eq!(policy, channels);
+                        let channels = serde_json::to_vec(&policy).unwrap();
+                        frame(&policy, category, flags, off, t!("Pop-ups only"), t!("Off"), true);
+                        frame(&policy, category, flags, on, t!("Pop-ups and sound"), t!("Off"), false);
+                        assert_eq!(serde_json::to_vec(&policy).unwrap(), channels);
                     }
                     let policy = notif_rules::NotificationPolicy::default();
-                    frame(&policy, AchievementUnlocked, flags, false,
+                    frame(&policy, AchievementUnlocked, flags, preview_playback(false),
                         t!("Off"), t!("Pop-ups and sound"), false);
                 }
             });
+        }
+    }
+
+    #[test]
+    fn m45l_per_game_media_preview_observes_playback_without_editing_overrides() {
+        use EventCategory::{RecordingSaved, ScreenshotSaved};
+        let flags = AppFlags { toast_notifications: true, ..Default::default() };
+        let key = AppNotificationKey::new(7, 12);
+        let other = AppNotificationKey::new(7, 13);
+        for event in [ScreenshotSaved, RecordingSaved] {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            assert!(policy.toggle_cell(event, Channel::Popup));
+            let event_name = serde_json::to_value(event).unwrap().as_str().unwrap().to_owned();
+            let mut raw = serde_json::to_value(&policy).unwrap();
+            let mut events = serde_json::Map::new();
+            events.insert(event_name, serde_json::json!({"show_toast": true, "play_sound": true}));
+            raw["app_rules"] = serde_json::json!({"7:12": events});
+            let policy: notif_rules::NotificationPolicy = serde_json::from_value(raw).unwrap();
+            let saved = serde_json::to_vec(&policy).unwrap();
+            let test_row = |scope, nav, expected| {
+                let (row, muted) = notification_preview_status_row(
+                    "test", Some(&policy), event, flags, true, scope, preview_playback(nav),
+                );
+                assert!(matches!(row, Row::Info { value, .. } if value == expected));
+                assert_eq!(muted, !nav);
+            };
+            test_row(other, true, t!("Sound only")); // no override: global popup remains off
+            test_row(key, true, t!("Pop-ups and sound"));
+            test_row(key, false, t!("Pop-ups only"));
+            test_row(other, false, t!("Off"));
+            test_row(key, true, t!("Pop-ups and sound")); // same AppID: projection alone changes
+            assert_eq!(serde_json::to_vec(&policy).unwrap(), saved);
         }
     }
 
