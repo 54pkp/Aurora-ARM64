@@ -502,6 +502,7 @@ pub struct SettingsState {
     // A local controller-to-Bluetooth navigation lease; no radio permission.
     add_controller_visit: Option<gap18_inventory::AddControllerVisit>,
     controller_hub: Option<ControllerHub>,
+    calibration_reset_review: Option<controller::CalibrationResetReview>,
     gap18_advanced_parent: Option<HubBookmark>,
     controller_calibration_parent: Option<ControllerCalibrationParent>,
     controller_calibration_transition: Option<(Id, Option<usize>)>,
@@ -1188,6 +1189,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     }
     if account::consume_signout_review_back(bp) { return true; }
     if notification_provider::notification_email::consume_back(bp) { return true; }
+    if controller::cancel_calibration_reset_back(bp) { return true; }
     if downloads::reserve_cap_back(bp) { return true; }
     if matches!(bp.page(), Page::Settings) {
         if system::cancel_pair_back(bp) { return true; }
@@ -1442,6 +1444,7 @@ fn w52_qam_audio_settings_target_is_the_existing_direction_device_not_gain() {
 }
 
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    controller::reconcile_calibration_reset(bp, f, ui.ctx());
     let audio_focus = prepare_qam_audio_focus(bp, ui, f);
     prepare_chat_filter_root(bp,&f.app.state,f.app.demo,f.app.exiting,ui.ctx());
     if bp.settings.section != AUDIO || f.app.demo { bp.settings.retire_audio_visit(); }
