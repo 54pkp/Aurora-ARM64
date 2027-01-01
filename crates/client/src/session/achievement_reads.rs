@@ -1,13 +1,19 @@
 //! Read ordering within one login. LoginEvents still owns the account boundary.
 use crate::{Event, Sink};
-use model::AppId;
+use model::{AppId, SteamId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+type FriendKey = (SteamId, AppId);
+// Entries describe outstanding workers only; completion and transport
+// retirement remove them. Cache eviction must not cancel another friend's read.
+type FriendTurns = HashMap<FriendKey, u64>;
 
 #[derive(Default)]
 pub(super) struct Reads {
     next: u64,
     games: HashMap<AppId, Arc<Mutex<GameRead>>>,
+    friends: Arc<Mutex<FriendTurns>>,
 }
 
 #[derive(Default)]
@@ -60,6 +66,7 @@ impl Reads {
     /// Fence all reads from the retired transport, not the locale chosen by this login.
     pub(super) fn retire_transport(&mut self) {
         self.next += 1;
+        self.friends.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for game in self.games.values() {
             let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
             state.list_floor = self.next;
@@ -82,6 +89,34 @@ impl Reads {
         state.list_floor = self.next;
         state.unlock_floor = self.next;
         state.unlock_language = None;
+    }
+
+    /// A comparison owns only its exact friend, game and language. Never
+    /// infer authority from the cached tuple, or from the reply's locale alone
+    /// (the same locale may be selected twice while its old RPC is pending).
+    pub(super) fn begin_friend(
+        &mut self, friend: SteamId, app: AppId, language: &str, output: &Sink,
+    ) -> Sink {
+        self.next += 1;
+        let ticket = self.next;
+        let key = (friend, app);
+        let turns = self.friends.clone();
+        turns.lock().unwrap_or_else(|e| e.into_inner()).insert(key, ticket);
+        let requested_language = language.to_owned();
+        let output = output.clone();
+        Arc::new(move |event| {
+            let Event::Hub(crate::hub::Response::Achievements { steam_id, app_id, language, .. }) = &event else {
+                return;
+            };
+            if (*steam_id, *app_id) != key || *language != requested_language {
+                return;
+            }
+            let mut pending = turns.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.get(&key) == Some(&ticket) {
+                pending.remove(&key);
+                output(event);
+            }
+        })
     }
 
     pub(super) fn begin(&mut self, app: AppId, language: &str, watch: bool, output: &Sink) -> Sink {
@@ -286,6 +321,107 @@ mod tests {
                 unlocked: true,
                 ..Default::default()
             }]),
+        }
+    }
+
+    fn comparison_result(friend: SteamId, app: AppId, language: &str, token: Result<&str, &str>) -> Event {
+        Event::Hub(crate::hub::Response::Achievements {
+            steam_id: friend,
+            app_id: app,
+            language: language.to_owned(),
+            result: token.map(|name| vec![model::Achievement {
+                name: name.to_owned(), unlocked: true, ..Default::default()
+            }]).map_err(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn w53_friend_comparison_locale_aba_and_duplicates_cannot_replace_the_newest_read() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut reads = Reads::default();
+        let mut state = crate::State::default();
+        let old_a = reads.begin_friend(17, 7, "english", &output);
+        let b = reads.begin_friend(17, 7, "schinese", &output);
+        let other_friend = reads.begin_friend(18, 7, "schinese", &output);
+        let other_game = reads.begin_friend(17, 8, "english", &output);
+        let mine = reads.begin(7, "schinese", false, &output);
+        let new_a = reads.begin_friend(17, 7, "english", &output);
+
+        new_a(comparison_result(18, 7, "english", Ok("wrong friend")));
+        new_a(comparison_result(17, 8, "english", Ok("wrong app")));
+        new_a(comparison_result(17, 7, "schinese", Ok("wrong response locale")));
+        new_a(localized_fixture("english"));
+        assert!(rx.try_recv().is_err(), "mismatched receipts must not consume the current read");
+
+        new_a(comparison_result(17, 7, "english", Ok("current")));
+        old_a(comparison_result(17, 7, "english", Ok("retired same language")));
+        b(comparison_result(17, 7, "schinese", Err("retired language failure")));
+        new_a(comparison_result(17, 7, "english", Err("duplicate terminal")));
+        other_friend(comparison_result(18, 7, "schinese", Ok("other friend")));
+        other_game(comparison_result(17, 8, "english", Ok("other app")));
+        mine(localized_fixture("schinese"));
+        for _ in 0..4 {
+            state.apply(&rx.try_recv().unwrap());
+        }
+        assert!(rx.try_recv().is_err());
+        let read = |friend, app, lang| state.hub.achievements.get(&(friend, app)).unwrap().read(lang, true);
+        assert_eq!(read(17, 7, "english").unwrap().unwrap()[0].name, "current");
+        assert!(read(17, 7, "schinese").is_none());
+        assert_eq!(read(18, 7, "schinese").unwrap().unwrap()[0].name, "other friend");
+        assert_eq!(read(17, 8, "english").unwrap().unwrap()[0].name, "other app");
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows)) if rows[0].name == "schinese fixture"));
+    }
+
+    #[test]
+    fn w53_friend_comparison_disconnect_failure_and_retry_keep_only_verified_offline_rows() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut reads = Reads::default();
+        let mut state = crate::State::default();
+        let first = reads.begin_friend(17, 7, "english", &output);
+        first(comparison_result(17, 7, "english", Ok("verified")));
+        state.apply(&rx.try_recv().unwrap());
+        reads.begin(7, "english", false, &output)(localized_fixture("english"));
+        state.apply(&rx.try_recv().unwrap());
+
+        let old_friend = reads.begin_friend(17, 7, "english", &output);
+        let old_mine = reads.begin(7, "english", false, &output);
+        reads.retire_transport(); // actor loss/offline, before waiting for reconnect
+        old_friend(comparison_result(17, 7, "english", Ok("retired transport")));
+        old_mine(Event::Achievements { app_id: 7, language: "english".into(), result: Ok(vec![]) });
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
+        reads.retire_transport(); // actor installs the replacement transport
+        let failed = reads.begin_friend(17, 7, "schinese", &output);
+        failed(comparison_result(17, 7, "schinese", Err("timed out")));
+        state.apply(&rx.try_recv().unwrap());
+        let snapshot = state.hub.achievements.get(&(17, 7)).unwrap();
+        assert_eq!(snapshot.read("schinese", true).unwrap().unwrap_err(), "timed out");
+        assert!(snapshot.read("english", true).is_none());
+        assert!(snapshot.read("schinese", false).is_none());
+        assert_eq!(snapshot.read("english", false).unwrap().unwrap()[0].name, "verified");
+
+        let retry = reads.begin_friend(17, 7, "schinese", &output);
+        old_friend(comparison_result(17, 7, "english", Ok("late old transport")));
+        failed(comparison_result(17, 7, "schinese", Err("late old failure")));
+        retry(comparison_result(17, 7, "schinese", Ok("fresh retry")));
+        state.apply(&rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
+        let snapshot = state.hub.achievements.get(&(17, 7)).unwrap();
+        assert_eq!(snapshot.read("schinese", false).unwrap().unwrap()[0].name, "fresh retry");
+
+        for denial in ["private", "none"] {
+            let allowed = reads.begin_friend(17, 7, "schinese", &output);
+            allowed(comparison_result(17, 7, "schinese", Ok("new verified")));
+            state.apply(&rx.try_recv().unwrap());
+            reads.begin_friend(17, 7, "schinese", &output)(
+                comparison_result(17, 7, "schinese", Err(denial)),
+            );
+            state.apply(&rx.try_recv().unwrap());
+            let snapshot = state.hub.achievements.get(&(17, 7)).unwrap();
+            assert_eq!(snapshot.read("schinese", true).unwrap().unwrap_err(), denial);
+            assert!(snapshot.read("schinese", false).is_none(), "confirmed denial must revoke the offline snapshot");
         }
     }
 

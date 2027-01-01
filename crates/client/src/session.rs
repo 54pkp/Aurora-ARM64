@@ -3324,7 +3324,8 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         Command::LoadProfile { steam_id } | Command::LoadProfilePage { steam_id, .. }
         | Command::LoadAliases { steam_id } | Command::LoadComments { steam_id, .. }
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
-        | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
+        | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. }
+        | Command::Hub(crate::hub::Request::Achievements { steam_id, .. }) =>
             Some(CommunityTarget::Profile(*steam_id)),
         Command::LoadGroupHistory { group_id, chat_id, .. } =>
             Some(CommunityTarget::Room(*group_id, *chat_id)),
@@ -4114,6 +4115,56 @@ mod login_wait_tests {
     fn commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
         let (tx, rx) = mpsc::unbounded_channel();
         (tx, Cmds { rx, cloud: CloudInbox::default(), voice_rooms: Default::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
+    }
+
+    #[test]
+    fn w53_friend_comparison_real_queue_rejects_old_same_locale_completions() {
+        let (tx, mut cmds) = commands();
+        let mut cx = Context::from_waker(Waker::noop());
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let enqueue: Sink = Arc::new(move |event| out_tx.send(event).unwrap());
+        let login = login_events::LoginEvents::new(&enqueue);
+        let mut reads = achievement_reads::Reads::default();
+        let mut state = crate::State::default();
+        let mut workers = Vec::new();
+
+        // Use the real queued command, admission stamp and receive order.
+        // Only the remote worker completion is injected; no real CM is used.
+        let floor = community_order();
+        let mut last_admission = floor;
+        for language in ["english", "schinese", "english"] {
+            let request = Command::Hub(crate::hub::Request::Achievements {
+                steam_id: 42, app_id: 7, language: language.into(),
+            });
+            assert!(tx.send(Queued::new(request, &cmds.cloud)).is_ok());
+        }
+        for expected in ["english", "schinese", "english"] {
+            let Poll::Ready(Some(Queued {
+                command: Command::Hub(crate::hub::Request::Achievements { steam_id, app_id, language }),
+                community_order: Some(order),
+                ..
+            })) = std::pin::pin!(cmds.recv()).poll(&mut cx) else { panic!("missing stamped comparison command") };
+            assert_eq!((steam_id, app_id, language.as_str()), (42, 7, expected));
+            assert!(current_community_request(order, last_admission, true, Some(CommunityTarget::Profile(steam_id))));
+            last_admission = order;
+            workers.push((reads.begin_friend(steam_id, app_id, &language, &login.events), language));
+        }
+        assert!(!current_community_request(last_admission, community_order(), true, Some(CommunityTarget::Profile(42))));
+        assert!(!current_community_request(last_admission, floor, false, Some(CommunityTarget::Profile(42))));
+        let result = |language, marker: &str| Event::Hub(crate::hub::Response::Achievements {
+            steam_id: 42, app_id: 7, language,
+            result: Ok(vec![model::Achievement { name: marker.into(), ..Default::default() }]),
+        });
+        let (current, language) = workers.pop().unwrap();
+        current(result(language, "confirmed final English"));
+        for (stale, language) in workers {
+            stale(result(language, "stale queued result"));
+        }
+        state.apply(&out_rx.try_recv().unwrap());
+        assert!(out_rx.try_recv().is_err());
+        let accepted = state.hub.achievements.get(&(42, 7)).unwrap();
+        assert_eq!(accepted.read("english", true).unwrap().unwrap()[0].name, "confirmed final English");
+        assert!(accepted.read("schinese", true).is_none());
     }
 
     #[test]
@@ -12317,6 +12368,7 @@ async fn online(
     macro_rules! lost {
         ($why:expr) => {{
             tracing::warn!("lost the connection to Steam: {}", $why);
+            achievement_reads.retire_transport();
             status_posts.retire();
             group_requests.retire();
             chat_window.disconnect(chat_sink);
@@ -13119,6 +13171,7 @@ async fn online(
                     retry_at = None;
                     clock_step_pending = false;
                     reconnect_backoff.on_offline();
+                    achievement_reads.retire_transport();
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                         chat_window.disconnect(chat_sink);
@@ -15773,6 +15826,16 @@ async fn online(
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
+                Some(Command::Hub(crate::hub::Request::Achievements { steam_id, app_id, language })) => {
+                    if app_id != 0 && community_stamp.is_some_and(|order|
+                        current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Profile(steam_id))))
+                    {
+                        let reply = achievement_reads.begin_friend(steam_id, app_id, &language, sink);
+                        tokio::spawn(crate::hub::load_comparison_achievements(
+                            st.conn.clone(), steam_id, app_id, language, reply,
+                        ));
+                    }
+                }
                 Some(Command::Hub(req)) => {
                     // Only the new exact Workshop item ticket has an
                     // authenticated transport contract. Old Item/read APIs
