@@ -1807,8 +1807,8 @@ fn quick_control_visual(
         focus.ring_around_clipped(rect, if pill { rect.height() / 2.0 } else { 2.0 * s }, clip);
     }
     let activated = hit.as_ref().is_some_and(|h| h.activated);
-    let clicked=hit.as_ref().and_then(|h|h.response.as_ref()).is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
-    let stable=proof.map_or(true,|proof| rear_sub_witness(ui,id,rect,clip,proof,enabled,clicked));
+    let stable=proof.is_none_or(|proof| overview_quick_witness(ui,id,rect,clip,proof,enabled,
+        hit.as_ref().and_then(|h| h.response.as_ref())));
     if let Some(response) = hit.and_then(|h| h.response) {
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(label) = tooltip { response.on_hover_text(label); }
@@ -1817,31 +1817,93 @@ fn quick_control_visual(
 }
 
 #[derive(Clone,Copy)]
-struct RearSubWitness { proof:Id, rect:Rect, clip:Rect, frame:u64, contact:Option<AxisContact> }
+struct RearSubWitness { proof:Id, rect:Rect, clip:Rect, frame:u64, contact:Option<AxisContact>, short_ready:bool }
 
 pub(in crate::bigpicture) fn device_menu_row_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool)->bool {
     rear_sub_witness(ui,id,rect,clip,proof,enabled,clicked)
 }
 
 fn rear_sub_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool)->bool {
+    scoped_button_witness(ui,id,rect,clip,proof,enabled,clicked,false)
+}
+
+// Only the overview buttons may complete a physical click inside one batch.
+// Keep sliders, device menus and directional confirmation on their original path.
+fn overview_quick_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,response:Option<&egui::Response>)->bool {
+    let layer=ui.layer_id();
+    let registered=response.is_some_and(|r| r.enabled() && r.layer_id==layer && r.rect==rect && r.interact_rect==rect)
+        && ui.ctx().memory(|m| m.allows_interaction(layer) && m.layer_id_at(rect.center())==Some(layer));
+    let clicked=response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let proof=proof.with((layer,ui.ctx().pixels_per_point().to_bits()));
+    scoped_button_witness(ui,id,rect,clip,proof,enabled,clicked,registered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scoped_button_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool,short_ready:bool)->bool {
     let key=id.with(("rear-sub-press",ui.ctx().viewport_id()));
     let frame=ui.ctx().cumulative_frame_nr();
     let clip=clip.intersect(ui.clip_rect());
     let live=enabled&&clip.contains_rect(rect)&&axis_review_input_live(ui);
     let old=ui.ctx().data(|d|d.get_temp::<RearSubWitness>(key));
     let current=old.filter(|w|w.proof==proof&&w.rect==rect&&w.clip==clip&&w.frame.checked_add(1)==Some(frame));
-    let events=ui.input(|i|i.raw.events.clone());
-    let (contact,_,released)=axis_contact_edges(&events,rect,current.and_then(|w|w.contact),live&&current.is_some());
+    let (contact,released,positional_release,tap,idle)=ui.input(|i| {
+        let events=&i.raw.events;
+        let (contact,_,released)=axis_contact_edges(events,rect,current.and_then(|w|w.contact),live&&current.is_some());
+        let positional=events.iter().any(|event|matches!(event,
+            egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
+            |egui::Event::Touch{phase:egui::TouchPhase::End,..}));
+        let idle=!i.pointer.any_down() && !i.any_touches();
+        let tap=if live && idle && short_ready && clicked && current.is_some_and(|w| w.short_ready && w.contact.is_none()) {
+            overview_short_tap(events,rect)
+        } else {None};
+        (contact,released,positional,tap,idle)
+    });
+    let same_batch=tap.is_some_and(|positions| positions.into_iter().all(|pos|
+        ui.ctx().layer_id_at(pos)==Some(ui.layer_id())));
     ui.ctx().data_mut(|d| {
-        if live { d.insert_temp(key,RearSubWitness{proof,rect,clip,frame,contact}); }
+        if live { d.insert_temp(key,RearSubWitness{proof,rect,clip,frame,contact,short_ready:short_ready&&idle}); }
         else { d.remove::<RearSubWitness>(key); }
     });
     // A touch/mouse click needs the witnessed same contact release; a
     // directional activation needs a previously painted same-scope target.
-    let positional_release=events.iter().any(|event|matches!(event,
-        egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
-        |egui::Event::Touch{phase:egui::TouchPhase::End,..}));
-    live&&current.is_some()&&(!(clicked||positional_release)||released.is_some())
+    live&&current.is_some()&&(!(clicked||positional_release)||released.is_some()||same_batch)
+}
+
+// Egui supplies projected mouse edges alongside native touches. Validate both
+// streams rather than counting the mirrors as another source of authority.
+fn overview_short_tap(events:&[egui::Event],rect:Rect)->Option<[egui::Pos2;2]> {
+    use egui::{Event,PointerButton,TouchPhase};
+    let (mut down,mut up,mut start,mut end)=(None,None,None,None);
+    let mut gone=false;
+    for event in events {
+        match *event {
+            Event::PointerButton{button:PointerButton::Primary,pos,pressed,..} => {
+                if !rect.contains(pos) {return None;}
+                if pressed && down.is_none() && end.is_none() && !gone {down=Some(pos);}
+                else if !pressed && down.is_some() && up.is_none() {up=Some(pos);}
+                else {return None;}
+            }
+            Event::PointerMoved(pos) if down.is_some() && up.is_none() && !rect.contains(pos) => return None,
+            Event::Touch{device_id,id,phase,pos,..} => {
+                let who=(device_id,id);
+                if !rect.contains(pos) {return None;}
+                match phase {
+                    TouchPhase::Start if start.is_none() && up.is_none() && !gone => start=Some((who,pos)),
+                    TouchPhase::Move if start.is_some_and(|(old,_)|old==who) && end.is_none() => (),
+                    TouchPhase::End if start.is_some_and(|(old,_)|old==who) && end.is_none() => end=Some(pos),
+                    _ => return None,
+                }
+            }
+            // A compositor may remove the pointer after the native finger ends.
+            Event::PointerGone if end.is_some() && !gone => gone=true,
+            Event::PointerGone | Event::PointerButton{..} | Event::WindowFocused(false)
+            | Event::MouseWheel{..} | Event::Zoom(_) | Event::Rotate(_) => return None,
+            _=>(),
+        }
+    }
+    let pair=[down?,up?];
+    if let Some((_,pos))=start && [pos,end?]!=pair {return None;}
+    Some(pair)
 }
 
 // Only the draft is modified by the visible row. An exact proof from the
@@ -2294,27 +2356,28 @@ fn draw_overview_quick(
     // ToggleMotion state still follows the confirmed preference, not an
     // optimistic click. Only the surface differs from flat properties rows.
     let display_enabled=quick.extended_buttons_enabled && quick.extended_toggle_available();
-    let toggle_stable=rear_sub_witness(ui,toggle_id,toggle,clip,projection,actionable,false);
     // Retain immediate directional confirmation, but never reinterpret a
     // release of a contact held over another controller/bank/expanded state.
     let positional_release=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
         egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
         |egui::Event::Touch{phase:egui::TouchPhase::End,..})));
-    let (focused,glow,activated,thumb,rail)=if actionable{
-        let hit_rect=Rect::from_center_size(toggle.center(),vec2(
-            toggle.width().max(paint::MIN_HIT_TARGET_PX),toggle.height().max(paint::MIN_HIT_TARGET_PX)));
+    let (focused,glow,activated,thumb,rail,response)=if actionable{
+        // Do not reconstruct an already full-size card from its center: at
+        // fractional scale that can round a boundary away from the painted rect.
+        let min=paint::MIN_HIT_TARGET_PX;
+        let hit_rect=if toggle.width()>=min && toggle.height()>=min {toggle}
+            else {Rect::from_center_size(toggle.center(),vec2(toggle.width().max(min),toggle.height().max(min)))};
         let hit=focus.item(ui,toggle_id,hit_rect,clip,Place::Page);
         let moving=ui.opacity()>=0.99&&toggle_layout.track.intersect(visible).intersect(ui.clip_rect()).is_positive();
         let (thumb,rail)=primitives::toggle_motion_sample(ui.ctx(),toggle_id,display_enabled,moving);
         if hit.focused {focus.hide_ring();}
-        if let Some(response)=hit.response{
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        (hit.focused,hit.glow,hit.activated,thumb,rail)
+        let response=hit.response.map(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand));
+        (hit.focused,hit.glow,hit.activated,thumb,rail,response)
     }else{
         let endpoint=if display_enabled{1.0}else{0.0};
-        (false,0.0,false,endpoint,endpoint)
+        (false,0.0,false,endpoint,endpoint,None)
     };
+    let toggle_stable=overview_quick_witness(ui,toggle_id,toggle,clip,projection,actionable,response.as_ref());
     // A missing/failed read has no committed switch endpoint. Draw its
     // neutral center, not an invented blue On or settled Off. Explicit
     // first edit still receives the original default seed through its gate.
@@ -3750,6 +3813,168 @@ mod tests {
                 }}
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+    }
+
+    // Production overview + real Focus.item responses. Each run owns one
+    // Context/texture consumer, including warm, obscured and empty frames.
+    fn m42n_model<'a>(observed:&'a DetectionSnapshot)->ControllerOverviewModel<'a> {
+        ControllerOverviewModel {
+            app_id:42,game_title:"Synthetic",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+            observed:Some(observed),layout_name:"Layout",can_edit:true,can_view:true,
+            can_open_input:false,can_open_calibration:false,rumble_enabled:false,
+            quick:Some(ControllerQuickSummary {
+                extended_buttons_enabled:true,rear_origin:RearBindingOrigin::EndpointProven,
+                rear_scope_proof:Some(Id::new("m42n-visit")),rear_input_missing:false,
+                rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
+                action_set_reason:None,gyro_mode:"Mouse".to_owned(),gyro_note:None,
+                gyro_proof:Some(Id::new("m42n-gyro")),odin_test:None,odin_overview:None,
+                action_sets:test_action_sets(),active_action_set:Some(0),saved_layout:None,axes:None,
+            }),
+        }
+    }
+
+    fn m42n_mouse(p:egui::Pos2,pressed:bool)->egui::Event {
+        egui::Event::PointerButton {pos:p,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}
+    }
+    fn m42n_touch(p:egui::Pos2,id:u64,phase:egui::TouchPhase)->egui::Event {
+        egui::Event::Touch{device_id:egui::TouchDeviceId(7),id:egui::TouchId(id),phase,pos:p,force:None}
+    }
+    fn m42n_edge(p:egui::Pos2,pressed:bool,touch:bool)->Vec<egui::Event>{
+        let mut e=vec![];
+        if touch {e.push(m42n_touch(p,9,if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End}));}
+        if pressed {e.push(egui::Event::PointerMoved(p));}
+        e.push(m42n_mouse(p,pressed));e
+    }
+
+    struct M42nPage {
+        ctx:egui::Context, textures:crate::test_textures::FrameTextures, focus:Focus,
+        view:Rect, clip:Rect, top:f32, cover:Option<Rect>, draw:bool, frame:u32,
+    }
+    impl M42nPage {
+        fn new()->Self {
+            let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,2400.0));
+            Self{ctx:Default::default(),textures:Default::default(),focus:Default::default(),view,clip:view,
+                top:0.0,cover:None,draw:true,frame:0}
+        }
+        fn paint(&mut self,model:&ControllerOverviewModel<'_>,s:f32,id:Id,want:ControllerOverviewAction,
+            events:Vec<egui::Event>)->(Option<ControllerOverviewAction>,Option<Rect>,[bool;2],bool) {
+            use ControllerOverviewAction as A;
+            let mut seen=(None,None,[false;2],false);
+            let input=egui::RawInput{screen_rect:Some(self.view),time:Some(1.0+0.04*f64::from(self.frame)),
+                focused:true,events,..Default::default()};
+            self.frame+=1;
+            let mut out=self.ctx.run_ui(input,|ui|{
+                if let Some(rect)=self.cover {
+                    egui::Area::new(Id::new("m42n-cover")).order(egui::Order::Foreground)
+                        .fixed_pos(rect.min).show(ui.ctx(),|overlay|{
+                            overlay.allocate_exact_size(rect.size(),egui::Sense::click());
+                        });
+                }
+                self.focus.begin(ui,None,false);
+                if self.draw {
+                    ui.set_clip_rect(self.clip.intersect(ui.clip_rect()));
+                    seen.0=draw_controller_overview_mode(ui,&mut self.focus,self.view,self.top,s,model,None).1;
+                    if let Some(resp)=ui.ctx().read_response(id) {
+                        let rect=resp.rect;seen.1=Some(rect);seen.3=resp.clicked_by(egui::PointerButton::Primary);
+                        if let (Some(obs),Some(q))=(model.observed,model.quick.as_ref()) {
+                            for accepted in &mut seen.2 {
+                                *accepted=match want {
+                                    A::OpenPaddle(_,_)=>take_overview_paddle_witness(ui,model.app_id,id,rect,obs,q),
+                                    A::ToggleExtendedButtons(value)=>take_overview_toggle_witness(ui,model.app_id,rect,value,obs,q),
+                                    A::OpenOverviewGyro(proof)=>take_overview_gyro_witness(ui,model.app_id,rect,proof),
+                                    _=>false,
+                                };
+                            }
+                        }
+                    }
+                }
+            });
+            self.textures.finish(&mut out);
+            seen
+        }
+    }
+
+    #[test]
+    fn m42n_overview_unique_batch_uses_real_buttons_and_consumes_each_receipt_once() {
+        use ControllerOverviewAction as A;
+        let obs=DetectionSnapshot{backend:"fixture",controllers:vec![pad(ControllerFamily::Xbox,"fixture")],note:None};
+        let model=m42n_model(&obs);
+        let bank=Id::new("Menu");let gyro=Id::new("m42n-gyro");
+        for scale in [1.25,1.5] {
+            for (id,want,receipt) in [
+                (overview_paddle_id(42,1,true),A::OpenPaddle(1,PaddleSource::Gear),true),
+                (overview_action_set_id(42,Some(bank)),A::SelectActionSet(Some(bank)),false),
+                (overview_extended_buttons_id(42),A::ToggleExtendedButtons(true),true),
+                (overview_gyro_id(42),A::OpenOverviewGyro(gyro),true),
+            ] {
+                let mut page=M42nPage::new();
+                let (warm,rect,_,_)=page.paint(&model,scale,id,want,vec![]);
+                assert_eq!(warm,None);let rect=rect.expect("registered production control");
+                assert!(page.view.contains_rect(rect)&&rect.is_positive());let p=rect.center();
+                // A split-frame reference proves hit routing before the fast batches.
+                assert_eq!(page.paint(&model,scale,id,want,m42n_edge(p,true,false)).0,None);
+                let split=page.paint(&model,scale,id,want,m42n_edge(p,false,false));
+                assert_eq!((split.0,split.2,split.3),(Some(want),[receipt,false],true),"split {want:?} @ {scale}");
+                for touch in [false,true] {
+                    let mut events=m42n_edge(p,true,touch);events.extend(m42n_edge(p,false,touch));
+                    let got=page.paint(&model,scale,id,want,events);
+                    assert_eq!((got.0,got.2,got.3),(Some(want),[receipt,false],true),"{want:?} @ {scale} touch={touch}");
+                    let next=page.paint(&model,scale,id,want,vec![]);
+                    assert_eq!((next.0,next.2,next.3),(None,[false;2],false),"no unclaimed replay");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m42n_overview_fast_press_rejects_ambiguous_changed_or_unavailable_targets() {
+        use egui::{Event,TouchPhase};
+        use ControllerOverviewAction as A;
+        let obs=DetectionSnapshot{backend:"fixture",controllers:vec![pad(ControllerFamily::Xbox,"fixture")],note:None};
+        let mut other=pad(ControllerFamily::Xbox,"fixture");other.id="replacement with same display name".into();
+        let after=DetectionSnapshot{backend:"fixture",controllers:vec![other],note:None};
+        for case in ["orphan","reversed","duplicate","two fingers","reversed native","duplicate mirror",
+                     "unmatched mirror","disjoint pairs","previous finger","focus loss","half visible","scroll","scale","new view",
+                     "device","bank","visit","read only","occluded"] {
+            let mut model=m42n_model(&obs);
+            let mut page=M42nPage::new();
+            let id=overview_paddle_id(42,1,true);let want=A::OpenPaddle(1,PaddleSource::Gear);
+            let scale=1.5;
+            let rect=page.paint(&model,scale,id,want,vec![]).1.expect("real gear after warm frame");
+            let p=rect.center();let mut events=m42n_edge(p,true,true);events.extend(m42n_edge(p,false,true));
+            match case {
+                "orphan"=>events=m42n_edge(p,false,false),
+                "reversed"=>events=vec![m42n_mouse(p,false),m42n_mouse(p,true)],
+                "duplicate"=>events.extend(m42n_edge(p,false,true)),
+                "two fingers"=>events.insert(2,m42n_touch(p,10,TouchPhase::Start)),
+                "reversed native"=>events.swap(0,3),
+                "duplicate mirror"=>events.insert(3,m42n_mouse(p,true)),
+                "unmatched mirror"=>events[2]=m42n_mouse(p+vec2(1.0,0.0),true),
+                "disjoint pairs"=>events=vec![m42n_mouse(p,true),m42n_mouse(p,false),
+                    m42n_touch(p,9,TouchPhase::Start),m42n_touch(p,9,TouchPhase::End)],
+                "previous finger"=>{ // Another finger is still down outside this control.
+                    page.paint(&model,scale,id,want,vec![m42n_touch(pos2(1.0,1.0),10,TouchPhase::Start)]);
+                }
+                "focus loss"=>{events.insert(3,Event::WindowFocused(false));events.push(Event::WindowFocused(true));}
+                "half visible"=>page.clip.max.y=p.y,
+                "scroll"=>page.top-=3.0,
+                "scale"=>(),
+                "new view"=>{page.draw=false;page.paint(&model,scale,id,want,vec![]);page.draw=true;}
+                "device"=>model.observed=Some(&after),
+                "bank"=>model.quick.as_mut().unwrap().active_action_set=Some(1),
+                "visit"=>model.quick.as_mut().unwrap().rear_scope_proof=Some(Id::new("replacement visit")),
+                "read only"=>model.can_edit=false,
+                "occluded"=>{page.cover=Some(rect);page.paint(&model,scale,id,want,vec![]);}
+                _=>unreachable!()
+            }
+            let got=page.paint(&model,if case=="scale"{1.25}else{scale},id,want,events);
+            if case=="occluded" {assert_eq!(page.ctx.layer_id_at(p),
+                Some(egui::LayerId::new(egui::Order::Foreground,Id::new("m42n-cover"))),"fixture must really cover the gear");}
+            assert_eq!((got.0,got.2),(None,[false;2]),"{case}");
+            let next=page.paint(&model,scale,id,want,vec![]);
+            assert_eq!((next.0,next.2),(None,[false;2]),"{case} left a reusable receipt");
         }
     }
 
