@@ -9251,7 +9251,7 @@ struct Online {
     integrity_verifies: HashMap<AppId, IntegrityVerifyWork>,
     integrity_verify_seen: HashMap<AppId, u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    legacy_verify_issued: HashMap<AppId, u64>,
+    legacy_verify_receipts: HashMap<AppId, odin_verify::LegacyVerifyReceipt>,
     limit_kbps: u64,
     concurrency: u32,
     refresh_token: String,
@@ -12112,7 +12112,7 @@ async fn online(
         integrity_verifies: HashMap::new(),
         integrity_verify_seen: HashMap::new(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        legacy_verify_issued: HashMap::new(),
+        legacy_verify_receipts: HashMap::new(),
         active: None,
         limit_kbps: 0,
         concurrency: 16,
@@ -13286,7 +13286,9 @@ async fn online(
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        st.legacy_verify_issued.insert(app_id, issued);
+                        st.legacy_verify_receipts.insert(app_id, odin_verify::LegacyVerifyReceipt {
+                            issued, install_dir: game.install_dir.clone(), volume: selection.as_ref().ok().cloned(),
+                        });
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             qa_verify::accepted(app_id, qa_request, qa_login.as_ref());
@@ -13411,7 +13413,7 @@ async fn online(
                     // A naked AppID must never cancel an independent worker.
                     if st.integrity_verifies.contains_key(&app_id) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if st.legacy_verify_issued.get(&app_id).is_none_or(|start| issued <= *start) { continue; }
+                    if st.legacy_verify_receipts.get(&app_id).is_none_or(|start| issued <= start.issued) { continue; }
                     if let Some(p) = st.verifying.get(&app_id) {
                         p.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -16566,17 +16568,26 @@ async fn online(
                     continue;
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let legacy_issued = st.legacy_verify_issued.remove(&app_id).unwrap_or(0);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let report = {
+                    let receipt = st.legacy_verify_receipts.remove(&app_id);
+                    let legacy_issued = receipt.as_ref().map_or(0, |scope| scope.issued);
                     let Some(progress) = st.verifying.remove(&app_id) else { continue };
                     if odin_verify::cancel_waiting(cmds, download_login.max(legacy_issued), app_id) {
                         progress.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    let Some(files) = st.verify_copies.remove(&app_id) else { continue; };
-                    let updating = st.active_copy.as_ref().is_some_and(|live| live.key().overlaps(files.key()))
-                        || st.queued_key_conflicts(app_id, files.key());
-                    odin_verify::finish(&progress, report, updating)
+                    let files = st.verify_copies.remove(&app_id);
+                    let updating = files.as_ref().is_some_and(|files| {
+                        st.active_copy.as_ref().is_some_and(|live| live.key().overlaps(files.key()))
+                            || st.queued_key_conflicts(app_id, files.key())
+                    });
+                    odin_verify::finish_with_current_copy(&progress, report, updating, || {
+                        files.as_ref().zip(receipt.as_ref()).is_some_and(|(files, scope)| {
+                            files.matches(&scope.install_dir)
+                                && scope.volume.as_ref().is_some_and(|id| {
+                                    local::odin_storage::recheck(id.root(), Some(id)).is_ok()
+                                })
+                        })
+                    })
                 };
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 st.verifying.remove(&app_id);

@@ -9,6 +9,12 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
+pub(super) struct LegacyVerifyReceipt {
+    pub(super) issued: u64,
+    pub(super) install_dir: PathBuf,
+    pub(super) volume: Option<LibraryId>,
+}
+
 // Tokio may poll the worker before an already queued CancelVerify. Inspect
 // only the commands waiting at delivery. Leave their order and metadata
 // untouched, and never apply a later check's cancellation to this one.
@@ -41,13 +47,25 @@ pub(super) fn next_ready<T>(
 
 // Cancellation can arrive after hashing, while the receipt waits in vf_rx.
 // Do not leave a list of repair candidates on a cancelled or partial result.
-pub(super) fn finish(progress: &Progress, mut report: VerifyReport, updating: bool) -> VerifyReport {
+pub(super) fn finish(progress: &Progress, report: VerifyReport, updating: bool) -> VerifyReport {
+    finish_with_current_copy(progress, report, updating, || true)
+}
+
+// Scoped verify already supplies its identity gate. The legacy Downloads
+// row must confirm the original copy again after the worker hands it back.
+pub(super) fn finish_with_current_copy(
+    progress: &Progress,
+    mut report: VerifyReport,
+    updating: bool,
+    copy_current: impl FnOnce() -> bool,
+) -> VerifyReport {
     if report.cancelled || progress.cancel.load(Ordering::Acquire) {
         report = VerifyReport::default();
         report.cancelled = true;
     } else if updating
         || local::odin_verify::classify(&report) == local::odin_verify::Outcome::Incomplete
         || progress.done_bytes.load(Ordering::Relaxed) != progress.total_bytes.load(Ordering::Relaxed)
+        || !copy_current()
     {
         return VerifyReport::default();
     }
@@ -317,6 +335,59 @@ mod tests {
         let result = finish(&p, report, true);
         assert_eq!(classify(&result), Outcome::Incomplete);
         assert!(result.missing.is_empty());
+    }
+
+    #[test]
+    fn w53_m43m_legacy_terminal_requires_current_copy_after_worker_completed() {
+        for missing in [false, true] {
+            let p = Progress::default();
+            p.total_bytes.store(9, Ordering::Relaxed);
+            p.done_bytes.store(9, Ordering::Relaxed);
+            let mut report = VerifyReport::default();
+            report.files = 1;
+            if missing {
+                report.missing.push("content/owned.bin".into());
+            } else {
+                report.ok = 1;
+            }
+            let expected = if missing { Outcome::NeedsReview(1) } else { Outcome::Passed };
+            assert_eq!(classify(&report), expected);
+
+            // The worker completed on the original game, then its mount or
+            // copy was replaced before the actor consumed the queued receipt.
+            let stale = finish_with_current_copy(&p, report.clone(), false, || false);
+            assert_eq!(classify(&stale), Outcome::Incomplete);
+            assert_eq!(stale.files, 0);
+            assert!(stale.missing.is_empty());
+
+            // A fresh receipt for a current copy is not blocked by the old one.
+            let fresh = finish_with_current_copy(&p, report, false, || true);
+            assert_eq!(classify(&fresh), expected);
+        }
+    }
+
+    #[test]
+    fn w53_m43m_legacy_terminal_keeps_cancellation_and_update_precedence() {
+        let p = Progress::default();
+        p.total_bytes.store(9, Ordering::Relaxed);
+        p.done_bytes.store(9, Ordering::Relaxed);
+        let mut report = VerifyReport::default();
+        report.files = 1;
+        report.missing.push("content".into());
+        let do_not_probe = || panic!("ineligible receipt must not probe the copy again");
+
+        p.cancel.store(true, Ordering::Release);
+        let cancelled = finish_with_current_copy(&p, report.clone(), true, do_not_probe);
+        assert_eq!(classify(&cancelled), Outcome::Cancelled);
+        assert!(cancelled.missing.is_empty());
+        p.cancel.store(false, Ordering::Release);
+        let updating = finish_with_current_copy(&p, report.clone(), true, do_not_probe);
+        assert_eq!(classify(&updating), Outcome::Incomplete);
+        assert!(updating.missing.is_empty());
+        p.done_bytes.store(8, Ordering::Relaxed);
+        let partial = finish_with_current_copy(&p, report, false, do_not_probe);
+        assert_eq!(classify(&partial), Outcome::Incomplete);
+        assert!(partial.missing.is_empty());
     }
 
     #[test]
