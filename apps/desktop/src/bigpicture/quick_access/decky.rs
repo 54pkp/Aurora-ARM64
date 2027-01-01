@@ -3494,6 +3494,12 @@ impl TechPanel {
         let live_pass = rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
             && super::super::handoff::focused(&ctx)
             && ctx.current_pass_index() == 0 && !ctx.will_discard();
+        if live_pass && let Some(anchor) = input.take_return_focus() {
+            let target = anchor.map_or_else(|| qa_id("p08-refresh"),
+                |id| Self::candidate_row_id(view, input.generation(), &id));
+            Self::retire_review_rows(rows);
+            rows.focus.redirect_direction(target);
+        }
         let armed = input.presented(ctx.cumulative_frame_nr(), live_pass, down, edge);
         if !armed {
             Self::retire_review_rows(rows);
@@ -3519,6 +3525,11 @@ impl TechPanel {
     }
 
     fn refresh(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) {
+        let anchor = self.preview.as_ref().and_then(|preview| {
+            preview.focused_candidate(|row| rows.focus.current == Some(Self::candidate_row_id(
+                self.view_token, self.review_input.generation(), &row.id,
+            )))
+        }).cloned();
         // The old review is retired before any new candidate can register.
         Self::replace_review_input(&mut self.review_input, rows);
         let prev_filter = self.preview.take().map(|mut p| {
@@ -3542,6 +3553,14 @@ impl TechPanel {
             }
             Some(preview)
         });
+        if let Some(anchor) = anchor.as_ref() {
+            if let Some(next) = result.as_ref() {
+                self.review_input.queue_return_focus(next.return_candidate(anchor));
+            }
+            // The refresh frame has no new candidate geometry. Reconcile it
+            // to a stable control, then rebind the confirmed row on live paint.
+            rows.focus.redirect_direction(qa_id("p08-refresh"));
+        }
         self.notice = result.is_none().then(|| t!("Collection preview unavailable"));
         self.preview = result;
     }
@@ -3651,6 +3670,7 @@ impl TechPanel {
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn show_native(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>, plugin: &Plugin) -> bool {
+        use collection_preview::NativePageDirection::{Next, Previous};
         use services::tech::{NativeOperation, NativeReview};
 
         let Some(draft) = self.source.native_draft_for_review() else {
@@ -3660,6 +3680,7 @@ impl TechPanel {
         let is_new = self.native.as_ref().is_none_or(|review| !review.is_for(&draft));
         if is_new {
             self.native_page = 0;
+            Self::replace_review_input(&mut self.review_input, rows);
             let request = draft.request();
             self.native = context::p08_catalog(f, self.source.owner).and_then(|(apps, _)| {
                 NativeReview::capture(draft, &apps.into_keys().collect()).ok()
@@ -3688,24 +3709,63 @@ impl TechPanel {
         let page = collection_preview::native_members_page(review.before(), review.after(), self.native_page);
         rows.note(&format!("{} ({}): {}", t!("Before"), review.before().map_or(0, |ids| ids.len()), page.before));
         rows.note(&format!("{} ({}): {}", t!("After"), review.after().map_or(0, |ids| ids.len()), page.after));
-        if page.pages > 1 {
-            rows.note(&format!("{}/{}", self.native_page + 1, page.pages));
-            if self.native_page > 0
-                && rows.button(qa_id("p08-native-prev").with(request), icons::BACK, t!("Previous"), "", false)
-            { self.native_page -= 1; }
-            if self.native_page + 1 < page.pages
-                && rows.button(qa_id("p08-native-next").with(request), icons::LIST, t!("Next"), "", false)
-            { self.native_page += 1; }
+        let prev_id = qa_id("p08-native-prev").with(request);
+        let next_id = qa_id("p08-native-next").with(request);
+        let cancel_id = qa_id("p08-native-cancel").with(request);
+        let previous = page.step(Previous);
+        let next = page.step(Next);
+        let ctx = rows.ui.ctx().clone();
+        let (down, edge) = Self::pointer_state(rows);
+        let live = rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+            && super::super::handoff::focused(&ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard();
+        let armed = self.review_input.presented(ctx.cumulative_frame_nr(), live, down, edge);
+        if !armed {
+            Self::retire_review_rows(rows);
+            if live && !down { ctx.request_repaint(); }
         }
-        if rows.button(qa_id("p08-native-cancel").with(request), icons::BACK, t!("Cancel"), "", false) {
+        if live {
+            let vanished = match rows.focus.current {
+                Some(id) if id == prev_id && previous.is_none() => Some(Previous),
+                Some(id) if id == next_id && next.is_none() => Some(Next),
+                _ => None,
+            };
+            if let Some(arrow) = vanished {
+                Self::retire_review_rows(rows);
+                rows.focus.redirect_direction(match page.focus_arrow(arrow) {
+                    Some(Previous) => prev_id,
+                    Some(Next) => next_id,
+                    None => cancel_id,
+                });
+            }
+        }
+        if page.pages > 1 { rows.note(&format!("{}/{}", page.index + 1, page.pages)); }
+        let go_previous = previous.is_some()
+            && rows.button(prev_id, icons::BACK, t!("Previous"), "", false);
+        let go_next = next.is_some()
+            && rows.button(next_id, icons::LIST, t!("Next"), "", false);
+        let turn = match (go_previous, go_next) {
+            (true, false) if armed => previous,
+            (false, true) if armed => next,
+            _ => None,
+        };
+
+        let cancel = rows.button(cancel_id, icons::BACK, t!("Cancel"), "", false);
+        // Keep buttons positioned from the same painted page, then commit at
+        // most one move and retire the input before a new member page exists.
+        let confirm = !is_new && rows.button(qa_id("p08-native-confirm").with(request), icons::CHECK,
+            t!("Confirm"), "", review.operation() == NativeOperation::Delete);
+        if let Some(index) = turn {
+            self.native_page = index;
+            Self::replace_review_input(&mut self.review_input, rows);
+            return true;
+        }
+        if cancel {
             self.source.cancel_native(Some(request));
             self.native = None;
             return true;
         }
-        // Render a replacement at least once before it can accept a click.
-        if !is_new && rows.button(qa_id("p08-native-confirm").with(request), icons::CHECK,
-            t!("Confirm"), "", review.operation() == NativeOperation::Delete)
-        {
+        if armed && confirm {
             let confirmed = self.native.take().and_then(|review| {
                 let owner = self.source.owner;
                 let version = plugin.version.as_deref()?;
@@ -3796,8 +3856,14 @@ impl TechPanel {
                 if filter.hide_duplicates { t!("On") } else { t!("Off") }, false)
             { filter.hide_duplicates = !filter.hide_duplicates; }
             if preview.filter() != &filter {
+                let anchor = preview.focused_candidate(|row| rows.focus.current == Some(
+                    Self::candidate_row_id(self.view_token, self.review_input.generation(), &row.id),
+                )).cloned();
                 preview.set_filter(filter);
                 Self::replace_review_input(&mut self.review_input, rows);
+                if let Some(anchor) = anchor.as_ref() {
+                    self.review_input.queue_return_focus(preview.return_candidate(anchor));
+                }
             }
             if !steam { Self::preview_summary(rows, preview); }
             footer_anchor = qa_id("p08-hide");
