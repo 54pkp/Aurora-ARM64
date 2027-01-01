@@ -3619,11 +3619,18 @@ impl Runner {
         // SaveSettings below is the existing sole next write generation;
         // note() increments it even when coalesced into the current timer.
         // A new accepted value clears only its own previous failure.
-        if let Some(field) = VoicePersistField::from_change(&change)
-            && let Some(write_revision) = self.settings_saves.revision.checked_add(1)
-        {
-            let readback = &mut machine.settings.readback;
-            readback.persistence.stage(ticket.session, field, readback.revision, write_revision);
+        if let Some(write_revision) = self.settings_saves.revision.checked_add(1) {
+            if let Some(field) = VoicePersistField::from_change(&change) {
+                let readback = &mut machine.settings.readback;
+                readback.persistence.stage(ticket.session, field, readback.revision, write_revision);
+            } else if outcome == VoiceSettingsOutcome::Applied
+                && let (Some(call), VoiceSettingsChange::PersonGain { who, stream_revision, .. }) = (ticket.call, &change)
+            {
+                // settle_member has already checked the actual mixer's proof.
+                let members = machine.receive_members();
+                machine.settings.readback.stage_member_gain(call, *who, *stream_revision, write_revision,
+                    |id, rev| members.iter().any(|m| m.who == id && m.revision == rev));
+            }
         }
         Self::remember_settings_receipt(machine, VoiceSettingsReceipt { ticket, change, outcome });
         actions.push(Action::SaveSettings);

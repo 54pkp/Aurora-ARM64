@@ -6110,6 +6110,11 @@ impl Client {
             && self.send_with_review(Command::LoadSettingsFamily { request, language }, None)
     }
 
+    /// Reports local queue admission only; the call actor remains authoritative for playback.
+    pub fn try_set_voice_deaf(&self, call: model::voice::VoiceCallScope, desired: bool) -> bool {
+        self.send_with_review(Command::VoiceScoped(call, model::voice::VoiceOp::SetDeaf(desired)), None)
+    }
+
     pub fn send(&self, cmd: Command) {
         if matches!(&cmd, Command::RetryCloudPending(_) | Command::LoadSettingsFamily { .. }) { return; }
         let cmd = match cmd {
