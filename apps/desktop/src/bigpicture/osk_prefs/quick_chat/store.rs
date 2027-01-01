@@ -629,4 +629,64 @@ mod tests {
         assert_ne!(before, after); // value A→B→A is still a new revision
         assert!(reset.edited(&before, &modified).is_err());
     }
+
+    #[test]
+    fn m44i_quick_chat_wire_budget_refusal_keeps_before_image_and_allows_explicit_retry() {
+        let owner = 17;
+        let epoch = 4;
+        let language = i18n::Lang::SimplifiedChinese;
+        let old = "saved synthetic";
+        let last = SLOT_COUNT - 1;
+        // Mix English, Chinese, escaped JSON and a multi-scalar emoji.
+        // An extra ASCII marker leaves the phrase valid at the scalar cap
+        // but will make the serialized record exceed its separate byte cap.
+        let prefix = "English \"\\\u{4e2d}\u{6587} \u{1f469}\u{200d}\u{1f4bb} e\u{301}";
+        let mixed = format!("{prefix}{}", "\u{1f680}".repeat(MAX_SLOT_SCALARS - prefix.chars().count() - 1));
+        let oversized = format!("{mixed}!");
+        assert_eq!(oversized.chars().count(), MAX_SLOT_SCALARS);
+
+        let mut wire = json!({"owner":17,"version":1,"revision":7,
+            "slots":[old,"kept sibling","","","","","",""],"future":""});
+        let mut attempted = wire.clone();
+        attempted["revision"] = 8.into();
+        attempted["slots"][0] = "".into();
+        attempted["slots"][last] = mixed.clone().into();
+        let padding = MAX_FILE_BYTES as usize - serde_json::to_vec(&attempted).unwrap().len();
+        wire["future"] = "x".repeat(padding).into();
+        let prior_bytes = serde_json::to_vec(&wire).unwrap();
+        let record = Record::decode(owner, &prior_bytes).unwrap();
+        let before = record.snapshot(epoch, language);
+        let mut rejected = before.clone();
+        rejected.slots[0].clear();
+        rejected.slots[last] = oversized.clone();
+        let candidate = record.edited(&before, &rejected).unwrap().unwrap();
+        assert_eq!(serde_json::to_vec(&candidate.wire).unwrap().len(), MAX_FILE_BYTES as usize + 1);
+        assert!(matches!(candidate.bytes(), Err(e) if e.kind() == io::ErrorKind::InvalidData), "oversized record must be refused");
+        assert!(record.bytes().unwrap() == prior_bytes, "confirmed before-image changed");
+        assert_eq!(record.snapshot(epoch, language).slots[0], old);
+        assert_eq!(rejected.slots[last], oversized);
+
+        // Cancelling a draft returns to the last confirmed visible list. A
+        // fresh read of exactly that owner/revision also permits a deliberate
+        // retry of the retained edit, after removing only the ASCII marker.
+        let saved = verify_unchanged(&record, |current_owner| Record::decode(current_owner, &prior_bytes)).unwrap();
+        let mut retry = rejected.clone();
+        retry.slots[last].pop();
+        assert_eq!(retry.slots[last], mixed);
+        let next = saved.edited(&before, &retry).unwrap().unwrap();
+        let bytes = next.bytes().unwrap();
+        assert_eq!(bytes.len(), MAX_FILE_BYTES as usize);
+        assert_eq!(next.revision, 8);
+        let reopened = Record::decode(owner, &bytes).unwrap();
+        assert!(reopened == next);
+        assert!(reopened.wire["future"] == wire["future"], "extension field changed");
+        assert!(reopened.edited(&before, &retry).is_err(), "a stale retry cannot publish twice");
+        let chinese = reopened.snapshot(epoch, language);
+        let english = reopened.snapshot(epoch, i18n::Lang::English);
+        assert_eq!(chinese.slots[0], default_for(0, language));
+        assert_eq!(english.slots[0], default_for(0, i18n::Lang::English));
+        assert_eq!(chinese.slots[1], "kept sibling");
+        assert_eq!(chinese.slots[last], mixed);
+        assert_eq!(english.slots[last], mixed);
+    }
 }
