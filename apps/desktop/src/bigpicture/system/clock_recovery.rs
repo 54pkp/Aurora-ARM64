@@ -118,6 +118,73 @@ impl ClockRecoveryStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockSyncFailure {
+    WakeChanged,
+    BelowAnchor,
+    HttpDateSkew,
+    NtpNotConfirmed,
+    NoTimeSource,
+    WorkerUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockSyncSuccess {
+    Stepped(i64),
+    HttpDateAligned,
+}
+
+/// The synchronous command exit status is not a time-synchronization receipt.
+/// Use measured wall time versus monotonic elapsed, or a fresh aligned HTTP Date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClockSyncEvidence {
+    pub(crate) end_wake_epoch: u64,
+    pub(crate) before_utc: u64,
+    pub(crate) after_utc: u64,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) http_utc: Option<u64>,
+    pub(crate) ntp_command_ok: bool,
+}
+
+pub(crate) struct ClockSyncAttempt {
+    pub(crate) wake_epoch: u64,
+    pub(crate) anchor: u64,
+    pub(crate) previous_status: ClockRecoveryStatus,
+    pub(crate) rx: std::sync::mpsc::Receiver<Result<ClockSyncEvidence, ClockSyncFailure>>,
+}
+
+pub(crate) fn measured_clock_step(before_utc: u64, after_utc: u64, elapsed_secs: u64) -> u64 {
+    let delta = i128::from(after_utc) - i128::from(before_utc) - i128::from(elapsed_secs);
+    u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn clock_sync_wall_valid(wall_utc: u64, anchor: u64) -> bool {
+    wall_utc >= BUILD_FLOOR_UTC_SECS
+        && wall_utc.saturating_add(DEFAULT_CLOCK_SKEW_THRESHOLD_SECS) >= anchor
+}
+
+pub(crate) fn classify_clock_sync(
+    start_wake_epoch: u64,
+    current_wake_epoch: u64,
+    anchor: u64,
+    evidence: Result<ClockSyncEvidence, ClockSyncFailure>,
+) -> Result<ClockSyncSuccess, ClockSyncFailure> {
+    use ClockSyncFailure as Failure;
+    if current_wake_epoch != start_wake_epoch { return Err(Failure::WakeChanged); }
+    let evidence = evidence?;
+    if evidence.end_wake_epoch != start_wake_epoch { return Err(Failure::WakeChanged); }
+    if !clock_sync_wall_valid(evidence.after_utc, anchor) { return Err(Failure::BelowAnchor); }
+    if evidence.http_utc.is_some_and(|net| net.abs_diff(evidence.after_utc) > DEFAULT_CLOCK_JUMP_THRESHOLD_SECS) {
+        return Err(Failure::HttpDateSkew);
+    }
+    let step = measured_clock_step(evidence.before_utc, evidence.after_utc, evidence.elapsed_secs);
+    if step > DEFAULT_CLOCK_JUMP_THRESHOLD_SECS {
+        return Ok(ClockSyncSuccess::Stepped(i64::try_from(step).unwrap_or(i64::MAX)));
+    }
+    if evidence.http_utc.is_some() { return Ok(ClockSyncSuccess::HttpDateAligned); }
+    Err(if evidence.ntp_command_ok { Failure::NtpNotConfirmed } else { Failure::NoTimeSource })
+}
+
 /// Compare the local UTC timestamp against a known-good monotonic anchor
 /// (e.g. build timestamp or last-known-good persisted UTC timestamp).
 pub(crate) fn detect_cold_boot_epoch(
@@ -581,6 +648,7 @@ pub(crate) struct ClockJumpEvent {
 /// with multi-step jump debouncing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClockJumpDetector {
+    last_wake_epoch: Option<u64>,
     last_wall_utc: Option<u64>,
     last_monotonic_ms: Option<u64>,
     threshold_secs: u64,
@@ -598,6 +666,7 @@ impl Default for ClockJumpDetector {
 impl ClockJumpDetector {
     pub(crate) const fn new(threshold_secs: u64) -> Self {
         Self {
+            last_wake_epoch: None,
             last_wall_utc: None,
             last_monotonic_ms: None,
             threshold_secs,
@@ -610,6 +679,7 @@ impl ClockJumpDetector {
     #[cfg(test)]
     pub(crate) const fn with_debounce(threshold_secs: u64, debounce_ms: u64) -> Self {
         Self {
+            last_wake_epoch: None,
             last_wall_utc: None,
             last_monotonic_ms: None,
             threshold_secs,
@@ -626,6 +696,7 @@ impl ClockJumpDetector {
         threshold_secs: u64,
     ) -> Self {
         Self {
+            last_wake_epoch: Some(0),
             last_wall_utc: Some(wall_utc),
             last_monotonic_ms: Some(monotonic_ms),
             threshold_secs,
@@ -657,14 +728,39 @@ impl ClockJumpDetector {
 
     #[cfg(test)]
     pub(crate) fn reset(&mut self) {
+        self.last_wake_epoch = None;
         self.last_wall_utc = None;
         self.last_monotonic_ms = None;
         self.last_emit_monotonic_ms = None;
         self.pending_coalesced_secs = 0;
     }
 
-    /// Observe a `(wall_utc, monotonic_ms)` sample.
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<ClockJumpEvent> {
+        self.observe_in_wake_epoch(wall_utc, monotonic_ms, 0)
+    }
+
+    pub(crate) fn has_wake_epoch(&self, wake_epoch: u64) -> bool {
+        self.last_wake_epoch == Some(wake_epoch)
+    }
+
+    /// CLOCK_MONOTONIC does not advance during Linux suspend. A sample in a
+    /// different wake epoch cannot measure a step relative to the old sample.
+    pub(crate) fn observe_in_wake_epoch(
+        &mut self, wall_utc: u64, monotonic_ms: u64, wake_epoch: u64,
+    ) -> Option<ClockJumpEvent> {
+        if !self.has_wake_epoch(wake_epoch) {
+            self.last_wake_epoch = Some(wake_epoch);
+            self.last_wall_utc = Some(wall_utc);
+            self.last_monotonic_ms = Some(monotonic_ms);
+            self.last_emit_monotonic_ms = None;
+            self.pending_coalesced_secs = 0;
+            // Keep the real wake readback path; invalidation is epoch-based,
+            // not a fabricated clock-step notification.
+            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+            wake_readback::observe(false);
+            return None;
+        }
         #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
         let backward_step = self.last_wall_utc.zip(self.last_monotonic_ms)
             .and_then(|(w, m)| monotonic_ms.checked_sub(m).map(|d| w.saturating_add(d / 1000)))
@@ -1280,6 +1376,57 @@ mod tests {
             ),
             ClockRecoveryStatus::Synced
         );
+    }
+
+    #[test]
+    fn w53_clock_sync_evidence_requires_same_epoch_and_real_time_confirmation() {
+        use ClockSyncFailure as Failure;
+        use ClockSyncSuccess as Success;
+        let anchor = BUILD_FLOOR_UTC_SECS + 100_000;
+        let before = anchor + 500;
+        let steady = ClockSyncEvidence {
+            end_wake_epoch: 8, before_utc: before, after_utc: before + 1_800,
+            elapsed_secs: 1_800, http_utc: None, ntp_command_ok: true,
+        };
+        let classify = |evidence| classify_clock_sync(8, 8, anchor, Ok(evidence));
+        assert_eq!(classify(steady), Err(Failure::NtpNotConfirmed));
+        assert_eq!(classify(ClockSyncEvidence { ntp_command_ok: false, ..steady }), Err(Failure::NoTimeSource));
+        assert_eq!(classify(ClockSyncEvidence { end_wake_epoch: 9, ..steady }), Err(Failure::WakeChanged));
+        assert_eq!(classify_clock_sync(8, 9, anchor, Ok(steady)), Err(Failure::WakeChanged));
+        assert_eq!(classify(ClockSyncEvidence { after_utc: anchor - 1_000, ..steady }), Err(Failure::BelowAnchor));
+        assert_eq!(classify_clock_sync(8, 8, 0, Ok(ClockSyncEvidence {
+            after_utc: BUILD_FLOOR_UTC_SECS - 1, ..steady
+        })), Err(Failure::BelowAnchor));
+        assert_eq!(classify(ClockSyncEvidence { after_utc: steady.after_utc + 60, ..steady }), Err(Failure::NtpNotConfirmed));
+        assert_eq!(classify(ClockSyncEvidence { after_utc: steady.after_utc + 61, ..steady }), Ok(Success::Stepped(61)));
+        assert_eq!(classify(ClockSyncEvidence { after_utc: steady.after_utc - 61, ..steady }), Ok(Success::Stepped(61)));
+        assert_eq!(classify(ClockSyncEvidence { http_utc: Some(steady.after_utc + 60), ..steady }), Ok(Success::HttpDateAligned));
+        assert_eq!(classify(ClockSyncEvidence { http_utc: Some(steady.after_utc + 61), ..steady }), Err(Failure::HttpDateSkew));
+        assert_eq!(measured_clock_step(100, 100 + 1800, 1800), 0);
+        assert_eq!(measured_clock_step(1000, 500, 20), 520);
+        assert_eq!(classify_clock_sync(8, 8, anchor, Err(Failure::WorkerUnavailable)), Err(Failure::WorkerUnavailable));
+    }
+
+    #[test]
+    fn w53_clock_jump_rebaselines_on_wake_epoch_without_false_step() {
+        let mut d = ClockJumpDetector::with_debounce(60, 5_000);
+        assert_eq!(d.observe_in_wake_epoch(1_000, 10_000, 8), None);
+        assert_eq!(d.observe_in_wake_epoch(1_101, 11_000, 8), Some(ClockJumpEvent { jumped_secs: 100 }));
+        assert_eq!(d.observe_in_wake_epoch(1_202, 12_000, 8), None);
+        assert_eq!(d.pending_coalesced_jump_secs(), 100);
+        assert_eq!(d.last_emit_monotonic_ms(), Some(11_000));
+        // 30 minutes of suspended wall time, but only 1s of monotonic time.
+        assert_eq!(d.observe_in_wake_epoch(3_003, 13_000, 9), None);
+        assert_eq!(d.last_wall_utc(), Some(3_003));
+        assert_eq!(d.pending_coalesced_jump_secs(), 0);
+        assert_eq!(d.last_emit_monotonic_ms(), None);
+        assert_eq!(d.observe_in_wake_epoch(3_009, 19_000, 9), None);
+        // A real step after thaw still emits, with no old coalesced amount.
+        assert_eq!(d.observe_in_wake_epoch(3_110, 20_000, 9), Some(ClockJumpEvent { jumped_secs: 100 }));
+        assert_eq!(d.observe_in_wake_epoch(2_000, 20_100, 10), None);
+        assert_eq!(d.observe_in_wake_epoch(2_001, 21_100, 10), None);
+        assert_eq!(d.pending_coalesced_jump_secs(), 0);
+        assert_eq!(d.last_emit_monotonic_ms(), None);
     }
 
     #[test]

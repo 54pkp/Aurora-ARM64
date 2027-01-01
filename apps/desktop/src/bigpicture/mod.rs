@@ -1815,7 +1815,8 @@ pub struct BigPicture {
     dock_worker: Option<DockWatch>,
     /// Current cold-boot / TLS clock skew recovery state for the top banner.
     clock_recovery_status: system::clock_recovery::ClockRecoveryStatus,
-    clock_sync_rx: Option<mpsc::Receiver<Result<i64, String>>>,
+    clock_sync_attempt: Option<system::clock_recovery::ClockSyncAttempt>,
+    clock_sync_notice: Option<system::clock_recovery::ClockSyncFailure>,
     /// Smart idle repaint coalescer & 120 Hz frame pacer (`frame_pacer.rs`).
     frame_pacer: frame_pacer::FramePacerState,
     /// Unified foreground layer stack & InputPlumber intercept arbitrator (Hard-6 Topic 4A).
@@ -5262,9 +5263,17 @@ impl BigPicture {
 
     /// Observe an explicit `(wall_utc, monotonic_ms)` clock sample and wake
     /// Steam CM reconnect when wall-clock stepped forward by `> 60s`.
+    #[cfg(test)]
     pub(crate) fn observe_clock_sample(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<u64> {
+        self.observe_clock_sample_in_epoch(wall_utc, monotonic_ms, 0)
+    }
+
+    fn observe_clock_sample_in_epoch(&mut self, wall_utc: u64, monotonic_ms: u64, wake_epoch: u64) -> Option<u64> {
         self.evaluate_clock_recovery_status(wall_utc);
-        let event = self.clock_jump.observe(wall_utc, monotonic_ms)?;
+        let event = self.clock_jump.observe_in_wake_epoch(wall_utc, monotonic_ms, wake_epoch)?;
+        // The active worker owns its completion receipt; its validated step is
+        // published once, not promoted prematurely by the periodic sampler.
+        if self.clock_sync_attempt.is_some() { return Some(event.jumped_secs); }
         let delta_secs = i64::try_from(event.jumped_secs).unwrap_or(i64::MAX);
         // A step wakes reconnect, but it is not by itself a trusted time source.
         self.clock_anchor_refresh = true;
@@ -5284,8 +5293,7 @@ impl BigPicture {
         ) {
             return;
         }
-        let anchor = system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC
-            .saturating_add(86_400).max(self.clock_anchor_utc.unwrap_or_default());
+        let anchor = self.clock_recovery_anchor();
         let detected = system::clock_recovery::detect_cold_boot_epoch(
             wall_utc,
             anchor,
@@ -5301,15 +5309,23 @@ impl BigPicture {
         }
     }
 
+    fn clock_recovery_anchor(&self) -> u64 {
+        system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC
+            .saturating_add(86_400).max(self.clock_anchor_utc.unwrap_or_default())
+    }
+
     /// Observe a client event for TLS clock-skew errors or successful reconnection.
     pub(crate) fn observe_clock_event(&mut self, event: &client::Event) {
+        // Fresh connection evidence can update the underlying diagnosis, but
+        // must not displace the in-progress UI while the worker still owns it.
+        let status = self.clock_sync_attempt.as_mut()
+            .map_or(&mut self.clock_recovery_status, |attempt| &mut attempt.previous_status);
         match event {
             client::Event::ConnectionError { message, .. } | client::Event::LoginFailed(message) => {
                 if system::clock_recovery::is_tls_clock_skew_error(message)
                     || client::session::is_tls_clock_skew_error(message)
                 {
-                    self.clock_recovery_status =
-                        system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
+                    *status = system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
                 }
             }
             client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Online) => {
@@ -5318,11 +5334,8 @@ impl BigPicture {
                 if self.clock_anchor_utc.is_none() && matches!(event, client::Event::Link(client::Link::Online)) {
                     self.clock_anchor_refresh = true;
                 }
-                if matches!(
-                    self.clock_recovery_status,
-                    system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew
-                ) {
-                    self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+                if matches!(*status, system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew) {
+                    *status = system::clock_recovery::ClockRecoveryStatus::Synced;
                 }
             }
             _ => {}
@@ -5338,95 +5351,110 @@ impl BigPicture {
             )
     }
 
-    /// Poll background clock sync worker completion and wake Steam CM reconnect on success.
-    pub(crate) fn poll_clock_sync(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.clock_sync_rx else {
-            return;
+    /// Consume only the original attempt's terminal receipt. A disconnection
+    /// is also a failure, and a result from an old wake cannot certify time.
+    fn finish_clock_sync(&mut self, wake_epoch: u64)
+        -> Option<Result<system::clock_recovery::ClockSyncSuccess, system::clock_recovery::ClockSyncFailure>>
+    {
+        use system::clock_recovery::{self, ClockRecoveryStatus as Status, ClockSyncFailure as Failure};
+        let attempt = self.clock_sync_attempt.as_ref()?;
+        let evidence = match attempt.rx.try_recv() {
+            Ok(evidence) => evidence,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Failure::WorkerUnavailable),
+            Err(mpsc::TryRecvError::Empty) => return None,
         };
-        match rx.try_recv() {
-            Ok(Ok(delta_secs)) => {
-                self.clock_sync_rx = None;
-                self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+        let attempt = self.clock_sync_attempt.take()?;
+        let outcome = clock_recovery::classify_clock_sync(
+            attempt.wake_epoch, wake_epoch, attempt.anchor.max(self.clock_recovery_anchor()), evidence,
+        );
+        match outcome {
+            Ok(_) => {
+                self.clock_recovery_status = Status::Synced;
                 self.clock_anchor_refresh = true;
-                client::session::notify_clock_stepped(delta_secs.max(61));
-                ctx.request_repaint();
             }
-            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                self.clock_sync_rx = None;
-                if matches!(
-                    self.clock_recovery_status,
-                    system::clock_recovery::ClockRecoveryStatus::SyncInProgress
-                ) {
-                    self.clock_recovery_status =
-                        system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
-                }
-                ctx.request_repaint();
+            Err(failure) => {
+                self.clock_recovery_status = attempt.previous_status;
+                self.clock_sync_notice = Some(failure);
             }
-            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        Some(outcome)
+    }
+
+    /// Poll background clock sync completion. Only an actual measured step
+    /// wakes Steam CM; an aligned HTTP Date never invents a delta.
+    pub(crate) fn poll_clock_sync(&mut self, ctx: &egui::Context) {
+        self.poll_clock_sync_at_epoch(ctx, crate::odin_resume::recovery::global_wake_epoch());
+    }
+
+    fn poll_clock_sync_at_epoch(&mut self, ctx: &egui::Context, wake: u64) {
+        use system::clock_recovery::ClockSyncSuccess;
+        if let Some(outcome) = self.finish_clock_sync(wake) {
+            if let Ok(ClockSyncSuccess::Stepped(delta_secs)) = outcome {
+                client::session::notify_clock_stepped(delta_secs);
+            }
+            if let Err(failure) = outcome {
+                tracing::warn!(?failure, "clock synchronization not confirmed");
+            }
+            ctx.request_repaint();
         }
     }
 
     /// Spawn a non-blocking background clock recovery attempt (NTP ladder + plain-HTTP Date probe).
     pub(crate) fn trigger_clock_sync(&mut self, ctx: &egui::Context) {
-        if self.clock_sync_rx.is_some() {
-            return;
-        }
-        self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::SyncInProgress;
+        use system::clock_recovery::{self, ClockSyncAttempt, ClockSyncEvidence, ClockSyncFailure as Failure};
+        use crate::odin_resume::recovery::global_wake_epoch;
+        if self.clock_sync_attempt.is_some() { return; }
+        let wake_epoch = global_wake_epoch();
+        let anchor = self.clock_recovery_anchor();
+        let previous_status = self.clock_recovery_status;
         let (tx, rx) = mpsc::channel();
-        self.clock_sync_rx = Some(rx);
+        self.clock_sync_attempt = Some(ClockSyncAttempt { wake_epoch, anchor, previous_status, rx });
+        self.clock_sync_notice = None;
+        self.clock_recovery_status = clock_recovery::ClockRecoveryStatus::SyncInProgress;
         let wake_ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("bp-clock-sync".into()).spawn(move || {
-            let before = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            #[cfg(target_os = "linux")]
-            let ntp_ok = {
-                let mut ok = false;
-                for cmd in system::clock_recovery::build_recovery_ladder_commands() {
-                    if std::process::Command::new(&cmd.program)
-                        .args(&cmd.args)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success())
-                    {
-                        ok = true;
+            let outcome = (|| {
+                if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                let sample = || std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).ok_or(Failure::WorkerUnavailable);
+                let started = std::time::Instant::now();
+                let before = sample()?;
+                #[cfg(target_os = "linux")]
+                let ntp_ok = {
+                    let mut ok = false;
+                    for cmd in clock_recovery::build_recovery_ladder_commands() {
+                        if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                        if std::process::Command::new(&cmd.program)
+                            .args(&cmd.args)
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                        {
+                            ok = true;
+                        }
                     }
-                }
-                ok
-            };
-            #[cfg(not(target_os = "linux"))]
-            let ntp_ok = false;
-            let after = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(before);
-            let step = after.abs_diff(before);
-            let mut delta = i64::try_from(step).unwrap_or(i64::MAX);
-            let mut probe_aligned = false;
-            if step <= 60 {
-                // Fallback: probe plain-HTTP `Date:` header (works even when TLS certs are not yet valid).
-                let cfg = system::clock_recovery::PlainHttpDateProbeConfig::default();
-                if let Some(net_utc) = probe_plain_http_date_utc(&cfg) {
-                    let skew = i128::from(net_utc) - i128::from(after);
-                    let skew_i64 = skew.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                    if skew_i64.saturating_abs() <= 60 {
-                        probe_aligned = true;
-                    } else {
-                        delta = skew_i64;
-                    }
-                }
-            }
-            let outcome = if step > 60 {
-                Ok(delta.saturating_abs().max(61))
-            } else if delta.saturating_abs() > 60 {
-                Err("system clock is still skewed; NTP sync did not step the clock".to_owned())
-            } else if ntp_ok || probe_aligned {
-                Ok(61)
-            } else {
-                Err("clock sync did not reach NTP or HTTP Date".to_owned())
-            };
+                    ok
+                };
+                #[cfg(not(target_os = "linux"))]
+                let ntp_ok = false;
+                if global_wake_epoch() != wake_epoch { return Err(Failure::WakeChanged); }
+                let after_ladder = sample()?;
+                let step = clock_recovery::measured_clock_step(before, after_ladder, started.elapsed().as_secs());
+                let http_utc = if step <= clock_recovery::DEFAULT_CLOCK_JUMP_THRESHOLD_SECS
+                    || !clock_recovery::clock_sync_wall_valid(after_ladder, anchor)
+                {
+                    let cfg = clock_recovery::PlainHttpDateProbeConfig::default();
+                    probe_plain_http_date_utc(&cfg)
+                } else { None };
+                let after = sample()?;
+                let elapsed_secs = started.elapsed().as_secs();
+                let end_wake_epoch = global_wake_epoch();
+                Ok(ClockSyncEvidence {
+                    end_wake_epoch, before_utc: before, after_utc: after, elapsed_secs,
+                    http_utc, ntp_command_ok: ntp_ok,
+                })
+            })();
             let _ = tx.send(outcome);
             wake_ctx.request_repaint();
         });
@@ -5511,10 +5539,12 @@ impl BigPicture {
     /// per second). Immediately wakes Steam CM reconnect after Odin 3 cold-boot
     /// `08:00` -> real network time `chronyd` step (`> 60s`).
     pub(crate) fn check_clock_jump(&mut self) -> Option<u64> {
+        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
         let now_mono = std::time::Instant::now();
         if self
             .clock_jump_last_check
             .is_some_and(|prev| now_mono.saturating_duration_since(prev) < std::time::Duration::from_secs(1))
+            && self.clock_jump.has_wake_epoch(wake_epoch)
         {
             return None;
         }
@@ -5525,7 +5555,9 @@ impl BigPicture {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.observe_clock_sample(wall_utc, mono_ms)
+        // Do not attach a sample straddling epoch publication to either epoch.
+        if crate::odin_resume::recovery::global_wake_epoch() != wake_epoch { return None; }
+        self.observe_clock_sample_in_epoch(wall_utc, mono_ms, wake_epoch)
     }
 
     /// Resolve the active 2-Tier SDR Display Color / Night Mode plan (strictly
@@ -13301,6 +13333,18 @@ impl BigPicture {
         if let Some(msg) = self.chat_navigation_notice.take() {
             actions.push(Action::Toast(msg));
         }
+        if let Some(failure) = self.clock_sync_notice.take() {
+            use system::clock_recovery::ClockSyncFailure as Failure;
+            let reason = match failure {
+                Failure::WakeChanged => format!("{}: {}", t!("Resume"), t!("Not confirmed")),
+                Failure::BelowAnchor => t!("Cold-boot epoch detected").to_owned(),
+                Failure::HttpDateSkew => t!("Clock skew detected").to_owned(),
+                Failure::NtpNotConfirmed => format!("{}: {}", t!("NTP unknown"), t!("Not confirmed")),
+                Failure::NoTimeSource => t!("NTP unknown").to_owned(),
+                Failure::WorkerUnavailable => t!("Unavailable").to_owned(),
+            };
+            actions.push(Action::Toast(format!("{}: {}. {}.", t!("Sync System Clock Now"), reason, t!("Try again"))));
+        }
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
@@ -16450,6 +16494,17 @@ impl BigPicture {
         let p = ui.painter().clone();
         let steam = self.is_steam_skin();
         let r = paint::radius(if steam { 4.0 * s } else { 10.0 * s });
+
+        if self.clock_recovery_status == system::clock_recovery::ClockRecoveryStatus::SyncInProgress {
+            // A progress statement, not an enabled action or a warning.
+            let (bg, border, fg, _, _) = clock_recovery_banner_colors(steam, false, &f.t);
+            p.rect_filled(banner, r, bg);
+            p.rect_stroke(banner, r, egui::Stroke::new(1.5, border), egui::StrokeKind::Inside);
+            paint::line(&p, banner.center(), Align2::CENTER_CENTER,
+                t!("Probing NTP and HTTP Date…"), w::font_medium(15.0 * s),
+                fg, (banner.width() - 24.0 * s).max(1.0));
+            return;
+        }
 
         let btn_label = t!("Sync Clock Now");
         let btn_w = (paint::text_width(&p, btn_label, w::font_semibold(15.0 * s)) + 28.0 * s).max(120.0 * s);
@@ -21640,11 +21695,135 @@ mod layout_tests {
         ));
         assert!(bp.clock_recovery_banner_visible());
         let ctx = egui::Context::default();
+        use system::clock_recovery::{ClockSyncAttempt, ClockSyncEvidence};
         let (tx, rx) = mpsc::channel();
-        bp.clock_sync_rx = Some(rx);
-        tx.send(Ok(5_155_145)).unwrap();
-        bp.poll_clock_sync(&ctx);
+        bp.clock_sync_attempt = Some(ClockSyncAttempt {
+            wake_epoch: 7, anchor: bp.clock_recovery_anchor(),
+            previous_status: bp.clock_recovery_status, rx,
+        });
+        bp.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::SyncInProgress;
+        tx.send(Ok(ClockSyncEvidence {
+            end_wake_epoch: 7, before_utc: synced_utc - 5_155_146,
+            after_utc: synced_utc, elapsed_secs: 1, http_utc: None, ntp_command_ok: true,
+        })).unwrap();
+        bp.poll_clock_sync_at_epoch(&ctx, 7);
+        assert!(bp.clock_anchor_refresh);
         assert!(!bp.clock_recovery_banner_visible());
+    }
+
+    #[test]
+    fn w53_clock_sync_rejects_wake_span_and_offline_zero_step_and_preserves_status() {
+        use system::clock_recovery::{self, ClockRecoveryStatus as Status,
+            ClockSyncAttempt, ClockSyncEvidence as Evidence, ClockSyncFailure as Failure,
+            ClockSyncSuccess as Success};
+        let mut bp = BigPicture::default();
+        let anchor = bp.clock_recovery_anchor() + 1_000;
+        bp.clock_anchor_utc = Some(anchor);
+        let cold_wall = anchor - 1_000;
+        let cold = clock_recovery::detect_cold_boot_epoch(cold_wall, anchor, 120);
+        assert!(cold.needs_recovery());
+        let healthy = anchor + 100;
+        let ordinary = Evidence {
+            end_wake_epoch: 8, before_utc: healthy, after_utc: healthy + 1_800,
+            elapsed_secs: 1_800, http_utc: None, ntp_command_ok: true,
+        };
+        let step = Evidence {
+            after_utc: healthy + 1_861, ..ordinary
+        };
+        let aligned = Evidence {
+            http_utc: Some(ordinary.after_utc), ..ordinary
+        };
+        let cold_zero = Evidence {
+            before_utc: cold_wall, after_utc: cold_wall + 1,
+            elapsed_secs: 1, ..ordinary
+        };
+        let cases = [
+            (cold, 8, Evidence { end_wake_epoch: 9, ..step }, Err(Failure::WakeChanged)),
+            (cold, 9, step, Err(Failure::WakeChanged)),
+            (cold, 8, cold_zero, Err(Failure::BelowAnchor)),
+            (Status::Synced, 8, ordinary, Err(Failure::NtpNotConfirmed)),
+            (Status::Synced, 8, Evidence { ntp_command_ok: false, ..ordinary }, Err(Failure::NoTimeSource)),
+            (Status::TlsErrorSuspectsClockSkew, 8,
+                Evidence { http_utc: Some(ordinary.after_utc + 61), ..ordinary }, Err(Failure::HttpDateSkew)),
+            (cold, 8, Evidence { after_utc: anchor - 500, ..cold_zero }, Err(Failure::BelowAnchor)),
+            (cold, 8, Evidence {
+                before_utc: 0, after_utc: clock_recovery::BUILD_FLOOR_UTC_SECS - 1,
+                elapsed_secs: 0, ..ordinary
+            }, Err(Failure::BelowAnchor)),
+            (Status::Synced, 8, Evidence {
+                after_utc: ordinary.after_utc + 60, ..ordinary
+            }, Err(Failure::NtpNotConfirmed)),
+            (cold, 8, step, Ok(Success::Stepped(61))),
+            (Status::TlsErrorSuspectsClockSkew, 8, aligned, Ok(Success::HttpDateAligned)),
+            (Status::Synced, 8, Evidence {
+                after_utc: ordinary.after_utc - 61, ..ordinary
+            }, Ok(Success::Stepped(61))),
+        ];
+        for (prior, poll_epoch, evidence, expected) in cases {
+            bp.clock_recovery_status = Status::SyncInProgress;
+            bp.clock_anchor_refresh = false;
+            bp.clock_sync_notice = None;
+            let (tx, rx) = mpsc::channel();
+            bp.clock_sync_attempt = Some(ClockSyncAttempt {
+                wake_epoch: 8, anchor, previous_status: prior, rx,
+            });
+            assert!(bp.clock_recovery_banner_visible());
+            assert_eq!(bp.finish_clock_sync(poll_epoch), None); // No terminal receipt yet.
+            tx.send(Ok(evidence)).unwrap();
+            assert_eq!(bp.finish_clock_sync(poll_epoch), Some(expected));
+            assert!(bp.clock_sync_attempt.is_none());
+            assert_eq!(bp.finish_clock_sync(poll_epoch), None); // Never replay a result.
+            match expected {
+                Ok(_) => {
+                    assert_eq!(bp.clock_recovery_status, Status::Synced);
+                    assert!(bp.clock_anchor_refresh);
+                    assert!(bp.clock_sync_notice.is_none());
+                    assert!(!bp.clock_recovery_banner_visible());
+                }
+                Err(failure) => {
+                    assert_eq!(bp.clock_recovery_status, prior);
+                    assert!(!bp.clock_anchor_refresh);
+                    assert_eq!(bp.clock_sync_notice, Some(failure));
+                    assert_eq!(bp.clock_recovery_banner_visible(), prior.needs_recovery());
+                }
+            }
+        }
+        // A newer persisted anchor disqualifies the old attempt's otherwise
+        // valid positive sample, even if the old worker never saw the update.
+        let (tx, rx) = mpsc::channel();
+        bp.clock_sync_attempt = Some(ClockSyncAttempt {
+            wake_epoch: 8, anchor, previous_status: cold, rx,
+        });
+        bp.clock_recovery_status = Status::SyncInProgress;
+        bp.clock_anchor_utc = Some(step.after_utc + 1_000);
+        tx.send(Ok(step)).unwrap();
+        assert_eq!(bp.finish_clock_sync(8), Some(Err(Failure::BelowAnchor)));
+        assert_eq!(bp.clock_recovery_status, cold);
+        // Broken worker while healthy must not manufacture a TLS alarm.
+        let (tx, rx) = mpsc::channel();
+        bp.clock_sync_attempt = Some(ClockSyncAttempt {
+            wake_epoch: 8, anchor, previous_status: Status::Synced, rx,
+        });
+        bp.clock_recovery_status = Status::SyncInProgress;
+        drop(tx);
+        assert_eq!(bp.finish_clock_sync(8), Some(Err(Failure::WorkerUnavailable)));
+        assert_eq!(bp.clock_recovery_status, Status::Synced);
+        assert!(!bp.clock_recovery_banner_visible());
+        assert_eq!(bp.clock_sync_notice, Some(Failure::WorkerUnavailable));
+
+        // A passive long thaw must not clear existing HTTP/TLS diagnoses.
+        bp.clock_anchor_utc = Some(anchor);
+        let skew = clock_recovery::assess_http_date_skew(healthy, healthy + 300, 60);
+        bp.clock_recovery_status = skew;
+        bp.clock_anchor_refresh = false;
+        assert_eq!(bp.observe_clock_sample_in_epoch(healthy, 1_000, 10), None);
+        assert_eq!(bp.observe_clock_sample_in_epoch(healthy + 1_801, 2_000, 11), None);
+        assert_eq!(bp.clock_recovery_status, skew);
+        assert!(!bp.clock_anchor_refresh);
+        bp.clock_recovery_status = Status::TlsErrorSuspectsClockSkew;
+        assert_eq!(bp.observe_clock_sample_in_epoch(healthy + 3_602, 3_000, 12), None);
+        assert_eq!(bp.clock_recovery_status, Status::TlsErrorSuspectsClockSkew);
+        assert!(!bp.clock_anchor_refresh);
     }
 
     #[test]
