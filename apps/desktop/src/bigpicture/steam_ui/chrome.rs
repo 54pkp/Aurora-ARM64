@@ -2869,10 +2869,24 @@ fn expose_passive_header_status(ui: &Ui, bar: Rect, cell: Rect, key: &'static st
 // shortcut, focus item, tooltip or an actively announced status.
 const HEADER_CLOCK_READER: &str = "bp-header-clock-state";
 
+// Private, optional evidence from the selected Glow ROOT native update.
+// Other integrations/headless callers have no evidence and preserve the
+// existing contract. A child's own painter never inherits the ROOT flag.
+const ROOT_PRESENTATION_KEY: &str = "aurora-glow-root-submission-eligible-v1";
+
+fn root_clock_presentation_eligible(ctx: &egui::Context) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return true;
+    }
+    let key = Id::new(ROOT_PRESENTATION_KEY);
+    ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(true)
+}
+
 // Visual proof is independent of input/reader eligibility. The clock on
 // a read-only Layout still consumes its minute boundary while visible.
 pub(crate) fn painted_clock_visible(p: &Painter, clip: Rect, painted: Option<Rect>, reading: &str) -> bool {
-    if reading.trim().is_empty() || reading.trim() == "--:--"
+    if !root_clock_presentation_eligible(p.ctx())
+        || reading.trim().is_empty() || reading.trim() == "--:--"
         || !p.is_visible() || !p.opacity().is_finite() || p.opacity() <= 0.0
         || !clip.is_finite()
     {
@@ -11171,6 +11185,113 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_root_clock_uses_glow_submission_evidence_without_stealing_other_wakes() {
+        use crate::bigpicture::{frame_pacer::{FramePacerState, RepaintPlan, RepaintReason},
+            mark_root_clock_minute};
+        use crate::test_textures::FrameTextures;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Scene { Logic, LogicLegacy, LogicWithToast, LogicWithInput, Full, FullLegacy, Unmarked, MultiPass, Child, OldVisit }
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
+        let cell = Rect::from_min_max(pos2(580.0, 0.0), pos2(712.0, 72.0));
+        let child = egui::ViewportId::from_hash_of("visible-immediate-clock-fixture-child");
+        let key = Id::new(ROOT_PRESENTATION_KEY);
+        let ctx = egui::Context::default();
+        let other_ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut pacer = FramePacerState::new();
+        for (scene, now, reading, seconds, proof, expected) in [
+            (Scene::Logic, 1.0, "12:00", 59, Some(false), RepaintPlan::WaitForEvent),
+            (Scene::LogicLegacy, 1.5, "12:00", 58, Some(false), RepaintPlan::WaitForEvent),
+            (Scene::LogicWithToast, 2.0, "12:00", 58, Some(false), RepaintPlan::AfterDurationMs(400)),
+            (Scene::LogicWithInput, 3.0, "12:00", 57, Some(false), RepaintPlan::ImmediateNextFrame),
+            (Scene::Full, 91.0, "12:01", 29, Some(true), RepaintPlan::AfterDurationMs(29_000)),
+            (Scene::FullLegacy, 91.5, "12:01", 28, Some(true), RepaintPlan::AfterDurationMs(28_000)),
+            (Scene::Unmarked, 92.0, "12:01", 28, None, RepaintPlan::AfterDurationMs(28_000)),
+            (Scene::MultiPass, 93.0, "12:01", 27, Some(true), RepaintPlan::AfterDurationMs(27_000)),
+            (Scene::Child, 94.0, "12:01", 26, Some(false), RepaintPlan::WaitForEvent),
+            (Scene::OldVisit, 95.0, "12:01", 25, Some(true), RepaintPlan::WaitForEvent),
+        ] {
+            // Match the private optional Glow protocol. The vendor test
+            // exercises the actual backend decision + guard lifetime; this
+            // one feeds that proof to the real application clock renderer
+            // and ROOT pacer, without invoking a native window or clock.
+            ctx.data_mut(|data| {
+                if let Some(proof) = proof { data.insert_temp(key, proof); }
+                else { data.remove::<bool>(key); }
+            });
+            assert!(root_clock_presentation_eligible(&other_ctx));
+            let viewport = if scene == Scene::Child { child } else { egui::ViewportId::ROOT };
+            let mut input = egui::RawInput {
+                viewport_id: viewport, screen_rect: Some(screen), focused: true,
+                time: Some(now), ..Default::default()
+            };
+            let root_info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root_info.native_pixels_per_point = Some(1.0);
+            root_info.occluded = None;
+            root_info.minimized = None;
+            let child_info = input.viewports.entry(child).or_default();
+            child_info.parent = Some(egui::ViewportId::ROOT);
+            child_info.native_pixels_per_point = Some(1.0);
+            child_info.occluded = Some(false);
+            child_info.minimized = Some(false);
+            let mut plans = Vec::new();
+            let mut witnesses = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                pacer.begin_frame();
+                if scene == Scene::LogicWithToast { pacer.set_toast_remaining_ms(400); }
+                if scene == Scene::LogicWithInput { pacer.mark_reason(RepaintReason::UserInput); }
+                let p = ui.painter();
+                // Deliberately draw the same real glyphs on the logic-only
+                // pass. The new gate is submission eligibility, not ink,
+                // focus, known minimize/occlusion, or a hidden test UI.
+                let ink = if matches!(scene, Scene::LogicLegacy | Scene::FullLegacy) {
+                    // Legacy top-bar caller supplies the actual Painter::text
+                    // return; use that very path rather than a guessed rect.
+                    Some(p.text(cell.center(), Align2::CENTER_CENTER, reading,
+                        FontId::proportional(18.0), Color32::WHITE))
+                } else {
+                    paint_complete_header_text_ink(p, cell, reading,
+                        FontId::proportional(18.0), Color32::WHITE, false)
+                };
+                let visible = painted_clock_visible(p, screen, ink, reading);
+                witnesses.push((ink.is_some(), visible,
+                    ctx.input(|i| (i.viewport().occluded, i.viewport().minimized))));
+                if scene == Scene::MultiPass && plans.is_empty() {
+                    ctx.request_discard("synthetic ROOT clock sizing pass");
+                }
+                mark_root_clock_minute(&mut pacer, &ctx, visible, scene != Scene::OldVisit, seconds);
+                plans.push(pacer.plan_repaint((now * 1_000.0) as u64));
+            });
+            textures.finish(&mut out);
+            ctx.data_mut(|data| { data.remove::<bool>(key); });
+
+            if scene == Scene::MultiPass {
+                assert_eq!(plans, [RepaintPlan::WaitForEvent, expected],
+                    "discarded first pass cannot register a second minute deadline");
+            } else {
+                assert_eq!(plans, [expected], "{scene:?}");
+            }
+            let eligible = !matches!(scene, Scene::Logic | Scene::LogicLegacy | Scene::LogicWithToast | Scene::LogicWithInput);
+            assert!(witnesses.iter().all(|&(ink, visible, _)| ink && visible == eligible), "{scene:?}");
+            if matches!(scene, Scene::Logic | Scene::LogicLegacy | Scene::LogicWithToast | Scene::LogicWithInput) {
+                assert!(witnesses.iter().all(|&(_, _, info)| info == (None, None)),
+                    "known occlusion/minimize must not explain the negative");
+            }
+            let shapes = collect_shapes(&out.shapes);
+            assert!(shapes.iter().any(|shape| matches!(shape,
+                egui::Shape::Text(text) if text.galley.job.text == reading)), "real current clock glyph {scene:?}");
+            if matches!(scene, Scene::Full | Scene::FullLegacy) {
+                assert!(!shapes.iter().any(|shape| matches!(shape,
+                    egui::Shape::Text(text) if text.galley.job.text == "12:00")),
+                    "first real present uses a fresh minute, not the former logic paint");
+            }
+            assert!(root_clock_presentation_eligible(&ctx), "no retained backend marker {scene:?}");
+        }
+    }
 
     #[test]
     fn w53_launcher_clock_deadline_follows_painted_header_not_hidden_preview() {

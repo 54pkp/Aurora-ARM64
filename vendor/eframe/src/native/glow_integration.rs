@@ -911,7 +911,7 @@ impl GlowWinitRunning<'_> {
                     && child.viewport_ui_cb.is_none()
                     && is_viewport_or_descendant_visible(&glutin.viewports, child.ids.this)
             });
-            let show_ui = is_visible || has_visible_descendant || wants_paint || logic_only_root_ui;
+            let show_ui = should_run_viewport_ui(is_visible, has_visible_descendant, wants_paint, logic_only_root_ui);
 
             (raw_input, viewport_ui_cb, is_visible, show_ui)
         };
@@ -1026,9 +1026,16 @@ impl GlowWinitRunning<'_> {
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
 
-        let full_output =
+        let full_output = {
+            // UI can execute for a visible immediate child or a detached
+            // root even when this viewport will not submit pixels. Publish
+            // that actual backend decision for this ROOT update only.
+            let _root_presentation = RootPresentationScope::enter(
+                &self.integration.egui_ctx, viewport_id, is_visible,
+            );
             self.integration
-                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input);
+                .update(self.app.as_mut(), viewport_ui_cb.as_deref(), raw_input)
+        };
 
         // ------------------------------------------------------------
 
@@ -2724,6 +2731,51 @@ fn save_screenshot_and_exit(
     std::process::exit(0);
 }
 
+// Private project-local protocol with Steam chrome's visual clock gate.
+// This is eligibility for the selected native submission path, not a
+// promise that the later swap succeeded. Never change presentation policy,
+// input, independent repaint requests, or the public eframe API.
+const ROOT_PRESENTATION_KEY: &str = "aurora-glow-root-submission-eligible-v1";
+
+struct RootPresentationScope {
+    ctx: egui::Context,
+    previous: Option<bool>,
+}
+
+impl RootPresentationScope {
+    fn enter(ctx: &egui::Context, viewport_id: ViewportId, is_visible: bool) -> Option<Self> {
+        if viewport_id != ViewportId::ROOT {
+            return None;
+        }
+        let key = egui::Id::new(ROOT_PRESENTATION_KEY);
+        let previous = ctx.data_mut(|data| {
+            let previous = data.get_temp::<bool>(key);
+            data.insert_temp(key, is_visible);
+            previous
+        });
+        Some(Self { ctx: ctx.clone(), previous })
+    }
+}
+
+impl Drop for RootPresentationScope {
+    fn drop(&mut self) {
+        let key = egui::Id::new(ROOT_PRESENTATION_KEY);
+        self.ctx.data_mut(|data| {
+            if let Some(previous) = self.previous {
+                data.insert_temp(key, previous);
+            } else {
+                data.remove::<bool>(key);
+            }
+        });
+    }
+}
+
+fn should_run_viewport_ui(
+    is_visible: bool, has_visible_descendant: bool, wants_paint: bool, logic_only_root_ui: bool,
+) -> bool {
+    is_visible || has_visible_descendant || wants_paint || logic_only_root_ui
+}
+
 struct ViewportPaintCheck {
     mode: PassMode,
     viewport_id: ViewportId,
@@ -2749,6 +2801,68 @@ fn should_paint_viewport(check: ViewportPaintCheck) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_update_presentation_scope_uses_backend_decision_and_clears() {
+        let ctx = egui::Context::default();
+        let other_ctx = egui::Context::default();
+        let child = ViewportId::from_hash_of("synthetic-visible-child");
+        let key = egui::Id::new(ROOT_PRESENTATION_KEY);
+        let marker = |ctx: &egui::Context| ctx.data(|data| data.get_temp::<bool>(key));
+        let eligible = |mode, hidden, wants_paint, has_screenshot, logic_only_root_ui| {
+            should_paint_viewport(ViewportPaintCheck {
+                mode, viewport_id: ViewportId::ROOT, is_first_frame: false,
+                window_invisible_or_minimized: hidden, viewport_info_visible: None,
+                wants_paint, has_screenshot, logic_only_root_ui,
+            })
+        };
+        assert_eq!(marker(&ctx), None);
+
+        // The actual backend permits UI for a visible immediate descendant
+        // although ROOT itself cannot submit, even with unknown visibility.
+        let logic = eligible(PassMode::LogicOnly, false, false, false, false);
+        assert!(!logic);
+        assert!(should_run_viewport_ui(logic, true, false, false));
+        {
+            let _root = RootPresentationScope::enter(&ctx, ViewportId::ROOT, logic).unwrap();
+            assert_eq!(marker(&ctx), Some(false));
+            assert_eq!(marker(&other_ctx), None);
+            assert!(RootPresentationScope::enter(&ctx, child, true).is_none());
+            assert_eq!(marker(&ctx), Some(false));
+            {
+                // A nested ROOT invocation, if any, gets its own value.
+                let _nested = RootPresentationScope::enter(&ctx, ViewportId::ROOT, true).unwrap();
+                assert_eq!(marker(&ctx), Some(true));
+            }
+            assert_eq!(marker(&ctx), Some(false));
+        }
+        assert_eq!(marker(&ctx), None);
+
+        // A genuine Full update replaces the old negative, then retires.
+        let full = eligible(PassMode::Full, false, false, false, false);
+        assert!(full);
+        {
+            let _root = RootPresentationScope::enter(&ctx, ViewportId::ROOT, full).unwrap();
+            assert_eq!(marker(&ctx), Some(true));
+        }
+        assert_eq!(marker(&ctx), None);
+
+        // A Full-but-hidden backend decision is still false, while a
+        // screenshot exception can be true even in a nominal LogicOnly
+        // pass. The marker is not an inference from the enum name.
+        for actual in [
+            eligible(PassMode::Full, true, false, false, false),
+            eligible(PassMode::LogicOnly, true, true, true, false),
+        ] {
+            {
+                let _root = RootPresentationScope::enter(&ctx, ViewportId::ROOT, actual).unwrap();
+                assert_eq!(marker(&ctx), Some(actual));
+            }
+            assert_eq!(marker(&ctx), None);
+        }
+        assert!(!eligible(PassMode::Full, true, false, false, false));
+        assert!(eligible(PassMode::LogicOnly, true, true, true, false));
+    }
 
     #[test]
     fn root_first_frame_paints_while_window_starts_hidden() {
