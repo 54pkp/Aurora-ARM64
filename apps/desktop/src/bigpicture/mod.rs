@@ -15367,8 +15367,8 @@ impl BigPicture {
         // A view opened during body paint gets its own bars on the next pass;
         // a closed/revoked view cannot reactivate its parent's chrome now.
         let controller_layout_bars = controller_layout_chrome_frame && controller_layout_chrome_live;
-        let draw_header = self.bar_hide < 0.99
-            && (controller_layout_bars || (!controller_layout_chrome_frame && !view_layout_frame && !view_layout_live));
+        let draw_header = root_header_paint_enabled(self.bar_hide, controller_layout_chrome_frame,
+            controller_layout_bars, view_layout_frame, view_layout_live);
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             // Body rendering can navigate, change login or open another modal.
@@ -15385,7 +15385,10 @@ impl BigPicture {
         if steam_launcher && let Some(qam) = self.quick_access.as_ref() {
             qam.reserve_preset_glass(ui.painter(), screen);
         }
-        if draw_header {
+        // This frame's actual clock ink, not the page route or input owner.
+        // The controller template can share Page::Controller with a clock-
+        // bearing read-only Layout while suppressing the top bar entirely.
+        let clock_painted = if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             configure_launcher_top_bar_input(
                 &mut bar_ui, controller_layout_bars, overlay_blocks_bg,
@@ -15393,8 +15396,10 @@ impl BigPicture {
                     || steam_ui::game_menus::private_beta_input_fenced(&ctx)
                     || settings::quick_chat_host::fenced(&ctx),
             );
-            self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
-        }
+            self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide)
+        } else {
+            false
+        };
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         osk::set_launcher_caret_scope(&ctx, None, screen, s);
         if self.clock_recovery_banner_visible() && !overlay_blocks_bg && !view_layout_live && !view_layout_frame {
@@ -16125,9 +16130,11 @@ impl BigPicture {
         ) {
             ctx.request_repaint_after(delay);
         }
-        // - Top-bar clock rollover at the next minute boundary via FramePacerState
-        self.frame_pacer
-            .set_clock_boundary_ms(self.sys_status.secs_until_next_minute.clamp(1, 60) * 1_000);
+        // - The visual minute deadline belongs to the retained ROOT paint of
+        // this visit only. Independent clock recovery, overlays and other
+        // reasons still own their existing deadlines.
+        mark_root_clock_minute(&mut self.frame_pacer, &ctx, clock_painted,
+            same_visit && self.active && !f.app.exiting, self.sys_status.secs_until_next_minute);
         let now_ms = (now.max(0.0) * 1_000.0) as u64;
         let plan = self.frame_pacer.plan_repaint(now_ms);
         plan.apply_root_backdrop_at(&ctx, Instant::now(), backdrop_only);
@@ -16360,7 +16367,7 @@ impl BigPicture {
         );
     }
 
-    fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) {
+    fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) -> bool {
         if self.is_steam_skin() {
             if let Page::GameManage(id) = self.page()
                 && !crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id)
@@ -16371,8 +16378,7 @@ impl BigPicture {
                 steam_ui::game_menus::paint_properties_header_backdrop(ui.painter(), band, rail_scale);
                 self.set_header_bg_opacity(0.0);
             }
-            steam_ui::chrome::draw_top_bar(self, ui, f, screen);
-            return;
+            return steam_ui::chrome::draw_top_bar(self, ui, f, screen);
         }
         let (t, s) = (f.t.clone(), f.s);
         let bar = Rect::from_min_size(pos2(screen.left(), screen.top() + y_off), vec2(screen.width(), h));
@@ -16431,9 +16437,12 @@ impl BigPicture {
         }
         rx = qa_r.left() - cluster_gap;
 
-        // Wall clock (`HH:MM`).
+        // Wall clock: the actual Painter text return, not a pre-layout estimate.
+        let mut clock_painted = false;
         if !self.sys_status.clock.is_empty() {
             let clk_r = p.text(pos2(rx, bar.center().y), Align2::RIGHT_CENTER, &self.sys_status.clock, w::font_semibold(20.0 * s), t.text);
+            clock_painted = t.text.a() > 0 && steam_ui::chrome::painted_clock_visible(
+                &p, bar.intersect(screen), Some(clk_r), &self.sys_status.clock);
             rx = clk_r.left() - cluster_gap;
         }
 
@@ -16531,7 +16540,7 @@ impl BigPicture {
             if !self.consume_private_editor_exit(ui.ctx(), &f.app.state) {
                 self.leave(&ui.ctx().clone());
             }
-            return;
+            return false;
         }
         left_edge = exit.right() + cluster_gap;
 
@@ -16564,7 +16573,7 @@ impl BigPicture {
         let available = egui::Rangef::new(left_edge + ring_guard, (rx - ring_guard).max(left_edge + ring_guard));
         if available.span() < 1.0 {
             self.tab_pill = None;
-            return;
+            return clock_painted;
         }
         let labels = TABS.map(|tab| tab_label(f, tab));
         let natural = labels.each_ref().map(|label| paint::text_width(&p, label, w::font_bold(24.0 * s)));
@@ -16624,7 +16633,7 @@ impl BigPicture {
         let p = p.with_clip_rect(clip);
         let cur = cur.intersect(clip);
         if !cur.is_positive() {
-            return;
+            return clock_painted;
         }
         p.rect_filled(cur, paint::radius(cur.height() / 2.0), Color32::from_white_alpha(18));
         let line = Rect::from_center_size(pos2(cur.center().x, cur.bottom() + 6.0 * s), vec2(cur.width() * 0.4, 4.0 * s));
@@ -16636,6 +16645,7 @@ impl BigPicture {
             let color = if TABS[i] == self.tab { t.text } else { w::mix(t.text_dim, t.text, glow) };
             paint::line(&p, r.center(), Align2::CENTER_CENTER, &labels[i], font.clone(), color, r.width());
         }
+        clock_painted
     }
 
     fn hint_bar(&mut self, ui: &mut Ui, f: &Frame, screen: Rect) {
@@ -18475,6 +18485,25 @@ fn paint_crossfade_backdrop_art(ui: &mut Ui, screen: Rect, current: Option<AppId
         painted |= w::paint_cover_first(&c, big, &[&model::art::hero(cur), &model::art::header(cur)], egui::CornerRadius::ZERO);
     }
     changing && painted && ui.opacity() > 0.0 && ui.is_visible() && ui.clip_rect().intersect(screen).is_positive()
+}
+
+fn root_header_paint_enabled(bar_hide: f32, controller_layout_chrome_frame: bool,
+    controller_layout_bars: bool, view_layout_frame: bool, view_layout_live: bool) -> bool
+{
+    bar_hide < 0.99
+        && (controller_layout_bars || (!controller_layout_chrome_frame && !view_layout_frame && !view_layout_live))
+}
+
+fn mark_root_clock_minute(
+    pacer: &mut frame_pacer::FramePacerState, ctx: &egui::Context,
+    painted: bool, current_visit: bool, secs_until_next_minute: u64,
+) {
+    if painted && current_visit && ctx.viewport_id() == egui::ViewportId::ROOT
+        && !ctx.will_discard()
+        && !ctx.input(|i| i.viewport().occluded == Some(true) || i.viewport().minimized == Some(true))
+    {
+        pacer.set_clock_boundary_ms(secs_until_next_minute.clamp(1, 60) * 1_000);
+    }
 }
 
 fn mark_root_backdrop_motion(pacer: &mut frame_pacer::FramePacerState, ctx: &egui::Context,

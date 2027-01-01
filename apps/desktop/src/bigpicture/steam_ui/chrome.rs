@@ -2869,6 +2869,23 @@ fn expose_passive_header_status(ui: &Ui, bar: Rect, cell: Rect, key: &'static st
 // shortcut, focus item, tooltip or an actively announced status.
 const HEADER_CLOCK_READER: &str = "bp-header-clock-state";
 
+// Visual proof is independent of input/reader eligibility. The clock on
+// a read-only Layout still consumes its minute boundary while visible.
+pub(crate) fn painted_clock_visible(p: &Painter, clip: Rect, painted: Option<Rect>, reading: &str) -> bool {
+    if reading.trim().is_empty() || reading.trim() == "--:--"
+        || !p.is_visible() || !p.opacity().is_finite() || p.opacity() <= 0.0
+        || !clip.is_finite()
+    {
+        return false;
+    }
+    let pixel = p.ctx().pixels_per_point().recip();
+    pixel.is_finite() && pixel > 0.0 && painted.is_some_and(|ink| {
+        let visible = ink.intersect(clip).intersect(p.clip_rect());
+        ink.is_finite() && visible.is_finite()
+            && visible.width() >= pixel && visible.height() >= pixel
+    })
+}
+
 fn expose_painted_header_clock(ui: &Ui, clip: Rect, painted: Option<Rect>, reading: &str) {
     if !ui.is_enabled() || !ui.is_visible() || ui.ctx().will_discard()
         || reading.trim().is_empty() || reading.trim() == "--:--"
@@ -3182,10 +3199,10 @@ fn adjust_launcher_search_field(bp: &mut BigPicture, ctx: &egui::Context, screen
 }
 
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
-pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
+pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) -> bool {
     draw_top_bar_with_clock(bp, ui, f, screen, |settings, system_hm| {
         settings.gap2_session_clock(system_hm)
-    });
+    })
 }
 
 fn draw_top_bar_with_clock(
@@ -3194,13 +3211,13 @@ fn draw_top_bar_with_clock(
     f: &mut Frame<'_>,
     screen: Rect,
     project_clock: impl FnOnce(&super::super::settings::SettingsState, &str) -> Option<String>,
-) {
+) -> bool {
     let s = f.s;
     let steam_skin = bp.is_steam_skin();
     let route_page = bp.page();
     let initial_group = resolve_header_group(bp, ui, &route_page, false);
     if initial_group == SteamHeaderGroup::Hidden {
-        return;
+        return false;
     }
 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
@@ -3631,7 +3648,7 @@ fn draw_top_bar_with_clock(
     let group = resolve_header_group(bp, ui, &page, false);
     if group == SteamHeaderGroup::Hidden {
         ui.ctx().data_mut(|data| data.insert_temp(contacts_id, HeaderStatusGate::default()));
-        return;
+        return false;
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
     let mut appearance = appearance_for_header_group(group, &page, high_contrast);
@@ -3836,6 +3853,8 @@ fn draw_top_bar_with_clock(
     let status_ink = paint_top_bar_with_radio_and_full(
         &p, &paint_layout, &state, appearance, None, header_wifi, battery_full,
     );
+    let clock_painted = page == route_page && bp.page_focus_epoch == visit
+        && painted_clock_visible(&p, paint_layout.bar_rect.intersect(screen), status_ink.clock, state.clock_text);
     if steam_skin && !suppressed && paint_layout.live.is_some() {
         expose_painted_header_clock(
             ui, paint_layout.bar_rect.intersect(ui.clip_rect()).intersect(screen),
@@ -3954,6 +3973,7 @@ fn draw_top_bar_with_clock(
         }
         paint_avatar_presence_border(&p.with_clip_rect(paint_layout.bar_rect), av_rect, presence, paint_layout.status_unit, true);
     }
+    clock_painted
 }
 
 // ---------- Pure Bottom Action Bar Geometry & Painter (headlessly unit-testable) ----------
@@ -11151,6 +11171,215 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w53_launcher_clock_deadline_follows_painted_header_not_hidden_preview() {
+        use crate::bigpicture::{frame_pacer::{FramePacerState, RepaintPlan, RepaintReason},
+            mark_root_clock_minute, root_header_paint_enabled};
+        use crate::test_textures::FrameTextures;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Scene { Home, Template, Back, ReadOnlyLayout, Blank, Placeholder, Clipped,
+            OldVisit, OtherDeadline, Input, Occluded, ZeroOpacity, Legacy, Child, Sizing }
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
+        let cell = Rect::from_min_max(pos2(580.0, 0.0), pos2(712.0, 72.0));
+        for (hz, dpi, scale) in [(60, 1.0, 1.0), (120, 1.42, 1.42), (60, 1.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let mut pacer = FramePacerState::new();
+            for (scene, now, reading, next_secs, expected) in [
+                (Scene::Home, 1.0, "12:00", 59, RepaintPlan::AfterDurationMs(59_000)),
+                // Same Controller page hidden-preview witness: allow the old
+                // once-queued wake, but no new minute reason on either minute.
+                (Scene::Template, 2.0, "12:00", 58, RepaintPlan::WaitForEvent),
+                (Scene::Template, 61.0, "12:01", 59, RepaintPlan::WaitForEvent),
+                (Scene::Template, 121.0, "12:02", 59, RepaintPlan::WaitForEvent),
+                (Scene::Back, 137.0, "12:02", 43, RepaintPlan::AfterDurationMs(43_000)),
+                (Scene::ReadOnlyLayout, 138.0, "12:02", 42, RepaintPlan::AfterDurationMs(42_000)),
+                (Scene::Blank, 139.0, "", 41, RepaintPlan::WaitForEvent),
+                (Scene::Placeholder, 140.0, "--:--", 40, RepaintPlan::WaitForEvent),
+                (Scene::Clipped, 141.0, "12:02", 39, RepaintPlan::WaitForEvent),
+                (Scene::OldVisit, 142.0, "12:02", 38, RepaintPlan::WaitForEvent),
+                (Scene::OtherDeadline, 143.0, "12:02", 37, RepaintPlan::AfterDurationMs(400)),
+                (Scene::Input, 144.0, "12:02", 36, RepaintPlan::ImmediateNextFrame),
+                (Scene::Occluded, 145.0, "12:02", 35, RepaintPlan::WaitForEvent),
+                (Scene::ZeroOpacity, 146.0, "12:02", 34, RepaintPlan::WaitForEvent),
+                (Scene::Legacy, 147.0, "12:02", 33, RepaintPlan::AfterDurationMs(33_000)),
+                (Scene::Sizing, 148.0, "12:02", 32, RepaintPlan::WaitForEvent),
+                (Scene::Child, 149.0, "12:02", 31, RepaintPlan::WaitForEvent),
+            ] {
+                let viewport = if scene == Scene::Child { egui::ViewportId::from_hash_of("synthetic-clock-child") }
+                    else { egui::ViewportId::ROOT };
+                let mut raw = egui::RawInput { viewport_id: viewport, screen_rect: Some(screen),
+                    focused: true, time: Some(now), ..Default::default() };
+                let info = raw.viewports.entry(viewport).or_default();
+                info.native_pixels_per_point = Some(dpi);
+                info.occluded = Some(scene == Scene::Occluded);
+                let mut plans = Vec::new();
+                let mut visible = false;
+                let mut readonly_disabled = false;
+                let mut pass = 0;
+                let mut output = ctx.run_ui(raw, |ui| {
+                    pacer.begin_frame();
+                    if scene == Scene::OtherDeadline { pacer.set_toast_remaining_ms(400); }
+                    if scene == Scene::Input { pacer.mark_reason(RepaintReason::UserInput); }
+                    // Production consumes the actual header draw witness. Here
+                    // the synthetic template/view lifetimes drive the same
+                    // ROOT gate, without opening a user layout or host session.
+                    let template = matches!(scene, Scene::Template | Scene::OtherDeadline | Scene::Input)
+                        || scene == Scene::Sizing && pass > 0;
+                    let layout = scene == Scene::ReadOnlyLayout;
+                    let draw_header = root_header_paint_enabled(0.0, layout, layout,
+                        template || layout, template || layout);
+                    if layout {
+                        ui.disable();
+                        ui.set_opacity(1.0);
+                        readonly_disabled = !ui.is_enabled();
+                    }
+                    if scene == Scene::Clipped {
+                        ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 100.0), screen.max));
+                    }
+                    if scene == Scene::ZeroOpacity { ui.set_opacity(0.0); }
+                    let p = ui.painter();
+                    visible = if draw_header {
+                        // Real native complete ink painter, and the existing
+                        // legacy actual text return. Neither requires a hit.
+                        let ink = if scene == Scene::Legacy {
+                            Some(p.text(cell.center(), Align2::CENTER_CENTER, reading,
+                                FontId::proportional(16.0 * scale), Color32::WHITE))
+                        } else {
+                            paint_complete_header_text_ink(p, cell, reading,
+                                FontId::proportional(16.0 * scale), Color32::WHITE, false)
+                        };
+                        painted_clock_visible(p, screen, ink, reading)
+                    } else { false };
+                    if scene == Scene::Sizing && pass == 0 { ctx.request_discard("synthetic clock sizing pass"); }
+                    mark_root_clock_minute(&mut pacer, &ctx, visible,
+                        scene != Scene::OldVisit, next_secs);
+                    let plan = pacer.plan_repaint((now * 1_000.0) as u64);
+                    plans.push(plan);
+                    pass += 1;
+                });
+                textures.finish(&mut output);
+                assert_eq!(plans, vec![expected; pass], "hz={hz} scale={scale} scene={scene:?}");
+                if scene == Scene::Sizing { assert_eq!(pass, 2, "retained pass actually exercised"); }
+                if scene == Scene::ReadOnlyLayout { assert!(readonly_disabled && visible); }
+                let texts = collect_shapes(&output.shapes);
+                let ink = texts.iter().any(|shape| matches!(shape,
+                    egui::Shape::Text(t) if t.galley.job.text == reading));
+                if matches!(scene, Scene::Home | Scene::Back | Scene::ReadOnlyLayout | Scene::Legacy) {
+                    assert!(visible && ink, "current fake minute was actually painted");
+                }
+                if matches!(scene, Scene::Template | Scene::Blank | Scene::Clipped | Scene::Sizing) {
+                    assert!(!visible && !ink, "hidden/cropped/no reading never renews minute");
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn w53_root_clock_actual_template_and_readonly_lifetime() {
+        use crate::bigpicture::{frame_pacer::{FramePacerState, RepaintPlan},
+            mark_root_clock_minute, root_header_paint_enabled, steam_skin_switch::ActiveSkin,
+            screens::{controller_templates_preview as templates, controller_view as layout}};
+        use crate::test_textures::FrameTextures;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stage { Home, OpenPreview, Preview, BackToList, BackToOverview, FirstClock, OpenLayout, Layout }
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.tab = Tab::Home;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let mut pacer = FramePacerState::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let cell = Rect::from_min_max(pos2(1120.0, 0.0), pos2(1250.0, 55.0));
+        let mut last_visit = 0;
+        for (stage, now, reading, seconds, expected) in [
+            (Stage::Home, 1.0, "12:00", 59, RepaintPlan::AfterDurationMs(59_000)),
+            (Stage::OpenPreview, 2.0, "12:00", 58, RepaintPlan::WaitForEvent),
+            (Stage::Preview, 61.0, "12:01", 59, RepaintPlan::WaitForEvent),
+            (Stage::Preview, 121.0, "12:02", 59, RepaintPlan::WaitForEvent),
+            (Stage::BackToList, 122.0, "12:02", 58, RepaintPlan::WaitForEvent),
+            (Stage::BackToOverview, 123.0, "12:02", 57, RepaintPlan::WaitForEvent),
+            (Stage::FirstClock, 124.0, "12:02", 56, RepaintPlan::AfterDurationMs(56_000)),
+            (Stage::OpenLayout, 125.0, "12:02", 55, RepaintPlan::WaitForEvent),
+            (Stage::Layout, 126.0, "12:02", 54, RepaintPlan::AfterDurationMs(54_000)),
+        ] {
+            let mut seeded = true;
+            let mut template_open = false;
+            let mut view_open = false;
+            let mut readonly_disabled = false;
+            let mut visit = 0;
+            let mut plans = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
+            }, |ui| {
+                // Match the ROOT's capture -> pre-body chrome ownership ->
+                // body open -> live ownership order, using the actual Back
+                // capture and synthetic read-only state, not the host app.
+                if stage == Stage::OpenPreview && bp.page() != Page::Controller(42) {
+                    bp.open(Page::Controller(42), now);
+                }
+                let back = matches!(stage, Stage::BackToList | Stage::BackToOverview);
+                let mut presses = if back { vec![(Press::B, false)] } else { Vec::new() };
+                let view_layout_frame = layout::capture(&mut bp, &ctx, &mut presses, true)
+                    || templates::capture(&mut bp, &ctx, &mut presses, true);
+                if back { seeded = view_layout_frame && presses.is_empty(); }
+                let controller_frame = bp.controller_view_chrome_frame(&ctx);
+                match stage {
+                    Stage::OpenPreview if !templates::is_open(&bp) => {
+                        bp.focus.moved = false;
+                        seeded = templates::seed_clock_preview_for_test(&mut bp, ui, 42);
+                    }
+                    Stage::OpenLayout if !layout::is_open(&bp) => {
+                        seeded = layout::seed_clock_readonly_view_for_test(&mut bp, &ctx, 42);
+                    }
+                    _ => {}
+                }
+                template_open = templates::is_open(&bp);
+                view_open = layout::is_open(&bp);
+                visit = bp.page_focus_epoch;
+                let painted_page = bp.page();
+                let controller_bars = controller_frame && bp.controller_view_chrome_active();
+                let draw_header = root_header_paint_enabled(0.0, controller_frame, controller_bars,
+                    view_layout_frame, template_open || view_open);
+                pacer.begin_frame();
+                let painted = if draw_header {
+                    // The same read-only ROOT input fence, no fake accessibility
+                    // proof. Feed its true current clock ink into the pacer.
+                    crate::bigpicture::configure_launcher_top_bar_input(ui, controller_bars, false, || false);
+                    readonly_disabled = controller_bars && !ui.is_enabled();
+                    let p = ui.painter();
+                    let ink = paint_complete_header_text_ink(p, cell, reading,
+                        FontId::proportional(18.0), Color32::WHITE, false);
+                    painted_clock_visible(p, screen, ink, reading)
+                } else { false };
+                mark_root_clock_minute(&mut pacer, &ctx, painted,
+                    bp.page_focus_frame_current(&painted_page, visit), seconds);
+                plans.push(pacer.plan_repaint((now * 1_000.0) as u64));
+            });
+            textures.finish(&mut out);
+            assert!(seeded, "actual synthetic seed/Back: {stage:?}");
+            assert_eq!(plans, vec![expected; plans.len()], "{stage:?}");
+            let clock = collect_shapes(&out.shapes).into_iter().any(|s|
+                matches!(s, egui::Shape::Text(t) if t.galley.job.text == reading));
+            assert_eq!(clock, matches!(expected, RepaintPlan::AfterDurationMs(_)));
+            if stage == Stage::OpenPreview { last_visit = visit; }
+            if stage == Stage::Home { assert_eq!(bp.page(), Page::Tab(Tab::Home)); } else { assert_eq!(bp.page(), Page::Controller(42)); }
+            if matches!(stage, Stage::OpenPreview | Stage::Preview | Stage::BackToList) {
+                assert!(template_open && !view_open);
+            }
+            if matches!(stage, Stage::BackToOverview | Stage::FirstClock) { assert!(!template_open && !view_open); }
+            if matches!(stage, Stage::OpenLayout | Stage::Layout) {
+                assert!(!template_open && view_open);
+                assert_eq!(readonly_disabled, stage == Stage::Layout);
+            }
+            if !matches!(stage, Stage::Home | Stage::OpenPreview) { assert_eq!(visit, last_visit); }
+        }
+    }
+
     #[test]
     fn m29yg_clock_hour_cycle_preserves_preference_across_high_contrast() {
         use crate::bigpicture::{
@@ -11496,6 +11725,7 @@ mod tests {
                             ..Default::default()
                         };
                         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                        let mut painted_clock = false;
                         let mut out = ctx.run_ui(input, |ui| {
                             publish_root_launcher_geometry_with_text(
                                 ui.ctx(), screen, Some(mode), scale, f32::from(text_pct) / 100.0,
@@ -11512,11 +11742,23 @@ mod tests {
                                 lt: false, rt: false, lb: false, rb: false, start: false,
                                 stick_scroll: 0.0,
                             };
-                            draw_top_bar_with_clock(&mut bp, ui, &mut f, screen, |_, _| {
+                            painted_clock = draw_top_bar_with_clock(&mut bp, ui, &mut f, screen, |_, _| {
                                 project.map(str::to_owned)
                             });
                         });
                         crate::test_textures::finish_frame(ctx, &mut out);
+                        let displayed = project.unwrap_or(raw_clock);
+                        let clock_ink = out.shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == displayed => {
+                                let clip = primitives::chrome_galley_bounds(&t.galley)
+                                    .translate(t.pos.to_vec2()).intersect(shape.clip_rect).intersect(screen);
+                                clip.width() >= dpi.recip() && clip.height() >= dpi.recip()
+                            }
+                            _ => false,
+                        });
+                        assert_eq!(painted_clock,
+                            !displayed.trim().is_empty() && displayed != "--:--" && clock_ink,
+                            "actual native clock paint is independent of reader label permission");
 
                         let tree = out.platform_output.accesskit_update.as_ref().expect("current AccessKit tree");
                         let nodes: Vec<_> = tree.nodes.iter().filter(|(id, _)| *id == node_id).collect();
