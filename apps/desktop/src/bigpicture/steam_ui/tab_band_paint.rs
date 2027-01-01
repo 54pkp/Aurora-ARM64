@@ -145,6 +145,26 @@ fn reserve_tab_ink(remaining: &mut f32, preceded: &mut bool, width: f32, gap: f3
     Some(inset)
 }
 
+// Keep the active plate beneath an outgoing focus pulse. If this tab is
+// selected in the same frame that focus moves, the pulse must still fade on
+// its current face, not disappear (or retain an old layout rectangle).
+fn paint_unfocused_tab_surface(
+    p: &Painter,
+    face: Rect,
+    radius: egui::CornerRadius,
+    selected: bool,
+    glow: f32,
+    glow_gain: f32,
+) {
+    let plate = SpPalette::SURFACE_TRANSLUCENT_15;
+    if selected {
+        p.rect_filled(face, radius, plate);
+    }
+    if glow.is_finite() && glow > 0.01 {
+        p.rect_filled(face, radius, plate.gamma_multiply(glow.clamp(0.0, 1.0) * glow_gain));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_bar(
     p: &Painter,
@@ -298,7 +318,19 @@ pub(super) fn paint_tab_bar(
                 spread: 0,
                 color: SpPalette::SHADOW_SUBTLE,
             };
-            p.add(drop.as_shape(pill_rect, cr));
+            // The later a focused tab is painted, the more neighbors its
+            // blur could otherwise darken. Reserve half the shared gap
+            // for each side of the pulse, but keep the band's vertical clip.
+            let mut shadow_clip = clipped;
+            if idx > 0 {
+                shadow_clip.min.x = shadow_clip.min.x.max(pill_rect.left() - fit.gap * 0.5);
+            }
+            if idx + 1 < tabs.len() {
+                shadow_clip.max.x = shadow_clip.max.x.min(pill_rect.right() + fit.gap * 0.5);
+            }
+            if shadow_clip.is_positive() {
+                p.with_clip_rect(shadow_clip).add(drop.as_shape(pill_rect, cr));
+            }
             p.rect_filled(pill_rect, cr, SpPalette::FOCUS_BG);
             if high_contrast {
                 let stroke = (2.0 * s).max(1.5);
@@ -317,14 +349,8 @@ pub(super) fn paint_tab_bar(
                     );
                 }
             }
-        } else if selected {
-            p.rect_filled(pill_rect, cr, SpPalette::SURFACE_TRANSLUCENT_15);
-        } else if glow.is_finite() && glow > 0.01 {
-            p.rect_filled(
-                pill_rect,
-                cr,
-                SpPalette::SURFACE_TRANSLUCENT_15.gamma_multiply(glow.clamp(0.0, 1.0) * 0.5),
-            );
+        } else {
+            paint_unfocused_tab_surface(p, pill_rect, cr, selected, glow, 0.5);
         }
 
         let label_color = if focused {
@@ -370,14 +396,22 @@ pub(super) fn paint_tab_bar(
         let label = layout_tab_label(p, &m.upper, s, label_color, label_limit);
         let label_w = label.as_ref().map_or(0.0, |g| g.size().x.min(label_limit));
         let mut cx = pill_rect.center().x - (label_w + suffix) * 0.5;
-        if let Some(galley) = label {
-            let label_rect = Rect::from_min_max(pos2(cx, pill_rect.top()), pos2(cx + label_w, pill_rect.bottom()));
+        if let Some(galley) = label.filter(|_| label_w > 0.0) {
             let g_pos = Align2::LEFT_CENTER.anchor_size(pos2(cx, cy), galley.size()).min;
-            if m.label_w > label_limit {
-                tab_p.with_clip_rect(label_rect).galley(g_pos, galley, label_color);
+            // Even non-elided glyph ink can overhang its logical advance.
+            // Protect any following count/dot/addon without clipping the
+            // leading ink of a label that did not need ellipsis.
+            let label_p = if m.label_w > label_limit || suffix > 0.0 {
+                let lo = if m.label_w > label_limit { cx } else { pill_rect.left() };
+                let lane = Rect::from_min_max(
+                    pos2(lo, pill_rect.top()),
+                    pos2(cx + label_w, pill_rect.bottom()),
+                );
+                tab_p.with_clip_rect(lane)
             } else {
-                tab_p.galley(g_pos, galley, label_color);
-            }
+                tab_p.clone()
+            };
+            label_p.galley(g_pos, galley, label_color);
             cx += label_w;
         }
         if let Some((count_str, gap)) = m.count_text.as_ref().zip(count_gap) {
@@ -519,7 +553,9 @@ pub(super) fn paint_detail_tab_strip(
     addon: Option<SpTabAddon>,
     mut state: impl FnMut(usize, Rect, Rect) -> TabState,
 ) -> bool {
-    let DetailTabStyle { scale: s, high_contrast, .. } = style;
+    let s = primitives::sanitize_scale(style.scale);
+    let style = DetailTabStyle { scale: s, ..style };
+    let high_contrast = style.high_contrast;
     if !primitives::rect_is_finite(strip) || !strip.is_positive() {
         return false;
     }
@@ -587,15 +623,25 @@ pub(super) fn paint_detail_tab_strip(
 
     let mut registered = Vec::with_capacity(tabs.len());
     for (i, (tab, width)) in tabs.iter().zip(widths).enumerate() {
-        let hit_rect = Rect::from_min_size(pos2(x, strip.top()), vec2(width, strip.height()));
-        x += width + gap;
-        registered.push((i, tab, width, hit_rect, state(i, hit_rect, clipped)));
+        let right = (x + width).min(strip.right());
+        let hit_rect = Rect::from_min_max(
+            pos2(x.max(strip.left()), strip.top()),
+            pos2(right, strip.bottom()),
+        );
+        x = right + gap;
+        if hit_rect.is_positive() {
+            registered.push((i, tab, hit_rect, state(i, hit_rect, clipped)));
+        }
     }
-    let focused_idx = registered.iter().rposition(|(_, _, _, _, hit)| hit.focused);
-    for (index, (i, tab, width, hit_rect, mut hit)) in registered.into_iter().enumerate() {
+    let focused_idx = registered.iter().rposition(|(_, _, _, hit)| hit.focused);
+    for (index, (i, tab, hit_rect, mut hit)) in registered.into_iter().enumerate() {
         hit.focused = focused_idx == Some(index);
+        let width = hit_rect.width();
         let h = (face_units * s).min(hit_rect.height());
-        let face = Rect::from_center_size(hit_rect.center(), vec2(width, h));
+        let face = Rect::from_min_max(
+            pos2(hit_rect.left(), hit_rect.center().y - 0.5 * h),
+            pos2(hit_rect.right(), hit_rect.center().y + 0.5 * h),
+        );
         let radius = primitives::corner_radius(h * 0.5);
         let ink = if hit.focused { SpPalette::FOCUS_INK }
             else if active_idx == i { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
@@ -604,13 +650,11 @@ pub(super) fn paint_detail_tab_strip(
             if high_contrast {
                 p.rect_stroke(face, radius, Stroke::new((2.0 * s).max(1.0), SpPalette::BLUE_8), StrokeKind::Inside);
             }
-        } else if active_idx == i {
-            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15);
-        } else if hit.glow > 0.01 {
-            p.rect_filled(face, radius, SpPalette::SURFACE_TRANSLUCENT_15.gamma_multiply(hit.glow.clamp(0.0, 1.0)));
+        } else {
+            paint_unfocused_tab_surface(&p, face, radius, active_idx == i, hit.glow, 1.0);
         }
 
-        let pp = p.with_clip_rect(clipped.intersect(hit_rect));
+        let pp = p.with_clip_rect(face);
         let side = pad.min(0.16 * width);
         let full = (width - 2.0 * side).max(0.0);
         let badge = addon.as_ref().filter(|a| {
@@ -903,6 +947,185 @@ mod w37_tab_band_tests {
             assert!(strip.contains_rect(text[0]));
             assert!(text[0].height() < strip.height());
             assert!(text[0].width() < strip.width() / 4.0);
+        }
+    }
+
+    #[test]
+    fn m42i_focus_fade_and_outline_track_current_tabs_after_reflow_and_scroll() {
+        use egui::epaint::Shape;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        for (scale, dpr) in [(1.0, 1.0), (1.25, 1.0), (1.5, 1.5), (1.42, 1.42)] {
+            for (style, detail) in [
+                (SpTabStyle::Standard, false),
+                (SpTabStyle::Library, false),
+                (SpTabStyle::Standard, true),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(dpr);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut previous = None;
+                for scrolled in [false, true] {
+                    let labels = if scrolled {
+                        ["\u{00dc}bertragungsverlauf und Synchronisation", "Friends",
+                            "\u{041c}\u{043e}\u{0438} \u{0438}\u{0433}\u{0440}\u{044b}", "Derni\u{00e8}res activit\u{00e9}s"]
+                    } else {
+                        ["Games", "Installed titles", "Communaut\u{00e9}", "Friends"]
+                    };
+                    let tabs: [SpTabItem<'_>; 4] = std::array::from_fn(|i| SpTabItem {
+                        id: Id::new(("ribbon-reflow", i)),
+                        label: labels[i],
+                        count: (i == 0).then_some(12345),
+                        unread_dot: i == 0,
+                    });
+                    let band = Rect::from_min_size(
+                        pos2(30.0, if scrolled { 81.0 } else { 144.0 }),
+                        vec2(if scrolled { 325.0 } else { 684.0 }, 58.0 * scale),
+                    );
+                    let clip = if scrolled {
+                        Rect::from_min_max(band.min + vec2(12.0, 17.0), band.max - vec2(5.0, 0.0))
+                    } else {
+                        band
+                    };
+                    let active = if scrolled { 0 } else { 1 };
+                    let focus = if scrolled { 3 } else { 0 };
+                    let mut hits = Vec::new();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            let p = ui.painter().with_clip_rect(clip);
+                            let state = |i, hit, hit_clip| {
+                                hits.push((i, hit, hit_clip));
+                                TabState {
+                                    // A later pointer target can win after the old
+                                    // controller target has already registered.
+                                    focused: i == 0 || i == focus,
+                                    glow: if scrolled && i == 0 { 0.6 }
+                                        else if i == 2 { f32::INFINITY } else { 0.0 },
+                                }
+                            };
+                            if detail {
+                                paint_detail_tab_strip(&p, band, clip, &tabs, active,
+                                    GlyphFamily::SteamDeck, DetailTabStyle {
+                                        scale, high_contrast: true, native_rail: true,
+                                    }, None, state);
+                            } else {
+                                paint_tab_bar(&p, band, &tabs, active, GlyphFamily::SteamDeck,
+                                    scale, None, style, true,
+                                    [SteamGlyph::Lb, SteamGlyph::Rb], state);
+                            }
+                        },
+                    );
+                    textures.finish(&mut out);
+                    assert_eq!(hits.len(), 4);
+                    for (i, (idx, hit, hit_clip)) in hits.iter().enumerate() {
+                        assert_eq!(*idx, i);
+                        assert_eq!(*hit_clip, clip);
+                        assert!(band.contains_rect(*hit) && hit.is_positive());
+                    }
+                    for pair in hits.windows(2) {
+                        assert!(pair[0].1.right() <= pair[1].1.left());
+                    }
+
+                    let matching_plates = |color| {
+                        out.shapes.iter().filter_map(|shape| match &shape.shape {
+                            Shape::Rect(r) if r.fill == color => Some((r.rect, shape.clip_rect)),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    };
+                    let assert_plate = |color, i: usize| {
+                        let plates = matching_plates(color);
+                        assert_eq!(plates.len(), 1, "unexpected number of plates at {scale}@{dpr}");
+                        let (face, ink_clip) = plates[0];
+                        let hit = hits[i].1;
+                        assert!((face.left() - hit.left()).abs() < 0.001);
+                        assert!((face.right() - hit.right()).abs() < 0.001);
+                        assert!((face.center().y - hit.center().y).abs() < 0.001);
+                        assert_eq!(ink_clip, hits[i].2);
+                    };
+                    assert_plate(SpPalette::FOCUS_BG, focus);
+                    assert_plate(SpPalette::SURFACE_TRANSLUCENT_15, active);
+                    let outlines: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                        match &shape.shape {
+                            Shape::Rect(r) if r.stroke.color == SpPalette::BLUE_8
+                                && r.stroke.width > 0.0 => Some((r.rect, shape.clip_rect)),
+                            _ => None,
+                        }
+                    }).collect();
+                    assert_eq!(outlines.len(), 1);
+                    let focused_hit = hits[focus].1;
+                    assert!((outlines[0].0.center().x - focused_hit.center().x).abs() < 0.001);
+                    assert_eq!(outlines[0].1, clip);
+                    if scrolled && !detail {
+                        let shadows = matching_plates(SpPalette::SHADOW_SUBTLE);
+                        assert_eq!(shadows.len(), 1);
+                        assert!(clip.contains_rect(shadows[0].1));
+                        assert!(shadows[0].1.left() >= hits[focus - 1].1.right());
+                    }
+
+                    let pulse = SpPalette::SURFACE_TRANSLUCENT_15
+                        .gamma_multiply(0.6 * if detail { 1.0 } else { 0.5 });
+                    if scrolled {
+                        assert_ne!(previous, Some(hits[0].1));
+                        assert_plate(pulse, active);
+                    } else {
+                        assert!(matching_plates(pulse).is_empty());
+                    }
+                    previous = Some(hits[0].1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m42i_full_label_has_a_separate_clip_from_its_inline_count() {
+        use egui::epaint::Shape;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let tabs = ["Favoriten \u{00dc}bersicht", "New", "Games", "Downloads"].map(|label| {
+            SpTabItem {
+                id: Id::new(label),
+                label,
+                count: (label == "Favoriten \u{00dc}bersicht").then_some(12345),
+                unread_dot: false,
+            }
+        });
+        for (scale, dpr) in [(1.0, 1.0), (1.25, 1.25), (1.5, 1.5), (1.42, 1.42)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut hit = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let band = Rect::from_min_size(pos2(50.0, 100.0), vec2(900.0, 60.0 * scale));
+                    paint_tab_bar(
+                        ui.painter(), band, &tabs, 0, GlyphFamily::SteamDeck, scale,
+                        None, SpTabStyle::Library, false,
+                        [SteamGlyph::Lb, SteamGlyph::Rb], |i, rect, _| {
+                            if i == 0 {
+                                hit = rect;
+                            }
+                            TabState::default()
+                        },
+                    );
+                },
+            );
+            textures.finish(&mut output);
+            let label = tabs[0].label.to_uppercase();
+            let ink = |expected: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == expected && !text.galley.elided => {
+                        Some((text.pos.x, shape.clip_rect))
+                    }
+                    _ => None,
+                }).expect("the real unelided text and full count must both paint")
+            };
+            let (label_x, label_clip) = ink(&label);
+            let (count_x, count_clip) = ink("12345");
+            assert!(hit.contains_rect(label_clip) && hit.contains_rect(count_clip));
+            assert!(label_clip.left() <= label_x && label_x < label_clip.right());
+            assert!(label_clip.right() < count_x && count_x < count_clip.right());
         }
     }
 
