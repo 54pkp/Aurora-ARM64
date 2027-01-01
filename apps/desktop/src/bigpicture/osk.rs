@@ -805,7 +805,7 @@ pub(super) enum LauncherCaretField {
 }
 
 impl LauncherCaretField {
-    fn target(self) -> Id {
+    pub(super) fn target(self) -> Id {
         Id::unique(match self {
             Self::Search => "bp-osk-search",
             Self::Library => "bp-osk-lib",
@@ -836,6 +836,20 @@ pub(super) fn set_launcher_caret_scope(
 
 fn launcher_caret_key(ctx: &egui::Context) -> Id {
     Id::new(("launcher-osk-caret-scope", ctx.viewport_id()))
+}
+
+// Pass-local permission from the real launcher, never derived from a text label.
+pub(super) fn arm_candidate_reader(ctx: &egui::Context, scope: Option<LauncherCaretScope>) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+    let stamp = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("launcher-osk-candidate-reader"), (stamp, scope)));
+}
+
+fn candidate_reader_field(ctx: &egui::Context) -> Option<LauncherCaretScope> {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard() || ctx.current_pass_index() != 0 { return None; }
+    let stamp = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, Option<LauncherCaretScope>)>(Id::unique("launcher-osk-candidate-reader")))
+        .filter(|(pass, _)| *pass == stamp)?.1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1472,6 +1486,8 @@ pub struct OskState {
     emoji_tint_contact_pending: bool,
     native_extended_touch: Option<NativeExtendedTouch>,
     native_candidate_press: Option<NativeCandidatePress>,
+    reader_visit: u64,
+    reader_position: Option<(u64, LauncherCaretScope, Id, super::focus::reader::CandidatePosition)>,
     emoji_pointer_nav: Option<(Id, Rect)>,
     // A valid game Cancel capture remains exclusive through its release
     // frame, even if the finger drifts away from the cap without clicking.
@@ -1600,6 +1616,8 @@ impl Default for OskState {
             emoji_tint_contact_pending: false,
             native_extended_touch: None,
             native_candidate_press: None,
+            reader_visit: 0,
+            reader_position: None,
             emoji_pointer_nav: None,
             game_cancel_pointer_pending: false,
             ignore_pointer_release: false,
@@ -2599,10 +2617,30 @@ impl OskState {
         pending.ticket.take(ctx)
     }
 
+    fn candidate_reader_semantic(&self, owner: LauncherCaretScope, slot_id: Id) -> Option<Id> {
+        if self.active_target != Some(owner.field.target()) || self.local_draft || self.cancel_owner
+            || self.game_layer_back || self.preview_only || !self.pinyin_enabled || !self.composing()
+            || self.extended_popup.is_some() || self.emoji_tint_popup.is_some() || self.emoji_mode || self.symbols
+            || self.steam_extra_page != SteamExtraPage::Keyboard || self.focus.current != Some(slot_id) { return None; }
+        Some(Id::unique(("public-osk-position", owner.field.target(), self.reader_visit, self.opened_at?.to_bits(),
+            self.native_layout_revision, self.pinyin.revision(), self.pinyin.page(), slot_id)))
+    }
+
+    pub(super) fn reader_position(&self, ctx: &egui::Context, owner: LauncherCaretScope)
+        -> Option<super::focus::reader::CandidatePosition> {
+        let (pass, painted_owner, semantic, position) = self.reader_position?;
+        let id = self.focus.current?;
+        (candidate_reader_field(ctx) == Some(owner) && painted_owner == owner
+            && pass == ctx.cumulative_pass_nr() && self.candidate_reader_semantic(owner, id) == Some(semantic))
+            .then_some(position)
+    }
+
     /// Bind the OSK cursor cleanly whenever the edited text field changes.
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
+            self.reader_visit = self.reader_visit.wrapping_add(1);
+            self.reader_position = None;
             self.trigger_click.retire(self.touchpads);
             self.retire_steam_layer_for_editor_change();
             self.clear_emoji_recent();
@@ -2953,6 +2991,8 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.reader_visit = self.reader_visit.wrapping_add(1);
+        self.reader_position = None;
         self.trigger_click.retire(self.touchpads);
         self.retire_steam_layer_for_editor_change();
         self.owned_asset_view = None;
@@ -6154,6 +6194,7 @@ fn draw_overlay_pass(
 ) -> Vec<OverlayAction> {
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
+    state.reader_position = None;
     state.pending_emoji_edit = None;
     let globe_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
     if state.globe_switch.as_ref().is_some_and(|r|
@@ -8023,6 +8064,7 @@ fn draw_panel(
         state.focus.current = Some(target);
         state.focus.by_pointer = false;
     }
+    let mut reader_paint = None;
     if let Some((layout, preedit, limit, words, scale)) = steam_candidate_paint {
         let focused = state.focus.current.filter(|&id| state.focus.exists(id));
         let focus = focused.and_then(|id| {
@@ -8039,6 +8081,19 @@ fn draw_panel(
         } else {
             CandidateBarStatus::Editing { spelling: &preedit, limit }
         };
+        // Observe the actual highlighted word face, never its text. Full hit and
+        // paint clipping must agree; a direction or release cannot mint authority.
+        if let Some((owner, id)) = candidate_reader_field(ui.ctx()).zip(focused)
+            && let Some(CandidateBarFocus::Word(slot)) = focus
+            && let Some(semantic) = state.candidate_reader_semantic(owner, id)
+            && let Some(&face) = layout.candidate_rects.get(slot)
+            && panel_ui.is_visible() && panel_ui.is_enabled() && !panel_ui.is_sizing_pass()
+            && cap_scope.live(face) && caps.iter().any(|c| c.id == id && cap_scope.live(c.rect))
+            && let Some(position) = super::focus::reader::CandidatePosition::painted(
+                semantic.with(candidate_view), slot, words.len(), face, cap_scope.clip.intersect(panel_ui.clip_rect()))
+        {
+            reader_paint = Some((owner, id, semantic, position));
+        }
         if let Some((bounds, notice)) = paint_candidate_bar(
             panel_ui.painter(), &layout, status, &words, 0, focus,
             state.pinyin.page(), state.pinyin.page_count(), scale,
@@ -9607,6 +9662,8 @@ fn draw_panel(
     // Space, Done and number keys can also confirm a word on release.
     let holding_word = pointer_down_cap.is_some_and(|id| caps.iter().any(|cap| cap.id == id && cap.op.confirms_word()));
     let previous_revision = state.pinyin.revision();
+    let reader_quiet = operations.is_empty() && shortcut.is_none() && !native_extended_competing
+        && !pressed && !released && !stale_pointer && !retired_candidate_touch && !pointer_scrolled;
     for (id, op) in operations {
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
@@ -9645,6 +9702,13 @@ fn draw_panel(
     // controller types a letter. A click is reported only on release.
     if holding_word && state.pinyin.revision() != previous_revision {
         state.ignore_pointer_release = true;
+    }
+    if reader_quiet && actions.is_empty() && let Some((owner, id, semantic, pos)) = reader_paint
+        && (!down || state.native_candidate_press.is_some_and(|press|
+            press.cap == id && press.view == candidate_view && press.frame == candidate_frame))
+        && state.candidate_reader_semantic(owner, id) == Some(semantic)
+    {
+        state.reader_position = Some((ui.ctx().cumulative_pass_nr(), owner, semantic, pos));
     }
     actions
 }
@@ -9786,7 +9850,8 @@ impl CapScope {
 }
 
 fn candidate_semantic_view(state: &OskState, text_pct: u8) -> Id {
-    Id::new((state.active_target, state.pinyin_enabled, state.pinyin.revision(), text_pct))
+    Id::new((state.active_target, state.reader_visit, state.native_layout_revision,
+        state.pinyin_enabled, state.pinyin.revision(), state.pinyin.page(), text_pct))
 }
 
 // Fixed one temporary slot per existing rail ID, not an ever-growing
@@ -18931,6 +18996,95 @@ mod tests {
             let expected: Vec<_> = words.last().unwrap().chars().map(OverlayAction::Char).collect();
             assert_eq!(frame(&mut state, a).0, expected);
         }
+    }
+
+    #[test]
+    fn m44j_retained_search_candidate_announces_position_once_and_rejects_stale_owners() {
+        use super::super::focus::reader::{self, Effect, Layer, Scope};
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, nav_sounds: false, ..Default::default() };
+        let field = LauncherCaretScope { field: LauncherCaretField::Search, owner: 7, login_epoch: 9, visit: 11 };
+        let speech = Scope { owner: 7, login: 9, visit: 11, layer: Layer::Page };
+        state.sync_target(field.field.target(), "");
+        state.configure_launcher_pinyin(true, false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let key = |slot: usize| Id::unique(("bp-osk-pinyin", slot + 2));
+        let mut time = 1.0;
+        let mut frame = |state: &mut OskState, input: OskInput, field: Option<LauncherCaretScope>,
+                         clip: Option<Rect>, events: Vec<egui::Event>, discard: bool| {
+            time += 0.08;
+            let mut sink = Vec::new();
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                focused: true, events, ..Default::default() }, |ui| {
+                reader::begin(ui.ctx(), true);
+                arm_candidate_reader(ui.ctx(), field);
+                if let Some(clip) = clip { ui.set_clip_rect(clip); }
+                actions.extend(draw_overlay(state, ui, &Theme::default(), 1.42, screen, time, "Done", input));
+                if discard && ui.ctx().current_pass_index() == 0 { ui.ctx().request_discard("candidate fixture"); }
+                let selected = match field {
+                    Some(owner) => reader::select_candidate_position(ui.ctx(), speech, state.reader_position(ui.ctx(), owner)),
+                    None => reader::revoke_frame(ui.ctx()),
+                };
+                sink.extend([selected, reader::end(ui.ctx(), true)]);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            (actions, sink.into_iter().filter_map(|e| match e {
+                Effect::Speak(s) | Effect::RecoverClipped(s) => Some(s), _ => None,
+            }).collect::<Vec<_>>())
+        };
+        let neutral = OskInput::default();
+        let allowed = Some(field);
+        frame(&mut state, neutral, allowed, None, vec![], false);
+        frame(&mut state, neutral, allowed, None, vec![], false);
+        preedit(&mut state, "a");
+        state.focus.current = Some(key(0));
+        frame(&mut state, neutral, allowed, None, vec![], false);
+        let total = state.pinyin.candidates().len().min(5);
+        assert!(total >= 2);
+        // Actual controller navigation, not a fabricated readback or a typed word.
+        let moved = frame(&mut state, OskInput { dir: Some(Dir::Right), ..neutral }, allowed, None, vec![], false);
+        assert!(moved.0.is_empty() && moved.1.is_empty());
+        assert_eq!(state.focus.current, Some(key(1)));
+        let (_, first) = frame(&mut state, neutral, allowed, None, vec![], false);
+        let (_, second) = frame(&mut state, neutral, allowed, None, vec![], false);
+        let expected = match i18n::language() {
+            i18n::Lang::English => format!("Candidate 2 of {total}"),
+            i18n::Lang::French => format!("Candidat 2 sur {total}"),
+            i18n::Lang::Spanish => format!("Candidato 2 de {total}"),
+            i18n::Lang::Russian => format!("Вариант 2 из {total}"),
+            i18n::Lang::SimplifiedChinese => format!("第2个候选项，共{total}个"),
+        };
+        assert_eq!([first, second].concat(), vec![expected.clone()]);
+        assert!(frame(&mut state, neutral, allowed, None, vec![], false).1.is_empty());
+        assert!(frame(&mut state, neutral, allowed, None, vec![], true).1.is_empty());
+        let mixed = OskInput { dir: Some(Dir::Left), confirm: true, rt: true, ..neutral };
+        let (actions, spoken) = frame(&mut state, mixed, allowed, None, vec![], false);
+        assert!(actions.is_empty() && spoken.is_empty());
+        assert!(frame(&mut state, neutral, allowed, Some(Rect::from_min_size(Pos2::ZERO,vec2(10.0,10.0))), vec![], false).1.is_empty());
+        frame(&mut state, neutral, allowed, None, vec![], false);
+        frame(&mut state, neutral, allowed, None, vec![], false);
+        let point = w41_cap_rect(&state, key(1)).center();
+        // The real projected pointer and native finger move focus. Keep its ordinary
+        // click/release path intact: speaking must neither commit nor synthesize a key.
+        let start = w52_native_extended_edge(point, 71, egui::TouchPhase::Start);
+        let (actions, spoken) = frame(&mut state, neutral, allowed, None, start, false);
+        assert!(actions.is_empty() && spoken.is_empty());
+        let moved = || w52_native_extended_edge(point, 71, egui::TouchPhase::Move);
+        let held1 = frame(&mut state, neutral, allowed, None, moved(), false);
+        let held2 = frame(&mut state, neutral, allowed, None, moved(), false);
+        assert!(held1.0.is_empty() && held2.0.is_empty());
+        assert_eq!([held1.1, held2.1].concat(), vec![expected.clone()]);
+        assert!(frame(&mut state, neutral, allowed, None, moved(), false).1.is_empty());
+        preedit(&mut state, "ni");
+        let up = w52_native_extended_edge(point, 71, egui::TouchPhase::End);
+        let (actions, spoken) = frame(&mut state, neutral, allowed, None, up, false);
+        assert!(actions.is_empty() && spoken.is_empty(), "old contact cannot claim the new composition");
+        // Same screen and slot number do not grant authority to a replacement editor.
+        state.sync_target(Id::new("synthetic-private-replacement"), "");
+        assert!(frame(&mut state, neutral, allowed, None, vec![], false).1.is_empty());
+        state.reset_focus();
+        assert!(frame(&mut state, neutral, None, None, vec![], false).1.is_empty());
     }
 
     #[test]

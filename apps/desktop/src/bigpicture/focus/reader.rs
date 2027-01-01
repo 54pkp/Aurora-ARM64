@@ -73,6 +73,35 @@ impl Offers {
     }
 }
 
+// This boundary cannot accept a candidate string, query, label, or editable value.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct CandidatePosition {
+    semantic: Id,
+    ordinal: u8,
+    total: u8,
+    face: egui::Rect,
+    clip: egui::Rect,
+}
+
+impl CandidatePosition {
+    pub(crate) fn painted(semantic: Id, slot: usize, total: usize, face: egui::Rect, clip: egui::Rect) -> Option<Self> {
+        if slot >= total || !(1..=5).contains(&total) || !face.is_finite() || !clip.is_finite()
+            || !face.is_positive() || !clip.contains_rect(face) { return None; }
+        Some(Self { semantic, ordinal: (slot + 1) as u8, total: total as u8, face, clip })
+    }
+
+    fn label(self, locale: i18n::Lang) -> String {
+        let (n, total) = (self.ordinal, self.total);
+        match locale {
+            i18n::Lang::English => format!("Candidate {n} of {total}"),
+            i18n::Lang::French => format!("Candidat {n} sur {total}"),
+            i18n::Lang::Spanish => format!("Candidato {n} de {total}"),
+            i18n::Lang::Russian => format!("Вариант {n} из {total}"),
+            i18n::Lang::SimplifiedChinese => format!("第{n}个候选项，共{total}个"),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Pass {
     stamp: Stamp,
@@ -84,6 +113,7 @@ struct Pass {
     final_revoked: bool,
     detail_scope:Option<Scope>,
     detail_final:Option<DetailPresented>,
+    candidate: Option<(Scope, CandidatePosition)>,
 }
 
 #[derive(Clone)]
@@ -104,6 +134,7 @@ struct Arbiter {
     // even if egui discards its first pass and repaints an exposed row.
     revoked_frame: Option<u64>,
     detail_seen:Option<DetailSeen>,
+    candidate_seen: Option<(u64, Scope, CandidatePosition)>,
 }
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) enum Effect {
@@ -119,7 +150,7 @@ impl Arbiter {
         if self.revoked_frame == Some(stamp.frame) { return; }
         self.pass = Some(Pass {
             stamp, enabled, scope: None, offers: Offers::default(), final_label: None,
-            empty_selection: false, final_revoked: true, detail_scope:None,detail_final:None,
+            empty_selection: false, final_revoked: true, detail_scope:None,detail_final:None, candidate: None,
         });
     }
     fn layer(&mut self, stamp: Stamp, scope: Option<Scope>) {
@@ -132,6 +163,7 @@ impl Arbiter {
             // A later real Menu/QAM layer retires underlying detail ownership.
             pass.detail_scope=None;
             pass.detail_final=None;
+            pass.candidate = None;
         }
     }
     fn detail_layer(&mut self,stamp:Stamp,scope:Option<Scope>){
@@ -256,6 +288,22 @@ impl Arbiter {
         }
         Effect::None
     }
+    // Only end() can install the previous retained ROOT paint. Never speak from
+    // an offered frame alone, including the first frame after a clip or owner change.
+    fn select_candidate(&mut self, stamp: Stamp, scope: Scope, position: Option<CandidatePosition>,
+        locale: i18n::Lang) -> (Effect, bool) {
+        let Some(p) = position else { return (self.revoke_frame(stamp), false); };
+        self.layer(stamp, Some(scope));
+        let Some(pass) = self.pass.as_mut().filter(|pass| pass.stamp == stamp && pass.scope == Some(scope)
+            && pass.enabled && self.revoked_frame != Some(stamp.frame)) else { return (Effect::None, false); };
+        let settled = self.candidate_seen.is_some_and(|(frame, previous, old)|
+            frame.checked_add(1) == Some(stamp.frame) && previous == scope && old == p);
+        pass.candidate = Some((scope, p));
+        pass.final_revoked = false;
+        pass.final_label = settled.then(|| Utterance { scope, id: p.semantic, label: p.label(locale), failure_base: None });
+        (Effect::None, !settled)
+    }
+
     fn select_settings_choice(
         &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
         visible: Option<(Id, SettingsChoice)>, locale: i18n::Lang, provisional: bool,
@@ -295,6 +343,7 @@ impl Arbiter {
         let previous = self.completed.replace(stamp);
         let mut pass = self.pass.take().filter(|p| p.stamp == stamp && p.enabled);
         let pickup = self.pickup.take();
+        self.candidate_seen = pass.as_ref().and_then(|p| p.candidate).map(|(s, p)| (stamp.frame, s, p));
         if let Some(next)=pass.as_mut().and_then(|p|p.detail_final.take()) {
             return self.finish_detail(stamp,next);
         }
@@ -350,6 +399,7 @@ impl Arbiter {
         self.pass = None;
         self.pickup = None;
         self.detail_seen=None;
+        self.candidate_seen = None;
         if self.last.take().is_some() { Effect::Cancel } else { Effect::None }
     }
 }
@@ -483,6 +533,16 @@ impl SettingsChoice {
         }
     }
 }
+pub(crate) fn select_candidate_position(ctx: &Context, scope: Scope, p: Option<CandidatePosition>) -> Effect {
+    if !root(ctx) { return Effect::None; }
+    let stamp = Stamp::now(ctx);
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return revoke_frame(ctx); }
+    let (effect, repaint) = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key())
+        .select_candidate(stamp, scope, p, i18n::language()));
+    if repaint { ctx.request_repaint(); }
+    effect
+}
+
 pub(crate) fn select_settings_choice(
     ctx: &Context, scope: Scope, logical: Option<Id>,
     visible: Option<(Id, SettingsChoice)>,

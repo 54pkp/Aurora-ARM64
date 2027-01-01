@@ -13514,9 +13514,13 @@ impl BigPicture {
     }
 
     fn reader_sensitive_cover_except_settings_sheet(&self, ctx: &egui::Context) -> bool {
+        self.osk_open() || self.reader_non_osk_sensitive_cover(ctx)
+    }
+
+    fn reader_non_osk_sensitive_cover(&self, ctx: &egui::Context) -> bool {
         self.pin_modal_open() || self.is_lock_screen_active() || self.activate_product.is_open()
             || self.cloud_conflict.is_open() || self.launch_dialog || self.launch_modal_owns_input()
-            || self.osk_open() || self.shortcut_picker.is_some() || self.guide_chord_sheet
+            || self.shortcut_picker.is_some() || self.guide_chord_sheet
             || self.game_gear_menu.is_some() || self.library_filter_drawer.is_some()
             || self.chat_emoticon_picker
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
@@ -13534,13 +13538,36 @@ impl BigPicture {
             || screens::home_thread_private(ctx)
     }
 
+    fn candidate_reader_owner(&self, ctx: &egui::Context, app: &SteamApp)
+        -> Option<(osk::LauncherCaretScope, ReaderLanguageOwner)> {
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        { let _ = (ctx, app); None }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.current_pass_index() != 0 || ctx.will_discard()
+                || !handoff::focused(ctx) || !focus::reader::preference_read_known(ctx)
+                || app.demo || app.exiting || app.overlay.is_visible() || app.state.playing.is_some()
+                || app.state.launching.is_some() || self.reader_non_osk_sensitive_cover(ctx)
+                || settings::quick_chat_host::fenced(ctx)
+                || self.reader_other_private_owner(ctx, app) { return None; }
+            let page = self.page();
+            let field = self.ordinary_launcher_caret_scope(&app.state, &page, self.page_focus_epoch,
+                (app.state.steam_id, app.state.launch_epoch))?;
+            let owner = self.reader_language_owner(ctx, app)?;
+            // A page which also hosts a private editor is not permission for that editor.
+            (typing_target_id(self, &page) == Some(field.field.target()) && owner.scope.owner == field.owner)
+                .then_some((field, owner))
+        }
+    }
+
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             // The generic page/drawer scope still treats every settings sheet
             // as a cover. Only the typed Reader Language or Color Filter
             // picker may supply its own final offer, never the lower page.
             let covered = self.reader_private_owner(ctx, app)
-                && self.reader_language_sheet_scope(ctx, app).is_none();
+                && self.reader_language_sheet_scope(ctx, app).is_none()
+                && self.candidate_reader_owner(ctx, app).is_none();
             dispatch_accessibility_reader(observe_accessibility_reader_privacy(ctx, covered));
         }
     }
@@ -13847,6 +13874,7 @@ impl BigPicture {
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
             || steam_ui::detail::status_reader_editor_open(&ctx) || home_thread_private_at_start;
         let reader_language_at_start = self.reader_language_sheet_scope(&ctx, app);
+        let candidate_reader_at_start = self.candidate_reader_owner(&ctx, app);
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -16463,6 +16491,9 @@ impl BigPicture {
             let globe_owner = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
                 !local_keyboard && ui.is_enabled() && ui.is_visible());
             if globe_owner.is_some() { self.settings.sync_globe_context(&ctx, &ctx); }
+            let candidate_owner = candidate_reader_at_start.filter(|start| !local_keyboard
+                && ui.is_visible() && ui.is_enabled() && self.candidate_reader_owner(&ctx, f.app) == Some(*start));
+            osk::arm_candidate_reader(&ctx, candidate_owner.map(|(field, _)| field));
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
@@ -16839,7 +16870,12 @@ impl BigPicture {
             !modal_covers_drawers && !osk_active && !view_layout_transition && !private_beta_fenced
                 && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
                 && self.reader_language_sheet_scope(&ctx, f.app) == Some(*start));
-        let effect=if let Some((sheet, owner)) = reader_language {
+        let candidate_owner = candidate_reader_at_start.filter(|start| osk_active && !view_layout_transition
+            && !private_beta_fenced && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+            && self.candidate_reader_owner(&ctx, f.app) == Some(*start));
+        let effect=if let Some((field, owner)) = candidate_owner {
+            focus::reader::select_candidate_position(&ctx, owner.scope, self.osk.reader_position(&ctx, field))
+        }else if let Some((sheet, owner)) = reader_language {
             let (logical, visible) = self.public_reader_language_focus(&ctx, sheet);
             focus::reader::select_settings_choice(&ctx, owner.scope, logical, visible)
         }else if let Some((scope,proof))=detail{
