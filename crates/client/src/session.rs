@@ -398,8 +398,8 @@ impl PersonaLogoffBatch {
     }
 }
 
-/// An explicit game observation for the Library's Steam AppID domain. The
-/// legacy Persona path is unchanged (it can also name non-Steam games).
+/// Current Steam AppID evidence shared by Library presence and friend joins.
+/// A Persona can separately name a game without offering a Steam join.
 fn library_friend_game_delta(app: Option<AppId>, game: Option<u64>) -> crate::state::LibraryFriendGameDelta {
     use crate::state::LibraryFriendGameDelta as G;
     if let Some(game) = game {
@@ -1735,6 +1735,7 @@ impl crate::Client {
 mod inventory_scope;
 mod review_scope;
 mod friend_join;
+pub use friend_join::friend_join_args;
 pub(crate) mod friend_request;
 // No roster factory or publication path is added to production builds.
 #[cfg(any(test, all(debug_assertions, feature = "desktop-chat-roster-test")))]
@@ -17681,10 +17682,10 @@ impl Online {
                 let mut library_presence = Vec::new();
                 for f in msg.friends {
                     let id = f.friendid();
+                    let game = library_friend_game_delta(f.game_played_app_id, f.gameid);
                     if library_scope.is_some() && id != 0 && id != self.me && is_individual(id) {
                         let status = f.persona_state.map(|raw|
                             (raw <= 7).then(|| PersonaState::from_u32(raw)));
-                        let game = library_friend_game_delta(f.game_played_app_id, f.gameid);
                         if status.is_some() || game != crate::state::LibraryFriendGameDelta::Unchanged {
                             library_presence.push(crate::state::LibraryFriendPresenceDelta { peer: id, status, game });
                         }
@@ -17703,27 +17704,22 @@ impl Online {
                     if let Some(s) = f.persona_state {
                         entry.state = PersonaState::from_u32(s);
                     }
-                    // A friend can switch games using only the 64-bit field.
-                    // Never pair the previous app with the new lobby or vice versa.
-                    let old_app = entry.game_app_id;
+                    let game = match game {
+                        crate::state::LibraryFriendGameDelta::Unchanged => None,
+                        crate::state::LibraryFriendGameDelta::Known(game) => Some(game),
+                        crate::state::LibraryFriendGameDelta::Unknown => Some(None),
+                    };
+                    let app_changed = friend_join::apply_join_presence(entry, game, friend_join::JoinPresenceTargets {
+                        lobby: f.game_lobby_id,
+                        server: (f.game_server_ip.is_some() || f.game_server_port.is_some()).then(|| {
+                            match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
+                                (ip, port) if ip != 0 && port != 0 => Some(format!("{}:{port}", std::net::Ipv4Addr::from(ip))),
+                                _ => None,
+                            }
+                        }),
+                        connect: f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_owned()),
+                    });
                     let game64 = cfg!(all(target_os = "linux", target_arch = "aarch64")) && f.gameid.is_some();
-                    if game64 {
-                        entry.game_app_id = None;
-                    }
-                    if let Some(g) = f.game_played_app_id {
-                        entry.game_app_id = (g != 0).then_some(g);
-                    }
-                    // Some games only fill the 64-bit game id (app id in the low 24 bits).
-                    if entry.game_app_id.is_none() {
-                        if let Some(gid) = f.gameid.filter(|g| *g != 0) {
-                            let app = (gid & 0xFF_FFFF) as AppId;
-                            entry.game_app_id = (app != 0 && (gid >> 56) == 0).then_some(app);
-                        }
-                    }
-                    let app_changed = cfg!(all(target_os = "linux", target_arch = "aarch64")) && old_app != entry.game_app_id;
-                    if app_changed {
-                        entry.game_name = None;
-                    }
                     if f.persona_state.is_some() || f.game_played_app_id.is_some() || app_changed
                         || (game64 && (f.game_lobby_id.is_some() || f.game_server_ip.is_some() || !f.rich_presence.is_empty()))
                     {
@@ -17751,13 +17747,6 @@ impl Online {
                         } else {
                             entry.rich_status = status.filter(|s| !s.is_empty());
                         }
-                        // How to join them: server, lobby, or the game's own "connect" line.
-                        entry.connect = f.rich_presence.iter().find(|kv| kv.key() == "connect").map(|kv| kv.value().trim().to_string()).filter(|c| !c.is_empty());
-                        entry.server = match (f.game_server_ip.unwrap_or(0), f.game_server_port.unwrap_or(0)) {
-                            (ip, port) if ip != 0 && port != 0 => Some(format!("{}:{port}", std::net::Ipv4Addr::from(ip))),
-                            _ => None,
-                        };
-                        entry.lobby = f.game_lobby_id.filter(|l| *l != 0);
                         entry.broadcasting = f.broadcast_id.is_some_and(|b| b != 0);
                     }
                     if let Some(nick) = self.nicknames.get(&id) {
