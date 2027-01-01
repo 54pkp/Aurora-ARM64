@@ -286,4 +286,146 @@ mod tests {
         debouncer.reset();
         assert!(debouncer.try_accept(ChordTrigger::Guide, t0 + CHORD_DEBOUNCE + Duration::from_millis(1)));
     }
+
+    #[test]
+    fn w53_qam_replay_cross_source_cover_retires_pending_press_not_original_admission() {
+        use crate::bigpicture::system::recording::RecordingScope;
+        use crate::bigpicture::{ReplayQueueOwner, ReplayQueueTarget, recording_batch_entry_allowed};
+
+        let game = ReplayQueueTarget {
+            scope: RecordingScope {
+                account: 11,
+                app_id: 22,
+                session: 33,
+                output: "synthetic".into(),
+            },
+            launch_epoch: 44,
+            login_generation: 55,
+            game_instance: 66,
+        };
+        let t0 = Instant::now();
+
+        // An opener must win even if a valid native edge or a compositor
+        // key was queued first. Independently check that the cover fence,
+        // not the debounce clock, rejects delayed copies after the return.
+        for keyboard_first in [false, true] {
+            let mut queue = ReplayQueueOwner::default();
+            let mut hold = ReplayGuardHold::default();
+            let mut admitted = Vec::new();
+            queue.publish(Some(game.clone()));
+            let before = queue.guard_publication().unwrap();
+            hold.taking(Some(before));
+            let first = queue.stamp_guard_hold(hold.take(true).unwrap(), t0).unwrap();
+            assert!(recording_batch_entry_allowed(true, false, false));
+            assert!(queue.admit(&first, Some(&game), t0));
+            admitted.push(first.sequence);
+            assert_eq!(hold.take(true), None);
+
+            let same_frame = t0 + CHORD_DEBOUNCE;
+            hold.taking(Some(before));
+            let (pad, key) = if keyboard_first {
+                let key = queue.stamp_registered_key(before, false, same_frame).unwrap();
+                let pad = queue.stamp_guard_hold(hold.take(true).unwrap(), same_frame).unwrap();
+                (pad, key)
+            } else {
+                let pad = queue.stamp_guard_hold(hold.take(true).unwrap(), same_frame).unwrap();
+                let key = queue.stamp_registered_key(before, false, same_frame).unwrap();
+                (pad, key)
+            };
+            let batch = if keyboard_first { [&key, &pad] } else { [&pad, &key] };
+            // Neither debounce nor a prior consumption would reject the
+            // first stamp here. Only the batch cover prevents admission.
+            assert!(queue.debounce.can_accept(ChordTrigger::SaveClip, same_frame));
+            assert!(batch.iter().all(|stamp| stamp.sequence > first.sequence));
+            let covered_batch = recording_batch_entry_allowed(true, true, false);
+            for stamp in batch {
+                if covered_batch && queue.admit(stamp, Some(&game), same_frame) {
+                    admitted.push(stamp.sequence);
+                }
+            }
+            assert_eq!(admitted, [first.sequence]);
+            assert_eq!(hold.take(true), None);
+
+            queue.publish(None); // synchronous production QAM cover fence
+            assert!(queue.stamp_registered_key(before, false, same_frame).is_none());
+            queue.publish(Some(game.clone())); // same identity, new publication
+            let after = queue.guard_publication().unwrap();
+            assert_ne!(before, after);
+            let resumed = same_frame + CHORD_DEBOUNCE;
+            assert!(recording_batch_entry_allowed(true, false, false));
+            for old in [first, pad, key] {
+                assert!(!queue.admit(&old, Some(&game), resumed));
+            }
+            hold.taking(Some(after));
+            let fresh = queue.stamp_guard_hold(hold.take(true).unwrap(), resumed).unwrap();
+            let echo = queue.stamp_registered_key(after, false, resumed).unwrap();
+            assert!(queue.admit(&fresh, Some(&game), resumed));
+            admitted.push(fresh.sequence);
+            assert!(!queue.admit(&echo, Some(&game), resumed + CHORD_DEBOUNCE));
+            assert!(!queue.admit(&fresh, Some(&game), resumed + CHORD_DEBOUNCE));
+            assert_eq!(hold.take(true), None);
+            assert_eq!(admitted.len(), 2);
+        }
+    }
+
+    #[test]
+    fn w53_qam_late_replay_receipt_requires_new_visit_and_fresh_input() {
+        use super::super::{ReplayNavGesture, ReplayNavRowKey};
+        use crate::app::{NativeReplayView, ReplayFeedbackKey};
+
+        let original = ReplayFeedbackKey::new(11, 22, 33, 44, 101);
+        let live_view = NativeReplayView {
+            instance: 5,
+            input_epoch: 6,
+            owner: 11,
+            login: 7,
+            launch_epoch: 44,
+            app: 22,
+            session: 33,
+        };
+        let old = ReplayNavRowKey {
+            receipt: original,
+            native: Some(live_view),
+            drawer: 8,
+            visit: 9,
+            page: 10,
+            viewport: egui::ViewportId::ROOT,
+            rect: [1, 2, 3, 4],
+        };
+        let mut gesture = ReplayNavGesture::default();
+        assert!(!gesture.observe(Some(old), 40));
+        assert!(gesture.gate.presented(40, true, true));
+        assert!(gesture.observe(Some(old), 41));
+        gesture.pointer = Some(old);
+        gesture.focused = Some((old, 41));
+
+        assert!(!gesture.observe(None, 42)); // close while the old edge is held
+        let reopened = ReplayNavRowKey {
+            native: Some(NativeReplayView { input_epoch: 7, ..live_view }),
+            drawer: 11,
+            visit: 12,
+            ..old
+        };
+        // The exact same receipt arrives after close/reopen. It can still
+        // describe the original job, but may not inherit navigation intent.
+        assert!(!gesture.observe(Some(reopened), 43));
+        assert!(gesture.pointer.is_none() && gesture.focused.is_none());
+        assert!(!gesture.gate.presented(43, true, false)); // old release
+        assert!(!gesture.observe(Some(reopened), 44));
+        assert!(gesture.gate.presented(44, true, true));
+        assert!(!gesture.observe(Some(reopened), 44)); // same-frame extra pass
+        assert!(gesture.observe(Some(reopened), 45));
+        gesture.gate.spend(45);
+        assert!(!gesture.observe(Some(reopened), 45)); // consume once
+        assert!(!gesture.observe(Some(reopened), 46)); // held repeat not neutral
+        assert!(!gesture.gate.presented(46, true, false));
+
+        let different_job = ReplayNavRowKey {
+            receipt: ReplayFeedbackKey::new(11, 22, 33, 44, 102),
+            ..reopened
+        };
+        assert!(!gesture.observe(Some(different_job), 47));
+        assert!(!gesture.gate.presented(47, true, false));
+        assert_ne!(different_job.receipt, original);
+    }
 }
