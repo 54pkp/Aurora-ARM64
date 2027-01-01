@@ -374,6 +374,196 @@ fn detail_news_card(
     };
     (rect, ui.interact(rect, id, sense))
 }
+/// Separate desktop entrances. Game Mode, custom themed shelves and the
+/// single-game Detail reader use their own existing interaction paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum AggregateNewsEntry { WhatsNew, UpdateNews }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AggregateNewsScope {
+    entry: AggregateNewsEntry,
+    owner: u64,
+    login_epoch: u64,
+    country: String,
+    language: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct AggregateNewsPublication {
+    app: AppId,
+    gid: String,
+    slot: u64,
+    generation: u64,
+}
+
+/// Visit and one primary-contact lease contain only identity evidence, not
+/// the article body, title, art, or a cached ordinal.
+#[derive(Clone, Default)]
+struct AggregateNewsVisitState {
+    scope: Option<AggregateNewsScope>,
+    serial: u64,
+    frame: u64,
+    press: AggregateNewsPress,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AggregateNewsVisit {
+    key: egui::Id,
+    scope: AggregateNewsScope,
+    serial: u64,
+}
+
+#[derive(Clone, Default)]
+struct AggregateNewsPress {
+    armed: Option<(egui::Id, u64)>,
+    claimed_frame: Option<u64>,
+}
+
+#[derive(Default)]
+struct AggregateNewsEdges {
+    eligible: bool,
+    canceled: bool,
+    primary_pressed: bool,
+    press_on_card: bool,
+    primary_released: bool,
+    release_on_card: bool,
+    same_frame_pair: bool,
+    primary_down: bool,
+    pointer_clicked: bool,
+    non_pointer_clicked: bool,
+}
+
+impl AggregateNewsPress {
+    fn activate(&mut self, frame: u64, card: egui::Id, edges: AggregateNewsEdges) -> bool {
+        if self.armed.is_some_and(|(_, seen)| !matches!(frame.checked_sub(seen), Some(0 | 1))) {
+            self.armed = None;
+        }
+        if self.claimed_frame == Some(frame) { return false; }
+        if edges.canceled {
+            self.armed = None;
+            return false;
+        }
+        let owns_press = |armed: Option<(egui::Id, u64)>| armed.is_some_and(|(id, _)| id == card);
+        if !edges.eligible {
+            if owns_press(self.armed) { self.armed = None; }
+            return false;
+        }
+        // egui's clicked() also reports keyboard/accessibility activation;
+        // don't require a mouse contact for that legitimate exact widget.
+        if edges.non_pointer_clicked && !edges.pointer_clicked {
+            self.armed = None;
+            self.claimed_frame = Some(frame);
+            return true;
+        }
+        // Only a real new primary down on this registered card can arm it.
+        if edges.primary_pressed {
+            if owns_press(self.armed) { self.armed = None; }
+            if edges.press_on_card { self.armed = Some((card, frame)); }
+        }
+        if !owns_press(self.armed) { return false; }
+        self.armed = Some((card, frame));
+        if edges.primary_released {
+            self.armed = None;
+            if edges.pointer_clicked && edges.release_on_card
+                && (!edges.primary_pressed || edges.same_frame_pair)
+            {
+                self.claimed_frame = Some(frame);
+                return true;
+            }
+        } else if !edges.primary_down {
+            self.armed = None;
+        }
+        false
+    }
+}
+
+fn aggregate_news_visit_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("aurora.library.desktop-aggregate-news-visit", ctx.viewport_id()))
+}
+
+fn observe_aggregate_news_visit(ctx: &egui::Context, scope: Option<AggregateNewsScope>) -> Option<AggregateNewsVisit> {
+    let key = aggregate_news_visit_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<AggregateNewsVisitState>(key);
+        if state.scope != scope || !matches!(frame.checked_sub(state.frame), Some(0 | 1)) {
+            state.serial = state.serial.wrapping_add(1);
+            state.press = AggregateNewsPress::default();
+        }
+        state.scope = scope.clone();
+        state.frame = frame;
+        scope.map(|scope| AggregateNewsVisit { key, scope, serial: state.serial })
+    })
+}
+
+fn aggregate_news_card(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    visit: Option<&AggregateNewsVisit>,
+    publication: Option<&AggregateNewsPublication>,
+) -> (Rect, egui::Response) {
+    let (slot, rect) = ui.allocate_space(size);
+    let (id, sense) = match (visit, publication) {
+        (Some(visit), Some(publication)) => (
+            ui.make_persistent_id(("library-aggregate-news-card", &visit.scope, visit.serial, publication)),
+            Sense::click(),
+        ),
+        _ => (slot, Sense::hover()),
+    };
+    (rect, ui.interact(rect, id, sense))
+}
+
+fn aggregate_news_card_activated(
+    ui: &Ui,
+    response: &egui::Response,
+    visit: &AggregateNewsVisit,
+    current: bool,
+) -> bool {
+    // Read every context-dependent fact before locking the context data.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pointer_clicked = response.clicked_by(egui::PointerButton::Primary);
+    let non_pointer_clicked = response.clicked() && !pointer_clicked;
+    let rect = response.interact_rect.intersect(ui.clip_rect());
+    let eligible = current && response.enabled() && ui.is_visible()
+        && rect.is_positive() && !ui.is_sizing_pass() && !ui.ctx().will_discard();
+    let native_down = response.is_pointer_button_down_on();
+    let edges = ui.input(|i| {
+        let mut e = AggregateNewsEdges {
+            eligible: eligible && i.focused,
+            canceled: !i.focused,
+            primary_down: i.pointer.button_down(egui::PointerButton::Primary),
+            pointer_clicked, non_pointer_clicked, ..Default::default()
+        };
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    if e.primary_pressed || e.primary_released { e.canceled = true; }
+                    e.primary_pressed = true;
+                    e.press_on_card = rect.contains(*pos) && (native_down || pointer_clicked);
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    if e.primary_released { e.canceled = true; }
+                    e.primary_released = true;
+                    e.release_on_card = rect.contains(*pos);
+                    e.same_frame_pair = e.primary_pressed;
+                }
+                // Touch-up may legitimately be followed by PointerGone.
+                egui::Event::PointerGone if !e.primary_released => e.canceled = true,
+                egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => e.canceled = true,
+                _ => {}
+            }
+        }
+        e
+    });
+    ui.ctx().data_mut(|data| {
+        let state = data.get_temp_mut_or_default::<AggregateNewsVisitState>(visit.key);
+        if state.serial != visit.serial || state.scope.as_ref() != Some(&visit.scope) || state.frame != frame {
+            return false;
+        }
+        state.press.activate(frame, response.id, edges)
+    })
+}
+
 /// People playing a game right now, once Steam has answered.
 pub type PlayersSlot = Arc<Mutex<Option<u32>>>;
 
@@ -524,6 +714,7 @@ impl Library {
             self.reader = None;
         }
         self.news_language = language;
+        if let Some(ctx) = &self.egui { self.retire_desktop_aggregate_news(ctx); }
         // Old workers retain only their detached slot, including after A -> B -> A.
         // The frame witness and pending queue must retire even if the last
         // event slot has already been evicted. Otherwise a same-frame
@@ -538,6 +729,79 @@ impl Library {
             });
             ctx.request_repaint();
         }
+    }
+
+    pub(super) fn retire_desktop_aggregate_news(&self, ctx: &egui::Context) {
+        observe_aggregate_news_visit(ctx, None);
+    }
+
+    fn aggregate_news_scope(&self, state: &client::State, entry: AggregateNewsEntry) -> Option<AggregateNewsScope> {
+        (self.reader.is_none() && self.live_news_scope(state)).then(|| AggregateNewsScope {
+            entry, owner: state.steam_id, login_epoch: state.launch_epoch,
+            country: state.country.clone(), language: self.news_language,
+        })
+    }
+
+    pub(super) fn begin_desktop_aggregate_news(
+        &self, ui: &Ui, state: &client::State, entry: AggregateNewsEntry,
+    ) -> Option<AggregateNewsVisit> {
+        if ui.is_sizing_pass() || ui.ctx().will_discard() { return None; }
+        let scope = if ui.is_visible() && ui.input(|i| i.focused) {
+            self.aggregate_news_scope(state, entry)
+        } else { None };
+        observe_aggregate_news_visit(ui.ctx(), scope)
+    }
+
+    /// Bind a projected card to the exact currently verified frame read.
+    /// Use its existing raw index only to establish the unique GID in that
+    /// publication, never as the input identity or a fallback destination.
+    pub(super) fn aggregate_news_publication(
+        &self, ctx: &egui::Context, state: &client::State, visit: &AggregateNewsVisit,
+        app: AppId, index: usize, gid: &str,
+    ) -> Option<AggregateNewsPublication> {
+        if app == 0 || gid.is_empty() || gid.len() > 128 || gid.trim() != gid
+            || gid.chars().any(char::is_control)
+            || self.aggregate_news_scope(state, visit.scope.entry).as_ref() != Some(&visit.scope)
+        { return None; }
+        let frame = ctx.cumulative_frame_nr();
+        let observed = ctx.data(|data| {
+            let reads = data.get_temp::<NewsFrameReads>(news_reads_id())?;
+            let scope = data.get_temp::<(u64, String)>(news_scope_id());
+            if reads.frame != frame || reads.language != self.news_language
+                || reads.scope != scope || reads.conflicted.contains(&app)
+            { return None; }
+            reads.rows.iter().find(|(id, _)| *id == app).map(|(_, row)| row.clone())
+        })?;
+        let snapshot = observed.current_snapshot()?;
+        if unique_reader_index(&snapshot.events, gid) != Some(index) { return None; }
+        let live = self.peek_news(app)?;
+        if live.serial != observed.serial || live.current_snapshot()?.generation != snapshot.generation
+            || !same_news_snapshot(&observed, &live)
+        { return None; }
+        Some(AggregateNewsPublication { app, gid: gid.to_owned(), slot: observed.serial, generation: snapshot.generation })
+    }
+
+    pub(super) fn desktop_aggregate_news_card(
+        &self, ui: &mut Ui, size: egui::Vec2, visit: Option<&AggregateNewsVisit>,
+        publication: Option<&AggregateNewsPublication>,
+    ) -> (Rect, egui::Response) {
+        aggregate_news_card(ui, size, visit, publication)
+    }
+
+    pub(super) fn open_desktop_aggregate_news(
+        &mut self, ui: &Ui, state: &client::State, response: &egui::Response,
+        visit: Option<&AggregateNewsVisit>, publication: Option<&AggregateNewsPublication>, index: usize,
+    ) -> bool {
+        let (Some(visit), Some(publication)) = (visit, publication) else { return false; };
+        // Revalidate input against the current provider after drawing as well.
+        // In particular, a same-GID republish is not the old press witness.
+        let current = self.aggregate_news_publication(ui.ctx(), state, visit,
+            publication.app, index, &publication.gid).as_ref() == Some(publication);
+        if !aggregate_news_card_activated(ui, response, visit, current) { return false; }
+        self.reader = Some(Reader { app: publication.app, index });
+        ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (publication.app, index, publication.gid.clone())));
+        self.retire_desktop_aggregate_news(ui.ctx());
+        true
     }
 
     /// A game's news, shared by existing callers. Only a successful API
@@ -661,6 +925,7 @@ impl Library {
 
     fn retire_active_news_scope(&mut self) {
         let ctx = self.egui.clone();
+        if let Some(ctx) = &ctx { self.retire_desktop_aggregate_news(ctx); }
         let had_scope = ctx.as_ref().is_some_and(|ctx| ctx.data_mut(|d| {
             let had = d.remove_temp::<(u64, String)>(news_scope_id()).is_some();
             d.remove::<(AppId, usize, String)>(reader_anchor_id());
@@ -1013,6 +1278,7 @@ impl Library {
             (changed, d.remove_temp::<NewsRequests>(news_requests_id()).unwrap_or_default())
         });
         if changed {
+            self.retire_desktop_aggregate_news(&ctx);
             self.reader = None;
             ctx.data_mut(|d| {
                 d.remove::<(AppId, usize, String)>(reader_anchor_id());
@@ -1561,6 +1827,198 @@ fn w37_detail_news_card_release_is_bound_to_game_article_generation_and_visit() 
     assert!(!stale, "a same-title article cannot inherit the release");
     assert!(!draw(72, &revised.gid, 8, press()).2);
     assert!(draw(72, &revised.gid, 8, vec![button(false)]).2, "a new exact press still works");
+}
+
+#[test]
+fn w53_desktop_aggregate_news_reorder_retires_old_press() {
+    // Real provider projection + the same card, input and open helpers as both
+    // desktop entrances. All publications and owner metadata are synthetic.
+    fn draw(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        lib: &mut Library, state: &client::State, entry: AggregateNewsEntry, events: Vec<egui::Event>,
+    ) -> Vec<(AppId, String, Rect, egui::Id, bool)> {
+        let mut result = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 800.0))),
+            focused: true, events, ..Default::default()
+        }, |ui| {
+            result.clear();
+            let (posts, _) = lib.whats_new_posts_with_limit(&[71, 72], 4, 0);
+            let visit = lib.begin_desktop_aggregate_news(ui, state, entry);
+            for (app, index, post) in posts {
+                let publication = visit.as_ref().and_then(|v|
+                    lib.aggregate_news_publication(ui.ctx(), state, v, app, index, &post.gid));
+                let (rect, response) = lib.desktop_aggregate_news_card(ui, vec2(300.0, 144.0),
+                    visit.as_ref(), publication.as_ref());
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, &post.title,
+                    egui::FontId::default(), Color32::WHITE);
+                let opened = lib.open_desktop_aggregate_news(ui, state, &response,
+                    visit.as_ref(), publication.as_ref(), index);
+                result.push((app, post.gid, rect, response.id, opened));
+            }
+        });
+        textures.finish(&mut out);
+        result
+    }
+    for entry in [AggregateNewsEntry::WhatsNew, AggregateNewsEntry::UpdateNews] {
+        for zoom in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(zoom);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: 76561198000000001, account: "fixture".into() });
+            state.apply(&client::Event::LaunchEpoch { owner: 76561198000000001, epoch: 9 });
+            state.apply(&client::Event::Link(client::Link::Online));
+            state.country = "US".into();
+            let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+            lib.bind_news_language(i18n::language().steam_name());
+            ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, "US".to_owned())));
+            let now = news_unix_now();
+            let first = Arc::new(Mutex::new(EventState::ready(vec![sample_news_event("B", "Same synthetic", now - 20)])));
+            let arriving = Arc::new(Mutex::new(EventState::ready(vec![])));
+            lib.events.insert(71, first);
+            lib.events.insert(72, arriving.clone());
+            let initial = draw(&ctx, &mut textures, &mut lib, &state, entry, vec![]);
+            assert_eq!((initial[0].0, initial[0].1.as_str()), (71, "B"));
+            let point = initial[0].2.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let press = || vec![egui::Event::PointerMoved(point), button(true)];
+            let any_open = |rows: &[(AppId, String, Rect, egui::Id, bool)]| rows.iter().any(|r| r.4);
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, press())));
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, vec![])));
+            *arriving.lock().unwrap() = EventState::ready(vec![sample_news_event("A", "Same synthetic", now - 1)]);
+            let reordered = draw(&ctx, &mut textures, &mut lib, &state, entry, vec![button(false)]);
+            assert_eq!((reordered[0].0, reordered[0].1.as_str()), (72, "A"));
+            assert_eq!(reordered[0].2, initial[0].2);
+            assert_ne!(reordered[0].3, initial[0].3);
+            assert!(!any_open(&reordered));
+            assert!(lib.reader.is_none());
+
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, press())));
+            let opened = draw(&ctx, &mut textures, &mut lib, &state, entry, vec![button(false)]);
+            assert_eq!(opened.iter().filter(|r| r.4).count(), 1);
+            assert_eq!(opened[0].1, "A");
+            assert_eq!(ctx.data(|d| d.get_temp::<(AppId, usize, String)>(reader_anchor_id())),
+                Some((72, 0, "A".into())));
+            lib.reader = None;
+            lib.retire_desktop_aggregate_news(&ctx);
+            draw(&ctx, &mut textures, &mut lib, &state, entry, vec![]);
+
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, press())));
+            *arriving.lock().unwrap() = EventState::ready(vec![sample_news_event("A", "Republished synthetic", now - 1)]);
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, vec![button(false)])));
+            assert!(lib.reader.is_none());
+            // Same-publication Back/revisit is also distinct from the press.
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, press())));
+            lib.retire_desktop_aggregate_news(&ctx);
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, vec![button(false)])));
+            assert!(lib.reader.is_none());
+
+            // Locale A -> B -> A must retire the old source even within the
+            // same frame; old workers retain detached slots only.
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, press())));
+            let language = i18n::language().steam_name();
+            lib.bind_news_language(if language == "english" { "french" } else { "english" });
+            lib.bind_news_language(language);
+            lib.events.insert(71, Arc::new(Mutex::new(EventState::ready(vec![]))));
+            lib.events.insert(72, Arc::new(Mutex::new(EventState::ready(vec![sample_news_event("A", "Same synthetic", now - 1)]))));
+            assert!(!any_open(&draw(&ctx, &mut textures, &mut lib, &state, entry, vec![button(false)])));
+            assert!(lib.reader.is_none());
+        }
+    }
+}
+
+#[test]
+fn w53_desktop_aggregate_news_press_matrix() {
+    // Explicit locale inputs avoid mutating the application's global locale
+    // during parallel tests. Real egui widget IDs and pointer/keyboard events,
+    // with one persistent real texture consumer per context.
+    fn draw(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        scope: Option<&AggregateNewsScope>, rows: &[Option<AggregateNewsPublication>],
+        events: Vec<egui::Event>, focus: bool,
+    ) -> Vec<(Rect, egui::Id, bool, bool)> {
+        let mut result = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            focused: true, events, ..Default::default()
+        }, |ui| {
+            result.clear();
+            let visit = observe_aggregate_news_visit(ui.ctx(), scope.cloned());
+            for (index, publication) in rows.iter().enumerate() {
+                let (rect, response) = aggregate_news_card(ui, vec2(300.0, 100.0), visit.as_ref(), publication.as_ref());
+                let label = if scope.is_some_and(|s| s.language == "schinese") { "\u{5408}\u{6210}\u{65b0}\u{95fb}" } else { "Synthetic news" };
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, egui::FontId::default(), Color32::WHITE);
+                if focus && index == 0 { response.request_focus(); }
+                let opened = visit.as_ref().is_some_and(|visit| publication.is_some()
+                    && aggregate_news_card_activated(ui, &response, visit, true));
+                result.push((rect, response.id, opened, response.has_focus()));
+            }
+        });
+        textures.finish(&mut out);
+        result
+    }
+    for language in ["english", "schinese"] {
+        for zoom in [1.0, 1.5] {
+            for entry in [AggregateNewsEntry::WhatsNew, AggregateNewsEntry::UpdateNews] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(zoom);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let scope = AggregateNewsScope { entry, owner: 7, login_epoch: 9, country: "US".into(), language };
+                let b = AggregateNewsPublication { app: 71, gid: "same-gid".into(), slot: 1, generation: 1 };
+                let a = AggregateNewsPublication { app: 72, gid: "same-gid".into(), slot: 2, generation: 2 };
+                let b_rows = [Some(b.clone())];
+                let a_rows = [Some(a.clone()), Some(b.clone())];
+                let frame = draw(&ctx, &mut textures, Some(&scope), &b_rows, vec![], false);
+                let point = frame[0].0.center();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                let press = || vec![egui::Event::PointerMoved(point), button(true)];
+                let any = |rows: &[(Rect, egui::Id, bool, bool)]| rows.iter().any(|r| r.2);
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &b_rows, press(), false)));
+                let reordered = draw(&ctx, &mut textures, Some(&scope), &a_rows, vec![button(false)], false);
+                assert_eq!(frame[0].0, reordered[0].0);
+                assert_ne!(frame[0].1, reordered[0].1);
+                assert!(!any(&reordered)); // same GID, different source and slot
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &a_rows, press(), false)));
+                for _ in 0..2 {
+                    assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &a_rows, vec![], false)));
+                }
+                let clicked = draw(&ctx, &mut textures, Some(&scope), &a_rows, vec![button(false)], false);
+                assert!(clicked[0].2 && !clicked[1].2);
+                // Same-frame down/up is still a legitimate exact click.
+                draw(&ctx, &mut textures, Some(&scope), &a_rows, vec![], false);
+                let same = draw(&ctx, &mut textures, Some(&scope), &a_rows,
+                    vec![egui::Event::PointerMoved(point), button(true), button(false)], false);
+                assert!(same[0].2 && !same[1].2);
+                // Republish, locale switch, and explicit Back all create a new identity.
+                let republished = [Some(AggregateNewsPublication { generation: 3, ..a.clone() })];
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &a_rows, press(), false)));
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &republished, vec![button(false)], false)));
+                draw(&ctx, &mut textures, Some(&scope), &republished, vec![], false);
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &republished, press(), false)));
+                let switched = AggregateNewsScope { language: if language == "english" { "schinese" } else { "english" }, ..scope.clone() };
+                assert!(!any(&draw(&ctx, &mut textures, Some(&switched), &republished, vec![button(false)], false)));
+                draw(&ctx, &mut textures, Some(&scope), &republished, vec![], false);
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &republished, press(), false)));
+                observe_aggregate_news_visit(&ctx, None);
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &republished, vec![button(false)], false)));
+                // Missing/ambiguous publication: visible hover-only card, never position-opening.
+                let missing = [None];
+                draw(&ctx, &mut textures, Some(&scope), &missing, vec![], false);
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &missing, press(), false)));
+                assert!(!any(&draw(&ctx, &mut textures, Some(&scope), &missing, vec![button(false)], false)));
+                // Legitimate focused Enter uses egui's non-pointer click, not a synthetic pointer lease.
+                draw(&ctx, &mut textures, Some(&scope), &republished, vec![], true);
+                let key = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                let clicked = draw(&ctx, &mut textures, Some(&scope), &republished, vec![key], false);
+                assert!(clicked[0].2 && clicked[0].3);
+            }
+        }
+    }
 }
 
 #[test]

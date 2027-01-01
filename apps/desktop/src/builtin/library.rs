@@ -6893,6 +6893,7 @@ impl Library {
     /// "What's new": the latest update posts from games you play, newest first.
     fn whats_new(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, recent: &[(AppId, &str, u64)]) {
         if !self.whats_new_enabled() {
+            self.retire_desktop_aggregate_news(ui.ctx());
             return;
         }
         let ids: Vec<_> = recent.iter().map(|g| g.0).collect();
@@ -6903,16 +6904,19 @@ impl Library {
         );
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if posts.is_empty() && !loading {
+            self.retire_desktop_aggregate_news(ui.ctx());
             return;
         }
         if w::section(ui, t, t!("What's new"), Some(t!("Hide"))) {
             self.set_whats_new_enabled(false);
+            self.retire_desktop_aggregate_news(ui.ctx());
             ctx.toast(t!("What's new hidden. You can turn it back on in Settings → Library."));
             ui.ctx().request_repaint();
             return;
         }
         // Steam's event images are 16:9 (800x450): a 16:9 slot shows them whole.
         let card = vec2(300.0, 300.0 * 9.0 / 16.0 + 80.0);
+        let visit = self.begin_desktop_aggregate_news(ui, ctx.state, news::AggregateNewsEntry::WhatsNew);
         egui::ScrollArea::horizontal().id_salt("whats-new").show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -6923,7 +6927,9 @@ impl Library {
                     }
                 }
                 for (id, index, e) in posts.iter().take(12) {
-                    let (r, resp) = ui.allocate_exact_size(card, Sense::click());
+                    let publication = visit.as_ref().and_then(|visit|
+                        self.aggregate_news_publication(ui.ctx(), ctx.state, visit, *id, *index, &e.gid));
+                    let (r, resp) = self.desktop_aggregate_news_card(ui, card, visit.as_ref(), publication.as_ref());
                     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                     let age = now.saturating_sub(e.time) / 86_400;
                     let when = match age {
@@ -6952,9 +6958,8 @@ impl Library {
                     let ok = ctx.state.apps.as_ref().and_then(|a| a.get(id)).and_then(|o| o.icon.as_deref()).is_some_and(|h| w::paint_cover(ui, icon, &art::icon(*id, h), CornerRadius::same(3)));
                     let x = if ok { icon.right() + 6.0 } else { r.left() };
                     ui.painter().text(pos2(x, icon.center().y), Align2::LEFT_CENTER, game, w::font(12.0), t.text_dim);
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.reader = Some(Reader { app: *id, index: *index });
-                    }
+                    let resp = if publication.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                    self.open_desktop_aggregate_news(ui, ctx.state, &resp, visit.as_ref(), publication.as_ref(), *index);
                 }
             });
         });
@@ -11420,6 +11425,7 @@ impl Library {
         egui::ScrollArea::vertical().id_salt("lib-news-feed").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(22.0);
             w::centered(ui, 980.0, 28.0, |ui| {
+                let mut leaving = false;
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(w::caption_text(t, t!("LIBRARY")));
@@ -11427,12 +11433,16 @@ impl Library {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::button(ui, t, Some(icons::BACK), t!("Back to Library"), w::Kind::Secondary, w::Size::Md).clicked() {
+                            leaving = true;
+                            self.retire_desktop_aggregate_news(ui.ctx());
                             self.return_home();
                         }
                     });
                 });
+                if leaving { return; }
                 ui.add_space(16.0);
                 if posts.is_empty() && loading {
+                    self.retire_desktop_aggregate_news(ui.ctx());
                     for _ in 0..4 {
                         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 130.0), Sense::hover());
                         w::skeleton(ui, t, r, t.corner());
@@ -11441,9 +11451,11 @@ impl Library {
                     return;
                 }
                 if posts.is_empty() {
+                    self.retire_desktop_aggregate_news(ui.ctx());
                     w::empty(ui, t, icons::NOTE, t!("No recent updates"), t!("Updates and announcements from your games will appear here."));
                     return;
                 }
+                let visit = self.begin_desktop_aggregate_news(ui, ctx.state, news::AggregateNewsEntry::UpdateNews);
                 for (app_id, idx, ev) in posts {
                     let game_name = ctx
                         .state
@@ -11451,7 +11463,10 @@ impl Library {
                         .map(String::from)
                         .or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone()))
                         .unwrap_or_else(|| app_id.to_string());
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 144.0), Sense::click());
+                    let publication = visit.as_ref().and_then(|visit|
+                        self.aggregate_news_publication(ui.ctx(), ctx.state, visit, app_id, idx, &ev.gid));
+                    let size = vec2(ui.available_width(), 144.0);
+                    let (rect, resp) = self.desktop_aggregate_news_card(ui, size, visit.as_ref(), publication.as_ref());
                     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                     ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
                     ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -11477,9 +11492,8 @@ impl Library {
                     c.add_space(4.0);
                     let summary: String = ev.summary.chars().take(220).collect();
                     c.add(egui::Label::new(w::text(summary, 13.0, t.text_dim)).wrap());
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.reader = Some(Reader { app: app_id, index: idx });
-                    }
+                    let resp = if publication.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                    self.open_desktop_aggregate_news(ui, ctx.state, &resp, visit.as_ref(), publication.as_ref(), idx);
                     ui.add_space(12.0);
                 }
             });
