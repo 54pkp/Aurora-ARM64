@@ -16485,16 +16485,19 @@ async fn online(
                             st.odin_shader_jobs.remove(&id);
                             let live = preparations.files_done(id, turn);
                             if !current || !live { continue; }
+                            let copy_ok = worker._files.matches(&worker.dir)
+                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
                             let stage = match outcome {
                                 Ok(CompileEnd::Compiled) => Stage::ShaderCompiled,
                                 Ok(CompileEnd::NotStarted) => Stage::ShaderNotStarted,
                                 Ok(CompileEnd::Cancelled) => Stage::ShaderSkipped,
-                                Ok(CompileEnd::OptionalUnavailable | CompileEnd::Degraded) | Err(_) => Stage::ShaderDegraded,
+                                Ok(CompileEnd::StorageFull) if copy_ok => Stage::ShaderStorageFull,
+                                Ok(CompileEnd::InputsChanged) if copy_ok => Stage::ShaderInputsChanged,
+                                Ok(CompileEnd::OptionalUnavailable | CompileEnd::Degraded
+                                    | CompileEnd::StorageFull | CompileEnd::InputsChanged) | Err(_) => Stage::ShaderDegraded,
                                 Ok(CompileEnd::ReapFailed(_)) => unreachable!("handled without release"),
                             };
                             preparation_receipt(sink, &worker.ticket, &worker.dir, sequence, stage, false);
-                            let copy_ok = worker._files.matches(&worker.dir)
-                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
                             if !copy_ok {
                                 preparations.finish(id);
                                 st.launch_failed(id, crate::LaunchPhase::Spawn,

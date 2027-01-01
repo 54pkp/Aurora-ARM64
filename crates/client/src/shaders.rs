@@ -651,7 +651,7 @@ fn selected_shader_stage(
     match receipt.stage {
         stage @ (ShaderCompiling { .. } | ShaderSkipRequested | ShaderReaping
             | ShaderReapFailed | ShaderReaped | ShaderCompiled | ShaderSkipped
-            | ShaderDegraded | ShaderNotStarted) => Some(stage),
+            | ShaderDegraded | ShaderStorageFull | ShaderInputsChanged | ShaderNotStarted) => Some(stage),
         _ => None,
     }
 }
@@ -806,6 +806,8 @@ pub enum CompileEnd {
     /// A skip was requested and the exact spawned worker was reaped.
     Cancelled,
     OptionalUnavailable,
+    StorageFull,
+    InputsChanged,
     Degraded,
     /// Not a launch release. Keep the owning session ticket on hold.
     ReapFailed(String),
@@ -928,19 +930,56 @@ fn monitor(
     }
 }
 
+// Only these scoped checks can supply a reason to the session actor. Neither
+// worker text nor an unrelated read/InvalidData error establishes the cause.
+#[derive(Debug, Clone, Copy)]
+enum VerifiedReplayIssue { StorageFull, InputsChanged }
+impl std::fmt::Display for VerifiedReplayIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::StorageFull => "shader cache storage limit",
+            Self::InputsChanged => "shader inputs or verification changed" })
+    }
+}
+impl std::error::Error for VerifiedReplayIssue {}
+
+fn write_error(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded =>
+            io::Error::new(e.kind(), VerifiedReplayIssue::StorageFull),
+        _ => e,
+    }
+}
+
+fn inputs_changed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, VerifiedReplayIssue::InputsChanged)
+}
+
+fn checked_failure(e: io::Error) -> Result<CompileEnd, String> {
+    match e.get_ref().and_then(|source| source.downcast_ref::<VerifiedReplayIssue>()) {
+        Some(VerifiedReplayIssue::StorageFull) => Ok(CompileEnd::StorageFull),
+        Some(VerifiedReplayIssue::InputsChanged) => Ok(CompileEnd::InputsChanged),
+        None => Err(e.to_string()),
+    }
+}
+
 fn checked_inputs(p: &Pending, tool: &Path) -> io::Result<()> {
+    checked_inputs_with(p, tool, stamp)
+}
+
+fn checked_inputs_with(p: &Pending, tool: &Path,
+    read_stamp: impl FnOnce(&[PathBuf], &Path, &Path) -> io::Result<String>) -> io::Result<()> {
     let mut dbs = Vec::new();
     databases(&p.cache.join("fozpipelinesv6"), true, &mut dbs)?;
     dbs.sort();
-    if tool != p.tool || dbs != p.dbs || stamp(&dbs, tool, &p.cache)? != p.stamp {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "shader inputs changed since probe"));
+    if tool != p.tool || dbs != p.dbs || read_stamp(&dbs, tool, &p.cache)? != p.stamp {
+        return Err(inputs_changed());
     }
     Ok(())
 }
 
 fn verify_written(done: &Path, expected: &str) -> io::Result<()> {
     if std::fs::read_to_string(done)? != expected {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "shader stamp read-back mismatch"));
+        return Err(inputs_changed());
     }
     Ok(())
 }
@@ -948,11 +987,11 @@ fn verify_written(done: &Path, expected: &str) -> io::Result<()> {
 fn persist_success(done: &Path, value: &str) -> io::Result<()> {
     use std::io::Write;
     let dir = done.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shader stamp path"))?;
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(value.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(done).map_err(|e| e.error)?;
+    std::fs::create_dir_all(dir).map_err(write_error)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(write_error)?;
+    tmp.write_all(value.as_bytes()).map_err(write_error)?;
+    tmp.as_file().sync_all().map_err(write_error)?;
+    tmp.persist(done).map_err(|e| write_error(e.error))?;
     verify_written(done, value)
 }
 
@@ -985,9 +1024,11 @@ fn compile_inner(
     let Some(tool) = replayer_checked().map_err(|e| e.to_string())? else {
         return Ok(CompileEnd::OptionalUnavailable);
     };
-    checked_inputs(p, &tool).map_err(|e| e.to_string())?;
+    if let Err(e) = checked_inputs(p, &tool) { return checked_failure(e); }
     ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(p.cache.join("nvidiav1")).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::create_dir_all(p.cache.join("nvidiav1")) {
+        return checked_failure(write_error(e));
+    }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1));
     let mut cmd = Command::new(&tool);
     cmd.arg("--progress").arg("--num-threads").arg(threads.to_string()).args(&p.dbs);
@@ -1025,7 +1066,7 @@ fn compile_inner(
     let late_skip = token.close() || old_cancel();
     settle(observed, late_skip, &mut event, || {
         ordinary_replay(play_root(p.app_id))?;
-        let selected = replayer_checked()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shader tool disappeared"))?;
+        let selected = replayer_checked()?.ok_or_else(inputs_changed)?;
         checked_inputs(p, &selected)?;
         persist_success(&done_file(p.app_id), &p.stamp)
     })
@@ -1040,10 +1081,10 @@ fn settle(
         Observed::Terminal(CompileEnd::Cancelled) => Ok(CompileEnd::Cancelled),
         _ if late_skip => { event(CompileEvent::SkipRequested); Ok(CompileEnd::Cancelled) }
         Observed::Terminal(outcome) => Ok(outcome),
-        Observed::Success => {
-            commit().map_err(|e| e.to_string())?;
-            Ok(CompileEnd::Compiled)
-        }
+        Observed::Success => match commit() {
+            Ok(()) => Ok(CompileEnd::Compiled),
+            Err(e) => checked_failure(e),
+        },
     }
 }
 
@@ -1064,7 +1105,7 @@ pub fn compile_outcome(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMu
     })? {
         CompileEnd::Compiled => Ok(CompileOutcome::Compiled),
         CompileEnd::NotStarted | CompileEnd::Cancelled => Ok(CompileOutcome::Skipped),
-        CompileEnd::OptionalUnavailable | CompileEnd::Degraded => Ok(CompileOutcome::Degraded),
+        CompileEnd::OptionalUnavailable | CompileEnd::Degraded | CompileEnd::StorageFull | CompileEnd::InputsChanged => Ok(CompileOutcome::Degraded),
         CompileEnd::ReapFailed(reason) => Err(format!("shader worker exit not confirmed: {reason}")),
     }
 }
@@ -1216,6 +1257,38 @@ mod tests {
     }
 
     #[test]
+    fn shader_changed_inventory_is_not_worker_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("synthetic-tool");
+        let p = Pending { app_id: 42, cache: dir.path().to_owned(), dbs: vec![],
+            tool: tool.clone(), stamp: "before".into(), cancel: ShaderCancel::new() };
+        assert_eq!(checked_failure(checked_inputs_with(&p, &dir.path().join("other"),
+            |_,_,_| panic!()).unwrap_err()).unwrap(), CompileEnd::InputsChanged);
+        assert_eq!(checked_failure(checked_inputs_with(&p, &tool,
+            |_,_,_| Ok("after".into())).unwrap_err()).unwrap(), CompileEnd::InputsChanged);
+        assert!(checked_inputs_with(&p, &tool, |_,_,_| Ok("before".into())).is_ok());
+        let db = dir.path().join("fozpipelinesv6");
+        std::fs::create_dir(&db).unwrap();
+        std::fs::write(db.join("test.foz"), b"synthetic").unwrap();
+        assert_eq!(checked_failure(checked_inputs_with(&p, &tool,
+            |_,_,_| panic!()).unwrap_err()).unwrap(), CompileEnd::InputsChanged);
+    }
+
+    #[test]
+    fn shader_verified_failure_is_scoped_to_its_operation() {
+        for k in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            let failed = settle(Observed::Success, false, &mut |_| panic!(),
+                || Err(write_error(io::Error::new(k, "private worker text"))));
+            assert_eq!(failed.unwrap(), CompileEnd::StorageFull);
+            assert!(checked_failure(io::Error::from(k)).is_err()); // not a verified write
+        }
+        assert!(checked_failure(io::Error::new(io::ErrorKind::InvalidData,
+            "shader inputs changed since probe")).is_err());
+        assert_eq!(settle(Observed::Terminal(CompileEnd::ReapFailed("held".into())), true,
+            &mut |_| panic!(), || panic!()).unwrap(), CompileEnd::ReapFailed("held".into()));
+    }
+
+    #[test]
     fn w16_shader_only_verified_success_publishes_a_stamp() {
         let tmp = tempfile::tempdir().unwrap();
         let done = tmp.path().join("42.done");
@@ -1226,7 +1299,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&done).unwrap(), "old");
         w.ok_exit = true;
         let success = monitor(&mut w, || false, &mut |_| {}).unwrap();
-        assert!(settle(success, false, &mut |_| {}, || verify_written(&done, "new")).is_err());
+        assert_eq!(settle(success, false, &mut |_| {}, || verify_written(&done, "new")).unwrap(), CompileEnd::InputsChanged);
         assert_eq!(settle(Observed::Success, true, &mut |_| {}, || panic!()).unwrap(), CompileEnd::Cancelled);
         assert_eq!(settle(Observed::Success, false, &mut |_| {}, || persist_success(&done, "new")).unwrap(), CompileEnd::Compiled);
         assert_eq!(std::fs::read_to_string(&done).unwrap(), "new");
@@ -1379,6 +1452,19 @@ mod tests {
         }));
         state.apply(&Event::LaunchPreparation(active.clone()));
         assert_eq!(selected_shader_stage(&state, &scope, &a, &a), Some(Stage::ShaderSkipped));
+        for (i, reason) in [Stage::ShaderStorageFull, Stage::ShaderInputsChanged].into_iter().enumerate() {
+            state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+                sequence: 4 + i as u64, stage: reason, ..active.clone()
+            }));
+            assert_eq!(selected_shader_stage(&state, &scope, &a, &a), Some(reason));
+            assert_eq!(selected_shader_stage(&state, &scope, &b, &b), None);
+            for foreign in [LaunchScope { owner: scope.owner + 1, ..scope },
+                LaunchScope { login_epoch: scope.login_epoch + 1, ..scope },
+                LaunchScope { turn: scope.turn + 1, ..scope }] {
+                assert_eq!(selected_shader_stage(&state, &foreign, &a, &a), None);
+            }
+            assert!(state.launch_preparation_for(scope.app_id, &a).unwrap().skip.is_none());
+        }
         let retry = LaunchScope { turn: 5, ..scope };
         state.apply(&Event::LaunchScoped { scope: retry, outcome: LaunchOutcome::Begun });
         state.apply(&Event::LaunchPreparation(active));

@@ -1666,11 +1666,11 @@ impl<T: Eq> ProgressInputFor<T> {
         self.offered_skip.is_some()
     }
 
-    fn submit_skip(&mut self, current: Option<T>) -> Option<T>
+    fn submit_skip(&mut self, current: Option<T>, admit: impl FnOnce(&T) -> bool) -> Option<T>
     where T: Clone {
         let ticket = current?;
         if self.offered_skip.as_ref() != Some(&ticket)
-            || self.submitted_skip.as_ref() == Some(&ticket) {
+            || self.submitted_skip.as_ref() == Some(&ticket) || !admit(&ticket) {
             return None;
         }
         self.submitted_skip = Some(ticket.clone());
@@ -3893,6 +3893,8 @@ fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> 
         ShaderCompiled => t!("Vulkan shaders processed."),
         ShaderSkipped => t!("Vulkan shader processing skipped."),
         ShaderDegraded => t!("Vulkan shader processing could not be completed."),
+        ShaderStorageFull => t!("Not enough storage for the Vulkan shader cache."),
+        ShaderInputsChanged => t!("Vulkan shader inputs or their verification record changed."),
         ShaderNotStarted => t!("Vulkan shader processing did not start."),
         _ => return None,
     }.to_owned())
@@ -4319,10 +4321,10 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             if steam_skin {
                 let current = app.launch_popup.as_ref().filter(|p| p.instance == instance)
                     .and_then(|p| popup_shader_skip_ticket(&app.state, &app.launch_progress, p));
-                if let Some(ticket) = app.launch_popup.as_mut()
-                    .and_then(|p| p.progress_input.submit_skip(current))
+                let client = &app.client;
+                if app.launch_popup.as_mut().and_then(|p| p.progress_input.submit_skip(current,
+                    |ticket| client.try_skip_shader_compile(ticket.clone()))).is_some()
                 {
-                    app.client.send(client::Command::SkipShaderCompileScoped { ticket });
                     nav_sound::play_with_policy(Cue::Confirm, policy);
                 }
             }
@@ -5907,17 +5909,19 @@ mod tests {
         // The stage, visible counts and popup are unchanged; only the exact
         // worker capability has changed. Neither the press nor the old
         // published ticket can spend the new worker's skip.
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
         assert!(input.observe_shader_skip(Some(101)));
         assert_eq!(input.sync(owner, 12, false, true, false), ProgressEdges::default());
-        assert_eq!(input.submit_skip(Some(100)), None);
+        assert_eq!(input.submit_skip(Some(100), |_| panic!("stale ticket")), None);
         assert!(input.sync(owner, 13, false, false, false).fresh);
-        assert_eq!(input.submit_skip(Some(101)), Some(101));
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| false), None);
+        assert!(input.observe_shader_skip(Some(101))); // mailbox refusal did not spend the offer
+        assert_eq!(input.submit_skip(Some(101), |ticket| *ticket == 101), Some(101));
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
         input.revoke();
         assert!(!input.observe_shader_skip(Some(101)));
         assert!(!input.observe_shader_skip(None));
-        assert_eq!(input.submit_skip(Some(101)), None);
+        assert_eq!(input.submit_skip(Some(101), |_| panic!("not offered twice")), None);
     }
 
     #[test]
@@ -5938,6 +5942,12 @@ mod tests {
         assert_eq!(shader_stage_detail(ShaderCompiled).as_deref(), Some(t!("Vulkan shaders processed.")));
         assert_ne!(shader_stage_detail(ShaderSkipped), shader_stage_detail(ShaderSkipRequested));
         assert_ne!(shader_stage_detail(ShaderDegraded), shader_stage_detail(ShaderNotStarted));
+        for stage in [ShaderStorageFull, ShaderInputsChanged] {
+            assert!(shader_stage_detail(stage).is_some());
+            assert_ne!(shader_stage_detail(stage), shader_stage_detail(ShaderDegraded));
+            assert_eq!(shader_stage_progress(stage), None);
+        }
+        assert_ne!(shader_stage_detail(ShaderStorageFull), shader_stage_detail(ShaderInputsChanged));
         assert_ne!(shader_stage_detail(ShaderReapFailed), shader_stage_detail(ShaderReaped));
         assert_eq!(shader_stage_detail(InstallPreparing), None);
     }

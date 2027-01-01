@@ -4502,6 +4502,12 @@ fn launch_preparation_stage_active(stage: client::LaunchPreparationStage) -> boo
     )
 }
 
+// Keep the special unreaped warning, but never let advisory terminals swallow
+// the ordinary Launching/Cancel control underneath this row.
+fn preparation_shows_worker_row(stage: client::LaunchPreparationStage) -> bool {
+    launch_preparation_stage_active(stage) || stage == client::LaunchPreparationStage::ShaderReapFailed
+}
+
 fn copy_action_projection_with_prep(
     state: &client::State,
     id: AppId,
@@ -10398,13 +10404,8 @@ impl Library {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
                             }
-                            Some(g) if ctx.state.launch_preparation_for(id, &g.install_dir).is_some_and(|r| {
-                                use client::LaunchPreparationStage::*;
-                                !matches!(r.stage, ShaderCompiled | ShaderDegraded | ShaderNotStarted
-                                    | ShaderSkipped | ShaderReaped | InstallCompleted | InstallFailed
-                                    | InstallPartial { .. } | InstallExecutedUnconfirmed { .. }
-                                    | RuntimePreparing | RuntimePreparationEnded)
-                            }) => {
+                            Some(g) if ctx.state.launch_preparation_for(id, &g.install_dir)
+                                .is_some_and(|r| preparation_shows_worker_row(r.stage)) => {
                                 use client::LaunchPreparationStage::*;
                                 if let Some(receipt) = ctx.state.launch_preparation_for(id, &g.install_dir) {
                                     match receipt.stage {
@@ -16055,6 +16056,8 @@ mod themed_library_tests {
             ShaderSkipped,
             ShaderCompiled,
             ShaderDegraded,
+            ShaderStorageFull,
+            ShaderInputsChanged,
             ShaderNotStarted,
             ShaderReaped,
             ShaderReapFailed,
@@ -16071,6 +16074,17 @@ mod themed_library_tests {
                 ),
                 "terminal {terminal_stage:?} must fall back to download stage"
             );
+        }
+    }
+
+    #[test]
+    fn m44j_shader_advice_preserves_the_normal_launching_cancel_row() {
+        use client::LaunchPreparationStage::*;
+        for stage in [ShaderStorageFull, ShaderInputsChanged, ShaderDegraded, ShaderCompiled, ShaderSkipped] {
+            assert!(!preparation_shows_worker_row(stage));
+        }
+        for stage in [ShaderCompiling { done: 0, total: 0 }, ShaderSkipRequested, ShaderReaping, ShaderReapFailed] {
+            assert!(preparation_shows_worker_row(stage));
         }
     }
 

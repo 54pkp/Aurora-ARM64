@@ -3263,6 +3263,8 @@ pub enum LaunchPreparationStage {
     ShaderCompiled,
     ShaderSkipped,
     ShaderDegraded,
+    ShaderStorageFull,
+    ShaderInputsChanged,
     ShaderNotStarted,
 }
 
@@ -5258,6 +5260,12 @@ impl Client {
             move_admissions: Default::default() }
     }
 
+    /// Admission only: a closed engine mailbox or a presentation-only custom client cannot skip.
+    pub fn try_skip_shader_compile(&self, ticket: ShaderPreparationTicket) -> bool {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false; };
+        tx.send(session::Queued::new(Command::SkipShaderCompileScoped { ticket }, inbox)).is_ok()
+    }
+
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
     /// The host publishes only its accepted State after the event reducer.
     /// An actor/UI race must not stamp a press with the actor's newer session.
@@ -6226,6 +6234,26 @@ impl Client {
             ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_skip_requires_engine_queue_admission() {
+    let ticket = ShaderPreparationTicket { scope: LaunchScope { owner: 7, login_epoch: 9,
+        app_id: 42, turn: 11, phase: LaunchPhase::Spawn }, worker: 5, connection: 2,
+        canonical_copy: std::path::PathBuf::from("synthetic-copy") };
+    let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+    let custom = Client::from_sender(custom_tx);
+    assert!(!custom.try_skip_shader_compile(ticket.clone()));
+    assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let engine = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+    assert!(engine.try_skip_shader_compile(ticket.clone()));
+    let queued = rx.try_recv().unwrap();
+    assert!(matches!(queued.transfer_parts().0, Command::SkipShaderCompileScoped { ticket: sent } if sent == &ticket));
+    assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    drop(rx);
+    assert!(!engine.try_skip_shader_compile(ticket));
 }
 
 #[cfg(test)]
