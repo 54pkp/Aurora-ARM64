@@ -120,7 +120,7 @@ pub(in crate::bigpicture::settings) fn height(p:&Painter,width:f32,scale:f32,
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture::settings) fn draw(p:&Painter,row:Rect,slider:WideSlider,
     fraction:Option<f32>,label:&str,note:&str,value:&str,focused:bool,scale:f32,
-    label_font:&FontId,note_font:&FontId,motion:Option<primitives::SpSliderFocus>)->Rect {
+    label_font:&FontId,note_font:&FontId,motion:Option<primitives::SpSliderFocus>)->Option<Geometry> {
     let s=primitives::sanitize_scale(scale);
     let Some(g)=geometry(row,s)else{
         // Degenerate viewport: retain truthful readable labels if room
@@ -131,9 +131,9 @@ pub(in crate::bigpicture::settings) fn draw(p:&Painter,row:Rect,slider:WideSlide
             paint::line(&p,row.center(),Align2::CENTER_CENTER,&caption,label_font.clone(),
                 steam_skin_settings::COLOR_TEXT_SECONDARY,row.width());
         }
-        return Rect::NOTHING;
+        return None;
     };
-    let WideSliderKind::Keyboard(kind)=slider.kind else{return Rect::NOTHING;};
+    let WideSliderKind::Keyboard(kind)=slider.kind else{return None;};
     let p=p.with_clip_rect(row.intersect(p.clip_rect()));
     let enabled=super::settings_wide_slider_can_edit(slider,false,fraction);
     let ink=if enabled {steam_skin_settings::COLOR_SETTING_LABEL}else{steam_skin_settings::COLOR_TEXT_SECONDARY};
@@ -173,7 +173,7 @@ pub(in crate::bigpicture::settings) fn draw(p:&Painter,row:Rect,slider:WideSlide
                 Stroke::new((3.0*s).min(rail.track.width()/(ticks-1) as f32),tick));
         }
     }
-    g.field
+    Some(g)
 }
 
 pub(in crate::bigpicture::settings) fn pointer_id(id:Id,kind:Kind,visit:u64,opened:u64,
@@ -181,18 +181,73 @@ pub(in crate::bigpicture::settings) fn pointer_id(id:Id,kind:Kind,visit:u64,open
     id.with(("keyboard-rail",kind,visit,opened,owner,login,wake,fraction.map(f32::to_bits)))
 }
 
+fn intersect_control_clips(clips:[Rect;5])->Rect {
+    if clips.iter().any(|r|!r.is_finite() || !r.is_positive()) {return Rect::NOTHING;}
+    clips.into_iter().reduce(|a,b|a.intersect(b)).unwrap_or(Rect::NOTHING)
+}
+fn effective_clip(body:&super::W21BodyInput,ui:&egui::Ui,row_clip:Rect)->Rect {
+    intersect_control_clips([body.clip,row_clip,ui.clip_rect(),ui.painter().clip_rect(),ui.ctx().content_rect()])
+}
+
+// A native rail must have painted the complete tick-bearing control.
+// Retain the W21 whole-row rule for normal-height rows; for an oversized
+// translated row the complete control, not the 24s value field, is the target.
+pub(super) fn control_visible(row:Rect,control:Rect,clip:Rect)->bool {
+    whole(control,row) && whole(control,clip)
+        && super::w21_body_visible(row,Some(control),clip)
+}
+
+fn native_input_live(body:&super::W21BodyInput,ui:&egui::Ui)->bool {
+    body.active && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().viewport_id()==egui::ViewportId::ROOT
+        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+}
+
 pub(super) fn pick_pointer(body:&super::W21BodyInput,ui:&egui::Ui,range:Id,row:Rect,shown:Rect,
-    field:Rect,row_clip:Rect,slider:WideSlider,fraction:Option<f32>,scale:f32)->Option<usize> {
-    let touch=field.expand2(vec2(0.0,10.0*scale)).intersect(shown).intersect(row_clip);
-    if !touch.is_positive(){return None;}
-    let reply=ui.interact(touch,range,egui::Sense::click_and_drag());
-    let clicked=reply.clicked_by(egui::PointerButton::Primary)||reply.drag_stopped();
-    let accepted=if body.native {
-        let armed=body.visible(row,Some(field));
-        body.pointer(ui,range,if armed{touch}else{Rect::NOTHING},Some(&reply),clicked)
-    }else{clicked};
-    accepted.then(||reply.interact_pointer_pos()).flatten()
-        .and_then(|pos|super::settings_wide_slider_pick(slider,fraction,field,scale,pos.x))
+    painted:Option<Geometry>,row_clip:Rect,slider:WideSlider,fraction:Option<f32>,scale:f32,
+    editable:bool)->Option<usize> {
+    if !body.native {
+        let field=painted.filter(|_|editable)?.field;
+        let touch=field.expand2(vec2(0.0,10.0*scale)).intersect(shown).intersect(row_clip);
+        if !touch.is_positive(){return None;}
+        let reply=ui.interact(touch,range,egui::Sense::click_and_drag());
+        return (reply.clicked_by(egui::PointerButton::Primary)||reply.drag_stopped())
+            .then(||reply.interact_pointer_pos()).flatten()
+            .and_then(|pos|super::settings_wide_slider_pick(slider,fraction,field,scale,pos.x));
+    }
+    let clip=effective_clip(body,ui,row_clip);
+    let live=painted.filter(|g|editable && native_input_live(body,ui) && !body.scrolling
+        && control_visible(row,g.control,clip));
+    let rect_bits=|r:Rect|[r.min.x.to_bits(),r.min.y.to_bits(),r.max.x.to_bits(),r.max.y.to_bits()];
+    let scope=live.map(|g|range.with(("keyboard-complete-control",rect_bits(g.control),rect_bits(clip))));
+    let touch=live.map_or(Rect::NOTHING,|g|
+        g.field.expand2(vec2(0.0,10.0*scale)).intersect(shown).intersect(clip));
+    let reply=touch.is_positive().then(||ui.interact(touch,range,egui::Sense::click_and_drag()));
+    let clicked=reply.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary)||r.drag_stopped());
+    // Visit the same range even on clipped, disabled or invalid geometry.
+    // A held contact cannot become a fresh release if its ticks become visible again.
+    let accepted=body.pointer_scoped(ui,range,touch,reply.as_ref(),clicked,clip,scope);
+    accepted.then(||reply.and_then(|r|r.interact_pointer_pos())).flatten()
+        .and_then(|pos|super::settings_wide_slider_pick(slider,fraction,live?.field,scale,pos.x))
+}
+
+// No native A/Enter setting change. The current scoped body consumes its
+// real reveal/directional edge and shares back the same logical row target.
+pub(super) fn reveal_and_step(body:&super::W21BodyInput,ui:&egui::Ui,id:Id,hit:&super::Hit,
+    row:Rect,painted:Option<Geometry>,row_clip:Rect,pending:Option<i32>)->Option<i32> {
+    if !body.native {
+        let field=painted.map_or(Rect::NOTHING,|g|g.field);
+        body.activate(ui,id,hit,row,Some(field));
+        return body.step(ui,id,hit,row,Some(field),pending);
+    }
+    let g=painted?;
+    let clip=effective_clip(body,ui,row_clip);
+    let scoped=super::W21BodyInput{native:true,active:native_input_live(body,ui),
+        scrolling:body.scrolling,direction:body.direction,clip,reveal:std::cell::Cell::new(None)};
+    scoped.reveal_range(ui,id,hit,row,g.control);
+    let delta=scoped.step(ui,id,hit,row,Some(g.control),pending);
+    if let Some(reveal)=scoped.reveal.get(){body.reveal.set(Some(reveal));}
+    delta.filter(|_|control_visible(row,g.control,clip))
 }
 
 fn whole(rect:Rect,clip:Rect)->bool {
@@ -277,10 +332,11 @@ fn w52_keyboard_rails_exact_steps_labels_geometry_and_adjustment() {
                     assert!(row.contains_rect(g.control) && !g.label.intersects(g.control));
                     let slider=WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled:true};
                     let frac=kind.fraction(kind.steps()[1]).unwrap();
-                    let painted=draw(p,row,slider,Some(frac),label,note,&kind.value(kind.steps()[1]),true,scale,&lf,&nf,None);
-                    assert_eq!(painted,g.field);
-                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted,scale,painted.left()),Some(0));
-                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted,scale,painted.right()),Some(kind.steps().len()-1));
+                    let painted=draw(p,row,slider,Some(frac),label,note,&kind.value(kind.steps()[1]),true,scale,&lf,&nf,None).unwrap();
+                    assert_eq!(painted.field,g.field);
+                    assert_eq!(painted.control,g.control);
+                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted.field,scale,painted.field.left()),Some(0));
+                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted.field,scale,painted.field.right()),Some(kind.steps().len()-1));
                     assert_eq!(directions(true,kind,slider,Some(frac),(false,false),g.control,row),(true,true));
                     assert_eq!(directions(true,kind,slider,None,(false,false),g.control,row),(false,false));
                     assert_eq!(directions(true,kind,WideSlider{enabled:false,..slider},Some(frac),(false,false),g.control,row),(false,false));
@@ -331,13 +387,153 @@ fn w52_keyboard_rails_actual_pointer_click_drag_and_return_reject_old_scope() {
                     let body=super::W21BodyInput{native:true,active:!(retiring&&case==5),
                         scrolling:false,direction:None,clip,reveal:std::cell::Cell::new(None)};
                     let range=pointer_id(id,kind,visit,1,3,4,5,value);
-                    picks.push(pick_pointer(&body,ui,range,row,row,g.field,clip,slider,value,scale));
+                    picks.push(pick_pointer(&body,ui,range,row,row,Some(g),clip,slider,value,scale,true));
                 });
                 textures.finish(&mut out);
             }
             assert_eq!(picks,[None,None,None,(case<2).then_some(kind.steps().len()-1)],
                 "stable actual click/drag once; old visit/value/clip/owner never acts, case {case}");
         }
+    }
+}
+
+#[test]
+fn m42m_keyboard_complete_ticks_gate_reveal_and_pointer_across_aperture() {
+    use egui::{Event,Modifiers,PointerButton,TouchDeviceId,TouchId,TouchPhase};
+    use super::{Dir,Hit};
+    for scale in [1.0,1.42,1.5] {
+        for kind in Kind::ALL {
+            for (label,note) in [
+                ("Very long keyboard control label", "A translated note wraps onto enough lines to exceed this small aperture. The printed control is unchanged."),
+                ("键盘控制设置的长标签", "这段用于离线合成测试的长说明文本需要换行。正文说明区域比当前可见视区更高。"),
+            ] {
+                let ctx=Context::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                let mut textures=FrameTextures::default();
+                let screen=Rect::from_min_size(pos2(0.,0.),vec2(1500.,1200.));
+                let lf=FontId::proportional(16.*scale);
+                let nf=FontId::proportional(12.*scale);
+                let fraction=kind.fraction(kind.steps()[kind.steps().len()/2]);
+                let slider=WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled:true};
+                let id=Id::unique(("bp-set-row",KEYBOARD,kind.key()));
+                let range=pointer_id(id,kind,7,1,3,4,5,fraction);
+                let mut initial=None;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
+                    let h=height(ui.painter(),310.*scale,scale,label,note,&lf,&nf);
+                    let row=Rect::from_min_size(pos2(50.,50.),vec2(310.*scale,h));
+                    let painted=draw(ui.painter(),row,slider,fraction,label,note,
+                        &kind.value(kind.steps()[kind.steps().len()/2]),true,scale,&lf,&nf,None);
+                    initial=painted.map(|g|(row,g));
+                });
+                textures.finish(&mut out);
+                let (row,g)=initial.expect("actual measured rail");
+                let clipped=Rect::from_min_max(pos2(row.left(),g.field.top()-11.*scale),
+                    pos2(row.right(),g.field.bottom()+10.25*scale));
+                let full=Rect::from_min_max(clipped.min,pos2(row.right(),g.control.bottom()+1.*scale));
+                assert!(row.height()>full.height());
+                assert!(clipped.contains_rect(g.field));
+                assert!(clipped.contains_rect(g.field.expand2(vec2(0.,10.*scale))));
+                assert!(!clipped.contains_rect(g.control));
+                assert!(super::w21_body_visible(row,Some(g.field),clipped),"old field-only admission would pass");
+                assert!(!control_visible(row,g.control,clipped));
+                assert!(control_visible(row,g.control,full));
+                let rail=primitives::compute_sp_slider_geometry(g.field,fraction.unwrap(),scale);
+                let edge=|p,n,down| {
+                    let t=Event::Touch{device_id:TouchDeviceId(7),id:TouchId(n),phase:if down{TouchPhase::Start}else{TouchPhase::End},pos:p,force:None};
+                    let b=Event::PointerButton{pos:p,pressed:down,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+                    if down {vec![t,Event::PointerMoved(p),b]}else{vec![t,b,Event::PointerGone]}
+                };
+                let left=pos2(rail.track.left(),g.field.center().y);
+                let right=pos2(rail.track.right(),g.field.center().y);
+                let mut now=1.;
+                let mut frame=|aperture:Rect,active:bool,scrolling:bool,confirm:bool,direction:Option<Dir>,
+                    pending:Option<i32>,events:Vec<Event>| {
+                    now+=1./60.;
+                    let mut result=None;
+                    let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),events,
+                        ..Default::default()},|ui|{
+                        let body=super::W21BodyInput{native:true,active,scrolling,direction,
+                            clip:aperture,reveal:std::cell::Cell::new(None)};
+                        let p=ui.painter().with_clip_rect(aperture);
+                        let painted=draw(&p,row,slider,fraction,label,note,&kind.value(kind.steps()[kind.steps().len()/2]),
+                            true,scale,&lf,&nf,None);
+                        let hit=Hit{focused:true,activated:confirm,glow:0.,response:None};
+                        let pick=pick_pointer(&body,ui,range,row,row,painted,aperture,slider,fraction,scale,true);
+                        let step=reveal_and_step(&body,ui,id,&hit,row,painted,aperture,pending);
+                        let repeated=if pending.is_some(){reveal_and_step(&body,ui,id,&hit,row,painted,aperture,pending)}else{None};
+                        result=Some((painted,pick,step,repeated,body.reveal.get()));
+                    });
+                    let (mut any_tick,mut complete_tick)=(false,false);
+                    textures.with_frame(&mut out,|_,out|{
+                        for clipped_shape in &out.shapes {
+                            if let egui::Shape::LineSegment{points,..}=&clipped_shape.shape
+                                && points[0].x==points[1].x && points[0].y==g.field.bottom()+1.*scale
+                                && points[1].y==g.control.bottom()-1.*scale {
+                                any_tick=true;
+                                complete_tick|=clipped_shape.clip_rect.contains(points[1]);
+                            }
+                        }
+                    });
+                    let (painted,pick,step,repeated,reveal)=result.expect("actual paint/input frame");
+                    let painted=painted.expect("same source geometry");
+                    assert_eq!((painted.field,painted.control),(g.field,g.control));
+                    if aperture==clipped {assert!(any_tick && !complete_tick,"real tick ink is clipped");}
+                    if aperture==full {assert!(any_tick && complete_tick,"real tick ink is visible");}
+                    assert_eq!(repeated,None,"a directional edge cannot repeat in one frame");
+                    (pick,step,reveal)
+                };
+                assert_eq!(frame(clipped,true,false,false,None,None,vec![]),(None,None,None));
+                assert_eq!(frame(clipped,true,false,false,Some(Dir::Right),Some(1),vec![]),
+                    (None,None,Some((id,g.control))));
+                assert_eq!(frame(clipped,true,false,true,None,Some(-1),vec![]),(None,None,Some((id,g.control))));
+                for events in [vec![Event::PointerMoved(right)],edge(right,1,true),edge(right,1,false)] {
+                    assert_eq!(frame(clipped,true,false,false,None,None,events).0,None);
+                }
+                assert_eq!(frame(full,true,false,false,None,None,vec![Event::PointerMoved(right)]).0,None);
+                assert_eq!(frame(full,true,false,false,None,None,edge(right,2,true)).0,None);
+                assert_eq!(frame(clipped,true,false,false,None,None,vec![]).0,None);
+                assert_eq!(frame(full,true,false,false,None,None,edge(right,2,false)).0,None,
+                    "old held pointer after tick clip and recovery stays retired");
+                for (dir,step) in [(Dir::Left,-1),(Dir::Right,1)] {
+                    assert_eq!(frame(full,true,false,false,Some(dir),Some(step),vec![]),(None,Some(step),None));
+                }
+                assert_eq!(frame(full,true,false,true,None,Some(1),vec![]),(None,None,None));
+                for (point,expect,touch) in [(left,0,3),(right,slider.steps-1,4)] {
+                    assert_eq!(frame(full,true,false,false,None,None,vec![Event::PointerMoved(point)]).0,None);
+                    assert_eq!(frame(full,true,false,false,None,None,edge(point,touch,true)).0,None);
+                    assert_eq!(frame(full,true,false,false,None,None,edge(point,touch,false)).0,Some(expect));
+                    assert_eq!(frame(full,true,false,false,None,None,vec![]).0,None);
+                }
+                assert_eq!(frame(full,false,false,false,Some(Dir::Right),Some(1),vec![]).1,None);
+                assert_eq!(frame(full,true,true,false,Some(Dir::Left),Some(-1),vec![]).1,None);
+            }
+        }
+    }
+}
+
+#[test]
+fn m42m_keyboard_control_clip_rejects_nonfinite_and_preserves_small_rows() {
+    for scale in [1.0,1.42,1.5] {
+        let field=Rect::from_min_size(pos2(180.,100.),vec2(100.,24.*scale));
+        let control=Rect::from_min_size(field.min,vec2(field.width(),36.*scale));
+        let row=Rect::from_min_max(pos2(50.,10.),pos2(320.,control.bottom()+5.*scale));
+        let partial=Rect::from_min_max(pos2(row.left(),field.top()-11.*scale),
+            pos2(row.right(),field.bottom()+10.25*scale));
+        let complete=Rect::from_min_max(partial.min,pos2(row.right(),control.bottom()+1.*scale));
+        assert!(super::w21_body_visible(row,Some(field),partial));
+        assert!(!control_visible(row,control,partial));
+        assert!(control_visible(row,control,complete));
+        let small=Rect::from_min_max(pos2(row.left(),control.top()-2.*scale),
+            pos2(row.right(),control.bottom()+4.*scale));
+        let tall_clip=Rect::from_min_max(pos2(row.left(),control.top()),
+            pos2(row.right(),control.bottom()+10.*scale));
+        assert!(tall_clip.contains_rect(control) && !tall_clip.contains_rect(small));
+        assert!(!control_visible(small,control,tall_clip),"normal rows still require the whole row");
+        assert!(!control_visible(row,control,Rect::NOTHING));
+        let not_finite=Rect::from_min_max(pos2(f32::NAN,0.),pos2(1000.,1000.));
+        assert_eq!(intersect_control_clips([complete,complete,not_finite,complete,complete]),Rect::NOTHING);
+        assert_eq!(intersect_control_clips([complete,complete,partial,complete,complete]),partial);
     }
 }
 
@@ -440,11 +636,12 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
                             let painter = ui.painter().with_clip_rect(clip);
                             let painted_field = draw(&painter, row, slider, fraction, "Dual-trackpad sensitivity",
                                 "Pointer speed when typing with trackpads", &kind.value(100), true, scale,
-                                &FontId::proportional(16.0 * scale), &FontId::proportional(12.0 * scale), None);
-                            assert_eq!(painted_field, g.field);
+                                &FontId::proportional(16.0 * scale), &FontId::proportional(12.0 * scale), None).unwrap();
+                            assert_eq!(painted_field.field, g.field);
+                            assert_eq!(painted_field.control, g.control);
                             let body = super::W21BodyInput { native: true, active: true, scrolling,
                                 direction: None, clip, reveal: std::cell::Cell::new(None) };
-                            let steps = directions(!scrolling && body.visible(row, Some(g.field)), kind,
+                            let steps = directions(!scrolling && control_visible(row,g.control,clip), kind,
                                 slider, fraction, (false, false), g.control, clip);
                             publish(ui.ctx(), id, 7, 1, g.control, clip, steps);
                             arrows = read(ui.ctx(), id, 7, 1).unwrap();
@@ -509,7 +706,7 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
                     }, |ui| {
                         let body = super::W21BodyInput { native: true, active: true, scrolling: false,
                             direction: None, clip, reveal: std::cell::Cell::new(None) };
-                        picks.push(pick_pointer(&body, ui, range, row, row, g.field, clip, slider, fraction, scale));
+                        picks.push(pick_pointer(&body, ui, range, row, row, Some(g), clip, slider, fraction, scale, true));
                     });
                     textures.finish(&mut out);
                 }

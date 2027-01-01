@@ -7928,11 +7928,13 @@ pub(super) fn draw_choice(
         let (id, hit, shown) = register_row(bp, &key, r);
         let motion = (!skin_overlay && child.is_enabled()).then_some(
             primitives::SpSliderFocus { id, animate: slider.enabled && shown.intersects(row_clip) });
+        let mut keyboard_paint=None;
         let track = if let Some(face) = hdr {
             face.paint(q, shown, slider, slider_fraction, control_scale, hit.focused, motion)
         } else if keyboard.is_some() {
-            keyboard_rails::draw(q,shown,slider,slider_fraction,&label,&note,&value,hit.focused,control_scale,
-                field_label_font,field_note_font,motion)
+            keyboard_paint=keyboard_rails::draw(q,shown,slider,slider_fraction,&label,&note,&value,hit.focused,control_scale,
+                field_label_font,field_note_font,motion);
+            keyboard_paint.map_or(Rect::NOTHING,|g|g.field)
         }else{paint_settings_wide_slider_with_focus(
             q, shown, slider, slider_fraction, &label, &value, &note, hit.focused, control_scale,
             steam_launcher, motion,
@@ -7942,16 +7944,24 @@ pub(super) fn draw_choice(
         let accessibility_rail = steam_launcher && section == ACCESSIBILITY
             && matches!(slider.kind, WideSliderKind::TextScale | WideSliderKind::Reader);
         let accessibility_range = id.with("accessibility-scoped-range");
-        if keyboard_admitted && settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction) {
+        let editable=keyboard_admitted && settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction);
+        // Visit the native keyboard lease even when the current control is
+        // clipped, disabled or no longer has geometry. No stale release may
+        // inherit a restored aperture.
+        let keyboard_pick=keyboard.and_then(|kind|{
+            let range=keyboard_rails::pointer_id(id,kind,bp.page_focus_epoch,bp.page_since.to_bits(),
+                f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch(),slider_fraction);
+            keyboard_rails::pick_pointer(body_input,child,range,r,shown,keyboard_paint,row_clip,
+                slider,slider_fraction,control_scale,editable)
+        });
+        if editable {
             bp.settings.choice_ids.insert(id);
             if !at_start {
                 bp.settings.choice_can_step_left.insert(id);
             }
             let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
-            let pick = if let Some(kind)=keyboard {
-                let range=keyboard_rails::pointer_id(id,kind,bp.page_focus_epoch,bp.page_since.to_bits(),
-                    f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch(),slider_fraction);
-                keyboard_rails::pick_pointer(body_input,child,range,r,shown,track,row_clip,slider,slider_fraction,control_scale)
+            let pick = if keyboard.is_some() {
+                keyboard_pick
             } else if accessibility_rail {
                 let ctx = child.ctx();
                 let receipt = if slider.kind == WideSliderKind::TextScale {
@@ -7986,7 +7996,7 @@ pub(super) fn draw_choice(
                 } else { None }
             } else { None };
             // Keep A reveal-only for ranges, even when the clipped control is disabled.
-            body_input.activate(child, id, &hit, r, Some(track));
+            if keyboard.is_none() { body_input.activate(child, id, &hit, r, Some(track)); }
             // Apply once, on a directed click/release or a D-pad step.
             // A/Enter alone only gives row focus, never changes hardware.
             if let Some(index) = pick {
@@ -7996,8 +8006,11 @@ pub(super) fn draw_choice(
                     && (*delta < 0 || !at_end)
                     && (keyboard.is_none() || (matches!(*delta,-1|1) && (*delta>0 || !at_start))))
                     .map(|(_, delta)| delta);
-                if let Some(delta) = body_input.step(child, id, &hit, r, Some(track), pending) {
-                    picked_step = Some((step, ChoiceChange::Step(delta)));
+                let delta=if keyboard.is_some() {
+                    keyboard_rails::reveal_and_step(body_input,child,id,&hit,r,keyboard_paint,row_clip,pending)
+                }else{body_input.step(child,id,&hit,r,Some(track),pending)};
+                if let Some(delta)=delta {
+                    picked_step=Some((step,ChoiceChange::Step(delta)));
                 }
             }
         } else {
@@ -8005,7 +8018,9 @@ pub(super) fn draw_choice(
                 body_input.pointer_scoped(child, accessibility_range, Rect::NOTHING,
                     None, false, row_clip, None);
             }
-            body_input.activate(child, id, &hit, r, Some(track));
+            if keyboard.is_some() {
+                let _=keyboard_rails::reveal_and_step(body_input,child,id,&hit,r,keyboard_paint,row_clip,None);
+            }else{body_input.activate(child,id,&hit,r,Some(track));}
         }
         return (y, picked_step);
     }
