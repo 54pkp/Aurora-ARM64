@@ -371,12 +371,25 @@ pub(super) struct GroupInviteUi {
     // a non-reused actor nonce, including another message with the same ref.
     uncertain: Vec<u64>,
     review: Option<GroupReview>,
+    // The last exact row (or passive history while that row has no action).
+    // This is a focus bookmark only, never an input or preview permit.
+    review_focus: Option<Id>,
     view: Option<(ChatTarget, bool, u64)>,
     frame: Option<u64>,
     presented: Option<GroupPresentation>,
     tap: super::chat_emoticons::VisibleTap,
 }
 const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn current_group_invite_row(ui: &Ui, view: Rect, id: Id) -> Option<egui::Response> {
+    let ctx = ui.ctx();
+    let widget = ctx.viewport(|v| v.this_pass.widgets.get(id).copied())?;
+    ctx.read_response(id).filter(|r| r.enabled() && widget.enabled
+        && r.layer_id == ui.layer_id() && r.layer_id == widget.layer_id
+        && r.rect == widget.rect && r.interact_rect == widget.interact_rect
+        && r.rect == r.interact_rect
+        && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(view)))
+}
 
 fn group_preview_expiry_delay(expires: u32, now: u64) -> Option<std::time::Duration> {
     let remaining = u64::from(expires).checked_sub(now)?;
@@ -393,6 +406,7 @@ impl GroupInviteUi {
     }
 
     fn retire_review(&mut self) {
+        self.review_focus = None;
         if let Some(r) = self.review.take() {
             match r.phase {
                 GroupReviewPhase::Waiting(pending) => pending.revoke(),
@@ -415,7 +429,7 @@ impl GroupInviteUi {
         }
     }
 
-    pub(super) fn begin(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, target: ChatTarget, active: bool) -> Self {
+    pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, target: ChatTarget, active: bool) -> Self {
         let login = GroupInviteLogin::from_frame(f);
         let frame = ui.ctx().cumulative_frame_nr();
         let mut this = ui.ctx().data(|d| d.get_temp::<Self>(Self::key(bp.in_game()))).unwrap_or_default();
@@ -426,8 +440,14 @@ impl GroupInviteUi {
         this.bind_view((target, bp.in_game(), bp.page_focus_epoch));
         let active = active && login.is_some();
         let continuous = this.frame.is_some_and(|prev| prev == frame || prev.checked_add(1) == Some(frame));
-        if !active || !continuous || this.review.as_ref().is_some_and(|r|
-            r.ticket.target != target || !r.ticket.allowed(&f.app.state, login)) {
+        let lost_ticket = active && continuous && this.review.as_ref().is_some_and(|r|
+            r.ticket.target != target || !r.ticket.allowed(&f.app.state, login));
+        if !active || !continuous || lost_ticket {
+            // Within the same live view, a withdrawn row falls back to its
+            // passive reader, never to another invitation in that position.
+            if lost_ticket {
+                this.park_review_focus(bp);
+            }
             this.retire_review();
         }
         this.frame = active.then_some(frame);
@@ -483,7 +503,57 @@ impl GroupInviteUi {
             }
             this.review = Some(review);
         }
+        if this.sync_review_focus(bp, &f.app.state) {
+            // An already-ready receipt may have consumed its wake in this frame.
+            ui.ctx().request_repaint();
+        }
         this
+    }
+
+    fn park_review_focus(&mut self, bp: &mut BigPicture) -> bool {
+        let history = super::chat_history_id();
+        if self.review_focus.is_some_and(|id| id != history && bp.focus.current == Some(id))
+            && !bp.focus.moved
+        {
+            restore_focus_after_invite(bp, true, Some(history));
+            self.review_focus = Some(history);
+            return true;
+        }
+        false
+    }
+
+    fn sync_review_focus(&mut self, bp: &mut BigPicture, state: &client::State) -> bool {
+        let Some(id) = self.review_focus else { return false; };
+        if bp.focus.current != Some(id) || bp.focus.moved {
+            self.review_focus = None;
+            return false;
+        }
+        let Some(review) = &self.review else {
+            self.review_focus = None;
+            return false;
+        };
+        // begin() already checked the live relationship for this review.
+        let phase = self.review_presentation(state, &review.ticket).0;
+        // No actionable widget is registered during Waiting/Joining.
+        // A changed phase also gets no activation on its replacement frame.
+        (phase == 0 || id != review.ticket.widget_id(phase)) && self.park_review_focus(bp)
+    }
+
+    fn awaiting_review_focus(&self, bp: &BigPicture, ticket: &GroupInviteTicket) -> bool {
+        let history = super::chat_history_id();
+        self.review_focus == Some(history) && bp.focus.current == Some(history) && !bp.focus.moved
+            && self.review.as_ref().is_some_and(|r| &r.ticket == ticket)
+    }
+
+    fn restore_review_focus_on_paint(&mut self, bp: &mut BigPicture, ticket: &GroupInviteTicket,
+        id: Id, response: &egui::Response)
+    {
+        debug_assert!(self.awaiting_review_focus(bp, ticket));
+        debug_assert_eq!(response.id, id);
+        restore_focus_after_invite(bp, true, Some(id));
+        self.review_focus = Some(id);
+        self.presented = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
     }
 
     pub(super) fn store(mut self, bp: &BigPicture, ui: &Ui) {
@@ -612,7 +682,8 @@ impl GroupInviteUi {
         ticket: &GroupInviteTicket, phase: u8, id: Id, focused: bool, hit: bool, active: bool,
     ) {
         let frame = ui.ctx().cumulative_frame_nr();
-        if !active || !focused || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        if (!focused && !self.awaiting_review_focus(bp, ticket))
+            || !active || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
             || !bp.chat_visible(ticket.target, ui.ctx())
             || !ticket.allowed(&app.state, GroupInviteLogin::from_app(app))
             || self.presentation(&app.state, ticket, active).0 != phase
@@ -622,14 +693,19 @@ impl GroupInviteUi {
         }
         // The caller just registered this bubble in this pass. Both controller
         // and pointer need its actual fully visible response, not old geometry.
-        let response = ui.ctx().read_response(id);
-        let Some(r) = response.as_ref().filter(|r| r.enabled()
-            && r.layer_id == ui.layer_id() && r.rect == r.interact_rect
-            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(view)))
+        let Some(r) = current_group_invite_row(ui, view, id)
         else {
             self.retire_operation(id);
             return;
         };
+        if !focused {
+            self.retire_operation(id);
+            // The real row is fully registered, so this exact ticket may now
+            // take visual focus back. The handoff drains input and never acts.
+            self.restore_review_focus_on_paint(bp, ticket, id, &r);
+            ui.ctx().request_repaint();
+            return;
+        }
         let held = ui.ctx().input(|i| i.pointer.any_down()
             || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
         // A row first painted while an old confirmation is held cannot arm
@@ -652,6 +728,7 @@ impl GroupInviteUi {
                     .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Resolve));
                 self.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
                     destination_observed: false, phase: pending.map(GroupReviewPhase::Waiting).unwrap_or(GroupReviewPhase::Denied) });
+                self.review_focus = (bp.focus.current == Some(id)).then_some(id);
             }
             3 | 4 => {
                 let Some(review) = self.review.as_mut().filter(|r| &r.ticket == ticket) else { return; };
@@ -663,6 +740,7 @@ impl GroupInviteUi {
                 let member = Self::open_member(&app.state, &info);
                 if phase == 4 && member {
                     self.review = None;
+                    self.review_focus = None;
                     let destination = ChatTarget::Group(info.group_id, info.chat_id);
                     let origin = ticket.target;
                     let session = ticket.login;
@@ -697,6 +775,7 @@ impl GroupInviteUi {
                     review.at = std::time::Instant::now();
                     review.phase = pending.map(|p| GroupReviewPhase::Joining(p, info))
                         .unwrap_or(GroupReviewPhase::Denied);
+                    self.review_focus = (bp.focus.current == Some(id)).then_some(id);
                 }
             }
             _ => {}
@@ -3497,6 +3576,87 @@ mod tests {
         assert_eq!(ui.review_presentation(&state, b).0, 1);
         state.group_invite_previews.insert(b.reference.key(), Err("fixture late".into()));
         assert_eq!(ui.review_presentation(&state, b).0, 1); // old cache cannot satisfy or prevent a fresh nonce
+    }
+
+    #[test]
+    fn w53_m43c_review_focus_waits_for_the_exact_visible_invite() {
+        let (state, login, tickets) = group_ticket_fixture();
+        let [a, b] = tickets.as_slice() else { panic!("expected two invitations"); };
+        let target = a.target;
+        let mut bp = BigPicture::default();
+        let scroller = format!("chat-{target:?}");
+        bp.chat_follow = false;
+        bp.scroller(&scroller).pos = 93.25;
+        bp.scroller(&scroller).target = 100.0;
+        let history = super::super::chat_history_id();
+        let old = a.widget_id(3);
+        let next = a.widget_id(1);
+        let peer = b.widget_id(1);
+        assert_ne!(peer, next);
+        let info = model::GroupInviteInfo { key: a.reference.key(), group_id: 5, chat_id: 6,
+            name: "Same title".into(), avatar_url: None, member_count: 1, banned: false,
+            kick_expires: 0, expires: 20, already_member: false };
+        let mut review = GroupReview { ticket: a.clone(), at: std::time::Instant::now(),
+            phase: GroupReviewPhase::Preview(info, 7), destination_observed: false };
+        let mut invites = GroupInviteUi { login: Some(login), ..Default::default() };
+        invites.bind_view((target, false, 4));
+        invites.review_focus = Some(old);
+        bp.focus.current = Some(old);
+        // The prior actionable preview expires. Its still-live source can
+        // offer only a fresh preview, under a new phase-widget identity.
+        assert!(review.revalidate_destination(&state, 20));
+        invites.review = Some(review);
+        assert!(invites.sync_review_focus(&mut bp, &state));
+        assert_eq!(bp.focus.current, Some(history));
+        assert!(!invites.awaiting_review_focus(&bp, b));
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 220.0));
+        let rect = Rect::from_min_size(pos2(36.0, 40.0), vec2(180.0, 52.0));
+        let mut restored = false;
+        let mut rejected_peer_or_clip = false;
+        for (ticket, id, view, register, expect) in [
+            (b, peer, screen, true, false),
+            (a, next, Rect::from_min_max(screen.min, pos2(screen.max.x, rect.top() + 2.0)), true, false),
+            (a, next, screen, false, false), // previous response alone cannot lend geometry
+            (a, next, screen, true, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                if register {
+                    bp.focus.item(ui, id, rect, screen, super::super::Place::Page);
+                }
+                if invites.awaiting_review_focus(&bp, ticket)
+                    && let Some(row) = current_group_invite_row(ui, view, id)
+                {
+                    invites.restore_review_focus_on_paint(&mut bp, ticket, id, &row);
+                    restored = true;
+                } else {
+                    rejected_peer_or_clip |= bp.focus.current == Some(history);
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(restored, expect);
+        }
+        assert!(rejected_peer_or_clip);
+        assert_eq!(bp.focus.current, Some(next));
+        assert_eq!(bp.scroller(&scroller).pos, 93.25);
+        assert_eq!(bp.scroller(&scroller).target, 100.0);
+        // Focus restoration must not arm the old press/release; the exact
+        // replacement still needs its own neutral paint and fresh input.
+        assert!(!invites.new_operation(next, rect, 8, true, true));
+        assert!(!invites.new_operation(next, rect, 9, true, false));
+        assert!(invites.new_operation(next, rect, 10, true, true));
+
+        invites.review_focus = Some(history);
+        bp.focus.current = Some(history);
+        bp.focus.moved = false;
+        assert!(invites.awaiting_review_focus(&bp, a));
+        // Rapid category/visit return retires the old receipt and bookmark.
+        invites.bind_view((target, false, 5));
+        assert!(!invites.awaiting_review_focus(&bp, a));
+        assert!(!invites.new_operation(next, rect, 11, true, true));
     }
 
     #[test]
