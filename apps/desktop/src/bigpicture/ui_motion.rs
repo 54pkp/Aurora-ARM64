@@ -325,6 +325,7 @@ pub struct FocusRectSpring {
     current: Option<Rect>,
     target: Option<Rect>,
     elapsed: f64,
+    segment_start: f64,
     animating: bool,
     entrance_sample: bool,
 }
@@ -344,6 +345,7 @@ impl FocusRectSpring {
             current: None,
             target: None,
             elapsed: 0.0,
+            segment_start: 0.0,
             animating: false,
             entrance_sample: false,
         }
@@ -374,6 +376,7 @@ impl FocusRectSpring {
         self.current = None;
         self.target = None;
         self.elapsed = 0.0;
+        self.segment_start = 0.0;
         self.animating = false;
         self.entrance_sample = false;
     }
@@ -387,6 +390,7 @@ impl FocusRectSpring {
         self.current = Some(rect);
         self.target = Some(rect);
         self.elapsed = 0.0;
+        self.segment_start = 0.0;
         self.animating = false;
         self.entrance_sample = false;
     }
@@ -415,16 +419,9 @@ impl FocusRectSpring {
             .target
             .is_some_and(|prev_target| rect_approx_eq(prev_target, target, RECT_EPSILON_PX))
         {
-            if self.animating {
-                // The focus painter supplies the live rectangle on every
-                // pass. Do not restart a glide for subpixel movement, but
-                // keep its exact destination: the settling pass may be the
-                // last requested frame, and even a small shift can cross a
-                // physical-pixel edge at a fractional UI scale.
-                self.target = Some(target);
-            } else {
-                self.snap_to(target);
-            }
+            // Even a subpixel change may cross a physical-pixel edge
+            // on the final paint; keep the exact destination and deadline.
+            self.track_current_target(target);
             return;
         }
         if rect_approx_eq(current, target, RECT_EPSILON_PX) {
@@ -434,6 +431,7 @@ impl FocusRectSpring {
         self.start = Some(current);
         self.target = Some(target);
         self.elapsed = 0.0;
+        self.segment_start = 0.0;
         self.animating = true;
         self.entrance_sample = true;
     }
@@ -444,10 +442,15 @@ impl FocusRectSpring {
         if !rect_is_finite(target) {
             return;
         }
-        if self.animating {
-            self.target = Some(target);
-        } else {
+        if !self.animating || self.current == Some(target) {
             self.snap_to(target);
+        } else if self.target != Some(target) {
+            // Continue from the last painted rect on the unspent part of
+            // the glide. Replaying the earlier curve against a changed
+            // endpoint can jump through the new rect and then bounce back.
+            self.start = self.current;
+            self.segment_start = self.elapsed;
+            self.target = Some(target);
         }
     }
 
@@ -498,6 +501,7 @@ impl FocusRectSpring {
         }
         if !self.elapsed.is_finite() || self.elapsed < 0.0 {
             self.elapsed = 0.0;
+            self.segment_start = 0.0;
         }
         let dt = clamp_dt(dt);
         if dt == 0.0 {
@@ -512,7 +516,8 @@ impl FocusRectSpring {
         if duration <= 0.0 || self.elapsed >= duration - input_roundoff {
             self.snap_to(target);
         } else {
-            let t = (self.elapsed / duration).clamp(0.0, 1.0) as f32;
+            let t = ((self.elapsed - self.segment_start) / (duration - self.segment_start))
+                .clamp(0.0, 1.0) as f32;
             let eased = self.preset.ease(t);
             let next = lerp_rect(start, target, eased);
             if !rect_is_finite(next) {
@@ -976,6 +981,91 @@ mod tests {
         assert!(spring.is_animating());
         assert_eq!(spring.advance_frame(0.010, 6.0, true), Some(first));
         assert!(!spring.is_animating());
+    }
+
+    #[test]
+    fn m42m_live_focus_resize_after_dropped_present_never_paints_past_target() {
+        for hz in [60.0_f32, 120.0] {
+            let dt = 1.0 / hz;
+            let a = Rect::from_min_size(pos2(0.0, 20.0), vec2(40.0, 20.0));
+            let b = a.translate(vec2(240.0, 0.0));
+            let mut glide = FocusRectSpring::new();
+            glide.set_target(a, false);
+            glide.set_target(b, false);
+            glide.advance_frame(dt, dt, false);
+            let previous = glide.advance_frame(dt, dt, false).unwrap();
+
+            // Same logical focus, new size and position while a present is missing.
+            // The original start is now on the far side of the new live rect.
+            let scaled = Rect::from_min_size(pos2(40.0, 24.0), vec2(24.0, 28.0));
+            assert!(a.min.x < scaled.min.x && scaled.min.x < previous.min.x);
+            glide.track_current_target(scaled);
+            assert_eq!(glide.rect(), Some(previous));
+            let mut drawn = glide.advance_frame(dt, 2.0 * dt, false).unwrap();
+            assert!(
+                scaled.min.x < drawn.min.x && drawn.min.x < previous.min.x,
+                "{hz} Hz: first return frame went from {previous:?} past {scaled:?} to {drawn:?}"
+            );
+            assert!(scaled.max.x <= drawn.max.x && drawn.max.x <= previous.max.x);
+            assert!(previous.max.y <= drawn.max.y && drawn.max.y <= scaled.max.y);
+
+            let frames = (MotionPreset::FocusGlide.duration_secs() * hz).ceil() as usize;
+            let mut latest = scaled;
+            for elapsed_frames in 5..=frames {
+                // Continuous layout changes still end at the original deadline.
+                latest = latest.translate(vec2(-1.0, 0.0));
+                glide.track_current_target(latest);
+                let next = glide.advance_frame(dt, dt, false).unwrap();
+                assert!(latest.min.x <= next.min.x && next.min.x <= drawn.min.x);
+                assert_eq!(glide.is_animating(), elapsed_frames != frames);
+                drawn = next;
+            }
+            assert_eq!(drawn, latest);
+            assert_eq!(glide.advance_frame(dt, 3_600.0, false), Some(latest));
+            assert!(!glide.is_animating());
+        }
+    }
+
+    #[test]
+    fn m42m_focus_resize_reversal_reduced_motion_and_hidden_reentry_retire_old_glide() {
+        for hz in [60.0_f32, 120.0] {
+            let dt = 1.0 / hz;
+            let a = Rect::from_min_size(pos2(10.0, 20.0), vec2(40.0, 20.0));
+            let b = a.translate(vec2(240.0, 0.0));
+            let mut glide = FocusRectSpring::new();
+            glide.set_target(a, false);
+            glide.set_target(b, false);
+            let outward = glide.advance_frame(dt, dt, false).unwrap();
+            glide.set_target(a, false);
+            assert_eq!(glide.rect(), Some(outward));
+
+            let scaled = Rect::from_min_size(pos2(12.0, 25.0), vec2(52.0, 28.0));
+            glide.track_current_target(scaled);
+            assert_eq!(glide.advance_frame(dt, 3_600.0, true), Some(scaled));
+            assert!(!glide.is_animating());
+            assert_eq!(glide.advance_frame(dt, dt, false), Some(scaled));
+            assert!(!glide.is_animating());
+
+            // Reflow can put the live target exactly at the already-painted
+            // rect mid-flight. An invisible remainder must not keep waking.
+            glide.set_target(b, false);
+            let painted = glide.advance_frame(dt, dt, false).unwrap();
+            assert!(glide.is_animating());
+            glide.track_current_target(painted);
+            assert!(!glide.is_animating());
+            assert_eq!(glide.advance_frame(dt, dt, false), Some(painted));
+
+            // Focus::discard_ring_visuals resets the trajectory behind a drawer.
+            glide.set_target(b, false);
+            assert!(glide.is_animating());
+            glide.reset();
+            assert_eq!(glide.rect(), None);
+            assert_eq!(glide.target(), None);
+            let reopened = scaled.translate(vec2(30.0, 5.0));
+            glide.set_target(reopened, false);
+            assert_eq!(glide.advance_frame(dt, 3_600.0, false), Some(reopened));
+            assert!(!glide.is_animating());
+        }
     }
 
     #[test]
