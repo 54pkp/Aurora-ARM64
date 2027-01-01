@@ -6144,6 +6144,172 @@ mod tests {
 
 
     #[test]
+    fn m42d_storage_detail_same_label_replug_retires_projection_and_old_focus() {
+        let at = Instant::now();
+        let root = "/fixture/same-display-label/SteamLibrary";
+        let old_key = root_focus_volume(root, 41, at);
+        let current_key = VolumeKey {
+            mount: MountInstance { dev: old_key.mount.dev + 1, ..old_key.mount.clone() },
+            receipt: at + Duration::from_millis(1),
+            ..old_key.clone()
+        };
+        let settled_key = VolumeKey {
+            receipt: at + Duration::from_millis(2),
+            ..current_key.clone()
+        };
+        let old = ReadOnlyLibrarySelection::from_volume(&old_key);
+        let incomplete = ReadOnlyLibrarySelection::from_volume(&current_key);
+        let settled = ReadOnlyLibrarySelection::from_volume(&settled_key);
+        assert!(!old_key.same_instance(&current_key));
+        assert!(current_key.same_instance(&settled_key));
+
+        let old_name = "Former synthetic game";
+        let new_name = "Current synthetic game";
+        let fixture = |name: &str, bytes, free| {
+            let mut entry = w37_observed_entry(root, free, 42);
+            entry.cached_copies[0].name = name.into();
+            entry.cached_copies[0].base_bytes = bytes;
+            entry.breakdown.games_bytes = bytes;
+            entry
+        };
+        let former = fixture(old_name, 300_000, 100_000);
+        let unfinished = fixture(new_name, 40_000, 910_000);
+        let present = fixture(new_name, 40_000, 810_000);
+        let usage = |total, free, games: Option<u64>| VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(total, free),
+            categories: games.map(|games| local::storage_breakdown::VolumeCategoryTotals {
+                games, dlc: Some(0), ..Default::default()
+            }),
+        };
+        let old_usage = usage(550_000, 100_000, Some(300_000));
+        let incomplete_usage = usage(1_250_000, 910_000, None);
+        let settled_usage = usage(1_250_000, 810_000, Some(40_000));
+        let old_caption = accounted_capacity_caption(old_usage).unwrap();
+        let incomplete_caption = accounted_capacity_caption(incomplete_usage).unwrap();
+        let settled_caption = accounted_capacity_caption(settled_usage).unwrap();
+        assert_ne!(old_caption, incomplete_caption);
+        assert_ne!(old_caption, settled_caption);
+        assert_ne!(incomplete_caption, settled_caption);
+        let old_snapshot = VolumeSnapshot::Accounted {
+            receipt: old_key.receipt, entries: std::slice::from_ref(&former),
+            usage: old_usage, app_usage_complete: true, runtimes: &[],
+        };
+        let partial_snapshot = VolumeSnapshot::Accounted {
+            receipt: current_key.receipt, entries: std::slice::from_ref(&unfinished),
+            usage: incomplete_usage, app_usage_complete: false, runtimes: &[],
+        };
+        let fresh_snapshot = VolumeSnapshot::Accounted {
+            receipt: settled_key.receipt, entries: std::slice::from_ref(&present),
+            usage: settled_usage, app_usage_complete: true, runtimes: &[],
+        };
+        let old_visit = Id::unique("m42d-former-visit");
+        let incomplete_visit = Id::unique("m42d-incomplete-visit");
+        let fresh_visit = Id::unique("m42d-fresh-visit");
+        let old_game = GameLine { app_id: 42, name: old_name.into(), bytes: 300_000, kind: None };
+        let new_game = GameLine { app_id: 42, name: new_name.into(), bytes: 40_000, kind: None };
+        let old_game_focus = game_focus_id(old.root(), &old_game, 0).with(old.row_id());
+        let new_game_focus = game_focus_id(settled.root(), &new_game, 0).with(settled.row_id());
+        assert_ne!(old_game_focus, new_game_focus);
+
+        for (width, text) in [(710.0, 1.0), (340.0, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width + 40.0, 1450.0));
+            let pane = Rect::from_min_max(pos2(20.0, 10.0), screen.max - egui::vec2(20.0, 20.0));
+            let mut draw = |selected: &ReadOnlyLibrarySelection, current, visit,
+                requested: Option<Id>, press, all_data_hidden| {
+                if let Some(id) = requested { focus.current = Some(id); }
+                let mut frame = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let result = draw_observed(ui, &mut focus, pane, pane.top(), 1.0, text, true,
+                        selected, current, None, false, &[],
+                        |_| "Synthetic legacy caption must not be used".into(),
+                        Some(visit), DetailPresentation::default());
+                    let selected_focus = focus.current;
+                    let registered = focus.focused().is_some_and(|(rect, place)| place == Place::Page && pane.contains_rect(rect));
+                    let projection_key = detail_projection_key(ui.ctx());
+                    let geometry_key = detail_geometry_key(ui.ctx());
+                    let (projection, measured) = ui.ctx().data(|d| (
+                        d.get_temp::<DetailVisitProjection>(projection_key),
+                        d.get_temp::<(Id, Arc<MeasuredStorageGames>)>(geometry_key),
+                    ));
+                    frame = Some((result, selected_focus, registered, projection, measured));
+                });
+                textures.finish(&mut out);
+                let (result, selected_focus, registered, projection, measured) = frame.unwrap();
+                assert!(!result.manage && result.media.is_none());
+                if all_data_hidden {
+                    assert!(projection.is_none() && measured.is_none(),
+                        "unavailable or replug gap must drop the previous view and measured list");
+                }
+                let painted: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if shape.clip_rect.is_positive()
+                        && shape.clip_rect.intersects(text.galley.rect.translate(text.pos.to_vec2())) =>
+                            Some(text.galley.job.text.clone()),
+                    _ => None,
+                }).collect();
+                (result.back, selected_focus, registered, painted, projection)
+            };
+
+            let (_, id, shown, painted, former_projection) =
+                draw(&old, old_snapshot, old_visit, Some(old_game_focus), false, false);
+            assert!(shown);
+            assert_eq!(id, Some(old_game_focus));
+            assert!(painted.iter().any(|s| s == old_name) && painted.contains(&old_caption));
+            let former_projection = former_projection.unwrap();
+            assert_eq!(former_projection.content.1.categories(&[], false)[5], Some(100_000));
+
+            // An adjacent publish at the same display spelling is not a refresh
+            // of the old opened receipt. Keep Back but retire all old readouts.
+            let (back, id, _, painted, _) =
+                draw(&old, partial_snapshot, old_visit, None, true, true);
+            assert!(!back, "the old game press cannot activate Back across the replacement");
+            assert_eq!(id, Some(back_id()));
+            assert!(painted.contains(&t!("Storage changed").to_owned()));
+            assert!(!painted.contains(&old_caption) && !painted.contains(&incomplete_caption));
+            assert!(!painted.iter().any(|s| s == old_name) && !painted.iter().any(|s| s == new_name));
+
+            let (_, id, _, painted, _) =
+                draw(&old, VolumeSnapshot::RootMissing, old_visit, None, false, true);
+            assert_eq!(id, Some(back_id()));
+            assert!(painted.contains(&t!("Drive unavailable").to_owned()));
+            assert!(!painted.contains(&old_caption) && !painted.iter().any(|s| s == old_name));
+            let (back, id, visible, _, _) =
+                draw(&old, VolumeSnapshot::RootMissing, old_visit, None, true, true);
+            assert!(back && visible, "the stable recovery breadcrumb accepts a fresh Back");
+            assert_eq!(id, Some(back_id()));
+
+            // The host must open a new ticket; fresh capacity does not prove a
+            // complete game inventory. Re-entry may not inherit the old focus.
+            let (_, id, _, painted, new_projection) =
+                draw(&incomplete, partial_snapshot, incomplete_visit, None, false, false);
+            assert_eq!(id, Some(back_id()));
+            assert!(painted.contains(&incomplete_caption) && !painted.contains(&old_caption));
+            assert!(!painted.iter().any(|s| s == old_name) && !painted.iter().any(|s| s == new_name));
+            let new_projection = new_projection.unwrap();
+            assert!(new_projection.content.0.games.is_empty());
+            assert!(new_projection.content.1.inventory_unknown);
+            assert_eq!(new_projection.content.1.categories(&[], false), [None, None, None, None, None, Some(910_000)]);
+
+            let (_, _, _, painted, _) =
+                draw(&incomplete, fresh_snapshot, incomplete_visit, None, false, true);
+            assert!(!painted.contains(&incomplete_caption) && !painted.contains(&settled_caption));
+            let (_, _, _, painted, _) =
+                draw(&settled, fresh_snapshot, fresh_visit, None, false, false);
+            assert!(painted.contains(&settled_caption) && painted.iter().any(|s| s == new_name));
+            assert!(!painted.contains(&old_caption) && !painted.iter().any(|s| s == old_name));
+            let (_, id, visible, _, _) =
+                draw(&settled, fresh_snapshot, fresh_visit, Some(new_game_focus), false, false);
+            assert_eq!(id, Some(new_game_focus));
+            assert!(visible, "fresh full receipt registers the current game navigation stop");
+        }
+    }
+
+    #[test]
     fn w37_h54_empty_result_is_not_a_failed_scan() {
         let root = w37_observed_entry("/fixture/empty", 1024, 0);
         let receipt = Instant::now();
