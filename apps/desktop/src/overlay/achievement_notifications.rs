@@ -2072,6 +2072,106 @@ mod tests {
     }
 
     #[test]
+    fn m43j_same_frame_awards_keep_distinct_ids_across_renderer_and_launch_reentry() {
+        const APP: AppId = 7;
+        let start = 100;
+        let now = Instant::now() + Duration::from_secs(1);
+        let mut notices = Notifications::default();
+        notices.start_at(APP, start);
+        let (_, epoch) = notices.session.unwrap();
+        let immediate = Achievement {
+            name: "Same display title".into(),
+            icon: "same.png".into(),
+            unlocked: true,
+            ..Default::default()
+        };
+        let award = |body: &str| Achievement {
+            description: body.into(),
+            unlock_time: start,
+            ..immediate.clone()
+        };
+
+        // The real IPC lane omits the internal key. It reconciles once with
+        // the numeric lane without consuming the other same-name/icon awards.
+        notices.enqueue_stored_at(APP, &[immediate.clone(), immediate.clone()], now, start);
+        notices.enqueue_at(
+            APP,
+            epoch,
+            &[
+                (41, award("First")),
+                (42, award("Second")),
+                (42, award("Second replay")),
+                (43, award("Third")),
+            ],
+            now,
+            start,
+        );
+        notices.enqueue_stored_at(APP, &[immediate.clone()], now, start);
+        let wrong_game = Achievement { name: "Wrong game".into(), ..immediate.clone() };
+        notices.enqueue_at(APP + 1, epoch, &[(44, wrong_game.clone())], now, start);
+        notices.enqueue_stored_at(APP + 1, &[wrong_game], now, start);
+        assert_eq!(notices.advance(now, true), Some(now + PENDING_TOAST_TTL));
+        assert_eq!(notices.active.len(), 3);
+        assert_eq!(
+            notices.active.iter().map(|card| card.achievement.description.as_str()).collect::<Vec<_>>(),
+            ["", "Second", "Third"],
+            "same-frame awards retain one reconciled immediate card and two numeric siblings",
+        );
+
+        let [first, second, third] = notices.visible_signature_at(now);
+        assert!(first != 0 && first < second && second < third);
+        let paint = now + Duration::from_millis(250);
+        assert_eq!(notices.active[0].begin_paint_at(paint), Some(TOAST_DURATION));
+        assert_eq!(notices.active[1].visible_until.get(), None);
+        assert_eq!(
+            notices.advance(paint + Duration::from_secs(1), true),
+            Some(paint + TOAST_DURATION),
+            "another admission pass may not restart the already-painted card's clock",
+        );
+        assert_eq!(notices.visible_signature_at(paint), [first, second, third]);
+
+        // Renderer reconnect keeps consumed IDs, but retires both painted
+        // and offered cards and invalidates the previous poll generation.
+        let reconnect = now + Duration::from_secs(2);
+        notices.restart_renderer_at(APP, start + 2);
+        assert_eq!(notices.visible_signature_at(reconnect), [0; MAX_VISIBLE_TOASTS]);
+        let (_, new_epoch) = notices.session.unwrap();
+        assert_ne!(new_epoch, epoch);
+        let fresh = |body| Achievement { unlock_time: start + 2, ..award(body) };
+        notices.enqueue_at(APP, epoch, &[(44, fresh("Old callback"))], reconnect, start + 2);
+        notices.enqueue_stored_at(APP, &[immediate.clone()], reconnect, start + 2);
+        notices.enqueue_at(APP, new_epoch, &[(42, fresh("Old unlock"))], reconnect, start + 2);
+        assert_eq!(notices.advance(reconnect, true), None);
+        notices.enqueue_at(APP, new_epoch, &[(44, fresh("Fresh unlock"))], reconnect, start + 2);
+        assert_eq!(notices.advance(reconnect, true), Some(reconnect + PENDING_TOAST_TTL));
+        assert!(notices.active[0].id > third);
+        assert_eq!(notices.active[0].achievement.description, "Fresh unlock");
+
+        // A genuinely retired launch may reuse an in-app ID. A renderer
+        // reconnect alone must not recreate the retired session.
+        let next_launch = reconnect + Duration::from_secs(1);
+        notices.start_at(0, start + 3);
+        notices.restart_renderer_at(APP, start + 3);
+        assert!(notices.session.is_none());
+        notices.enqueue_at(APP, new_epoch, &[(42, fresh("Late unlock"))], next_launch, start + 3);
+        assert_eq!(notices.advance(next_launch, true), None);
+        notices.start_at(APP, start + 3);
+        let (_, launch_epoch) = notices.session.unwrap();
+        assert_ne!(launch_epoch, new_epoch);
+        notices.enqueue_at(
+            APP,
+            launch_epoch,
+            &[(42, Achievement { unlock_time: launch_epoch, ..award("New launch") })],
+            next_launch,
+            launch_epoch,
+        );
+        assert_eq!(notices.advance(next_launch, true), Some(next_launch + PENDING_TOAST_TTL));
+        assert_eq!(notices.active.len(), 1);
+        assert_eq!(notices.active[0].achievement.description, "New launch");
+    }
+
+
+    #[test]
     fn w37_same_second_quiet_cycles_revoke_old_poll_and_waiting_burst(){
         let mut n=Notifications::default();
         n.start(7);
