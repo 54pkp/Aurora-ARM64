@@ -326,6 +326,18 @@ fn retired_pending_action(previous: Option<Shown>, current: Option<Shown>) -> Op
     pending_action(old.view).filter(|&key| pending_action(new.view) != Some(key))
 }
 
+/// A confirmed change can temporarily replace the focused picker with an
+/// info row. Keep focus on its live Cancel (not a missing choice or another
+/// settings row), and only while the original presentation is continuous.
+fn pending_picker_cancel(previous: Option<Shown>, current: Option<Shown>) -> bool {
+    let (Some(old), Some(new)) = (previous, current) else { return false };
+    old.visit == new.visit
+        && new.frame.checked_sub(old.frame) == Some(1)
+        && offered_modes(old.view).next().is_some()
+        && offered_modes(new.view).next().is_none()
+        && pending_action(new.view) == Some(CANCEL)
+}
+
 fn unavailable_row() -> Row {
     // The explanation describes the policy, not a prior account's setting.
     Row::Info { label: t!("Steam Networking").into(), value: note(None) }
@@ -361,6 +373,12 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         focus_row(bp, KEY);
     }
 
+    if body && confirmation.is_none() && bp.focus.current == Some(row_id(KEY))
+        && pending_picker_cancel(previous_shown, shown)
+    {
+        // focus_row retires this frame's press before the new action is drawn.
+        focus_row(bp, CANCEL);
+    }
     rows.push(Row::Info { label: t!("More").into(), value: String::new() });
     let Some(shown) = shown else {
         bp.settings.listed_dropdown.retire_row(OVERLAY, row_id(KEY));
@@ -732,6 +750,44 @@ mod tests {
             drive(failed, false, false, vec![], &MODES);
             assert_eq!(drive(saved, false, true, vec![], &MODES).0, Some(None));
         }
+    }
+
+    #[test]
+    fn m43c_network_privacy_pending_picker_follows_current_cancel_and_readback() {
+        let v = visit(7, 8);
+        let never = NetworkShareView { mode: NEVER, published: true, ..Default::default() };
+        let mut gate = Gate::default();
+        gate.present(Some(v), 1, never, false, false, true, false);
+        let choice = gate.present(Some(v), 2, never, false, false, true, false).unwrap();
+        assert!(gate.accept(choice, never, true) && gate.stage(choice, 3));
+        gate.present(Some(v), 3, never, false, false, true, false);
+        let confirm = gate.present(Some(v), 4, never, false, false, true, false).unwrap();
+        let review = gate.confirmation.unwrap();
+        assert!(gate.accept(confirm, never, true));
+        assert_eq!(gate.take_confirmed(confirm, review), Some(3));
+
+        let pending = NetworkShareView { pending: Some(3), ..never };
+        let waiting = gate.present(Some(v), 5, pending, false, false, true, false).unwrap();
+        assert!(pending_picker_cancel(Some(confirm), Some(waiting)));
+        assert_eq!(pending_action(waiting.view), Some(CANCEL));
+        assert_eq!(observed_mode(waiting.view), t!("Never"));
+        assert!(!gate.accept(confirm, pending, true));
+        assert!(!pending_picker_cancel(Some(confirm), Some(Shown { frame: 4, ..waiting })));
+        assert!(!pending_picker_cancel(Some(confirm), Some(Shown { frame: 6, ..waiting })));
+        assert!(!pending_picker_cancel(Some(confirm), Some(Shown { visit: visit(7, 9), ..waiting })));
+        assert!(!pending_picker_cancel(Some(confirm), None));
+        let narrower = NetworkShareView { mode: 2, ..pending };
+        assert!(!pending_picker_cancel(Some(Shown { view: NetworkShareView { mode: 2, ..never }, ..confirm }),
+            Some(Shown { view: narrower, ..waiting })));
+        assert!(!pending_picker_cancel(Some(confirm),
+            Some(Shown { view: NetworkShareView { pending: Some(NEVER), ..never }, ..waiting })));
+
+        let failed = NetworkShareView { failed: Some(3), ..never };
+        let readback = gate.present(Some(v), 6, failed, false, false, true, false).unwrap();
+        assert_eq!(retired_pending_action(Some(waiting), Some(readback)), Some(CANCEL));
+        assert_eq!(pending_action(readback.view), Some(RETRY));
+        assert_eq!(observed_mode(readback.view), t!("Never"));
+        assert!(!gate.accept(waiting, failed, true));
     }
 
     #[test]
