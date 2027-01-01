@@ -4111,6 +4111,10 @@ impl PropertiesDropdownKind {
         !matches!(self, Self::Language)
     }
 
+    fn can_present(self, writes_ready: bool, running: bool, snapshot: bool) -> bool {
+        !self.requires_idle() || snapshot && (writes_ready || self == Self::SteamInput && running)
+    }
+
     fn is_updates(self) -> bool {
         matches!(self,Self::AutoUpdate|Self::BackgroundDownloads)
     }
@@ -4148,6 +4152,7 @@ struct PropertiesDropdownSession {
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
     steam_input_review: Option<SteamInputReview>,
+    steam_input_browse_only: bool,
     // A staged file is not an applied policy. Only this exact visible sheet
     // can take its token through the final compare, rename, sync and readback.
     steam_input_pending: Option<(u64, u8)>,
@@ -4190,7 +4195,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                steam_input_review: None, steam_input_browse_only: false, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
                 resolution_parent: None, resolution_backdrop: None, resolution_return_pending: false,
                 language_review: None,
             })
@@ -4250,6 +4255,9 @@ impl PropertiesDropdownSession {
     fn with_controller_witness<R>(&self, scope: Option<Id>, live: Option<SteamInputReview>,
         read_now: impl FnOnce() -> Option<Id>, action: impl FnOnce() -> R) -> Option<R>
     {
+        // This is the common last call before both stage and finish. A sheet
+        // opened during play never gains a write ticket, even if play ends.
+        if self.steam_input_browse_only { return None; }
         self.controller_witness_state(scope, live, read_now()).when_current(action)
     }
 
@@ -6791,6 +6799,19 @@ fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
 // policy entries ordered independently of the backend's persisted byte.
 const STEAM_INPUT_CHOICE_ORDER: [u8; 3] = [2, 0, 1];
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum SteamInputSheetAccess { Browse, Edit }
+
+impl SteamInputSheetAccess {
+    fn current(writes_ready: bool, running: bool) -> Option<Self> {
+        if running { Some(Self::Browse) } else { writes_ready.then_some(Self::Edit) }
+    }
+
+    fn allows_write(self, opened_readonly: bool) -> bool {
+        self == Self::Edit && !opened_readonly
+    }
+}
+
 fn steam_input_choice_index(value: u8) -> Option<usize> {
     STEAM_INPUT_CHOICE_ORDER.iter().position(|&choice| choice == value)
 }
@@ -6807,6 +6828,13 @@ fn w13_properties_steam_input_sheet_has_real_policy_indices_and_cancel_never_wri
     }
     assert_eq!(steam_input_choice_value(3), None);
     assert_eq!(steam_input_choice_index(255), None);
+    let browse = SteamInputSheetAccess::current(false,true).unwrap();
+    assert_eq!(browse,SteamInputSheetAccess::Browse);
+    assert!(!browse.allows_write(false) && !browse.allows_write(true));
+    assert_eq!(SteamInputSheetAccess::current(false,false),None);
+    let idle = SteamInputSheetAccess::current(true,false).unwrap();
+    assert!(!idle.allows_write(true), "exit must not promote a running-game sheet");
+    assert!(idle.allows_write(false));
     let review = SteamInputReview { mode: 0, family_mask: 15, revision: 9 };
     for outcome in [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Selected(3),
         SpDropdownOutcome::Selected(1)] {
@@ -12908,6 +12936,7 @@ fn draw_properties_inner(
     let op_busy = op_busy || transfer_state == manage::PropertiesTransferState::Active;
     let running = f.app.state.playing == Some(id);
     let language_write_ready = !op_busy && !running && !launch_pending && f.app.state.launching != Some(id);
+    let steam_input_access = SteamInputSheetAccess::current(language_write_ready, running);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13505,7 +13534,7 @@ fn draw_properties_inner(
         || !sheet.auto_review_current(auto_update_review)
         || !sheet.update_raw_current(update_policy_review)
         || (sheet.kind == PropertiesDropdownKind::Language && (!language_catalog_current || active_language_hold.is_some()))
-        || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
+        || !sheet.kind.can_present(language_write_ready, running, has_manage_snapshot))
     {
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
@@ -13557,7 +13586,18 @@ fn draw_properties_inner(
             bp.focus.set_first_page_entry(false);
             bp.focus.current = Some(bp.manage.property_tab.id());
             ui.ctx().request_repaint();
-        } else if state == ControllerWitnessState::ReadOnly {
+        } else if sheet.steam_input_browse_only != running {
+            // Do not promote an informational sheet or finish a staged edit after play starts.
+            // Retire its ticket/contact; a new activation on the visible parent is required.
+            retire_properties_dropdown(ui.ctx());
+            dropdown_session = None;
+            retired_dropdown = true;
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.set_first_page_entry(false);
+            reflow_opener = Some(sheet.kind.origin(id));
+            ui.ctx().request_repaint();
+        } else if sheet.steam_input_browse_only || state == ControllerWitnessState::ReadOnly {
             steam_input_readonly = true;
             if let Some(sheet) = dropdown_session.as_mut() { sheet.steam_input_pending = None; }
             // Never consume B/Cancel as a side effect of missing producer evidence.
@@ -13677,9 +13717,12 @@ fn draw_properties_inner(
             &language_observation))
             .with((orig_view.width().to_bits(), orig_view.height().to_bits(), s.to_bits(),
                 super::settings_paint::native_text_scale_pct(ui.ctx())));
+        let readonly_steam_reason = if sheet.steam_input_browse_only {
+            t!("Changes apply when the game restarts.|controller")
+        } else { t!("Not verified") };
         let readonly_steam_labels = steam_input_readonly.then(|| [
             t!("Disable Steam Input"), t!("Use the default settings"), t!("Enable Steam Input"),
-        ].map(|label| format!("{label} · {}", t!("Not verified"))));
+        ].map(|label| format!("{label} · {}", readonly_steam_reason)));
         let language_confirmation = sheet.language_review.and_then(|review| review.index(language_signature));
         if sheet.language_review.is_some() && language_confirmation.is_none() {
             sheet.language_review = None;
@@ -13853,6 +13896,7 @@ fn draw_properties_inner(
                 && (dd_kind != PropertiesDropdownKind::SteamInput || (!ui.ctx().will_discard()
                     && ui.ctx().current_pass_index() == 0
                     && !steam_input_readonly
+                    && steam_input_access.is_some_and(|access| access.allows_write(sheet.steam_input_browse_only))
                     && sheet.controller_witness_state(roster_scope, current_steam_input_review(id),
                         current_property_pad_witness(ui.ctx(), roster_scope)) == ControllerWitnessState::Current)) =>
             {
@@ -16611,7 +16655,7 @@ fn draw_properties_inner(
 
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     let new_sheet = active_dropdown.and_then(|kind| {
-        if (kind.requires_idle() && (!language_write_ready || !has_manage_snapshot))
+        if !kind.can_present(language_write_ready, running, has_manage_snapshot)
             || (kind == PropertiesDropdownKind::Language && active_language_hold.is_some())
         {
             return None;
@@ -16638,6 +16682,7 @@ fn draw_properties_inner(
                 return None;
             }
             sheet.steam_input_review = Some(review);
+            sheet.steam_input_browse_only = steam_input_access? == SteamInputSheetAccess::Browse;
             sheet.steam_input_devices = Some(devices);
             sheet.steam_input_scope = roster_scope;
         }
@@ -17753,6 +17798,7 @@ mod tests {
                 open_controller(&mut bp, APP, 0.4, true);
                 let target = Id::unique(("properties-controller-target", APP));
                 let face = Id::unique(("properties-controller-face", APP));
+                let reset = Id::unique(("properties-controller-face-inherit", APP));
                 // Negative entry only: briefly hide this exact synthetic
                 // copy from both in-memory projections, never a real path.
                 let omit_copy = std::cell::Cell::new(false);
@@ -17834,7 +17880,9 @@ mod tests {
                         if let Some((rect, Place::Page)) = bp.focus.focused()
                             && bp.focus.current == Some(row)
                             && view.shrink2(vec2(0.0, 94.0)).contains_rect(rect) {
-                            let title = if row == target { t!("Virtual controller target") } else { t!("Controller button labels") };
+                            let title = if row == target { t!("Virtual controller target") }
+                                else if row == reset { t!("Follow global") }
+                                else { t!("Controller button labels") };
                             let explicit = crate::bigpicture::qa_state::lookup_explicit_label(Some(row), rect);
                             let shapes = frame_shapes.borrow();
                             // Stacked/card rows publish an explicit label. The inline
@@ -17921,6 +17969,42 @@ mod tests {
                 let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
                 assert_eq!(bp.focus.current, moved, "readback cannot steal explicitly moved focus");
 
+                // Exercise the actual third Properties row (not just the JSON setter).
+                let original = mailbox.pref_for_test(APP);
+                let other = mailbox.pref_for_test(OTHER);
+                assert_eq!(original.face_layout, Some(FaceButtonLayout::NintendoABXY));
+                let (scroll, _) = reveal(&mut bp, &mut tick, reset);
+                quiet(&mut bp, &mut tick, scroll);
+                let before = mailbox.counts();
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 1, before.1));
+                assert!(mailbox.reply(false));
+                let failed = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                assert!(failed.iter().any(|s| s == t!("Could not save controller settings.")));
+                assert_eq!(mailbox.pref_for_test(APP), original);
+                quiet(&mut bp, &mut tick, scroll);
+                bp.focus.current = Some(reset);
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 1, before.1 + 1), "Retry reads; it never repeats the reset");
+                assert!(mailbox.reply(true));
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                let (scroll, _) = reveal(&mut bp, &mut tick, reset);
+                quiet(&mut bp, &mut tick, scroll);
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (before.0 + 2, before.1 + 1));
+                assert!(mailbox.reply(true));
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                quiet(&mut bp, &mut tick, scroll);
+                let restored = mailbox.pref_for_test(APP);
+                assert_eq!(restored.face_layout, None);
+                assert_eq!(restored.target, original.target);
+                assert_eq!(mailbox.pref_for_test(OTHER), other);
+                assert_eq!(mailbox.counts(), (before.0 + 2, before.1 + 1));
+                mailbox.set_global_face_for_test(FaceButtonLayout::NintendoABXY);
+
                 for retire in 0..4 {
                     let (scroll, _) = reveal(&mut bp, &mut tick, target);
                     quiet(&mut bp, &mut tick, scroll);
@@ -17957,6 +18041,13 @@ mod tests {
                     assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
                     assert_eq!(mailbox.counts().0, before.0 + 1);
                     assert_ne!(bp.focus.current, Some(target), "new or uncovered visit cannot revive the old focus bookmark");
+                    if retire == 0 {
+                        let (s, _) = reveal(&mut bp, &mut tick, face);
+                        let ink = tick(&mut bp, Some(APP), s, None, false, false, vec![]);
+                        assert!(ink.iter().any(|x| x == face_layout_label(FaceButtonLayout::NintendoABXY)));
+                        assert!(ink.iter().any(|x| x == t!("Global settings")));
+                        assert_eq!(mailbox.pref_for_test(APP).face_layout, None);
+                    }
                 }
                 // A Controller route does not itself confer a read or write
                 // permission. Exercise a new visit with a covered real body,
@@ -24545,7 +24636,7 @@ mod tests {
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
-                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None,
+                steam_input_review: None, steam_input_browse_only: false, steam_input_pending: None, steam_input_devices: None, steam_input_scope: None,
                 auto_update_expected: (kind==PropertiesDropdownKind::AutoUpdate).then_some(0),
                 update_policy_review: kind.is_updates().then_some(UpdatePolicyReview{
                     auto:0,background:0,global_auto:Some(true),global_auto_revision:1,hard_gate:Some(true),global_background:Some(false)}),
@@ -28259,10 +28350,26 @@ mod tests {
         let kind = PropertiesDropdownKind::SteamInput;
         let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: kind.tab() };
         let frame = ctx.cumulative_frame_nr();
+        assert!(kind.can_present(false, true, true));
+        assert!(!kind.can_present(false, true, false));
+        assert!(!PropertiesDropdownKind::AutoUpdate.can_present(false, true, true));
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame).unwrap();
+        sheet.steam_input_browse_only = true;
+        let roster = Some(Id::new(("roster", 42)));
+        let devices = Some(Id::new(("pad", 1)));
+        sheet.steam_input_scope = roster;
+        sheet.steam_input_devices = devices;
         sheet.back = Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42)));
         sheet.preference_key = Some(Id::new(scope));
         sheet.steam_input_review = Some(SteamInputReview { mode: 0, family_mask: 15, revision: 7 });
+        assert_eq!(sheet.controller_witness_state(roster, sheet.steam_input_review, devices),
+            ControllerWitnessState::Current, "the no-write case must start with valid evidence");
+        let mut calls = 0;
+        for _ in ["stage", "finish"] {
+            assert_eq!(sheet.with_controller_witness(roster, sheet.steam_input_review, || devices,
+                || { calls += 1; }), None);
+        }
+        assert_eq!(calls, 0);
         ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
         assert!(!dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(8)));
         assert!(dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));

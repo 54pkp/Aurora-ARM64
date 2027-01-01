@@ -174,6 +174,12 @@ impl GameVirtualControllerStore {
         entry.face_layout = Some(face_layout);
         true
     }
+
+    fn clear_face_layout(&mut self, app_id: model::AppId) -> bool {
+        // Inheritance is absence, never a copy of today's global label.
+        app_id != 0 && self.games.get_mut(&app_id)
+            .is_some_and(|row| row.face_layout.take().is_some())
+    }
 }
 
 fn virtual_targets_path() -> PathBuf {
@@ -262,6 +268,10 @@ impl PolicyRead {
     pub(in crate::bigpicture) fn next_target(&self) -> VirtualReviewChoice {
         VirtualReviewChoice::Target(cycle_optional_target(self.review.pref.target, 1))
     }
+    pub(in crate::bigpicture) fn face_reset_choice(&self) -> Option<VirtualReviewChoice> {
+        (!self.device_face_override() && self.review.pref.face_layout.is_some())
+            .then_some(VirtualReviewChoice::InheritFace)
+    }
     pub(in crate::bigpicture) fn effective_face(&self) -> FaceButtonLayout {
         use client::device_emulation::FaceButtonLayout::{Xbox, Nintendo};
         match self.device.face_layout {
@@ -323,6 +333,9 @@ fn prepare_policy_at(path: &Path, app: model::AppId, before: &PolicyRead, choice
     match choice {
         VirtualReviewChoice::Target(value) => { next.set_target_override(app, value); }
         VirtualReviewChoice::Face(value) => { next.set_face_layout(app, value); }
+        VirtualReviewChoice::InheritFace => {
+            if before.device_face_override() || !next.clear_face_layout(app) { return Err(policy_error()); }
+        }
     }
     stage_policy_change(path, bytes, &current, next)
 }
@@ -502,6 +515,12 @@ mod property_io {
         pub(in crate::bigpicture) fn replace_device(&self) {
             self.0.lock().unwrap().device += 1;
         }
+        pub(in crate::bigpicture) fn pref_for_test(&self, app: model::AppId) -> VirtualControllerPref {
+            self.0.lock().unwrap().store.get(app)
+        }
+        pub(in crate::bigpicture) fn set_global_face_for_test(&self, value: FaceButtonLayout) {
+            self.0.lock().unwrap().store.global_face_layout = value;
+        }
         pub(in crate::bigpicture) fn counts(&self) -> (usize, usize) {
             let state = self.0.lock().unwrap();
             (state.saves, state.reads)
@@ -515,6 +534,7 @@ mod property_io {
                     match choice {
                         VirtualReviewChoice::Target(value) => store.set_target_override(scope.app, value),
                         VirtualReviewChoice::Face(value) => store.set_face_layout(scope.app, value),
+                        VirtualReviewChoice::InheritFace => store.clear_face_layout(scope.app),
                     };
                 }
                 let read = Self::read(&store, scope.app);
@@ -862,6 +882,7 @@ impl VirtualReviewSnapshot {
 pub(in crate::bigpicture) enum VirtualReviewChoice {
     Target(Option<EmulatedDevice>),
     Face(FaceButtonLayout),
+    InheritFace,
 }
 
 fn open_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, app_id: model::AppId)
@@ -904,6 +925,7 @@ fn commit_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, 
         match choice {
             VirtualReviewChoice::Target(target) => next.set_target_override(app_id, target),
             VirtualReviewChoice::Face(face) => next.set_face_layout(app_id, face),
+            VirtualReviewChoice::InheritFace => next.clear_face_layout(app_id),
         }
     }).map(|_| ())
 }
@@ -2051,6 +2073,18 @@ mod tests {
         assert_eq!(load_saved_face_layout_from_path(&path, a), Some(XboxABXY));
         assert_eq!(load_saved_face_layout_from_path(&path, b), Some(NintendoABXY));
         assert_eq!(load_saved_face_layout_from_path(&path, 0), None);
+        let mut store = load_virtual_store_from_path(&path);
+        // Explicitly copying the global value is not reset.
+        assert!(commit_virtual_change_at(&path, &mut store, |s| s.set_face_layout(a, NintendoABXY)).unwrap());
+        assert_eq!(store.get(a).face_layout, Some(NintendoABXY));
+        assert!(commit_virtual_change_at(&path, &mut store, |s| s.clear_face_layout(a)).unwrap());
+        assert_eq!(store.get(a).face_layout, None);
+        assert_eq!(load_saved_face_layout_from_path(&path, a), Some(NintendoABXY));
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(json["games"]["42"].get("face_layout").is_none());
+        json["global_face_layout"] = serde_json::json!("XboxABXY");
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, a), Some(XboxABXY));
     }
 
     #[test]
@@ -2168,6 +2202,32 @@ mod tests {
         assert_eq!(disk["games"]["42"]["annotation"], "keep");
         assert!(disk["games"]["42"].get("face_layout").is_none());
         assert_eq!(load_virtual_store_from_path(&path).resolved_target(42, XboxSeries), DualSense);
+        // Route the exact row choice through stage/compare/publish/readback.
+        let inherited = receipt(&path);
+        assert_eq!(inherited.face_reset_choice(), None);
+        prepare_policy_at(&path, 42, &inherited, VirtualReviewChoice::Face(FaceButtonLayout::XboxABXY))
+            .unwrap().publish(&path, || true).unwrap();
+        let explicit = receipt(&path);
+        let reset = explicit.face_reset_choice().unwrap();
+        let mut device = explicit.clone();
+        device.device.face_layout = Some(client::device_emulation::FaceButtonLayout::Nintendo);
+        assert_eq!(device.face_reset_choice(), None);
+        assert!(prepare_policy_at(&path,42,&device,reset).is_err());
+        assert!(prepare_policy_at(&path,77,&explicit,reset).is_err());
+        assert!(prepare_policy_at(&path,42,&explicit,reset).unwrap().publish(&path,||false).is_err());
+        let mut external: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        external["future"]["n"] = serde_json::json!(2);
+        external["games"]["77"]["face_layout"] = serde_json::json!("NintendoABXY");
+        let stale = prepare_policy_at(&path,42,&explicit,reset).unwrap();
+        std::fs::write(&path,serde_json::to_vec(&external).unwrap()).unwrap();
+        assert!(stale.publish(&path,||true).is_err());
+        let fresh = receipt(&path);
+        let actual = prepare_policy_at(&path,42,&fresh,fresh.face_reset_choice().unwrap()).unwrap()
+            .publish(&path,||true).unwrap();
+        external["games"]["42"].as_object_mut().unwrap().remove("face_layout");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(actual.0.as_deref().unwrap()).unwrap(), external);
+        assert_eq!(actual.1.per_game_target_override(42),Some(DualSense));
+        assert_eq!(receipt(&path).face_reset_choice(),None);
         let missing = directory.path().join("absent.json");
         let fresh = receipt(&missing);
         let pending = prepare_policy_at(&missing, 42, &fresh, choice).unwrap();
