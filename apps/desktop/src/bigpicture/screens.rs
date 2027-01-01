@@ -15153,7 +15153,11 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     // Stamp both Detail variants: the Gear Host consumes the legacy receipt,
     // while ordinary Detail actions consume the more precise current-copy key.
     // An accepted and terminal move between consecutive paints must retire both.
+    // The move snapshot belongs to the Linux ARM64 Downloads backend.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let move_stamp = Library::detail_move_stamp(state, id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let move_stamp = None;
     let key = detail_move_receipt(key, move_stamp);
     let legacy_key = detail_move_receipt(legacy_key, move_stamp);
     DetailPrimaryScope { key, legacy_key, actionable: allowed, family_start, ordinary, cancel_scope }
