@@ -1005,19 +1005,23 @@ mod tests {
     #[test]
     fn w52_layout_checklist_one_save_after_multiple_edits_and_last_guard() {
         use OskInputLanguage::*;
-        let mut actual=OskPreferences{enabled_languages:vec![EnUsQwerty,ZhCnPinyin],current_layout:Some(EnUsQwerty),..Default::default()};
+        let mut actual=OskPreferences{enabled_languages:vec![RuRu,EnUsQwerty],current_layout:Some(EnUsQwerty),..Default::default()};
         let before=actual.clone();
         let mut d=LayoutValues::new(before.clone());
-        assert!(d.choose(Item::Check(RuRu)));
+        assert!(d.choose(Item::Check(ZhCnPinyin)));
         assert!(d.choose(Item::Check(EnUsQwerty)));
         assert!(d.choose(Item::Check(ZhCnPinyin)));
         assert!(!d.choose(Item::Check(RuRu)));
         assert!(d.choose(Item::Check(EnUsQwerty)));
+        // Rechecking restores Qwerty behind Russian, giving it a real predecessor.
+        assert_eq!(d.next.enabled_languages, [RuRu,EnUsQwerty]);
+        assert!(!d.choose(Item::Earlier(RuRu)));
         assert!(d.choose(Item::Earlier(EnUsQwerty)));
         assert_eq!(actual,before);
         let mut saves=0;
         assert!(d.commit(&mut actual,|old,next|{assert_eq!(old,&before);saves+=1;assert_eq!(next.enabled_languages,vec![EnUsQwerty,RuRu]);Ok(())}).unwrap());
         assert_eq!(saves,1);
+        assert_eq!(actual.enabled_languages, [EnUsQwerty,RuRu]);
         assert_eq!(actual.current_layout,Some(EnUsQwerty));
     }
     #[test]

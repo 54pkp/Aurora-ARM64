@@ -630,7 +630,12 @@ use crate::test_textures::FrameTextures;
         assert!(editor.take_events(13).is_empty());
         let mut raw = vec![key(Key::Enter, true), Event::Ime(ImeEvent::Commit("local".into()))];
         editor.capture(14, take_report_text(&mut raw, true, true));
-        let pending = editor.take_events(14);
+        assert!(raw.is_empty(), "the editor owns the raw input exactly once");
+        let mut pending = editor.take_events(14);
+        // Capture preserves the IME event for the owning editor. The frame
+        // converts it to text only after reserving that frame's Done action.
+        assert_eq!(pending, [key(Key::Enter, true), Event::Ime(ImeEvent::Commit("local".into()))]);
+        assert!(normalize_report_ime(&mut pending, &mut editor.native_ime_composing));
         assert_eq!(pending, [key(Key::Enter, true), Event::Text("local".into())]);
         assert!(!pending.iter().any(fresh_report_enter));
         assert!(fresh_report_enter(&key(Key::Enter, false)));

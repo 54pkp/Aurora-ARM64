@@ -1291,8 +1291,13 @@ fn draw_scoped_action(ui: &Ui, focus: &mut Focus, row: Option<QuickRow>, key: Id
         // otherwise consume a controller A on that logical row.
         let _ = focus.take_press();
     }
-    let hit_clip = if !stable || (pointer_released && !release_matches) { Rect::NOTHING }
-        else { visible.intersect(clip) };
+    // Egui assigns a new down using the preceding paint. A restored, permitted
+    // row must publish its true hit geometry even while rejecting the old up.
+    // Give Focus the click witness so rejection cannot move focus or play a cue.
+    let hit_clip = if target.is_some() { visible.intersect(clip) } else { Rect::NOTHING };
+    if registered && (!stable || (pointer_released && !release_matches)) {
+        focus.witness_next_pointer_click(id, None);
+    }
     let hit = registered.then(|| focus.item(ui, id, rect, hit_clip, place));
     if stable && pointer_down && pointer_pos.is_some_and(contains)
         && let Some(contact) = contact

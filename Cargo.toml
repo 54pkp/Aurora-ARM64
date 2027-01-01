@@ -76,6 +76,13 @@ strip = true
 [profile.dev]
 debug = "line-tables-only"
 
+# The desktop test binary combines the UI, runtime and platform suites.
+# Keep test assertions and optimization inherited. Split backend work into
+# smaller units and omit debug info only for this package's test build.
+[profile.test.package.aurora]
+debug = false
+codegen-units = 64
+
 # Fast image decoding even in debug builds; no debug info for dependencies.
 [profile.dev.package."*"]
 opt-level = 2

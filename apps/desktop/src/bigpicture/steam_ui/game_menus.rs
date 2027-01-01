@@ -19431,8 +19431,20 @@ mod tests {
             let (labels, actions) = tick(app, &mut bp, &mut textures, true, vec![]);
             assert!(has_label(&labels, &ui::bytes(2048)));
             assert!(!has_label(&labels, t!("Rescan libraries")) && !bp.focus.exists(scan));
-            assert!([rail.id(), move_id, verify_id, manage_id].contains(&bp.focus.current.unwrap()));
+            // Returning to an action parks its ID in preferred. The retiring
+            // frame is paused, so it cannot consume the old A on the new row.
+            let fallback = bp.preferred.expect("retired Rescan must nominate a fallback");
+            assert!([rail.id(), move_id, verify_id, manage_id].contains(&fallback));
+            assert!(bp.focus.current.is_none_or(|row| row == fallback));
             assert!(actions.is_empty(), "retiring the Rescan must not replay A onto Move, Verify or Manage");
+
+            // Check exactly the next input-free paint: a permanently missing
+            // focus, a different row, or a deferred action is still a failure.
+            let (labels, actions) = tick(app, &mut bp, &mut textures, false, vec![]);
+            assert_eq!(bp.focus.current, Some(fallback));
+            assert!(bp.focus.exists(fallback) && !bp.focus.exists(scan));
+            assert!(has_label(&labels, &ui::bytes(2048)) && !has_label(&labels, t!("Rescan libraries")));
+            assert!(actions.is_empty(), "a neutral repaint must not dispatch the retired edge");
         });
     }
 

@@ -8310,7 +8310,8 @@ fn w53_perf_choice_frame(
         passes += 1;
         if discard.is_some() && passes > 1 { return; }
         if !visible {
-            ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.left() + 1.0, screen.bottom())));
+            // Fully covered, not a positive viewport too narrow to host one row.
+            ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.left(), screen.bottom())));
         }
         if discard == Some(false) { ui.ctx().request_discard("discard before preset paint"); }
         drawer.paint_preset_frame_scoped(ui, screen, scale, labels, true);
@@ -8408,6 +8409,7 @@ fn w53_qam_preset_confirm_rejects_hidden_discarded_reflow_or_changed_scope() {
             &[], case != 0, discard);
         assert_eq!(passes, if discard.is_some() { 2 } else { 1 });
         assert_eq!(painted, case >= 3, "missing/hidden output differs from a real completed option");
+        assert!(drawer.perf_profile.preset_preview.is_open(), "case {case}: no selection on first paint");
         let screen = if case == 3 { full.shrink(20.0) } else { full };
         let scale = if case == 4 { 1.5 } else { 1.0 };
         if case == 5 { drawer.preset_frame_scope.as_mut().unwrap().launch_epoch += 1; }
@@ -8424,6 +8426,19 @@ fn w53_qam_preset_confirm_rejects_hidden_discarded_reflow_or_changed_scope() {
                 "case {case}: a fresh A after the new actual paint still works");
         }
     }
+}
+
+#[test]
+fn w53_qam_preset_unusable_positive_viewport_dismisses_without_a_choice() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut drawer = w52_preset_presentation_fixture(Instant::now() + Duration::from_secs(60));
+    let sliver = Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 720.0));
+    let (_, painted) = w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, sliver, 1.0, 1.0,
+        &[], true, None);
+    assert!(!painted && !drawer.perf_profile.preset_preview.is_open());
+    assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None);
 }
 
 #[test]
@@ -8558,7 +8573,8 @@ fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
     let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
     let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
     for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
-    let rect=drawer.preset_presented().expect("prior actual full row").rect;
+    let proof=drawer.preset_presented().expect("prior actual full row");
+    let (id, rect)=(proof.id, proof.rect);
     let labels=super::system::armada_power::ArmadaPowerProfile::ALL
         .map(|preset|preset.label(i18n::language()));
     let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(3.0),events:vec![
@@ -8570,13 +8586,45 @@ fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
         assert!(drawer.footer_scope(ui.ctx()).target_rect().is_none());
     });
     crate::test_textures::finish_frame(&ctx, &mut out);
+    // A smaller viewport refits the picker: prove the selected row is whole
+    // there, then scroll it partially outside the real list's hit region.
+    let short=Rect::from_center_size(screen.center(),vec2(screen.width()*0.5,rect.height()*2.0));
+    let mut row=Rect::NOTHING;
+    let mut scroll=0.0;
     for i in 0..4 {
+        let events=match i {
+            1=>vec![egui::Event::PointerMoved(row.center())],
+            2=>vec![egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:vec2(0.0,-scroll),
+                phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:egui::Modifiers::NONE}],
+            _=>vec![],
+        };
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(4.0+i as f64*0.25),
-            ..Default::default()},|ui|{
-            ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(rect.center().x,screen.bottom())));
+            events,..Default::default()},|ui|{
+            ui.set_clip_rect(short);
             assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,true));
-            assert!(drawer.preset_presented().is_none(),"partial option paint is not a full effective focus");
-            assert!(drawer.qa_snapshot().1.is_none());
+            let hit=ui.ctx().viewport(|v| v.this_pass.widgets.get(id).map(|w| w.interact_rect))
+                .expect("same option must have an actual hit in this pass");
+            if i==0 {
+                row=hit;
+                assert!(short.contains_rect(row) && row.height()==rect.height());
+                let list_top=ui.ctx().viewport(|v| (0..4usize)
+                    .filter_map(|i| v.this_pass.widgets.get(Id::unique(("sp-dropdown-opt","",i))))
+                    .map(|w| w.interact_rect).filter(|r| r.is_positive())
+                    .map(|r| r.top()).fold(f32::INFINITY, f32::min));
+                // Clip the row at the list edge, while its full layout still fits the outer viewport.
+                scroll=row.top()-list_top+row.height()*0.125;
+                assert!(scroll.is_finite() && scroll>0.0);
+            } else if i==1 {
+                let proof=drawer.preset_presented().expect("refitted option fully visible");
+                assert_eq!((proof.id,proof.rect),(id,row));
+            } else {
+                assert!(short.contains_rect(row.translate(vec2(0.0,-scroll))));
+                assert!(hit.is_positive() && hit.height()<row.height(),"must be a partial current hit");
+                assert!(drawer.perf_profile.preset_preview.is_open());
+                assert!(drawer.preset_presented().is_none(),"partial option paint is not a full effective focus");
+                assert!(drawer.qa_snapshot().1.is_none());
+                assert!(drawer.footer_scope(ui.ctx()).target_rect().is_none());
+            }
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
     }

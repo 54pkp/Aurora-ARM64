@@ -15667,7 +15667,13 @@ mod tests {
         let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(0);
         card.app_id = 4_080_000_751; // Synthetic URL namespace on this fake loader.
         card.title = "Synthetic long game name that cannot fit in a narrow capsule".into();
-        for (featured, width, height) in [(false, 64.0, 96.0), (true, 552.0, 258.0)] {
+        // The same long title can wrap on a tall missing poster, but not
+        // on a short one. A wide header fits the whole title in one row.
+        for (featured, width, height, expected_rows) in [
+            (false, 64.0, 96.0, 2),
+            (false, 64.0, 46.0, 1),
+            (true, 552.0, 258.0, 1),
+        ] {
             ctx.forget_all_images();
             let rect = Rect::from_min_size(pos2(80.0, 70.0), vec2(width, height));
             let header = art::header(card.app_id);
@@ -15735,7 +15741,10 @@ mod tests {
                     text.galley.elided, !featured,
                     "only the very narrow test card should elide"
                 );
-                assert_eq!(text.galley.rows.len(), 1);
+                assert_eq!(
+                    text.galley.rows.len(), expected_rows,
+                    "missing title rows for {width}x{height}, focused={focused}"
+                );
                 assert_eq!(text.fallback_color, SpPalette::HIGH_EMPHASIS);
                 let actual = Rect::from_min_size(text.pos, text.galley.size());
                 assert!(clip.expand(0.5).contains_rect(actual));
