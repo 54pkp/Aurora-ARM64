@@ -7157,6 +7157,20 @@ fn client_confirmation(restart: bool) -> (&'static str, &'static str, &'static s
     }
 }
 
+fn steam_power_safety_note(in_game: bool, power: &PowerStatus) -> Option<&'static str> {
+    if in_game {
+        None
+    } else if power.indeterminate.is_some() {
+        Some(t!(
+            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+        ))
+    } else if power.in_flight.is_some() {
+        Some(t!("The request may still be sent and complete even if you leave this page; do not send it again."))
+    } else {
+        None
+    }
+}
+
 fn steam_power_model(
     in_game: bool,
     power: &PowerStatus,
@@ -7173,15 +7187,8 @@ fn steam_power_model(
             t!("Session and desktop controls are available from the launcher after the game closes.")
                 .to_owned(),
         );
-    } else if power.indeterminate.is_some() {
-        notes.push(t!(
-            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
-        ).to_owned());
-    } else if power.in_flight.is_some() {
-        notes.push(
-            t!("The request may still be sent and complete even if you leave this page; do not send it again.")
-                .to_owned(),
-        );
+    } else if let Some(note) = steam_power_safety_note(in_game, power) {
+        notes.push(note.to_owned());
     } else if power.supported && (power.loading || power.capabilities.is_none()) {
         notes.push(t!("Checking what system power actions are available…").to_owned());
     }
@@ -7224,6 +7231,44 @@ fn steam_power_model(
         desktop_switch_available,
         status_notes: notes,
     }
+}
+
+fn steam_power_cancel_disclosure(
+    label: &str, id: Id, focused: bool, first_note_presented: bool,
+    model: &steam_ui::modals::PowerModalModel, power: &PowerStatus,
+) -> Option<String> {
+    if !focused || id != menu_id("power-cancel") || !first_note_presented {
+        return None;
+    }
+    let note = steam_power_safety_note(model.in_game, power)?;
+    model.status_notes.first().filter(|first| first.as_str() == note)?;
+    Some(format!("{label}. {note}"))
+}
+
+/// Offer stable focused copy only after this modal's retained paint.
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_power_with_reader(
+    ui: &mut Ui, focus: &mut Focus, scroll: &mut Scroller, screen: Rect,
+    page_scale: f32, picture_scale: f32, extent: f32, stick_delta: f32,
+    active: bool, focused: bool, prior_focus: Option<Id>,
+    model: &steam_ui::modals::PowerModalModel, power: &PowerStatus, client_ready: [bool; 2],
+    root: Option<steam_ui::modals::PowerRootGeometry>,
+) -> (Option<steam_ui::modals::PowerModalItemAction>, bool) {
+    let (intent, first_note_presented) =
+        steam_ui::modals::draw_power_modal_for_client_root_with_note(
+            ui, focus, scroll, screen, page_scale, picture_scale, extent, stick_delta,
+            active, model, client_ready, root,
+        );
+    // A new fallback has not yet been painted in focus. An activated row,
+    // outside dismissal, or unrelated focused row cannot narrate this note.
+    if intent == (None, false) && prior_focus == focus.current
+        && let Some(id) = focus.current
+        && let Some(label) = power_reader_label(id, model.in_game, false)
+    {
+        let disclosure = steam_power_cancel_disclosure(label, id, focused, first_note_presented, model, power);
+        offer_presented_reader(ui, focus, active, screen, id, disclosure.as_deref().unwrap_or(label));
+    }
+    intent
 }
 
 /// Do not grant launcher authority to the in-game drawer, even if a
@@ -7346,7 +7391,7 @@ fn show_steam_modal(
                 notes: model.status_notes.clone(), client_ready,
             };
             menu.restore_power_return(&return_scope, power.confirm_availability(PowerAction::Sleep));
-            let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client_root(
+            let (item, dismissed) = draw_steam_power_with_reader(
                 ui,
                 &mut menu.focus,
                 &mut menu.scroll,
@@ -7356,7 +7401,10 @@ fn show_steam_modal(
                 e,
                 stick_delta,
                 active,
+                focused,
+                prior_focus,
                 &model,
+                power,
                 client_ready,
                 root,
             );
@@ -7370,14 +7418,6 @@ fn show_steam_modal(
                     ui.ctx().request_repaint();
                 }
                 return None;
-            }
-            // The enabled row is registered by the real modal renderer;
-            // do not speak a newly assigned fallback before its next paint.
-            if !dismissed && item.is_none() && prior_focus == menu.focus.current
-                && let Some(id) = menu.focus.current
-                && let Some(label) = power_reader_label(id, model.in_game, false)
-            {
-                offer_presented_reader(ui, &menu.focus, active, screen, id, label);
             }
             // Focus::end falls back to Cancel (Return in game) when the
             // opener is no longer selectable. Do not steer the same A press
@@ -9804,6 +9844,111 @@ mod power_tests {
         let game = steam_power_model(true, &ready, false, true, None);
         assert!(!game.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::NoSession))));
         assert_eq!(steam_ui::modals::build_power_modal_rows(&game).len(), 1);
+    }
+
+    #[test]
+    fn m43l_power_reader_discloses_only_the_current_presented_cancel_safety() {
+        use super::super::{focus::reader, system::power::Capabilities};
+        use reader::Effect;
+        use steam_ui::modals::PowerModalItemAction;
+
+        let action = PowerAction::Sleep;
+        let idle = PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities { actions: [Availability::Ready; POWER_ACTIONS.len()] }),
+            ..PowerStatus::default()
+        };
+        let pending = PowerStatus { in_flight: Some(action), ..idle.clone() };
+        let unknown = PowerStatus {
+            indeterminate: Some(action), outcome: Some(PowerOutcome::Unknown(action)), ..idle.clone()
+        };
+        let blocked = PowerStatus { capabilities: Some(Capabilities {
+            actions: [Availability::Blocked(Blocked::NoSession); POWER_ACTIONS.len()],
+        }), ..idle.clone() };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 960.0));
+        let compact = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 260.0));
+        let cancel = menu_id("power-cancel");
+        let scope = reader::Scope { owner: 1, login: 2, visit: 3, layer: reader::Layer::Menu };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        menu.set_view(View::Power);
+        let mut host_commands = Vec::new();
+
+        // Each fixture pass uses the actual painter, presentation helper,
+        // final visible-focus selector, and in-memory foreground broker.
+        let mut frame = |status: &PowerStatus, bounds: Rect, target: Id, stick: f32,
+                         enables: bool, front: bool, final_visit: Option<u64>, press: bool, extent: f32| {
+            let mut selected = Effect::None;
+            let mut speech = Effect::None;
+            let mut outcome = (None, false);
+            let model = steam_power_model(false, status, false, true, None);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds), focused: front, ..Default::default()
+            }, |ui| {
+                reader::begin(ui.ctx(), enables);
+                reader::begin_layer(ui.ctx(), Some(scope));
+                menu.focus.current = Some(target);
+                menu.focus.begin_drawer(ui, None, press, |_| false, false);
+                outcome = draw_steam_power_with_reader(
+                    ui, &mut menu.focus, &mut menu.scroll, bounds, 1.0, 1.0, extent, stick,
+                    true, front, Some(target), &model, status, [false; 2], None,
+                );
+                let final_scope = final_visit.filter(|_| front).map(|visit| reader::Scope { visit, ..scope });
+                selected = reader::select_public(
+                    ui.ctx(), final_scope, menu.focus.current,
+                    menu.focus.reader_visible_focus(ui.ctx()),
+                );
+                speech = reader::end(ui.ctx(), front);
+            });
+            textures.finish(&mut out);
+            // The test sink records an intent that could reach the synthetic
+            // host; only ConfirmSystem gets the host route, never Cancel.
+            if let (Some(PowerModalItemAction::ConfirmSystem(action)), false) = outcome {
+                host_commands.push(action);
+            }
+            (selected, speech, outcome)
+        };
+
+        let read = |status| Effect::Speak(format!(
+            "{}. {}", t!("Cancel"), steam_power_safety_note(false, status).unwrap(),
+        ));
+        assert_eq!(frame(&pending, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1, read(&pending));
+        assert_eq!(frame(&pending, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1, Effect::None);
+        assert_eq!(frame(&unknown, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1, read(&unknown));
+        assert_eq!(frame(&unknown, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1, Effect::None);
+        assert_eq!(frame(&idle, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1,
+            Effect::Speak(t!("Cancel").to_owned()));
+        assert_eq!(frame(&blocked, screen, cancel, 0.0, true, true, Some(3), false, 1.0).1, Effect::None);
+        assert_eq!(frame(&unknown, compact, cancel, 10_000.0, true, true, Some(3), false, 1.0).1, Effect::None);
+        // Cancel is visible at the bottom while the note is clipped above.
+        let hidden_note = frame(&unknown, compact, cancel, 0.0, true, true, Some(3), false, 1.0);
+        assert_eq!(hidden_note.0, Effect::None);
+        assert_eq!(hidden_note.1, Effect::None);
+        assert_eq!(frame(&unknown, screen, menu_id("signout"), 0.0, true, true, Some(3), false, 1.0).1,
+            Effect::Speak(t!("Change Account").to_owned()));
+        for (enables, front, final_visit, extent) in [
+            (false, true, Some(3), 1.0), (true, false, Some(3), 1.0),
+            (true, true, None, 1.0), // later cover removes the foreground owner
+            (true, true, Some(4), 1.0), (true, true, Some(3), 0.5),
+        ] {
+            let (selected, speech, _) =
+                frame(&unknown, screen, cancel, 0.0, enables, front, final_visit, false, extent);
+            assert!(!matches!(selected, Effect::Speak(_) | Effect::RecoverClipped(_)));
+            assert!(matches!(speech, Effect::None | Effect::Cancel)
+                || speech == Effect::Speak(t!("Cancel").to_owned()));
+        }
+        let a = frame(&unknown, screen, cancel, 0.0, true, true, Some(3), true, 1.0);
+        assert_eq!(a.2, (Some(PowerModalItemAction::Back), false));
+        assert!(!matches!(a.1, Effect::Speak(_) | Effect::RecoverClipped(_)));
+        assert!(menu.explicit_steam_power_cancel(None, true, 1.0));
+        let mut back = Menu::new(0.0);
+        back.nav_sounds = false;
+        back.set_view(View::Power);
+        assert!(back.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert!(host_commands.is_empty());
     }
 
     #[test]
