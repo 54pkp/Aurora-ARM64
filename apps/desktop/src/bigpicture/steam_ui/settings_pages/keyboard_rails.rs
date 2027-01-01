@@ -715,3 +715,196 @@ pub(in crate::bigpicture::settings) fn assert_settled_field(
         }
     }
 }
+
+// BEGIN active layout editor
+// Presentation only: this row never acquires a Globe/Quick Chat action.
+// Reserve the icon's advance on the first note line, not a persistent column;
+// each remaining line can use all of the measured text width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutEditorNote {
+    None,
+    Unavailable,
+    Globe,
+}
+impl LayoutEditorNote {
+    fn from_state(allowed: bool, enabled_layouts: usize) -> Self {
+        match (allowed, enabled_layouts > 1) {
+            (false, _) => Self::Unavailable,
+            (true, true) => Self::Globe,
+            (true, false) => Self::None,
+        }
+    }
+}
+
+pub(in crate::bigpicture::settings) struct LayoutEditorCard {
+    pub(in crate::bigpicture::settings) height: f32,
+    pub(in crate::bigpicture::settings) pad: f32,
+    button_size: egui::Vec2,
+    text_size: egui::Vec2,
+    title: std::sync::Arc<egui::Galley>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    note_top: f32,
+    globe: Option<Rect>,
+}
+
+impl LayoutEditorCard {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::bigpicture::settings) fn measure(
+        p: &Painter,
+        width: f32,
+        scale: f32,
+        title: &str,
+        title_font: &FontId,
+        note_font: &FontId,
+        allowed: bool,
+        enabled_layouts: usize,
+        unavailable: &str,
+        switch_hint: &str,
+    ) -> Self {
+        let s = primitives::sanitize_scale(scale);
+        let pad = (12.0 * s).min(width * 0.08);
+        let button_size = vec2((160.0 * s).min(width * 0.38), (40.0 * s).max(1.0));
+        let text_width = (width - 3.0 * pad - button_size.x).max(1.0);
+        let title = p.layout(title.to_owned(), title_font.clone(), Color32::PLACEHOLDER, text_width);
+        let note_top = title.size().y + 3.0 * s;
+        let mut globe = None;
+        let note = match LayoutEditorNote::from_state(allowed, enabled_layouts) {
+            LayoutEditorNote::None => None,
+            LayoutEditorNote::Unavailable => Some(p.layout(
+                unavailable.to_owned(), note_font.clone(), Color32::PLACEHOLDER, text_width,
+            )),
+            LayoutEditorNote::Globe => {
+                let side = note_font.size.max(1.0);
+                let reserve = side + 4.0 * s;
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = text_width;
+                // At a degenerate width keep the spoken/textual meaning, not a
+                // clipped icon. In ordinary widths the original copy is intact.
+                let inset = if reserve <= text_width * 0.5 && !switch_hint.is_empty() {
+                    reserve
+                } else {
+                    0.0
+                };
+                job.append(switch_hint, inset,
+                    egui::TextFormat::simple(note_font.clone(), Color32::PLACEHOLDER));
+                let galley = p.layout_job(job);
+                if let Some(line) = galley.rows.first().filter(|_| inset > 0.0) {
+                    let side = side.min(line.rect().height());
+                    globe = Some(Rect::from_min_size(
+                        pos2(0.0, note_top + line.rect().center().y - side * 0.5),
+                        vec2(side, side),
+                    ));
+                }
+                Some(galley)
+            }
+        };
+        let text_height = note.as_ref().map_or(title.size().y, |g| note_top + g.size().y);
+        Self { height: text_height.max(button_size.y) + 2.0 * pad, pad, button_size,
+            text_size: vec2(text_width, text_height), title, note, note_top, globe }
+    }
+
+    pub(in crate::bigpicture::settings) fn button(&self, row: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(row.right() - self.pad - self.button_size.x,
+                row.center().y - self.button_size.y * 0.5),
+            self.button_size,
+        )
+    }
+
+    fn text(&self, row: Rect) -> Rect {
+        Rect::from_min_size(
+            pos2(row.left() + self.pad, row.center().y - self.text_size.y * 0.5),
+            self.text_size,
+        )
+    }
+
+    pub(in crate::bigpicture::settings) fn paint_text(&self, p: &Painter, row: Rect, ink: Color32, note_ink: Color32) {
+        let text = self.text(row);
+        let p = p.with_clip_rect(p.clip_rect().intersect(row).intersect(text));
+        p.galley(text.min, self.title.clone(), ink);
+        if let Some(note) = &self.note {
+            p.galley(text.min + vec2(0.0, self.note_top), note.clone(), note_ink);
+        }
+        if let Some(globe) = self.globe {
+            paint_layout_globe(&p, globe.translate(text.min.to_vec2()), note_ink);
+        }
+    }
+}
+
+fn paint_layout_globe(p: &Painter, bounds: Rect, ink: Color32) {
+    use crate::bigpicture::steam_ui::osk::{SteamOskUtilityIcon, paint_steam_osk_utility_icon};
+    paint_steam_osk_utility_icon(p, bounds, SteamOskUtilityIcon::Globe, ink, bounds.width()/24.0);
+}
+
+#[test]
+fn w53_m43f_layout_globe_wrap_stays_outside_the_only_edit_target() {
+    let ctx = Context::default();
+    let mut textures = FrameTextures::default();
+    for density in [1.0, 1.42, 1.5] {
+        for (width, scale, text_scale, title, hint) in [
+            (904.5, 1.0, 1.0, "Select Available Keyboards", "Use the Globe key to switch among active keyboards."),
+            (264.0, 1.0, 1.5, "Claviers utilisables", "Utilisez la touche Globe pour passer d’un clavier actif à l’autre."),
+            (300.0, 1.5, 1.5, "选择可用的键盘", "使用地球键在已启用的键盘之间切换。"),
+        ] {
+            for (allowed, count, expected) in [(true, 2, true), (true, 1, false), (false, 2, false)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 900.0))),
+                    ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(density);
+                let ink = Color32::from_rgb(224, 228, 234);
+                let note_ink = Color32::from_rgb(164, 170, 174);
+                let mut geom = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let p = ui.painter();
+                    let card = LayoutEditorCard::measure(p, width, scale, title,
+                        &FontId::proportional(16.0 * scale * text_scale),
+                        &FontId::proportional(12.0 * scale * text_scale),
+                        allowed, count, "Unavailable", hint);
+                    let row = Rect::from_min_size(pos2(30.0, 30.0), vec2(width, card.height));
+                    card.paint_text(p, row, ink, note_ink);
+                    let text = card.text(row);
+                    let button = card.button(row);
+                    let note = card.note.as_ref().map(|g| (g.text().to_owned(),
+                        g.rows.first().map(|r| r.visuals.mesh_bounds.translate(r.pos.to_vec2())), g.rows.len(), g.elided));
+                    geom = Some((row, text, button, card.globe, note));
+                });
+                textures.with_frame(&mut out, |frame, out| {
+                    let (row, text, button, globe, note) = geom.unwrap();
+                    assert!(row.contains_rect(button) && row.contains_rect(text));
+                    assert!(!text.intersects(button));
+                    let icons: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty()
+                            && mesh.vertices.iter().all(|v| v.color == note_ink) =>
+                            Some((mesh, s.clip_rect)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(icons.len(), usize::from(expected));
+                    if expected {
+                        let (spoken, first, num_lines, elided) = note.unwrap();
+                        let g = globe.unwrap();
+                        assert_eq!(spoken, hint);
+                        assert!(!elided);
+                        assert!(first.unwrap().left() > g.right(), "the text must not paint under the icon");
+                        if width < 300.0 { assert!(num_lines > 1); }
+                        let g = g.translate(text.min.to_vec2());
+                        assert!(text.contains_rect(g) && !g.intersects(button));
+                        let (mesh, clip) = icons[0];
+                        assert!(clip.contains_rect(g));
+                        let drawn = mesh.calc_bounds();
+                        assert!(drawn.is_positive() && g.contains_rect(drawn));
+                        let mask = frame.image(mesh.texture_id).expect("resident OSK Globe mask");
+                        assert_eq!(mask.size, [96, 96]);
+                        assert!(mask.pixels.iter().any(|p| p.a() == 0));
+                        assert!(mask.pixels.iter().any(|p| p.a() == 255));
+                    } else {
+                        assert!(globe.is_none());
+                        assert_eq!(note.as_ref().map(|n| n.0.as_str()), (!allowed).then_some("Unavailable"));
+                    }
+                });
+            }
+        }
+    }
+}
+// END active layout editor
