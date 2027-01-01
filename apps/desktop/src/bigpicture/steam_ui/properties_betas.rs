@@ -285,6 +285,12 @@
         }
     }
 
+    // Eligibility permits the empty offline form on the live Properties
+    // page. A host paint-only frame must not paint even the empty field.
+    fn private_beta_foreground(ui: &Ui, view_clear: bool) -> bool {
+        view_clear && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+    }
+
     fn private_beta_form_presented(steam_launcher: bool, app: model::AppId, owned: Option<&model::OwnedApp>) -> bool {
         steam_launcher && app != 0
             && owned.is_some_and(|game| game.app_id == app && !game.is_dlc())
@@ -489,6 +495,50 @@
     }
 
     type BetaChoiceVisit=(Option<model::SteamId>,u64,(u64,u64));
+
+    type BetaReviewNotice = (BetaChoiceVisit, (Option<u64>, u64));
+
+    fn current_beta_review_notice(
+        ctx: &egui::Context, key: Id, scope: BetaReviewNotice,
+    ) -> bool {
+        let previous = ctx.data(|d| d.get_temp::<BetaReviewNotice>(key));
+        // A different connection or visit retires the old note permanently:
+        // coming back to the same offline label cannot resurrect it.
+        if previous.is_some() && previous != Some(scope) && !ctx.will_discard() {
+            ctx.data_mut(|d| d.remove::<BetaReviewNotice>(key));
+        }
+        previous == Some(scope)
+    }
+
+    #[cfg(test)]
+    fn m42d_beta_review_notice_does_not_revive_after_reconnect() {
+        let scope = ((None, 17, (2, 3)), (None, 55));
+        for incoming in [
+            ((None, 17, (2, 3)), (None, 56)),
+            ((Some(7), 17, (2, 3)), (Some(56), 56)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let key = Id::new("m42d-beta-review-change");
+            let mut draw = |scope_now, begin, expected| {
+                let mut visible = false;
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    if begin {
+                        ui.ctx().data_mut(|d| d.insert_temp(key, scope));
+                    }
+                    visible = current_beta_review_notice(ui.ctx(), key, scope_now);
+                });
+                textures.finish(&mut out);
+                assert_eq!(visible, expected, "old branch review feedback returned");
+            };
+            draw(scope, true, true);
+            draw(scope, false, true);
+            draw(incoming, false, false);
+            draw(scope, false, false);
+            draw(scope, true, true); // An independent new failure remains visible.
+        }
+    }
+
 
     fn beta_readback_current(viewer: Option<model::SteamId>, state_owner: model::SteamId,
         login: u64, app: AppId, managed_app: Option<AppId>) -> bool {
@@ -2237,13 +2287,51 @@
     }
 
     #[cfg(test)]
+    fn m42d_private_beta_background_paint_has_no_code_field() {
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(440.0, 360.0));
+            let public = Rect::from_min_size(pos2(12.0, 12.0), vec2(260.0, 44.0));
+            let field = Rect::from_min_size(pos2(12.0, 100.0), vec2(180.0, 40.0) * scale);
+            // Disabling input, fading the view and covering the host all
+            // preserve the public paint. Only the live face may paint a field.
+            for (enabled, opacity, clear, expected) in [
+                (true, 1.0, true, true),
+                (false, 1.0, true, false),
+                (true, 0.5, true, false),
+                (true, 1.0, false, false),
+                (true, 1.0, true, true),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    if !enabled { ui.disable(); }
+                    ui.set_opacity(opacity);
+                    ui.painter().rect_filled(public, CornerRadius::ZERO, Color32::WHITE);
+                    if private_beta_foreground(ui, clear) {
+                        let _ = paint_private_code_field(ui.painter(), field, "", false, false, scale);
+                    }
+                });
+                textures.finish(&mut out);
+                let painted = |rect| out.shapes.iter().any(|shape|
+                    matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == rect));
+                assert!(painted(public), "the cover does not remove the public background");
+                assert_eq!(painted(field), expected, "private code field visible on wrong surface");
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn m32h_beta_private_hidden_form_retires() {
         let scope: Scope = (1, 2, 7, 4, 5);
         let owned = model::OwnedApp { app_id: scope.2, kind: "game".into(), ..Default::default() };
         let dlc = model::OwnedApp { kind: "dlc".into(), ..owned.clone() };
         let other = model::OwnedApp { app_id: 8, ..owned.clone() };
-        for (steam_launcher, hidden) in [
-            (true, None), (true, Some(&dlc)), (false, Some(&owned)), (true, Some(&other)),
+        for (steam_launcher, hidden, clear) in [
+            (true, None, true), (true, Some(&dlc), true),
+            (false, Some(&owned), true), (true, Some(&other), true),
+            (true, Some(&owned), false),
         ] {
             for branch in ["editor", "in-flight", "granted"] {
                 let ctx = egui::Context::default();
@@ -2252,11 +2340,12 @@
                 let key = Id::new("m32h-private-hidden-fixture");
                 let now = Instant::now();
                 let presentation = beta_scaled_presentation(Id::new(("en", "english")), 1.0, 1.0, 1.0);
-                let mut draw = |launcher, owned, slot: &mut Option<Visit>| {
+                let mut draw = |launcher, owned, clear, slot: &mut Option<Visit>| {
                     let mut fence = None;
                     let mut out = ctx.run_ui(Default::default(), |ui| {
                         let ctx = ui.ctx();
-                        let eligible_scope = private_beta_form_presented(launcher, scope.2, owned).then_some(scope);
+                        let eligible_scope = (private_beta_foreground(ui, clear)
+                            && private_beta_form_presented(launcher, scope.2, owned)).then_some(scope);
                         let retired = sync_private_beta_visit(
                             slot, eligible_scope, presentation, ctx, key,
                             ctx.cumulative_pass_nr(), ctx.cumulative_frame_nr(), now,
@@ -2266,7 +2355,7 @@
                     textures.finish(&mut out);
                     fence.unwrap()
                 };
-                assert_eq!(draw(true, Some(&owned), &mut slot), (false, false));
+                assert_eq!(draw(true, Some(&owned), true, &mut slot), (false, false));
                 let visit = slot.as_mut().unwrap();
                 let frame = visit.last_frame;
                 visit.start_edit(frame, now);
@@ -2289,12 +2378,12 @@
                         pending_reply = Some((tx, receipt));
                     }
                 }
-                assert_eq!(draw(steam_launcher, hidden, &mut slot), (true, true));
+                assert_eq!(draw(steam_launcher, hidden, clear, &mut slot), (true, true));
                 assert!(slot.is_none(), "hidden form must not retain editor, receiver, or grant ({branch})");
                 if let Some((tx, receipt)) = pending_reply {
                     assert!(tx.send(receipt).is_err(), "retire the old receiver before Observe");
                 }
-                assert_eq!(draw(true, Some(&owned), &mut slot), (false, false));
+                assert_eq!(draw(true, Some(&owned), true, &mut slot), (false, false));
                 let live = slot.as_ref().unwrap();
                 assert!(live.keyboard.is_none() && live.draft.used == 0 && live.pending.is_none());
                 assert!(live.granted_names().is_empty() && live.last_request.is_none());
@@ -2402,6 +2491,8 @@
         static FIXTURES: std::sync::Once = std::sync::Once::new();
         FIXTURES.call_once(|| {
             m32h_beta_private_hidden_form_retires();
+            m42d_private_beta_background_paint_has_no_code_field();
+            m42d_beta_review_notice_does_not_revive_after_reconnect();
             m32h_beta_private_dpr_edge_retires();
             use client::AppBetaResult as R;
             // This fixture is called by the actual included Betas screen
@@ -2923,7 +3014,12 @@
         top, props_rail_scale);
     let state = &f.app.state;
     let blocked_by_game = op_busy || running || launch_pending || state.launching == Some(id);
-    let private_form_presented = private_beta_form_presented(steam_launcher, id, owned.as_ref());
+    // Do not treat an ordinary inline review as a background host surface.
+    // It still fences private input below, while the live body remains visible.
+    let private_foreground = private_beta_foreground(ui,
+        property_view_clear(bp, ui, id, false) && !chrome::footer_cover_owns_input(bp, ui.ctx()));
+    let private_form_presented = private_foreground
+        && private_beta_form_presented(steam_launcher, id, owned.as_ref());
     let private_scope = properties_owner
         .filter(|&owner| private_form_presented && owner == state.steam_id && state.launch_epoch != 0
             && state.online() && state.phase == client::state::Phase::LoggedIn
@@ -3071,6 +3167,7 @@
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let live_owner = live_owner.filter(|_| state.held.catalog_ready);
     let note_scope = (live_owner, state.launch_epoch, visit);
+    let notice_scope = (note_scope, beta_connection);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let volume_key = review_key.with("volume");
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3181,7 +3278,7 @@
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
             d.insert_temp(fence_key, frame);
-            if invalid { d.insert_temp(note_key, note_scope); }
+            if invalid { d.insert_temp(note_key, notice_scope); }
         });
         ui.ctx().request_repaint();
     }
@@ -3527,10 +3624,10 @@
                     d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
                     d.insert_temp(fence_key, frame);
                     if confirmed && !dispatched && !cancel {
-                        d.insert_temp(note_key, note_scope);
+                        d.insert_temp(note_key, notice_scope);
                     }
                     if dispatched {
-                        d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
+                        d.remove::<BetaReviewNotice>(note_key);
                     }
                 });
                 ui.ctx().request_repaint();
@@ -3557,7 +3654,7 @@
                     bp.manage.beta_preview = Some(preview);
                     pending_focus = Some(cancel_id);
                     ui.ctx().data_mut(|d| {
-                        d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
+                        d.remove::<BetaReviewNotice>(note_key);
                         d.insert_temp(review_key, PublicBetaReview {
                             signature, opened_frame: frame, opener: switch, presented_frame: frame,
                             presentation: public_beta_presentation,
@@ -3587,7 +3684,7 @@
             if live.is_some() { y = rect.bottom() + 14.0 * s; }
         }
     }
-    if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(note_key)) == Some(note_scope) {
+    if current_beta_review_notice(ui.ctx(), note_key, notice_scope) {
         let p = ui.painter().with_clip_rect(clip);
         let note = beta_review_changed_copy(i18n::language());
         let galley=beta_wrapped_text(&p,note,w::font(14.0*s),SpPalette::FIELD_LABEL,width);
