@@ -2400,6 +2400,29 @@ pub(crate) fn toggle_motion_sample(ctx: &egui::Context, id: Id, enabled: bool, m
     (position.thumb, position.rail)
 }
 
+// The painted row already supplies exact endpoints. Reconstructing a sufficient
+// axis through center/size can shift it by an ULP and split a native press from
+// its fill, logical focus, or strict QAM contact receipt.
+fn toggle_hit_rect(rect: Rect) -> Rect {
+    let floor = paint::MIN_HIT_TARGET_PX;
+    let narrow = rect.width() < floor;
+    let short = rect.height() < floor;
+    if !narrow && !short {
+        return rect;
+    }
+    let minimum = Rect::from_center_size(rect.center(), vec2(floor, floor));
+    let mut hit = rect;
+    if narrow {
+        hit.min.x = minimum.min.x;
+        hit.max.x = minimum.max.x;
+    }
+    if short {
+        hit.min.y = minimum.min.y;
+        hit.max.y = minimum.max.y;
+    }
+    hit
+}
+
 /// Flat `Field.Classic` toggle row pairing left `title`/`subtitle` with right `38×22px` [`sp_toggle`].
 /// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
 #[allow(clippy::too_many_arguments)]
@@ -2418,13 +2441,7 @@ pub(crate) fn sp_row_toggle(
         return empty_hit();
     }
     let s = sanitize_scale(scale);
-    let hit_rect = Rect::from_center_size(
-        rect.center(),
-        vec2(
-            rect.width().max(paint::MIN_HIT_TARGET_PX),
-            rect.height().max(paint::MIN_HIT_TARGET_PX),
-        ),
-    );
+    let hit_rect = toggle_hit_rect(rect);
     let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
     if let Some(resp) = hit.response.take() {
         hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
@@ -3913,6 +3930,20 @@ fn dropdown_overlay(
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m42c_toggle_only_enlarges_the_undersized_axis() {
+        let (left, right, top, bottom) = (1265.7084, 1582.25, 230.2, 287.0);
+        let r = |l, t, r, b| Rect::from_min_max(pos2(l, t), pos2(r, b));
+        assert_eq!(toggle_hit_rect(r(left, top, right, bottom)), r(left, top, right, bottom));
+        // The wide axis has fractional endpoints that drift through center/size.
+        assert_eq!(toggle_hit_rect(r(left, 230.25, right, 250.25)), r(left, 218.25, right, 262.25));
+        // The tall axis independently exposes the same drift.
+        assert_eq!(toggle_hit_rect(r(1250.5, top, 1266.5, bottom)), r(1236.5, top, 1280.5, bottom));
+        assert_eq!(toggle_hit_rect(r(1250.5, 230.25, 1266.5, 250.25)), r(1236.5, 218.25, 1280.5, 262.25));
+        let at_floor = r(1250.5, 230.25, 1294.5, 274.25);
+        assert_eq!(toggle_hit_rect(at_floor), at_floor);
+    }
 
     #[derive(Default)]
     struct W07PickerInput {
