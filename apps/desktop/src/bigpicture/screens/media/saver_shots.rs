@@ -722,6 +722,50 @@ mod tests{
         assert!(source.worker.is_none() && source.cached.is_none() && source.scope.is_none());
     }
 
+    #[test]
+    fn w53_m42b_saver_return_cannot_use_pending_pixels_from_an_old_visit() {
+        let now=Instant::now();
+        let ctx=egui::Context::default();
+        let old=fixture_scope(Path::new("/synthetic-fixture"), A, &[42]);
+        // Same root/account but a new login and page visit; no eligible
+        // albums in the new fixture, so poll cannot start filesystem work.
+        let new=ShotAuthorization {
+            login:old.login+1, connection:old.connection+1, visit:old.visit+1,
+            apps:BTreeMap::new(), ..old.clone()
+        };
+        let lease=Arc::new(Lease::new(now));
+        let (send,receive_work)=mpsc::sync_channel(1);
+        let (send_reply,receive)=mpsc::sync_channel(1);
+        let images:Arc<[SaverShot]>=Arc::from(vec![SaverShot {
+            id:ShotId::synthetic(1), app:42,
+            pixels:egui::ColorImage::filled([2,2],egui::Color32::RED),
+        }]);
+        let held=Arc::downgrade(&images);
+        let reply=|images| Reply{kind:ReplyKind::Ready(images),checked:now};
+        let worker=Worker{scope:old.clone(),lease:lease.clone(),send,receive,
+            thread:thread::spawn(||{}),inflight:true};
+        let mut source=SaverShotSource{scope:Some(old),worker:Some(worker),
+            cached:Some(reply(images.clone())),next:Some(now)};
+        // A repaint can be skipped between closing and re-entering, so both
+        // the queued old result and the previously visible Arc must retire
+        // on the first poll of the new authorization.
+        assert!(send_reply.try_send(reply(images)).is_ok());
+        let mut visible=false;
+        let mut empty=false;
+        let mut output=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+            visible=crate::bigpicture::handoff::focused(ui.ctx())
+                && !crate::bigpicture::qa_state::ui_enabled(ui.ctx());
+            empty=matches!(source.poll(Some(new.clone()),ui.ctx()),ShotReadout::Empty);
+        });
+        crate::test_textures::finish_frame(&ctx,&mut output);
+        assert!(visible && empty);
+        assert_eq!(source.scope.as_ref().map(|scope|scope.login),Some(new.login));
+        assert!(!lease.current_at(now));
+        assert!(held.upgrade().is_none());
+        assert!(matches!(receive_work.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+        assert!(source.worker.is_none() && source.cached.is_none());
+    }
+
     fn shot_dir(root:&Path,owner:u64,app:AppId)->PathBuf{
         root.join("userdata").join(model::account_id(owner).to_string()).join("760").join("remote")
             .join(app.to_string()).join("screenshots")

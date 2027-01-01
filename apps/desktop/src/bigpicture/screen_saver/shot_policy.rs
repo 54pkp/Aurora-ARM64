@@ -43,28 +43,35 @@ pub(crate) struct ShotView {
     pub(crate) saving: bool,
     pub(crate) failed: bool,
     pub(crate) revision:u64,
+    // Exact presentation/operation turn, independent of the media revision.
+    turn:u64,
     pub(crate) confirmed:Option<ShotMode>,
 }
 
 impl ShotView {
     #[cfg(test)]
     pub(crate) fn synthetic(mode:ShotMode)->Self {
-        Self {mode:Some(mode),confirmed:Some(mode),revision:1,..Self::default()}
+        Self {mode:Some(mode),confirmed:Some(mode),revision:1,turn:1,..Self::default()}
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ticket { scope:ShotOwner, revision:u64, saving:bool, wanted:Option<ShotMode> }
+struct Ticket { scope:ShotOwner, revision:u64, turn:u64, saving:bool, wanted:Option<ShotMode> }
 #[derive(Clone, Copy)]
 enum Work { Read, Save {before:Policy, after:Policy} }
 
 #[derive(Default)]
 struct Cache {
     scope:Option<ShotOwner>, observed:Option<Policy>, sampled:Option<Instant>,
-    last_attempt:Option<Instant>, pending:Option<Ticket>, revision:u64, failed:bool,
+    last_attempt:Option<Instant>, pending:Option<Ticket>, revision:u64, turn:u64, failed:bool,
 }
 impl Cache {
     fn bump(&mut self) { self.revision=self.revision.saturating_add(1); }
+    fn next_turn(&mut self)->Option<u64> {
+        // Exhaustion fails closed rather than recycling a presented turn.
+        let next=self.turn.checked_add(1).filter(|next|*next<u64::MAX)?;
+        self.turn=next;Some(next)
+    }
     fn bind(&mut self,scope:Option<ShotOwner>)->bool {
         if self.scope==scope { return false; }
         self.scope=scope; self.observed=None; self.sampled=None;
@@ -76,25 +83,29 @@ impl Cache {
         let fresh=self.sampled.is_some_and(|at|now.checked_duration_since(at).is_some_and(|age|age<MAX_AGE));
         let saving=self.pending.is_some_and(|t|Some(t.scope)==scope && t.revision==self.revision && t.saving);
         let mode=self.observed.filter(|_|fresh || self.failed || saving).map(|p|p.mode);
-        ShotView { mode, busy:self.pending.is_some(), saving, failed:self.failed, revision:self.revision,
+        ShotView { mode, busy:self.pending.is_some(), saving, failed:self.failed, revision:self.revision, turn:self.turn,
             confirmed:if fresh && !saving { self.observed.map(|p|p.mode) } else {None} }
     }
     fn begin_read(&mut self,now:Instant)->Option<(Ticket,Work)> {
         let scope=self.scope?;
         if self.revision==u64::MAX || self.pending.is_some()
             || self.last_attempt.is_some_and(|at|now.checked_duration_since(at).is_some_and(|age|age<POLL)) {return None;}
-        let ticket=Ticket{scope,revision:self.revision,saving:false,wanted:None};
+        // A same-mode refresh leaves existing media authorization stable,
+        // but must not make a pre-refresh confirmation actionable again.
+        let turn=self.next_turn()?;
+        let ticket=Ticket{scope,revision:self.revision,turn,saving:false,wanted:None};
         self.pending=Some(ticket);self.last_attempt=Some(now);Some((ticket,Work::Read))
     }
     fn begin_edit(&mut self,scope:ShotOwner,shown:ShotView,wanted:ShotMode,now:Instant)->Option<(Ticket,Work)> {
         let before=self.observed?;
         if !before.valid(scope.owner) || self.scope!=Some(scope) || self.revision>=u64::MAX-1
             || self.pending.is_some() || self.view(Some(scope),now)!=shown || shown.mode!=Some(before.mode) || wanted==before.mode {return None;}
+        let turn=self.next_turn()?;
         let after=Policy{mode:wanted,..before};
         // Revoke any active/pending old cover immediately. Do not publish the
         // new mode until the explicit write and actual readback agree.
         self.bump();
-        let ticket=Ticket{scope,revision:self.revision,saving:true,wanted:Some(after.mode)};
+        let ticket=Ticket{scope,revision:self.revision,turn,saving:true,wanted:Some(after.mode)};
         self.pending=Some(ticket);self.last_attempt=Some(now);self.failed=false;
         Some((ticket,Work::Save{before,after}))
     }
@@ -289,6 +300,82 @@ mod tests{
         assert!(commit_with(before,after,||disk.get(),||Some(after)).is_none());
         assert_eq!(commit_with(before,after,||disk.get(),||{disk.set(Some(after));Some(after)}),Some(after));
     }
+    #[test]
+    fn w53_m42b_saver_same_mode_refresh_retires_only_the_old_confirmation() {
+        let now=Instant::now();
+        let owner=ShotOwner::synthetic(11,1);
+        let initial=Policy::initial(owner.owner);
+        let all=Policy{mode:ShotMode::All,..initial};
+        let general=Policy{mode:ShotMode::General,..initial};
+        let mut cache=Cache::default();
+        cache.bind(Some(owner));
+        let (first,_)=cache.begin_read(now).unwrap();
+        assert!(cache.finish(first,Some(all),now));
+        let old=cache.view(Some(owner),now);
+        let after_poll=now+POLL;
+        let (refresh,_)=cache.begin_read(after_poll).unwrap();
+        assert_eq!(cache.view(Some(owner),after_poll).confirmed,Some(ShotMode::All));
+        assert!(cache.begin_edit(owner,old,ShotMode::General,after_poll).is_none());
+        // A previous worker's receipt cannot complete the current read.
+        assert!(!cache.finish(first,Some(initial),after_poll));
+        assert!(cache.finish(refresh,Some(all),after_poll));
+        let presented=cache.view(Some(owner),after_poll);
+        assert_eq!(presented.revision,old.revision,"do not restart unchanged screenshot media");
+        assert_eq!(presented.confirmed,old.confirmed);
+        assert!(cache.begin_edit(owner,old,ShotMode::General,after_poll).is_none());
+        let next_poll=after_poll+POLL;
+        let (next,_)=cache.begin_read(next_poll).unwrap();
+        // Two subsequent reads can carry the same media revision, but
+        // their delivery turns must remain distinct.
+        assert_eq!(next.revision,refresh.revision);
+        assert!(!cache.finish(refresh,Some(initial),next_poll));
+        assert!(cache.finish(next,Some(all),next_poll));
+        let fresh=cache.view(Some(owner),next_poll);
+        assert_eq!(fresh.confirmed,Some(ShotMode::All));
+        assert_eq!(fresh.revision,old.revision);
+        assert!(cache.begin_edit(owner,presented,ShotMode::None,next_poll).is_none());
+        let (save,work)=cache.begin_edit(owner,fresh,ShotMode::General,next_poll).unwrap();
+        assert!(matches!(work,Work::Save{before,after} if before==all && after==general));
+        assert!(cache.begin_edit(owner,fresh,ShotMode::None,next_poll).is_none());
+        assert!(!cache.finish(next,Some(all),next_poll));
+        assert!(cache.finish(save,Some(general),next_poll));
+        assert_eq!(cache.view(Some(owner),next_poll).confirmed,Some(ShotMode::General));
+        assert!(cache.begin_edit(owner,fresh,ShotMode::None,next_poll).is_none());
+    }
+
+    #[test]
+    fn w53_m42b_saver_relogin_reloads_before_a_new_save() {
+        let now=Instant::now();
+        let before=ShotOwner::synthetic(11,7);
+        let after=ShotOwner{login:8,connection:2,..before};
+        let first_record=Policy::initial(before.owner);
+        let stale_record=Policy{mode:ShotMode::All,..first_record};
+        let mut cache=Cache::default();
+        cache.bind(Some(before));
+        let (first,_)=cache.begin_read(now).unwrap();
+        assert!(cache.finish(first,Some(first_record),now));
+        let old=cache.view(Some(before),now);
+        let (old_save,_)=cache.begin_edit(before,old,ShotMode::All,now).unwrap();
+        cache.bind(None);
+        cache.bind(Some(after));
+        assert!(cache.view(Some(after),now).confirmed.is_none());
+        assert!(cache.begin_read(now).is_none(),"old worker still owns the seat");
+        assert!(cache.finish(old_save,Some(stale_record),now));
+        assert!(cache.view(Some(after),now).confirmed.is_none());
+        assert!(cache.begin_edit(after,old,ShotMode::General,now).is_none());
+        let (read,_)=cache.begin_read(now).unwrap();
+        assert!(cache.finish(read,Some(first_record),now));
+        let new=cache.view(Some(after),now);
+        assert_eq!(new.confirmed,Some(ShotMode::None));
+        assert!(cache.begin_edit(after,old,ShotMode::General,now).is_none());
+        let (save,work)=cache.begin_edit(after,new,ShotMode::General,now).unwrap();
+        assert_eq!(save.scope,after);
+        assert!(matches!(work,Work::Save{before,after}
+            if before==first_record && after.mode==ShotMode::General));
+        assert!(!cache.finish(old_save,Some(stale_record),now));
+        assert_eq!(cache.view(Some(after),now).confirmed,None);
+    }
+
     #[test]
     fn m27y_saver_shot_policy_rejects_future_witness_and_stale_confirmation(){
         let now=Instant::now();
