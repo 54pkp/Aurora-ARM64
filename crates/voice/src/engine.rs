@@ -1351,14 +1351,7 @@ impl Engine {
 
     fn select_output(&self, request: Option<u64>, device: Option<String>) {
         let mut output = self.shared.output.lock().unwrap_or_else(|p| p.into_inner());
-        if output.stopped { return; }
-        if output.media_online {
-            output.latest_request=output.latest_request.wrapping_add(1);
-            output.pending_selection=Some(output.latest_request);
-        }
-        // Offline ordinary proposals carry no pending lease. Even if Back
-        // precedes dequeue, the worker's exact pending check rejects them.
-        let generation=output.latest_request;
+        let Some(generation) = output.select() else { return; };
         let _ = self.control.send(Control::Output(OutputRequest { generation, request, device, recovery: false }));
     }
 }
@@ -1713,10 +1706,30 @@ struct OutputGate {
     media_online: bool,
     latest_request: u64,
     pending_selection: Option<u64>,
+    // Weak: a failed opener must not keep its callback or a stream alive.
+    opening: Option<(u64, std::sync::Weak<SpeakerPreparation>)>,
     active: Option<ActiveOutput>,
     stopped: bool,
 }
 impl OutputGate {
+    fn select(&mut self) -> Option<u64> {
+        if self.stopped { return None; }
+        if self.media_online {
+            // Supersession cuts the candidate, never a still-active route.
+            self.cancel_opening();
+            self.latest_request = self.latest_request.wrapping_add(1);
+            self.pending_selection = Some(self.latest_request);
+        }
+        // Offline selections carry no lease; Back before dequeue cannot apply them.
+        Some(self.latest_request)
+    }
+
+    fn cancel_opening(&mut self) {
+        if let Some(pending) = self.opening.take().and_then(|(_, weak)| weak.upgrade()) {
+            pending.cancel();
+        }
+    }
+
     fn live_activation(&self) -> Option<&ActiveOutput> {
         if !self.media_online || self.stopped { return None; }
         // PipeWire can seal the Signal before the worker observes the fault.
@@ -1736,6 +1749,13 @@ impl OutputGate {
             || !retirement.is_live() {
             return false;
         }
+        // The active gate takes the same native handle before the opener is
+        // dropped. A subsequent proposal must not retire the confirmed output.
+        if self.opening.as_ref().is_some_and(|(owner, _)| *owner == generation)
+            && let Some(pending) = self.opening.take().and_then(|(_, weak)| weak.upgrade())
+        {
+            let _ = pending.release_native();
+        }
         // Seal the outgoing pipe before the replacement can consume a frame.
         self.retire_active();
         let source=retirement.presented_source();
@@ -1746,6 +1766,7 @@ impl OutputGate {
     }
     fn stop(&mut self){
         self.stopped=true;
+        self.cancel_opening();
         self.retire_active();
     }
 }
@@ -1814,40 +1835,101 @@ struct Speakers {
     retirement:OutputRetirement,
 }
 
+impl Drop for Speakers {
+    fn drop(&mut self) {
+        // Also seals an invalid or undeliverable candidate before native teardown.
+        self.retirement.retire();
+    }
+}
+
+// Covers both sides of the native open/actor handoff: cancellation is
+// observable before a stream exists, and synchronously seals its exact handle
+// if the backend has returned one. No device drop or join under either lock.
+#[derive(Default)]
+struct SpeakerPreparation {
+    cancelled: AtomicBool,
+    native: Mutex<Option<OutputRetirement>>,
+}
+
+impl SpeakerPreparation {
+    fn attach(&self, handle: &OutputRetirement) -> bool {
+        let mut native = self.native.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            drop(native);
+            handle.retire();
+            return false;
+        }
+        *native = Some(handle.clone());
+        true
+    }
+
+    fn release_native(&self) -> Option<OutputRetirement> {
+        self.native.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    fn retire_native(&self) {
+        if let Some(handle) = self.release_native() { handle.retire(); }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.retire_native();
+    }
+}
+
 struct OpeningOutput {
     request: Option<OutputRequest>,
-    cancelled: Arc<AtomicBool>,
+    preparation: Arc<SpeakerPreparation>,
     result: Receiver<Result<Speakers, String>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl OpeningOutput {
     fn begin(request: OutputRequest, expected:Option<DeviceRoute>, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, (OutputRequest, String)> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_worker = cancelled.clone();
+        let preparation = Arc::new(SpeakerPreparation::default());
+        let worker_preparation = preparation.clone();
         let device = request.device.clone();
         let generation = request.generation;
+        {
+            let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+            if gate.stopped || shared.retired.load(Ordering::Acquire) || gate.latest_request != generation
+                || (request.recovery && !gate.media_online)
+            {
+                return Err((request, "speaker selection superseded".into()));
+            }
+            gate.cancel_opening();
+            gate.opening = Some((generation, Arc::downgrade(&preparation)));
+        }
         let (tx, result) = mpsc::channel();
         // Backend startup and graph readback are bounded but can take seconds.
         // Keep receiving/mixing on the old route and service mute/revoke barriers.
         let worker = std::thread::Builder::new().name("voice-output-selection".into()).spawn(move || {
             let prepared = (|| {
+                let cancel = &worker_preparation.cancelled;
+                if cancel.load(Ordering::Acquire) { return Err("speaker selection superseded".into()); }
                 let stream = backend.open_call_output_pinned_candidate(device.as_deref(),expected.as_ref(),
-                    speaker_pull(shared,generation),&cancel_worker)?;
-                let route = stream.confirm_output_route(&cancel_worker)?;
-                if expected.as_ref().is_some_and(|pin|pin!=&route)
-                    || device.as_deref().is_some_and(|id| id != route.id.as_str())
-                    || route.id.is_empty() || route.serial == 0 || route.instance == 0
-                {
-                    return Err("speaker route identity did not match the requested device".into());
-                }
+                    speaker_pull(shared,generation),cancel)?;
                 let retirement=stream.output_retirement().ok_or("speaker backend has no synchronous retirement handle")?;
+                if !worker_preparation.attach(&retirement) { return Err("speaker selection superseded".into()); }
+                let route = match stream.confirm_output_route(cancel) {
+                    Ok(route) if expected.as_ref().is_none_or(|pin| pin == &route)
+                        && device.as_deref().is_none_or(|id| id == route.id.as_str())
+                        && !route.id.is_empty() && route.serial != 0 && route.instance != 0 => route,
+                    result => {
+                        // A failed second stage seals the already-open endpoint
+                        // before its destructor can block, without masking the error.
+                        worker_preparation.retire_native();
+                        return Err(result.err().unwrap_or_else(||
+                            "speaker route identity did not match the requested device".into()));
+                    }
+                };
+                if cancel.load(Ordering::Acquire) { return Err("speaker selection superseded".into()); }
                 Ok(Speakers { generation,stream,route,retirement })
             })();
             let _ = tx.send(prepared);
         });
         match worker {
-            Ok(worker) => Ok(Self { request: Some(request), cancelled, result, worker: Some(worker) }),
+            Ok(worker) => Ok(Self { request: Some(request), preparation, result, worker: Some(worker) }),
             Err(error) => Err((request, error.to_string())),
         }
     }
@@ -1855,7 +1937,7 @@ impl OpeningOutput {
 
 impl Drop for OpeningOutput {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.preparation.cancel();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -2082,7 +2164,7 @@ impl OutputSwitch {
         };
         if let Some(opening)=&self.opening && opening.request.as_ref().is_some_and(|request|
             request.recovery || retired==Some(request.generation)) {
-            opening.cancelled.store(true,Ordering::Release);
+            opening.preparation.cancel();
         }
     }
 
@@ -2230,7 +2312,7 @@ impl OutputSwitch {
         if let Some(opening) = &self.opening {
             if opening.request.as_ref().is_some_and(|request|
                 Some(request.generation) != latest || (request.recovery && !online)) {
-                opening.cancelled.store(true, Ordering::Release);
+                opening.preparation.cancel();
             }
             let ready = match opening.result.try_recv() {
                 Ok(result) => Some(result),
@@ -2240,13 +2322,14 @@ impl OutputSwitch {
             if let Some(mut result) = ready {
                 let mut opening = self.opening.take().expect("polled opening");
                 let request = opening.request.take().expect("opening request");
-                if request.recovery && opening.cancelled.load(Ordering::Acquire) {
+                if request.recovery && opening.preparation.cancelled.load(Ordering::Acquire) {
                     // Even if transport came back before the worker returned,
                     // a cancelled candidate cannot own the new media epoch.
                     result = Err("voice output recovery was interrupted".into());
                 }
-                drop(opening);
+                // Keep the pending handle reachable across this last handoff.
                 self.finish(request, result, shared, on_event);
+                drop(opening);
             }
         }
         self.poll_route_watch(backend,shared);
@@ -2799,7 +2882,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         opening.cancelled.store(true, Ordering::Release);
     }
     if let Some(opening) = &speakers.opening {
-        opening.cancelled.store(true, Ordering::Release);
+        opening.preparation.cancel();
     }
     if let Some(watch) = &speakers.route_watch {
         watch.cancelled.store(true, Ordering::Release);
@@ -5801,6 +5884,107 @@ mod tests {
             fresh.retire();
             assert!(!fresh_live.load(Ordering::Acquire));
         }
+    }
+
+    // Keep the prepared native result alive without letting the media worker
+    // publish or destroy it. These races require no audio, clock sleeps, or I/O.
+    fn m43h_open_output(shared: &Arc<Shared>, fake: &Arc<FakeState>, generation: u64,
+        ticket: u64, name: &str) -> OpeningOutput {
+        let request = OutputRequest { generation, request: Some(ticket),
+            device: Some(name.to_owned()), recovery: false };
+        OpeningOutput::begin(request, None, Arc::new(FakeAudio(fake.clone())), shared.clone())
+            .ok().expect("fixture opener admitted")
+    }
+
+    #[test]
+    fn m43h_leave_seals_native_candidate_before_poll_and_rejects_late_pull() {
+        let shared = Arc::new(rearm_fixture());
+        let fake = Arc::new(FakeState::default());
+        let opening = m43h_open_output(&shared, &fake, 0, 50, "fixture-half-open");
+        let held = opening.result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let live = fake.output_lives.lock().unwrap()[0].clone();
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(), None);
+        shared.retire();
+        assert!(!live.load(Ordering::Acquire), "leave may not wait for actor poll or native Drop");
+        assert!(opening.preparation.cancelled.load(Ordering::Acquire));
+        let mut pcm = [1.0; FRAME];
+        fake.pulls.lock().unwrap()[0](&mut pcm);
+        assert_eq!(pcm, [0.0; FRAME]);
+        assert!(!shared.output.lock().unwrap().activate(0, Some(50), held.route.clone(), held.retirement.clone()));
+        shared.retire();
+    }
+
+    #[test]
+    fn m43h_successful_handoff_survives_failed_and_superseded_proposals() {
+        let shared = Arc::new(rearm_fixture());
+        let fake = Arc::new(FakeState::default());
+        let (send, receipts) = mpsc::channel();
+        let report: OnEvent = Box::new(move |event| { let _ = send.send(event); });
+        let mut switch = OutputSwitch::default();
+        // Model an already-admitted input side using its actual native
+        // retirement bridge. A speaker failure/cancel must not cut that grant,
+        // and whole-call exit must seal both sides without waiting on Drop.
+        let (input_live, handle) = fake_retirement();
+        let input = Arc::new(InputRetirement {
+            armed: Arc::new(AtomicBool::new(true)), native: Some(handle),
+        });
+        shared.life.lock().unwrap().stream = Some(Arc::downgrade(&input));
+        let mut good = m43h_open_output(&shared, &fake, 0, 70, "fixture-current");
+        let ok = good.result.recv_timeout(Duration::from_secs(2)).unwrap();
+        switch.finish(good.request.take().unwrap(), ok, &shared, &report);
+        drop(good);
+        assert!(matches!(receipts.try_recv(), Ok(EngineEvent::OutputDeviceApplied {
+            request: 70, result: Ok(Some(_)), .. })));
+        let current = fake.output_lives.lock().unwrap()[0].clone();
+        assert!(current.load(Ordering::Acquire), "successful ownership transfer must stay live");
+
+        let gen1 = shared.output.lock().unwrap().select().unwrap();
+        let mut failed = m43h_open_output(&shared, &fake, gen1, 71, "blocked-candidate");
+        let error = failed.result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(error.is_err());
+        // FakeStream::drop does not seal this flag: this detects explicit
+        // cleanup on failed second-stage identity confirmation.
+        assert!(!fake.output_lives.lock().unwrap()[1].load(Ordering::Acquire));
+        switch.finish(failed.request.take().unwrap(), error, &shared, &report);
+        drop(failed);
+        assert!(matches!(receipts.try_recv(), Ok(EngineEvent::OutputDeviceApplied {
+            request: 71, result: Err(_), .. })));
+
+        let gen2 = shared.output.lock().unwrap().select().unwrap();
+        let mut late = m43h_open_output(&shared, &fake, gen2, 72, "fixture-pending");
+        let held = late.result.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(held.is_ok());
+        let gen3 = shared.output.lock().unwrap().select().unwrap();
+        assert_ne!(gen2, gen3);
+        assert!(!fake.output_lives.lock().unwrap()[2].load(Ordering::Acquire));
+        assert!(current.load(Ordering::Acquire));
+        switch.finish(late.request.take().unwrap(), held, &shared, &report);
+        drop(late);
+        assert!(matches!(receipts.try_recv(), Ok(EngineEvent::OutputDeviceApplied {
+            request: 72, result: Err(ref e), .. }) if e == "speaker selection superseded"));
+        assert!(receipts.try_recv().is_err(), "no spurious failure for the active device or successor");
+        assert_eq!(shared.output.lock().unwrap().active_generation(), Some(0));
+        assert!(input.armed.load(Ordering::Acquire) && input_live.load(Ordering::Acquire));
+        shared.retire();
+        assert!(!current.load(Ordering::Acquire));
+        assert!(!input.armed.load(Ordering::Acquire) && !input_live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m43h_cancellation_before_backend_return_retires_the_late_native_handle() {
+        let shared = Arc::new(rearm_fixture());
+        let fake = Arc::new(FakeState::default());
+        let opening = m43h_open_output(&shared, &fake, 0, 85, "old-output");
+        wait_for(|| fake.old_output_entered.load(Ordering::Acquire));
+        // This fake deliberately ignores cancellation inside its open. Do not
+        // block the caller on that backend or treat its late success as current.
+        shared.retire();
+        assert!(opening.preparation.cancelled.load(Ordering::Acquire));
+        fake.release_old_output.store(true, Ordering::Release);
+        assert!(opening.result.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+        assert!(!fake.output_lives.lock().unwrap()[0].load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(), None);
     }
 
     #[test]
