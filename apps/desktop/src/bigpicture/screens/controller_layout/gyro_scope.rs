@@ -780,4 +780,117 @@ mod tests {
         assert_eq!(saved_label(GyroBehaviorMode::AsMouse, &base, &cfg, app + 1), t!("Unavailable"));
         assert_eq!(overview_saved_label(GyroBehaviorMode::AsRightStick, &drive, &cfg, app + 1), t!("Unavailable"));
     }
+    #[test]
+    fn m42d_gyro_activation_draft_does_not_follow_set_or_source_layout() {
+        let app = 88;
+        let aim = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"fixture","generation":7,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"synthetic-imu-a"},
+            "gyro_set_version": 1, "set": "Aim", "index": 0,
+        });
+        let mut drive = aim.clone();
+        drive["set"] = "Drive".into();
+        drive["index"] = 1.into();
+        let mut replacement_layout = aim.clone();
+        replacement_layout["layout_sha256"] = "c".repeat(64).into();
+        let mut replacement_source = aim.clone();
+        replacement_source["device"]["gyro_source"] = "synthetic-imu-b".into();
+        let mut unmapped = aim.clone();
+        unmapped["set"] = "Unmapped".into();
+        unmapped["index"] = 2.into();
+
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad, activation: Default::default(),
+        };
+        let previous_gate = Some(ScopedGyroGate {
+            activation: GyroActivation::ButtonHold, button_mask: activation_buttons()[0].1,
+        });
+        let moved_gate = Some(ScopedGyroGate {
+            activation: GyroActivation::ButtonNotHeld, button_mask: activation_buttons()[1].1,
+        });
+        let defaults = ScopedAxisTuning::default();
+        for (mode, other_mode) in [(ScopedGyroMode::AsMouse, ScopedGyroMode::AsRightStick),
+            (ScopedGyroMode::AsRightStick, ScopedGyroMode::AsMouse)]
+        {
+            let saved = ScopedAxisTuning {
+                gyro_mode: mode, gyro_gate: previous_gate,
+                gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(165), deadzone_deg_s: Some(4) },
+                gyro_stick_response: ScopedGyroResponse { sensitivity_pct: Some(90), deadzone_deg_s: Some(7) },
+                ..defaults
+            };
+            let migrated = ScopedAxisTuning { gyro_gate: moved_gate, ..saved };
+            let switched = ScopedAxisTuning { gyro_mode: other_mode, ..migrated };
+            let mut cfg = GameControllerConfig { gyro_behavior: GyroBehaviorMode::Off, ..Default::default() };
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &aim, defaults, saved));
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &drive, defaults, saved));
+            let saved_groups = serde_json::to_value(&cfg.native_axes).unwrap();
+
+            let choices = || choices_for(saved,caps,true,GyroBehaviorMode::Off);
+            let mut review = ActivationReview::default();
+            assert!(review.stage_candidate(&aim,saved,migrated,caps,true,false,10));
+            assert_eq!(review.save_candidate_for(&aim,saved,caps,true,false,10), None);
+            assert_eq!(review.save_candidate_for(&aim,saved,caps,true,false,11), Some(migrated));
+            // The equal saved input deliberately cannot mask a regression
+            // substituting a same-valued row from the wrong editor identity.
+            for foreign in [&drive, &replacement_layout, &replacement_source] {
+                assert_eq!(review.save_candidate_for(foreign,saved,caps,true,false,11), None);
+                assert!(!review.stage_candidate(foreign,saved,migrated,caps,true,false,11));
+                let rows = review.project(foreign,saved,vec![],choices(),true);
+                assert!(!rows.intents.contains(&Some(ActivationPick::Save)));
+            }
+            assert!(client::pads::gyro_source_review_pending(&cfg.native_axes,&replacement_source));
+            assert_eq!(review.save_candidate_for(&aim,saved,caps,true,true,11),None);
+            let mut rejected_groups = cfg.native_axes.clone();
+            assert!(!NativeAxisGroup::set(app,&mut rejected_groups,&replacement_source,defaults,
+                ScopedAxisTuning{gyro_gate:moved_gate,..defaults}));
+            assert_eq!(serde_json::to_value(&rejected_groups).unwrap(),saved_groups);
+            assert_eq!(serde_json::to_value(&cfg.native_axes).unwrap(),saved_groups);
+            assert_eq!(scoped_gyro_saved(&cfg,app,Some(&unmapped)),Some(GyroBehaviorMode::Inherit));
+            assert_eq!(overview_saved_label(GyroBehaviorMode::Inherit,&unmapped,&cfg,app),
+                GyroBehaviorMode::Inherit.label());
+            assert_eq!(scoped_gyro_saved(&cfg,app,Some(&aim)),Some(GyroBehaviorMode::from_scoped(mode)));
+
+            // Use the same reset as the host target transition; re-entering
+            // the original scope must still require a new, explicit stage.
+            let old_revision = review.revision();
+            review.retarget();
+            assert_ne!(review.revision(),old_revision);
+            assert!(!review.has_draft());
+            assert_eq!(review.save_candidate_for(&aim,saved,caps,true,false,12),None);
+            assert!(review.stage_candidate(&drive,saved,migrated,caps,true,false,12));
+
+            // The production host drops the whole review on cancel. A new
+            // chooser has no Save row and reloads each independently stored value.
+            let visit = Visit{owner:7,game:app,opened:1};
+            let origin = ReviewOrigin::Card(2,"drop",0);
+            let mut picker = Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                kind:ReviewKind::Gyro,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                expected:cfg.clone(),devices:vec![],document:None,sets:None,native_scope:None,
+                endpoint:None,axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,
+                deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:review,
+            }),..Default::default()};
+            assert!(picker.back());
+            assert!(picker.config_review.is_none() && picker.view==View::Browse);
+            let mut reopened = ActivationReview::default();
+            let readback = NativeAxisGroup::desired(app,&cfg.native_axes,&drive).unwrap();
+            assert_eq!(readback,saved);
+            assert!(!reopened.project(&drive,readback,vec![],choices(),true).intents.contains(&Some(ActivationPick::Save)));
+            assert_eq!(reopened.save_candidate_for(&drive,readback,caps,true,false,13),None);
+
+            assert!(reopened.stage_candidate(&drive,readback,migrated,caps,true,false,13));
+            let gate_only = reopened.save_candidate_for(&drive,readback,caps,true,false,14).unwrap();
+            assert_eq!(gate_only,migrated);
+            assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&drive,readback,gate_only));
+            assert!(choices_for(gate_only,caps,true,GyroBehaviorMode::Off)
+                .into_iter().any(|(_,next)|next==Some(switched)));
+            assert!(NativeAxisGroup::set(app,&mut cfg.native_axes,&drive,gate_only,switched));
+            assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,&aim),Some(saved));
+            assert_eq!(NativeAxisGroup::desired(app,&cfg.native_axes,&drive),Some(switched));
+            assert_eq!(cfg.gyro_behavior,GyroBehaviorMode::Off);
+        }
+    }
+
 }
