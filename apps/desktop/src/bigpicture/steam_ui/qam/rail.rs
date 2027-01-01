@@ -241,7 +241,12 @@ pub(crate) fn register_rail_slot(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Re
     // Focus::item intentionally accepts controller on virtual rows for reveal;
     // rail has no reveal action, so consume the clipped A before registering.
     if !complete && focus.current==Some(id){focus.take_press();}
-    let hit=focus.item(ui,id,rect,if complete{clip.intersect(paint_clip)}else{Rect::NOTHING},Place::Bar);
+    // A short up outside the slot may still be assigned to its original
+    // egui down ID. Require the physical up inside the same painted band;
+    // retain the logical/controller path for a fully visible rail slot.
+    let hit = focus.item_with_terminal_up(
+        ui, id, rect, if complete { clip.intersect(paint_clip) } else { Rect::NOTHING }, Place::Bar,
+    );
     (hit,complete)
 }
 
@@ -745,6 +750,126 @@ mod tests {
         assert_eq!(paint(&mut focus, screen, false, vec![pointer(true)]), (false, true));
         assert_eq!(paint(&mut focus, screen, false, vec![pointer(false)]), (true, true));
     }
+
+
+    #[test]
+    fn w53_qam_rail_terminal_up_tracks_painted_bands_after_native_reopen() {
+        use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
+
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut presentation = RailPresentation::default();
+        let tabs = DEFAULT_RAIL_TABS_7.map(|icon| Id::new(("w53-qam", icon as u8)));
+        let [notifications, _, _, performance, _, help, decky] = tabs;
+        focus.current = Some(notifications);
+        let native = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let short = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 460.0));
+        let body = Rect::from_min_max(pos2(0.0, 60.0), pos2(short.right(), short.bottom() - 60.0));
+        let (native_layout, native_scale) =
+            compute_calibrated_qam_layout(native, 1.90, 1.0, 100, false, 1.0, true);
+        let (short_layout, short_scale) = LauncherQamFrame {
+            full: short, body, picture_scale: 1.5, auto_view: false,
+        }.layout(1.0, 125, false, 1.0);
+        assert!((native_layout.panel_rect.width() - 660.0).abs() < 0.01);
+        assert_eq!(short_layout.bounds, body);
+        assert!((short_scale - 1.875).abs() < 0.001);
+        let native_slots = compute_calibrated_rail_slots(native_layout.rail_rect, &tabs, native_scale);
+        let short_slots = compute_calibrated_rail_slots(short_layout.rail_rect, &tabs, short_scale);
+        let native_tail = native_slots[6].rect;
+        let short_tail = short_slots[6].rect;
+
+        let native_scope = Id::new("native game QAM");
+        let launcher_scope = Id::new("launcher QAM");
+        let native_frame = (native, native_layout, native_scale, native_scope);
+        let short_frame = (short, short_layout, short_scale, launcher_scope);
+        let mut now = 1.0;
+        let mut frame = |(screen, layout, scale, scope): (Rect, QamLayout, f32, Id),
+                         visit, enabled, selected, bottom: Option<f32>, confirm, events| {
+            now += 0.1;
+            let slots = compute_calibrated_rail_slots(layout.rail_rect, &tabs, scale);
+            let mut seen = (false, Vec::new(), None);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events,
+                ..Default::default()
+            }, |ui| {
+                let mut clip = layout.visible_panel().intersect(ui.clip_rect());
+                if let Some(bottom) = bottom { clip.max.y = clip.max.y.min(bottom); }
+                let rail_clip = layout.content_pane.union(layout.rail_rect).intersect(clip);
+                let (ready, _) = presentation.observe(
+                    scope, visit, ui.ctx().cumulative_frame_nr(), rail_clip, slots.clone(), enabled,
+                );
+                focus.begin_drawer(ui, None, confirm, |_| false, false);
+                if !ready {
+                    focus.retire_drawer_pointer_for_repaint();
+                    focus.take_press();
+                }
+                if enabled {
+                    let painter = ui.painter().with_clip_rect(rail_clip);
+                    for (slot, icon) in slots.iter().zip(DEFAULT_RAIL_TABS_7) {
+                        let (hit, _) = register_rail_slot(ui, &mut focus, slot.tab, slot.rect, clip, rail_clip, true);
+                        if slot.tab == selected {
+                            seen.2 = hit.response.as_ref().map(|r| r.interact_rect);
+                        }
+                        paint_qam_rail_tab(&painter, slot.rect, icon, slot.tab == selected, false, false, 0, scale);
+                        if hit.activated { seen.1.push(slot.tab); }
+                    }
+                }
+                focus.end(&[selected], selected);
+                seen.0 = ready;
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == QamPalette::RAIL_TAB_UNFOCUSED_BG => Some(shape.clip_rect),
+                _ => None,
+            });
+            (seen.0, seen.1, seen.2, painted)
+        };
+
+        let edge = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let down = |pos| vec![egui::Event::PointerMoved(pos), edge(pos, true)];
+        assert!(!frame(native_frame, 1, true, decky, None, false, vec![]).0);
+        let native_ready = frame(native_frame, 1, true, decky, None, false, down(native_tail.center()));
+        assert_eq!((native_ready.0, native_ready.2, native_ready.3),
+            (true, Some(native_tail), Some(native_tail)));
+        assert!(!frame(native_frame, 1, false, decky, None, false, vec![]).0);
+        let reopened = frame(short_frame, 2, true, decky, None, false,
+            vec![edge(short_tail.center(), false)]);
+        assert!(!reopened.0 && reopened.1.is_empty());
+        let cut = short_tail.center().y;
+        frame(short_frame, 2, true, decky, Some(cut), false, vec![]);
+        let partial = frame(short_frame, 2, true, decky, Some(cut), true, vec![]);
+        assert!(partial.0 && partial.1.is_empty() && partial.2.is_none());
+        assert_eq!(partial.3, Some(Rect::from_min_max(
+            short_tail.min, pos2(short_tail.right(), cut),
+        )));
+
+        frame(short_frame, 2, true, decky, None, false, vec![]);
+        let inside = pos2(short_tail.center().x, short_tail.bottom() - 0.75);
+        let outside = inside + vec2(0.0, 1.5);
+        let armed = frame(short_frame, 2, true, decky, None, false, down(inside));
+        assert_eq!((armed.0, armed.2, armed.3), (true, Some(short_tail), Some(short_tail)));
+        assert!(armed.1.is_empty());
+        let rejected = frame(short_frame, 2, true, decky, None, false,
+            vec![edge(outside, false), egui::Event::PointerMoved(inside)]);
+        assert!(rejected.1.is_empty(), "release below Decky must not select it even if the pointer returns");
+
+        let mut selected = notifications;
+        for (i, tab) in [decky, help, performance, notifications].into_iter().enumerate() {
+            let visit = 2 + i as u64;
+            let slot = short_slots.iter().find(|slot| slot.tab == tab).unwrap().rect;
+            frame(short_frame, visit, true, selected, None, false, vec![]);
+            assert!(frame(short_frame, visit, true, selected, None, false, down(slot.center())).1.is_empty());
+            let hit = frame(short_frame, visit, true, selected, None, false, vec![edge(slot.center(), false)]);
+            assert_eq!(hit.1, [tab], "the release selects only its own rail band");
+            selected = hit.1[0];
+            let presented = frame(short_frame, visit, true, selected, None, true, vec![]);
+            assert_eq!((presented.1.as_slice(), presented.2, presented.3),
+                (&[tab][..], Some(slot), Some(slot)));
+        }
+    }
+
 
     #[test]
     fn wave35a_rows_outside_the_scissor_do_not_layout_text() {
