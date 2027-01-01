@@ -514,6 +514,10 @@ pub(crate) enum RecordingSaveFailure {
     StorageLimit,
     DestinationFull,
     FilesystemQuota,
+    DestinationReadOnly,
+    DestinationMissing,
+    DestinationPermissionDenied,
+    DestinationIoError,
     Writeback,
     Authorization,
     UnverifiedOutput,
@@ -537,6 +541,10 @@ impl RecordingSaveFailure {
             "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
             "Recording destination volume is full" => Self::DestinationFull,
             "Recording destination filesystem quota exceeded" => Self::FilesystemQuota,
+            "Recording destination is read-only" => Self::DestinationReadOnly,
+            "Recording destination is missing or unmounted" => Self::DestinationMissing,
+            "Recording destination permission denied" => Self::DestinationPermissionDenied,
+            "Recording destination I/O error" => Self::DestinationIoError,
             "Replay writeback failed" | "Recording quota unavailable"
             | "Recording publication budget unavailable" | "Cannot create a private export directory"
             | "Failed to prepare replay" | "Could not publish clip without overwriting media" => Self::Writeback,
@@ -563,6 +571,10 @@ impl RecordingSaveFailure {
             Self::StorageLimit => t!("Recording storage limit reached; review saved recordings in Media."),
             Self::DestinationFull => t!("Recording destination volume is full"),
             Self::FilesystemQuota => t!("Recording destination filesystem quota exceeded"),
+            Self::DestinationReadOnly => t!("Recording destination is read-only"),
+            Self::DestinationMissing => t!("Recording destination is missing or unmounted"),
+            Self::DestinationPermissionDenied => t!("Recording destination permission denied"),
+            Self::DestinationIoError => t!("Recording destination I/O error"),
             Self::Writeback => t!("Recording writeback failed"),
             Self::Authorization => t!("Recording authorization cancelled or expired"),
             Self::UnverifiedOutput => t!("Recorded clip could not be verified"),
@@ -1369,6 +1381,95 @@ mod tests {
         busy.remember_seal(game.clone(), now);
         assert!(busy.sealed_for_save(launch, now).is_none());
         assert_eq!(busy.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+    }
+
+    #[test]
+    fn w53_clip_destination_failure_receipts_are_exact_and_localized() {
+        use RecordingSaveFailure as Failure;
+        use i18n::t;
+        for (tag, expected, message) in [
+            ("Recording destination is read-only", Failure::DestinationReadOnly,
+                t!("Recording destination is read-only")),
+            ("Recording destination is missing or unmounted", Failure::DestinationMissing,
+                t!("Recording destination is missing or unmounted")),
+            ("Recording destination permission denied", Failure::DestinationPermissionDenied,
+                t!("Recording destination permission denied")),
+            ("Recording destination I/O error", Failure::DestinationIoError,
+                t!("Recording destination I/O error")),
+            ("Recording destination volume is full", Failure::DestinationFull,
+                t!("Recording destination volume is full")),
+            ("Recording destination filesystem quota exceeded", Failure::FilesystemQuota,
+                t!("Recording destination filesystem quota exceeded")),
+        ] {
+            let failure = Failure::from_receipt_error(tag);
+            assert_eq!(failure, expected);
+            assert_eq!(failure.message(), message);
+            assert_eq!(Failure::from_receipt_error(&format!("{tag}: /fixture/private")),
+                Failure::Unknown);
+            assert_eq!(Failure::from_receipt_error(&format!(" {tag}")), Failure::Unknown);
+        }
+        for raw in ["Read-only file system (os error 30)", "Permission denied (os error 13)",
+            "I/O error /fixture/private", "No such file or directory (os error 2)",
+            "Recording destination I/O error\n/fixture/private"] {
+            let failure = Failure::from_receipt_error(raw);
+            assert_eq!(failure, Failure::Unknown);
+            assert_eq!(failure.message(), t!("Unable to save clip"));
+        }
+        assert_eq!(Failure::from_receipt_error(SAVE_JOB_CANCELLED), Failure::Cancelled);
+    }
+
+    #[test]
+    fn w53_clip_destination_failures_survive_cancel_and_reject_old_job() {
+        use RecordingSaveFailure as Failure;
+        use RecentRecordingState::{Failed, Saved, Saving};
+        let now = Instant::now();
+        let game = scope(1, 2, "fixture-output");
+        let different = scope(1, 2, "replacement-output");
+        let launch = identity(&game);
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(1), 7, Some(launch));
+        ui.observe(&game);
+        for (i, (tag, want)) in [
+            ("Recording destination is read-only", Failure::DestinationReadOnly),
+            ("Recording destination is missing or unmounted", Failure::DestinationMissing),
+            ("Recording destination permission denied", Failure::DestinationPermissionDenied),
+            ("Recording destination I/O error", Failure::DestinationIoError),
+        ].into_iter().enumerate() {
+            let job = 100 + i as u64 * 2;
+            let failure = Failure::from_receipt_error(tag);
+            assert_eq!(failure, want);
+            ui.record_recent_admission(game.clone(), job, false);
+            assert!(ui.request_qam_save_cancel(launch, 7, &game, job, || true));
+            assert_eq!(ui.recent_state_at(Some(launch), now), Some(Saving));
+            assert_eq!(ui.pending_qam_save(launch, 7), Some((&game, job, true)));
+            assert!(!ui.record_recent_terminal(&different, job, Err(failure), now));
+            assert!(!ui.record_recent_terminal(&game, job - 1, Err(failure), now));
+            assert_eq!(ui.settings_save_reentry(launch, 7, now), Some((&game, job, Saving)));
+            assert!(ui.record_recent_terminal(&game, job, Err(failure), now));
+            assert_eq!(ui.recent_state_at(Some(launch), now), Some(Failed { reason: want }));
+            assert_eq!(ui.settings_save_reentry(launch, 7, now),
+                Some((&game, job, Failed { reason: want })));
+            assert_eq!(ui.pending_qam_save(launch, 7), None);
+            // Real terminal is not replaced by a late cancellation or apparent success.
+            assert!(!ui.record_recent_terminal(&game, job, Err(Failure::Cancelled), now));
+            assert!(!ui.record_recent_terminal(&game, job, Ok(30_000), now));
+            assert_eq!(ui.recent_state_at(Some(launch), now), Some(Failed { reason: want }));
+            assert_eq!(ui.settings_save_reentry(launch, 7, now),
+                Some((&game, job, Failed { reason: want })));
+
+            ui.record_recent_admission(game.clone(), job + 1, false);
+            assert!(!ui.record_recent_terminal(&game, job, Err(failure), now));
+            assert_eq!(ui.recent_state_at(Some(launch), now), Some(Saving));
+            assert_eq!(ui.settings_save_reentry(launch, 7, now), Some((&game, job + 1, Saving)));
+            assert_eq!(ui.pending_qam_save(launch, 7), Some((&game, job + 1, false)));
+            assert!(ui.record_recent_terminal(&game, job + 1, Ok(12_789), now));
+            assert_eq!(ui.recent_state_at(Some(launch), now), Some(Saved { duration_ms: 12_789 }));
+        }
+        ui.bind_session(Some(1), 8, Some(launch));
+        ui.observe(&game);
+        assert!(!ui.record_recent_terminal(&game, 106, Err(Failure::DestinationReadOnly), now));
+        assert_eq!(ui.recent_state_at(Some(launch), now), None);
+        assert_eq!(ui.settings_save_reentry(launch, 8, now), None);
     }
 
     #[test]
