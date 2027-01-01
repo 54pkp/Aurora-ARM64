@@ -10271,27 +10271,18 @@ mod row_renderer {
                         {
                             let u=control_scale;
                             let allowed=dropdowns::keyboard_layout_picker::can_edit(bp,f,child.ctx());
-                            let note=if !allowed { Some(t!("Unavailable")) }
-                                else if bp.settings.osk_prefs.enabled_languages.len()>1 {
-                                    Some(t!("Use the Globe key to switch among active keyboards."))
-                                } else { None };
-                            let pad=(12.0*u).min(width*0.08);
-                            let bw=(160.0*u).min(width*0.38);
-                            let tw=(width-3.0*pad-bw).max(1.0);
-                            let lg=q.layout(label.clone(),field_label_font.clone(),Color32::PLACEHOLDER,tw);
-                            let ng=note.map(|text|q.layout(text.to_owned(),field_note_font.clone(),Color32::PLACEHOLDER,tw));
-                            let th=lg.size().y+ng.as_ref().map_or(0.0,|g|g.size().y+3.0*u);
-                            let bh=(40.0*u).max(1.0);
-                            let h=(th+2.0*pad).max(bh+2.0*pad);
-                            let r=column.next(&mut y,h,row_gap);
+                            let card = dropdowns::keyboard_rails::LayoutEditorCard::measure(
+                                &q, width, u, &label, &field_label_font, &field_note_font, allowed,
+                                bp.settings.osk_prefs.enabled_languages.len(), t!("Unavailable"),
+                                t!("Use the Globe key to switch among active keyboards."),
+                            );
+                            let pad = card.pad;
+                            let r = column.next(&mut y, card.height, row_gap);
                             let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
-                            let button=Rect::from_min_size(pos2(shown.right()-pad-bw,shown.center().y-bh*0.5),vec2(bw,bh));
+                            let button = card.button(shown);
                             let p=q.with_clip_rect(shown.intersect(row_clip));
-                            let text=Rect::from_min_size(pos2(shown.left()+pad,shown.center().y-th*0.5),vec2(tw,th));
-                            let lp=p.with_clip_rect(text.intersect(row_clip));
                             let ink=if hit.focused {SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_LABEL};
-                            lp.galley(text.min,lg.clone(),ink);
-                            if let Some(g)=ng {lp.galley(text.min+vec2(0.0,lg.size().y+3.0*u),g,steam_skin_settings::COLOR_SETTING_SECONDARY);}
+                            card.paint_text(&p, shown, ink, steam_skin_settings::COLOR_SETTING_SECONDARY);
                             let button_ink=settings_paint::paint_action_button_face(&p,button,hit.focused&&allowed&&!skin_overlay,u);
                             let edit=i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit",t!("Edit"));
                             paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),Align2::CENTER_CENTER,
