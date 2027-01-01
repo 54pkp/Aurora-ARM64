@@ -272,10 +272,13 @@ impl Browser {
         if !self.focused { return None; }
         let visit = client::cloud::BrowseVisit::new(*owner, self.bound_epoch?, *app)?;
         let command = client::Command::BrowsePropertiesFiles(visit.ticket());
-        let previous = self.remote.take();
+        let mut previous = self.remote.take();
         let expanded = self.open || previous.as_ref().is_some_and(|r| r.expanded);
         let anchor = self.visible_row.take().or_else(|| previous.as_ref().and_then(|r| r.anchor.clone()));
-        let reviewed = self.reviewed_row.take();
+        // A failed or superseded Browse has not read back this exact review.
+        // Retain only the display witness; the new visit owns a new ticket.
+        let reviewed = self.reviewed_row.take()
+            .or_else(|| previous.as_mut().and_then(|r| r.reviewed.take()));
 
         self.clear_view();
         self.selection = None;
@@ -967,6 +970,76 @@ mod tests {
         let client::Command::BrowsePropertiesFiles(expired) = b.browse(now).unwrap() else { unreachable!() };
         b.remote_receipt(&state, &expired, &items, now + Duration::from_secs(15));
         assert!(b.remote_wait(now + Duration::from_secs(15)).is_none() && b.remote_failed());
+    }
+
+    #[test]
+    fn w53_m44b_remote_retry_keeps_only_unresolved_review_readback() {
+        use client::{Command, Link, State, state::Phase as Login};
+        use std::sync::Arc;
+
+        let mut state = State::default();
+        state.phase = Login::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 1;
+        state.account = "fixture".into();
+        state.launch_epoch = 1;
+        let now = Instant::now();
+        let dir = Path::new("/a");
+        let report = sample();
+
+        for (timeout, replaced) in [(false, false), (true, true)] {
+            let mut b = selected();
+            b.remember_visible_row(&report.files[1]);
+            // Stage synthetic review evidence; never dispatch the returned key.
+            assert_eq!(b.confirm(&report, 5).unwrap(), ["prefix//one"]);
+            let Command::BrowsePropertiesFiles(old) = b.browse(now).unwrap() else { unreachable!() };
+            let retry_at = if timeout {
+                let expired = now + Duration::from_secs(12);
+                assert!(b.remote_wait(expired).is_none());
+                expired
+            } else {
+                b.remote_receipt(&state, &old, &None, now);
+                now
+            };
+            assert!(b.remote_failed() && b.remote_readback().is_none());
+            let Command::BrowsePropertiesFiles(retry) = b.browse(retry_at).unwrap() else { unreachable!() };
+            assert_ne!(old.number(), retry.number());
+
+            let old_rows = Some(Arc::new(report.files.clone()));
+            b.remote_receipt(&state, &old, &old_rows, retry_at);
+            assert!(b.remote_rows().is_none() && b.remote_readback().is_none());
+            let mut rows = report.files.clone();
+            rows.swap(0, 1);
+            if replaced {
+                rows[1].size += 1;
+                rows[1].time += 1;
+            }
+            let rows = Some(Arc::new(rows));
+            b.remote_receipt(&state, &retry, &rows, retry_at);
+            let expected = if replaced { Readback::Unverified } else { Readback::Present };
+            assert_eq!(b.remote_readback(), Some(("prefix/one", expected)));
+            assert_eq!(b.take_remote_scroll(), Some(if replaced { 0 } else { 1 }));
+            assert_eq!(b.take_remote_scroll(), None);
+            assert!(b.list_identity().is_none() && b.selection.is_none());
+            assert!(b.confirm(&report, 6).is_none(), "display readback is never a command");
+
+            // After a successful read, another refresh has no pending review.
+            let Command::BrowsePropertiesFiles(next) = b.browse(retry_at).unwrap() else { unreachable!() };
+            b.remote_receipt(&state, &next, &rows, retry_at);
+            assert!(b.remote_readback().is_none());
+        }
+
+        // Retrying under a new login cannot restore the former review.
+        let mut b = selected();
+        assert!(b.confirm(&report, 5).is_some());
+        let Command::BrowsePropertiesFiles(old) = b.browse(now).unwrap() else { unreachable!() };
+        b.remote_receipt(&state, &old, &None, now);
+        state.launch_epoch = 2;
+        b.bind_current(&state, 10, dir, 5, true);
+        let Command::BrowsePropertiesFiles(new) = b.browse(now).unwrap() else { unreachable!() };
+        b.receive_test_remote(&state, &new, &report.files, now);
+        assert!(b.remote_rows().is_some() && b.remote_readback().is_none());
+        assert!(b.take_remote_scroll().is_none() && b.list_identity().is_none());
     }
 
     #[test]
