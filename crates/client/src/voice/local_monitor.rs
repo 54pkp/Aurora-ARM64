@@ -75,9 +75,24 @@ pub fn visible_scope(state: &State, visit: u64, view: AccessView) -> Option<Scop
     Some(Scope { witness, login: state.launch_epoch, visit, view, admission: registry.admission })
 }
 
-struct Active {
+// Keep the real monitor as the sole production worker. This small boundary
+// also lets registry lifecycle regressions supply exact release/readback
+// edges without ever opening an audio route.
+trait LocalWorker {
+    fn stop(&self);
+    fn released(&self) -> bool;
+    fn readback(&self) -> Readback;
+}
+
+impl LocalWorker for Monitor {
+    fn stop(&self) { Monitor::stop(self); }
+    fn released(&self) -> bool { Monitor::released(self) }
+    fn readback(&self) -> Readback { Monitor::readback(self) }
+}
+
+struct Active<M> {
     scope: Scope,
-    monitor: Monitor,
+    monitor: M,
     signal: SignalWindow,
 }
 
@@ -115,18 +130,18 @@ impl SignalWindow {
     }
 }
 
-struct Registry {
+struct Registry<M = Monitor> {
     session: Option<VoiceSessionScope>,
     latest_epoch: u64,
     actor: Option<Witness>,
-    active: Option<Active>,
+    active: Option<Active<M>>,
     failed: Option<Scope>,
     last_gesture: Option<u64>,
     admission: u64,
     presented: Option<Scope>,
 }
 
-impl Registry {
+impl<M: LocalWorker> Registry<M> {
     const fn new() -> Self {
         Self { session: None, latest_epoch: 0, actor: None, active: None, failed: None,
             last_gesture: None, admission: 1, presented: None }
@@ -222,6 +237,29 @@ impl Registry {
         self.last_gesture = Some(gesture);
         true
     }
+
+    fn start_with(&mut self, scope: &Scope, gesture: u64, playback: bool,
+        open: impl FnOnce(String, Option<String>) -> Result<M, ()>) -> bool {
+        if !self.claim(scope, gesture, playback) { return false; }
+        let input = scope.witness.input.clone();
+        let output = if playback { scope.witness.output.clone() } else { None };
+        match open(input, output) {
+            Ok(monitor) => {
+                self.active = Some(Active { scope: scope.clone(), monitor, signal: SignalWindow::default() });
+                true
+            }
+            Err(()) => {
+                self.failed = Some(scope.clone());
+                false
+            }
+        }
+    }
+
+    fn stop_scope(&mut self, scope: &Scope) {
+        if self.active.as_ref().is_some_and(|a| &a.scope == scope) {
+            self.retire();
+        }
+    }
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
@@ -274,28 +312,11 @@ pub fn can_start(scope: &Scope, playback: bool) -> bool {
 
 pub fn start(scope: &Scope, gesture: u64, playback: bool) -> bool {
     if !supported() { return false; }
-    let Ok(mut r) = REGISTRY.lock() else { return false; };
-    if !r.claim(scope, gesture, playback) { return false; }
-    let input = scope.witness.input.clone();
-    let output = if playback { scope.witness.output.clone() } else { None };
-    match Monitor::start(input, output) {
-        Ok(monitor) => {
-            r.failed = None;
-            r.active = Some(Active { scope: scope.clone(), monitor, signal: SignalWindow::default() });
-            true
-        }
-        Err(()) => {
-            r.failed = Some(scope.clone());
-            false
-        }
-    }
+    REGISTRY.lock().is_ok_and(|mut r| r.start_with(scope, gesture, playback, Monitor::start))
 }
 
 pub fn stop(scope: &Scope) {
-    if let Ok(mut r) = REGISTRY.lock()
-        && r.active.as_ref().is_some_and(|a| &a.scope == scope) {
-        r.retire();
-    }
+    if let Ok(mut r) = REGISTRY.lock() { r.stop_scope(scope); }
 }
 
 /// Called only from actual, uncovered voice-page rendering; the root's
@@ -319,7 +340,7 @@ pub fn readback(scope: &Scope) -> Option<Readback> {
     read_locked(&mut r, scope)
 }
 
-fn read_locked(r: &mut Registry, scope: &Scope) -> Option<Readback> {
+fn read_locked<M: LocalWorker>(r: &mut Registry<M>, scope: &Scope) -> Option<Readback> {
     if scope.admission != r.admission || !r.witness_current(&scope.witness)
         || r.presented.as_ref() != Some(scope) { return None; }
     if let Some(active) = r.active.as_mut().filter(|a| &a.scope == scope) {
@@ -369,7 +390,7 @@ mod tests {
     #[test]
     fn m27a_changed_actor_and_channel_cannot_observe_or_claim_an_old_test() {
         let session = VoiceSessionScope { account: 7, epoch: 12 };
-        let mut r = Registry::new();
+        let mut r = Registry::<Monitor>::new();
         let w = witness_fixture(session);
         r.bind(session);
         assert!(!r.witness_current(&w));
@@ -396,7 +417,7 @@ mod tests {
     fn w52_local_mic_actor_claim_is_single_gesture_and_exact_inventory() {
         // Exercise actual registry admission without constructing a Monitor
         // or opening even a fake worker; backend tests cover PCM separately.
-        let mut r = Registry::new();
+        let mut r = Registry::<Monitor>::new();
         let session = VoiceSessionScope { account: 7, epoch: 9 };
         let w = witness_fixture(session);
         r.bind(session);
@@ -487,5 +508,168 @@ mod tests {
         assert!(witness(session, &s, &duplicate).is_none());
         s.readback.inventory_revision = None;
         assert!(witness(session, &s, &devices).is_none());
+    }
+
+    #[derive(Clone)]
+    struct FixtureWorker {
+        read: std::rc::Rc<std::cell::Cell<Readback>>,
+    }
+
+    impl FixtureWorker {
+        fn new() -> Self {
+            Self { read: std::rc::Rc::new(std::cell::Cell::new(Readback {
+                phase: Phase::Starting, level: None, monitoring: false, released: false,
+            })) }
+        }
+
+        fn sample(&self, level: u8, monitoring: bool) {
+            let old = self.read.get();
+            if !old.released && matches!(old.phase, Phase::Starting | Phase::Running) {
+                self.read.set(Readback { phase: Phase::Running, level: Some(level), monitoring, released: false });
+            }
+        }
+
+        fn worker_released(&self) {
+            let read = self.read.get();
+            assert!(matches!(read.phase, Phase::Stopped | Phase::Unavailable));
+            self.read.set(Readback { released: true, ..read });
+        }
+    }
+
+    impl LocalWorker for FixtureWorker {
+        fn stop(&self) {
+            if matches!(self.read.get().phase, Phase::Starting | Phase::Running) {
+                self.read.set(stopped(false));
+            }
+        }
+        fn released(&self) -> bool { self.read.get().released }
+        fn readback(&self) -> Readback { self.read.get() }
+    }
+
+    fn presented_worker_fixture() -> (Registry<FixtureWorker>, Scope) {
+        let mut r = Registry::new();
+        let session = VoiceSessionScope { account: 7, epoch: 9 };
+        let w = witness_fixture(session);
+        r.bind(session);
+        r.publish(session, Some(w.clone()));
+        let scope = Scope { witness: w, login: 2, visit: 1,
+            view: AccessView::Friends(None), admission: r.admission };
+        r.retain(Some(&scope));
+        (r, scope)
+    }
+
+    #[test]
+    fn m42i_local_mic_stop_keeps_release_fence_and_reopens_only_on_fresh_gesture() {
+        for playback in [false, true] {
+            let (mut r, scope) = presented_worker_fixture();
+            let old = FixtureWorker::new();
+            assert!(r.start_with(&scope, 10, playback, |input, output| {
+                assert_eq!(input, "synthetic-mic");
+                assert_eq!(output.as_deref(), playback.then_some("synthetic-out"));
+                Ok(old.clone())
+            }));
+            old.sample(0, playback);
+            let read = read_locked(&mut r, &scope).unwrap();
+            assert_eq!((read.level, read.monitoring), (Some(0), playback));
+            let unrelated = Scope { visit: 2, ..scope.clone() };
+            r.stop_scope(&unrelated);
+            assert_eq!(read_locked(&mut r, &scope), Some(read));
+            assert!(!r.start_with(&scope, 10, !playback, |_, _| panic!("gesture replay")));
+
+            r.stop_scope(&scope);
+            old.sample(98, playback); // delayed synthetic callback on the stopped worker
+            assert_eq!(read_locked(&mut r, &scope), Some(stopped(false)));
+            assert!(!r.start_with(&scope, 11, playback, |_, _| panic!("old worker still owns release")));
+            old.worker_released();
+            assert_eq!(read_locked(&mut r, &scope), Some(stopped(true)));
+            assert!(!r.start_with(&scope, 10, playback, |_, _| panic!("old gesture after release")));
+
+            let fresh = FixtureWorker::new();
+            assert!(r.start_with(&scope, 11, playback, |_, _| Ok(fresh.clone())));
+            assert!(!r.start_with(&scope, 12, !playback, |_, _| panic!("second worker while starting")));
+            old.sample(100, playback);
+            assert_eq!(read_locked(&mut r, &scope).unwrap().level, None);
+            fresh.sample(7, playback);
+            let read = read_locked(&mut r, &scope).unwrap();
+            assert_eq!((read.level, read.monitoring), (Some(7), playback));
+        }
+    }
+
+    #[test]
+    fn m42i_local_mic_call_or_unplug_fences_replacement_endpoint_until_old_worker_releases() {
+        for call in [false, true] {
+            let (mut r, old_scope) = presented_worker_fixture();
+            let session = old_scope.witness.session;
+            let old = FixtureWorker::new();
+            assert!(r.start_with(&old_scope, 20, true, |_, _| Ok(old.clone())));
+            old.sample(81, true);
+            assert!(!r.handoff_ready(VoiceSessionScope { epoch: 8, ..session }));
+            assert_eq!(read_locked(&mut r, &old_scope).unwrap().level, Some(81));
+
+            if call {
+                assert!(!r.handoff_ready(session));
+                assert!(!r.handoff_ready(session)); // repeated call probe must keep waiting
+            } else {
+                r.publish(session, None); // selected input was unplugged
+            }
+            old.sample(90, true);
+            assert_eq!(read_locked(&mut r, &old_scope), None);
+            assert!(!r.start_with(&old_scope, 21, true, |_, _| panic!("retired consent")));
+
+            // After declined call or refreshed inventory, a new selection can
+            // be painted before the old release completes. It sees only the fence.
+            let mut w = old_scope.witness.clone();
+            w.inventory += 1;
+            w.input = "replacement-mic".into();
+            w.output = None;
+            r.publish(session, Some(w.clone()));
+            let next = Scope { witness: w, admission: r.admission, ..old_scope.clone() };
+            r.retain(Some(&next));
+            r.retain(Some(&old_scope)); // a late old observer cannot revoke the fresh selection
+            assert_eq!(read_locked(&mut r, &next), Some(stopped(false)));
+            assert!(!r.start_with(&next, 21, false, |_, _| panic!("overlapping replacement")));
+
+            old.worker_released();
+            assert_eq!(read_locked(&mut r, &next), None);
+            assert!(!r.start_with(&next, 20, false, |_, _| panic!("gesture from old endpoint")));
+            assert!(!r.start_with(&next, 21, true, |_, _| panic!("no verified output")));
+            let fresh = FixtureWorker::new();
+            assert!(r.start_with(&next, 21, false, |input, output| {
+                assert_eq!(input, "replacement-mic");
+                assert!(output.is_none());
+                Ok(fresh.clone())
+            }));
+            r.stop_scope(&old_scope);
+            old.sample(99, true);
+            assert_eq!(read_locked(&mut r, &next).unwrap().level, None);
+            fresh.sample(24, false);
+            assert_eq!(read_locked(&mut r, &next).unwrap().level, Some(24));
+            assert_eq!(read_locked(&mut r, &old_scope), None);
+        }
+    }
+
+    #[test]
+    fn m42i_local_mic_terminated_worker_does_not_mask_failed_open_or_block_explicit_retry() {
+        let (mut r, scope) = presented_worker_fixture();
+        let old = FixtureWorker::new();
+        assert!(r.start_with(&scope, 30, true, |_, _| Ok(old.clone())));
+        old.sample(31, true);
+        old.read.set(Readback { phase: Phase::Unavailable, ..stopped(false) });
+        let unavailable = Readback { phase: Phase::Unavailable, ..stopped(true) };
+        assert_eq!(read_locked(&mut r, &scope), Some(Readback { released: false, ..unavailable }));
+        assert!(!r.start_with(&scope, 31, true, |_, _| panic!("error is not release")));
+        old.worker_released();
+        assert!(!r.start_with(&scope, 31, true, |_, _| Err(())));
+        assert!(r.active.is_none(), "released worker cannot mask the new open failure");
+        assert_eq!(read_locked(&mut r, &scope), Some(unavailable));
+        assert!(!r.start_with(&scope, 31, false, |_, _| panic!("failed gesture is still consumed")));
+
+        let fresh = FixtureWorker::new();
+        assert!(r.start_with(&scope, 32, false, |_, _| Ok(fresh.clone())));
+        assert!(r.failed.is_none());
+        old.sample(91, true);
+        assert_eq!(read_locked(&mut r, &scope).unwrap().phase, Phase::Starting);
+        fresh.sample(19, false);
+        assert_eq!(read_locked(&mut r, &scope).unwrap().level, Some(19));
     }
 }
