@@ -1785,6 +1785,132 @@ use crate::test_textures::FrameTextures;
     }
 
     #[test]
+    fn m46c_direction_repeat_popup_then_output_recovery_never_replays_old_cues() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mailbox = Mailbox::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        mailbox.observe_audio_readback(Some(11), false);
+
+        let repeat = |ctx: &egui::Context, first: u32| {
+            for step in 0..3 {
+                assert!(verified_focus_move(true, true, Some(first + step), Some(first + step + 1)));
+                assert_eq!(play_input_cue(ctx, Cue::FocusMove, true), step == 0);
+            }
+            assert!(!verified_focus_move(true, true, Some(first + 3), Some(first + 3)));
+        };
+        let publish = |ctx: &egui::Context| {
+            set_input_policy_observing_master(ctx, audible(), |policy| mailbox.observe_master_policy(policy))
+        };
+        let mut old = None;
+        let mut fresh = None;
+        let (_, cues) = record_test_cues(|| {
+            let mut frame = |mut paint: Box<dyn FnMut(&egui::Context) + '_>| {
+                let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    begin_reader_feedback(ctx);
+                    {
+                        let _frame = input_frame(ctx);
+                        paint(ctx);
+                    }
+                    finish_reader_feedback(ctx, true, false);
+                    finish_reader_feedback(ctx, true, false); // duplicate settlement is inert
+                });
+                textures.finish(&mut out);
+            };
+            frame(Box::new(|ctx| {
+                assert_eq!(publish(ctx), audible());
+                old = current_input(ctx).map(|input| input.permit);
+                repeat(ctx, 10);
+            }));
+            let old = old.take().unwrap();
+            // Bridge the event-only UI capture into the real synthetic queue,
+            // without invoking the worker, backend, or cue-file setup.
+            assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(0), Some(old.clone())));
+            let taken = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.authorized(&taken));
+            frame(Box::new(|ctx| {
+                assert_eq!(publish(ctx), audible());
+                repeat(ctx, 30);
+                let waiting = current_input(ctx).unwrap().permit;
+                assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(9), Some(waiting)));
+                {
+                    let _popup = mute_input_scope(ctx);
+                    assert_eq!(publish(ctx), PlaybackPolicy::SILENT);
+                    assert!(!play_input_cue(ctx, Cue::FocusMove, true));
+                    assert!(!play_with_policy(Cue::FocusMove, audible()));
+                    assert!(!mailbox.authorized(&taken));
+                    // An unknown route must revoke existing work even while
+                    // the worker owns the queue lock.
+                    let pending = mailbox.pending.lock().unwrap();
+                    mailbox.observe_audio_readback(None, true);
+                    assert!(!mailbox.authorized(pending.as_ref().unwrap()));
+                }
+                assert!(!play_input_cue(ctx, Cue::Confirm, true)); // closed, same logical frame
+            }));
+            let expired = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(!mailbox.admit_playback(&taken, at(10)));
+            assert!(!mailbox.admit_playback(&expired, at(10)));
+            assert!(!mailbox.try_enqueue_owned(Cue::FocusMove, at(10), Some(old.clone())));
+
+            mailbox.observe_audio_readback(Some(12), true); // known answer, still muted
+            assert!(!mailbox.try_enqueue(Cue::FocusMove, at(11)));
+            mailbox.observe_audio_readback(Some(12), false);
+            assert!(!mailbox.try_enqueue_owned(Cue::FocusMove, at(12), Some(old)));
+            frame(Box::new(|ctx| {
+                assert_eq!(publish(ctx), audible());
+                fresh = current_input(ctx).map(|input| input.permit);
+                repeat(ctx, 60);
+            }));
+        });
+        assert_eq!(cues, [Cue::FocusMove, Cue::FocusMove]);
+        // Revoked pre-handoff attempts spent no budget. The one current event
+        // is fresh both in UI and in the route-specific mailbox.
+        assert!(mailbox.try_enqueue_owned(Cue::FocusMove, at(12), fresh));
+        let current = mailbox.pending.lock().unwrap().take().unwrap();
+        assert_eq!(current.output_route, 12);
+        assert!(mailbox.admit_playback(&current, at(12)));
+        assert!(!mailbox.playable(&current, at(12) + MAX_QUEUE_AGE + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn m46c_repeat_admission_drops_without_waiting_for_worker_locks() {
+        let mailbox = Mailbox::new();
+        let now = Instant::now();
+        enum Contention<'a> {
+            Pending(std::sync::MutexGuard<'a, PendingCues>),
+            Limiter(std::sync::MutexGuard<'a, RateLimiter>),
+            Backoff(std::sync::MutexGuard<'a, FailureBackoff>),
+        }
+        for index in 0..3 {
+            let guard = match index {
+                0 => Contention::Pending(mailbox.pending.lock().unwrap()),
+                1 => Contention::Limiter(mailbox.limiter.lock().unwrap()),
+                _ => Contention::Backoff(mailbox.backoff.lock().unwrap()),
+            };
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let mailbox = &mailbox;
+                scope.spawn(move || tx.send(mailbox.try_enqueue(Cue::FocusMove, now)).unwrap());
+                let result = rx.recv_timeout(Duration::from_secs(2));
+                // Release before asserting so an accidental blocking
+                // implementation reports a failed assertion, not a deadlock.
+                match guard {
+                    Contention::Pending(held) => drop(held),
+                    Contention::Limiter(held) => drop(held),
+                    Contention::Backoff(held) => drop(held),
+                }
+                assert_eq!(result, Ok(false));
+            });
+        }
+        assert!(mailbox.pending.lock().unwrap().is_none());
+        assert!(mailbox.try_enqueue(Cue::FocusMove, now));
+        let current = mailbox.pending.lock().unwrap().take().unwrap();
+        assert!(mailbox.admit_playback(&current, now));
+    }
+
+    #[test]
     fn retained_root_prefers_touch_action_over_same_frame_pad_tick_in_either_order() {
         let ctx = egui::Context::default();
         let mut textures = FrameTextures::default();

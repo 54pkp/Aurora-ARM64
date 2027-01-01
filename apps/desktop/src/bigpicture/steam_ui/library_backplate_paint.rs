@@ -2839,4 +2839,121 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.is_empty(), "unusable art must emit neither black textured mesh nor orphan shadow");
     }
+
+    #[test]
+    fn m46c_recent_material_retires_old_art_across_page_jump_and_focus_return() {
+        use egui::{RawInput, Shape, ViewportId, load::SizedTexture};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let clip = Rect::from_min_max(pos2(24.0, 88.0), pos2(616.0, 432.0));
+        let ink_a = Color32::from_rgb(180, 55, 30);
+        let ink_b = Color32::from_rgb(30, 100, 180);
+        let ink_b2 = Color32::from_rgb(54, 178, 91);
+        let texture = |name, ink| ctx.load_texture(name, ColorImage::filled([300, 450], ink),
+            egui::TextureOptions::LINEAR);
+        let a = texture("m46c-old-card", ink_a);
+        let a_id = a.id();
+        let mut a = Some(a);
+        let b = texture("m46c-next-card", ink_b);
+        let b_id = b.id();
+        let mut b = Some(b);
+        let mut replacement = None;
+        let base = Rect::from_min_size(pos2(87.3, 76.8), vec2(143.0, 214.5));
+        let ring = SteamFocusRingSample {
+            outline_width_px: 2.0, outline_alpha: 0.6, flash_alpha: 0.0, animating: false,
+        };
+
+        // Synthetic settled positions/final focus owner from the host, not a
+        // hardware-touch replay. Same Context, texture IDs and renderer lifetime
+        // across scroll, accessibility zoom, de-focus and re-focus.
+        for frame in 0..6 {
+            if frame == 2 { drop(a.take()); }
+            if frame == 4 {
+                drop(b.take());
+                replacement = Some(texture("m46c-replaced-card", ink_b2));
+            }
+            let dpr = if frame < 3 { 1.42 } else { 1.5 };
+            let unit = if frame < 3 { 1.0 } else { 1.5 };
+            let a_card = if frame == 0 { base } else { base.translate(vec2(0.0, -1080.0)) };
+            let b_card = if frame < 2 { base.translate(vec2(0.0, 1080.0)) }
+                else { Rect::from_min_size(base.min, base.size() * unit) };
+            let id = if frame < 4 { b_id } else { replacement.as_ref().unwrap().id() };
+            let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let focused_a = frame == 0;
+                let focused_b = matches!(frame, 3 | 5);
+                paint_recent_backplate(&p, screen, unit, false);
+                // An overscan-ready cell must report ready without putting
+                // any old art, shadow, or focus receipt into the viewport.
+                assert_eq!(try_paint_recent_card_art(&p, a_card, a_id, [300, 450], focused_a),
+                    frame < 2);
+                if frame == 2 || frame == 4 {
+                    let mut fade = p.clone();
+                    fade.multiply_opacity(0.5);
+                    if frame == 4 {
+                        assert!(!try_paint_recent_card_art(&p, b_card, b_id, [300, 450], false));
+                    }
+                    assert!(super::super::library_material_paint::paint_resting_portrait(
+                        &fade, b_card, SizedTexture::new(id, vec2(300.0, 450.0)), dpr,
+                    ));
+                } else {
+                    assert!(try_paint_recent_card_art(&p, b_card, id, [300, 450], focused_b));
+                }
+                let backdrop = ctx.data(|data|
+                    data.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(&p)));
+                let focus = if focused_a { Some((a_card, a_id)) }
+                    else if focused_b { Some((b_card, id)) } else { None };
+                if let Some((card, expected)) = focus {
+                    let shown = super::super::library_material_paint::focused_compositor_rect(card, dpr);
+                    let receipt = backdrop.expect("focused art drawn in this pass");
+                    assert_eq!((receipt.texture, receipt.card, receipt.clip, receipt.pass),
+                        (expected, shown, clip, ctx.cumulative_pass_nr()));
+                    paint_recent_focus_rim(&p, shown, unit, ring);
+                } else {
+                    assert!(backdrop.is_none_or(|old| old.pass != ctx.cumulative_pass_nr()),
+                        "defocus/fade cannot publish an old focus receipt as current");
+                }
+            });
+            textures.with_frame(&mut out, |cache, output| {
+                let merited = match frame {
+                    0 => Some((a_id, ink_a)),
+                    1 => None,
+                    2 | 3 => Some((b_id, ink_b)),
+                    _ => Some((id, ink_b2)),
+                };
+                let mut art = Vec::new();
+                let mut rims = 0;
+                let mut shadows = 0;
+                let mut backplate = 0;
+                for shape in &output.shapes {
+                    let Shape::Mesh(mesh) = &shape.shape else { continue };
+                    assert_eq!(shape.clip_rect, clip);
+                    match mesh.texture_id {
+                        key if key == a_id || key == b_id || key == id => {
+                            assert!(mesh.calc_bounds().intersect(clip).is_positive());
+                            art.push((key, mesh.vertices.len()));
+                            assert_eq!(cache.image(key).unwrap().pixels[0], merited.unwrap().1);
+                        }
+                        _ => match mesh.vertices.len() {
+                            16 => rims += 1,
+                            144 => shadows += 1,
+                            1089 => { backplate += 1; assert_eq!(mesh.calc_bounds(), screen); }
+                            _ => {}
+                        }
+                    }
+                }
+                let expected_vertices = if matches!(frame, 0 | 3 | 5) { 16 } else { 4 };
+                assert_eq!(art, merited.map(|(key, _)| (key, expected_vertices)).into_iter().collect::<Vec<_>>());
+                assert_eq!(backplate, 1);
+                assert_eq!((rims, shadows),
+                    if matches!(frame, 0 | 3 | 5) { (1, 1) } else { (0, 0) });
+            });
+            if frame >= 2 { assert!(textures.image(a_id).is_none()); }
+            if frame >= 4 { assert!(textures.image(b_id).is_none()); }
+        }
+    }
+
 }

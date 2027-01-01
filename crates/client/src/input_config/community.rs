@@ -516,14 +516,19 @@ fn preview_controller(d: &PublishedFileDetails) -> String {
     family
 }
 
-fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
-    let controller_type = preview_controller(&d);
+fn preview_title_description(d: &PublishedFileDetails) -> (String, String) {
     let title = preview_text(d.title(), 256, false);
     let description = [d.file_description(), d.short_description()].into_iter().find_map(|raw| {
         let text = preview_text(raw, 2048, true);
         let body = text.strip_prefix(title.as_str()).and_then(|s| s.strip_prefix('\n')).unwrap_or(&text);
         (!body.is_empty() && body != title.as_str()).then(|| body.to_owned())
     }).unwrap_or_default();
+    (title, description)
+}
+
+fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
+    let controller_type = preview_controller(&d);
+    let (title, description) = preview_title_description(&d);
     CommunityLayout {
         id: d.publishedfileid(),
         author: d.creator(),
@@ -541,13 +546,15 @@ fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
     }
 }
 
-// Exact duplicate metadata can be collapsed without losing the preview.
-// A collision of one PublishedFileId with different body/device evidence
-// must not leave whichever row appeared first selectable.
+// Duplicate sightings of a row can be collapsed when the version and
+// displayed review evidence agree. Vote/session counts are not identity.
+// A conflicting visible title or description must not choose a claimant
+// by response order, even when both claim the same version fields.
 fn same_catalog_version(old: &PublishedFileDetails, new: &PublishedFileDetails) -> bool {
     (old.creator, old.hcontent_file, old.time_updated, old.file_size)
         == (new.creator, new.hcontent_file, new.time_updated, new.file_size)
         && preview_controller(old) == preview_controller(new)
+        && preview_title_description(old) == preview_title_description(new)
 }
 
 fn page_items(details: Vec<PublishedFileDetails>, app_id: AppId) -> Vec<CommunityLayout> {
@@ -1285,6 +1292,35 @@ mod tests {
             key: Some("controller_type".into()), value: Some("controller_ps5".into()),
         });
         assert_eq!(ids(vec![reviewed, wrong_device, other]), [9]);
+    }
+
+    #[test]
+    fn m46c_catalog_conflicting_visible_metadata_does_not_select_a_stale_duplicate() {
+        let mut row = synthetic_layout_detail(8, 42);
+        row.title = Some("Same".into());
+        row.file_description = Some("Same\nOriginal bindings".into());
+        row.creator = Some(7);
+        row.hcontent_file = Some(700);
+        row.time_updated = Some(4);
+        row.file_size = Some(50);
+        let mut twin = row.clone();
+        twin.publishedfileid = Some(9);
+        twin.creator = Some(17);
+        let ids = |rows| page_items(rows, 42).into_iter().map(|r| (r.id, r.author)).collect::<Vec<_>>();
+        let mut rephrased = row.clone();
+        rephrased.file_description = Some("Original \t bindings".into());
+        rephrased.vote_data = Some(Default::default());
+        assert_eq!(ids(vec![row.clone(), rephrased, twin.clone()]), [(8, 7), (9, 17)]);
+        let mut changed_body = row.clone();
+        changed_body.file_description = Some("Changed bindings".into());
+        let mut changed_title = row.clone();
+        changed_title.title = Some("Replacement".into());
+        for conflicting in [changed_body, changed_title] {
+            for entries in [vec![row.clone(), twin.clone(), conflicting.clone()],
+                            vec![conflicting, twin.clone(), row.clone()]] {
+                assert_eq!(ids(entries), [(9, 17)]);
+            }
+        }
     }
 
     fn synthetic_layout_detail(id: u64, app_id: AppId) -> PublishedFileDetails {

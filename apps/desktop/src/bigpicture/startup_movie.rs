@@ -330,6 +330,7 @@ struct Attempt {
     prefs:Prefs,
     at:Instant,
     retiring: bool,
+    retired_preview_origin: Option<(Scope, u64)>,
     preview:Option<Preview>,
     selected:Option<Choice>,
     source: Option<playback::PlaybackSource>,
@@ -358,7 +359,11 @@ impl Attempt {
 
     fn retain_input_only(&mut self) {
         self.retire_decoder();
-        self.preview = None;
+        // The resource-free shield still owns input through its last live frame.
+        // Keep the exact settings origin for that frame, but no preview ticket or source.
+        if let Some(ticket) = self.preview.take() {
+            self.retired_preview_origin = Some((ticket.scope, ticket.visit));
+        }
         self.selected = None;
         self.source = None;
         self.retiring = true;
@@ -658,14 +663,14 @@ impl Runtime {
             // same fallback even when no paid/owned movie was selected.
             if cause==Cause::Wake && prefs.owner==scope.owner {
                 self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-                    retiring:false,preview:None,selected:None,source:None,player:None});
+                    retiring:false, retired_preview_origin:None,preview:None,selected:None,source:None,player:None});
                 self.suppress_legacy=true;
                 return true;
             }
             return false;
         }
         self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-            retiring:false,preview,selected:None,source:None,player:None});
+            retiring:false, retired_preview_origin:None,preview,selected:None,source:None,player:None});
         if !cause.preview() {
             self.suppress_legacy = true;
             // One CM read at the admitted root entry, before decoder polling.
@@ -797,8 +802,9 @@ impl Runtime {
     }
 
     fn preview_origin(&self) -> Option<(Scope, u64)> {
-        self.active.as_ref().and_then(|a| a.preview.as_ref())
-            .map(|ticket| (ticket.scope, ticket.visit))
+        self.active.as_ref().and_then(|a| {
+            a.preview.as_ref().map(|ticket| (ticket.scope, ticket.visit)).or(a.retired_preview_origin)
+        })
     }
 
     pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
@@ -1083,7 +1089,7 @@ mod tests {
         let make=|shown|Runtime {
             active:Some(Attempt{scope,cause:Cause::Launch,
                 prefs:Prefs{owner:12,id:9,shuffle:false,resume:false},
-                at:Instant::now(),retiring:false,preview:None,selected:None,source:None,
+                at:Instant::now(),retiring:false, retired_preview_origin:None,preview:None,selected:None,source:None,
                 player:Some(playback::Movie::synthetic(shown))}),
             suppress_legacy:true,
             ..Default::default()
@@ -1111,7 +1117,7 @@ mod tests {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
         let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},prefs,frame:4};
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),retiring:false,preview:Some(preview),selected:None,source:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),retiring:false, retired_preview_origin:None,preview:Some(preview),selected:None,source:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
@@ -1170,7 +1176,7 @@ mod tests {
             let choice = Choice { id, app_id: 10, url: url.into() };
             let (player, probe) = playback::Movie::pending_fixture();
             (Attempt {
-                scope, cause: Cause::Preview(id), prefs, at, retiring: false,
+                scope, cause: Cause::Preview(id), prefs, at, retiring: false, retired_preview_origin: None,
                 preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame }),
                 selected: Some(choice), source: None, player: Some(player),
             }, probe)
@@ -1208,7 +1214,7 @@ mod tests {
                 cause: Cause::Launch,
                 prefs: Prefs { owner: 12, id: 9, shuffle: false, resume: false },
                 at,
-                retiring: false,
+                retiring: false, retired_preview_origin: None,
                 preview: None,
                 selected: None,
                 source: None,
@@ -1232,7 +1238,7 @@ mod tests {
         assert!(!ticket.current(scope,prefs,Some(9),17));
         assert!(choice_still_owned(std::slice::from_ref(&item),&choice));
         assert!(!choice_still_owned(&[],&choice));
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),retiring:false,preview:Some(ticket),selected:None,source:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),retiring:false, retired_preview_origin:None,preview:Some(ticket),selected:None,source:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{resume:false,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{shuffle:false,..prefs},Some(8)));
@@ -1289,12 +1295,15 @@ mod tests {
         assert!(rt.prepare_replay(&ctx, Some(scope), prefs, Some(4), |_| false));
         let shield = rt.active.as_ref().unwrap();
         assert!(shield.retiring && shield.player.is_none() && shield.selected.is_none() && shield.preview.is_none());
+        assert_eq!(rt.preview_origin(), Some((scope, 4)));
         assert!(rt.prepare_replay(&ctx, Some(scope), prefs, Some(5), |_| panic!("no second probe")));
         assert!(rt.owns_existing_frame(scope, prefs, Some(5)));
+        assert_eq!(rt.preview_origin(), Some((scope, 4)), "never retarget the retired preview to the current visit");
         let skip = route_cover_presses(&[(Press::A, true), (Press::B, true)], |_| panic!("not volume"));
         assert_eq!(rt.finish_if_due(skip, at), Some(FrameResult::Completed));
         assert_eq!(rt.finish_if_due(false, at), None);
         assert!(!rt.owns_existing_frame(scope, prefs, Some(5)));
+        assert!(rt.preview_origin().is_none(), "the origin lives only with its shield");
 
         for next in [None, Some(Scope { epoch: scope.epoch + 1, ..scope })] {
             let mut rt = synthetic_launch(at, true);
@@ -1886,7 +1895,7 @@ mod tests {
             cause: Cause::Preview(choice.id),
             prefs,
             at,
-            retiring: false,
+            retiring: false, retired_preview_origin: None,
             preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame: 1 }),
             selected: Some(choice.clone()),
             source: None,
