@@ -759,6 +759,36 @@ impl RecordingPropertyPickerParent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) enum PropertyRetentionAction {
+    Shorter = -1,
+    Longer = 1,
+    Inherit = 0,
+    KeepCurrent = 2,
+}
+
+impl PropertyRetentionAction {
+    pub(in crate::bigpicture) const ALL: [Self; 4] =
+        [Self::Shorter, Self::Longer, Self::Inherit, Self::KeepCurrent];
+
+    pub(in crate::bigpicture) fn slot(self) -> usize {
+        (self as i8 + 1) as usize
+    }
+
+    /// Outer None omits a no-op row; inner None restores inheritance.
+    /// Keeping the painted value is an explicit transition, not a slider step.
+    pub(in crate::bigpicture) fn target(self, shown: u16, saved: Option<u16>) -> Option<Option<u16>> {
+        match self {
+            Self::Inherit => saved.map(|_| None),
+            Self::KeepCurrent => saved.is_none().then_some(Some(shown)),
+            Self::Shorter | Self::Longer => {
+                let n = super::step_recording_buffer_minutes(shown, self as i32);
+                (n != shown).then_some(Some(n))
+            }
+        }
+    }
+}
+
 /// The manager's saved setting governs the next background authorization.
 /// This is not available history, a live grant, or the 30-second shortcut.
 pub(in crate::bigpicture) fn recording_property_replay_retention(
@@ -2188,6 +2218,53 @@ mod tests {
         let row=Entry::new(P::RequestBackground,Some(15));
         assert_eq!(row.effective_minutes(M::Manual,30),Some(15));
         assert_eq!(row.effective_minutes(M::Off,30),None);
+    }
+
+    #[test]
+    fn m45a_retention_row_pins_exact_inherited_minutes_once_through_cas() {
+        use super::PropertyRetentionAction as Row;
+        use super::RecordingMode as M;
+        use crate::bigpicture::{
+            GameRecordingEntry as Entry, GameRecordingPolicies, GameRecordingPolicy as P,
+            changed_game_retention as edit,
+        };
+
+        for minutes in [29, 120] {
+            let cfg = (M::Background, minutes);
+            let inherited = Entry::default();
+            let other = Entry::new(P::RequestBackground, Some(45));
+            let original = GameRecordingPolicies::from([(42, other)]);
+            let shown = inherited.effective_minutes(cfg.0, cfg.1).unwrap();
+            assert_eq!(shown, minutes);
+            assert_eq!(Row::Inherit.target(shown, inherited.minutes()), None);
+            let next = Row::KeepCurrent.target(shown, inherited.minutes()).unwrap();
+            assert_eq!(next, Some(minutes));
+            let pinned = edit(Some(7), 7, 41, inherited, cfg, cfg, Ok(&original), next).unwrap();
+            let entry = pinned[&41];
+            assert_eq!(entry.mode(), inherited.mode());
+            assert_eq!(entry.minutes(), Some(minutes));
+            assert_eq!(entry.effective_minutes(cfg.0, cfg.1), Some(minutes));
+            assert_eq!(pinned[&42], other);
+            assert_eq!(Row::KeepCurrent.target(shown, entry.minutes()), None);
+            assert!(edit(Some(7), 7, 41, inherited, cfg, cfg, Ok(&pinned), next).is_err());
+            assert!(edit(Some(8), 7, 41, inherited, cfg, cfg, Ok(&original), next).is_err());
+            assert!(edit(Some(7), 7, 41, inherited, cfg, (M::Background, 30), Ok(&original), next).is_err());
+
+            let reset = Row::Inherit.target(shown, entry.minutes()).unwrap();
+            assert_eq!(reset, None);
+            assert_eq!(edit(Some(7), 7, 41, entry, cfg, cfg, Ok(&pinned), reset).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn m45a_retention_pin_is_distinct_from_steps_and_uses_a_separate_row_slot() {
+        use super::PropertyRetentionAction as Row;
+        assert_eq!(Row::Shorter.target(29, None), Some(Some(15)));
+        assert_eq!(Row::Longer.target(29, None), Some(Some(30)));
+        assert_eq!(Row::Longer.target(120, None), None);
+        assert_eq!(Row::KeepCurrent.target(120, None), Some(Some(120)));
+        assert_eq!(Row::ALL.map(Row::slot), [0, 2, 1, 3]);
+        assert_eq!([Row::Shorter as i8, Row::Longer as i8, Row::Inherit as i8], [-1, 1, 0]);
     }
 
     #[test]
