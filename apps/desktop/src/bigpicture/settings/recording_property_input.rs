@@ -2194,6 +2194,137 @@ mod tests {
     }
 
     #[test]
+    fn m43b_recording_shortcut_retires_before_another_properties_visit() {
+        use crate::app::ScreenshotUiScope;
+        use crate::bigpicture::input::menu_chords::{
+            draft, modal_fenced, queue_draft_pad, retain_draft, store_draft, take_draft_edge,
+            Draft, DraftEdge, EditScope, MenuChords, Which,
+        };
+        use egui::{Context, Event, Key, Modifiers, RawInput, ViewportId};
+
+        enum Exit {
+            Confirm,
+            Back,
+            GameChange,
+            FocusLoss,
+        }
+
+        let scope = EditScope {
+            owner: ScreenshotUiScope::synthetic(11, 12, Some(13)),
+            visit: 14,
+            opened: 15,
+            viewport: ViewportId::ROOT,
+        };
+        let committed = MenuChords::default();
+        let mods = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |pressed, repeat| Event::Key {
+            key: Key::R, physical_key: None, pressed, repeat, modifiers: mods,
+        };
+        for exit in [Exit::Confirm, Exit::Back, Exit::GameChange, Exit::FocusLoss] {
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                store_draft(ctx, Some(Draft::new(
+                    scope, Which::Manual, committed.clone(), ctx.cumulative_frame_nr(),
+                )));
+            });
+            textures.finish(&mut output);
+
+            let mut accepted = Vec::new();
+            // One scope owns the fresh physical chord. Capturing it only
+            // updates the review draft; no Confirm edge is emitted.
+            let mut output = ctx.run_ui(RawInput {
+                events: vec![Event::ModifiersChanged(mods), key(true, false)],
+                ..Default::default()
+            }, |ui| {
+                let ctx = ui.ctx();
+                let mut active = draft(ctx).unwrap();
+                accepted.push(take_draft_edge(ctx, &mut active));
+                store_draft(ctx, Some(active));
+            });
+            textures.finish(&mut output);
+            assert_eq!(accepted, [DraftEdge::None]);
+            let candidate = draft(&ctx).unwrap().replacement().unwrap();
+            assert_eq!(candidate.get(Which::Manual).and_then(|chord| chord.recording_symbol()), Some('r'));
+            for other in [Which::Guide, Which::Quick, Which::Recent] {
+                assert_eq!(candidate.get(other), committed.get(other));
+            }
+
+            // Repeat while held must not change the candidate. For B, the
+            // competing repeat and queued physical Cancel belong to one frame.
+            let mut next = Vec::new();
+            let mut keys_retired = false;
+            let mut fenced = false;
+            let mut observed = None;
+            let mut output = ctx.run_ui(RawInput {
+                events: if matches!(exit, Exit::FocusLoss) {
+                    vec![key(true, true), Event::WindowFocused(false)]
+                } else {
+                    vec![key(true, true)]
+                },
+                ..Default::default()
+            }, |ui| {
+                let ctx = ui.ctx();
+                // The root derives no editor scope at GameManage; focus
+                // loss makes even the previous scope ineligible.
+                let expected = (!matches!(exit, Exit::GameChange)).then_some(scope);
+                if retain_draft(ctx, expected) {
+                    if matches!(exit, Exit::Back) { queue_draft_pad(ctx, DraftEdge::Cancel); }
+                    if let Some(mut active) = draft(ctx) {
+                        let edge = take_draft_edge(ctx, &mut active);
+                        observed = active.replacement();
+                        next.push(edge);
+                        if edge == DraftEdge::Cancel { store_draft(ctx, None); }
+                        else { store_draft(ctx, Some(active)); }
+                    }
+                }
+                fenced = modal_fenced(ctx);
+                keys_retired = !ctx.input(|i| i.events.iter().any(|event| matches!(event, Event::Key { .. })));
+            });
+            textures.finish(&mut output);
+            assert!(fenced && keys_retired);
+            match exit {
+                Exit::Back => assert_eq!(next, [DraftEdge::Cancel]),
+                Exit::Confirm => assert_eq!(next, [DraftEdge::None]),
+                Exit::GameChange | Exit::FocusLoss => assert!(next.is_empty()),
+            }
+            if matches!(exit, Exit::Back | Exit::Confirm) {
+                assert_eq!(observed.as_ref(), Some(&candidate));
+            }
+
+            let mut confirmed = Vec::new();
+            let mut output = ctx.run_ui(RawInput {
+                events: vec![key(false, false), Event::ModifiersChanged(Modifiers::NONE)],
+                ..Default::default()
+            }, |ui| {
+                if let Some(mut active) = draft(ui.ctx()) {
+                    take_draft_edge(ui.ctx(), &mut active);
+                    store_draft(ui.ctx(), Some(active));
+                }
+            });
+            textures.finish(&mut output);
+
+            // Releasing an old chord never reconstitutes its old draft. A
+            // fresh A can confirm a replacement only on the surviving visit.
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                queue_draft_pad(ctx, DraftEdge::Confirm);
+                if let Some(mut active) = draft(ctx)
+                    && take_draft_edge(ctx, &mut active) == DraftEdge::Confirm
+                {
+                    confirmed.extend(active.replacement());
+                    store_draft(ctx, None);
+                }
+            });
+            textures.finish(&mut output);
+            if matches!(exit, Exit::Confirm) { assert_eq!(confirmed, [candidate]); }
+            else { assert!(confirmed.is_empty()); }
+            assert!(draft(&ctx).is_none());
+        }
+    }
+
+    #[test]
     fn w52_recording_properties_reject_discarded_and_replayed_input_passes() {
         use super::recording_property_input_pass as accepts;
         let ctx = egui::Context::default();
