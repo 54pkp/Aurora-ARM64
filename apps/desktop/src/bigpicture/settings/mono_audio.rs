@@ -154,22 +154,28 @@ fn readback_repaint(actual: Observed) -> Option<std::time::Duration> {
     }
 }
 
-// Projection of an existing managed observation only. Merely visiting this
-// row never starts a host probe or creates a route.
-fn current_output(bp: &BigPicture) -> Option<PhysicalOutput> {
+// Only the visible Off row requests read-only discovery. An input edge
+// may recheck the exact observation, never queue a probe or choose a route.
+fn current_output(bp: &BigPicture, visit: Visit) -> Option<PhysicalOutput> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { bp.sys_status.controls.mono_output_witness(std::time::Instant::now()) }
+    { bp.system.current_mono_output((visit.visit, visit.opened), &bp.sys_status.controls) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = bp; None }
+    { let _ = (bp, visit); None }
+}
+
+fn request_output(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit) -> Option<PhysicalOutput> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { bp.system.request_mono_output(ctx, (visit.visit, visit.opened), &bp.sys_status.controls) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (bp, ctx, visit); None }
 }
 
 pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
     let visit = Visit::capture(bp, ctx).filter(|_| crate::bigpicture::handoff::focused(ctx));
     let supported = native_supported();
     let actual = bp.settings.mono_audio.controller.snapshot();
-    let output = if supported && visit.is_some() && !actual.enabled && !actual.pending {
-        current_output(bp)
-    } else { None };
+    let output = visit.filter(|_| supported && !actual.enabled && !actual.pending)
+        .and_then(|v| request_output(bp, ctx, v));
     let panel = &mut bp.settings.mono_audio;
     let authorized = panel.edge.observe_output(actual, output.as_ref(), std::time::Instant::now());
     let (shown, down) = panel.edge.present_frame(visit.filter(|_| supported && authorized), actual, ctx);
@@ -191,7 +197,7 @@ pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
             let admitted = native_supported() && shown.frame == ctx.cumulative_frame_nr()
                 && shown.visit.current(bp, f, ctx);
             let live = bp.settings.mono_audio.controller.snapshot();
-            let live_output = if !live.enabled && !live.pending { current_output(bp) } else { None };
+            let live_output = if !live.enabled && !live.pending { current_output(bp, shown.visit) } else { None };
             let panel = &mut bp.settings.mono_audio;
             let same = panel.edge.output_current(live, live_output.as_ref(), std::time::Instant::now());
             if let Some(desired) = panel.edge.accept(shown, live, admitted && same) {

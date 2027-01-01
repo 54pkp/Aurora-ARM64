@@ -179,6 +179,203 @@ impl PartialEq for SettingsOutputLease {
     fn eq(&self,other:&Self)->bool{Arc::ptr_eq(&self.0,&other.0)}
 }
 
+impl SettingsOutputWitness {
+    fn mono_physical(&self, current: &Target, lease: &SettingsOutputLease, now: Instant)
+        -> Option<audio_mixer::mono::PhysicalOutput>
+    {
+        if current != &self.managed || mono_inlet_target(current) { return None; }
+        let exact = match (current, self.port.as_ref()) {
+            (Target::Pulse { name, index }, None) =>
+                name == &self.target.name && *index == self.target.index,
+            (Target::PulsePort { name, index, port }, Some(proved)) =>
+                name == &self.target.name && *index == self.target.index && proved == port,
+            _ => false,
+        };
+        if !exact { return None; }
+        let output = audio_mixer::mono::PhysicalOutput {
+            target: self.target.clone(), port: self.port.clone(), epoch: self.host_epoch,
+            sampled_at: self.observed_at, lease: lease.0.clone(),
+        };
+        output.current(now).then_some(output)
+    }
+}
+
+type MonoVisit = (u64, u64);
+type MonoRead = (MonoVisit, Instant);
+const MONO_READ_BUDGET: Duration = Duration::from_secs(3);
+
+/// Accessibility owns only observations, never a volume/route action, mixer
+/// invocation, or unplug receipt. Only a visible row can enqueue another read.
+#[derive(Default)]
+struct MonoDemand {
+    visit: Option<MonoVisit>,
+    last_attempt: Option<Instant>,
+    completed: Option<Instant>,
+    sample: Option<audio_mixer::mono::PhysicalOutput>,
+}
+impl MonoDemand {
+    fn retire(&mut self) {
+        if let Some(old) = self.sample.take() { old.lease.store(false, Ordering::Release); }
+        self.completed = None;
+    }
+
+    fn enter(&mut self, visit: MonoVisit) {
+        if self.visit != Some(visit) {
+            self.retire();
+            self.visit = Some(visit);
+            // Keep the attempt throttle across quick leave/reopen cycles.
+        }
+    }
+
+    fn schedule(&mut self, visit: MonoVisit, now: Instant, valid: bool, busy: bool) -> (Option<MonoRead>, Duration) {
+        self.enter(visit);
+        let cadence = Duration::from_secs(if valid { 4 } else { 2 });
+        // The worker repaints on completion. A stuck read cannot create a
+        // second read, and an unchanged/failed read has a bounded retry.
+        if busy { return (None, cadence); }
+        if let Some(wait) = self.last_attempt.and_then(|at| at.checked_add(cadence))
+            .and_then(|due| due.checked_duration_since(now)).filter(|d| !d.is_zero())
+        { return (None, wait); }
+        self.last_attempt = Some(now);
+        (Some((visit, now)), cadence)
+    }
+
+    fn finish(&mut self, (visit, queued): MonoRead, read: Option<(Target, SettingsOutputWitness)>, now: Instant) {
+        if self.visit != Some(visit) || self.last_attempt != Some(queued) { return; }
+        let next = read.and_then(|(managed, proof)| {
+            if proof.observed_at < queued || now.checked_duration_since(queued)? >= MONO_READ_BUDGET { return None; }
+            let lease = SettingsOutputLease(self.sample.as_ref().filter(|p| p.lease.load(Ordering::Acquire)).map(|p| p.lease.clone())
+                .unwrap_or_else(|| SettingsOutputLease::new().0));
+            let mut fresh = proof.mono_physical(&managed, &lease, now)?;
+            if self.sample.as_ref().is_some_and(|old| !old.same_route(&fresh)) {
+                fresh.lease = SettingsOutputLease::new().0;
+            }
+            Some(fresh)
+        });
+        if self.sample.as_ref().is_some_and(|old| next.as_ref().is_none_or(|n| !old.same_route(n))) {
+            self.retire();
+        }
+        self.sample = next;
+        self.completed = Some(now);
+        if self.sample.is_none() { self.last_attempt = Some(now); }
+    }
+
+    fn output(&self, visit: MonoVisit, published: &Controls, now: Instant) -> Option<audio_mixer::mono::PhysicalOutput> {
+        if self.visit != Some(visit) || published.unavailable || published.loading
+            || published.switching || published.pending_audio || published.audio_error { return None; }
+        // A later failed private observation must not reveal an older successful
+        // Settings observation again. Conversely a genuinely newer managed sample wins.
+        published.mono_output_witness(now)
+            .filter(|o| self.completed.is_none_or(|at| o.sampled_at > at))
+            .or_else(|| self.sample.as_ref().filter(|o| o.current(now)).cloned())
+    }
+}
+
+#[cfg(test)]
+fn m43f_mono_fixture(when: Instant, serial: u64, name: &str, port: &str) -> (Target, SettingsOutputWitness) {
+    use audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+    let managed = Target::PulsePort { name: name.into(), index: 5, port: port.into() };
+    let target = SettingsAudioTarget { server: SettingsAudioServer { cookie:11, socket_device:22, socket_inode:33 },
+        kind: SettingsAudioKind::Output, index:5, serial, name:name.into() };
+    (managed.clone(), SettingsOutputWitness { managed, target, port:Some(port.into()),
+        host_epoch:Controls::settings_output_epoch(), observed_at:when })
+}
+
+#[test]
+fn w53_m43f_mono_cold_accessibility_stable_renewal_then_same_label_switch() {
+    let t = Instant::now();
+    let v = (51, 42);
+    let c = Controls::default();
+    let mut d = MonoDemand::default();
+    assert!(c.mono_output_witness(t).is_none(), "Home has no Audio/QAM sample");
+    let (first, _) = d.schedule(v, t, false, false);
+    let t1 = t + Duration::from_millis(10);
+    assert!(d.schedule(v, t1, false, true).0.is_none(), "single in-flight read");
+    assert!(d.output(v, &c, t1).is_none());
+    d.finish(first.unwrap(), Some(m43f_mono_fixture(t1, 10, "same", "speaker")), t1);
+    let speaker = d.output(v, &c, t1).unwrap();
+    assert!(c.mono_output_witness(t1).is_none(), "private witness is not published to shared controls");
+    assert!(d.schedule(v, t + Duration::from_millis(3999), true, false).0.is_none());
+    let t2 = t + Duration::from_secs(4);
+    let second = d.schedule(v, t2, true, false).0.unwrap();
+    d.finish(second, Some(m43f_mono_fixture(t2, 10, "same", "speaker")), t2);
+    assert!(speaker.same_route(&d.output(v, &c, t2).unwrap()), "same physical route can renew");
+    let t3 = t + Duration::from_secs(8);
+    let third = d.schedule(v, t3, true, false).0.unwrap();
+    d.finish(third, Some(m43f_mono_fixture(t3, 11, "same", "headphones")), t3);
+    assert!(!speaker.current(t3));
+    let phones = d.output(v, &c, t3).unwrap();
+    assert_eq!(phones.target.serial, 11);
+    assert_eq!(phones.port.as_deref(), Some("headphones"));
+    assert!(!speaker.same_route(&phones));
+    assert!(d.output(v, &c, t3 + Duration::from_secs(6)).is_none(), "idle expiry");
+    let expired = d.schedule(v, t3 + Duration::from_secs(6), false, false).0.unwrap();
+    d.finish(expired, Some(m43f_mono_fixture(expired.1, 11, "same", "headphones")), expired.1);
+    assert!(!phones.same_route(&d.output(v, &c, expired.1).unwrap()), "expiry breaks a held edge");
+}
+
+#[test]
+fn w53_m43f_mono_failed_late_and_other_visit_reads_require_fresh_retry() {
+    let t = Instant::now(); let v = (51, 42); let new = (52, 43);
+    let mut d = MonoDemand::default(); let mut c = Controls::default();
+    let job = d.schedule(v, t, false, false).0.unwrap();
+    d.enter(new);
+    d.finish(job, Some(m43f_mono_fixture(t, 10, "same", "speaker")), t);
+    assert!(d.output(v, &c, t).is_none() && d.output(new, &c, t).is_none());
+    assert!(d.schedule(new, t, false, false).0.is_none(), "reopen cannot flood the worker");
+    let t2 = t + Duration::from_secs(2);
+    let retry = d.schedule(new, t2, false, false).0.unwrap();
+    let late = t2 + Duration::from_secs(3);
+    d.finish(retry, Some(m43f_mono_fixture(t2, 10, "same", "speaker")), late);
+    assert!(d.output(new, &c, late).is_none(), "delayed completion is not fresh evidence");
+    assert!(d.schedule(new, late, false, false).0.is_none(), "cooldown after failure");
+    let retry = d.schedule(new, late + Duration::from_secs(2), false, false).0.unwrap();
+    let mut malformed = m43f_mono_fixture(retry.1, 10, "same", "speaker");
+    malformed.1.port = Some("different".into());
+    d.finish(retry, Some(malformed), retry.1);
+    assert!(d.output(new, &c, retry.1).is_none());
+    let retry = d.schedule(new, retry.1 + Duration::from_secs(2), false, false).0.unwrap();
+    d.finish(retry, Some(m43f_mono_fixture(retry.1, 11, "same", "headphones")), retry.1);
+    let fresh = d.output(new, &c, retry.1).unwrap();
+    c.pending_audio = true; assert!(d.output(new, &c, retry.1).is_none());
+    c.pending_audio = false; c.switching = true; assert!(d.output(new, &c, retry.1).is_none());
+    c.switching = false; c.audio_error = true; assert!(d.output(new, &c, retry.1).is_none());
+    c.audio_error = false; c.loading = true; assert!(d.output(new, &c, retry.1).is_none());
+    c.loading = false; c.unavailable = true; assert!(d.output(new, &c, retry.1).is_none());
+    c.unavailable = false;
+    d.enter((53, 44));
+    assert!(!fresh.current(retry.1) && d.output(new, &c, retry.1).is_none());
+}
+
+#[test]
+fn w53_m43f_mono_managed_job_is_private_after_cold_entry_and_after_fast_cutover() {
+    let t = Instant::now(); let v = (51, 42);
+    let mut s = State::default();
+    s.refresh.last = Some(t);
+    let job = s.mono_demand.schedule(v, t, false, false).0.unwrap();
+    s.queued.read_mono_output = Some(job);
+    s.queued.read_radios = true;
+    let (work, ag, lg) = s.next_slow();
+    assert_eq!(work.read_mono_output, Some(job));
+    assert!(!work.read_audio && !work.read_mixer && !work.read_radios && work.audio.is_none());
+    assert!(s.settings_audio_yield && s.queued.read_radios);
+    s.complete_slow(Report { mono_output: Some(m43f_mono_fixture(t, 10, "same", "speaker")),
+        ..Default::default() }, ag, lg);
+    let published = s.cached_at(t).controls;
+    let old = s.mono_demand.output(v, &published, t).unwrap();
+    assert!(s.report.audio.is_none() && s.report.settings_output.is_none() && s.queued.audio.is_none()
+        && s.audio_at.is_none(), "private read cannot authorize shared writes or hotplug policy");
+    let t2 = t + Duration::from_secs(4);
+    let job = s.mono_demand.schedule(v, t2, true, false).0.unwrap();
+    s.queued.read_mono_output = Some(job);
+    let (_, ag, lg) = s.next_slow();
+    s.active_fast = Job { read_levels:true, ..Default::default() };
+    s.complete_fast(Report::default());
+    s.complete_slow(Report { mono_output: Some(m43f_mono_fixture(t, 11, "same", "headphones")),
+        ..Default::default() }, ag, lg);
+    assert!(!old.current(t) && s.mono_demand.output(v, &s.cached_at(t).controls, t).is_none());
+}
+
 #[test]
 fn w52_settings_audio_pair_isolated_before_passive_scan_then_yields() {
     use audio_mixer::{SettingsAudioKind, SettingsAudioNode, SettingsAudioServer, SettingsAudioTarget};
@@ -1193,19 +1390,8 @@ impl Controls {
         if self.pending_audio || self.audio_error || current != &witness.managed
             || mono_inlet_target(current) || self.raw_volume.is_none() || self.qam_observed_output_muted.is_none()
         { return None; }
-        let exact = match (current, witness.port.as_ref()) {
-            (Target::Pulse { name, index }, None) =>
-                name == &witness.target.name && *index == witness.target.index,
-            (Target::PulsePort { name, index, port }, Some(proved)) =>
-                name == &witness.target.name && *index == witness.target.index && proved == port,
-            _ => false,
-        };
-        if !exact { return None; }
-        let output = audio_mixer::mono::PhysicalOutput {
-            target: witness.target.clone(), port: witness.port.clone(), epoch: witness.host_epoch,
-            sampled_at: witness.observed_at, lease: self.settings_output_lease()?,
-        };
-        output.current(now).then_some(output)
+        let lease = self.settings_output_lease.as_ref()?;
+        witness.mono_physical(current, lease, now)
     }
 
     pub(in crate::bigpicture) fn settings_output_generation(&self)->u64 {
@@ -1215,7 +1401,6 @@ impl Controls {
     pub(in crate::bigpicture) fn settings_output_lease(&self)->Option<Arc<std::sync::atomic::AtomicBool>> {
         self.settings_output_lease.as_ref().filter(|lease|lease.live()).map(|lease|lease.0.clone())
     }
-
     pub(in crate::bigpicture) fn qam_output_generation(&self) -> u64 {
         self.qam_route_generation
     }
@@ -1804,6 +1989,7 @@ struct Job {
     read_levels: bool,
     read_audio: bool,
     read_settings_output: bool,
+    read_mono_output: Option<MonoRead>,
     qam_pulse_invocation: Option<u64>,
     read_radios: bool,
     read_mixer: bool,
@@ -1915,6 +2101,7 @@ impl Job {
             && !self.read_levels
             && !self.read_audio
             && !self.read_settings_output
+            && self.read_mono_output.is_none()
             && !self.read_sysfs
             && !self.read_radios
             && !self.read_mixer
@@ -1949,6 +2136,7 @@ impl Job {
 trait Backend {
     fn begin(&mut self, _deadline: Instant) {}
     fn audio(&mut self) -> Option<Audio>;
+    fn mono_output_read(&mut self) -> Option<(Target, SettingsOutputWitness)> { None }
     fn settings_audio_read(&mut self) -> (Option<Audio>,Option<SettingsOutputWitness>) {
         (self.audio(),None)
     }
@@ -2059,6 +2247,7 @@ trait Backend {
 struct Report {
     audio: Option<Audio>,
     audio_route_sampled_at: Option<Instant>,
+    mono_output: Option<(Target, SettingsOutputWitness)>,
     settings_output: Option<SettingsOutputWitness>,
     qam_pulse: Option<QamPulseRoute>,
     light: Option<Light>,
@@ -3238,6 +3427,13 @@ fn execute_with_proofs<B: Backend>(backend: &mut B, job: &Job, running: impl Fn(
         if observed.is_ok() && valid(){report.adaptive_panel=backend.adaptive_panel();}
         report.ambient = Some((ticket, at, if valid(){observed}else{Err(AmbientIssue::Stale)}));
     }
+    if let Some((_, queued)) = job.read_mono_output
+        && !job.read_audio && job.audio.is_none() && !job.read_levels && running()
+        && let Some(until) = queued.checked_add(MONO_READ_BUDGET).filter(|due| Instant::now() < *due)
+    {
+        backend.begin(until);
+        report.mono_output = backend.mono_output_read();
+    }
     report
 }
 
@@ -3277,6 +3473,7 @@ struct State {
     report: Report,
     audio_at: Option<Instant>,
     settings_output_attempt_at: Option<Instant>,
+    mono_demand: MonoDemand,
     // At most one extracted Settings read before the original remaining slow work.
     settings_audio_yield: bool,
     settings_output_generation: u64,
@@ -4048,7 +4245,7 @@ impl State {
     }
 
     fn has_slow_work(&self) -> bool {
-        self.queued.read_sysfs
+        self.queued.read_mono_output.is_some() || self.queued.read_sysfs
             || self.queued.read_audio
             || self.queued.read_radios
             || self.queued.read_mixer
@@ -4122,6 +4319,7 @@ impl State {
     }
 
     fn next_slow(&mut self) -> (Job, u64, u64) {
+        let mono = self.queued.read_mono_output.take();
         let settings_output = self.queued.read_settings_output && self.queued.read_audio;
         let settings_mixer = self.queued.read_settings_mixer && self.queued.read_mixer;
         // Only the Settings audio reads may be extracted. Explicit slow
@@ -4129,7 +4327,7 @@ impl State {
         // scans cannot keep an audio readback hostage behind their completion.
         let isolate = !self.settings_audio_yield
             && self.queued.radio.is_none() && self.queued.wifi.is_none()
-            && (settings_output || settings_mixer);
+            && (settings_output || settings_mixer || mono.is_some());
         let job = if isolate {
             Job {
                 read_audio: settings_output && std::mem::take(&mut self.queued.read_audio),
@@ -4167,6 +4365,7 @@ impl State {
             self.queued.queued_at = None;
         }
         self.active = job;
+        self.active.read_mono_output = mono;
         self.network_generation = self.network_generation.saturating_add(1);
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
@@ -4497,6 +4696,14 @@ impl State {
             self.queued.read_audio = true;
         }
         let stale_audio = obsolete_qam || revoked_hotplug || started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
+        if job.read_audio || job.read_levels || job.audio.is_some() {
+            // A new ordinary output observation, including missing identity,
+            // can disprove the private sample. Never update the reverse path:
+            // Accessibility discovery is not evidence for any shared write.
+            if !stale_audio { self.mono_demand.retire(); }
+        } else if let Some(ticket) = job.read_mono_output {
+            self.mono_demand.finish(ticket, if stale_audio { None } else { report.mono_output.take() }, Instant::now());
+        }
         let stale_light = started_gens.is_some_and(|(_, lg)| {
             lg != self.light_gen || self.active_fast.light.is_some() || self.queued.light.is_some()
         });
@@ -5264,6 +5471,7 @@ impl State {
     /// Compare projections inside the completion lock, not the age/generation of probes.
     /// An active write always publishes so an interaction can settle immediately.
     fn before_passive(&self, job: &Job) -> Option<(SystemStatus, Option<u64>)> {
+        if job.read_mono_output.is_some() { return None; } // private receipt not in SystemStatus
         // A requested ALS completion needs one repaint so its consumer can
         // observe the result and schedule the next fresh read or backoff.
         (job.read_ambient.is_none() && job.passive_read() && !self.wake.is_empty()).then(|| {
@@ -6513,6 +6721,8 @@ impl SystemMonitor {
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.settings_output_attempt_at = None;
+        state.mono_demand.retire();
+        state.mono_demand = MonoDemand::default();
         state.settings_audio_yield = false;
         state.audio_retry = None;
         state.light_retry = None;
@@ -6547,6 +6757,34 @@ impl SystemMonitor {
         if let Some((input, stamp)) = &mut state.resume {
             *stamp = input.stamp();
         }
+    }
+
+    pub(in crate::bigpicture) fn request_mono_output(&mut self, ctx: &egui::Context,
+        visit: (u64, u64), published: &Controls) -> Option<audio_mixer::mono::PhysicalOutput>
+    {
+        let mut result = None;
+        self.update(Some(ctx), |s| {
+            let now = Instant::now();
+            s.mono_demand.enter(visit);
+            if s.switching() || s.active.audio.is_some() || s.active_fast.audio.is_some() || s.queued.audio.is_some() { return; }
+            let output = s.mono_demand.output(visit, published, now);
+            let busy = s.active.read_mono_output.is_some() || s.queued.read_mono_output.is_some()
+                || s.active.read_audio || s.queued.read_audio || s.active.read_levels || s.queued.read_levels || s.active_fast.read_levels;
+            let (read, wait) = s.mono_demand.schedule(visit, now, output.is_some(), busy);
+            if let Some(read) = read { s.queued.read_mono_output = Some(read); }
+            result = Some((output, wait));
+        });
+        result.and_then(|(output, wait)| { ctx.request_repaint_after(wait); output })
+    }
+
+    /// Recheck the original edge without acquiring, waiting for host I/O or scheduling.
+    pub(in crate::bigpicture) fn current_mono_output(&self, visit: (u64, u64), published: &Controls)
+        -> Option<audio_mixer::mono::PhysicalOutput>
+    {
+        let s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutdown || s.unavailable || !s.current() || s.switching()
+            || s.active.audio.is_some() || s.active_fast.audio.is_some() || s.queued.audio.is_some() { return None; }
+        s.mono_demand.output(visit, published, Instant::now())
     }
 
     /// Schedule both due read-only Settings observations within ONE managed
