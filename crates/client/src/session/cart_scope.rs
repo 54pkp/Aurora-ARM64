@@ -155,8 +155,12 @@ impl Scope {
             self.preconfirm = None;
             return false;
         };
-        if link != Link::Online || owner == 0 || self.pending.is_some() || !Arc::ptr_eq(ticket, current) {
+        if link != Link::Online || owner == 0 || self.pending.is_some() {
             self.preconfirm = None;
+            return false;
+        }
+        // A delayed open from a retired cart must not disarm a live review.
+        if !Arc::ptr_eq(ticket, current) {
             return false;
         }
         self.preconfirm = PreConfirm::open(kind, owner, link, ticket.clone(), currency);
@@ -486,5 +490,108 @@ mod tests {
         assert_eq!(Arc::strong_count(&guard), 1);
         assert!(scope.preconfirm.is_none());
         assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(1), true, false), None);
+    }
+
+    #[test]
+    fn m44g_review_cancel_return_duplicate_preserves_reopened_prompt() {
+        let ticket = Arc::new(());
+        let mut scope = Scope {
+            status: Status::Ready(ticket.clone()),
+            ..Default::default()
+        };
+        let first = open_review(&mut scope, TransactionKind::Cart, &ticket);
+        let delayed = super::super::TransactionReview {
+            prompt: first.prompt.clone(),
+            ticket: first.ticket.clone(),
+            default: first.default,
+        };
+        assert_eq!(
+            answer_review(&mut scope, first, 7, Link::Online, Some(1), Decision::Cancel),
+            None
+        );
+
+        let reopened = open_review(&mut scope, TransactionKind::Cart, &ticket);
+        assert_eq!(reopened.default, Decision::Cancel);
+        assert_eq!(
+            answer_review(&mut scope, delayed, 7, Link::Online, Some(1), Decision::Confirm),
+            None
+        );
+        assert_eq!(
+            answer_review(&mut scope, reopened, 7, Link::Online, Some(1), Decision::Confirm),
+            Some(TransactionKind::Cart)
+        );
+        assert!(scope.preconfirm.is_none() && scope.pending.is_none());
+    }
+
+    #[test]
+    fn m44g_stale_open_after_cart_reload_preserves_fresh_review() {
+        assert_stale_open_preserves_fresh_review(false);
+    }
+
+    #[test]
+    fn m44g_stale_open_after_cart_reconnect_preserves_fresh_review() {
+        assert_stale_open_preserves_fresh_review(true);
+    }
+
+    fn assert_stale_open_preserves_fresh_review(reconnect: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let old_ticket = Arc::new(());
+        let mut scope = Scope {
+            status: Status::Ready(old_ticket.clone()),
+            ..Default::default()
+        };
+        let old_review = open_review(&mut scope, TransactionKind::Cart, &old_ticket);
+        let load_ticket = if reconnect {
+            scope.connected(&sink);
+            let Status::Initial(ticket) = scope.status.clone() else { panic!() };
+            ticket
+        } else {
+            old_ticket.clone()
+        };
+        assert!(scope.begin(Link::Online, &load_ticket, false, &sink));
+        scope.finish(Ok(vec![model::CartLine {
+            line_item_id: 23,
+            package_id: 42,
+            ..Default::default()
+        }]), &sink);
+        let mut events = rx.try_iter().filter(|event| {
+            matches!(event, Event::Cart(_) | Event::CartStatus(Status::Ready(_)))
+        });
+        let Some(Event::Cart(lines)) = events.next() else {
+            panic!("reload must publish the new cart rows before the ready ticket");
+        };
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].line_item_id, lines[0].package_id), (23, 42));
+        let Some(Event::CartStatus(Status::Ready(fresh_ticket))) = events.next() else {
+            panic!("new snapshot must publish a fresh ready ticket");
+        };
+        assert!(events.next().is_none());
+        assert!(!Arc::ptr_eq(&fresh_ticket, &old_ticket));
+        let current = open_review(&mut scope, TransactionKind::Cart, &fresh_ticket);
+
+        for _ in 0..2 {
+            let (reply, mut rejected) = tokio::sync::oneshot::channel();
+            scope.review(7, Link::Online, Some(1), super::super::ReviewRequest::Open {
+                kind: TransactionKind::Cart,
+                owner: 7,
+                currency: Some(1),
+                ticket: old_ticket.clone(),
+                reply,
+            });
+            assert!(matches!(rejected.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+        }
+        assert_eq!(
+            answer_review(&mut scope, old_review, 7, Link::Online, Some(1), Decision::Confirm),
+            None
+        );
+        assert!(!scope.begin(Link::Online, &old_ticket, true, &sink));
+        assert_eq!(
+            answer_review(&mut scope, current, 7, Link::Online, Some(1), Decision::Confirm),
+            Some(TransactionKind::Cart),
+            "old opens must not cancel the current prompt (reconnect={reconnect})"
+        );
+        assert!(scope.preconfirm.is_none() && scope.pending.is_none());
+        assert!(scope.begin(Link::Online, &fresh_ticket, true, &sink));
     }
 }
