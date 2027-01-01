@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 struct Piece {
     selection: Option<String>,
-    parent: PathBuf,
+    path: PathBuf,
     incoming: Option<u64>,
     backup: Option<u64>,
 }
@@ -65,7 +65,7 @@ impl Batch {
     ) {
         self.0.push(Piece {
             selection: selection.map(str::to_owned),
-            parent: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            path: path.to_path_buf(),
             incoming,
             backup,
         });
@@ -144,14 +144,22 @@ impl Batch {
         selected: Option<&[String]>,
         mut sample: impl FnMut(&Path, bool) -> Option<(u64, u64)>,
     ) -> Option<Observation> {
+        let pieces = self.0.iter().filter(|p| {
+            selected.is_none_or(|names| p.selection.as_ref().is_none_or(|n| names.contains(n)))
+        });
+        // Do not publish a measured shortage for an impossible download plan.
+        // This is the same local-target check used before transfer, applied
+        // separately to the full preview and to the chosen subset. Do not
+        // merge colliding files or weaken the final download/upload check.
+        if !super::separate_destinations(pieces.clone().map(|p| p.path.as_path()), std::iter::empty()) {
+            return None;
+        }
         // Count bytes without assuming that equal amounts of free space
         // identify the same volume, or that replacing an old file frees it now.
         let mut parents = BTreeMap::<PathBuf, (u64, bool)>::new();
-        for p in &self.0 {
-            if selected.is_some_and(|names| p.selection.as_ref().is_some_and(|n| !names.contains(n))) {
-                continue;
-            }
-            let dest = parents.entry(p.parent.clone()).or_default();
+        for p in pieces {
+            let parent = p.path.parent().unwrap_or(Path::new(""));
+            let dest = parents.entry(parent.to_path_buf()).or_default();
             dest.0 = dest.0.checked_add(p.incoming?)?;
             dest.1 |= p.backup.is_some();
             if let Some(size) = p.backup {
@@ -392,6 +400,76 @@ mod tests {
         assert_eq!(shown.unwrap().summary(), RestoreSpace::Measured { required: 125, available: 60 });
         assert_eq!(selected, RestoreSpace::Measured { required: 35, available: 60 });
         assert!(!selected.insufficient());
+    }
+
+
+    #[test]
+    fn m43h_duplicate_destinations_do_not_publish_a_false_shortage() {
+        let mut batch = Batch::default();
+        // Two conflict names resolve to one file; the ordinary download has
+        // its own target and remains in the selected restore.
+        batch.add(Some("alpha"), Path::new("game/state"), Some(50), Some(35));
+        batch.add(Some("alias"), Path::new("game/state"), Some(50), Some(35));
+        batch.add(None, Path::new("game/companion"), Some(5), None);
+        let sample = |_: &Path, _| Some((3, 90));
+        let backups = Path::new("rollback");
+        let (preview, all) = batch.observe_selection(backups, None, sample);
+        assert!(preview.is_none(), "overlapping targets must not be priced");
+        assert_eq!(all, RestoreSpace::Unknown);
+        let (preview, selected) =
+            batch.observe_selection(backups, Some(&["alias".into()]), sample);
+        assert!(preview.is_none(), "choosing a valid subset does not certify the full preview");
+        assert_eq!(selected, RestoreSpace::Measured { required: 90, available: 90 });
+        assert!(!selected.insufficient());
+        let (_, short) = batch.observe_selection(backups, Some(&["alpha".into()]), |_, _| Some((3, 89)));
+        assert_eq!(short, RestoreSpace::Measured { required: 90, available: 89 });
+        assert!(short.insufficient(), "one byte still matters for a valid subset");
+    }
+
+    #[test]
+    fn m43h_file_directory_collision_is_not_a_capacity_witness_in_either_order() {
+        let backups = Path::new("rollback");
+        for paths in [["game/state", "game/state/slot"], ["game/state/slot", "game/state"]] {
+            let mut batch = Batch::default();
+            batch.add(Some("selected"), Path::new(paths[0]), Some(20), None);
+            batch.add(None, Path::new(paths[1]), Some(30), None);
+
+            let reads = std::cell::Cell::new(0);
+            let (preview, selected) = batch.observe_selection(backups, Some(&["selected".into()]), |_, _| {
+                reads.set(reads.get() + 1);
+                Some((17, 40))
+            });
+            assert!(preview.is_none()); // Mandatory companion is not filtered.
+            assert_eq!(selected, RestoreSpace::Unknown);
+            assert_eq!(reads.get(), 0, "reject the impossible plan before probing space");
+        }
+    }
+
+    #[test]
+    fn m43h_verified_capacity_uses_staged_and_backup_bytes_without_wrap_or_credit() {
+        let mut batch = Batch::default();
+        let a = Path::new("library-a/state");
+        let b = Path::new("library-b/state");
+        let backups = Path::new("rollback");
+        // Model a large logical replacement with no assumption about sparse
+        // extent reuse or old bytes becoming free before publication.
+        batch.add(None, a, Some(10), Some(u64::MAX - 20));
+        batch.add(None, b, Some(10), None);
+        let exact = batch.observe_plan(backups, None, |_, _| Some((3, u64::MAX))).unwrap();
+        assert_eq!(exact.summary(), RestoreSpace::Measured { required: u64::MAX, available: u64::MAX });
+        let short = batch.observe_plan(backups, None, |p, _| {
+            Some((3, if p == backups { u64::MAX - 1 } else { u64::MAX }))
+        }).unwrap();
+        assert!(short.summary().insufficient());
+        assert!(exact.materially_differs(&short), "same-volume one-byte shortage invalidates the receipt");
+
+        batch.add(None, Path::new("library-c/companion"), Some(1), None);
+        assert_eq!(batch.observe(backups, |_, _| Some((3, u64::MAX))), None,
+            "unrepresentable same-volume total cannot turn into a low measured requirement");
+        let alternate = batch.observe(backups, |p, _| Some((if p == Path::new("library-c") { 4 } else { 3 }, u64::MAX)));
+        assert_eq!(alternate, Some(RestoreSpace::Measured { required: u64::MAX, available: u64::MAX }));
+        assert_eq!(batch.observe(backups, |p, _| (p != backups).then_some((3, u64::MAX))), None,
+            "unavailable rollback volume cannot reuse an older reading");
     }
 
     #[test]
