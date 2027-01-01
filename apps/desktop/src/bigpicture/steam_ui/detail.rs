@@ -5425,6 +5425,18 @@ fn detail_transfer_copy(model: &GameDetailModel) -> Option<(&str, &str)> {
     (!phase.is_empty()).then_some((command, phase))
 }
 
+// Only the measured transfer face can supply this suffix. Its integer value
+// comes from the byte counters; the separate float only controls bar geometry.
+fn detail_measured_phase(phase: &str, progress: Option<f32>) -> Option<(&str, &str)> {
+    progress.filter(|frac| frac.is_finite())?;
+    let (phase, number) = phase.rsplit_once(' ')?;
+    let digits = number.strip_suffix('%')?;
+    let canonical = (1..=2).contains(&digits.len())
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'));
+    (!phase.is_empty() && canonical).then_some((phase, number))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_detail_transfer_cta(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
@@ -5493,12 +5505,7 @@ fn paint_detail_transfer_cta(
     // localized phase. Held/indeterminate states never get a number here.
     let lower = rect.top() + rect.height() * 0.71;
     let lower_width = width - used_glyph;
-    let split = has_progress.and_then(|frac| {
-        let (phase, number) = phase.rsplit_once(' ')?;
-        let expected = (100.0 * frac.clamp(0.0, 1.0)).round() as u32;
-        let measured = number.strip_suffix('%')?.parse::<u32>().ok()?;
-        (!phase.is_empty() && measured == expected).then_some((phase, number))
-    });
+    let split = detail_measured_phase(phase, has_progress);
     if let Some((phase, number)) = split {
         let number_w = paint::text_width(&p, number, phase_font.clone()) + 2.0 * text_scale;
         let gap = 6.0 * text_scale;
@@ -14400,6 +14407,55 @@ mod tests {
             _ => None,
         }).count();
         assert_eq!(measured, 1, "the actual measured suffix must remain legible");
+
+        use super::super::super::screens::synthetic_detail_transfer_button;
+        use model::{DownloadPhase as P, DownloadStatus};
+        for (phase, paused, downloaded, download_total, disk_done, disk_total, expected) in [
+            (P::Downloading, false, 136, 1000, 0, 0, Some("13%")),
+            (P::Downloading, true, 999, 1000, 0, 0, Some("99%")),
+            (P::Downloading, false, 13, 100, 0, 0, Some("13%")),
+            (P::Downloading, false, 136, 0, 999, 1000, None),
+            (P::Downloading, false, 1000, 1000, 0, 0, None),
+            (P::Verifying, false, 900, 1000, 999, 1000, Some("99%")),
+            (P::Verifying, false, 900, 1000, 1, 1, None),
+            (P::Checking, false, 900, 1000, 999, 1000, None),
+        ] {
+            let status = DownloadStatus { phase, paused, downloaded, download_total, disk_done,
+                disk_total, ..Default::default() };
+            let (label, icon, progress) = synthetic_detail_transfer_button(&status);
+            assert_eq!(progress.is_some(), expected.is_some(), "{status:?}");
+            if let Some(number) = expected {
+                assert!(label.ends_with(number), "{status:?}: {label}");
+            }
+            model.primary_cta = match progress {
+                Some(progress) => PrimaryCtaKind::Downloading { progress, label },
+                None => PrimaryCtaKind::Status { label, icon },
+            };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut focus = super::super::super::focus::Focus::default();
+                let style = DetailPaintStyle::for_frame(ui, 1.5, None);
+                let scale = primitives::sanitize_scale(style.scale);
+                let height = 72.0;
+                let text_scale = scale.min(height / 42.0);
+                let number_w = paint::text_width(ui.painter(), expected.unwrap_or("99%"),
+                    w::font_medium(14.0 * text_scale)) + 2.0 * text_scale;
+                let target_width = ((number_w + 8.0 * text_scale) / 0.76)
+                    .min(number_w + 8.0 * text_scale + 24.0 * scale);
+                let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(target_width, height));
+                assert!(!detail_primary_cta_button(ui, &mut focus, detail_play_id(model.app_id),
+                    rect, view, &model, style).activated);
+            });
+            textures.finish(&mut out);
+            let measured: Vec<_> = out.shapes.iter().filter_map(|paint| {
+                let egui::Shape::Text(text) = &paint.shape else { return None };
+                let glyphs: String = text.galley.rows.iter()
+                    .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                if !glyphs.contains('%') { return None; }
+                assert!(paint.clip_rect.contains_rect(text.visual_bounding_rect()), "{status:?}: {glyphs}");
+                Some(glyphs)
+            }).collect();
+            assert_eq!(measured, expected.into_iter().collect::<Vec<_>>(), "{status:?}");
+        }
     }
 
     #[test]

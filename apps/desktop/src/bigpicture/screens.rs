@@ -1852,6 +1852,15 @@ fn detail_transfer_button(
     main_button(a, target, waiting_for_steam)
 }
 
+#[cfg(test)]
+pub(super) fn synthetic_detail_transfer_button(
+    d: &model::DownloadStatus,
+) -> (String, &'static str, Option<f32>) {
+    let action = MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
+    let (label, icon, _, progress) = detail_transfer_button(action, GameButton::Normal, Some(d), false, true);
+    (label, icon, progress)
+}
+
 fn detail_launch_preparation(
     state: &client::State, app: AppId, install_dir: Option<&std::path::Path>,
 ) -> Option<client::LaunchPreparationStage> {
