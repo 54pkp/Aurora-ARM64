@@ -2378,6 +2378,98 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
 mod tests {
     use super::*;
 
+    #[test]
+    fn m48r_hud_output_replacement_remeasures_mixed_dpr_and_text_at_bottom() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let focus = Id::unique("m48r-game-focus");
+        let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for level in [PerfOverlayLevel::FpsOnly, PerfOverlayLevel::HorizontalBar,
+            PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+            for corner in [HudCorner::BottomLeft, HudCorner::BottomRight] {
+                for (frame, native_ppp, zoom, text_factor, left, top, width, height) in [
+                    (0, 1.42, 1.0, 1.5, 9.125, 11.375, 640.0, 400.0),
+                    (1, 1.0, 1.5, 1.0, 27.625, 53.875, 730.0, 475.0),
+                    (2, 1.25, 1.0, 1.42, 133.125, 17.625, 980.0, 550.0),
+                    (3, 1.42, 1.0, 1.0, 9.125, 11.375, 640.0, 400.0),
+                ] {
+                    let screen = Rect::from_min_size(pos2(left, top), vec2(width, height));
+                    // An asymmetric current output safe region; reserve the
+                    // bottom edge differently after each simulated replacement.
+                    let safe = Rect::from_min_max(screen.min + vec2(3.375, 7.125),
+                        screen.max - vec2(17.375, 23.625 + frame as f32 * 4.25));
+                    let mut now = sample_snapshot();
+                    now.frametime_history.clear();
+                    now.frametime_ms = match frame { 0 => Some(16.7), 1 => Some(10000.0),
+                        2 => Some(f32::NAN), _ => Some(8.3) };
+                    now.native_fps = match frame { 0 => Some(60.0), 1 => Some(120.0),
+                        2 => None, _ => Some(72.0) };
+                    now.cpu_percent = match frame { 0 => Some(9.0), 1 => Some(100.0),
+                        2 => Some(f32::INFINITY), _ => Some(0.0) };
+                    now.cpu_temp_c = None;
+                    ctx.set_zoom_factor(zoom);
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT)
+                        .unwrap().native_pixels_per_point = Some(native_ppp);
+                    let mut painted = None;
+                    let mut actual_clip = None;
+                    let mut output = ctx.run_ui(raw, |ui| {
+                        let clip = safe.intersect(ui.ctx().content_rect());
+                        ui.set_clip_rect(clip);
+                        actual_clip = Some(clip);
+                        ui.ctx().memory_mut(|memory| memory.request_focus(focus));
+                        super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
+                        painted = with_native_passive_hud_paint(ui, None, None, || {
+                            paint_perf_hud_with_observation(ui.ctx(), level, &now, corner, HudLocale::En, None, false)
+                        });
+                        assert_eq!(ui.ctx().memory(|memory| memory.focused()), Some(focus));
+                    });
+                    textures.finish(&mut output);
+                    let ppp = output.pixels_per_point;
+                    assert!((ppp - native_ppp * zoom).abs() < 0.001);
+                    let layout = painted.expect("current safe region has enough room for the HUD");
+                    let clip = actual_clip.unwrap();
+                    assert_eq!(layout.text_factor, text_factor);
+                    let margin = (14.0 * layout.scale).round();
+                    let safe = hud_safe_viewport(clip, margin);
+                    assert!(safe.expand(0.002).contains_rect(layout.panel_rect));
+                    let anchor = if level == PerfOverlayLevel::HorizontalBar { HudCorner::TopLeft } else { corner };
+                    assert!(hud_anchor_point(layout.panel_rect, anchor).distance(hud_anchor_point(safe, anchor)) <= 0.002);
+                    let mut plates = 0;
+                    let mut values = Vec::new();
+                    for part in &output.shapes {
+                        match &part.shape {
+                            Shape::Rect(rect) if rect.fill == bg => {
+                                plates += 1;
+                                assert_eq!(part.clip_rect, layout.panel_rect);
+                                assert_eq!(rect.rect, layout.panel_rect);
+                            }
+                            Shape::Text(value) => {
+                                let origin = vec2((value.pos.x * ppp).round(), (value.pos.y * ppp).round()) / ppp;
+                                let ink = value.galley.mesh_bounds.translate(origin);
+                                if ink.is_positive() {
+                                    assert!(part.clip_rect.expand(0.002).contains_rect(ink),
+                                        "{frame} {level:?} {corner:?} {ink:?} vs {:?}",part.clip_rect);
+                                    assert!(safe.expand(0.002).contains_rect(ink));
+                                }
+                                assert!(!value.galley.elided);
+                                values.push(value.galley.text());
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(plates, 1);
+                    assert!(values.contains(&["60","120",MISSING_METRIC,"72"][frame]),
+                        "missing FPS {frame} {level:?}: {values:?}");
+                    if level != PerfOverlayLevel::FpsOnly {
+                        assert_eq!(values.contains(&"10000.0 ms"), frame == 1,
+                            "stale or missing large interval {frame} {level:?}: {values:?}");
+                    }
+                }
+            }
+        }
+    }
+
     fn viewport_1080p() -> Rect {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))
     }

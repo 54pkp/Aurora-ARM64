@@ -993,6 +993,16 @@ impl LevelStepTarget {
     }
 }
 
+// A live read can be below the write floor. A decrease from there
+// must not brighten the panel or become a new manual brightness request.
+fn stepped_level_percent(pct: u8, min_pct: u8, delta: i32) -> Option<u8> {
+    if delta == 0 || (delta < 0 && pct <= min_pct) {
+        return None;
+    }
+    let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
+    (next != pct).then_some(next)
+}
+
 // The producer stamps only a newly accepted native direction. Read the
 // exact frame and polarity; neither a held repeat nor a neutral frame proves
 // fresh intent for a replacement target.
@@ -2412,13 +2422,13 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             }
             ui.ctx().data_mut(|data| data.remove::<bool>(fresh_key));
         }
-        let next = (i32::from(pct) + 5 * delta.signum()).clamp(i32::from(min_pct), 100) as u8;
-        if key == "brightness" && next != pct && keep_backlight_focus
+        let next = stepped_level_percent(pct, min_pct, delta)?;
+        if key == "brightness" && keep_backlight_focus
             && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
         {
             backlight_focus_next = Some(BacklightPendingFocus { scope, endpoint, frame });
         }
-        (next != pct).then_some(QuickLevelChange::Step(next))
+        Some(QuickLevelChange::Step(next))
     };
 
     let draw_toggle = |index: usize,
@@ -4625,6 +4635,33 @@ mod tests {
                 microphone_disabled: Some(t!("Read-only")), ..ready }, None, vec![], 1).0,
                 (None, true, false));
             assert_eq!(frame(&pending, ready, None, vec![], 1).0, (None, false, false));
+        }
+    }
+
+    #[test]
+    fn m48r_qam_brightness_left_at_or_below_floor_keeps_readback_across_tab_return() {
+        let id = row_id("brightness");
+        for (shown, left, right) in [
+            (0, None, 5), (1, None, 6), (4, None, 9), (5, None, 10), (6, Some(5), 11),
+        ] {
+            let mut h = RevealHarness::new(false, 300.0, 570.0);
+            h.brightness_endpoint = Some(8);
+            h.model.brightness_pct = Some(shown);
+            h.focus.current = Some(id);
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            assert!(h.focus.was_steppable(id));
+            let step = |pct| QuickSettingsSectionIntent::SetBrightness(QuickLevelChange::Step(pct));
+            assert_eq!(h.frame(0.0, Some(Dir::Left), false, false).2, left.map(step));
+            assert_eq!(h.focus.current, Some(id), "a low reading is still a live rail");
+            assert_eq!(h.model.brightness_pct, Some(shown), "intent is not a measurement");
+
+            h.focus.current = Some(h.tab);
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None,
+                "returning from the rail tab only restores focus");
+            assert_eq!(h.focus.current, Some(id));
+            assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(step(right)));
+            assert_eq!(h.frame(0.0, None, false, false).2, None, "no idle replay");
         }
     }
 

@@ -167,7 +167,8 @@ impl Flow {
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
     fn take_editor(&mut self) -> Option<Editor> {
         let editor = self.editor.take()?;
-        self.native_ime_retired = editor.native_ime_retired || editor.native_ime_composing;
+        self.native_ime_retired = editor.native_ime_retired || editor.native_ime_composing
+            || editor.pending_native_preedit(&[]);
         Some(editor)
     }
     pub(super) fn cancel_editor(&mut self) {
@@ -387,8 +388,7 @@ impl Editor {
         if std::mem::take(&mut self.back_pending) || physical_back {
             // Back owns the whole batch, including a preedit that has not
             // reached frame() yet. Its pending terminal must not cross visits.
-            self.native_ime_retired |= self.native_ime_composing || events.iter().any(|e|
-                matches!(e, Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()));
+            self.native_ime_retired |= self.native_ime_composing || self.pending_native_preedit(&events);
             self.native_ime_composing = false;
             self.native_ime_rearm_frame = None;
             self.back(frame);
@@ -401,7 +401,16 @@ impl Editor {
         self.events.extend(events);
     }
 
+    fn pending_native_preedit(&self, current_capture: &[Event]) -> bool {
+        // The root may already have captured the first preedit before the
+        // controller Back/toggle arrives. It is still live native composition
+        // even though the editor has not painted it yet.
+        self.events.iter().chain(current_capture).any(|event|
+            matches!(event, Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()))
+    }
+
     fn close(&mut self) {
+        self.native_ime_retired |= self.pending_native_preedit(&[]);
         self.cancel = true;
         self.back_pending = false;
         self.input = Default::default();
@@ -411,6 +420,7 @@ impl Editor {
 
     fn back(&mut self, frame: u64) {
         if self.cancel || self.back_frame == Some(frame) { return; }
+        self.native_ime_retired |= self.pending_native_preedit(&[]);
         if !self.keyboard.extended_popup_cancel() {
             if !self.keyboard.composing() {
                 self.close();
@@ -1351,6 +1361,107 @@ use crate::test_textures::FrameTextures;
         assert_eq!(flow.stage, Stage::Editing);
         assert_eq!(flow.draft(), "Earlier local draft");
         assert!(!flow.copy_requested());
+    }
+
+
+    #[test]
+    fn m48r_report_cancel_between_capture_passes_quarantines_the_old_native_ime() {
+        fn preedit(text: &str) -> Event {
+            Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+        }
+        fn commit(text: &str) -> Event { Event::Ime(ImeEvent::Commit(text.into())) }
+
+        fn frame<R>(ctx: &Context, events: Vec<Event>, mut run: impl FnMut(&Context) -> R) -> R {
+            let mut receipt = None;
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+                if receipt.is_none() { receipt = Some(run(ui.ctx())); }
+            });
+            crate::test_textures::finish_frame(ctx, &mut output);
+            receipt.expect("real egui frame")
+        }
+        fn arm(ctx: &Context, flow: &mut Flow) {
+            frame(ctx, vec![], |ctx| flow.edit(ctx.cumulative_frame_nr()));
+            frame(ctx, vec![], |ctx| {
+                // The overlay is already rendered at the raw input boundary.
+                flow.editor.as_mut().unwrap().first_paint = Some(ctx.cumulative_frame_nr());
+            });
+        }
+        fn normalized(ctx: &Context, flow: &mut Flow, events: Vec<Event>) -> (Vec<Event>, bool) {
+            frame(ctx, events, |ctx| {
+                flow.capture_text(ctx, true);
+                let now = ctx.cumulative_frame_nr();
+                let ed = flow.editor.as_mut().unwrap();
+                let mut events = ed.take_events(now);
+                let blocks_done = normalize_report_ime(&mut events, &mut ed.native_ime_composing,
+                    &mut ed.native_ime_retired, &mut ed.native_ime_rearm_frame, now);
+                (events, blocks_done)
+            })
+        }
+        for (cancel, pending, expected) in [
+            ("pad-back", "old", true),
+            ("osk-toggle", "old", true),
+            ("cover", "old", true),
+            ("pad-back", "", false),
+        ] {
+            let ctx = Context::default();
+            let scope = scope();
+            let mut flow = Flow::default();
+            flow.observe(Some(scope), true);
+            assert!(flow.open());
+            flow.restore_draft("Committed local draft".into());
+            arm(&ctx, &mut flow);
+
+            frame(&ctx, vec![preedit(pending)], |ctx| {
+                // Both hosts capture raw text before routing controller edges;
+                // the drawer then captures again before the editor paints.
+                flow.capture_text(ctx, true);
+                let ed = flow.editor.as_ref().unwrap();
+                assert!(!ed.native_ime_composing, "not yet drawn");
+                assert_eq!(ed.events, [preedit(pending)]);
+                match cancel {
+                    "pad-back" => {
+                        flow.editor_press(Press::B, false);
+                        flow.capture_text(ctx, true);
+                        assert!(flow.editor.as_ref().unwrap().cancel);
+                        flow.cancel_editor();
+                    }
+                    "osk-toggle" => {
+                        flow.editor_press(Press::ToggleOsk, false);
+                        assert!(flow.editor.as_ref().unwrap().cancel);
+                        flow.cancel_editor();
+                    }
+                    _ => {
+                        flow.observe(Some(scope), false);
+                        assert_eq!(flow.stage, Stage::Home);
+                        flow.observe(Some(scope), true);
+                        assert!(flow.open());
+                    }
+                }
+                assert!(!flow.editor_open());
+                assert_eq!(flow.draft(), "Committed local draft");
+                assert!(!flow.copy_requested());
+            });
+
+            arm(&ctx, &mut flow);
+            let (events, blocks_done) = normalized(&ctx, &mut flow, vec![
+                commit("terminal"), Event::Text("terminal".into()), key(Key::Enter, false)
+            ]);
+            assert!(blocks_done, "terminal frame owns Done: {cancel}");
+            if expected {
+                assert_eq!(events, [key(Key::Enter, false)], "old terminal or echo leaked: {cancel}");
+                let (rearm, blocks_done) = normalized(&ctx, &mut flow, vec![preedit("new")]);
+                assert!(rearm.is_empty() && blocks_done, "rearm frame still belongs to quarantine");
+                let (fresh, blocks_done) = normalized(&ctx, &mut flow, vec![commit("fresh")]);
+                assert!(blocks_done);
+                assert_eq!(fresh, [Event::Text("fresh".into())]);
+            } else {
+                assert!(events.contains(&Event::Text("terminal".into())),
+                    "empty preedit must not quarantine a legitimate direct commit");
+            }
+            assert_eq!(flow.draft(), "Committed local draft");
+            assert_eq!(flow.stage, Stage::Editing);
+            assert!(!flow.copy_requested());
+        }
     }
 
     #[test]

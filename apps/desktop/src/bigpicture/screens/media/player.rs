@@ -2143,9 +2143,27 @@ fn restore_player_origin(gallery: &mut Gallery, focus: &mut crate::bigpicture::f
     restore_focus(focus, target);
 }
 
+// The outer page still runs Focus::end on the return pass. Do not let an
+// already drawn player button win that reconciliation over the gallery/trim
+// opener restored below, or leave the retired controls on the old surface.
+fn retire_player_surface(
+    focus: &mut crate::bigpicture::focus::Focus,
+    preferred: &mut Option<Id>,
+    painter: &egui::Painter,
+    area: Option<Rect>,
+) {
+    *preferred = None;
+    focus.clear_page_geometry();
+    if let Some(area) = area {
+        painter.with_clip_rect(area.intersect(painter.clip_rect()))
+            .rect_filled(area, 0.0, Color32::BLACK);
+    }
+}
+
 // Navigate in the cancellation frame; never keep a dead video surface or
 // transfer its notices into another visit. Its Drop quarantines workers.
-fn leave_player(s: &mut Session, bp: &mut BigPicture, f: &mut Frame, ui: &Ui) {
+fn leave_player(s: &mut Session, bp: &mut BigPicture, f: &mut Frame, ui: &Ui, area: Option<Rect>) {
+    retire_player_surface(&mut bp.focus, &mut bp.preferred, ui.painter(), area);
     if s.return_visit_current(&bp.media,f.app,bp.page_focus_epoch,ui.ctx()){
         let source_current=s.selected(&bp.media,f.app,bp.page_focus_epoch,ui.ctx());
         if let Some(preview) = &s.selection {
@@ -2275,13 +2293,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
     }
     if s.closing.is_some() {
-        // Clear the viewport before any stopping message: do not leave a
-        // previously rendered frame visible through revocation/worker join.
-        if paintable {
-            ui.painter().with_clip_rect(area.intersect(ui.clip_rect()))
-                .rect_filled(area, 0.0, Color32::BLACK);
-        }
-        leave_player(&mut s, bp, f, ui);
+        leave_player(&mut s, bp, f, ui, paintable.then_some(area));
         return true;
     }
 
@@ -2555,7 +2567,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             f.app.toast(f.now, message, "");
         }
         if s.closing.is_some() {
-            leave_player(&mut s, bp, f, ui);
+            leave_player(&mut s, bp, f, ui, Some(area));
             return true;
         }
         bp.media.local_player = Some(s);
@@ -2781,7 +2793,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         draw_rail(&painter,volume_rail,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
     }
     if closing {
-        leave_player(&mut s, bp, f, ui);
+        leave_player(&mut s, bp, f, ui, Some(area));
         return true;
     }
     // Renew even while paused, with no unbounded queue or hidden audio.
@@ -4830,6 +4842,55 @@ use crate::test_textures::FrameTextures;
         std::fs::rename(&f.a, f.root.join("old-A")).unwrap();
         private_bytes(&f.a, b"synthetic A");
         assert_eq!(f.publication.current_version(), None);
+    }
+
+    #[test]
+    fn m48r_player_exit_retires_painted_controls_before_root_reconciliation() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let view = Rect::from_min_size(pos2(0., 0.), vec2(480., 300.));
+        let area = Rect::from_min_size(pos2(12., 24.), vec2(440., 220.));
+        let back = Id::unique("retired player Back");
+        let opener = Id::unique("exact gallery or trim opener");
+        let top = Id::unique("root fallback");
+        let button = Rect::from_min_size(pos2(322., 180.), vec2(100., 36.));
+        let mut gallery = Gallery::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut preferred = Some(back);
+        let input = || egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() };
+
+        let mut out = ctx.run_ui(input(), |ui| {
+            // Player Back is resolved after the current player's controls and
+            // geometry have already been offered. Neither is the successor UI.
+            ui.set_clip_rect(view);
+            focus.begin(ui, None, false);
+            focus.current = Some(back);
+            focus.item(ui, back, button, area, Place::Page);
+            let painter = ui.painter();
+            painter.rect_filled(button, 0.0, Color32::WHITE);
+            retire_player_surface(&mut focus, &mut preferred, painter, Some(area));
+            restore_player_origin(&mut gallery, &mut focus, opener);
+            assert!(!focus.end(&preferred.into_iter().collect::<Vec<_>>(), top));
+            assert_eq!(focus.current, Some(opener));
+            assert_eq!(gallery.pending_focus, Some(opener));
+            assert!(!focus.exists(back));
+            assert!(preferred.is_none());
+        });
+        let covered = out.shapes.last().is_some_and(|shape|
+            shape.clip_rect == area && matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.rect == area && rect.fill == Color32::BLACK));
+        textures.finish(&mut out);
+        assert!(covered, "the retired controls must be covered in the return pass");
+
+        let mut out = ctx.run_ui(input(), |ui| {
+            ui.set_clip_rect(view);
+            focus.begin(ui, None, false);
+            focus.item(ui, opener, button, area, Place::Page);
+            assert!(!focus.end(&[opener], top));
+            assert_eq!(focus.current, Some(opener));
+            assert!(!focus.exists(back));
+        });
+        textures.finish(&mut out);
     }
 
     #[test]

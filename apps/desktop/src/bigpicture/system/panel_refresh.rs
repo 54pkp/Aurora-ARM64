@@ -982,36 +982,91 @@ struct SwayPanelReadback {
 // Additional authority for an explicit Settings choice, never required by QAM,
 // legacy read-only telemetry or the automatic return worker.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SettingsPeerState {
+    identity: [Option<String>; 3],
+    mode: SwayPanelTiming,
+    power: Option<bool>,
+    rotation: Option<&'static str>,
+    scale_bits: Option<u64>,
+    scale_filter: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct SettingsPanelOwner {
     identity: [Option<String>; 3],
-    topology: Vec<(String, u64)>,
+    topology: Vec<(String, u64, Option<SettingsPeerState>)>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
 impl SettingsPanelOwner {
+    fn optional<T>(
+        row: &Value, key: &str, read: impl FnOnce(&Value) -> Option<T>,
+    ) -> Option<Option<T>> {
+        match row.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(value) => read(value).map(Some),
+        }
+    }
+
+    fn descriptor(value: &Value) -> Option<String> {
+        let text = value.as_str()?;
+        (text.len() <= 512).then(|| text.to_owned())
+    }
+
+    fn identity(row: &Value) -> Option<[Option<String>; 3]> {
+        Some([
+            Self::optional(row, "make", Self::descriptor)?,
+            Self::optional(row, "model", Self::descriptor)?,
+            Self::optional(row, "serial", Self::descriptor)?,
+        ])
+    }
+
+    fn peer_mode(value: &Value) -> Option<SwayPanelTiming> {
+        let mode = SwayPanelTiming {
+            width: u32::try_from(value["width"].as_u64()?).ok()?,
+            height: u32::try_from(value["height"].as_u64()?).ok()?,
+            mhz: u32::try_from(value["refresh"].as_u64()?).ok()?,
+        };
+        // Match dock_profile managed output protocol bounds, not the DSI timing limits.
+        (mode.width > 0 && mode.width <= 32_768 && mode.height > 0
+            && mode.height <= 32_768 && mode.mhz > 0 && mode.mhz <= 1_000_000)
+            .then_some(mode)
+    }
+
     fn from_rows(rows: &[Value], panel: &Value) -> Option<Self> {
         if rows.len() > 64 { return None; }
-        let descriptor = |key: &str| -> Option<Option<String>> {
-            match panel.get(key) {
-                None | Some(Value::Null) => Some(None),
-                Some(v) => {
-                    let s = v.as_str()?;
-                    (s.len() <= 512).then(|| Some(s.to_owned()))
-                }
-            }
-        };
-        let mut topology: Vec<(String, u64)> = Vec::new();
+        let mut topology: Vec<(String, u64, Option<SettingsPeerState>)> = Vec::new();
         for row in rows {
             if row.get("non_desktop").is_some_and(|v| v.as_bool() == Some(true)) { continue; }
             if !row["active"].as_bool()? { continue; }
             let name = row["name"].as_str()?;
             let id = row["id"].as_u64()?;
             if name.is_empty() || name.len() > 128 || id == 0
-                || topology.iter().any(|(n,i)| n == name || *i == id) { return None; }
-            topology.push((name.to_owned(), id));
+                || topology.iter().any(|(n,i,_)| n == name || *i == id) { return None; }
+            // A dock may change mode/scale or even replace a head while Sway
+            // still reports the same connector/id. Retire explicit Settings
+            // intent on that observation, but leave DSI's hardware scope
+            // and automatic return epoch alone. Do not track DSI's current
+            // timing here: the reviewed refresh operation changes it itself.
+            let peer = if std::ptr::eq(row, panel) {
+                None
+            } else {
+                Some(SettingsPeerState {
+                    identity: Self::identity(row)?,
+                    mode: Self::peer_mode(&row["current_mode"])?,
+                    power: Self::optional(row, "power", Value::as_bool)?,
+                    rotation: Self::optional(row, "transform", |v| known_panel_rotation(v.as_str()?))?,
+                    scale_bits: Self::optional(row, "scale", |v| {
+                        let n = v.as_f64()?;
+                        (n.is_finite() && n > 0.0).then(|| n.to_bits())
+                    })?,
+                    scale_filter: Self::optional(row, "scale_filter", Self::descriptor)?,
+                })
+            };
+            topology.push((name.to_owned(), id, peer));
         }
-        topology.sort_unstable();
-        Some(Self { identity: [descriptor("make")?, descriptor("model")?, descriptor("serial")?], topology })
+        topology.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some(Self { identity: Self::identity(panel)?, topology })
     }
 }
 
@@ -2890,6 +2945,114 @@ mod tests {
         run(&original, &a, Some("output DSI-1 mode 1080x1920@119.880Hz"));
         run(&SettingsPanelTicket::fixture(&b, 2, 3).unwrap(), &b,
             Some("output DSI-1 mode 720x1280@119.880Hz"));
+    }
+
+    #[test]
+    fn m48r_panel_settings_retire_review_when_live_dock_mode_changes_on_same_port() {
+        use serde_json::json;
+        let original = m48r_panel_dock_rows();
+        let mut changed = original.clone();
+        changed[1]["current_mode"]["refresh"] = json!(60_000);
+        let initial = SwayPanelReadback::from_outputs(&original).unwrap();
+        let live = SwayPanelReadback::from_outputs(&changed).unwrap();
+        assert_eq!(initial.scope, live.scope, "external mode is not the internal hardware scope");
+        assert_eq!(observed_native_panel_mhz(&changed), Some(60_090));
+
+        let mut queue = ActiveRefreshQueue::default();
+        let internal_epoch = queue.observe_panel_scope(initial.scope.clone());
+        queue.observe_settings_owner(initial.settings_owner);
+        let previous = queue.settings_epoch;
+        queue.observe_settings_owner(live.settings_owner);
+        assert_eq!(queue.observe_panel_scope(live.scope), internal_epoch,
+            "an external timing change must not queue an automatic undock retry");
+        assert_ne!(queue.settings_epoch, previous, "explicit Settings review must retire");
+
+        let ticket = SettingsPanelTicket::fixture(&original, 1, 1).unwrap();
+        let stale = SwayRefreshFence { reviewed: Some(ticket), ..Default::default() };
+        assert!(stale.accept(SwayPanelReadback::from_outputs(&changed)).is_none());
+        assert!(stale.accept(SwayPanelReadback::from_outputs(&original)).is_none(),
+            "a late unchanged sample cannot revive the old review");
+
+        let reopened = SwayRefreshFence {
+            reviewed: SettingsPanelTicket::fixture(&changed, 1, 2),
+            ..Default::default()
+        };
+        assert!(reopened.reviewed.is_some());
+        let mut reordered = changed.clone();
+        reordered.as_array_mut().unwrap().reverse();
+        let ready = reopened.accept(SwayPanelReadback::from_outputs(&reordered)).unwrap();
+        let mut issued = 0;
+        reopened.issue_with(ready, OdinRefreshRate::Hz120, || true, |command| {
+            assert_eq!(command, "output DSI-1 mode 1080x1920@119.880Hz");
+            issued += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(issued, 1);
+        // External timing evidence does not inherit the Odin panel limits.
+        let mut high_hz = changed.clone();
+        high_hz[1]["current_mode"]["refresh"] = json!(500_000);
+        assert!(SettingsPanelTicket::fixture(&high_hz, 1, 3).is_some());
+    }
+
+    #[test]
+    fn m48r_panel_settings_do_not_confirm_old_readback_after_dock_scale_changes() {
+        use std::cell::{Cell, RefCell};
+        use serde_json::json;
+        let original = m48r_panel_dock_rows();
+        let ticket = SettingsPanelTicket::fixture(&original, 1, 1).unwrap();
+        let fence = SwayRefreshFence { reviewed: Some(ticket), ..Default::default() };
+        let live = RefCell::new(original.clone());
+        let saves = Cell::new(0);
+        let writes = RefCell::new(Vec::new());
+        let sample = || fence.accept(SwayPanelReadback::from_outputs(&live.borrow()));
+        let result = apply_and_persist_candidate_using(
+            Path::new("synthetic-never-opened"),
+            &PanelRefreshConfig { baseline: OdinRefreshRate::Hz60, ..Default::default() },
+            PanelRefreshScope::Global, PanelRefreshRequest::Explicit(OdinRefreshRate::Hz120), true,
+            |rate| fence.issue_with(sample().ok_or("scope retired")?, rate, || true, |command| {
+                writes.borrow_mut().push(command.to_owned());
+                live.borrow_mut()[0]["current_mode"]["refresh"] = json!(119_880);
+                live.borrow_mut()[1]["scale"] = json!(1.5);
+                Ok(())
+            }),
+            || sample()?.transaction_rate(), || true,
+            |_, _| { saves.set(saves.get() + 1); Ok(()) },
+        );
+        assert!(result.is_err(), "correct DSI timing is not proof of the old review after dock change");
+        assert_eq!(saves.get(), 0);
+        assert_eq!(*writes.borrow(), ["output DSI-1 mode 1080x1920@119.880Hz"],
+            "the old review also cannot issue rollback on the new configuration");
+        assert!(fence.accept(SwayPanelReadback::from_outputs(&original)).is_none());
+    }
+
+    #[test]
+    fn m48r_panel_settings_do_not_reuse_same_port_after_peer_replacement() {
+        use serde_json::json;
+        let original = m48r_panel_dock_rows();
+        let mut replacement = original.clone();
+        replacement[1]["serial"] = json!("display-B");
+        let ticket = SettingsPanelTicket::fixture(&original, 1, 1).unwrap();
+        let fence = SwayRefreshFence { reviewed: Some(ticket), ..Default::default() };
+        assert!(fence.accept(SwayPanelReadback::from_outputs(&replacement)).is_none());
+        assert!(SettingsPanelTicket::fixture(&replacement, 1, 2).is_some());
+        let telemetry = SwayRefreshFence::default();
+        assert!(telemetry.accept(SwayPanelReadback::from_outputs(&original)).is_some());
+        assert!(telemetry.accept(SwayPanelReadback::from_outputs(&replacement)).is_some());
+    }
+
+    fn m48r_panel_dock_rows() -> Value {
+        use serde_json::json;
+        let mode = |width, height, refresh| json!({"width": width, "height": height, "refresh": refresh});
+        json!([{
+            "id": 17, "name": "DSI-1", "active": true, "power": true, "non_desktop": false,
+            "serial": "internal", "transform": "90", "current_mode": mode(1080, 1920, 60_090),
+            "modes": [mode(1080, 1920, 60_090), mode(1080, 1920, 119_880)]
+        }, {
+            "id": 23, "name": "DP-1", "active": true, "power": true, "non_desktop": false,
+            "serial": "display-A", "transform": "normal", "scale": 1.0, "scale_filter": "linear",
+            "current_mode": mode(1920, 1080, 59_940),
+            "modes": [mode(1920, 1080, 59_940), mode(1920, 1080, 60_000)]
+        }])
     }
 
     #[test]

@@ -722,9 +722,6 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     let visible = rect.intersect(clip);
     let interactive = enabled && rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
     let focused = if enabled {
-        if interactive {
-            rows.focus.mark_steppable(item);
-        }
         let hit = rows.focus.item(rows.ui, item, rect,
             if interactive { clip } else { egui::Rect::NOTHING }, rows.place);
         if let Some(response) = hit.response {
@@ -742,6 +739,12 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         &painter, rect, title, &caption, enabled.then_some(fraction), &ticks, focused, rows.s,
         interactive.then_some(super::primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
     );
+    // The painter's returned travel is also the edit contract. A clipped
+    // or too narrow rail may remain a logical focus/reveal anchor, but must
+    // not claim Left/Right as a step when no stop can actually be edited.
+    if interactive && bar.is_finite() && bar.is_positive() {
+        rows.focus.mark_steppable(item);
+    }
     if !interactive || !visible.is_positive() {
         let _ = super::primitives::visible_selection_pointer(
             rows.ui, item.with("paired-fps-rail"), egui::Rect::NOTHING, egui::Rect::NOTHING,
@@ -14513,6 +14516,8 @@ mod tests {
                 let mut focus = Focus::default();
                 let mut next = None;
                 let mut bar = None;
+                let mut steppable = false;
+                let mut exists = false;
                 let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                     focus.current = Some(item);
                     focus.begin(ui, None, false);
@@ -14528,15 +14533,19 @@ mod tests {
                         limits, FpsLimit::Fps90, enabled, Some(119_880), None);
                     bar = rows.ui.ctx().data(|d| d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key()))
                         .and_then(|gate| gate.current.and_then(|frame| frame.fps.map(|paint| paint.bar)));
+                    steppable = rows.focus.was_steppable(item);
+                    exists = rows.focus.exists(item);
                     let _ = qa::end_qam_perf_edits(rows.ui.ctx());
                 });
                 textures.finish(&mut out);
-                (next, bar)
+                (next, bar, steppable, exists)
             };
             let game = ProfileScope::PerGame(101);
             let other = ProfileScope::PerGame(202);
             let global = ProfileScope::Global;
-            let bar = frame(1, game, screen, true, true, 0, vec![]).1.unwrap();
+            let full = frame(1, game, screen, true, true, 0, vec![]);
+            let bar = full.1.unwrap();
+            assert!(full.2 && full.3, "a complete rail is a real steppable focus item");
             let point = pos2(bar.right() - bar.width() * 0.075, bar.center().y);
             let right_clip = Rect::from_min_max(screen.min,
                 pos2(bar.right() - bar.width() * 0.035, screen.bottom()));
@@ -14553,13 +14562,21 @@ mod tests {
             };
 
             // Both actual routes may target the same quantized 120 center.
-            assert_eq!(frame(1, game, right_clip, true, true, 0, vec![]).0, None);
+            let clipped = frame(1, game, right_clip, true, true, 0, vec![]);
+            assert_eq!(clipped.0, None);
+            assert!(clipped.1.is_none() && !clipped.2 && clipped.3,
+                "a cut end-stop keeps only a logical reveal anchor, not horizontal stepping");
             assert_eq!(frame(1, game, right_clip, true, true, 1, vec![]).0, None);
             assert_eq!(frame(1, game, right_clip, true, true, 0, down()).0, None);
             assert_eq!(frame(1, game, right_clip, true, true, 0, up()).0, None);
-            assert_eq!(frame(1, game, vertical_clip, true, true, 0, vec![]).0, None);
+            let clipped = frame(1, game, vertical_clip, true, true, 0, vec![]);
+            assert_eq!(clipped.0, None);
+            assert!(clipped.1.is_none() && !clipped.2 && clipped.3,
+                "a cut thumb cannot trap Left/Right on a non-editable rail");
             assert_eq!(frame(1, game, vertical_clip, true, true, 1, vec![]).0, None);
-            assert_eq!(frame(1, game, screen, true, true, 1, vec![]).0, None, "clip just settled");
+            let returned = frame(1, game, screen, true, true, 1, vec![]);
+            assert_eq!(returned.0, None, "clip just settled");
+            assert!(returned.1.is_some() && returned.2 && returned.3);
             assert_eq!(frame(1, game, screen, true, true, 1, vec![]).0, Some(FpsLimit::Fps120));
 
             // Same AppID/different owner or launch, other AppID, and Global

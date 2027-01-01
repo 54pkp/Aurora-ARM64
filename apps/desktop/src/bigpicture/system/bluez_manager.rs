@@ -240,6 +240,15 @@ fn adapter_scope_changed(expected_address: &str, powered: Option<Option<bool>>,
         || invalidated.iter().any(|key| key == "Powered" || key == "Address")
 }
 
+// A Disconnect click refers to the connection we observed, not any
+// later connection on the same Device1. A ready snapshot alone cannot
+// distinguish a down/up transition while the pre-write read is pending.
+#[cfg(any(test, target_os = "linux"))]
+fn disconnect_link_lost(connected: Option<Option<bool>>, invalidated: &[String]) -> bool {
+    connected.is_some_and(|value| value != Some(true))
+        || invalidated.iter().any(|key| key == "Connected")
+}
+
 #[cfg(any(test, target_os = "linux"))]
 async fn while_bt_device_scope<T>(
     loss: impl std::future::Future<Output = ()>,
@@ -623,6 +632,45 @@ mod w52_bound_device_state_tests {
         assert_eq!(while_bt_device_scope(loss, observation).await, None);
         assert_eq!(completed.get(), 0);
         assert!(while_bt_device_scope(std::future::pending(), ready(expected)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn m48r_disconnect_does_not_inherit_a_reopened_same_object_link() {
+        use BtNativeFailure::TargetChanged;
+        let before = witness(true);
+        // The replacement connection has identical Device1 identity and
+        // final flags. Only the preceding Connected transition tells it apart.
+        let returned = before.select_current(vec![before.clone()], true).unwrap();
+        for (changed, invalidated) in [
+            (Some(Some(false)), vec![]),
+            (Some(None), vec![]),
+            (None, vec!["Connected".into()]),
+        ] {
+            let (reported, mut report) = tokio::sync::mpsc::unbounded_channel();
+            reported.send((changed, invalidated)).unwrap();
+            reported.send((Some(Some(true)), vec![])).unwrap();
+            let checked = while_bt_device_scope(async {
+                while let Some((changed, invalidated)) = report.recv().await {
+                    if disconnect_link_lost(changed, &invalidated) { return; }
+                }
+            }, ready(returned.clone())).await.ok_or(TargetChanged);
+            assert_eq!(checked, Err(TargetChanged));
+        }
+
+        // Unrelated invalidation or a duplicate true property does not block
+        // this exact preflight. The expected post-write false still confirms.
+        let (reported, mut report) = tokio::sync::mpsc::unbounded_channel();
+        reported.send((None, vec!["RSSI".into()])).unwrap();
+        reported.send((Some(Some(true)), vec![])).unwrap();
+        let allowed = while_bt_device_scope(async {
+            while let Some((changed, invalidated)) = report.recv().await {
+                if disconnect_link_lost(changed, &invalidated) { return; }
+            }
+        }, ready(returned)).await;
+        assert_eq!(allowed, Some(before.clone()));
+        let after = witness(false);
+        assert_eq!(confirm_bound_device_state(&before, BtDeviceReadback::Connection(false),
+            || ready(Ok(after.clone()))).await, Ok(after));
     }
 
     #[tokio::test]
@@ -3238,7 +3286,33 @@ pub(crate) mod native {
                 "disconnect" if expected.connected => ("Disconnect", false),
                 _ => return Err(BtNativeFailure::TargetChanged),
             };
-            require_live_action_target(bus, name, expected, true, pair).await?;
+            if method == "Disconnect" {
+                // Subscribe to the selected owner/object before the final
+                // witness read. Ignore this stream after dispatch: that write
+                // is expected to change Connected to false.
+                let props = zbus::Proxy::new(bus, expected.owner.as_str(),
+                    expected.path.as_str(), PROPS).await.map_err(|e| native_failure(&e))?;
+                let mut connected = props.receive_signal_with_args("PropertiesChanged", &[(0, DEVICE)])
+                    .await.map_err(|e| native_failure(&e))?;
+                let lost = async {
+                    use futures_util::StreamExt;
+                    loop {
+                        let Some((interface, changed, invalidated)) = connected.next().await
+                            .and_then(|msg| msg.body().deserialize::<(String, Properties, Vec<String>)>().ok())
+                        else { return; };
+                        if interface == DEVICE && disconnect_link_lost(
+                            changed.get("Connected").map(|value| bool::try_from(value).ok()),
+                            &invalidated,
+                        ) {
+                            return;
+                        }
+                    }
+                };
+                while_bt_device_scope(lost, require_live_action_target(bus, name, expected, true, pair))
+                    .await.ok_or(BtNativeFailure::TargetChanged)??;
+            } else {
+                require_live_action_target(bus, name, expected, true, pair).await?;
+            }
             bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
                 .await.map_err(|e| {
                     let reason = native_failure(&e);

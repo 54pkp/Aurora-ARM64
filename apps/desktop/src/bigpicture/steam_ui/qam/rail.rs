@@ -1989,3 +1989,92 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m48r_opening_reflow {
+    use super::*;
+    use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamPalette, paint_qam_rail_tab};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, ViewportId, pos2, vec2};
+
+    #[test]
+    fn m48r_opening_release_cannot_be_inherited_across_live_scale_or_slide() {
+        let tabs = DEFAULT_RAIL_TABS_7.map(|icon| Id::unique(("qam-open-reflow", icon as u8)));
+        let decky = tabs[6];
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for ppp in [1.0_f32, 1.42, 1.5] {
+            for ingame in [false, true] {
+                for zoom in [100, 125, 150] {
+                    let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
+                    let body = Rect::from_min_max(pos2(0.0, 56.8 / ppp), pos2(full.right(), 1021.0 / ppp));
+                    let host = LauncherQamFrame { full, body, picture_scale: 1.42 / ppp, auto_view: true };
+                    let layout = |extent, text| if ingame {
+                        compute_calibrated_qam_layout(full, 1.9 / ppp, ppp, text, false, extent, true)
+                    } else {
+                        host.layout(ppp, text, false, extent)
+                    };
+                    let last = |(g, s): (QamLayout, f32)| {
+                        compute_calibrated_rail_slots(g.rail_rect, &tabs, s).last().unwrap().rect
+                    };
+                    let before_zoom = if zoom == 150 { 125 } else { 100 };
+                    let started = layout(0.33, before_zoom);
+                    let moved = layout(0.35, zoom);
+                    let final_frame = layout(1.0, zoom);
+                    let expected_width = if ingame { 660.0 } else { 346.5 * 1.42 * f32::from(zoom) / 100.0 };
+                    assert!((final_frame.0.panel_rect.width() * ppp - expected_width).abs() < 0.2);
+                    assert!(final_frame.0.viewport.bottom() < final_frame.0.bounds.bottom());
+                    let shared = last(started).intersect(last(moved));
+                    assert!(shared.is_positive(), "old/new are required to overlap: {ppp}, {ingame}, {zoom}");
+                    let touch = shared.center();
+                    let ctx = egui::Context::default();
+                    let scope = Id::unique(("qam-open-reflow-scope", ingame));
+                    let mut presentation = RailPresentation::default();
+                    let mut now = 1.0;
+                    let mut render = |(g, s): (QamLayout, f32), events| {
+                        now += 0.015;
+                        let mut raw = RawInput { screen_rect: Some(full), time: Some(now), events, focused: true, ..Default::default() };
+                        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                        let mut seen = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let clip = g.visible_panel().intersect(ui.clip_rect());
+                            let slots = compute_calibrated_rail_slots(g.rail_rect, &tabs, s);
+                            let rect = slots.last().unwrap().rect;
+                            let paint_clip = g.content_pane.union(g.rail_rect).intersect(clip);
+                            let complete = complete_rail_slot(rect, clip, paint_clip);
+                            let ready = presentation.observe(scope, 1, ui.ctx().cumulative_frame_nr(),
+                                clip, slots, true).0;
+                            let receipt = witness_rail_contact(ui, decky, complete.then_some(rect));
+                            let painter = ui.painter().with_clip_rect(paint_clip);
+                            paint_qam_rail_tab(&painter, rect, DEFAULT_RAIL_TABS_7[6], true, false, true, 0, s);
+                            seen = Some((ready, complete, receipt, rect.intersect(paint_clip), rect));
+                            assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        let (ready, complete, receipt, painted, rect) = seen.unwrap();
+                        assert_eq!(out.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r) if r.fill == QamPalette::RAIL_TAB_UNFOCUSED_BG => Some(s.clip_rect),
+                            _ => None,
+                        }), painted.is_positive().then_some(painted));
+                        (ready, complete, receipt, rect)
+                    };
+                    let partial = render(layout(0.07, before_zoom), vec![]);
+                    assert!(!partial.0 && !partial.1 && partial.2.is_none());
+                    assert!(!render(started, vec![]).0);
+                    let down = render(started, vec![Event::PointerMoved(touch), button(touch, true)]);
+                    assert!(down.0 && down.1 && down.2.is_none());
+                    let shifted = render(moved, vec![button(touch, false)]);
+                    assert!(shifted.2.is_none(), "old down reached moved Decky");
+                    assert!(!shifted.0 && shifted.1, "moving paint inherited settled geometry");
+                    assert!(!render(final_frame, vec![]).0);
+                    let final_rect = last(final_frame);
+                    let center = final_rect.center();
+                    let fresh_down = render(final_frame, vec![Event::PointerMoved(center), button(center, true)]);
+                    assert!(fresh_down.0 && fresh_down.1 && fresh_down.2.is_none());
+                    let fresh_up = render(final_frame, vec![button(center, false)]);
+                    assert_eq!(fresh_up.2, Some(final_rect));
+                }
+            }
+        }
+    }
+}
