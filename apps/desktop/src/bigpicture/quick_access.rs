@@ -5636,6 +5636,7 @@ impl QuickAccess {
     #[cfg(test)]
     pub(super) fn pending_bluetooth_recall(&self) -> Option<BluetoothQamRecall> { self.bluetooth_recall }
 
+    #[cfg(test)]
     fn position(&self, now: f64, instant: bool) -> Option<(f32, bool)> {
         self.slide.position(now, self.closing, OPEN_SECS, instant)
     }
@@ -9492,9 +9493,8 @@ fn show_with_geometry(
         (contrast, acc.ui_text_scale_pct, motion, (motion, contrast, scale))
     };
     // Main Menu and the QAM body use this same merged reduced-motion state.
-    let Some((e, animating)) = drawer.position(
-        now, qam_instant_motion(f.app.prefs.bigpicture_instant_menus, qam_reduced_motion),
-    ) else {
+    let instant = qam_instant_motion(f.app.prefs.bigpicture_instant_menus, qam_reduced_motion);
+    let Some((e, animating)) = drawer.slide.present(now, drawer.closing, OPEN_SECS, instant) else {
         if let Some(wait) = qam_close_settle_delay(drawer.closing.is_some(), bp.surface == super::PictureSurface::Drawer) {
             ui.ctx().request_repaint_after(wait);
         }
