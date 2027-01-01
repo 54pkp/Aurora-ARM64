@@ -469,6 +469,11 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     ];
     let Some((visit, receipts, s)) = overview else {
         rows.push(info(t!("Cloud activity"), unbound_activity(state, demo)));
+        // The scope description is not a runtime receipt. Keep it visible
+        // for this account while the current connection is being verified.
+        if !demo && crate::offline_ui::session_owner(state).is_some() {
+            rows.push(quota_scope_row());
+        }
         return rows;
     };
     let (connection, receipts) = receipts.for_display(visit.link, visit.transport.current_actor_online());
@@ -551,7 +556,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         .map_or(0, |d| d.as_secs());
     rows.extend(history_rows(&receipts, hold_reason, &active, &current_attempts, wall_now,
         |id, turn| current_low_space_for_copy(state, local, id, turn, current_check(id))));
-    rows.push(info(t!("Account cloud quota"), t!("Steam reports usage and limits per game; no account total is available here.")));
+    rows.push(quota_scope_row());
     let inventory = match s.backups {
         BackupInventory::Unchecked => t!("Not yet verified").into(),
         BackupInventory::Scanning => t!("Verifying local backups…").into(),
@@ -649,6 +654,10 @@ fn pending_readout_rows(
         }).collect()
     }).unwrap_or_default();
     (count, games)
+}
+
+fn quota_scope_row() -> Row {
+    info(t!("Account cloud quota"), t!("Steam reports usage and limits per game; no account total is available here."))
 }
 
 fn info(label: &str, value: impl ToString) -> Row {
@@ -1491,6 +1500,37 @@ mod tests {
     fn apply(page: &mut Receipts, state: &mut State, event: Event) {
         state.apply(&event);
         page.observe(state, &event);
+    }
+
+    #[test]
+    fn w53_m43b_quota_scope_survives_unknown_overview_without_account_values() {
+        let reconnect = Link::Reconnecting { attempt: 2, retry_in: 1 };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let quota_label = t!("Account cloud quota");
+                let quota_scope = t!("Steam reports usage and limits per game; no account total is available here.");
+                for (user, epoch) in [(7, 8), (8, 9)] {
+                    let mut state = online_state(user, epoch);
+                    for link in [Link::Online, Link::Offline, reconnect, Link::Online] {
+                        state.apply(&Event::Link(link));
+                        OVERVIEW.with_borrow_mut(|slot| *slot = None);
+                        let rows = rows_inner(&state, false, true, false, None, None,
+                            |_| panic!("unbound scope must not consult the Library"));
+                        assert_eq!(rows.iter().filter(|row| matches!(row,
+                            Row::Info { label, value } if label == quota_label && value == quota_scope)).count(), 1);
+                        assert!(matches!(&rows[3..], [Row::Info { label, value }, Row::Info { .. }]
+                            if label == t!("Cloud activity") && value == unbound_activity(&state, false)),
+                            "unknown/reconnecting never invents a transfer, pending count or numeric quota");
+                    }
+                }
+                let signed_out = State::default();
+                let current = online_state(7, 8);
+                for (state, demo) in [(&signed_out, false), (&current, true)] {
+                    assert!(!rows_inner(state, demo, true, false, None, None, |_| false).iter()
+                        .any(|row| matches!(row, Row::Info { label, .. } if label == quota_label)));
+                }
+            });
+        }
     }
 
     #[test]
