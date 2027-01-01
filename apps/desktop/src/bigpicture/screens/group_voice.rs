@@ -283,11 +283,17 @@ fn entry_with_rooms(
     if let Some(VoiceNoticeKey::Call(scope, phase, _)) = steam_ui::voice_projection(state).call
         && matches!(scope.target, CallTarget::Room { group: target, room } if target == group && room != 0)
     {
-        let phase_label = friends_voice::call_phase_label(phase);
+        let media = current_call_media(state, scope, &mut live_room);
+        // Like the full call page, keep the safety link after admission
+        // retires, but do not claim this room is still connected.
+        let phase_label = if phase == model::voice::CallPhase::InCall && media.is_none() {
+            i18n::t!("Not confirmed")
+        } else {
+            friends_voice::call_phase_label(phase)
+        };
         let mut subtitle = phase_label.to_owned();
-        // Inactive or retired channels retain the phase/safety entry only.
         // Only this exact live room may report either local media direction.
-        if let Some(media) = current_call_media(state, scope, &mut live_room) {
+        if let Some(media) = media {
             // The entry elides at the end. Keep a local route fault at the
             // front, with the microphone taking priority if both fail.
             // Intentional Sound off and zero gain are not device faults.
@@ -709,6 +715,85 @@ mod tests {
     }
 
     #[test]
+    fn m43q_group_entry_does_not_claim_a_retired_room_during_a_b_a() {
+        use client::Event;
+        use model::{ChatGroup, ChatRoomChannel, Relationship, voice::{
+            Call, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceInviteTicket,
+            VoiceSessionScope, VoiceState,
+        }};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let call = |generation, room| VoiceCallScope {
+            session, generation, target: CallTarget::Room { group: 22, room },
+        };
+        let (a, b, new_a) = (call(1, 8), call(2, 9), call(3, 8));
+        let roster = |ids: &[u64]| vec![ChatGroup {
+            id: 22,
+            rooms: ids.iter().map(|&id| ChatRoomChannel {
+                id, voice_allowed: true, ..Default::default()
+            }).collect(),
+            ..Default::default()
+        }];
+        let snapshot = |scope: VoiceCallScope, phase, muted, invite: Option<VoiceInviteTicket>| {
+            Event::Voice(VoiceEvent::State(VoiceState {
+                call: Some(Call { target: scope.target, phase, people: Vec::new(), muted,
+                    deaf: false, mic_problem: None, speaker_problem: None }),
+                incoming_tickets: invite.into_iter().collect(),
+                ..Default::default()
+            }))
+        };
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = session.account;
+        state.apply(&Event::VoiceSessionScope(Some(session)));
+        state.apply(&client.test_publish_voice_roster(session, roster(&[8, 9])).unwrap());
+
+        let subtitle = |state: &State| super::entry(state, &client, 22).unwrap().subtitle.unwrap();
+        let connected = i18n::t!("In voice chat");
+        let unconfirmed = i18n::t!("Not confirmed");
+        state.apply(&snapshot(a, CallPhase::InCall, true, None));
+        state.apply(&Event::VoiceScope(Some(a)));
+        assert_eq!(subtitle(&state), format!("{connected} · {}", i18n::t!("Muted")));
+
+        state.apply(&Event::VoiceScope(None));
+        assert_eq!(subtitle(&state), i18n::t!("{n} in voice channels", n = 0),
+            "raw A must not retain the active-seat caption");
+        let old_invite = VoiceInviteTicket {
+            session: VoiceSessionScope { epoch: 7, ..session },
+            peer: 31, voice_chat: 17, generation: 1,
+        };
+        state.friends.insert(old_invite.peer, Relationship::Friend);
+        state.apply(&snapshot(b, CallPhase::InCall, false, Some(old_invite)));
+        state.apply(&Event::VoiceScope(Some(b)));
+        state.apply(&Event::VoiceScope(Some(a)));
+        assert_eq!(state.voice_call_scope, Some(b), "late A cannot claim B's snapshot");
+        assert!(state.voice.incoming_tickets.is_empty());
+        assert_eq!(subtitle(&state), connected);
+        state.apply(&Event::VoiceRejected("synthetic delayed refusal".into()));
+        assert_eq!(subtitle(&state), connected, "unscoped refusal is not B's result");
+
+        let remove_b = client.test_publish_voice_roster(session, roster(&[8])).unwrap();
+        assert!(state.chat_groups[&22].rooms.iter().any(|row| row.id == 9));
+        assert_eq!(subtitle(&state), unconfirmed, "actor retirement precedes the UI roster event");
+        state.apply(&remove_b);
+        assert_eq!(subtitle(&state), unconfirmed, "the exact safety entry remains available");
+        assert_eq!(state.voice_call_scope, Some(b));
+
+        state.apply(&Event::VoiceScope(None));
+        state.apply(&snapshot(new_a, CallPhase::Connecting, false, None));
+        state.apply(&Event::VoiceScope(Some(new_a)));
+        state.apply(&Event::VoiceScope(Some(b)));
+        assert_eq!(state.voice_call_scope, Some(new_a));
+        assert_eq!(subtitle(&state), super::friends_voice::call_phase_label(CallPhase::Connecting));
+        state.apply(&snapshot(new_a, CallPhase::InCall, false, None));
+        assert_eq!(subtitle(&state), connected, "fresh A must not retain old A's mute or B's retirement");
+        assert!(rx.try_recv().is_err(), "no voice or device command is sent by the entry");
+    }
+
+    #[test]
     fn w52_voice_friend_readout_same_person_and_channel_id_do_not_share_groups() {
         use model::{ChatGroup, ChatRoomChannel, voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceSessionScope}};
         let mut state = client::State::default();
@@ -737,7 +822,7 @@ mod tests {
         assert_eq!(subtitle(&state, 22), i18n::t!("Reconnecting audio…"));
         state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
         state.chat_groups.get_mut(&22).unwrap().rooms.clear();
-        assert_eq!(subtitle(&state, 22), i18n::t!("In voice chat"));
+        assert_eq!(subtitle(&state, 22), i18n::t!("Not confirmed"));
         state.link = client::Link::Offline;
         assert!(fixture_entry_with_rooms(&state, 22, |_, _, _| false).is_none());
     }
@@ -914,7 +999,7 @@ mod tests {
         assert_eq!(subtitle(&state, 22), i18n::t!("Reconnecting audio…"));
         state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
         state.chat_groups.get_mut(&22).unwrap().rooms.clear();
-        assert_eq!(subtitle(&state, 22), phase, "retired room is safety-navigation only");
+        assert_eq!(subtitle(&state, 22), i18n::t!("Not confirmed"), "retired room is safety-navigation only");
         state.voice_call_scope = None;
         assert!(entry(&state, 22).is_none(), "cached call after leave is not an entry");
         state.voice_session_scope = Some(VoiceSessionScope { epoch: 9, ..session });
@@ -935,7 +1020,7 @@ mod tests {
         assert_eq!(read(&state, true).unwrap().mic_label(), format!("{mic} · {muted}"));
         assert_eq!(read(&state, true).unwrap().playback_label(), i18n::t!("Speakers unavailable"));
         let stale_roster = fixture_entry_with_rooms(&state, 22, |_, _, _| false).unwrap();
-        assert_eq!(stale_roster.subtitle.as_deref(), Some(i18n::t!("In voice chat")));
+        assert_eq!(stale_roster.subtitle.as_deref(), Some(i18n::t!("Not confirmed")));
         assert!(read(&state, false).is_none(), "a retired lease retains no device or speaking state");
         let rooms = &mut state.chat_groups.get_mut(&22).unwrap().rooms;
         rooms.insert(0, ChatRoomChannel { id: 9, voice_allowed: true, ..Default::default() });
