@@ -2,7 +2,7 @@
 //! or start a recurring monitoring job from the Performance page.
 use super::{DrawerRows, Frame, qa_button, qa_caption, qa_id};
 use crate::odin_sway::color::{self, Report};
-use crate::bigpicture::color_pass::{ColorOutputObservation, scoped_color_feedback_for_wake};
+use crate::bigpicture::color_pass::{ColorOutputObservation, DisplayColorSettings, scoped_color_feedback_for_wake};
 use crate::odin_sway::feedback::{LiveDisplayFeedback, OutputSummary, Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
@@ -41,6 +41,33 @@ pub(super) fn matching_edit_output(
     before: Option<EditOutput>, after: Option<EditOutput>,
 ) -> Option<EditOutput> {
     before.filter(|&output| after == Some(output))
+}
+
+// Validate the paint again at the consuming boundary, not merely at pointer
+// release. A successful read of some other SDR output is not a renewal.
+pub(super) fn current_readback<T: Eq>(painted: Option<T>, read: impl FnOnce() -> Option<T>) -> bool {
+    painted.is_some_and(|shown| read() == Some(shown))
+}
+
+// Historical values are disclosure only. A lost or replaced scope deletes
+// the old value and a recovered read never returns a historical marker.
+fn historical_readback<S: Copy + Eq, T: Copy>(
+    last: &mut Option<(S, T)>,
+    scope: Option<S>,
+    confirmed: Option<T>,
+) -> Option<T> {
+    let Some(scope) = scope else {
+        *last = None;
+        return None;
+    };
+    if let Some(confirmed) = confirmed {
+        *last = Some((scope, confirmed));
+        return None;
+    }
+    if last.is_some_and(|(owner, _)| owner != scope) {
+        *last = None;
+    }
+    last.map(|(_, value)| value)
 }
 
 // The read-only requests belong to the menu's captured wake and live/demo
@@ -115,9 +142,27 @@ pub(super) struct Panel {
     snapshot: Option<View>,
     summary: Option<OutputSummary>,
     last_wake_epoch: u64,
+    last_color_preference: Option<((egui::Id, EditOutput), DisplayColorSettings)>,
 }
 
 impl Panel {
+    pub(super) fn historical_preference(
+        &mut self,
+        owner: egui::Id,
+        output: Option<EditOutput>,
+        confirmed: Option<DisplayColorSettings>,
+    ) -> Option<DisplayColorSettings> {
+        // The unmanaged path remains supported for input, but it does not
+        // have an output identity with which to associate an old display read.
+        let scope = output.filter(|proof| matches!(proof, EditOutput::Sdr { .. }))
+            .map(|proof| (owner, proof));
+        historical_readback(&mut self.last_color_preference, scope, confirmed)
+    }
+
+    pub(super) fn clear_historical_preference(&mut self) {
+        self.last_color_preference = None;
+    }
+
     // Even a stop and restart of the same game invalidates this menu window.
     pub(super) fn invalidate(&mut self) {
         self.invalidate_at(crate::odin_resume::recovery::global_wake_epoch());
@@ -149,6 +194,7 @@ impl Panel {
     }
 
     pub(super) fn clear_check(&mut self) {
+        self.clear_historical_preference();
         self.result = None;
         self.pending = None;
     }
@@ -394,6 +440,39 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m43c_color_final_readback_rejects_changed_output_and_night_boundary() {
+        let a = EditOutput::Sdr { wake: 7, identity: (11, 3) };
+        let b = EditOutput::Sdr { wake: 7, identity: (12, 4) };
+        assert_eq!(matching_edit_output(Some(a), Some(a)), Some(a)); // pointer release
+        assert!(!current_readback(Some(a), || Some(b))); // refresh/replace, still SDR
+        assert!(!current_readback(Some(a), || None)); // pending/failed or HDR
+        assert!(!current_readback(None, || Some(a))); // not a fresh gesture
+        assert!(current_readback(Some(b), || Some(b)));
+        assert!(!current_readback(Some((a, true, 300)), || Some((a, false, 300))));
+        assert!(!current_readback(Some((a, false, 300)), || Some((a, false, 480))));
+        assert!(current_readback(Some((a, false, 480)), || Some((a, false, 480))));
+    }
+
+    #[test]
+    fn m43c_color_history_discloses_only_same_confirmed_scope_and_retires_on_loss() {
+        let mut last = None;
+        let a = (1, EditOutput::Sdr { wake: 7, identity: (11, 3) });
+        let b = (1, EditOutput::Sdr { wake: 7, identity: (12, 4) });
+        let other_owner = (2, b.1);
+        assert_eq!(historical_readback(&mut last, Some(a), Some(5100)), None);
+        assert_eq!(historical_readback(&mut last, Some(a), None), Some(5100));
+        assert_eq!(historical_readback(&mut last, Some(b), None), None);
+        assert_eq!(historical_readback(&mut last, Some(a), None), None);
+        assert_eq!(historical_readback(&mut last, Some(b), Some(6300)), None);
+        assert_eq!(historical_readback(&mut last, Some(other_owner), None), None);
+        assert_eq!(historical_readback(&mut last, Some(b), Some(6100)), None);
+        assert_eq!(historical_readback(&mut last, None, None), None);
+        assert_eq!(historical_readback(&mut last, Some(b), None), None);
+        assert_eq!(historical_readback(&mut last, Some(b), Some(4500)), None);
+        assert_eq!(historical_readback(&mut last, Some(b), None), Some(4500));
+    }
 
     #[test]
     fn dsi_request_requires_both_exact_values() {

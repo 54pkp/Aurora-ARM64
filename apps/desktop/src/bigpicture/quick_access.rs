@@ -2069,6 +2069,7 @@ fn qam_night_frame(
 fn apply_qam_night_mode(
     rows: &DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, current: &mut NightModeConfig,
     revision: u64, supported: bool, wake: u64, control: NightControl,
+    shown: Option<quick_settings::NightInteraction>,
 ) {
     let ctx = rows.ui.ctx();
     if !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible() || rows.ui.opacity() < 0.99
@@ -2076,7 +2077,21 @@ fn apply_qam_night_mode(
     {
         return;
     }
-    if bp.settings.edit_night_control(ctx, f.actions, *current, revision, supported, wake, control) {
+    let displayed = *current;
+    let still_current = || {
+        // Do not borrow the per-paint clock from egui. The checked writer can
+        // cross the effective schedule/expiry boundary during refresh or I/O.
+        let live = || {
+            let time = displayed.requires_wall_clock()
+                .then(super::system::display_ergonomics::NightWallTime::now).flatten();
+            qam_night_frame(displayed, revision, wake, time, supported && qam_night_mode_supported()).0
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { color::current_readback(shown, live) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { shown.is_some_and(|shown| live() == Some(shown)) }
+    };
+    if bp.settings.edit_night_control_if(ctx, f.actions, displayed, revision, supported, wake, control, still_current) {
         *current = bp.settings.night_mode_config();
         play_sound(ctx, bp, f, Cue::Confirm);
     }
@@ -10838,9 +10853,17 @@ fn show_with_geometry(
                 }
                 let step = if rows.active { step } else { Step { item: None, delta: 0 } };
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    drawer.color.clear_historical_preference();
                     false
                 } else {
-                    performance_rows(&mut rows, bp, f, step, steam_skin, &palette)
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let color_owner = Id::new((f.app.state.steam_id, login, drawer.instance, drawer.visit));
+                    performance_rows(
+                        &mut rows, bp, f, step, steam_skin, &palette,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        (&mut drawer.color, color_owner),
+                    )
                 };
                 if steam_skin && let Some(id) = rows.focus.current {
                     let label = if id == qa_id("perf-advanced-view")
@@ -17812,7 +17835,7 @@ fn steam_quick_settings_rows(
                 && night_interaction == live_interaction
                 && let Some(shown_active) = night_manual {
                 apply_qam_night_mode(rows, bp, f, night_mode, night_revision, night_supported, night_wake,
-                    NightControl::ManualUntilMorning { shown_active });
+                    NightControl::ManualUntilMorning { shown_active }, night_interaction);
             } else { ctx.request_repaint(); }
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
@@ -20630,6 +20653,8 @@ fn performance_rows(
     step: Step,
     steam_skin: bool,
     palette: &SteamSkinPalette,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    color_state: (&mut color::Panel, Id),
 ) -> bool {
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -20717,18 +20742,26 @@ fn performance_rows(
     let input_active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && rows.ui.opacity() >= 0.99
         && !f.app.demo && !f.app.exiting && !ctx.will_discard() && super::handoff::focused(ctx);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let prior_output = input_active.then(color::edit_output).flatten();
-    let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);
+    let prior_output = (!f.app.demo && !f.app.exiting).then(color::edit_output).flatten();
+    let (painted_color, color_notice) = bp.settings.qam_color_preference(ctx);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let painted_output = prior_output.and_then(|prior| color::matching_edit_output(Some(prior), color::edit_output()));
+    let (painted_output, last_preference, color_notice) = {
+        let output = color::matching_edit_output(prior_output, color::edit_output());
+        let (panel, visit) = color_state;
+        let owner = visit.with(client::store::preview_root());
+        let historical = panel.historical_preference(owner,
+            output.filter(|_| rows.active && rows.ui.is_visible() && !ctx.will_discard()),
+            painted_color.map(|w| w.settings));
+        if output.is_none() && prior_output.is_some() { ctx.request_repaint(); }
+        let notice = color_notice.or_else(|| output.is_none().then(|| t!("Readback unavailable")));
+        (output, historical, notice)
+    };
     let color_revision = painted_color.map(|witness| witness.revision());
     // Only a confirmed unavailable/HDR-protected receipt changes the row's
     // presentation. Transient paint/input fences still gate writes but do not
     // turn supported controls into permanently grey placeholders.
-    let color_available = painted_color.is_some() && hdr_notice.is_none();
+    let color_available = painted_color.is_some() && color_notice.is_none();
     let accepts_color = input_active && color_available;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let accepts_color = accepts_color && painted_output.is_some();
     if steam_skin {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         qam_color_live_revision(rows.ui, color_revision.filter(|_| accepts_color), painted_output);
@@ -20747,27 +20780,37 @@ fn performance_rows(
         // No queued edit or guessed mapping: update only when the exact
         // current output still owns the paint. The existing broker then
         // rechecks HDR protection and the confirmed preference revision.
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let settled = color::matching_edit_output(painted_output, color::edit_output()).is_some();
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let settled = true;
-        if settled {
+        let still_current = || {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { color::current_readback(painted_output, color::edit_output) }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { true }
+        };
+        if still_current() {
             match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
-                (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                    |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
-                (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                    |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
-                (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                    |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                (Some(preset), None, None) if bp.settings.edit_confirmed_color_if(ctx, f.actions, painted_color,
+                    still_current, |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
+                (None, Some(idx), None) if bp.settings.edit_confirmed_color_if(ctx, f.actions, painted_color,
+                    still_current, |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                (None, None, Some(idx)) if bp.settings.edit_confirmed_color_if(ctx, f.actions, painted_color,
+                    still_current, |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
                 _ => {}
             }
-        } else if steam_skin {
+        }
+        if steam_skin && !still_current() {
             qam_color_edit_revision(rows.ui, None);
         }
         ctx.request_repaint();
     }
-    if let Some(notice) = hdr_notice {
+    if let Some(notice) = color_notice {
         rows.note(notice);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(previous) = last_preference {
+        // Never give a historical preference a live palette, selection or
+        // thumb. Failed reads keep the rows Unknown and cannot authorize edits.
+        rows.note(&format!("{}: {} · {:.2}× · {}K", t!("Last confirmed"),
+            qam_color_preset_label(previous.preset), previous.for_controls().vibrancy, previous.temperature_k));
     }
     #[cfg(target_os = "linux")]
     {

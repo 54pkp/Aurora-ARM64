@@ -9504,12 +9504,20 @@ pub(in crate::bigpicture) fn persist_display_color_parts(
     expected: &DisplayColorPersist,
     desired: &DisplayColorPersist,
 ) -> std::io::Result<DisplayColorPersist> {
-    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    persist_display_color_at(&path, expected, desired, || true)
+    persist_display_color_parts_if(expected, desired, || true)
 }
 
-// The standalone editor captures this path on admission. Only its blocking worker
-// supplies a revocable check; existing QAM and Settings commits keep their contract.
+fn persist_display_color_parts_if(
+    expected: &DisplayColorPersist,
+    desired: &DisplayColorPersist,
+    current: impl Fn() -> bool,
+) -> std::io::Result<DisplayColorPersist> {
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    persist_display_color_at(&path, expected, desired, current)
+}
+
+// The standalone editor captures its path on admission. Its blocking worker
+// and native QAM both pass a revocable check; ordinary Settings is unchanged.
 fn persist_display_color_at(path: &std::path::Path, expected: &DisplayColorPersist,
     desired: &DisplayColorPersist, current: impl Fn() -> bool,
 ) -> std::io::Result<DisplayColorPersist> {
@@ -9843,9 +9851,19 @@ impl SettingsState {
         &mut self, ctx: &egui::Context, actions: &mut Vec<Action>, painted: ColorEditWitness,
         edit: impl FnOnce(&mut color_pass::DisplayColorSettings),
     ) -> bool {
-        // Same broker/HDR guard and exact-byte field CAS used by Settings.
+        self.edit_confirmed_color_if(ctx, actions, painted, || true, edit)
+    }
+
+    pub(in crate::bigpicture) fn edit_confirmed_color_if(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>, painted: ColorEditWitness,
+        current: impl Fn() -> bool, edit: impl FnOnce(&mut color_pass::DisplayColorSettings),
+    ) -> bool {
+        // HDR and the exact preference CAS remain independent vetoes. The
+        // painted output must also survive the refresh and the actual write.
         refresh_display_feedback(ctx);
-        let result = commit_confirmed_color(self, ctx, painted, edit, super::persist_display_color_parts);
+        if !current() { return false; }
+        let result = commit_confirmed_color(self, ctx, painted, edit,
+            |expected, desired| persist_display_color_parts_if(expected, desired, &current));
         refresh_conflicted_display_receipt(self, ctx, painted, &result);
         super::report_display_color_save(result, actions)
     }
@@ -9871,12 +9889,21 @@ impl SettingsState {
         &mut self, ctx: &egui::Context, actions: &mut Vec<Action>,
         displayed: display_ergonomics::NightModeConfig, revision: u64, supported: bool, wake: u64, control: NightControl,
     ) -> bool {
+        self.edit_night_control_if(ctx, actions, displayed, revision, supported, wake, control, || true)
+    }
+
+    pub(in crate::bigpicture) fn edit_night_control_if(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>,
+        displayed: display_ergonomics::NightModeConfig, revision: u64, supported: bool, wake: u64, control: NightControl,
+        current: impl Fn() -> bool,
+    ) -> bool {
         if !supported {
             actions.push(Action::Toast(format!("{} · {}", t!("Night mode"), t!("Unavailable"))));
             return false;
         }
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
+        if !current() { return false; }
         if let Some(reason) = self.night_mode_protection(scoped_output_feedback()).reason() {
             actions.push(Action::Toast(reason.into()));
             return false;
@@ -9899,8 +9926,8 @@ impl SettingsState {
         if current_wake_epoch() != wake {
             return false;
         }
-        let result = commit_confirmed_display(self, ctx, painted,
-            |_, night| *night = draft, super::persist_display_color_parts);
+        let result = commit_confirmed_display(self, ctx, painted, |_, night| *night = draft,
+            |expected, desired| persist_display_color_parts_if(expected, desired, &current));
         refresh_conflicted_display_receipt(self, ctx, painted, &result);
         super::report_display_color_save(result, actions)
     }
