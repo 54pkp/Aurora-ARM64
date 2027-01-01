@@ -101,7 +101,15 @@ pub(super) fn paint_preview(rows: &mut super::DrawerRows<'_>, level: PerfOverlay
         pos2(rows.span.min + 4.0 * s, rows.y + 6.0 * s),
         vec2(width - 8.0 * s, 26.0 * s),
     );
-    let viewport = Rect::from_min_size(pos2(rows.span.min, caption.bottom() + 6.0 * s), vec2(width, height));
+    // A short output clips this scroll row; it is not its layout budget.
+    // Reserve room for all compact L4 rows at 150% (no live graph). This
+    // floor is below the renderer's minimum-scale crossover, so it doesn't
+    // enlarge text on a short window or change the real painter clip.
+    const MIN_SCROLL_PREVIEW_HEIGHT: f32 = 400.0;
+    let viewport = Rect::from_min_size(
+        pos2(rows.span.min, caption.bottom() + 6.0 * s),
+        vec2(width, height.max(MIN_SCROLL_PREVIEW_HEIGHT)),
+    );
     let painter = rows.ui.painter().with_clip_rect(rows.clip);
     let Some(layout) = paint_qam_layout_preview(
         &painter, viewport, level, f32::from(text_scale_pct) / 100.0, HudLocale::current(),
@@ -247,6 +255,97 @@ mod tests {
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == caption)));
+        }
+    }
+
+    #[test]
+    fn w53_qam_short_drawer_scrolls_all_current_hud_preview_levels() {
+        use egui::{Color32, FontDefinitions, FontFamily, Rangef, Rect, Shape, pos2, vec2};
+        use super::super::super::focus::{Focus, Place};
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(ui::widgets::font_semibold(16.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::default();
+        let marker = egui::Id::unique("w53-hud-preview-focus-marker");
+        let mut focus = Focus::default();
+        focus.current = Some(marker);
+        let plate = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let heading = i18n::t!("Overlay preview");
+        let first_y = 18.0;
+        let span = Rangef::new(44.0, 346.0);
+        let a = session();
+        let b = ManagedHudSession { app: 43, game_instance: 12, ..a };
+        let mut draw = |height, y, ppp, current, witness, level| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(388.0, height));
+            let clip = Rect::from_min_max(pos2(40.0, 12.0), pos2(350.0, height - 12.0));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut after = y;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut rows = super::super::DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span, y, s: ppp,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                if let Some(level) = preview_level(current, witness, Some(level)) {
+                    paint_preview(&mut rows, level, 150);
+                }
+                after = rows.y;
+            });
+            textures.finish(&mut out);
+            assert_eq!(focus.current, Some(marker), "preview must not replace focus");
+            let mut rect = None;
+            let mut ink = Vec::new();
+            for painted in out.shapes {
+                match &painted.shape {
+                    Shape::Rect(r) if r.fill == plate => {
+                        assert!(clip.contains_rect(painted.clip_rect));
+                        assert!(rect.replace(r.rect).is_none(), "one current preview plate");
+                    }
+                    Shape::Text(t) if t.galley.text() != heading => {
+                        let snapped = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                        let bounds = t.galley.mesh_bounds.translate(snapped);
+                        if bounds.is_positive() && painted.clip_rect.contains_rect(bounds) {
+                            assert!(clip.contains_rect(bounds));
+                            ink.push((t.galley.text().to_owned(), bounds));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (after - y, rect, ink)
+        };
+
+        for ppp in [1.42, 1.5] {
+            for (i, level) in [FullVertical, DetailVertical, HorizontalBar, FpsOnly, Off].into_iter().enumerate() {
+                let current = CoveredHudVisit::new(a, paint(), Some(7), 20 + i as u64);
+                let (roomy_height, roomy_panel, roomy_ink) = draw(400.0, first_y, ppp, current, current, level);
+                let (short_height, short_panel, _) = draw(116.0, first_y, ppp, current, current, level);
+                assert!((roomy_height - short_height).abs() < 0.01, "scroll extent must not lose rows: {level:?}, {roomy_height} vs {short_height} at DPR {ppp}");
+                assert_eq!(roomy_panel, short_panel, "same scroll-space plate: {level:?}");
+                assert_eq!(roomy_panel.is_some(), level.is_visible());
+                if level == FullVertical {
+                    let (lower_label, bounds) = roomy_ink.iter()
+                        .filter(|(label, r)| label != "--" && r.top() > 116.0)
+                        .max_by(|(_, left), (_, right)| left.top().total_cmp(&right.top()))
+                        .expect("full card paints a named lower metric beyond the short clip");
+                    let scrolled_y = first_y + 54.0 - bounds.center().y;
+                    let (scrolled_height, _, scrolled_ink) = draw(116.0, scrolled_y, ppp, current, current, level);
+                    assert!((scrolled_height - roomy_height).abs() < 0.01);
+                    assert!(scrolled_ink.iter().any(|(label, r)| label == lower_label
+                        && (r.center().y - 54.0).abs() <= 1.0), "the lower metric is reachable by scrolling");
+                    let other_game = CoveredHudVisit::new(b, paint(), Some(7), 20 + i as u64);
+                    for changed in [None, other_game] {
+                        let (extent, panel, ink) = draw(116.0, scrolled_y, ppp, changed, current, level);
+                        assert_eq!(extent, 0.0);
+                        assert!(panel.is_none() && ink.is_empty(), "old game/cover witness paints nothing");
+                    }
+                }
+            }
         }
     }
 
