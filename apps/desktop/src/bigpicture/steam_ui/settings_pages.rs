@@ -11706,6 +11706,89 @@ mod columns {
         } else { 0.0 }
     }
 
+    // An ordinary ROOT Settings visit alone may return its own manually
+    // scrolled-away, still-logical row after a disabled background paint.
+    // This is not a general Focus restore signal or an input permission.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SettingsResumeScope {
+        owner: u64,
+        login: u64,
+        visit: u64,
+        opened: u64,
+        section: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SettingsResumeCover {
+        scope: SettingsResumeScope,
+        row: Id,
+        // None is an actual live manually-paused row, not a return ticket.
+        cover_frame: Option<u64>,
+        observed_frame: u64,
+    }
+
+    impl SettingsResumeCover {
+        fn adjacent(self, scope: Option<SettingsResumeScope>, row: Option<Id>, frame: u64) -> bool {
+            scope == Some(self.scope) && row == Some(self.row)
+                && self.observed_frame.checked_add(1) == Some(frame)
+        }
+        fn covered(self, scope: Option<SettingsResumeScope>, row: Option<Id>, frame: u64) -> Option<Self> {
+            self.adjacent(scope, row, frame).then_some(Self {
+                cover_frame: Some(frame), observed_frame: frame, ..self
+            })
+        }
+        fn live(self, scope: Option<SettingsResumeScope>, row: Option<Id>, frame: u64) -> Option<Self> {
+            (self.adjacent(scope, row, frame) && self.cover_frame.is_some_and(|cover| frame > cover))
+                .then_some(self)
+        }
+    }
+
+    fn settings_resume_key(ctx: &egui::Context) -> Id {
+        Id::unique(("m39v-settings-resume-covered-row", ctx.viewport_id()))
+    }
+
+    fn store_settings_resume(ctx: &egui::Context, next: Option<SettingsResumeCover>) {
+        if ctx.will_discard() { return; }
+        let frame = ctx.cumulative_frame_nr();
+        let key = settings_resume_key(ctx);
+        ctx.data_mut(|d| {
+            // Do not renew, retire, or use a second ticket in the same paint.
+            if d.get_temp::<SettingsResumeCover>(key).is_some_and(|old| old.observed_frame == frame) {
+                return;
+            }
+            d.remove::<SettingsResumeCover>(key);
+            if let Some(next) = next { d.insert_temp(key, next); }
+        });
+    }
+
+    fn settings_resume_fresh_wheel(ui: &Ui, wheel: f32) -> bool {
+        wheel != 0.0 && ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::MouseWheel { source, phase, delta, .. }
+            if *source != egui::MouseWheelSource::Momentum
+                && !matches!(*phase, egui::TouchPhase::Cancel | egui::TouchPhase::End)
+                && delta.x.is_finite() && delta.y.is_finite() && (delta.x != 0.0 || delta.y != 0.0))))
+    }
+
+    fn settings_resume_input_busy(ui: &Ui) -> bool {
+        use egui::Key;
+        let keys = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight,
+            Key::W, Key::A, Key::S, Key::D, Key::Enter, Key::Space];
+        ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()
+            || keys.iter().any(|&key| i.key_down(key))
+            || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, .. } if keys.contains(key))))
+    }
+
+    fn settings_resume_exact_span(
+        ticket: SettingsResumeCover, observed: Option<dropdowns::W21ResumeRow>,
+        reveal: Option<(Id, f32, f32)>,
+    ) -> bool {
+        let (Some(dropdowns::W21ResumeRow::Offscreen(rect)), Some((id, top, bottom))) = (observed, reveal) else {
+            return false;
+        };
+        id == ticket.row && top.is_finite() && bottom.is_finite() && bottom > top
+            && ((bottom - top) - rect.height()).abs() < 0.5
+    }
+
     fn settings_layout_from_view(
         frame_scale: f32, view: Option<f32>, compute: impl FnOnce(f32) -> f32,
     ) -> f32 {
@@ -13387,6 +13470,198 @@ mod columns {
         }
     }
 
+    #[test]
+    fn w53_settings_resume_paused_body_reveals_only_retained_row() {
+        use crate::bigpicture::focus::{Focus, Scroller};
+        use egui::{Event, Key, Modifiers, PointerButton};
+
+        // No SteamApp or real settings. This uses the production W21 row
+        // registration/activation, actual card painter, Focus begin/pause/end,
+        // actual Scroller and the very same local cover ticket/span/follow.
+        // The legacy control omits only the new resume ticket, reproducing the
+        // original composed row/scroll loop rather than a table of helper booleans.
+        for (fix, wheel_away, retired, changed_scope, next_dir) in [
+            (false, true, false, false, Dir::Down),
+            (true, true, false, false, Dir::Down),
+            (true, true, false, false, Dir::Up),
+            (true, false, false, false, Dir::Down),
+            (true, true, true, false, Dir::Down),
+            (true, true, false, true, Dir::Down),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, false);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 240.0));
+            let r = Id::unique("m39v-retained-row");
+            let prev = Id::unique("m39v-previous-row");
+            let next = Id::unique("m39v-next-row");
+            let rows = [(prev, 90.0), (r, 138.0), (next, 198.0)];
+            let mut focus = Focus::default();
+            focus.current = Some(r);
+            let mut sc = Scroller::default();
+            let mut paused = None;
+            let mut now = 1.0_f64;
+            let scope = SettingsResumeScope { owner: 1, login: 1, visit: 8, opened: 9, section: SECURITY };
+            let mut saw_cover = false;
+            let point = pos2(400.0, 225.0); // real wheel aperture, outside row hits
+            let key = match next_dir { Dir::Up => Key::ArrowUp, _ => Key::ArrowDown };
+            let edge = |pressed, repeat| Event::Key { key, physical_key: None, pressed, repeat,
+                modifiers: Modifiers::NONE };
+            let pointer = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary, pressed,
+                modifiers: Modifiers::NONE };
+            let wheel_event = |source, y| Event::MouseWheel { source, delta: vec2(0.0,y),
+                unit: egui::MouseWheelUnit::Point, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE };
+
+            // Returned evidence is captured from the actual frame before
+            // advancing the scroller. Assertions happen after texture consumption.
+            let mut frame = |covered: bool, wheel: f32, dir: Option<Dir>, confirm: bool,
+                omit_row: bool, events: Vec<Event>| {
+                now += 1.0 / 60.0;
+                let scope = if changed_scope && saw_cover && !covered {
+                    SettingsResumeScope { login: 2, ..scope }
+                } else { scope };
+                saw_cover |= covered;
+                let mut observed = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    time: Some(now), screen_rect: Some(clip), focused: true, events,
+                    ..Default::default()
+                }, |ui| {
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = wheel);
+                    if covered {
+                        ui.disable();
+                        focus.pause_frame();
+                    } else {
+                        focus.begin(ui, dir, confirm);
+                    }
+                    let wheel = settings_background_wheel(ui, clip, covered);
+                    let input = dropdowns::W21BodyInput {
+                        native: true, active: !covered, scrolling: wheel != 0.0 || (sc.pos-sc.target).abs()>0.5,
+                        direction: focus.last_dir, clip: clip.intersect(ui.clip_rect()),
+                        reveal: std::cell::Cell::new(None),
+                    };
+                    let frame_nr = ui.ctx().cumulative_frame_nr();
+                    let row = focus.current.filter(|&id| id == r && paused == Some(r) && !focus.by_pointer);
+                    let key = settings_resume_key(ui.ctx());
+                    let prior = ui.ctx().data(|d| d.get_temp::<SettingsResumeCover>(key));
+                    let ticket = prior.and_then(|t| t.live(Some(scope), row, frame_nr)).filter(|_| fix && input.active);
+                    dropdowns::begin_w21_resume_probe(ui.ctx(), ticket.map(|t| t.row));
+                    let mut reveal = None;
+                    let mut accepted = false;
+                    let mut visible_r = false;
+                    for (id, y) in rows {
+                        if omit_row && id == r { continue; }
+                        let rect = Rect::from_min_size(pos2(20.0, y-sc.pos), vec2(250.0, 44.0));
+                        let hit = input.focus_item(&mut focus, ui, id, rect, clip);
+                        steam_skin_settings::paint_settings_field_card(ui.painter(), rect, hit.focused, 1.0);
+                        accepted |= input.activate(ui, id, &hit, rect, None) != dropdowns::W21BodyActivation::None;
+                        if hit.focused { reveal = Some((id, y, y+44.0)); }
+                        if id == r { visible_r = rect.intersect(clip).is_positive(); }
+                    }
+                    let proof = dropdowns::take_w21_resume_probe(ui.ctx());
+                    let mut follow_return = false;
+                    if covered {
+                        if fix {
+                            store_settings_resume(ui.ctx(), prior.and_then(|t|
+                                t.covered(Some(scope), row.filter(|_| !omit_row), frame_nr)));
+                        }
+                    } else {
+                        let manual = wheel != 0.0 || focus.by_pointer;
+                        let live = ticket.filter(|t| !omit_row && !settings_resume_fresh_wheel(ui, wheel)
+                            && !focus.by_pointer && focus.last_dir.is_none() && !accepted
+                            && focus.current == Some(t.row) && paused == Some(t.row)
+                            && matches!(proof, Some(dropdowns::W21ResumeRow::Offscreen(_)
+                                | dropdowns::W21ResumeRow::WaitingForScroll)));
+                        follow_return = !manual && live.is_some_and(|t| !settings_resume_input_busy(ui)
+                            && settings_resume_exact_span(t, proof, reveal));
+                        let bounds = SettingsPageLayout::follow_row(&mut paused, reveal, manual,
+                            focus.last_dir.is_some() || accepted || follow_return);
+                        let live_paused = focus.current.filter(|&id| fix && id == r && !omit_row
+                            && paused == Some(r) && !focus.by_pointer).map(|row| SettingsResumeCover {
+                                scope, row, cover_frame: None, observed_frame: frame_nr });
+                        store_settings_resume(ui.ctx(), live.filter(|_| !follow_return).map(|t|
+                            SettingsResumeCover { observed_frame: frame_nr, ..t }).or(live_paused));
+                        sc.target -= wheel;
+                        if let Some((a,b)) = bounds { sc.reveal(a,b,clip.height(),20.0); }
+                        sc.clamp(1000.0, clip.height());
+                        sc.step(ui);
+                        focus.end(&[prev], next);
+                    }
+                    observed = Some((focus.current, focus.last_dir, accepted, paused, sc.pos, sc.target,
+                        visible_r, follow_return));
+                });
+                textures.finish(&mut out);
+                observed.expect("actual W21 rendered frame")
+            };
+
+            let initial = frame(false, 0.0, None, false, false, vec![Event::PointerMoved(point)]);
+            assert_eq!(initial.0, Some(r));
+            assert!(initial.6 && !initial.2);
+            let away = if wheel_away { -600.0 } else { -10.0 };
+            let mut moving = frame(false, away, None, false, false,
+                vec![wheel_event(egui::MouseWheelSource::Wheel, away)]);
+            for _ in 0..4 {
+                moving = frame(false, 0.0, None, false, false, vec![]);
+            }
+            assert_eq!(moving.0, Some(r));
+            assert_eq!(moving.3, Some(r), "ordinary wheel-away keeps its manual follow latch");
+            assert!((moving.4 - moving.5).abs() > 0.5, "real in-flight inertia");
+            assert_eq!(moving.6, !wheel_away);
+            // Actual disabled frames hold the logical focus and both endpoints.
+            for events in [vec![edge(true,false), pointer(true)], vec![edge(true,true)]] {
+                let covered = frame(true, -32.0, Some(next_dir), true, false, events);
+                assert_eq!((covered.0,covered.3,covered.4,covered.5),
+                    (moving.0,moving.3,moving.4,moving.5));
+                assert!(!covered.2 && !covered.7);
+            }
+            // Old held/repeated direction, A and contact release cannot select
+            // anything on the underlying row; removal cannot resurrect R.
+            let held = frame(false,0.0,Some(next_dir),true,retired,vec![edge(true,true)]);
+            assert!(!held.2 && !held.7);
+            let release = frame(false,0.0,None,false,retired,vec![edge(false,false),pointer(false)]);
+            assert!(!release.2 && !release.7);
+            let residue = frame(false,-8.0,None,false,retired,
+                vec![wheel_event(egui::MouseWheelSource::Momentum,-8.0)]);
+            assert!(!residue.2 && !residue.7, "old momentum cannot reauthorize or renew an action");
+            let mut returns = 0;
+            let mut settled = residue;
+            for _ in 0..50 {
+                settled = frame(false,0.0,None,false,retired,vec![]);
+                assert!(!settled.2);
+                if settled.7 { returns += 1; }
+            }
+            assert!((settled.4-settled.5).abs()<0.5);
+            if retired {
+                assert_ne!(settled.0, Some(r));
+                assert_eq!(returns, 0, "a missing row never receives the restore hint");
+                continue;
+            }
+            if changed_scope {
+                assert!(!settled.6 && settled.3 == Some(r));
+                assert_eq!(returns, 0, "a new local owner epoch may not inherit old covered row geometry");
+                continue;
+            }
+            if !fix {
+                assert!(!settled.6 && settled.3 == Some(r));
+                let stuck = frame(false,0.0,Some(next_dir),false,false,vec![edge(true,false)]);
+                assert_eq!((stuck.0,stuck.1), (Some(r),None),
+                    "unmodified follow latch leaves the independently fresh direction blocked");
+                assert!(!stuck.2);
+            } else {
+                assert!(settled.6, "retained row must be physically painted before direction");
+                assert_eq!(settled.0, Some(r));
+                assert_eq!(returns, if wheel_away { 1 } else { 0 });
+                let moved = frame(false,0.0,Some(next_dir),false,false,vec![edge(true,false)]);
+                assert_eq!((moved.0,moved.1), (Some(if next_dir == Dir::Up {prev} else {next}),Some(next_dir)));
+                assert!(!moved.2, "fresh direction is not activation");
+                let released = frame(false,0.0,None,false,false,vec![edge(false,false)]);
+                assert_eq!(released.0,moved.0);
+                assert!(!released.2);
+            }
+        }
+    }
+
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
@@ -14204,6 +14479,26 @@ mod columns {
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
+            let resume_scope = (steam_skin && steam_launcher && bp.page() == Page::Settings
+                && ctx.viewport_id() == egui::ViewportId::ROOT && bp.settings.root_rendered
+                && ui.is_visible() && !mixed_section
+                && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+                && bp.settings.gap18_advanced_parent.is_none() && !controller_calibration_active(bp))
+                .then_some(SettingsResumeScope {
+                    owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+                    visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(), section: bp.settings.section,
+                });
+            let resume_row = bp.focus.current.filter(|id| resume_scope.is_some() && !bp.focus.by_pointer
+                && bp.settings.rows_paused == Some(*id)
+                && bp.settings.root_row_ids.iter().filter(|row| **row == *id).count() == 1);
+            let resume_frame = ctx.cumulative_frame_nr();
+            let resume_key = settings_resume_key(ctx);
+            let prior_resume = ctx.data(|d| d.get_temp::<SettingsResumeCover>(resume_key));
+            let resume_ticket = prior_resume
+                .and_then(|ticket| ticket.live(resume_scope, resume_row, resume_frame))
+                .filter(|_| root_owns_input && body_input.active && !background_covered
+                    && !ctx.will_discard());
+            dropdowns::begin_w21_resume_probe(ctx, resume_ticket.map(|ticket| ticket.row));
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
@@ -14213,6 +14508,10 @@ mod columns {
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                     dir: body_direction,
                 }.render(bp, ui, f, list_rows, &body_input);
+            let resume_observed = dropdowns::take_w21_resume_probe(ctx);
+            let resume_rendered = resume_row.filter(|id| rendered_rows.iter()
+                .filter(|(row, top, bottom)| *row == *id && top.is_finite() && bottom.is_finite() && bottom > top)
+                .count() == 1 && rendered_rows.iter().filter(|(row, _, _)| *row == *id).count() == 1);
             if let Some(mut next) = movie_focus_next {
                 // Actual rendered IDs and bounds, not the projected index.
                 next.rows.retain(|row| rendered_rows.iter().any(|(id, _, _)| *id == row.id));
@@ -14254,6 +14553,12 @@ mod columns {
             // IDs, paused-follow state and focus untouched under a background
             // cover, as well as on the existing picker open/dismiss frame.
             if skin_overlay || settings_dropdown_open(bp) {
+                let covered = if background_covered {
+                    let row = resume_rendered.filter(|row| bp.focus.current == Some(*row)
+                        && bp.settings.rows_paused == Some(*row));
+                    prior_resume.and_then(|prior| prior.covered(resume_scope, row, resume_frame))
+                } else { None };
+                store_settings_resume(ctx, covered);
                 return f.view.height();
             }
             bp.settings.root_row_ids.clear();
@@ -14421,6 +14726,27 @@ mod columns {
             let activated_row = picked.is_some() || picked_step.is_some();
             let manual = !body_scroll_blocked && !queue_focus_retargeted && !movie_return_block && !hotkey_route_block
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
+            // Keep a distinct neutral-return opportunity for the exact covered
+            // row. A new manual direction/wheel or different owner retires it.
+            // The existing W21 Focus registration still determines visibility
+            // and admission of a *later* fresh action; this only clears follow.
+            let resume_input_busy = settings_resume_input_busy(ui);
+            // Residual smooth wheel from the covered interval may still be
+            // settling. Defer the reveal, but only a fresh manual edge retires
+            // the ticket (ordinary wheel scrolling itself remains untouched).
+            let fresh_wheel = settings_resume_fresh_wheel(ui, wheel);
+            let resume_user_manual = fresh_wheel || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
+            let resume_quiet = !resume_user_manual && body_direction.is_none() && !activated_row && entry.is_none()
+                && !f.x && !f.y && !f.lb && !f.rb && !f.start && reveal_only.is_none()
+                && !storage_retargeted && !controller_retargeted && !queue_focus_retargeted
+                && !movie_return_block && !hotkey_route_block && movie_cache_target.is_none() && !mail_anchor_reveal;
+            let live_resume = resume_ticket.filter(|ticket| resume_quiet
+                && resume_rendered == Some(ticket.row) && bp.focus.current == Some(ticket.row)
+                && bp.settings.rows_paused == Some(ticket.row)
+                && matches!(resume_observed, Some(dropdowns::W21ResumeRow::Offscreen(_)
+                    | dropdowns::W21ResumeRow::WaitingForScroll)));
+            let resume_follow = !ctx.will_discard() && !manual && live_resume.is_some_and(|ticket| !resume_input_busy
+                && settings_resume_exact_span(ticket, resume_observed, reveal));
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
@@ -14428,8 +14754,18 @@ mod columns {
                 entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
                     || hotkey_route_block || movie_cache_target.is_some() || mail_anchor_reveal
                     || (body_direction.is_some() && !controller_block_input)
-                    || activated_row || reveal_only.is_some(),
+                    || activated_row || reveal_only.is_some() || resume_follow,
             );
+            // Only a continuously observed actual live paused row can seed
+            // the next cover. A new login/visit cannot inherit an old roster.
+            let active_paused = resume_scope.filter(|_| root_owns_input && body_input.active && !bp.focus.by_pointer)
+                .and_then(|scope| bp.focus.current.filter(|id| bp.settings.rows_paused == Some(*id)
+                    && rendered_rows.iter().filter(|(row, _, _)| *row == *id).count() == 1
+                    && rendered_rows.iter().any(|(row, top, bottom)| *row == *id
+                        && top.is_finite() && bottom.is_finite() && bottom > top))
+                    .map(|row| SettingsResumeCover { scope, row, cover_frame: None, observed_frame: resume_frame }));
+            store_settings_resume(ctx, live_resume.filter(|_| !resume_follow).map(|ticket|
+                SettingsResumeCover { observed_frame: resume_frame, ..ticket }).or(active_paused));
             let reveal = if reveal_only.is_some() || mail_anchor_reveal { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
             let final_section = bp.settings.section;
