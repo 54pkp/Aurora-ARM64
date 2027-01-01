@@ -95,8 +95,14 @@ impl Reads {
             // Serialize the decision with enqueue. No lock is held across a network call.
             let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
             let floor = match &event {
-                Event::Achievements { app_id, language, .. } if *app_id == app => {
-                    if language != &requested_language || language != &state.language {
+                Event::Achievements { app_id, language, result } if *app_id == app => {
+                    // A watch may certify individual unlocks without a complete
+                    // list. Its incomplete result is not an explicit page failure
+                    // and must not supersede an in-flight page read or retry.
+                    if (watch && result.is_err())
+                        || language != &requested_language
+                        || language != &state.language
+                    {
                         return;
                     }
                     &mut state.list_floor
@@ -329,6 +335,76 @@ mod tests {
         state.apply(&rx.try_recv().unwrap());
         assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
         assert!(!state.achievement_refresh_failed.contains(&7));
+    }
+
+    #[test]
+    fn incomplete_watch_does_not_cancel_explicit_read_or_discard_its_unlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut state = crate::State::default();
+        let mut reads = Reads::default();
+        reads.begin(7, "english", false, &output)(localized_fixture("english"));
+        state.apply(&rx.try_recv().unwrap());
+        let page = reads.begin(7, "english", false, &output);
+        let other = reads.begin(8, "english", false, &output);
+        let watch = reads.begin(7, "english", true, &output);
+
+        // A mixed response can certify a new unlock but not a full list
+        // (another active row has no unlock bit).
+        watch(Event::AchievementUnlocks { app_id: 7, since: 1, achievements: vec![(11,
+            model::Achievement { name: "fixture unlock".into(), unlocked: true, unlock_time: 2,
+                ..Default::default() })] });
+        watch(Event::Achievements { app_id: 7, language: "english".into(),
+            result: Err("Achievement unlock status is incomplete.".into()) });
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 7, achievements, .. })
+            if achievements.len() == 1 && achievements[0].0 == 11));
+        assert!(rx.try_recv().is_err(), "silent watch failure must not publish a page error");
+
+        other(Event::Achievements { app_id: 8, language: "english".into(), result: Ok(vec![
+            model::Achievement { name: "english fixture".into(), ..Default::default() }
+        ]) });
+        page(Event::Achievements { app_id: 7, language: "english".into(), result: Ok(vec![
+            model::Achievement { name: "english fixture".into(), unlocked: true, ..Default::default() },
+            model::Achievement { name: "hidden fixture".into(), hidden: true, ..Default::default() },
+        ]) });
+        state.apply(&rx.try_recv().unwrap());
+        state.apply(&rx.try_recv().unwrap());
+        assert_eq!(state.achievements.get(&7), Some(&(1, 2)));
+        assert_eq!(state.achievements.get(&8), Some(&(0, 1)));
+        assert!(!state.achievement_refresh_failed.contains(&7));
+        assert!(matches!(state.achievement_list.get(&7), Some(Ok(rows))
+            if rows[1].hidden && !rows[1].unlocked));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn explicit_error_remains_visible_and_retry_survives_later_watch_error() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut state = crate::State::default();
+        let mut reads = Reads::default();
+        let error = |message: &str| Event::Achievements {
+            app_id: 7, language: "english".into(), result: Err(message.into()),
+        };
+        reads.begin(7, "english", false, &output)(localized_fixture("english"));
+        state.apply(&rx.try_recv().unwrap());
+
+        let retired = reads.begin(7, "english", false, &output);
+        reads.retire_transport();
+        reads.begin(7, "english", false, &output)(error("timeout"));
+        state.apply(&rx.try_recv().unwrap());
+        assert!(state.achievement_refresh_failed.contains(&7));
+        assert_eq!(state.achievements.get(&7), Some(&(1, 1)));
+
+        let retry = reads.begin(7, "english", false, &output);
+        reads.begin(7, "english", true, &output)(error("incomplete status"));
+        retired(error("retired transport"));
+        retry(localized_fixture("english"));
+        let received = rx.try_recv().unwrap();
+        assert!(matches!(received, Event::Achievements { result: Ok(_), .. }));
+        state.apply(&received);
+        assert!(!state.achievement_refresh_failed.contains(&7));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
