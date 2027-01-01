@@ -3840,6 +3840,54 @@ mod j1_voice_routing_tests {
     }
 }
 
+fn attachment_delivery_event(delivery: crate::chat_attachments::AttachmentDelivery) -> Option<Event> {
+    use crate::chat_attachments::AttachmentDelivery;
+    match delivery {
+        AttachmentDelivery::Accepted => None,
+        AttachmentDelivery::Unconfirmed => Some(Event::ChatTextUnconfirmed),
+        AttachmentDelivery::NotSubmitted(reason) | AttachmentDelivery::Rejected(reason) =>
+            Some(Event::ChatAttachmentFailed(reason)),
+    }
+}
+
+#[cfg(test)]
+mod attachment_delivery_result_tests {
+    use super::*;
+    use crate::chat_attachments::AttachmentDelivery;
+
+    #[test]
+    fn w53_attachment_delivery_outcome_uses_current_chat_sink_only() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        let sink: Sink = std::sync::Arc::new(move |event| got.lock().unwrap().push(event));
+        let old = login_events::LoginEvents::new(&sink);
+        let worker = old.chat.clone();
+        drop(old);
+        let fresh = login_events::LoginEvents::new(&sink);
+        assert!(attachment_delivery_event(AttachmentDelivery::Accepted).is_none());
+        for delivery in [
+            AttachmentDelivery::Unconfirmed,
+            AttachmentDelivery::NotSubmitted("expired begin".into()),
+            AttachmentDelivery::Rejected("explicit refusal".into()),
+        ] {
+            worker(attachment_delivery_event(delivery).unwrap());
+        }
+        assert!(seen.lock().unwrap().is_empty(), "old transport must not publish any result");
+        for delivery in [
+            AttachmentDelivery::Unconfirmed,
+            AttachmentDelivery::NotSubmitted("local refusal".into()),
+            AttachmentDelivery::Rejected("explicit refusal".into()),
+        ] {
+            (fresh.chat)(attachment_delivery_event(delivery).unwrap());
+        }
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], Event::ChatTextUnconfirmed));
+        assert!(matches!(&events[1], Event::ChatAttachmentFailed(reason) if reason == "local refusal"));
+        assert!(matches!(&events[2], Event::ChatAttachmentFailed(reason) if reason == "explicit refusal"));
+    }
+}
+
 fn social_transport(link: Link, me: SteamId, connection_owner: SteamId, authenticated: bool) -> bool {
     link == Link::Online && authenticated && me != 0 && me == connection_owner
 }
@@ -17721,10 +17769,14 @@ impl Online {
                 let image = tokio::task::spawn_blocking(move || crate::chat_attachments::read_image(attachment, root.as_deref(), me))
                     .await
                     .map_err(|e| e.to_string())??;
-                crate::chat_attachments::upload(&web, recipient, image).await
+                Ok(crate::chat_attachments::upload(&web, recipient, image).await)
             }.await;
-            if let Err(e) = result {
-                sink(Event::ChatAttachmentFailed(e));
+            // Web acquisition and local image preparation precede commit.
+            // Preserve their definite refusal, and publish an uncertain
+            // commit only through the existing scoped unconfirmed cue.
+            let delivery = result.unwrap_or_else(crate::chat_attachments::AttachmentDelivery::NotSubmitted);
+            if let Some(event) = attachment_delivery_event(delivery) {
+                sink(event);
             }
         });
     }

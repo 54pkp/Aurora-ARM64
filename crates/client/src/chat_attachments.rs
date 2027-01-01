@@ -163,73 +163,163 @@ fn decimal(value: &serde_json::Value) -> Result<String, String> {
         .ok_or("Invalid upload metadata from Steam.".into())
 }
 
+/// Delivery outcome, not upload progress. Once a successful PUT has
+/// entered commit, absence of a conclusive receipt must not imply "not sent".
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentDelivery {
+    NotSubmitted(String),
+    Rejected(String),
+    Accepted,
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommitOutcome {
+    Accepted,
+    Rejected(String),
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommitIssue {
+    Rejected,
+    Unconfirmed,
+}
+
+/// Each stage is one-shot. A failed PUT still closes the allocated upload
+/// with success=0, but that cleanup cannot deliver a message or turn its
+/// failure into an uncertain success. Both recipient kinds share this path.
+async fn deliver_attachment_once<T, U, B, P, C, PF, CF>(
+    recipient: ChatRecipient,
+    begin: B,
+    put: P,
+    commit: C,
+) -> AttachmentDelivery
+where
+    B: std::future::Future<Output = Result<T, String>>,
+    P: FnOnce(T) -> PF,
+    PF: std::future::Future<Output = (U, Result<(), String>)>,
+    C: FnOnce(ChatRecipient, U, bool) -> CF,
+    CF: std::future::Future<Output = CommitOutcome>,
+{
+    let ticket = match begin.await {
+        Ok(ticket) => ticket,
+        Err(reason) => return AttachmentDelivery::NotSubmitted(reason),
+    };
+    let (commit_ticket, sent) = put(ticket).await;
+    let receipt = commit(recipient, commit_ticket, sent.is_ok()).await;
+    if let Err(reason) = sent {
+        return AttachmentDelivery::NotSubmitted(reason);
+    }
+    match receipt {
+        CommitOutcome::Accepted => AttachmentDelivery::Accepted,
+        CommitOutcome::Rejected(reason) => AttachmentDelivery::Rejected(reason),
+        CommitOutcome::Unconfirmed => AttachmentDelivery::Unconfirmed,
+    }
+}
+
 pub(crate) async fn upload(
     web: &Web,
     recipient: ChatRecipient,
-    mut image: ChatImage,
-) -> Result<(), String> {
-    let size = image.bytes.len();
-    let response = web
-        .http
-        .post(format!("{ORIGIN}/chat/beginfileupload/"))
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::REFERER, CHAT_REFERER)
-        .query(&[("l", "english")])
-        .multipart(
-            image
+    image: ChatImage,
+) -> AttachmentDelivery {
+    deliver_attachment_once(
+        recipient,
+        async move {
+            let size = image.bytes.len();
+            let response = web
+                .http
+                .post(format!("{ORIGIN}/chat/beginfileupload/"))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::REFERER, CHAT_REFERER)
+                .query(&[("l", "english")])
+                .multipart(
+                    image
+                        .form(web, "english")
+                        .text("file_size", size.to_string()),
+                )
+                .send()
+                .await
+                .map_err(|_| "Couldn't contact Steam Chat.")?;
+            let begin = begin_details(response).await?;
+            let ugcid = decimal(&begin.result.ugcid)?;
+            let timestamp = decimal(&begin.timestamp)?;
+            Ok((image, begin, ugcid, timestamp))
+        },
+        |(mut image, begin, ugcid, timestamp)| async move {
+            let sent = put_image(&begin.result, std::mem::take(&mut image.bytes)).await;
+            ((image, ugcid, timestamp, begin.hmac), sent)
+        },
+        |recipient, (image, ugcid, timestamp, hmac), success| async move {
+            let commit = image
                 .form(web, "english")
-                .text("file_size", size.to_string()),
-        )
-        .send()
-        .await
-        .map_err(|_| "Couldn't contact Steam Chat.")?;
-    let begin = begin_details(response).await?;
-
-    let ugcid = decimal(&begin.result.ugcid)?;
-    let timestamp = decimal(&begin.timestamp)?;
-    let sent = put_image(&begin.result, std::mem::take(&mut image.bytes)).await;
-    let commit = image
-        .form(web, "english")
-        .text("success", if sent.is_ok() { "1" } else { "0" })
-        .text("ugcid", ugcid)
-        .text("timestamp", timestamp)
-        .text("hmac", begin.hmac)
-        .text("spoiler", "0");
-    let commit = match recipient {
-        ChatRecipient::Friend(to) => commit.text("friend_steamid", to.to_string()),
-        ChatRecipient::Group { group_id, chat_id } => commit
-            .text("chat_group_id", group_id.to_string())
-            .text("chat_id", chat_id.to_string()),
-    };
-    let response = web
-        .http
-        .post(format!("{ORIGIN}/chat/commitfileupload/"))
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::REFERER, CHAT_REFERER)
-        .multipart(commit)
-        .send()
-        .await;
-    sent?;
-    let response = response
-        .map_err(|_| "Couldn't confirm the attachment with Steam Chat.")?
-        .error_for_status()
-        .map_err(|e| format!("Steam Chat couldn't deliver the attachment ({e})."))?;
-    if let Ok(body) = response.json::<serde_json::Value>().await {
-        verify_commit_response(&body)?;
-    }
-    Ok(())
+                .text("success", if success { "1" } else { "0" })
+                .text("ugcid", ugcid)
+                .text("timestamp", timestamp)
+                .text("hmac", hmac)
+                .text("spoiler", "0");
+            let commit = match recipient {
+                ChatRecipient::Friend(to) => commit.text("friend_steamid", to.to_string()),
+                ChatRecipient::Group { group_id, chat_id } => commit
+                    .text("chat_group_id", group_id.to_string())
+                    .text("chat_id", chat_id.to_string()),
+            };
+            let response = web
+                .http
+                .post(format!("{ORIGIN}/chat/commitfileupload/"))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::REFERER, CHAT_REFERER)
+                .multipart(commit)
+                .send()
+                .await;
+            if !success {
+                // Existing success=0 cleanup: ignore its response, retaining
+                // the original PUT failure as the definite delivery outcome.
+                return CommitOutcome::Unconfirmed;
+            }
+            let Ok(response) = response else {
+                // The request may have reached Steam before the error.
+                return CommitOutcome::Unconfirmed;
+            };
+            if let Some(outcome) = commit_status_outcome(response.status().as_u16()) {
+                return outcome;
+            }
+            commit_body_outcome(response.json::<serde_json::Value>().await.ok())
+        },
+    ).await
 }
 
-fn verify_commit_response(body: &serde_json::Value) -> Result<(), String> {
-    let ok = match body.get("success") {
-        Some(serde_json::Value::Bool(true)) => true,
-        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
-        _ => false,
-    };
-    if ok {
-        Ok(())
+/// Explicit client/refusal statuses are a rejection. Timeout/conflict,
+/// redirects, unexpected protocol status and server errors do not prove
+/// that the server failed to commit an already uploaded attachment.
+fn commit_status_outcome(status: u16) -> Option<CommitOutcome> {
+    if (200..300).contains(&status) {
+        None
+    } else if matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429) {
+        Some(CommitOutcome::Rejected(format!("Steam Chat couldn't deliver the attachment (HTTP {status}).")))
     } else {
-        Err("Steam Chat rejected the attachment.".into())
+        Some(CommitOutcome::Unconfirmed)
+    }
+}
+
+fn commit_body_outcome(body: Option<serde_json::Value>) -> CommitOutcome {
+    match body.as_ref().map(verify_commit_response) {
+        Some(Ok(())) => CommitOutcome::Accepted,
+        Some(Err(CommitIssue::Rejected)) =>
+            CommitOutcome::Rejected("Steam Chat rejected the attachment.".into()),
+        Some(Err(CommitIssue::Unconfirmed)) | None => CommitOutcome::Unconfirmed,
+    }
+}
+
+fn verify_commit_response(body: &serde_json::Value) -> Result<(), CommitIssue> {
+    match body.get("success") {
+        Some(serde_json::Value::Bool(true)) => Ok(()),
+        Some(serde_json::Value::Bool(false)) => Err(CommitIssue::Rejected),
+        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(1) => Ok(()),
+        Some(serde_json::Value::Number(n)) if n.as_u64() == Some(0) => Err(CommitIssue::Rejected),
+        // Unsupported success encodings or missing fields are not acceptance,
+        // but neither are they an explicit server refusal.
+        _ => Err(CommitIssue::Unconfirmed),
     }
 }
 
@@ -420,6 +510,101 @@ mod tests {
             make_target(true, "storage.example", "image"),
         ] {
             assert!(storage_url(&target).is_err());
+        }
+    }
+
+    #[test]
+    fn w53_attachment_commit_unknown_never_claims_not_sent_or_retries() {
+        use std::cell::RefCell;
+        use std::future::{Future, ready};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Clone, Copy)]
+        enum Response {
+            // Entered the commit transport, but no complete response arrived.
+            NoResponse,
+            Reply(u16, Option<&'static [u8]>),
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        enum Stage { Begin, Put, Commit(ChatRecipient, bool) }
+
+        fn immediate<F: Future>(future: F) -> F::Output {
+            let mut future = std::pin::pin!(future);
+            match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(result) => result,
+                Poll::Pending => panic!("pure synthetic transport must complete immediately"),
+            }
+        }
+
+        // Dummy status/body metadata only, no images, URLs, headers or
+        // network. Every scenario drives the production one-shot stage flow.
+        for recipient in [ChatRecipient::Friend(17), ChatRecipient::Group { group_id: 4, chat_id: 9 }] {
+            let run = |begin_error: Option<&str>, put_error: Option<&str>, response: Response| {
+                let calls = RefCell::new(Vec::new());
+                let outcome = immediate(deliver_attachment_once(
+                    recipient,
+                    async {
+                        calls.borrow_mut().push(Stage::Begin);
+                        begin_error.map_or(Ok(()), |reason| Err(reason.to_owned()))
+                    },
+                    |()| {
+                        calls.borrow_mut().push(Stage::Put);
+                        ready(((), put_error.map_or(Ok(()), |reason| Err(reason.to_owned()))))
+                    },
+                    |to, (), success| {
+                        calls.borrow_mut().push(Stage::Commit(to, success));
+                        // Deliberately allow even a positive cleanup receipt
+                        // here: the production stage outcome must still retain
+                        // the original failed PUT and never claim acceptance.
+                        ready(match response {
+                            Response::NoResponse => CommitOutcome::Unconfirmed,
+                            Response::Reply(status, body) => commit_status_outcome(status)
+                                .unwrap_or_else(|| commit_body_outcome(body.and_then(|b| serde_json::from_slice(b).ok()))),
+                        })
+                    },
+                ));
+                (outcome, calls.into_inner())
+            };
+
+            for pre_submit in ["expired begin", "begin transport timeout", "invalid begin metadata"] {
+                let (outcome, calls) = run(Some(pre_submit), None, Response::NoResponse);
+                assert_eq!(outcome, AttachmentDelivery::NotSubmitted(pre_submit.into()));
+                assert_eq!(calls, vec![Stage::Begin]);
+            }
+            for close in [Response::NoResponse, Response::Reply(200, Some(br#"{"success":true}"#))] {
+                let (outcome, calls) = run(None, Some("PUT failed"), close);
+                assert_eq!(outcome, AttachmentDelivery::NotSubmitted("PUT failed".into()));
+                assert_eq!(calls, vec![Stage::Begin, Stage::Put, Stage::Commit(recipient, false)]);
+            }
+
+            for (response, expected) in [
+                (Response::Reply(200, Some(br#"{"success":true}"#)), AttachmentDelivery::Accepted),
+                (Response::Reply(200, Some(br#"{"success":1}"#)), AttachmentDelivery::Accepted),
+                (Response::Reply(200, Some(br#"{"success":false}"#)), AttachmentDelivery::Rejected("Steam Chat rejected the attachment.".into())),
+                (Response::Reply(200, Some(br#"{"success":0}"#)), AttachmentDelivery::Rejected("Steam Chat rejected the attachment.".into())),
+                (Response::Reply(401, None), AttachmentDelivery::Rejected("Steam Chat couldn't deliver the attachment (HTTP 401).".into())),
+                (Response::Reply(403, None), AttachmentDelivery::Rejected("Steam Chat couldn't deliver the attachment (HTTP 403).".into())),
+                (Response::NoResponse, AttachmentDelivery::Unconfirmed), // send error, disconnect/body arrival not proved
+                (Response::Reply(200, None), AttachmentDelivery::Unconfirmed), // body read timeout/truncation
+                (Response::Reply(204, Some(b"")), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(b"")), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(b"not-json")), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(br#"{"success":"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(br#"{}"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(br#"{"success":null}"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(br#"{"success":2}"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(200, Some(br#"{"success":"1"}"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(408, None), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(409, None), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(500, None), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(500, Some(br#"{"success":true}"#)), AttachmentDelivery::Unconfirmed),
+                (Response::Reply(403, Some(br#"{"success":true}"#)), AttachmentDelivery::Rejected("Steam Chat couldn't deliver the attachment (HTTP 403).".into())),
+                (Response::Reply(503, None), AttachmentDelivery::Unconfirmed),
+            ] {
+                let (outcome, calls) = run(None, None, response);
+                assert_eq!(outcome, expected);
+                assert_eq!(calls, vec![Stage::Begin, Stage::Put, Stage::Commit(recipient, true)]);
+            }
         }
     }
 
