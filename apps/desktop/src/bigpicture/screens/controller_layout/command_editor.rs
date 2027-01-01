@@ -98,22 +98,7 @@ fn activator_choice(a:NativeActivator)->NativeActivator {
     }
 }
 
-fn activator_label(activator: NativeActivator) -> &'static str {
-    match activator {
-        NativeActivator::Press => t!("Regular press"),
-        NativeActivator::LongPress { .. } => t!("Long press"),
-        NativeActivator::DoublePress { .. } => t!("Double press"),
-        NativeActivator::HoldRepeat { .. } => t!("Hold to repeat"),
-    }
-}
-fn timing(a: NativeActivator) -> Option<u16> {
-    match a {
-        NativeActivator::Press => None,
-        NativeActivator::LongPress { hold_ms } => Some(hold_ms),
-        NativeActivator::DoublePress { window_ms } => Some(window_ms),
-        NativeActivator::HoldRepeat { period_ms } => Some(period_ms),
-    }
-}
+use super::super::controller_view::{native_activator_label as activator_label, native_activator_timing as timing};
 fn with_timing(a: NativeActivator, ms:u16) -> Option<NativeActivator> {
     let next = match a {
         NativeActivator::Press => return None,

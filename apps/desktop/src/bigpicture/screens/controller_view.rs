@@ -10,7 +10,7 @@ use crate::odin_resume::{Input, InputStamp};
 use client::{BindingChoice, LayoutDocument, pads::templates::GameControllerLayout};
 use egui::{Context, Id, Rect, Ui};
 use model::{AppId, SteamId};
-use client::pads::{ScopedGyroGate, gyro::{GyroActivation, activation_buttons}};
+use client::pads::{NativeActivator, ScopedGyroGate, gyro::{GyroActivation, activation_buttons}};
 use i18n::t;
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
@@ -88,6 +88,53 @@ impl SavedGyroView {
 }
 
 
+
+/// Display-only receipt from the already-authenticated saved record. Never enters
+/// the edit or runtime route; a device/copy may not borrow another group's commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedNativeCommands {
+    key: Id,
+    owner: SteamId,
+    game: AppId,
+    choice: BindingChoice,
+    digest: String,
+    preset: (usize, String),
+    programs: std::collections::BTreeMap<client::pads::NativeSource, client::pads::NativeCommandProgram>,
+}
+impl SavedNativeCommands {
+    pub(super) fn from_groups(exact: &serde_json::Value, groups: &[client::pads::NativeBindingGroup]) -> Option<Self> {
+        let mut matched = groups.iter().filter(|group| &group.scope == exact);
+        let group = matched.next()?;
+        let game = AppId::try_from(exact.get("game")?.as_u64()?).ok()?;
+        if matched.next().is_some() || group.commands.is_empty()
+            || !client::pads::NativeBindingGroup::validate(game, std::slice::from_ref(group)) { return None; }
+        Some(Self {
+            key: Id::new(("native-view-bank", exact.to_string())),
+            owner: exact.get("owner")?.as_u64()?, game,
+            choice: serde_json::from_value(exact.get("choice")?.clone()).ok()?,
+            digest: exact.get("layout_sha256")?.as_str()?.into(),
+            preset: (usize::try_from(exact.get("index")?.as_u64()?).ok()?, exact.get("set")?.as_str()?.into()),
+            programs: group.commands.clone(),
+        })
+    }
+}
+
+pub(super) fn native_activator_label(activator: NativeActivator) -> &'static str {
+    match activator {
+        NativeActivator::Press => t!("Regular press"),
+        NativeActivator::LongPress { .. } => t!("Long press"),
+        NativeActivator::DoublePress { .. } => t!("Double press"),
+        NativeActivator::HoldRepeat { .. } => t!("Hold to repeat"),
+    }
+}
+pub(super) fn native_activator_timing(a: NativeActivator) -> Option<u16> {
+    match a {
+        NativeActivator::Press => None,
+        NativeActivator::LongPress { hold_ms } => Some(hold_ms),
+        NativeActivator::DoublePress { window_ms } => Some(window_ms),
+        NativeActivator::HoldRepeat { period_ms } => Some(period_ms),
+    }
+}
 
 /// Typed current effective saved rear bank. A digest + unique preset is a
 /// scoped saved overlay; neither is present only for a proven Missing Auto
@@ -1369,7 +1416,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let gyro=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let rear = bp.settings.layout_view.active.as_ref().filter(|view|
+    let (rear, commands) = bp.settings.layout_view.active.as_ref().filter(|view|
         rear_read_current(view, origin.as_ref(), &saved)
             && owner_is_foreground(bp) && handoff::focused(ui.ctx())
             && ui.is_enabled() && read_revision_current(&view.origin, &view.choice))
@@ -1379,10 +1426,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
                 Some(ReadState::Missing) if view.choice == BindingChoice::Auto => None,
                 _ => return None,
             };
-            super::controller_layout::rear_saved_view_scope(bp, f, game, source, view.gyro_cfg.as_ref().ok()?.as_ref()?)
-        });
+            super::controller_layout::saved_view_banks(bp, f, game, source, view.gyro_cfg.as_ref().ok()?.as_ref()?)
+        }).unwrap_or_default();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let rear = None;
+    let (rear, commands) = (None, None);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let rear_status = bp.settings.layout_view.active.as_ref().filter(|view|
         rear_read_current(view, origin.as_ref(), &saved) && owner_is_foreground(bp)
@@ -1418,6 +1465,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
         // painted alongside an unavailable receipt.
         view.snapshot.set_rear_readback(if rear_status==RearViewReadback::SavedUnverified {rear}else{None});
         view.snapshot.set_rear_status(view.read,rear_status);
+        view.snapshot.set_saved_commands(commands);
     }
     let height=draw_active(bp,ui,origin.as_ref(),&saved,f.view.left()+f.pad,top,f.view.width()-2.0*f.pad,f.s);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

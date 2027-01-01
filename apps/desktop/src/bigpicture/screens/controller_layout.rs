@@ -3672,8 +3672,9 @@ fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_sco
 /// Exact current saved per-game rear projection for the already-authenticated
 /// read-only view. The absent-source case is admitted by the host only after
 /// an actual Missing result for Auto. No config initialization or extra reader.
-pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
-    source: Option<&ResolvedGyroViewDocument>, config: &SavedGyroViewConfig) -> Option<EffectiveRearView> {
+pub(super) fn saved_view_banks(bp: &BigPicture, f: &Frame, id: AppId,
+    source: Option<&ResolvedGyroViewDocument>, config: &SavedGyroViewConfig)
+    -> Option<(Option<EffectiveRearView>, Option<super::controller_view::SavedNativeCommands>)> {
     if !client::STANDALONE_ARM || !f.app.state.online() { return None; }
     let visit = visit(bp, f, id)?;
     let saved = client::app_binding(id);
@@ -3701,11 +3702,16 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
             current["index"] = serde_json::json!(index);
             (current == *old).then_some(current)
         })?;
-        client::pads::RearProgramGroup::desired(id, &cfg.rear_program_groups, &exact)?;
         Some(exact)
     } else { None };
-    let result = saved_rear_view_projection(id, &saved, cfg, identity.as_ref(),
-        source.map(|source| source.digest.as_str()), endpoint.as_ref().map(|endpoint| format!("{endpoint:?}")))?;
+    // The two saved banks are independent. Both use the very same qualified
+    // endpoint, selected copy, layout digest and unique selected action set.
+    let rear = identity.as_ref().is_none_or(|exact|
+        client::pads::RearProgramGroup::desired(id, &cfg.rear_program_groups, exact).is_some())
+        .then(|| saved_rear_view_projection(id, &saved, cfg, identity.as_ref(),
+            source.map(|s| s.digest.as_str()), endpoint.as_ref().map(|e| format!("{e:?}")))).flatten();
+    let commands = identity.as_ref().filter(|_| !overview_busy(f, id))
+        .and_then(|exact| super::controller_view::SavedNativeCommands::from_groups(exact, &cfg.native_bindings));
     if !config.still_current(id) || visit != self::visit(bp, f, id)?
         || stamp != (catalog_login(f), client::preferences_revision(), client::ActionSetSummary::selection_revision(id))
         || !f.app.state.online() || client::app_binding(id) != saved
@@ -3717,7 +3723,7 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
         if client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
             &saved, &source.digest, &install.path, endpoint.as_ref()?).as_ref() != Some(base) { return None; }
     }
-    Some(result)
+    Some((rear, commands))
 }
 
 fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_json::Value>)->Option<GyroBehaviorMode>{
