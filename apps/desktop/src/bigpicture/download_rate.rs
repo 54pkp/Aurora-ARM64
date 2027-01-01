@@ -299,6 +299,64 @@ mod rate_boundary_tests {
     }
 
     #[test]
+    fn w53_network_stall_drops_eta_and_reopens_with_current_total() {
+        let mut worker = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            downloaded: 120,
+            download_total: 180,
+            disk_done: 88,
+            disk_total: 512,
+            speed: 30,
+            disk_speed: 7,
+            ..Default::default()
+        };
+        let live = qualify(transfer_readback(&worker, true, None), Some((30, 7)), (30, 7, Some(2)));
+
+        // No new producer sample: the same admitted amounts stay visible,
+        // but the expired wire window no longer owns the countdown.
+        qualify(live, None, (0, 0, None));
+
+        // A wire stall can coexist with measured writes on the disk axis.
+        // New disk evidence can't certify the previous wire throughput.
+        worker.speed = 0;
+        worker.disk_done += 7;
+        worker.download_total = 420;
+        let stalled = transfer_readback(&worker, true, None);
+        assert_eq!(stalled.phase, TransferActivity::DiskWrite);
+        assert_eq!(stalled.network.remaining(), Some(300));
+        assert_eq!(stalled.disk.remaining(), Some(417));
+        qualify(stalled, Some((0, 7)), (0, 7, None));
+
+        // After fresh traffic returns, the current wire denominator and
+        // rate must agree with the ETA; a late countdown can't replace it.
+        worker.speed = 30;
+        worker.downloaded += 30;
+        let resumed = transfer_readback(&worker, true, None);
+        qualify(resumed, Some((30, 7)), (30, 7, Some(9)));
+        let late_eta = TransferReadback { eta_seconds: live.eta_seconds, ..resumed };
+        qualify(late_eta, Some((30, 7)), (30, 7, None));
+    }
+
+    #[test]
+    fn w53_observed_byte_rates_keep_decimal_units_and_locale_at_u64_bounds() {
+        use i18n::Lang::*;
+        let cases = [
+            (0, "0 B/s", "0 B/s"),
+            (999, "999 B/s", "999 B/s"),
+            (1250, "1.3 KB/s", "1,3 KB/s"),
+            (1_250_000, "1.3 MB/s", "1,3 MB/s"),
+            (1_250_000_000, "1.3 GB/s", "1,3 GB/s"),
+            (u64::MAX, "18446744.1 TB/s", "18446744,1 TB/s"),
+        ];
+        for (bytes, dot, comma) in cases {
+            for lang in [English, SimplifiedChinese, French, Spanish, Russian] {
+                let expected = if matches!(lang, French | Spanish | Russian) { comma } else { dot };
+                assert_eq!(observed_rate_label_in(bytes, false, lang), expected, "{lang:?}: {bytes}");
+            }
+        }
+    }
+
+    #[test]
     fn w53_wire_and_throttle_share_bit_units_and_radix_without_changing_byte_units() {
         use i18n::Lang::*;
         let cases = [

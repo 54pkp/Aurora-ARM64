@@ -2782,15 +2782,24 @@ pub(crate) fn live_rates(d: &model::DownloadStatus, online: bool) -> (u64, u64) 
 }
 
 // The worker publishes a 10-tick (~500 ms cadence) moving window. Pausing
-// zeros the projection, not that window. A counter rewind, new phase or
-// missed local interval cannot promote the retained producer rates again.
+// zeros the projection, not that window. A counter rewind, changed total,
+// new phase or missed local interval cannot promote retained rates again.
 // disk_done is progress (including reuse), NOT the producer's written-byte
 // counter: it fences a reset but is never divided by time to invent disk I/O.
 #[derive(Default)]
 struct ProducerRateWindow {
-    latest: Option<(std::time::Instant, model::DownloadPhase, u64, u64)>,
+    latest: Option<ProducerRateSample>,
     priming: Option<(std::time::Instant, u8)>,
     invalidated: bool,
+}
+
+struct ProducerRateSample {
+    at: std::time::Instant,
+    phase: model::DownloadPhase,
+    downloaded: u64,
+    download_total: u64,
+    disk_done: u64,
+    disk_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2805,13 +2814,21 @@ impl ProducerRateWindow {
     fn observe(&mut self, now: std::time::Instant, d: &model::DownloadStatus) -> RateAdmission {
         let mut new_interval = false;
         let mut receipt_gap = false;
-        if let Some((at, phase, net, disk)) = self.latest {
-            let Some(elapsed) = now.checked_duration_since(at) else { return RateAdmission::Reject };
+        if let Some(last) = &self.latest {
+            let Some(elapsed) = now.checked_duration_since(last.at) else { return RateAdmission::Reject };
             if elapsed.is_zero() { return RateAdmission::Reject; }
-            new_interval = d.phase != phase || d.downloaded < net || d.disk_done < disk;
+            // A replan can change a denominator without advancing or
+            // rewinding either counter. Numerically matching rates are
+            // still from the old window and cannot drive the new ETA.
+            new_interval = d.phase != last.phase || d.downloaded < last.downloaded
+                || d.disk_done < last.disk_done || d.download_total != last.download_total
+                || d.disk_total != last.disk_total;
             receipt_gap = elapsed > NATIVE_RATE_FRESHNESS;
         }
-        self.latest = Some((now, d.phase, d.downloaded, d.disk_done));
+        self.latest = Some(ProducerRateSample {
+            at: now, phase: d.phase, downloaded: d.downloaded, download_total: d.download_total,
+            disk_done: d.disk_done, disk_total: d.disk_total,
+        });
         let invalidated = std::mem::take(&mut self.invalidated);
         if new_interval || receipt_gap || invalidated {
             self.priming = Some((now, 1));
@@ -2837,6 +2854,69 @@ impl ProducerRateWindow {
             self.priming = None;
         }
         RateAdmission::Ready
+    }
+}
+
+#[test]
+fn w53_rate_window_resets_on_replanned_totals() {
+    use client::download::transfer_readback;
+    use download_rate::qualify_transfer_rates;
+    use std::time::{Duration, Instant};
+
+    for (wire_total, disk_total, recovered_eta) in [
+        (900, 500, Some(6)),  // wire reservation expands
+        (90, 500, None),      // corrected total closes the wire axis
+        (0, 500, None),       // denominator becomes unknown
+        (100, 800, Some(1)), // disk-only replan
+    ] {
+        let start = Instant::now();
+        let at = |tick: u64| start + Duration::from_millis(tick * 500);
+        let mut graph = NativeThroughputHistory::default();
+        let mut worker = model::DownloadStatus {
+            phase: model::DownloadPhase::Downloading,
+            downloaded: 89,
+            download_total: 100,
+            disk_done: 19,
+            disk_total: 500,
+            speed: 80,
+            disk_speed: 4,
+            ..Default::default()
+        };
+        let mut observe = |now, worker: &model::DownloadStatus| {
+            let raw = transfer_readback(worker, true, None);
+            let rates = (raw.network_bps, raw.disk_bps);
+            graph.record_status(now, worker, rates, false);
+            let admitted = graph.view(now, false).rates;
+            (admitted, qualify_transfer_rates(raw, admitted))
+        };
+
+        for tick in 0..=1 {
+            let (admitted, shown) = observe(at(tick), &worker);
+            assert_eq!(admitted, Some((80, 4)), "unchanged totals keep live rates");
+            assert_eq!(shown.eta_seconds, Some(1));
+            if tick == 0 {
+                worker.downloaded += 1;
+                worker.disk_done += 1;
+            }
+        }
+        worker.download_total = wire_total;
+        worker.disk_total = disk_total;
+        for tick in 2..=10 {
+            let (admitted, shown) = observe(at(tick), &worker);
+            assert_eq!(admitted, None, "old window at tick {tick}, totals {wire_total}/{disk_total}");
+            assert_eq!((shown.network_bps, shown.disk_bps, shown.eta_seconds), (0, 0, None));
+            assert_eq!(shown.network.total, (wire_total != 0).then_some(wire_total));
+            assert_eq!(shown.disk.total, Some(disk_total));
+            if wire_total == 900 {
+                worker.downloaded += 40;
+            }
+            worker.disk_done += 2;
+        }
+
+        let (admitted, shown) = observe(at(11), &worker);
+        let network_bps = if wire_total == 90 { 0 } else { 80 };
+        assert_eq!(admitted, Some((network_bps, 4)));
+        assert_eq!(shown.eta_seconds, recovered_eta);
     }
 }
 
