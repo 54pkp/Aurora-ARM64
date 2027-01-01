@@ -5648,7 +5648,7 @@ impl Extension for Library {
                 self.collections_saving = false;
                 self.collections_retry = None;
                 self.bump_collections_rev();
-                self.send_login_setup(ctx, steam_id);
+                self.send_login_setup(ctx, steam_id, i18n::language);
             }
             client::Event::LoggedOut { .. } => {
                 self.collections_loaded = false;
@@ -6260,13 +6260,13 @@ impl Library {
     // Exactly the original LoggedIn tail. Both callers use the actual send
     // sites; neither a synthetic login event nor a hand-built setup queue
     // is necessary for the detached Updates fixture.
-    fn send_login_setup(&mut self, ctx: &Ctx, steam_id: &SteamId) {
+    fn send_login_setup(&mut self, ctx: &Ctx, steam_id: &SteamId, language: impl FnOnce() -> i18n::Lang) {
         self.send_cloud_settings(ctx);
         if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
             ctx.send(Command::LoadSteamCollections);
         }
         // Account-wide play history, for "Recent games".
-        ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: i18n::language().steam_name().into() });
+        ctx.send(Command::LoadPlayerGames { steam_id: *steam_id, language: language().steam_name().into() });
     }
 
     /// Only this constructor mints a once-only seed. Ordinary or previously
@@ -6294,6 +6294,15 @@ impl Library {
     pub(crate) fn bind_offline_updates(
         &mut self, state: &client::State, local: &local::LocalState, login: u64,
     ) -> Option<(client::Client, tokio::sync::mpsc::UnboundedReceiver<Command>)> {
+        self.bind_offline_updates_in_language(state, local, login, i18n::Lang::English)
+    }
+
+    // Snapshot supplied by this fixture, never the process-wide UI language.
+    // The ordinary login still resolves its current language at the actual send.
+    #[cfg(test)]
+    fn bind_offline_updates_in_language(
+        &mut self, state: &client::State, local: &local::LocalState, login: u64, language: i18n::Lang,
+    ) -> Option<(client::Client, tokio::sync::mpsc::UnboundedReceiver<Command>)> {
         if self.offline_updates_load != OfflineUpdatesLoad::Fresh {
             if matches!(self.offline_updates_load, OfflineUpdatesLoad::Bound(_) | OfflineUpdatesLoad::Loading(_) | OfflineUpdatesLoad::Loaded(_)) {
                 self.retire_offline_updates_load(OfflineUpdatesLoadRejection::Replay);
@@ -6316,7 +6325,7 @@ impl Library {
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
         let ctx = Ctx::new(state, local, &theme, 1.0, &client, &mut registry, &mut actions);
-        self.send_login_setup(&ctx, &state.steam_id);
+        self.send_login_setup(&ctx, &state.steam_id, || language);
         Some((client, rx))
     }
 
@@ -14293,7 +14302,7 @@ mod m39o_offline_updates_seed_tests {
     }
 
     fn assert_setup(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
-        local: &local::LocalState, owner: SteamId, cloud: bool, collections: bool) {
+        local: &local::LocalState, owner: SteamId, cloud: bool, collections: bool, expected_language: &str) {
         assert!(matches!(rx.try_recv(), Ok(Command::CloudPreferences {
             account, steam_root, enabled, disabled,
         }) if account == owner && steam_root.as_deref() == Some(local.steam_root.as_path())
@@ -14302,7 +14311,7 @@ mod m39o_offline_updates_seed_tests {
             assert!(matches!(rx.try_recv(), Ok(Command::LoadSteamCollections)));
         }
         assert!(matches!(rx.try_recv(), Ok(Command::LoadPlayerGames { steam_id, language })
-            if steam_id == owner && language == i18n::language().steam_name()));
+            if steam_id == owner && language == expected_language));
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
@@ -14312,7 +14321,7 @@ mod m39o_offline_updates_seed_tests {
         let local = blank_local();
         let mut lib = blank_library(true);
         let (_live_sender, mut rx) = lib.bind_offline_updates(&state, &local, 1).unwrap();
-        assert_setup(&mut rx, &local, 42, true, true);
+        assert_setup(&mut rx, &local, 42, true, true, "english");
         assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         assert_eq!(lib.game_auto_update_review(&state, 42, APP), Some(0));
@@ -14426,10 +14435,10 @@ mod m39o_offline_updates_seed_tests {
             state.link = if online { client::Link::Online } else { client::Link::Offline };
             state.account = account.into();
             let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut reg, &mut actions);
-            lib.send_login_setup(&ctx, &owner);
+            lib.send_login_setup(&ctx, &owner, || i18n::Lang::English);
             let real_online_owner = owner != 0 && online && account != "demo";
             assert_setup(&mut rx, &local, owner, false,
-                if real_online_owner { true } else { !client::STANDALONE_ARM });
+                if real_online_owner { true } else { !client::STANDALONE_ARM }, "english");
         }
         assert!(actions.is_empty());
     }
@@ -14443,7 +14452,7 @@ mod m39o_offline_updates_seed_tests {
     {
         lib.offline_updates_native_probe = Some(0);
         let (client, mut rx) = lib.bind_offline_updates(state, local, 1).unwrap();
-        assert_setup(&mut rx, local, 42, true, true);
+        assert_setup(&mut rx, local, 42, true, true, "english");
         (client, rx)
     }
 
@@ -14491,6 +14500,32 @@ mod m39o_offline_updates_seed_tests {
         let local = blank_local();
         let mut lib = blank_library(true);
         let (_client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+        assert_registry_load_save_and_replay(lib, &mut rx);
+    }
+
+    #[test]
+    fn m40b_detached_login_keeps_sent_language_through_registry_replay() {
+        use i18n::Lang::{English, SimplifiedChinese};
+        for (initial, expected, later) in [(English, "english", SimplifiedChinese),
+                                           (SimplifiedChinese, "schinese", English)] {
+            let state = identity();
+            let local = blank_local();
+            let mut lib = blank_library(true);
+            lib.offline_updates_native_probe = Some(0);
+            // Private observation point: model another user's language changing
+            // after enqueue without writing the process locale or using sleeps.
+            let observation = std::cell::Cell::new(initial);
+            let (_client, mut rx) = lib.bind_offline_updates_in_language(
+                &state, &local, 1, observation.get(),
+            ).unwrap();
+            observation.set(later);
+            assert_ne!(observation.get().steam_name(), expected);
+            assert_setup(&mut rx, &local, 42, true, true, expected);
+            assert_registry_load_save_and_replay(lib, &mut rx);
+        }
+    }
+
+    fn assert_registry_load_save_and_replay(lib: Library, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
         let mut registry = extensions::Registry::default();
         registry.register(lib);
         registry.load("library", &original_updates_load());
