@@ -40,8 +40,26 @@ fn known_copy<'a, V>(
 
 // The normal multifunction button can also stop, update, pause or resume.
 // A protocol request may only produce Play, never invoke those other actions.
-fn play_args(lib: &Library, id: AppId, action: MainAction) -> Option<client::LaunchArgs> {
-    (action == MainAction::Play && !lib.launch_dialog_pending()).then(|| lib.launch_args_for(id))
+fn play_args(lib: &Library, state: &State, id: AppId, action: MainAction) -> Option<client::LaunchArgs> {
+    // A local installation is not proof that the current preferred family
+    // copy is available. Use the normal Play path's live negative gate.
+    (action == MainAction::Play && !lib.launch_dialog_pending()
+        && crate::builtin::library::family_launch_block(state, id).is_none())
+        .then(|| lib.launch_args_for(id))
+}
+
+// The IPC drain routes every pending link before it applies navigation. Once
+// a Run has claimed this input frame, another Run must not replace its copy
+// choice or launch a different game ahead of that deferred navigation.
+fn take_run_frame(ctx: &egui::Context, id: AppId) -> bool {
+    if id == 0 { return false; }
+    let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+    let key = egui::Id::unique("odin-protocol-run-frame");
+    ctx.data_mut(|data| {
+        if data.get_temp::<u64>(key) == Some(frame) { return false; }
+        data.insert_temp(key, frame);
+        true
+    })
 }
 
 // An external link cannot acquire the foreground while another flow owns it.
@@ -74,19 +92,20 @@ impl RunForeground {
 
 impl SteamApp {
     pub(super) fn route_odin_run(&mut self, ctx: &egui::Context, id: AppId, actions: &mut Vec<Action>) {
-        if id == 0 || self.exiting || self.confirm_exit { return; }
+        if self.exiting || self.confirm_exit || !take_run_frame(ctx, id) { return; }
         let picker = crate::bigpicture::needs_copy_picker(ctx, self, id);
         let foreground = RunForeground {
             game_running: self.bigpicture.is_game_running(),
             lock_screen: self.bigpicture.is_lock_screen_active(),
             pin_modal: self.bigpicture.pin_modal_open(),
-            launch_dialog: self.bigpicture.launch_dialog,
+            // Check the live owners too: the Big Picture flag is not updated
+            // while the desktop is active, or between inputs in one drain.
+            launch_dialog: self.bigpicture.launch_dialog || self.launch_popup.is_some()
+                || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty(),
             critical_battery: self.critical_battery_banner_secs.is_some(),
         };
         let idle = foreground.allows_launch(
-            !self.demo && self.launch_popup.is_none() && !self.overlay.is_visible()
-                && self.overlay.game.is_none()
-                && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty(),
+            !self.demo && !self.overlay.is_visible() && self.overlay.game.is_none(),
         );
         if idle && let Some((game, volume)) = known_copy(&self.state, &self.local, id, picker, |game| {
                 let volume = local::odin_storage::scanned_library(&game.library).ok()?;
@@ -100,7 +119,7 @@ impl SteamApp {
             };
             let args = self.registry.with_ext::<Library, _>("library", env, |lib, cx| {
                 let action = lib.action_for_copy(cx, id, Some(game));
-                play_args(lib, id, action)
+                play_args(lib, cx.state, id, action)
             }).flatten();
             if let Some(args) = args {
                 if self.state.online() {
@@ -195,6 +214,25 @@ mod tests {
     }
 
     #[test]
+    fn m45g_copy_choice_cannot_be_replaced_by_another_run_in_the_same_input_frame() {
+        let ctx = egui::Context::default();
+        let mut samples = Vec::new();
+        // Cancellation or a change in readiness does not replay the second
+        // input. A *new* request for either target on a later frame may act.
+        for (first, other) in [(42, 73), (73, 42), (42, 42)] {
+            let mut out = ctx.run_ui(Default::default(), |_ui| {
+                samples.push((
+                    take_run_frame(&ctx, 0),
+                    take_run_frame(&ctx, first),
+                    take_run_frame(&ctx.clone(), other),
+                ));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        assert_eq!(samples, [(false, true, false); 3]);
+    }
+
+    #[test]
     fn protocol_clear_foreground_preserves_each_existing_route_gate() {
         let foreground = RunForeground::default();
         assert!(foreground.allows_launch(true));
@@ -215,12 +253,46 @@ mod tests {
                 assert_eq!((game.app_id, volume), (id, 7));
             }
             lib.set_game_launch_options(id, format!("--fixture-{id}"));
-            let args = play_args(&lib, id, MainAction::Play).unwrap();
+            let args = play_args(&lib, &state, id, MainAction::Play).unwrap();
             assert_eq!(args.user, format!("--fixture-{id}"));
             assert!(args.connect.is_empty());
             assert_eq!(args, lib.launch_args_for(id));
             assert!(known_copy(&state, &local, id, false, |_| None::<u8>).is_none());
         }
+    }
+
+    #[test]
+    fn m45g_protocol_rechecks_preferred_family_copy_before_play() {
+        use client::Event;
+        use model::{Family, FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp};
+        let lib = Library::default();
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        state.apply(&Event::Family { steam_id: 7, result: Ok(FamilyStatus {
+            role: FamilyRole::Adult,
+            family: Some(Family { id: 1, shared_available: true,
+                members: [7, 8, 9, 10].into_iter().map(|steam_id| FamilyMember {
+                    steam_id, role: FamilyRole::Adult, ..Default::default()
+                }).collect(),
+                shared: vec![SharedApp { app_id: 42, owners: vec![8, 9], ..Default::default() }],
+                preferred: vec![(42, 8)], ..Default::default()
+            }), ..Default::default()
+        }) });
+        let report = |state: &mut State, busy: bool| {
+            state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1,
+                apps: vec![FamilyRunningApp { app_id: 42, playing_members: if busy {
+                    vec![FamilyPlayingMember { member: 10, owner: 8 }]
+                } else { vec![] } }],
+            });
+        };
+        report(&mut state, false);
+        assert!(play_args(&lib, &state, 42, MainAction::Play).is_some());
+        report(&mut state, true);
+        assert!(play_args(&lib, &state, 42, MainAction::Play).is_none(), "do not substitute the other free lender");
+        assert!(play_args(&lib, &state, 73, MainAction::Play).is_some(), "a different game has no such block");
+        report(&mut state, false);
+        assert!(play_args(&lib, &state, 42, MainAction::Play).is_some(), "fresh release permits the original request again");
     }
 
     #[test]
@@ -267,7 +339,7 @@ mod tests {
         for action in [MainAction::Running, MainAction::Update, MainAction::Queued, MainAction::Preparing,
             MainAction::Syncing, MainAction::Install, MainAction::Busy { fraction: 0.0, verifying: false, paused: true }]
         {
-            assert!(play_args(&lib, 42, action).is_none());
+            assert!(play_args(&lib, &state, 42, action).is_none());
         }
     }
 }
