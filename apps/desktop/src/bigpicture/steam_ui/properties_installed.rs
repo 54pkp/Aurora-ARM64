@@ -192,8 +192,9 @@
             if op_busy { return InstalledWorkState::Busy; }
             InstalledWorkState::Idle
         }
+        #[cfg(test)]
         fn absence_confirmed(received: bool, incomplete: bool, another_copy: bool) -> bool {
-            received && !incomplete && !another_copy
+            properties_no_copy_evidence(received, incomplete, another_copy) == PropertiesCopyEvidence::Absent
         }
         /// Discovery publishes cached identities separately from the consumed
         /// inventory. If a previously displayed mount changes first, do not
@@ -269,20 +270,6 @@
             assert!(pairs.observe((8, 5, 11), a, &Some(3), true)); // new owner
         }
 
-        #[derive(Clone, Copy)]
-        struct InstalledScanRequest { scope: Id, revision: u64, requested_at: f64 }
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        enum InstalledScanState { Idle, Requested, Unconfirmed }
-        fn installed_scan_state(request: Option<InstalledScanRequest>, scope: Id,
-            revision: u64, now: f64) -> InstalledScanState {
-            let Some(request) = request.filter(|r| r.scope == scope && r.revision == revision)
-                else { return InstalledScanState::Idle; };
-            // A request is not completion. A newer inventory is evaluated from
-            // scratch; a timeout only says no newer inventory arrived.
-            if now.is_finite() && now >= request.requested_at && now < request.requested_at + 15.0 {
-                InstalledScanState::Requested
-            } else { InstalledScanState::Unconfirmed }
-        }
         fn installed_inventory_size(bytes: u64, work: InstalledWorkState, scan: InstalledScanState) -> Option<u64> {
             // The installation may still have a verified location, but its
             // last manifest byte count is not a completed measurement while
@@ -1662,13 +1649,7 @@
             let current_copies = &f.app.local.installations;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let current_copies = &f.app.local.games;
-            let mut matches = current_copies.iter().filter(|found| {
-                found.app_id == id && found.library == g.library && found.install_dir == g.install_dir
-            });
-            let exact = matches.next().is_some_and(|found| {
-                found.size_on_disk == g.size_on_disk && found.last_updated == g.last_updated
-                    && found.state == g.state
-            }) && matches.next().is_none();
+            let exact = properties_exact_inventory_row(id, g, current_copies);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let receipt_state = installed_receipt_disk_state(
                 &volume_receipt.as_ref().map(|_| ()).map_err(|err| match err {
@@ -2830,17 +2811,9 @@
                     restore_installed_root(bp,&mut pending_focus,GamePropertiesTab::InstalledFiles.id());
                     ui.ctx().request_repaint();
                 }
-                let received = scan_revision != 0 || qa_legacy || f.app.demo;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let (incomplete, another_copy) = (!f.app.local.incomplete_scans.is_empty(),
-                    f.app.local.installations.iter().any(|g|g.app_id==id));
-                #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
-                let (incomplete, another_copy) = (false, f.app.local.games.iter().any(|g|g.app_id==id));
-                let absent = absence_confirmed(received,incomplete,another_copy) && !scan_pending;
-                let status = if scan_pending { t!("Scan requested") }
-                    else if absent { t!("Not installed") }
-                    else if incomplete { t!("Scan incomplete") }
-                    else { t!("Unknown") };
+                let evidence = properties_published_copy(&f.app.local, scan_revision, id, None, scan_state);
+                let absent = evidence == PropertiesCopyEvidence::Absent;
+                let status = evidence.fallback();
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),

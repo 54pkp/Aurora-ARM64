@@ -5824,6 +5824,89 @@ fn paint_installed_manage_option(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect
 // Keep these helpers at module scope. The installed-files body is a block
 // expression included inside the Properties painter. Its nested tests cannot
 // be discovered by the Rust test harness.
+#[derive(Clone, Copy)]
+struct InstalledScanRequest { scope: Id, revision: u64, requested_at: f64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InstalledScanState { Idle, Requested, Unconfirmed }
+fn installed_scan_state(request: Option<InstalledScanRequest>, scope: Id,
+    revision: u64, now: f64) -> InstalledScanState {
+    let Some(request) = request.filter(|r| r.scope == scope && r.revision == revision)
+        else { return InstalledScanState::Idle; };
+    // A request is not completion. A newer inventory is evaluated from
+    // scratch; a timeout only says no newer inventory arrived.
+    if now.is_finite() && now >= request.requested_at && now < request.requested_at + 15.0 {
+        InstalledScanState::Requested
+    } else { InstalledScanState::Unconfirmed }
+}
+fn properties_inventory_request(ctx: &egui::Context, owner: model::SteamId, epoch: u64,
+    id: AppId, visit: (u64, u64), revision: u64, now: f64) -> InstalledScanState {
+    let key = Id::unique(("bp-installed-files-panel", ctx.viewport_id())).with("inventory-request");
+    let scope = Id::new((owner, epoch, id, visit.0, visit.1));
+    installed_scan_state(ctx.data(|d| d.get_temp::<InstalledScanRequest>(key)), scope, revision, now)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PropertiesCopyEvidence { Unobserved, Incomplete, Requested, Unconfirmed, Absent, Unverified, Verified }
+
+impl PropertiesCopyEvidence {
+    fn fallback(self) -> &'static str {
+        match self {
+            Self::Unobserved => t!("Unknown"),
+            Self::Requested => t!("Scan requested"),
+            Self::Unconfirmed => t!("Not confirmed"),
+            Self::Incomplete => t!("Scan incomplete"),
+            Self::Absent => t!("Not installed"),
+            Self::Unverified | Self::Verified => t!("Unavailable"),
+        }
+    }
+}
+
+fn properties_exact_inventory_row(app: AppId, selected: &model::InstalledGame,
+    copies: &[model::InstalledGame]) -> bool {
+    let mut matching = copies.iter().filter(|g| g.app_id == app && g.library == selected.library
+        && g.install_dir == selected.install_dir);
+    selected.app_id == app && matching.next().is_some_and(|g| g.state == selected.state
+        && g.size_on_disk == selected.size_on_disk && g.last_updated == selected.last_updated)
+        && matching.next().is_none()
+}
+
+fn properties_no_copy_evidence(received: bool, incomplete: bool, another_copy: bool) -> PropertiesCopyEvidence {
+    use PropertiesCopyEvidence::*;
+    if !received { Unobserved } else if incomplete { Incomplete } else if another_copy { Unverified } else { Absent }
+}
+
+fn properties_copy_evidence(app: AppId, selected: Option<&model::InstalledGame>,
+    copies: &[model::InstalledGame], received: bool, incomplete: bool, paired: bool) -> PropertiesCopyEvidence {
+    use PropertiesCopyEvidence::*;
+    let Some(g) = selected else {
+        return properties_no_copy_evidence(received, incomplete, copies.iter().any(|g| g.app_id == app));
+    };
+    if !received { Unobserved } else if incomplete { Incomplete }
+    else if paired && properties_exact_inventory_row(app, g, copies) { Verified } else { Unverified }
+}
+
+fn properties_published_copy(local: &local::LocalState, revision: u64, app: AppId,
+    selected: Option<&model::InstalledGame>, scan: InstalledScanState) -> PropertiesCopyEvidence {
+    match scan {
+        InstalledScanState::Requested => return PropertiesCopyEvidence::Requested,
+        InstalledScanState::Unconfirmed => return PropertiesCopyEvidence::Unconfirmed,
+        InstalledScanState::Idle => {}
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (copies, incomplete) = (&local.installations[..], selected.map_or_else(
+        || !local.incomplete_scans.is_empty(), |g| local.incomplete_scans.contains(&g.library)));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (copies, incomplete) = (&local.games[..], false);
+    let paired = revision != 0 && !incomplete && selected.is_some_and(|g| {
+        if !local.libraries.contains(&g.library) { return false; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { local.scanned_library(&g.library).is_ok() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { true }
+    });
+    properties_copy_evidence(app, selected, copies, revision != 0, incomplete, paired)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct InstalledCopy {
     account: model::SteamId,
@@ -13169,6 +13252,14 @@ fn draw_properties_inner(
             && let Some((parent_extent, offset)) = property_parent_scroll(ui.ctx(), scope)
         {
             restore_properties_scroll(bp, offset);
+            let (restored, pending) = sheet.refresh_completed_runtimes(f.now,
+                |runtime| f.app.state.downloads.get(&runtime).map(|job| job.phase),
+                client::runtime_config::missing_properties_compat_runtime_entries);
+            if pending { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
+            let contact = ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.any_touches()
+                || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
+                || i.key_down(egui::Key::Enter) || i.key_released(egui::Key::Enter));
+            let runtime_input_blocked = sheet.runtime_input_blocked(restored, frame, contact);
             let work: Vec<_> = sheet.options.iter().map(|(key, _)|
                 sheet.work(key.as_deref(), &f.app.state)).collect();
             let row_labels: Vec<_> = sheet.options.iter().zip(&work).map(|((_, label), work)| {
@@ -13269,7 +13360,7 @@ fn draw_properties_inner(
                 _ => false,
             };
             if matches!(outcome, SpDropdownOutcome::Open) || blocked_choice
-                || (!sheet.armed && matches!(outcome, SpDropdownOutcome::Selected(_)))
+                || ((!sheet.armed || runtime_input_blocked) && matches!(outcome, SpDropdownOutcome::Selected(_)))
             {
                 let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
                 ui.ctx().data_mut(|d| d.insert_temp(compat_back_key, back));
@@ -15626,19 +15717,18 @@ fn draw_properties_inner(
 
             // Both fields correspond to the exact selected install, not the
             // public branch catalog, another copy or the wall-clock now.
-            let build_id = installed.as_ref().and_then(|_| {
-                (bp.manage.app_id == Some(id) && bp.manage.installed_build.0 > 0)
-                    .then_some(bp.manage.installed_build.0)
-            });
-            let last_update = installed.as_ref().and_then(|g| g.last_updated).filter(|&time| time > 0);
-            let install_missing = if installed.is_some() { t!("Unavailable") } else { t!("Not installed") };
+            let request = properties_inventory_request(ui.ctx(), f.app.state.steam_id, f.app.state.launch_epoch,
+                id, (bp.page_focus_epoch, bp.page_since.to_bits()), f.app.local_rev, f.now);
+            let evidence = properties_published_copy(&f.app.local, f.app.local_rev, id, installed.as_ref(), request);
+            let exact = installed.as_ref().filter(|_| evidence == PropertiesCopyEvidence::Verified);
+            let build = bp.manage.installed_build_for_copy(id, exact).map(|(build, _)| build.to_string());
+            let updated = exact.and_then(|g| g.last_updated).filter(|&t| t != 0)
+                .map(|time| format!("{} UTC", ui::date_time(time)));
             let app_id = id.to_string();
-            let build = build_id.map(|build| build.to_string());
-            let updated = last_update.map(|time| format!("{} UTC", ui::date_time(time)));
             let rows = [
                 (t!("App ID"), app_id.as_str()),
-                (t!("Build ID"), build.as_deref().unwrap_or(install_missing)),
-                (t!("Installed content updated"), updated.as_deref().unwrap_or(install_missing)),
+                (t!("Build ID"), build.as_deref().unwrap_or(evidence.fallback())),
+                (t!("Installed content updated"), updated.as_deref().unwrap_or(evidence.fallback())),
             ];
             for (label, value) in rows {
                 if odin_body {
@@ -17455,6 +17545,17 @@ mod tests {
     // constructor chooses its transport from argv, so select its isolated demo
     // transport in a child instead of mutating process-wide config in other tests.
     #[test]
+    fn m44z_updates_and_installed_files_require_exact_published_copy() {
+        run_properties_frames_fixture(PropertiesFixture::CopyEvidence);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m44z_open_properties_runtime_recovery_requires_new_selection() {
+        run_properties_frames_fixture(PropertiesFixture::RuntimeEntry);
+    }
+
+    #[test]
     fn wave7_draw_properties_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::General);
     }
@@ -18478,6 +18579,119 @@ mod tests {
     }
 
 
+    #[cfg(target_os = "linux")]
+    fn exercise_open_runtime_entry(scene: &mut PropertiesFrames<'_>) {
+        use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+        use model::DownloadPhase::{Done, Downloading, Queued};
+        const TOOL: &str = "m44z-fixture-arm64";
+        const RUNTIME: AppId = 715_001;
+        let root = local::find_steam_root().expect("isolated Steam root");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture HOME"));
+        let preview = client::store::preview_root().expect("demo-only child");
+        assert!(root.starts_with(&home) || root.starts_with(&preview));
+        let make_tool = |leaf: &str| {
+            let dir = root.join("compatibilitytools.d").join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{TOOL}" {{ "display_name" "M44Z synthetic tool" }} }} }}"#)).unwrap();
+            fs::write(dir.join("toolmanifest.vdf"), format!(
+                r#""manifest" {{ "commandline" "/proton" "require_tool_appid" "{RUNTIME}" }}"#)).unwrap();
+            // Inert ELF identity fixture; never launch the command.
+            let mut header = [0_u8; 120];
+            header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            header[16] = 3; header[18] = 183; header[20] = 1;
+            header[32] = 64; header[52] = 64; header[54] = 56; header[56] = 1;
+            fs::write(dir.join("proton"), header).unwrap();
+            fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        let original = make_tool("m44z-original");
+        let apps = root.join("steamapps"); let runtime = apps.join("common/m44z-runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(apps.join(format!("appmanifest_{RUNTIME}.acf")), format!(
+            r#""AppState" {{ "appid" "{RUNTIME}" "installdir" "m44z-runtime" "StateFlags" "4" }}"#)).unwrap();
+        let entry = runtime.join("_v2-entry-point");
+        let id = scene.id;
+        scene.app.state.apps.as_mut().unwrap().get_mut(&id).unwrap().launch = vec![
+            model::LaunchOption { executable: "fixture.exe".into(), os_list: "windows".into(), ..Default::default() }];
+        assert!(scene.app.local.games.is_empty());
+        let size = vec2(1280., 720.); let offset = Cell::new(0.0);
+        let draw = |s: &mut PropertiesFrames<'_>, a, events, reject| {
+            s.frame_events(None, a, 0, size, events, offset.get(), reject);
+        };
+        let open = |s: &mut PropertiesFrames<'_>| {
+            s.bp.manage.property_tab = GamePropertiesTab::Compatibility;
+            s.bp.focus.current = Some(GamePropertiesTab::Compatibility.id());
+            for _ in 0..3 { draw(s, false, vec![], false); }
+            s.bp.focus.current = Some(Id::unique(("bp-manage-compat-tool", id)));
+            for _ in 0..2 { draw(s, false, vec![], false); }
+            draw(s, true, vec![], false);
+            for _ in 0..2 { draw(s, false, vec![], false); }
+            assert!(s.bp.manage.gap5_tools.is_some(), "real Compatibility sheet must stay open");
+        };
+        let row = |s: &PropertiesFrames<'_>, key: Option<&str>| {
+            let sheet = s.bp.manage.gap5_tools.as_ref().unwrap();
+            let input_key = compat_picker_input_key(s.ctx());
+            let (opened, _) = s.ctx.data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(input_key)).unwrap();
+            let idx = sheet.options.iter().position(|(k, _)| k.as_deref() == key).unwrap();
+            Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,
+                &sheet.path, &sheet.options, &sheet.current, s.bp.page_since.to_bits(), opened,
+                s.app.state.launch_epoch)).with(idx)
+        };
+        let status = |s: &PropertiesFrames<'_>, expected: manage::Gap5Work| {
+            let sheet = s.bp.manage.gap5_tools.as_ref().expect("no automatic selection");
+            assert_eq!(sheet.work(Some(TOOL), &s.app.state), expected);
+            let (_, label) = sheet.options.iter().find(|(k, _)|k.as_deref() == Some(TOOL)).unwrap();
+            let shown = expected.label().map_or_else(||label.clone(), |w|format!("{label} - {w}"));
+            assert!(s.last_labels.iter().any(|s| s == &shown), "missing painted row {shown:?}: {:?}", s.last_labels);
+        };
+        let job = |s: &mut PropertiesFrames<'_>, app_id, phase| {
+            s.app.state.downloads.insert(app_id, model::DownloadStatus {app_id, phase, ..Default::default()});
+        };
+        open(scene); status(scene, manage::Gap5Work::MissingRuntime);
+        job(scene, RUNTIME + 1, Done); draw(scene, false, vec![], false);
+        status(scene, manage::Gap5Work::MissingRuntime);
+        for (phase, expected) in [(Queued, manage::Gap5Work::Queued), (Downloading, manage::Gap5Work::Downloading),
+                                  (Done, manage::Gap5Work::MissingRuntime)] {
+            job(scene, RUNTIME, phase); draw(scene, false, vec![], false); status(scene, expected);
+        }
+        let named = row(scene, Some(TOOL));
+        scene.bp.focus.current = Some(named); draw(scene, false, vec![], false);
+        assert_eq!(scene.bp.focus.current, Some(named));
+        let pos = scene.bp.focus.focused().unwrap().0.center();
+        let pointer = |down| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed: down, modifiers: egui::Modifiers::NONE };
+        let touch = |phase| egui::Event::Touch { device_id:egui::TouchDeviceId(7), id:egui::TouchId(1), phase, pos, force:None };
+        draw(scene, false, vec![egui::Event::PointerMoved(pos), touch(egui::TouchPhase::Start), pointer(true)], false);
+        fs::write(&entry, b"synthetic entry only").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        offset.set(1.1);
+        draw(scene, false, vec![touch(egui::TouchPhase::End), pointer(false)], false);
+        status(scene, manage::Gap5Work::Idle);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "pre-proof release is not consent");
+        draw(scene, false, vec![], false);
+        scene.bp.focus.current = Some(named); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], false);
+        assert_eq!(client::runtime_config::get(id).compat_tool.as_deref(), Some(TOOL), "fresh A on the original registration");
+        assert!(scene.bp.manage.gap5_tools.is_none());
+
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        open(scene); status(scene, manage::Gap5Work::MissingRuntime);
+        scene.bp.focus.current = Some(row(scene, None)); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], false);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "Automatic resets even if inherited work is blocked");
+
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        open(scene); status(scene, manage::Gap5Work::Idle);
+        let old = row(scene, Some(TOOL));
+        fs::rename(original.join("compatibilitytool.vdf"), original.join("m44z-retired.vdf")).unwrap();
+        make_tool("m44z-replacement");
+        scene.bp.focus.current = Some(old); draw(scene, false, vec![], false);
+        draw(scene, true, vec![], true);
+        assert_eq!(client::runtime_config::get(id).compat_tool, None, "same key in another directory is not the opened row");
+        assert!(scene.app.state.playing.is_none() && scene.app.state.launching.is_none());
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PropertiesFixture {
         General,
@@ -18490,6 +18704,8 @@ mod tests {
         UpdatesReturn,
         UpdatesRetire,
         UpdatesReturnEdges,
+        CopyEvidence,
+        RuntimeEntry,
         AcfRescan,
     }
 
@@ -18505,6 +18721,8 @@ mod tests {
                 PropertiesFixture::RailRefresh => "w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced",
                 PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
                 PropertiesFixture::Overlay => "m34q_overlay_general_readback_real_page",
+                PropertiesFixture::CopyEvidence => "m44z_updates_and_installed_files_require_exact_published_copy",
+                PropertiesFixture::RuntimeEntry => "m44z_open_properties_runtime_recovery_requires_new_selection",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::AcfRescan => "w53_m43g_installed_unknown_acf_rescan_multiframe",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
@@ -18579,7 +18797,7 @@ mod tests {
         } else { None };
 
         for (id, name, installed) in [(70300, "VVVVVV", true), (29, "BC-29", false)] {
-            if cloud_only && !installed { continue; }
+            if cloud_only && !installed || case == PropertiesFixture::RuntimeEntry && installed { continue; }
             app.state.apps = Some([(id, model::OwnedApp {
                 app_id: id, name: name.into(), kind: "game".into(),
                 supported_languages: if cloud_only { vec!["english".into(), "schinese".into()] } else { vec![] },
@@ -18709,7 +18927,7 @@ mod tests {
                 println!("{DONE}");
                 return;
             }
-            if installed && !cloud_only && case != PropertiesFixture::Overlay && case != PropertiesFixture::CompatCatalog { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
+            if installed && !cloud_only && !matches!(case, PropertiesFixture::Overlay | PropertiesFixture::CompatCatalog | PropertiesFixture::CopyEvidence | PropertiesFixture::RuntimeEntry) { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -18724,11 +18942,76 @@ mod tests {
             bp.focus.current = Some(general.id());
             assert_eq!(
                 crate::test_textures::context_resident_image(&ctx, egui::TextureId::default()).is_some(),
-                !installed,
+                !installed && case != PropertiesFixture::RuntimeEntry,
                 "font atlas must stay resident across reused-Context PropertiesFrames runs"
             );
             let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
+            if case == PropertiesFixture::CopyEvidence {
+                crate::builtin::with_language(i18n::Lang::English, || {
+                    let mut a = scene.app.local.games[0].clone();
+                    a.last_updated = Some(1_700_000_000);
+                    let mut b = a.clone(); b.library = move_dest.clone();
+                    b.install_dir = move_dest.join("steamapps/common/other"); b.last_updated = Some(1_800_000_000);
+                    let check = |scene: &mut PropertiesFrames<'_>, build: &str, stamp: &str, files: Option<&str>| {
+                        let pair = |words: &[String], label: &str, val: &str| {
+                            words.iter().any(|s| s == &format!("{label}: {val}"))
+                                || words.windows(2).any(|p| p[0] == val && p[1] == label || p[0] == label && p[1] == val)
+                        };
+                        scene.bp.manage.property_tab = GamePropertiesTab::Updates;
+                        scene.bp.focus.current = Some(GamePropertiesTab::Updates.id());
+                        scene.frame(None, false, 0);
+                        assert!(pair(&scene.last_labels, "App ID", &scene.id.to_string()), "{:?}", scene.last_labels);
+                        assert!(pair(&scene.last_labels, "Build ID", build), "{:?}", scene.last_labels);
+                        assert!(pair(&scene.last_labels, "Installed content updated", stamp), "{:?}", scene.last_labels);
+                        if let Some(status) = files {
+                            scene.bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                            scene.bp.focus.current = Some(GamePropertiesTab::InstalledFiles.id());
+                            scene.frame(None, false, 0);
+                            assert!(pair(&scene.last_labels, "Installed Files", status), "{:?}", scene.last_labels);
+                        }
+                    };
+                    scene.app.local.games.clear(); scene.app.local_rev = 0;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    scene.app.local.installations.clear();
+                    check(&mut scene, "Unknown", "Unknown", Some("Unknown"));
+                    scene.app.local_rev += 1;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        scene.app.local.incomplete_scans.push(a.library.clone());
+                        check(&mut scene, "Scan incomplete", "Scan incomplete", Some("Scan incomplete"));
+                        scene.app.local.incomplete_scans.clear();
+                        scene.app.local.installations.push(b);
+                        // There is no selected A; existence of B is not absence or A's metadata.
+                        check(&mut scene, "Unavailable", "Unavailable", Some("Unavailable"));
+                        scene.app.local.games.push(a.clone());
+                        check(&mut scene, "Unavailable", "Unavailable", None);
+                        scene.app.local.games.clear(); scene.app.local.installations.clear();
+                    }
+                    check(&mut scene, "Not installed", "Not installed", Some("Not installed"));
+                    let scope = Id::new((scene.app.state.steam_id, scene.app.state.launch_epoch, id,
+                        scene.bp.page_focus_epoch, scene.bp.page_since.to_bits()));
+                    let key = Id::unique(("bp-installed-files-panel", scene.ctx.viewport_id())).with("inventory-request");
+                    let now = 1.0 + scene.ctx.cumulative_frame_nr() as f64 / 60.0;
+                    for (requested_at, label) in [(now, "Scan requested"), (now - 20.0, "Not confirmed")] {
+                        scene.ctx.data_mut(|d| d.insert_temp(key, InstalledScanRequest {
+                            scope, revision: scene.app.local_rev, requested_at,
+                        }));
+                        check(&mut scene, label, label, Some(label));
+                    }
+                    scene.app.local_rev += 1; scene.app.local.games.push(a.clone());
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    scene.app.local.installations.push(a.clone());
+                    check(&mut scene, "17", &format!("{} UTC", ui::date_time(a.last_updated.unwrap())), None);
+                    assert_eq!(scene.app.local.games[0].install_dir, a.install_dir);
+                });
+                println!("{DONE}"); return;
+            }
+            #[cfg(target_os = "linux")]
+            if case == PropertiesFixture::RuntimeEntry {
+                crate::builtin::with_language(i18n::Lang::English, || exercise_open_runtime_entry(&mut scene));
+                println!("{DONE}"); return;
+            }
             #[cfg(target_os = "linux")]
             if case == PropertiesFixture::CompatCatalog {
                 let compat=GamePropertiesTab::Compatibility;
@@ -20289,12 +20572,17 @@ mod tests {
         }
 
         fn frame_on(&mut self, dir: Option<Dir>, a: bool, shoulder: i8, size: Vec2) -> bool {
+            self.frame_events(dir, a, shoulder, size, Vec::new(), 0.0, false)
+        }
+
+        fn frame_events(&mut self, dir: Option<Dir>, a: bool, shoulder: i8, size: Vec2,
+            events: Vec<egui::Event>, clock_offset: f64, expect_rejection: bool) -> bool {
             let screen = Rect::from_min_size(Pos2::ZERO, size);
             let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(),screen.bottom()-72.0));
-            let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
+            let now = 1.0 + clock_offset + self.ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut compact = false;
             let mut navigation_only = true;
-            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 self.bp.focus.begin(ui, dir, a);
                 let mut content = menu::clipped_child(ui, view, view);
@@ -20321,7 +20609,9 @@ mod tests {
                 }
                 self.scroll.clamp(height, view.height());
                 self.scroll.pos = self.scroll.target;
-                navigation_only = actions.is_empty();
+                navigation_only = if expect_rejection {
+                    matches!(actions.as_slice(), [extensions::Action::Toast(s)] if s == t!("The saved compatibility choice is unavailable for this installation."))
+                } else { actions.is_empty() };
             });
             crate::test_textures::finish_frame(self.ctx, &mut out);
             assert!(navigation_only, "navigation must not submit any action");
