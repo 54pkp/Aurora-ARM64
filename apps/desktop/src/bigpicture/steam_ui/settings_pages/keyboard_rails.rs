@@ -908,3 +908,116 @@ fn w53_m43f_layout_globe_wrap_stays_outside_the_only_edit_target() {
     }
 }
 // END active layout editor
+
+#[test]
+fn m48r_keyboard_manual_text_reflow_retires_old_rail_press_and_preserves_copy() {
+    use crate::bigpicture::steam_ui::settings_paint::{
+        publish_settings_text_preview, settings_text_scale_pct, text_scale_factor, with_text_scale,
+    };
+    use egui::{Event, Modifiers, PointerButton};
+
+    let scale = 1.42;
+    let width = 310.0 * scale;
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 1200.0));
+    for (label, note) in [
+        (
+            "Adjust the speed used when typing with the left and right trackpads on the on-screen keyboard",
+            "Choose how quickly the pointer moves across both halves of the on-screen keyboard. This explanation remains fully readable when the system uses enlarged text.",
+        ),
+        (
+            "调整屏幕键盘上使用左右触控板输入时的指针移动速度",
+            "选择使用左右触控板在屏幕键盘的不同区域之间移动时的指针速度。系统字体放大后也应完整保留这些说明文字。",
+        ),
+    ] {
+        let kind = Kind::Sensitivity;
+        let frac = kind.fraction(100);
+        let slider = WideSlider { kind: WideSliderKind::Keyboard(kind), steps: kind.steps().len(), enabled: true };
+        let id = Id::unique(("bp-set-row", KEYBOARD, kind.key()));
+        let range = pointer_id(id, kind, 7, 1, 3, 4, 5, frac);
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut frame = |pct, events, clip: Rect, scrolling, pending| {
+            let mut result = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                .native_pixels_per_point = Some(1.42);
+            let mut out = ctx.run_ui(input, |ui| {
+                publish_settings_text_preview(ui.ctx(), Some(pct));
+                let factor = text_scale_factor(settings_text_scale_pct(ui.ctx()));
+                let lf = with_text_scale(w::font(16.0 * scale), factor);
+                let nf = with_text_scale(w::font(12.0 * scale), factor);
+                assert_eq!(lf.size, 16.0 * scale * (f32::from(pct) / 100.0));
+                let p = ui.painter().with_clip_rect(clip);
+                let row = Rect::from_min_size(
+                    pos2(48.0, 36.0), vec2(width, height(&p, width, scale, label, note, &lf, &nf)),
+                );
+                let g = draw(&p, row, slider, frac, label, note, &kind.value(100), true,
+                    scale, &lf, &nf, None).expect("current measured and painted keyboard row");
+                assert_eq!(g.control, geometry(row, scale).unwrap().control);
+                assert!(row.contains_rect(g.label) && row.contains_rect(g.control));
+                assert!(!g.label.intersects(g.value) && !g.label.intersects(g.control));
+
+                let body = super::W21BodyInput { native: true, active: true, scrolling,
+                    direction: None, clip, reveal: std::cell::Cell::new(None) };
+                let hit = super::Hit { focused: true, activated: false, glow: 0.0, response: None };
+                let pick = pick_pointer(&body, ui, range, row, row, Some(g), clip, slider, frac, scale, true);
+                let step = reveal_and_step(&body, ui, id, &hit, row, Some(g), clip, pending);
+                let arrows = directions(!scrolling && control_visible(row, g.control, clip),
+                    kind, slider, frac, (false, false), g.control, clip);
+                publish(ui.ctx(), id, 7, 1, g.control, clip, arrows);
+                result = Some((row, g, pick, step, body.reveal.get(), read(ui.ctx(), id, 7, 1).unwrap()));
+            });
+            let (row, g, pick, step, reveal, arrows) = result.unwrap();
+            textures.with_frame(&mut out, |_, out| {
+                if clip.contains_rect(row) {
+                    for expected in [label, note] {
+                        let (shape, aperture) = out.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == expected => Some((t, s.clip_rect)),
+                            _ => None,
+                        }).expect("full label and description in actual paint");
+                        assert!(!shape.galley.elided);
+                        let within = shape.galley.rect.translate(shape.pos.to_vec2());
+                        // One physical pixel allows egui's independent origin/clip rounding.
+                        assert!(g.label.expand(1.0 / 1.42).contains_rect(within));
+                        assert!(aperture.expand(1.0 / 1.42).contains_rect(within));
+                    }
+                }
+            });
+            (row, g, pick, step, reveal, arrows)
+        };
+        let (old_row, old, ..) = frame(100, vec![], screen, false, None);
+        let (large_row, large, ..) = frame(150, vec![], screen, false, None);
+        assert!(large_row.height() > old_row.height() && large.control.top() > old.control.top());
+        let end = |g: Geometry| pos2(
+            primitives::compute_sp_slider_geometry(g.field, frac.unwrap(), scale).track.right(),
+            g.field.center().y,
+        );
+        let (a, b) = (end(old), end(large));
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(100, vec![Event::PointerMoved(a)], screen, false, None).2, None);
+        assert_eq!(frame(100, vec![button(a, true)], screen, false, None).2, None);
+        assert_eq!(frame(150, vec![Event::PointerMoved(b)], screen, false, None).2, None);
+        assert_eq!(frame(150, vec![button(b, false)], screen, false, None).2, None,
+            "a held press cannot migrate to different painted geometry");
+
+        let clipped = Rect::from_min_max(screen.min, pos2(screen.right(), large.field.bottom()));
+        let (_, _, _, hidden_step, reveal, hidden_arrows) = frame(150, vec![], clipped, false, Some(1));
+        assert_eq!(hidden_step, None);
+        assert_eq!(hidden_arrows, (false, false));
+        assert_eq!(reveal.map(|(row_id, _)| row_id), Some(id), "reveal preserves logical row focus");
+        assert_eq!(frame(150, vec![], screen, true, Some(1)).3, None);
+        let (_, _, _, visible_step, _, arrows) = frame(150, vec![], screen, false, Some(1));
+        assert_eq!(visible_step, Some(1));
+        assert_eq!(arrows, (true, true));
+        assert_eq!(frame(150, vec![Event::PointerMoved(b)], screen, false, None).2, None);
+        assert_eq!(frame(150, vec![button(b, true)], screen, false, None).2, None);
+        assert_eq!(frame(150, vec![button(b, false)], screen, false, None).2, Some(slider.steps - 1));
+        assert_eq!(frame(150, vec![], screen, false, None).2, None);
+    }
+}

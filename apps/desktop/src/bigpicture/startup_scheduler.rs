@@ -412,6 +412,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m49g_shared_tick_releases_next_phase_once_and_preserves_terminal_states() {
+        use StartupTaskId::*;
+        use StartupTaskStatus::*;
+
+        let boot = 1_000;
+        let painted = boot + 10;
+        let boundary = painted + 25;
+        let config = StartupSchedulerConfig::default()
+            .with_timeout(ConnectSwayIpc, 25)
+            .with_phase2_offset(ConnectSteamSession, 25);
+        let mut sched = StartupScheduler::new_at(boot, config);
+
+        assert_eq!(
+            sched.poll_due_tasks(boot),
+            vec![LoadLocalConfigAndSkin, LoadCachedLibraryIndex],
+        );
+        assert!(sched.complete_task(LoadLocalConfigAndSkin, boot + 1));
+        assert!(sched.complete_task(LoadCachedLibraryIndex, boot + 2));
+        assert!(sched.observe_first_root_paint(painted, true));
+        assert_eq!(
+            sched.poll_due_tasks(painted),
+            vec![
+                ConnectInputPlumber,
+                ConnectSwayIpc,
+                ProbeAudioAndBacklight,
+                RunClockRecoveryCheck,
+            ],
+        );
+
+        assert_eq!(
+            sched.background_due_in_ms(ConnectSteamSession, boundary - 1),
+            Some(1)
+        );
+        assert!(sched.poll_due_tasks(boundary - 1).is_empty());
+        assert_eq!(sched.tasks[&ConnectSwayIpc].status, Running);
+
+        // Match the host's poll-first order: expire a phase-one worker on
+        // the same tick that phase two becomes due, then deliver callbacks.
+        assert_eq!(sched.poll_due_tasks(boundary), vec![ConnectSteamSession]);
+        assert_eq!(sched.tasks[&ConnectSwayIpc].status, TimedOut);
+        assert_eq!(sched.tasks[&ConnectSteamSession].started_at_ms, Some(35));
+        assert_eq!(
+            sched.background_due_in_ms(ConnectSteamSession, boundary),
+            None
+        );
+        assert!(sched.complete_task(ConnectInputPlumber, boundary));
+        assert!(sched.fail_task(ConnectSteamSession, boundary, "worker disconnected"));
+        assert!(!sched.complete_task(ConnectSwayIpc, boundary));
+        assert!(!sched.fail_task(ConnectSwayIpc, boundary, "late cancellation"));
+        assert!(!sched.complete_task(ConnectSteamSession, boundary));
+        assert!(!sched.fail_task(ConnectSteamSession, boundary, "duplicate disconnect"));
+        assert!(!sched.fail_task(ConnectInputPlumber, boundary, "late cancellation"));
+
+        assert!(sched.poll_due_tasks(boundary).is_empty());
+        assert!(sched.expire_timed_out_tasks(boundary).is_empty());
+        assert_eq!(sched.tasks[&ConnectInputPlumber].status, Succeeded);
+        assert_eq!(sched.tasks[&ConnectSwayIpc].status, TimedOut);
+        assert_eq!(sched.tasks[&ConnectSteamSession].status, Failed);
+        assert!(!sched.is_interactive_ready());
+        assert!(sched.complete_task(ProbeAudioAndBacklight, boundary));
+        assert!(sched.complete_task(RunClockRecoveryCheck, boundary));
+        assert!(sched.is_interactive_ready());
+
+        assert_eq!(
+            sched.poll_due_tasks(painted + 2_500),
+            vec![
+                ProbeDeckyLoader,
+                HydrateWishlistAndStore,
+                PruneStaleImageCache
+            ],
+        );
+        for task in [
+            ProbeDeckyLoader,
+            HydrateWishlistAndStore,
+            PruneStaleImageCache,
+        ] {
+            assert!(sched.complete_task(task, painted + 2_500));
+        }
+        assert!(sched.is_all_done());
+        assert!(sched.poll_due_tasks(painted + 30_000).is_empty());
+        assert_eq!(sched.tasks[&ConnectSteamSession].status, Failed);
+        assert_eq!(sched.tasks[&ConnectSwayIpc].status, TimedOut);
+    }
+
+    #[test]
     fn phase0_gates_all_other_phases_until_first_paint() {
         let mut sched = StartupScheduler::new();
 

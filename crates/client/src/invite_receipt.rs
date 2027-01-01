@@ -996,4 +996,115 @@ mod tests {
             Err(LobbyInviteStatus::QueueRejected)
         ));
     }
+
+    #[test]
+    fn m48x_invite_old_submission_never_returns_after_account_reconnect_or_revoke() {
+        // All three transitions keep the visible app/lobby/recipient values.
+        // Only the current owner, transport epoch or authoritative seat changes.
+        for scenario in 0..3 {
+            let seat = LobbySeat::default();
+            let lane = InviteLane::default();
+            let original = state();
+            let original_scope = Scope::from_state(&original, 8).unwrap();
+            let original_proof = proof(&seat);
+            let (review, offer) = ActorReview::new(original_scope, original_proof.clone());
+            let mut review = Some(review);
+            let (request, mut stale) =
+                LobbyInviteRequest::new(&lane, original_scope, Phase::Confirm(offer), || {}).unwrap();
+            let duplicate = request.clone();
+            let old_work = request.claim().unwrap();
+            assert!(duplicate.claim().is_none());
+            let Phase::Confirm(offer) = &old_work.phase else { panic!("wrong phase") };
+            let calls = Cell::new(0);
+            let result = submit_once(
+                &mut review,
+                offer,
+                &original_proof,
+                || old_work.commit_submission(),
+                || {
+                    calls.set(calls.get() + 1);
+                    true
+                },
+            );
+            assert_eq!(result, LobbyInviteStatus::TransportSubmitted);
+            assert!(!stale.cancel_before_submission());
+            assert_eq!(
+                submit_once(
+                    &mut review, offer, &original_proof,
+                    || panic!("old handoff repeated"),
+                    || panic!("old transport submission repeated"),
+                ),
+                LobbyInviteStatus::Expired,
+            );
+
+            let mut next = state();
+            let mut ctx = context();
+            match scenario {
+                0 => {
+                    next.steam_id = 10;
+                    next.launch_epoch += 1;
+                    ctx.owner = next.steam_id;
+                    ctx.login = next.launch_epoch;
+                    next.stop_review_binding = Some((
+                        StopReviewTicket {
+                            owner: next.steam_id,
+                            launch_epoch: next.launch_epoch,
+                            ..ticket()
+                        },
+                        next.playing_revision,
+                    ));
+                    assert!(original_proof.current(), "exercise UI owner fence");
+                }
+                1 => {
+                    next.connection_attempt_floor += 1;
+                    ctx.transport = next.connection_attempt_floor;
+                    assert!(original_proof.current(), "exercise UI transport fence");
+                }
+                2 => {
+                    seat.revoke_matching(context(), 55);
+                    assert!(seat.begin(ctx).unwrap().confirm(55));
+                    assert!(!original_proof.current());
+                    assert!(original_scope.current(&next), "exercise witness fence");
+                }
+                _ => unreachable!(),
+            }
+            let next_scope = Scope::from_state(&next, 8).unwrap();
+            // Deliver the late successful local receipt before the next render:
+            // it still must not become a result for the new presentation.
+            old_work.finish(LobbyInviteResult::Finished(result));
+            assert!(stale.poll_current(&next).is_none(), "scenario {scenario}");
+            assert!(stale.is_finished());
+            assert!(stale.poll_current(&original).is_none(), "cannot rearm old UI");
+            assert_eq!(calls.get(), 1);
+
+            if scenario != 2 {
+                assert!(seat.begin(ctx).unwrap().confirm(55));
+            }
+            let winner = seat.witness(ctx, 55).unwrap();
+            let (review, offer) = ActorReview::new(next_scope, winner.clone());
+            let mut review = Some(review);
+            let (request, mut current) =
+                LobbyInviteRequest::new(&lane, next_scope, Phase::Confirm(offer), || {}).unwrap();
+            let work = request.claim().unwrap();
+            let Phase::Confirm(offer) = &work.phase else { panic!("wrong phase") };
+            let result = submit_once(
+                &mut review,
+                offer,
+                &winner,
+                || work.commit_submission(),
+                || {
+                    calls.set(calls.get() + 1);
+                    true
+                },
+            );
+            work.finish(LobbyInviteResult::Finished(result));
+            assert!(matches!(
+                current.poll_current(&next),
+                Some(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted))
+            ));
+            assert!(current.is_finished());
+            assert!(current.poll_current(&next).is_none());
+            assert_eq!(calls.get(), 2);
+        }
+    }
 }

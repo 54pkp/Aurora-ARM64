@@ -282,4 +282,37 @@ mod tests {
         state.apply(&Event::DownloadFinished { app_id: 7, result: Err("disk unavailable".into()) });
         assert!(!state.downloads.contains_key(&7));
     }
+
+    #[test]
+    fn published_install_wins_if_cancel_was_recorded_before_worker_result() {
+        use crate::download::Failure;
+        use std::sync::atomic::Ordering;
+
+        let worker = depot::Progress::default();
+        worker.set_phase(depot::Phase::Downloading);
+        let accepted = cancel_transfer(&worker);
+        assert!(accepted);
+        assert!(worker.cancel.load(Ordering::Acquire));
+
+        // A command accepted before the publish boundary is not itself the
+        // worker's terminal result. The worker may already have won the race.
+        worker.set_phase(depot::Phase::Finishing);
+        assert!(!cancel_transfer(&worker));
+        worker.set_phase(depot::Phase::Done);
+        worker.ended.store(true, Ordering::Release);
+        assert!(!cancel_transfer(&worker));
+
+        let mut state = State::default();
+        let mut tick = sample(DownloadPhase::Done);
+        tick.downloaded = 4;
+        state.apply(&Event::Download(last(tick, 19)));
+        assert_eq!(state.downloads[&7].phase, DownloadPhase::Finishing);
+        let result = Failure::finish_worker(Ok("published".to_owned()), accepted);
+        assert_eq!(result.as_deref(), Ok("published"));
+        state.apply(&Event::DownloadFinished { app_id: 7, result });
+        let done = &state.downloads[&7];
+        assert_eq!(done.phase, DownloadPhase::Done);
+        assert_eq!((done.downloaded, done.reused, done.disk_done), (4, 19, 23));
+        assert!(done.error.is_none());
+    }
 }

@@ -41,7 +41,9 @@ use model::{InstalledGame, OwnedApp};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "linux", test))]
+use std::time::Instant;
 #[cfg(any(target_os = "linux", test))]
 use ui::{icons, widgets as w};
 
@@ -90,7 +92,7 @@ struct MetadataProbe {
 pub(super) struct Panel {
     #[cfg(target_os = "linux")]
     key: Option<ProbeKey>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     probed_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     snapshot: Option<GameRuntimeSnapshot>,
@@ -925,6 +927,10 @@ fn toggle_tools_open(
         panel.known_choice_ids = None;
         panel.painted_choices.clear();
         focus.redirect_direction(tool_opener_id(id));
+    } else {
+        // A tool may have arrived while the picker was closed, even within
+        // PROBE_TTL. The opening frame cannot confirm; refresh on the next paint.
+        panel.probed_at = None;
     }
     ctx.request_repaint();
     panel.tools_open
@@ -3190,8 +3196,11 @@ mod tests {
                 );
                 let plan = compat_display_plan(steam_skin, &snap);
 
-                for _cycle in 0..2 {
-                    // Open cycle
+                let mut retired_choice = None;
+                for cycle in 0..3 {
+                    // A repainted closed page can already hold a fresh-in-time
+                    // catalogue from before an install, including after Back.
+                    bp.manage.runtime.probed_at = Some(Instant::now());
                     let mut out = ctx.run_ui(
                         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                         |ui| {
@@ -3207,6 +3216,8 @@ mod tests {
                                 },
                             );
                             assert!(bp.manage.runtime.tools_open);
+                            assert!(bp.manage.runtime.probed_at.is_none(),
+                                "an explicit open must schedule a fresh tool catalogue");
                             assert!(report.confirmed_choice.is_none());
                             assert!(report.opener_rect.height() >= paint::MIN_HIT_TARGET_PX);
                             for (_, rect) in &report.choice_rects {
@@ -3218,6 +3229,28 @@ mod tests {
                     );
                     textures.finish(&mut out);
                     assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
+
+                    let current_choice = bp.manage.runtime.choice_id(Some("proton_11-arm64")).unwrap();
+                    assert_ne!(Some(current_choice), retired_choice);
+                    if cycle == 0 {
+                        retired_choice = Some(current_choice);
+                        // The Back route retires the current input IDs. The next
+                        // catalogue can contain the same labels without reviving them.
+                        #[cfg(target_os = "linux")]
+                        {
+                            bp.manage.app_id = Some(app);
+                            assert!(bp.manage.cancel_inline_confirm(&mut bp.focus));
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            assert!(bp.manage.runtime.dismiss_tools());
+                            bp.focus.redirect_direction(opener_id);
+                        }
+                        assert!(bp.manage.runtime.painted_choices.is_empty());
+                        assert!(bp.manage.runtime.known_choice_ids.is_none());
+                        assert_eq!(bp.focus.current, Some(opener_id));
+                        continue;
+                    }
 
                     // Close cycle: activate opener again -> closes, anchors focus to opener_id, requests repaint.
                     bp.focus.current = Some(opener_id);

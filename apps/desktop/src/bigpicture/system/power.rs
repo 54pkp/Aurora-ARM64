@@ -2310,6 +2310,73 @@ fn m48a_battery_ui_drops_missing_pack_and_restores_same_level_from_new_source() 
     assert_eq!(after_wake.worker_ticket, Some((start + Duration::from_secs(3), 42)));
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m48r_same_level_charge_readback_stays_with_the_observed_cable_and_phase() {
+    use super::armada_power::ActiveChargeReadback;
+    use super::hardware_info::BatteryStatus as Phase;
+    use super::telemetry::{Battery, Charge, Details, QamBatteryReadback};
+    use HeaderBatteryKind as Kind;
+    use std::time::{Duration, Instant};
+
+    let ctx = egui::Context::default();
+    let start = Instant::now();
+    let old_ac_receipt = ActiveChargeReadback {
+        threshold_pct: 80, status: Phase::NotCharging, ac: Some(true),
+    };
+    let after_replug = ActiveChargeReadback {
+        threshold_pct: 75, status: Phase::NotCharging, ac: Some(true),
+    };
+    let cases = [
+        // Measured pack level and limit agree. Neither the equality nor a
+        // stopped phase means the battery is Full or the writer succeeded.
+        (Some(true), Charge::Stopped, Some(old_ac_receipt), Kind::Stopped, None, Some(80)),
+        // Same level AND phase; only the source contradicts the old receipt.
+        (Some(false), Charge::Stopped, Some(old_ac_receipt), Kind::Stopped, None, None),
+        // Same AC again but a different phase. The old stop cannot apply.
+        (Some(true), Charge::Charging, Some(old_ac_receipt), Kind::Charging, Some(true), None),
+        // A new genuine readback can disagree with the measured pack level.
+        (Some(true), Charge::Stopped, Some(after_replug), Kind::Stopped, None, Some(75)),
+        // If the next read fails, don't substitute capacity or the last result.
+        (Some(true), Charge::Stopped, None, Kind::Stopped, None, None),
+    ];
+    for (i, (ac, charge, active_charge, kind, direction, limit)) in cases.into_iter().enumerate() {
+        let ticket = (start + Duration::from_millis(i as u64), 7);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pack = QamBatteryReadback {
+                ticket,
+                percent: Some(80),
+                direction,
+                full: false,
+                stopped: charge == Charge::Stopped,
+                low: false,
+                fault: false,
+                seconds: None,
+                power_mw: None,
+                ac_input_mw: None,
+                ac,
+                temp_tenths_c: None,
+                active_charge,
+            };
+            let snapshot = frame_battery_with(ui.ctx(), 7, || BatteryUiSnapshot::from_worker(
+                Battery::Present { percent: Some(80), charge, details: Details::default() },
+                Some(pack),
+            ));
+            let phase = if charge == Charge::Stopped { Phase::NotCharging } else { Phase::Charging };
+            assert_eq!((snapshot.worker_ticket, snapshot.phase), (Some(ticket), phase));
+            assert_eq!((snapshot.display.kind, snapshot.display.percent), (kind, Some(80)));
+            assert_eq!((snapshot.display.power_source, snapshot.display.charge_limit), (ac, limit));
+            assert_eq!(snapshot.display.green(), charge == Charge::Charging);
+            assert!(snapshot.detail.contains("80%"));
+            assert_eq!(
+                frame_battery_with(ui.ctx(), 7, || panic!("second consumer must use this frame's observation")),
+                snapshot,
+            );
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn w52_m24r_header_measured_limit_never_infers_protection() {

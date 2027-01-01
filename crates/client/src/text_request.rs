@@ -413,4 +413,104 @@ mod tests {
         ] if text == &prefix && text.len() == 4094));
         assert!(requests.take_ready(42, "synthetic-launch", 10).is_empty());
     }
+
+    #[test]
+    fn m49g_reentry_preserves_opposite_mode_and_exact_utf8_terminal_reply() {
+        use crate::ingame::{TextInputRequest, TextInputSession};
+        use crate::ipc::protocol::GameEvent;
+
+        let modal_old = key(42, "fixture", 10, 1);
+        let float_old = key(42, "fixture", 10, 2);
+        let modal = key(42, "fixture", 10, 3);
+        let floating = key(42, "fixture", 10, 4);
+        let sibling = key(42, "fixture", 11, 3);
+        let mut requests = TextRequests::default();
+        let session = |owner: &TextRequestKey, floating| {
+            TextInputSession::begin(TextInputRequest {
+                app_id: owner.app_id, floating, password: false, multiline: false,
+                description: String::new(), max_chars: None, original_text: "未编辑".into(),
+            })
+        };
+        let complete = |requests: &mut TextRequests<GameEvent>, owner: &TextRequestKey,
+                        floating, draft: &str| {
+            let mut editor = session(owner, floating);
+            *editor.draft_mut() = draft.into();
+            requests.complete(owner, floating, editor.submit().into_ipc_event(owner.request_id))
+        };
+        let late = |requests: &mut TextRequests<GameEvent>, owner: &TextRequestKey, floating| {
+            assert!(!requests.dismiss(owner));
+            assert!(!requests.complete(owner, floating,
+                session(owner, floating).cancel().into_ipc_event(owner.request_id)));
+            assert!(!complete(requests, owner, floating, "延迟的旧文本"));
+        };
+
+        assert!(requests.begin(modal_old.clone(), false));
+        assert!(complete(&mut requests, &modal_old, false, "旧草稿"));
+        assert!(requests.begin(float_old.clone(), true));
+        assert!(complete(&mut requests, &float_old, true, ""));
+        assert!(requests.begin(modal.clone(), false));
+        assert!(requests.begin(floating.clone(), true));
+        // Old windows report both cancel and submit while the new drafts wait.
+        late(&mut requests, &modal_old, false);
+        late(&mut requests, &float_old, true);
+        assert!(requests.take_ready(42, "fixture", 10).is_empty());
+
+        let emoji = "\u{1f469}\u{200d}\u{1f680}";
+        let exact = "x".repeat(4095 - emoji.len()) + emoji;
+        let wire = "x".repeat(4000 - emoji.len()) + emoji;
+        assert!(game_keyboard_wire_text(&wire, false));
+        assert!(!game_keyboard_wire_text(&(wire + "x"), false));
+        assert!(complete(&mut requests, &floating, true, ""));
+        assert!(complete(&mut requests, &modal, false, &exact));
+        assert!(requests.begin(sibling.clone(), false));
+        assert!(complete(&mut requests, &sibling, false, "另一个窗口"));
+        // They can also report after the new reply has been buffered.
+        late(&mut requests, &float_old, true);
+        late(&mut requests, &modal_old, false);
+
+        assert!(matches!(
+            requests.take_ready(42, "fixture", 10).as_slice(),
+            [GameEvent::FloatingGamepadTextInputDismissed { request_id: 4 },
+             GameEvent::GamepadTextInputDismissed { request_id: 3, app_id: 42, submitted: true, text }]
+            if text == &exact && text.len() == 4095
+        ));
+        assert!(requests.take_ready(42, "fixture", 10).is_empty());
+        assert!(matches!(
+            requests.take_ready(42, "fixture", 11).as_slice(),
+            [GameEvent::GamepadTextInputDismissed { request_id: 3, app_id: 42, submitted: true, text }]
+            if text == "另一个窗口"
+        ));
+        assert!(requests.take_ready(42, "fixture", 11).is_empty());
+    }
+
+    #[test]
+    fn m49g_floating_reentry_bounds_keep_last_visible_pixel_and_share_scale() {
+        for [x, y, w, h] in [[180, 260, 14, 15], [260, 180, 15, 14]] {
+            let b = floating_client_bounds((x, y, w, h), [100, 100], 3).unwrap();
+            let (x_lower, y_lower) = (f64::from(x) / 3.0, f64::from(y) / 3.0);
+            let far = 194.0 / 2.6;
+            let expected = if x < y {
+                [x_lower, y_lower, far, 100.0]
+            } else {
+                [x_lower, y_lower, 100.0, far]
+            };
+            assert_eq!(b, expected);
+            // Actual game pixel scale can vary; both axes must use one scale.
+            for n in 261..=300 {
+                let scale = f64::from(n) / 100.0;
+                let visible = [
+                    f64::from(x) / scale, f64::from(y) / scale,
+                    (f64::from(x + w) / scale).min(100.0),
+                    (f64::from(y + h) / scale).min(100.0),
+                ];
+                assert!(b[0] <= visible[0] && b[1] <= visible[1]);
+                assert!(b[2] >= visible[2] && b[3] >= visible[3]);
+            }
+        }
+        assert_eq!(floating_client_bounds((299, 299, 1, 1), [100, 100], 3),
+            Some([299.0 / 3.0, 299.0 / 3.0, 100.0, 100.0]));
+        for outside in [(300, 299, 1, 1), (299, 300, 1, 1), (-1, 0, 1, 1), (0, -1, 1, 1)] {
+            assert!(floating_client_bounds(outside, [100, 100], 3).is_none());
+        }
+    }
 }

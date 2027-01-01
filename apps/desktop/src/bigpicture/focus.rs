@@ -15,6 +15,96 @@ pub enum Dir {
     Right,
 }
 
+// A return may observe more than one physically held direction. Keep those
+// keyboard directions fenced individually even if another key supplies the
+// selected move. The mapped direction also carries the existing controller
+// repeat guard when no raw keyboard level exists.
+#[derive(Default)]
+struct ReturnDirectionFence {
+    mapped: Option<Dir>,
+    keys: u8,
+}
+
+impl ReturnDirectionFence {
+    const ALL: [Dir; 4] = [Dir::Up, Dir::Down, Dir::Left, Dir::Right];
+
+    fn bit(dir: Dir) -> u8 {
+        match dir {
+            Dir::Up => 1,
+            Dir::Down => 2,
+            Dir::Left => 4,
+            Dir::Right => 8,
+        }
+    }
+
+    fn observe(&mut self, resumed: bool, revealing: bool, replay: bool,
+        dir: Option<Dir>, key_held: impl Fn(Dir) -> bool) -> bool
+    {
+        // A later egui paint of the same frame is not physical neutral.
+        // A new ownership boundary may still establish a new return fence.
+        if resumed || !replay {
+            let held = Self::ALL.into_iter().filter(|&d| key_held(d))
+                .fold(0, |mask, d| mask | Self::bit(d));
+            if resumed {
+                self.mapped = dir.or_else(|| Self::ALL.into_iter().find(|&d| key_held(d)));
+                self.keys = held;
+            } else {
+                self.keys &= held;
+                if revealing {
+                    self.keys |= held;
+                    if dir.is_some() { self.mapped = dir; }
+                } else if self.mapped.is_some_and(|d|
+                    dir != Some(d) && (dir.is_some() || !key_held(d)))
+                {
+                    self.mapped = None;
+                }
+            }
+        }
+        dir.is_some_and(|d| self.mapped == Some(d) || self.keys & Self::bit(d) != 0)
+    }
+}
+
+#[cfg(test)]
+mod m49c_return_direction_fence {
+    use super::*;
+
+    #[test]
+    fn same_frame_repaint_is_not_pad_neutral() {
+        let mut gate = ReturnDirectionFence::default();
+        assert!(gate.observe(true, true, false, Some(Dir::Down), |_| false));
+        assert!(!gate.observe(false, false, true, None, |_| false));
+        assert!(gate.observe(false, false, false, Some(Dir::Down), |_| false));
+        assert!(!gate.observe(false, false, false, None, |_| false));
+        assert!(!gate.observe(false, false, false, Some(Dir::Down), |_| false));
+    }
+
+    #[test]
+    fn both_keys_held_during_return_remain_fenced_individually() {
+        let mut gate = ReturnDirectionFence::default();
+        let held = |d| matches!(d, Dir::Down | Dir::Right);
+        assert!(gate.observe(true, true, false, Some(Dir::Down), held));
+        assert!(gate.observe(false, false, false, Some(Dir::Right), held));
+        assert!(gate.observe(false, false, false, Some(Dir::Down), held));
+        assert!(!gate.observe(false, false, false, None, |d| d == Dir::Down));
+        assert!(!gate.observe(false, false, false, Some(Dir::Right), held));
+        // A newly pressed Right is legitimate, but the old held Down isn't.
+        assert!(gate.observe(false, false, false, Some(Dir::Down), held));
+        assert!(!gate.observe(false, false, false, None, |_| false));
+        assert!(!gate.observe(false, false, false, Some(Dir::Down), |d| d == Dir::Down));
+    }
+
+    #[test]
+    fn held_key_not_selected_in_reveal_pass_cannot_escape_later() {
+        let mut gate = ReturnDirectionFence::default();
+        assert!(gate.observe(true, true, false, Some(Dir::Down), |d| d == Dir::Down));
+        assert!(gate.observe(false, true, false, Some(Dir::Down), |d|
+            matches!(d, Dir::Down | Dir::Right)));
+        assert!(gate.observe(false, false, false, Some(Dir::Right), |d|
+            matches!(d, Dir::Down | Dir::Right)));
+        assert!(gate.observe(false, false, false, Some(Dir::Down), |d| d == Dir::Down));
+    }
+}
+
 /// Where an item lives: in the scrolling page or in the fixed bars.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {
@@ -122,7 +212,7 @@ pub struct Focus {
     // Direction observed while a restored opener was still being revealed.
     // Native pads already cancel repeats at B until physical neutral; this
     // also fences continuous directional input and raw held keyboard keys.
-    restore_direction: Option<Dir>,
+    restore_directions: ReturnDirectionFence,
     /// The focus moved by D-pad/keys this frame (scroll it into view).
     pub moved: bool,
     pub last_dir: Option<Dir>,
@@ -186,7 +276,7 @@ impl Default for Focus {
             restoring: false,
             resume_frame: None,
             restore_reveal: None,
-            restore_direction: None,
+            restore_directions: ReturnDirectionFence::default(),
             moved: false,
             last_dir: None,
             direction_source_id: None,
@@ -402,18 +492,8 @@ impl Focus {
             };
             ui.input(|i| i.key_down(arrow) || i.key_down(letter))
         };
-        if resumed {
-            self.restore_direction = self.restore_reveal.and_then(|_|
-                dir.or_else(|| [Dir::Up, Dir::Down, Dir::Left, Dir::Right]
-                    .into_iter().find(|d| key_held(*d))));
-        } else if self.restore_reveal.is_some() {
-            if dir.is_some() { self.restore_direction = dir; }
-        } else if self.restore_direction.is_some_and(|held|
-            dir != Some(held) && (dir.is_some() || !key_held(held)))
-        {
-            self.restore_direction = None;
-        }
-        let repeat_return = self.restore_direction.is_some() && dir == self.restore_direction;
+        let repeat_return = self.restore_directions.observe(resumed,
+            self.restoring || self.restore_reveal.is_some(), replay, dir, key_held);
         // Ordinary scrolling has neither a reveal nor a return repeat fence.
         let dir = if controller_owned && self.restore_reveal.is_none() && !repeat_return { dir } else { None };
         let press = controller_owned && press && !self.activation_claimed && self.restore_reveal.is_none();
@@ -525,7 +605,7 @@ impl Focus {
         self.discard_ring_visuals();
         self.paused = true;
         self.restoring = false;
-        self.restore_direction = None;
+        self.restore_directions = ReturnDirectionFence::default();
         self.cancelled_pointer_release |= self.primary_contact_active;
         self.primary_contact_active = false;
         self.pointer_contact_quarantined = true;
@@ -2654,6 +2734,129 @@ mod tests {
                 if hidden { assert!(focus.moved, "hidden opener still asks the host to reveal it"); }
             });
             textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn m49c_repaint_on_back_does_not_donate_return_repeat_or_a() {
+        use egui::{pos2, vec2};
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let opener = Id::new("m49c-return-opener");
+        let neighbor = Id::new("m49c-return-next");
+        let first = Rect::from_min_size(pos2(20.0, 16.0), vec2(150.0, 40.0));
+        let second = Rect::from_min_size(pos2(20.0, 88.0), vec2(150.0, 40.0));
+        let mut focus = Focus { current: Some(opener), ..Default::default() };
+        let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(raw(), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, opener, first, screen, Place::Page);
+            focus.item(ui, neighbor, second, screen, Place::Page);
+            focus.end(&[opener], neighbor);
+        });
+        textures.finish(&mut out);
+        focus.pause_frame();
+        let mut out = ctx.run_ui(raw(), |ui| {
+            // The first active pass has the residue of B and held D-pad.
+            // The retained repaint sees no mapped edge but is the same frame.
+            for (dir, press) in [(Some(Dir::Down), true), (None, false)] {
+                focus.begin(ui, dir, press);
+                assert!(!focus.item(ui, opener, first, screen, Place::Page).activated);
+                assert!(!focus.item(ui, neighbor, second, screen, Place::Page).activated);
+                assert!(!focus.take_press());
+                focus.end(&[opener], neighbor);
+                assert_eq!(focus.current, Some(opener));
+            }
+        });
+        textures.finish(&mut out);
+        for (dir, press, expected, action) in [
+            (Some(Dir::Down), false, opener, None), // still the pre-Back repeat
+            (None, false, opener, None), // genuine different neutral frame
+            (Some(Dir::Down), false, neighbor, None),
+            (None, true, neighbor, Some(neighbor)),
+        ] {
+            let mut out = ctx.run_ui(raw(), |ui| {
+                focus.begin(ui, dir, press);
+                let mut actions = Vec::new();
+                for (id, rect) in [(opener, first), (neighbor, second)] {
+                    if focus.item(ui, id, rect, screen, Place::Page).activated { actions.push(id); }
+                }
+                focus.end(&[opener], neighbor);
+                assert_eq!(focus.current, Some(expected));
+                assert_eq!(actions, action.into_iter().collect::<Vec<_>>());
+                assert!(!focus.take_press());
+            });
+            textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn m49c_keyboard_repeats_after_back_and_missing_row_need_independent_neutral() {
+        use egui::{Event, Key, Modifiers, pos2, vec2};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 280.0));
+        let ids = [
+            Id::new("m49c-opener"), Id::new("m49c-fallback"),
+            Id::new("m49c-right"), Id::new("m49c-down"),
+        ];
+        let a = Rect::from_min_size(pos2(20.0, 20.0), vec2(90.0, 40.0));
+        let b = a.translate(vec2(120.0, 0.0));
+        let c = b.translate(vec2(0.0, 80.0));
+        let key = |key, pressed, repeat| Event::Key {
+            key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        // Both the retained opener and an opener removed during its popup
+        // use the same source fence; keep the existing reveal-only fallback.
+        for removed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let opener = if removed { ids[1] } else { ids[0] };
+            let mut focus = Focus { current: Some(ids[0]), ..Default::default() };
+            let paint = |textures: &mut FrameTextures, focus: &mut Focus, rows: &[(Id, Rect)], events: Vec<Event>, press| {
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let dir = crate::bigpicture::input::keyboard(ui.ctx(), false).into_iter().find_map(|p|
+                        if let crate::bigpicture::Press::Move(dir) = p { Some(dir) } else { None });
+                    focus.begin(ui, dir, press);
+                    for &(id, rect) in rows {
+                        if focus.item(ui, id, rect, screen, Place::Page).activated { actions.push(id); }
+                    }
+                    focus.end(&[opener], ids[2]);
+                    assert!(!focus.take_press());
+                });
+                textures.finish(&mut out);
+                actions
+            };
+            assert!(paint(&mut textures, &mut focus, &[(ids[0], a), (ids[2], b), (ids[3], c)], vec![], false).is_empty());
+            focus.pause_frame();
+            // Right is held in the old owner while Down provides this return's
+            // mapped edge. Neither direction may inherit the visible fallback.
+            let mut covered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                events: vec![key(Key::ArrowRight, true, false)], ..Default::default()
+            }, |_| {});
+            textures.finish(&mut covered);
+            let rows = [(opener, a), (ids[2], b), (ids[3], c)];
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowDown, true, false)], true).is_empty());
+            assert_eq!(focus.current, Some(opener));
+            if removed {
+                assert!(paint(&mut textures, &mut focus, &rows, vec![], true).is_empty());
+                assert_eq!(focus.current, Some(opener));
+            }
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowRight, true, true)], false).is_empty());
+            assert_eq!(focus.current, Some(opener));
+            // Release only Right: its fresh next press is independent even as
+            // physical Down is still held. The old Down repeat stays fenced.
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowRight, false, false)], false).is_empty());
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowRight, true, false)], false).is_empty());
+            assert_eq!(focus.current, Some(ids[2]));
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowDown, true, true)], false).is_empty());
+            assert_eq!(focus.current, Some(ids[2]));
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowDown, false, false)], false).is_empty());
+            assert!(paint(&mut textures, &mut focus, &rows, vec![key(Key::ArrowDown, true, false)], false).is_empty());
+            assert_eq!(focus.current, Some(ids[3]));
+            assert_eq!(paint(&mut textures, &mut focus, &rows, vec![], true), [ids[3]]);
         }
     }
 

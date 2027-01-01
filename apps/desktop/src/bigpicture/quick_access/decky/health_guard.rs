@@ -966,4 +966,63 @@ mod m46z_outage_tests {
         assert!(guard.can_load(affected));
         assert!(guard.can_load(unseen));
     }
+
+    #[test]
+    fn transient_rpc_votes_expire_while_the_picker_is_away_even_after_manual_reconnect() {
+        let first = Instant::now();
+        let millis = Duration::from_millis(1);
+        let target = "Synthetic intermittent RPC plugin";
+        let sibling = "Synthetic healthy sibling";
+
+        // The same first five spaced observations lead to opposite outcomes
+        // at the inclusive window boundary and one millisecond after it.
+        for (reentry, should_quarantine) in [(first + WINDOW, true), (first + WINDOW + millis, false)] {
+            let mut guard = HealthGuard::new();
+            let mut recovery = DisconnectRecovery::new();
+            for i in 0..MIN_TIMEOUT_OBSERVATIONS - 1 {
+                let at = first + (WINDOW / 10) * i as u32;
+                assert!(guard.record_rpc_timeout_at(target, at).can_load());
+            }
+
+            let outage = reentry - Duration::from_secs(1);
+            assert_eq!(
+                recovery.record_failure(Failure::Timeout, outage),
+                Some(RECONNECT_BACKOFF_SCHEDULE[0]),
+            );
+            let retry_at = outage + RECONNECT_BACKOFF_SCHEDULE[0];
+            assert_eq!(recovery.poll(retry_at), RecoveryDecision::RetryNow { attempt: 1 });
+            recovery.on_attempt_started();
+            assert_eq!(
+                recovery.record_failure(Failure::Interrupted, retry_at),
+                Some(RECONNECT_BACKOFF_SCHEDULE[1]),
+            );
+            assert_eq!(recovery.attempts(), 2);
+            recovery.on_manual_reconnect();
+            assert_eq!(recovery.poll(reentry), RecoveryDecision::Ready);
+            recovery.on_connected();
+
+            // Repeated re-entry projections are readbacks, not new timeout
+            // observations; reconnect does not erase a still-live plugin vote.
+            let expected_live = MIN_TIMEOUT_OBSERVATIONS - 1 - usize::from(!should_quarantine);
+            for _ in 0..3 {
+                let h = guard.health_at(target, reentry);
+                assert_eq!(h.rpc_timeouts_in_window, expected_live);
+                assert_eq!(h.current_quarantine_notice(), None);
+            }
+            let h = guard.record_rpc_timeout_at(target, reentry);
+            assert_eq!(h.rpc_timeouts_in_window, expected_live + 1);
+            let expected_notice = should_quarantine.then_some(RPC_QUARANTINE_NOTICE_KEY);
+            assert_eq!(h.current_quarantine_notice(), expected_notice);
+            assert_eq!(guard.can_load(target), !should_quarantine);
+            assert!(guard.can_load(sibling));
+
+            // Expiry cannot discharge a genuine quarantine, but the expired
+            // partial burst must never strand the otherwise loadable plugin.
+            let later = reentry + WINDOW + millis;
+            let h = guard.health_at(target, later);
+            assert_eq!(h.rpc_timeouts_in_window, 0);
+            assert_eq!(h.current_quarantine_notice(), expected_notice);
+            assert_eq!(guard.can_load(target), !should_quarantine);
+        }
+    }
 }

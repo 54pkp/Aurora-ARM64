@@ -172,9 +172,91 @@ impl ChordDebouncer {
     }
 }
 
+// On Windows the Odin runtime is not compiled. Exercise its actual pure input
+// gate here without D-Bus or a second implementation of the state machine.
+#[cfg(all(test, target_os = "windows"))]
+#[path = "../odin/gate.rs"]
+mod windows_input_gate;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn w53_interrupted_qam_drain_does_not_donate_an_old_release_to_the_next_visit() {
+        use super::windows_input_gate::{Gate, Key, Step};
+
+        for old_guide_up_first in [false, true] {
+            for long_reopen in [false, true] {
+                let mut gate = Gate::default();
+                let start = Instant::now();
+                let t = |ms| start + Duration::from_millis(ms);
+
+                // A late South belongs to the short Guide tap and opens QAM,
+                // not the plain menu; a dedicated shortcut echo must not
+                // queue another activation before the first frame maps.
+                assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(0), None), Step::Acquire);
+                assert_eq!(gate.captured_chord(t(1)), Step::Ignore);
+                assert_eq!(gate.profile_event("ui_guide", 0., t(20)), Step::Ignore);
+                assert_eq!(gate.profile_event("ui_accept", 1., t(24)), Step::Key(Key::Quick));
+                assert_eq!(gate.target_south_shadow(true, t(25)), Step::Ignore);
+                assert_eq!(gate.profile_event("ui_quick", 1., t(26)), Step::Ignore);
+                assert_eq!(gate.profile_event("ui_quick", 0., t(27)), Step::Ignore);
+                gate.mapped();
+                gate.ack();
+                assert_eq!(gate.profile_event("ui_guide", 1., t(50)), Step::Ignore);
+                assert_eq!(gate.closed(t(60)), Step::Ignore);
+                assert!(gate.draining());
+
+                // The real bridge invalidates the gate when the owner changes.
+                // Neither the original tap timer nor the already pending drain
+                // can act on the next owner, even if their old ups arrive late.
+                let (mut retiring, mut guide_down) = (true, true);
+                interrupt_session(&mut retiring, &mut guide_down, || gate.invalidate());
+                assert!(!retiring && !guide_down && !gate.is_captured());
+                assert_eq!(gate.deadline(), None);
+                assert_eq!(gate.due(t(20) + GUIDE_CHORD_WINDOW), Step::Ignore);
+                // The new stream starts before the old drain deadline. It
+                // must not borrow the previous owner's still-high South level.
+                assert_eq!(gate.profile_event_with_target_chords(
+                    "ui_guide", 1., t(150), Some((false, true, false)),
+                ), Step::Ignore);
+                let releases = if old_guide_up_first {
+                    ["ui_guide", "ui_accept"]
+                } else {
+                    ["ui_accept", "ui_guide"]
+                };
+                for (i, key) in releases.into_iter().enumerate() {
+                    assert_eq!(gate.profile_event(key, 0., t(160 + i as u64)), Step::Ignore);
+                }
+                assert_eq!(gate.profile_event("ui_quick", 0., t(165)), Step::Ignore);
+
+                assert_eq!(gate.profile_event_with_target_chords("ui_guide", 1., t(200), Some((false, true, false))), Step::Acquire);
+                assert_eq!(gate.captured_chord(t(201)), Step::Ignore);
+                // The old virtual-target level was still high through capture.
+                // Its eventual release cannot supply a new South action.
+                assert_eq!(gate.target_south_shadow(false, t(202)), Step::Ignore);
+                let (opened, key) = if long_reopen {
+                    assert_eq!(gate.profile_event("ui_guide", 0., t(630)), Step::Key(Key::Guide));
+                    (t(630), Key::Guide)
+                } else {
+                    assert_eq!(gate.profile_event("ui_guide", 0., t(220)), Step::Ignore);
+                    assert_eq!(gate.profile_event("ui_accept", 1., t(224)), Step::Key(Key::Quick));
+                    (t(224), Key::Quick)
+                };
+                gate.mapped();
+                gate.ack();
+                assert_eq!(gate.profile_event("ui_guide", 0., opened), Step::Ignore);
+                assert_eq!(gate.profile_event("ui_quick", 0., opened), Step::Ignore);
+                assert_eq!(gate.due(t(60) + RELEASE_DRAIN_LIMIT), Step::Ignore);
+                assert_eq!(gate.closed(t(920)), if key == Key::Quick { Step::Ignore } else { Step::Release });
+                assert_eq!(gate.profile_event("ui_accept", 0., t(921)), if key == Key::Quick { Step::Release } else { Step::Ignore });
+                assert_eq!(gate.profile_event("ui_accept", 0., t(922)), Step::Ignore);
+                assert!(!gate.is_captured());
+            }
+        }
+    }
 
     #[test]
     fn interrupt_clears_retirement_and_guide_and_does_not_replay_a_chord() {

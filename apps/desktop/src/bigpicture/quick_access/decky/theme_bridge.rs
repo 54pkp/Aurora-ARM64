@@ -1023,4 +1023,63 @@ mod tests {
         assert!(steam_css.contains("transition-duration: 0ms !important;"));
         assert_balanced_braces(&steam_css);
     }
+    #[test]
+    fn changed_visual_cache_during_plugin_return_never_leaks_into_native_style() {
+        let ctx = egui::Context::default();
+        let normal = DeckyVisualPrefs::default();
+        let enlarged = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, true, true, 150);
+        let cache_key = egui::Id::unique(VISUAL_PREF_CACHE_KEY);
+        let css_key = egui::Id::unique("aurora_decky_live_theme_css");
+        let motion_key = egui::Id::unique("aurora_decky_live_reduced_motion");
+        let contrast_key = egui::Id::unique("aurora_decky_live_high_contrast");
+        let scale_key = egui::Id::unique("aurora_decky_live_scale_pct");
+        let native_style = ctx.global_style();
+        let normal_css = normal.render_css_variables();
+
+        let read = |ctx: &egui::Context| {
+            DeckyVisualPrefs::from_ctx(ctx, false, 100).css_for_ctx(ctx, css_key)
+        };
+        assert_eq!(read(&ctx), normal_css);
+
+        let enlarged_cached = format!("{}/* matching cache */", enlarged.render_css_variables());
+        ctx.data_mut(|d| {
+            d.insert_temp(cache_key, enlarged);
+            d.insert_temp(css_key, enlarged_cached.clone());
+            d.insert_temp(motion_key, true);
+            d.insert_temp(contrast_key, true);
+            d.insert_temp(scale_key, 150_u8);
+        });
+        assert_eq!(read(&ctx), enlarged_cached);
+        assert!(enlarged_cached.contains("font-size: 150%;"));
+        assert!(enlarged_cached.contains("--gpFocus-Outline-Width: 4px;"));
+        assert!(enlarged_cached.contains("--gpFocus-Ring: #ffffff;"));
+        assert!(enlarged_cached.contains("transition-duration: 0ms !important;"));
+        assert!(std::sync::Arc::ptr_eq(&native_style, &ctx.global_style()));
+
+        // The host reads in between the settings update and the drawer's
+        // next publish. The previous CSS is still present but is not current.
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        ctx.data_mut(|d| {
+            d.insert_temp(motion_key, false);
+            d.insert_temp(contrast_key, false);
+            d.insert_temp(scale_key, 100_u8);
+        });
+        assert_eq!(read(&ctx), normal_css);
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(css_key)), Some(enlarged_cached.clone()));
+        assert!(normal_css.contains("font-size: 100%;"));
+        assert!(normal_css.contains("--gpFocus-Outline-Width: 2px;"));
+        assert!(normal_css.contains("--gpFocus-Ink: #0e141b;"));
+        assert!(normal_css.contains("scroll-behavior: smooth;"));
+        assert!(!normal_css.contains("0ms !important;"));
+        assert!(std::sync::Arc::ptr_eq(&native_style, &ctx.global_style()));
+
+        // A newly created secondary context must not reuse orphaned CSS
+        // without the corresponding full preference key.
+        let reconnected = egui::Context::default();
+        let reconnected_style = reconnected.global_style();
+        reconnected.data_mut(|d| d.insert_temp(css_key, enlarged_cached));
+        assert_eq!(read(&reconnected), normal_css);
+        assert!(std::sync::Arc::ptr_eq(&reconnected_style, &reconnected.global_style()));
+    }
+
 }

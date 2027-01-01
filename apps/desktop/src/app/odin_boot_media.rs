@@ -97,9 +97,14 @@ fn rescan_needed<I>(
     mut still_missing: impl FnMut(&Path) -> bool,
     mut recheck: impl FnMut(&Path, &I) -> bool,
 ) -> bool {
-    // The whole mount-event batch was consumed together; one rescan covers
-    // every currently verified root, so only one positive witness is needed.
-    batch.into_iter().any(|(root, id)| still_missing(&root) && recheck(&root, &id))
+    // Every consumed root must finish its recheck, including those after
+    // the first positive. An unavailable root is rearmed for a fresh worker
+    // observation; the verified roots still request only one rescan together.
+    let mut needed = false;
+    for (root, id) in batch {
+        needed |= still_missing(&root) && recheck(&root, &id);
+    }
+    needed
 }
 
 fn rescan_arrivals<I: Clone + Eq>(
@@ -389,5 +394,77 @@ mod tests {
         }));
         assert!(rescan_arrivals(&inbox, |_, _| true, |root, id| root == card && *id == 8));
         assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("already drained")));
+    }
+
+    #[test]
+    fn ready_first_root_does_not_spend_a_later_roots_retry() {
+        let first = PathBuf::from("/run/media/player/first");
+        let later = PathBuf::from("/run/media/player/later");
+        let mut initial = LocalState::default();
+        initial.incomplete_scans.extend([first.clone(), later.clone()]);
+        let mut state = Readiness::new();
+        assert!(state.update(1, || missing_roots(&initial)));
+        let old = state.epoch;
+        assert!(state.publish(old, vec![(first.clone(), Some(1)), (later.clone(), Some(7))]));
+        let inbox = Mutex::new(state);
+
+        // The first root remains ready, but the later root has become
+        // unavailable since the worker sampled it. One refresh serves first.
+        let mut checked = Vec::new();
+        assert!(rescan_arrivals(&inbox, |root, generation| {
+            assert_eq!(generation, 1);
+            pending(&initial, root)
+        }, |root, id| {
+            checked.push((root.to_path_buf(), *id));
+            root == first
+        }));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("no fresh availability")));
+
+        // First refresh adds only first. Late output from the old scope is
+        // rejected, but the retained root can retry with fresh evidence.
+        let mut after_first = LocalState::default();
+        after_first.libraries.push(first.clone());
+        after_first.incomplete_scans.push(later.clone());
+        let next = {
+            let mut state = inbox.lock().unwrap();
+            assert!(state.update(2, || missing_roots(&after_first)));
+            assert!(!state.update(1, || panic!("outdated inventory must not be read")));
+            assert!(!state.publish(old, vec![(later.clone(), Some(7))]));
+            let epoch = state.epoch;
+            let _ = state.publish(epoch, vec![(first.clone(), Some(1)), (later.clone(), Some(7))]);
+            epoch
+        };
+        assert!(rescan_arrivals(&inbox, |root, generation| {
+            assert_eq!(generation, 2);
+            pending(&after_first, root)
+        }, |root, id| root == later && *id == 7), "fresh evidence for the later root must trigger one follow-up rescan");
+        assert_eq!(checked, [(first, 1), (later.clone(), 7)]);
+
+        // A repeat poll and a later scan with unchanged roots add no work.
+        let mut state = inbox.lock().unwrap();
+        assert!(!state.update(3, || missing_roots(&after_first)));
+        assert!(!state.publish(next, vec![(later, Some(7))]));
+        drop(state);
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("duplicate rescan")));
+    }
+
+    #[test]
+    fn boot_batch_of_two_verified_roots_does_not_repeat_refresh() {
+        let first = PathBuf::from("/run/media/player/first");
+        let second = PathBuf::from("/run/media/player/second");
+        let mut snapshot = LocalState::default();
+        snapshot.incomplete_scans.extend([first.clone(), second.clone()]);
+        let mut state = Readiness::new();
+        assert!(state.update(1, || missing_roots(&snapshot)));
+        let epoch = state.epoch;
+        let observed = vec![(first.clone(), Some(1)), (second.clone(), Some(7))];
+        assert!(state.publish(epoch, observed.clone()));
+        let inbox = Mutex::new(state);
+        assert!(rescan_arrivals(&inbox, |root, generation| {
+            assert_eq!(generation, 1);
+            pending(&snapshot, root)
+        }, |root, id| (root == first && *id == 1) || (root == second && *id == 7)));
+        assert!(!inbox.lock().unwrap().publish(epoch, observed));
+        assert!(!rescan_arrivals(&inbox, |_, _| true, |_, _| panic!("both already covered")));
     }
 }

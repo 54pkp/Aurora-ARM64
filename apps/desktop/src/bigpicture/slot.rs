@@ -47,6 +47,24 @@ impl<V: PartialEq> Slot<V> {
         self.app == Some(id)
     }
 
+    fn admit_picker(&mut self, id: AppId, soundtrack: bool, needed: impl FnOnce() -> bool) -> bool {
+        // A PICS refresh can resolve the kind without reopening the detail.
+        // A prior game-copy choice must not keep the soundtrack page covered.
+        if soundtrack {
+            if self.active(id) {
+                *self = Self::default();
+            }
+            return false;
+        }
+        if !self.active(id) {
+            if !needed() {
+                return false;
+            }
+            *self = Self { app: Some(id), picked: None };
+        }
+        true
+    }
+
     fn resolve<'a>(
         &self,
         id: AppId,
@@ -138,6 +156,10 @@ pub(super) fn needs_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bo
     if crate::builtin::is_soundtrack_app(&app.state, &app.local, id) {
         return false;
     }
+    needs_game_picker(ctx, app, id)
+}
+
+fn needs_game_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bool {
     if multiple(app, id) {
         return true;
     }
@@ -183,14 +205,9 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             return None;
         }
     };
-    if !bp.slot.active(id) {
-        if !needs_picker(ui.ctx(), f.app, id) {
-            return None;
-        }
-        bp.slot = Slot {
-            app: Some(id),
-            picked: None,
-        };
+    let soundtrack = crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id);
+    if !bp.slot.admit_picker(id, soundtrack, || needs_game_picker(ui.ctx(), f.app, id)) {
+        return None;
     }
     if bp.slot.selected(f.app, id).is_some() {
         return None;
@@ -400,6 +417,33 @@ mod tests {
         bp.slot.app = Some(42);
         bp.open(Page::GameManage(42), 4.0);
         assert!(bp.slot.active(42));
+    }
+
+    #[test]
+    fn m49g_late_soundtrack_kind_retires_only_its_game_copy_visit() {
+        let mut slot = Slot::<u64>::default();
+        assert!(slot.admit_picker(42, false, || true));
+        assert!(slot.active(42));
+        slot.picked = Some(Pick { owner: 7, root: "/sd".into(), dir: "/sd/game".into(), volume: 3 });
+
+        // Browsing another soundtrack cannot adopt or erase this choice.
+        assert!(!slot.admit_picker(43, true, || panic!("soundtrack copy discovery")));
+        assert!(slot.active(42));
+        assert_eq!(slot.picked.as_ref().map(|pick| pick.volume), Some(3));
+
+        // Confirming this AppID as music in-place must expose its real page
+        // immediately, without selecting a replacement game volume.
+        assert!(!slot.admit_picker(42, true, || panic!("soundtrack copy discovery")));
+        assert!(!slot.active(42));
+        assert!(slot.picked.is_none());
+        assert!(!slot.admit_picker(42, true, || panic!("soundtrack copy discovery")));
+
+        // A later ordinary game visit is genuinely fresh.
+        assert!(!slot.admit_picker(42, false, || false));
+        assert!(slot.admit_picker(42, false, || true));
+        assert!(slot.active(42));
+        assert!(slot.picked.is_none());
+        assert!(slot.admit_picker(42, false, || panic!("unchanged active game visit")));
     }
 
     #[test]

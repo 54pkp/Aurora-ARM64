@@ -864,6 +864,97 @@ mod tests {
     }
 
     #[test]
+    fn m49d_private_app_late_ack_and_readback_cannot_cross_views() {
+        use std::future::{Future, poll_fn};
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let old = scope();
+        let new = PrivateAppScope::from_owned_selection(8, 20, 21, 22, 42, &[100, 101]).unwrap();
+        let prior = snapshot(old.clone(), payload(&[42, 100, 101])).unwrap();
+
+        for (waiting_readback, switch_owner) in [(false, false), (false, true), (true, false), (true, true)] {
+            // The lease deliberately changes even when a reopened view has exactly
+            // the former app/owner/connection scope.
+            let active = Cell::new(Some((1, &old)));
+            let toggle_ready = Cell::new(waiting_readback);
+            let readback_ready = Cell::new(false);
+            let writes = Cell::new(0);
+            let reads = Cell::new(0);
+            let mut old_job = std::pin::pin!(change_once(
+                prior.scope(), false, None,
+                || {
+                    if active.get() == Some((1, prior.scope())) {
+                        Ok(())
+                    } else {
+                        Err(PrivateAppError::ScopeChanged)
+                    }
+                },
+                |request| {
+                    writes.set(writes.get() + 1);
+                    assert_eq!(request.app_ids, [42, 100, 101]);
+                    assert_eq!(request.private, Some(false));
+                    poll_fn(|_| {
+                        if toggle_ready.get() {
+                            Poll::Ready(Ok(ToggleAppPrivacyResponse {}))
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    poll_fn(|_| if readback_ready.get() {
+                        // This old reply would otherwise verify the unhide.
+                        Poll::Ready(Ok(payload(&[])))
+                    } else { Poll::Pending })
+                },
+            ));
+            assert!(matches!(old_job.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!((writes.get(), reads.get()), (1, usize::from(waiting_readback)));
+
+            active.set(None); // Cancel before the suspended result arrives.
+            let scope_now = if switch_owner { &new } else { &old };
+            active.set(Some((2, scope_now)));
+            toggle_ready.set(true);
+            readback_ready.set(true);
+            let result = match old_job.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => result,
+                Poll::Pending => panic!("late synthetic reply was made ready"),
+            };
+            let expected = if waiting_readback {
+                PrivateAppChangeError::ReadbackUnconfirmed(PrivateAppError::ScopeChanged)
+            } else {
+                PrivateAppChangeError::ToggleUnconfirmed(PrivateAppError::ScopeChanged)
+            };
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!((writes.get(), reads.get()), (1, usize::from(waiting_readback)));
+            assert_eq!(prior.is_private(42), Some(true));
+
+            let mut new_job = std::pin::pin!(change_once(
+                scope_now, true, None,
+                || {
+                    assert_eq!(active.get().map(|(lease, scope)| (lease, scope.owner())), Some((2, scope_now.owner())));
+                    Ok(())
+                },
+                |request| {
+                    assert_eq!(request.app_ids, [42, 100, 101]);
+                    assert_eq!(request.private, Some(true));
+                    ready(Ok(ToggleAppPrivacyResponse {}))
+                },
+                || ready(Ok(payload(&[42, 100, 101, 666]))),
+            ));
+            let Poll::Ready(Ok(current)) = new_job.as_mut().poll(&mut cx) else {
+                panic!("current confirmed request must consume its own readback");
+            };
+            assert!(current.scope() == scope_now);
+            assert_eq!(current.is_private(42), Some(true));
+            assert_eq!(current.is_private(666), None);
+        }
+    }
+
+
+    #[test]
     fn m28z_private_app_selection_family_dlc_and_conflicting_depot_guards() {
         use std::collections::BTreeMap;
         let depot = |id, dlc_app| model::DepotInfo {

@@ -1944,6 +1944,150 @@ mod tests {
     }
 
     #[test]
+    fn m49c_saver_wake_mixed_repeat_restarts_neutral_and_returns_fresh_input() {
+        use egui::{Key, Modifiers, PointerButton, TouchPhase};
+
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let now = Instant::now();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let row = egui::Rect::from_min_size(egui::pos2(24.0, 32.0), egui::vec2(180.0, 56.0));
+        let point = row.center();
+        let pointer = |pressed| Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(7),
+            id: egui::TouchId(1),
+            phase,
+            pos: point,
+            force: None,
+        };
+        let key = |pressed, repeat| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+
+        // Each step feeds the real ROOT pad boundaries before the saver
+        // intercept and a real egui button. Inspect both input streams.
+        let mut elapsed = Duration::ZERO;
+        let mut step = |name: &str,
+                        events: Vec<Event>,
+                        pad: Option<Press>,
+                        confirm: Option<bool>,
+                        relayout: bool,
+                        blocked: bool,
+                        clicked: bool| {
+            elapsed += Duration::from_millis(17);
+            let mut observations = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(elapsed.as_secs_f64()),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    let pass = ctx.current_pass_index();
+                    let frame = ctx.cumulative_frame_nr();
+                    let (pad_taken, confirm_taken) = if pass == 0 {
+                        (pad.map(|press| consume_pad_wake(&ctx, press)),
+                         confirm.map(|edge| consume_pad_confirm_wake(&ctx, edge)))
+                    } else { (None, None) };
+                    let mut saver = ctx
+                        .data(|data| data.get_temp::<Saver>(state_id()))
+                        .unwrap_or_default();
+                    let (edge, held) = inputs(&ctx);
+                    let busy = edge || held || saver.wake;
+                    let swallowed = if saver.started.is_some() && busy {
+                        saver.retire_cover_for_wake(frame, now + elapsed, busy)
+                    } else {
+                        saver.fence.active && saver.drain_wake(frame, now + elapsed, busy)
+                    };
+                    if swallowed {
+                        remove_saver_ui_edges(&ctx);
+                        ui.disable();
+                    }
+                    let (mapped, raw) = ctx.input(|input| {
+                        (
+                            input.events.iter().any(saver_ui_edge),
+                            input.raw.events.iter().any(saver_ui_edge),
+                        )
+                    });
+                    let response = ui.interact(
+                        row,
+                        Id::new("m49c-returned-saver-row"),
+                        egui::Sense::click(),
+                    );
+                    observations.push((
+                        frame, swallowed, response.clicked(), pad_taken, confirm_taken, mapped, raw,
+                    ));
+                    ctx.data_mut(|data| data.insert_temp(state_id(), saver));
+                    if relayout && pass == 0 {
+                        ctx.request_discard("first neutral saver layout; not a second frame");
+                    }
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(observations.len(), if relayout { 2 } else { 1 }, "{name}");
+            let first_frame = observations[0].0;
+            for (pass, (frame, swallowed, actual_click, pad_taken, confirm_taken, mapped, raw))
+                in observations.into_iter().enumerate()
+            {
+                assert_eq!(frame, first_frame, "{name}: same physical frame");
+                assert_eq!(swallowed, blocked, "{name}: saver ownership on pass {pass}");
+                assert_eq!(actual_click, clicked, "{name}: returned row on pass {pass}");
+                if pass == 0 {
+                    assert_eq!(pad_taken, pad.map(|_| blocked), "{name}: Press delivery");
+                    assert_eq!(confirm_taken, confirm.map(|_| blocked), "{name}: ConfirmDown delivery");
+                }
+                if blocked {
+                    assert!(!mapped && !raw, "{name}: wake edges drained from both paths");
+                } else if clicked {
+                    assert!(mapped && raw, "{name}: new release visible to both paths");
+                }
+            }
+        };
+
+        step("register a real click target", vec![Event::PointerMoved(point)], None, None, false, false, false);
+        ctx.data_mut(|data| {
+            data.insert_temp(state_id(), Saver { started: Some(now), ..Saver::default() });
+        });
+        step(
+            "touch is the first wake edge",
+            vec![touch(TouchPhase::Start), pointer(true)],
+            None, None, false, true, false,
+        );
+        assert!(ctx.data(|data| data.get_temp::<Saver>(state_id()).unwrap().started.is_none()));
+        step("silent held touch", vec![], None, None, false, true, false);
+        step("joined keyboard and pad", vec![key(true, false)], Some(Press::A), Some(true), false, true, false);
+        step(
+            "old contact releases while keyboard repeats",
+            vec![touch(TouchPhase::End), pointer(false), key(true, true)],
+            Some(Press::A), None, false, true, false,
+        );
+        step("held key without events", vec![], None, None, false, true, false);
+        step("old key and confirm release", vec![key(false, false)], None, Some(false), false, true, false);
+        step("first neutral plus discarded pass", vec![], None, None, true, true, false);
+        // An old confirm pulse arriving after one neutral frame restarts the
+        // fence. Its release tap is a gesture even when down=false.
+        step("late repeated pad and confirm tap", vec![], Some(Press::A), Some(true), false, true, false);
+        step("new first neutral", vec![], None, None, false, true, false);
+        step("distinct second neutral releases", vec![], None, None, false, false, false);
+        step("new pad press and confirm reach ROOT", vec![], Some(Press::A), Some(true), false, false, false);
+        step("new touch goes down", vec![touch(TouchPhase::Start), pointer(true)], None, None, false, false, false);
+        step("new touch clicks only on release", vec![touch(TouchPhase::End), pointer(false)], None, None, false, false, true);
+    }
+
+    #[test]
     fn w52_saver_native_touch_only_stays_busy_until_release() {
         use egui::{Modifiers, PointerButton, TouchPhase};
         let ctx = Context::default();

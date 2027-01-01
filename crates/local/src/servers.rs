@@ -335,6 +335,81 @@ mod tests {
     }
 
     #[test]
+    fn empty_history_round_trips_without_synthesizing_a_row() {
+        let empty = ServerBrowserLists::default();
+        for input in ["", "\u{feff} \n\t", r#""Filters" { "Favorites" {} "History" {} }"#] {
+            assert_eq!(parse_vdf(input).unwrap(), empty);
+            assert_eq!(parse_vdf(&write_vdf(&empty, Some(input))).unwrap(), empty);
+        }
+    }
+
+    #[test]
+    fn history_keeps_unicode_and_separate_ports_across_invalid_rows() {
+        let input = r#""Filters"
+{
+    "History"
+    {
+        "10" { "address" "192.0.2.14:27016" "name" "峡谷 🎮" "appid" "730" "gamedir" "arena" "LastPlayed" "90" }
+        "1" "not an object"
+        "2" { "address" " 192.0.2.14:27015 " "name" "Café Север" "appid" "440" "gamedir" "arena2" "LastPlayed" "101" }
+        "3" { "name" "missing address" }
+        "4" { "address" "  " "name" "blank address" }
+        "5" { "address" { "unexpected" "object" } }
+    }
+    "Favorites" {}
+}
+"#;
+        let first = SavedServer {
+            addr: "192.0.2.14:27015".into(),
+            name: "Café Север".into(),
+            app_id: 440,
+            game_dir: "arena2".into(),
+            last_played: 101,
+        };
+        let second = SavedServer {
+            addr: "192.0.2.14:27016".into(),
+            name: "峡谷 🎮".into(),
+            app_id: 730,
+            game_dir: "arena".into(),
+            last_played: 90,
+        };
+        let expected = ServerBrowserLists {
+            favorites: vec![],
+            history: vec![first.clone(), second.clone()],
+        };
+        let parsed = parse_vdf(input).unwrap();
+        assert_eq!(parsed, expected);
+        let serialized = write_vdf(&parsed, Some(input));
+        assert_eq!(parse_vdf(&serialized).unwrap(), expected);
+
+        // Exercise the actual record/save/load entry points on a synthetic root.
+        // Refreshing one port must not evict the sibling on the same host.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sir-server-port-history-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = history_path(&dir, 42);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, input).unwrap();
+        assert_eq!(load_lists(&dir, 42), expected);
+        let recorded = record_history(
+            &dir,
+            42,
+            SavedServer { addr: second.addr.clone(), last_played: 202, ..Default::default() },
+        )
+        .unwrap();
+        let updated = ServerBrowserLists {
+            favorites: vec![],
+            history: vec![SavedServer { last_played: 202, ..second }, first],
+        };
+        assert_eq!(recorded, updated);
+        assert_eq!(load_lists(&dir, 42), updated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn server_updates_preserve_incomplete_or_unreadable_history() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("sir-server-errors-{}-{stamp}", std::process::id()));

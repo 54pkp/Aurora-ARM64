@@ -1578,4 +1578,116 @@ mod tests{
         assert!(fresh.pending.is_none() && proof.try_recv().is_err());
     }
 
+
+    #[test]
+    fn m48y_covers_discard_old_move_and_reentry_delivers_only_fresh_motion() {
+        // Drive the same reset used at the owning ROOT cover/launch boundary,
+        // without touching the process-wide observer, a pad, or a compositor.
+        let mut state = Observer::new();
+        let original = Key::new(41, 7, 42, 12).unwrap();
+        let original_scope = (41, 7, 42, 12);
+
+        for (surface, already_flushed) in [("STEAM/QAM", false), ("OSK/HOME", true)] {
+            let mut wire = m44r_observed_wire();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let shared = wire.shared.clone();
+            state.key = Some(original);
+            state.worker = Some(Worker { shared: shared.clone(), commands: tx.clone() });
+            state.used_serial = 1;
+            let now = Instant::now();
+            let ticket = shared.current(now).unwrap();
+            let foreground = ForegroundProof::verified(original, state.key, shared.clone(), ticket, now).unwrap();
+            let gate = Arc::new(AtomicBool::new(true));
+            let sink = relative_sink(shared.clone(), tx, target(), gate.clone());
+            let _original_receipt = sink(-2, 1, None).expect("current motion before cover");
+            let mut motion = rx.try_recv().unwrap();
+            // Isolate a cover reset from ordinary timeout in this synthetic batch.
+            motion.deadline = Instant::now() + FOCUS_MAX_AGE;
+            let (reply, proof) = mpsc::sync_channel(1);
+            motion.reply = reply;
+            let mut buffered = Vec::new();
+            let mut flushed = Vec::new();
+            wire.submit_with(motion, |req| match req {
+                WireRequest::Move { epoch, seq, dx, dy } => {
+                    buffered.push((epoch, seq, dx, dy));
+                    Ok(())
+                }
+                _ => Err(invalid()),
+            }).unwrap();
+            assert_eq!(buffered, [(4, 1, -2, 1)], "{surface}");
+            assert!(foreground.matches(original_scope));
+            if already_flushed {
+                wire.flush_with(|| { flushed.append(&mut buffered); Ok(()) }).unwrap();
+                assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+                assert!(matches!(proof.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            }
+
+            state.reset(); // menu, OSK or return HOME revokes the old worker
+            assert_eq!(state.key, None);
+            assert!(state.worker.is_none() && state.active.is_none());
+            assert_eq!(state.used_serial, 0);
+            assert!(!foreground.matches(original_scope), "{surface}");
+            assert!(!shared.live(Instant::now()), "{surface}");
+            if already_flushed {
+                assert!(wire.settle().is_err(), "late ACK must not win: {surface}");
+                assert_eq!(flushed, [(4, 1, -2, 1)], "never flush a second copy");
+            } else {
+                assert!(wire.flush_with(|| { flushed.append(&mut buffered); Ok(()) }).is_err());
+                assert!(flushed.is_empty(), "buffered motion must not reach the old target");
+            }
+            assert_eq!(proof.try_recv().unwrap(), None, "{surface}");
+            assert!(matches!(proof.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+            assert!(wire.pending.is_none() && !gate.load(Acquire));
+            assert!(sink(-2, 1, None).is_none());
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+
+        // The same AppID can be launched again; it gets a fresh worker/epoch.
+        let fresh_key = Key::new(41, 7, 42, 13).unwrap();
+        let fresh_scope = (41, 7, 42, 13);
+        let new_target = Target { epoch: 5, ..target() };
+        let shared = Arc::new(Shared::new().unwrap());
+        let mut fresh = idle_wire(shared.clone());
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.key = Some(fresh_key);
+        state.worker = Some(Worker { shared: shared.clone(), commands: tx.clone() });
+        assert!(fresh.pending.is_none() && fresh.next_seq == 0);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        let now = Instant::now();
+        assert!(fresh.observations.begin(now));
+        assert!(fresh.observations.accept(5, 7, 3, 1, "fixture".into(), now));
+        fresh.settle().unwrap();
+        let ticket = shared.current(now).unwrap();
+        let foreground = ForegroundProof::verified(fresh_key, state.key, shared.clone(), ticket, now).unwrap();
+        assert!(!foreground.matches(original_scope));
+        assert!(foreground.matches(fresh_scope));
+
+        let gate = Arc::new(AtomicBool::new(true));
+        let sink = relative_sink(shared, tx, new_target, gate.clone());
+        let _fresh_receipt = sink(3, -1, None).expect("first new motion must not be lost");
+        let mut motion = rx.try_recv().unwrap();
+        motion.deadline = Instant::now() + FOCUS_MAX_AGE;
+        let (reply, proof) = mpsc::sync_channel(1);
+        motion.reply = reply;
+        let mut delivered = Vec::new();
+        fresh.submit_with(motion, |req| match req {
+            WireRequest::Move { epoch, seq, dx, dy } => {
+                delivered.push((epoch, seq, dx, dy));
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }).unwrap();
+        fresh.flush_with(|| Ok(())).unwrap();
+        let pending = fresh.pending.as_mut().unwrap();
+        assert!(!pending.accept_ack(4, 1, 1), "old epoch cannot confirm the new move");
+        assert!(pending.accept_ack(5, 1, 1));
+        assert!(!pending.accept_ack(5, 1, 1), "duplicate ACK must not be counted");
+        fresh.settle().unwrap();
+        fresh.settle().unwrap();
+        assert_eq!(delivered, [(5, 1, 3, -1)]);
+        assert!(proof.try_recv().unwrap().is_some());
+        assert!(matches!(proof.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(gate.load(Acquire) && fresh.pending.is_none());
+    }
 }

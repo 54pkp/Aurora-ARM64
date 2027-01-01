@@ -204,7 +204,7 @@ fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8) -> 
     value
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EditionCopy {
     Loading,
     Busy,
@@ -346,13 +346,17 @@ fn quote_witness(
     row: Id, group: (Option<&str>, Option<&str>), name: &str,
     price: RowPriceState, free: bool, receipt: Option<DisplayReceipt<'_>>,
 ) -> Id {
-    let terms = match receipt {
-        Some(DisplayReceipt::Ready(terms)) => Some((terms.initial, terms.discount)),
-        _ => None,
+    // A Loading/Busy/Retry receipt can change the visible read instruction
+    // even when it still maps to PresentedAction::Read. Fence that old edge
+    // without storing provider contents or changing existing read admission.
+    let (terms, status) = match receipt {
+        Some(DisplayReceipt::Ready(terms)) => (Some((terms.initial, terms.discount)), None),
+        Some(DisplayReceipt::Status(copy)) => (None, Some(copy)),
+        None => (None, None),
     };
     // A package can move into another provider group without relocating its
     // card. Keep focus identity, but retire the edge from the old grouping.
-    row.with((group, name, price, free && price == RowPriceState::Quoted(0), terms))
+    row.with((group, name, price, free && price == RowPriceState::Quoted(0), terms, status))
 }
 
 fn member_offer(row: Id, terms: DisplayTerms<'_>) -> Id {
@@ -1697,6 +1701,103 @@ mod tests {
                 bp.focus.current = Some(ids[1]);
                 assert_eq!(frame(&mut bp, "C", vec![], true).0, Some(8),
                     "another group's replacement must not eat the independent A");
+            });
+        }
+    }
+
+
+    #[test]
+    fn m48s_edition_refresh_retires_stale_read_status_confirm() {
+        use crate::bigpicture::Page;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1200.0, 1000.0));
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::StoreApp(42), 0.0);
+                let state = state();
+                let details = details(42, "USD");
+                let scope = Scope::current(&state, &details, 42, false, 9,
+                    bp.page_focus_epoch, lang.steam_name()).unwrap();
+                let ids = [scope.row_id(7), scope.row_id(8)];
+                let fallback = Id::unique("m48s ordinary Store action; fixture never invokes it");
+                let groups = [EditionGroup { key: None, title: None, packages: vec![
+                    package(7, Some("Edition A"), Some((1100, "USD"))),
+                    package(8, Some("Edition B"), Some((3300, "USD"))),
+                ] }];
+                let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
+                    Some(groups.as_slice())).unwrap();
+                bp.focus.current = Some(ids[0]);
+                let mut tick = 0.0;
+                let mut frame = |bp: &mut BigPicture, status: EditionCopy, events: Vec<Event>, confirm| {
+                    tick += 0.1;
+                    let mut inspect = None;
+                    let mut fallback_activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(tick), events, focused: true,
+                        ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        let clip = ui.clip_rect().intersect(screen);
+                        let mut y = 36.0;
+                        inspect = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                            Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                            ComparisonPaint { start: 36.0, left: 20.0, width: 1100.0,
+                                s: 1.0, text_factor: 1.0, clip },
+                            |package| (package == 7).then_some(DisplayReceipt::Status(status)));
+                        let main = Rect::from_min_size(pos2(20.0, y), egui::vec2(300.0, 56.0));
+                        fallback_activated = bp.focus.item(ui, fallback, main, clip, Place::Page).activated;
+                        bp.focus.end(&ids, fallback);
+                    });
+                    let labels = textures.with_frame(&mut out, |_, output| {
+                        output.shapes.iter().filter_map(|entry| match &entry.shape {
+                            egui::Shape::Text(shape) if !shape.galley.elided && entry.clip_rect.is_positive() =>
+                                Some(shape.galley.job.text.clone()),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    });
+                    assert!(!fallback_activated && bp.store_handoff.is_none());
+                    let a = labels.iter().find(|label| label.contains("11.00 USD")).unwrap();
+                    let b = labels.iter().find(|label| label.contains("33.00 USD")).unwrap();
+                    assert!(a.contains(status.text(lang)) && !b.contains(status.text(lang)));
+                    for other in [EditionCopy::Loading, EditionCopy::Busy, EditionCopy::Retry] {
+                        if other != status { assert!(!a.contains(other.text(lang))); }
+                    }
+                    let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                    assert_eq!(memo.ids, ids);
+                    assert_eq!(memo.actions, [PresentedAction::Read; 2]);
+                    (inspect, memo.rects)
+                };
+                let (_, initial) = frame(&mut bp, EditionCopy::Loading, vec![], false);
+                frame(&mut bp, EditionCopy::Loading, vec![], false);
+                let point = initial[0].center();
+                let button = |pressed, pos| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let contact = |id, phase, pos| Event::Touch {
+                    device_id: TouchDeviceId(43), id: TouchId(id), phase, pos, force: None,
+                };
+                let down = |id, pos| vec![contact(id, TouchPhase::Start, pos),
+                    Event::PointerMoved(pos), button(true, pos)];
+                let up = |id, pos| vec![contact(id, TouchPhase::End, pos), button(false, pos)];
+                assert_eq!(frame(&mut bp, EditionCopy::Loading, down(1, point), false).0, None);
+                let (stale, retry_rows) = frame(&mut bp, EditionCopy::Retry, vec![], true);
+                assert_eq!(stale, None, "an old A must not act on the newly shown retry instruction");
+                assert_eq!(frame(&mut bp, EditionCopy::Retry, up(1, point), false).0, None);
+                assert_eq!(bp.focus.current, Some(ids[0]));
+                let current = retry_rows[0].center();
+                assert_eq!(frame(&mut bp, EditionCopy::Retry, down(2, current), false).0, None);
+                assert_eq!(frame(&mut bp, EditionCopy::Retry, up(2, current), false).0, Some(7));
+                assert_eq!(frame(&mut bp, EditionCopy::Busy, vec![], true).0, None);
+                assert_eq!(frame(&mut bp, EditionCopy::Busy, vec![], true).0, Some(7));
+                bp.focus.current = Some(ids[1]);
+                assert_eq!(frame(&mut bp, EditionCopy::Loading, vec![], true).0, Some(8),
+                    "another package's status refresh cannot eat the same stable neighbor A");
             });
         }
     }

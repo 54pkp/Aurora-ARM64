@@ -262,6 +262,240 @@ mod tests {
         assert_eq!(observe(&key_then_touch), Some(Touch));
     }
 
+    #[test]
+    fn m49g_footer_mixed_input_keeps_last_edge_and_repaints_chord_fallback() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        for dpr in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let finger = pos2(186.0, 110.0);
+            let touch = |phase| Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(2),
+                phase,
+                pos: finger,
+                force: None,
+            };
+            let projected = |pressed| Event::PointerButton {
+                pos: finger,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let key = |key, physical_key, repeat, modifiers| Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat,
+                modifiers,
+            };
+            let release = Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let chord = SteamGlyph::key_chord("Shift+Ctrl+K").expect("configured keyboard chord");
+            // Accepted pad edges are already scoped by the caller. A raw event
+            // batch proving no fresh source must not replace the last modality.
+            let steps = [
+                (
+                    true,
+                    vec![],
+                    HintInputContext::Pad,
+                    GlyphFamily::Xbox,
+                    "B",
+                    None,
+                ),
+                (
+                    false,
+                    vec![Event::PointerMoved(pos2(186.1, 110.1))],
+                    HintInputContext::Pad,
+                    GlyphFamily::Xbox,
+                    "B",
+                    None,
+                ),
+                (
+                    false,
+                    vec![
+                        touch(TouchPhase::Start),
+                        Event::PointerMoved(finger),
+                        projected(true),
+                    ],
+                    HintInputContext::Touch,
+                    GlyphFamily::Xbox,
+                    "B",
+                    None,
+                ),
+                (
+                    false,
+                    vec![touch(TouchPhase::End), projected(false), Event::PointerGone],
+                    HintInputContext::Touch,
+                    GlyphFamily::Xbox,
+                    "B",
+                    None,
+                ),
+                (
+                    false,
+                    vec![key(Key::Escape, Some(Key::Escape), false, Modifiers::NONE)],
+                    HintInputContext::Keyboard,
+                    GlyphFamily::Keyboard,
+                    "Esc",
+                    Some(chord),
+                ),
+                (
+                    false,
+                    vec![
+                        Event::PointerMoved(pos2(186.2, 110.2)),
+                        key(Key::Escape, None, false, Modifiers::NONE),
+                        key(Key::Home, Some(Key::Home), false, Modifiers::CTRL),
+                        key(Key::F12, Some(Key::F12), false, Modifiers::NONE),
+                        key(Key::Escape, Some(Key::Escape), true, Modifiers::NONE),
+                        release,
+                    ],
+                    HintInputContext::Keyboard,
+                    GlyphFamily::Keyboard,
+                    "Esc",
+                    None,
+                ),
+                (
+                    true,
+                    vec![],
+                    HintInputContext::Pad,
+                    GlyphFamily::Nintendo,
+                    "A",
+                    None,
+                ),
+                (
+                    false,
+                    vec![Event::PointerMoved(pos2(186.3, 110.3))],
+                    HintInputContext::Pad,
+                    GlyphFamily::Nintendo,
+                    "A",
+                    None,
+                ),
+            ];
+            let mut last = HintInputContext::Unproved;
+            let mut live = GlyphFamily::Xbox;
+            let map = super::super::super::input::key_map(false);
+            for (
+                frame,
+                (accepted_pad, events, wanted_hint, wanted_family, back_ink, configured_chord),
+            ) in steps.into_iter().enumerate()
+            {
+                if accepted_pad {
+                    last = HintInputContext::Pad;
+                    live = wanted_family;
+                }
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 220.0))),
+                    events,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpr);
+                let mut occupied = Vec::new();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    occupied.clear();
+                    let observed = ui.input(|input| {
+                        HintInputContext::observe(&input.events, |k| {
+                            map.iter().any(|(key, _)| *key == k)
+                        })
+                    });
+                    if !accepted_pad {
+                        last = observed.unwrap_or(last);
+                    }
+                    assert_eq!(last, wanted_hint, "frame {frame}: source");
+                    let pad_mode = effective_steam_pad_mode_for_input(
+                        ButtonHintMode::Auto,
+                        true,
+                        1,
+                        Device::Pad,
+                        true,
+                        last,
+                    );
+                    let presentation = PromptPresentation::capture(pad_mode, true, || {
+                        assert!(pad_mode, "desktop presentation must not consult live pad");
+                        (Some(live), false)
+                    });
+                    assert_eq!(presentation.family, wanted_family, "frame {frame}: family");
+                    let menu = if pad_mode {
+                        presentation.glyph(Press::Guide)
+                    } else {
+                        configured_chord.unwrap_or_else(|| presentation.glyph(Press::Guide))
+                    };
+                    for (x, glyph, label) in [
+                        (20.0, presentation.glyph(Press::B), "Retour"),
+                        (185.0, menu, "Menu"),
+                    ] {
+                        let painter = ui.painter();
+                        let at = pos2(x, 30.0);
+                        let rect = paint_prompt_item(
+                            painter,
+                            at,
+                            glyph,
+                            label,
+                            presentation.family,
+                            GlyphStyle::FooterLight,
+                            1.5,
+                        );
+                        assert!(
+                            (rect.width()
+                                - measure_prompt_item(
+                                    painter,
+                                    glyph,
+                                    label,
+                                    presentation.family,
+                                    1.5,
+                                ))
+                            .abs()
+                                < 0.05
+                        );
+                        occupied.push(rect);
+                    }
+                });
+                textures.finish(&mut out);
+                assert!((out.pixels_per_point - dpr).abs() < 0.01);
+                assert!(!occupied[0].intersects(occupied[1]));
+                let text_at = |rect: Rect| {
+                    out.shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            Shape::Text(text)
+                                if rect.contains_rect(text.visual_bounding_rect()) =>
+                            {
+                                assert!(shape.clip_rect.contains_rect(text.visual_bounding_rect()));
+                                Some(text.galley.job.text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    text_at(occupied[0]),
+                    [back_ink, "RETOUR"],
+                    "frame {frame}: Back ink"
+                );
+                let menu_ink = text_at(occupied[1]);
+                if wanted_family == GlyphFamily::Keyboard {
+                    let expected = if configured_chord.is_some() {
+                        "Shift+Ctrl+K"
+                    } else {
+                        "Home"
+                    };
+                    assert_eq!(menu_ink, [expected, "MENU"], "frame {frame}: menu ink");
+                } else {
+                    assert!(menu_ink.contains(&"MENU"));
+                    assert!(!menu_ink.contains(&"Home") && !menu_ink.contains(&"Shift+Ctrl+K"));
+                }
+            }
+        }
+    }
     fn collect_shape<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
         if let Shape::Vec(children) = shape {
             for child in children {

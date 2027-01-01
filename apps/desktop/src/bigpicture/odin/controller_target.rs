@@ -1087,6 +1087,103 @@ mod tests {
     }
 
     #[test]
+    fn m49c_reconnect_snapshot_never_reuses_old_endpoint_ownership() {
+        use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Synthetic transport feeds the actual double-read inventory, type,
+        // name and owner checks. Paths may be permuted, removed or duplicated.
+        let sample = |owner: &str, start: &[(&str, &str)], end: &[(&str, &str)],
+                      unavailable: Option<&str>| {
+            let base = "/org/shadowblip/InputPlumber/devices/target/";
+            let inventories = Cell::new(0);
+            read_target_snapshot(|args| {
+                match args {
+                    ["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                      "org.freedesktop.DBus", "GetNameOwner", "s", INPUTPLUMBER_BUS] =>
+                        Some(format!("s \"{owner}\"")),
+                    ["get-property", found, DEFAULT_COMPOSITE_DEVICE_PATH,
+                      COMPOSITE_DEVICE_INTERFACE, "Name"] if *found == owner =>
+                        Some("s \"AYN Odin 3\"".into()),
+                    ["get-property", found, DEFAULT_COMPOSITE_DEVICE_PATH,
+                      COMPOSITE_DEVICE_INTERFACE, "TargetDevices"] if *found == owner => {
+                        let n = inventories.get();
+                        inventories.set(n + 1);
+                        let items = if n == 0 { start } else { end };
+                        Some(format!("ao {} {}", items.len(), items.iter().map(|(leaf, _)|
+                            format!("\"{base}{leaf}\"")).collect::<Vec<_>>().join(" ")))
+                    }
+                    ["get-property", found, path, "org.shadowblip.Input.Target", "DeviceType"]
+                      if *found == owner => {
+                        let leaf = path.strip_prefix(base)?;
+                        if unavailable == Some(leaf) { return None; }
+                        let (_, kind) = start.iter().find(|(p, _)| *p == leaf)?;
+                        Some(format!("s \"{kind}\""))
+                    }
+                    _ => panic!("unexpected or cross-owner read {args:?}"),
+                }
+            })
+        };
+
+        let a = [("gamepad0", "xb360"), ("mouse0", "mouse")];
+        let reordered = [a[1], a[0]];
+        let duplicate_path = [a[0], a[0]];
+        let duplicate_kind = [a[0], ("gamepad1", "xb360")];
+        let replaced = [("gamepad1", "xb360"), a[1]];
+        let old = sample(":1.4", &a, &reordered, None).unwrap();
+        let same = sample(":1.4", &reordered, &a, None).unwrap();
+        assert_eq!(old.types, ["xb360", "mouse"]);
+        assert_eq!(same.types, ["mouse", "xb360"]);
+        assert_eq!(old.endpoints, same.endpoints);
+        assert!(xbox_trial_source(&old.types));
+
+        let generation = AtomicU64::new(0);
+        let mut endpoints = Some(old.endpoints.clone());
+        note_target_change(endpoints.as_deref(), Some(&same.endpoints), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+
+        assert!(sample(":1.4", &duplicate_path, &duplicate_path, None).is_none());
+        assert!(sample(":1.4", &a, &duplicate_path, None).is_none());
+        assert!(sample(":1.4", &a, &replaced, None).is_none());
+        assert!(sample(":1.4", &a, &a, Some("gamepad0")).is_none());
+        assert!(sample(":1.4", &[], &[], None).is_none());
+        let ambiguous = sample(":1.4", &duplicate_kind, &duplicate_kind, None).unwrap();
+        assert!(!xbox_trial_source(&ambiguous.types),
+            "two different paths advertising the same kind cannot start a trial");
+
+        // A failed or unavailable observation retires the published evidence
+        // exactly once. Re-observing the same logical names is a new sample.
+        retire_target_evidence(&mut endpoints, &generation);
+        assert!(endpoints.is_none());
+        retire_target_evidence(&mut endpoints, &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        let returned = sample(":1.4", &a, &a, None).unwrap();
+        note_target_change(endpoints.as_deref(), Some(&returned.endpoints), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+
+        let desired = vec!["ds5".to_owned(), "mouse".to_owned()];
+        let restored = sample(":1.4", &replaced, &replaced, None).unwrap();
+        let restarted = sample(":1.5", &a, &a, None).unwrap();
+        assert_eq!(old.types, restored.types);
+        assert_eq!(old.types, restarted.types);
+        note_target_change(Some(&returned.endpoints), Some(&restored.endpoints), &generation);
+        note_target_change(Some(&restored.endpoints), Some(&restarted.endpoints), &generation);
+        assert_eq!(generation.load(Ordering::Acquire), 4);
+
+        // This is the existing production write planner used by the switcher:
+        // a changed owner or endpoint path cannot inherit a retired restore.
+        assert_eq!(target_write_plan(false, Some(&old.endpoints), &old.endpoints,
+            &old.types, &desired), TargetWrite::Write);
+        for changed in [&restored, &restarted, &ambiguous] {
+            assert_eq!(target_write_plan(false, Some(&old.endpoints), &changed.endpoints,
+                &changed.types, &desired), TargetWrite::Superseded);
+        }
+        assert_eq!(target_write_plan(false, Some(&old.endpoints), &same.endpoints,
+            &same.types, &old.types), TargetWrite::Unchanged);
+    }
+
+    #[test]
     fn w52_target_evidence_hard_expiry_uses_observation_not_delivery() {
         use std::time::{Duration, Instant};
         let observed = Instant::now();

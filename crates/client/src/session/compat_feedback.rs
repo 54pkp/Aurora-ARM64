@@ -1074,6 +1074,7 @@ mod tests {
     // Scripted CM result/body only; neither a Connection nor any credentials
     // are constructed. Read fixtures run the production decoder.
     pub(super) struct Tape {
+        app: AppId,
         bodies: Mutex<VecDeque<&'static [u8]>>,
         calls: Mutex<Vec<Call>>,
         write: Result<(), Error>,
@@ -1082,7 +1083,11 @@ mod tests {
     }
     impl Tape {
         fn new(reads: &[&'static [u8]]) -> Self {
+            Self::for_app(APP, reads)
+        }
+        fn for_app(app: AppId, reads: &[&'static [u8]]) -> Self {
             Self {
+                app,
                 bodies: Mutex::new(reads.iter().copied().collect()),
                 calls: Mutex::new(Vec::new()),
                 write: Ok(()),
@@ -1091,7 +1096,7 @@ mod tests {
             }
         }
         fn log(&self, app: NonZeroU32, call: Call) {
-            assert_eq!(app.get(), APP);
+            assert_eq!(app.get(), self.app);
             let mut calls = self.calls.lock().unwrap();
             calls.push(call);
             if Some(calls.len()) == self.retire_after {
@@ -1136,7 +1141,7 @@ mod tests {
         };
         work.perform(|scope, life, deadline| {
             assert_eq!(scope.owner, OWNER);
-            assert_eq!(scope.app, APP);
+            assert_eq!(scope.app, tape.app);
             Ok(Arc::new(Request {
                 service: Transport::Fixture(tape.clone()),
                 deadline,
@@ -1708,6 +1713,91 @@ mod tests {
         assert_eq!(reopened.poll(&s, APP), Event::ConfirmedOpinion(decode_state(DISAGREE).unwrap()));
         denied.check(&[Call::Read, Call::Read, Call::Set(choice)]);
         recovered.check(&[Call::Read, Call::Read, Call::Set(choice), Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn m49c_switching_app_cancels_old_confirmation_without_spending_new_review() {
+        const NEXT: AppId = APP + 1;
+        let s = page_state(OWNER, 11);
+        let old_tape = Arc::new(Tape::new(&[FRESH]));
+        let mut next_tape = Tape::for_app(NEXT, &[FRESH, FRESH, DISAGREE]);
+        *next_tape.lane.get_mut().unwrap() = old_tape.lane.lock().unwrap().clone();
+        let next_tape = Arc::new(next_tape);
+        let choice = Choice::Disagree(Reasons::selected([Reason::Stability, Reason::Input]));
+
+        let (mut old, read) = s.open_compatibility_feedback(APP).unwrap();
+        drive(read, OWNER, 11, true, &old_tape).await;
+        let foreign = old.review(&s, APP, choice).unwrap();
+        let old_review = old.review(&s, APP, choice).unwrap();
+        let old_confirm = old.confirm(&s, APP, old_review).unwrap();
+
+        // The first poll on another card revokes the queued old action. The
+        // client has not called the service for an explicit confirmation yet.
+        assert_eq!(old.poll(&s, NEXT), Event::Failed(Error::Expired));
+        let (mut next, read) = s.open_compatibility_feedback(NEXT).unwrap();
+        drive(read, OWNER, 11, true, &next_tape).await;
+        let seen = decode_state(FRESH).unwrap();
+        assert_eq!(next.poll(&s, NEXT), Event::Ready(seen));
+        let next_review = next.review(&s, NEXT, choice).unwrap();
+        assert!(next.confirm(&s, NEXT, foreign).is_none());
+        assert_eq!(next.poll(&s, NEXT), Event::Reviewing { observed: seen, choice });
+
+        drive(old_confirm.clone(), OWNER, 11, true, &old_tape).await;
+        drive(old_confirm, OWNER, 11, true, &old_tape).await;
+        old_tape.check(&[Call::Read]);
+        next_tape.check(&[Call::Read]);
+        assert!(old.review(&s, APP, Choice::Agree).is_none());
+        assert_eq!(next.poll(&s, NEXT), Event::Reviewing { observed: seen, choice });
+
+        let next_confirm = next.confirm(&s, NEXT, next_review).unwrap();
+        drive(next_confirm.clone(), OWNER, 11, true, &next_tape).await;
+        drive(next_confirm, OWNER, 11, true, &next_tape).await;
+        assert_eq!(next.poll(&s, NEXT), Event::ConfirmedOpinion(decode_state(DISAGREE).unwrap()));
+        next_tape.check(&[Call::Read, Call::Read, Call::Set(choice), Call::Read]);
+    }
+
+    #[tokio::test]
+    async fn m49c_buffered_failure_does_not_migrate_to_reentered_game() {
+        const NEXT: AppId = APP + 1;
+        let s = page_state(OWNER, 11);
+        let mut previous = Tape::new(&[FRESH, FRESH]);
+        previous.write = Err(Error::Rejected(15));
+        let previous = Arc::new(previous);
+        let (mut old, read) = s.open_compatibility_feedback(APP).unwrap();
+        drive(read, OWNER, 11, true, &previous).await;
+        let old_review = old.review(&s, APP, Choice::Ignore).unwrap();
+        let old_confirm = old.confirm(&s, APP, old_review).unwrap();
+        drive(old_confirm.clone(), OWNER, 11, true, &previous).await;
+        assert_eq!(old.inbox.len(), 1);
+
+        let mut other = Tape::for_app(NEXT, &[AGREE]);
+        *other.lane.get_mut().unwrap() = previous.lane.lock().unwrap().clone();
+        let other = Arc::new(other);
+        let (mut next, read) = s.open_compatibility_feedback(NEXT).unwrap();
+        assert_eq!(old.poll(&s, NEXT), Event::Failed(Error::Expired));
+        assert!(old.inbox.is_empty());
+        assert_eq!(next.poll(&s, NEXT), Event::Loading);
+        drive(read, OWNER, 11, true, &other).await;
+        assert_eq!(next.poll(&s, NEXT), Event::Ready(decode_state(AGREE).unwrap()));
+        assert_eq!(next.withdraw(), Event::Cancelled);
+        other.check(&[Call::Read]);
+
+        let mut reopened = Tape::new(&[FRESH, FRESH, AGREE]);
+        *reopened.lane.get_mut().unwrap() = previous.lane.lock().unwrap().clone();
+        let reopened = Arc::new(reopened);
+        let (mut fresh, read) = s.open_compatibility_feedback(APP).unwrap();
+        drive(read, OWNER, 11, true, &reopened).await;
+        drive(old_confirm, OWNER, 11, true, &previous).await;
+        let seen = decode_state(FRESH).unwrap();
+        assert_eq!(fresh.poll(&s, APP), Event::Ready(seen));
+        reopened.check(&[Call::Read]);
+        let review = fresh.review(&s, APP, Choice::Agree).unwrap();
+        let confirmed = fresh.confirm(&s, APP, review).unwrap();
+        drive(confirmed.clone(), OWNER, 11, true, &reopened).await;
+        drive(confirmed, OWNER, 11, true, &reopened).await;
+        assert_eq!(fresh.poll(&s, APP), Event::ConfirmedOpinion(decode_state(AGREE).unwrap()));
+        previous.check(&[Call::Read, Call::Read, Call::Set(Choice::Ignore)]);
+        reopened.check(&[Call::Read, Call::Read, Call::Set(Choice::Agree), Call::Read]);
     }
 
 }

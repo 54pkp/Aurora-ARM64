@@ -1098,4 +1098,91 @@ mod tests {
         publish(&surviving, Ok(short));
         acknowledge(surviving.0, 31, vec![31]);
     }
+
+    #[test]
+    fn m48u_browse_switch_game_and_tags_retries_numbered_tail_without_old_results() {
+        let (out, rx) = output();
+        let login = Arc::new(LoginEvents::new(&out));
+        let reads = BrowseReads::default();
+        let start = |seq: u64, app_id, page, term, tag: &str| {
+            let request = NativePageRequest {
+                app_id,
+                page,
+                request_id: NATIVE_REQUEST_BIT + seq,
+                ..ticket(1)
+            };
+            let native = NativePageRead {
+                request,
+                source: Arc::downgrade(&login),
+                output: login.chat.clone(),
+            };
+            let turn = native
+                .begin_browse(&reads, 0, term, "schinese", 7, &[tag.to_owned()])
+                .expect("a fresh numbered request must own its turn");
+            (request, turn)
+        };
+        let response = |app_id, total, ids: Vec<u64>| CPublishedFileQueryFilesResponse {
+            total: Some(total),
+            publishedfiledetails: ids
+                .into_iter()
+                .map(|id| PublishedFileDetails {
+                    creator_appid: Some(app_id),
+                    consumer_appid: Some(app_id),
+                    ..public(id)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let finish = |(req, read): &(NativePageRequest, BrowseRead),
+                      result: Result<CPublishedFileQueryFilesResponse, &str>| {
+            read.turn.finish(|| {
+                publish_native_page(
+                    req.request_id,
+                    || true,
+                    || {
+                        let response = result.map_err(str::to_owned)?;
+                        checked_browse_page(*req, &response, &read.evidence).map_err(str::to_owned)
+                    },
+                    &login.chat,
+                )
+            })
+        };
+        let expect_page = |req: NativePageRequest, count, ids: Vec<u64>| {
+            let Event::WorkshopResults { request_id, total, items } = rx.try_recv().unwrap() else {
+                panic!("expected results for the current request");
+            };
+            assert_eq!((request_id, total), (req.request_id, count));
+            assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), ids);
+            assert!(rx.try_recv().is_err());
+        };
+        let old = start(1, APP, 1, "bridge", "maps");
+        finish(&old, Ok(response(APP, 62, (1..=30).collect())));
+        expect_page(old.0, 62, (1..=30).collect());
+        let old_tail = start(2, APP, 2, "bridge", "maps");
+
+        let other_app = APP + 1;
+        let first = start(3, other_app, 1, "tower", "puzzle");
+        finish(&old_tail, Ok(response(APP, 62, (31..=60).collect())));
+        finish(&old_tail, Err("late transport failure"));
+        assert!(rx.try_recv().is_err(), "old game page and error must not publish");
+        finish(&first, Ok(response(other_app, 32, (101..=130).collect())));
+        expect_page(first.0, 32, (101..=130).collect());
+
+        let failed = start(4, other_app, 2, "tower", "puzzle");
+        finish(&failed, Err("temporary read failure"));
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopQueryFailed { request_id, error }
+            if request_id == failed.0.request_id && error == "temporary read failure"));
+        let retry = start(5, other_app, 2, "tower", "puzzle");
+        finish(&failed, Ok(response(other_app, 32, vec![131, 132])));
+        assert!(rx.try_recv().is_err(), "the failed attempt cannot publish after retry");
+        finish(&retry, Ok(response(other_app, 32, vec![131, 131])));
+        expect_page(retry.0, 32, vec![131]);
+
+        let past_end = start(6, other_app, 3, "tower", "puzzle");
+        finish(&past_end, Ok(response(other_app, 32, vec![])));
+        expect_page(past_end.0, 32, vec![]);
+        let returned = start(7, other_app, 2, "tower", "puzzle");
+        finish(&returned, Ok(response(other_app, 32, vec![131, 132])));
+        expect_page(returned.0, 32, vec![131, 132]);
+    }
 }

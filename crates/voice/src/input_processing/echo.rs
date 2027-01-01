@@ -39,6 +39,7 @@ impl Echo {
         signal: &[f32; FRAME],
         reference: &[f32; WINDOW],
         active: &[bool; FRAME],
+        signal_energy: f32,
         require_consistent: bool,
     ) -> f32 {
         let ed: f32 = (0..FRAME)
@@ -46,6 +47,14 @@ impl Echo {
             .filter(|&i| active[i])
             .map(|i| signal[i] * signal[i])
             .sum();
+        // A quarter-rate phase normally sees about one quarter of the active
+        // energy. A short impulse train can fall between all sampled points;
+        // use all phases only when the fast pass missed most of that energy.
+        let (ed, stride) = if ed < 0.125 * signal_energy {
+            (signal_energy, 1)
+        } else {
+            (ed, 4)
+        };
         if ed < 1e-8 {
             return 0.0;
         }
@@ -54,7 +63,7 @@ impl Echo {
         for lag in 0..TAPS {
             let start = TAPS - 1 - lag;
             let (mut dx, mut xx, mut cnt) = (0.0f32, 0.0f32, 0usize);
-            for i in (0..FRAME).step_by(4) {
+            for i in (0..FRAME).step_by(stride) {
                 if !active[i] {
                     continue;
                 }
@@ -83,7 +92,7 @@ impl Echo {
         // tail overlaps cannot masquerade as an acoustic echo path.
         let start = TAPS - 1 - best_lag;
         let total_xx: f32 = (0..FRAME)
-            .step_by(4)
+            .step_by(stride)
             .filter(|&i| active[i])
             .map(|i| {
                 let x = reference[start + i];
@@ -95,7 +104,7 @@ impl Echo {
         let (mut dx1, mut xx1, mut ed1) = (0.0f32, 0.0f32, 0.0f32);
         let (mut dx2, mut xx2, mut ed2) = (0.0f32, 0.0f32, 0.0f32);
         let (mut dx_hp, mut xx_hp, mut ed_hp) = (0.0f32, 0.0f32, 0.0f32);
-        for i in (0..FRAME).step_by(4) {
+        for i in (0..FRAME).step_by(stride) {
             if !active[i] {
                 continue;
             }
@@ -302,7 +311,7 @@ impl Echo {
             let er = Self::energy(&residual);
             let need_adapt = coherent
                 && er > 1e-6 * ep
-                && Self::max_lag_corr(&residual, reference, &active, false) >= 0.35;
+                && Self::max_lag_corr(&residual, reference, &active, er, false) >= 0.35;
             if !need_adapt {
                 let mut out_e = 0.0f32;
                 for i in 0..FRAME {
@@ -321,7 +330,7 @@ impl Echo {
                 }
                 return false;
             }
-        } else if Self::max_lag_corr(mic, reference, &active, true) < 0.62 {
+        } else if Self::max_lag_corr(mic, reference, &active, em, true) < 0.62 {
             return false;
         }
 
@@ -591,6 +600,82 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // Deterministic numerical impulses, not recorded or played audio.
+    fn sparse_pulses(seed: u32, phase: usize, end: usize) -> [f32; FRAME] {
+        let amplitudes = noise(seed, 0.45);
+        let mut frame = [0.0; FRAME];
+        for i in (phase + 16..end).step_by(28) {
+            frame[i] = amplitudes[i].signum() * (0.15 + amplitudes[i].abs());
+        }
+        frame
+    }
+
+    #[test]
+    fn w53_m49g_sparse_echo_reacquires_each_sample_phase_after_mute() {
+        use crate::input_processing::DuplexFilters;
+
+        for phase in 0..4 {
+            let mut filters = DuplexFilters::default();
+            let mut reference = [0.0; WINDOW];
+            // Warm a different path before the pause.
+            for hop in 0..8 {
+                advance(&mut reference, &noise(41_610 + 113 * hop, 0.30));
+                assert!(filters.echo(&mut room(&reference, false), &reference));
+            }
+            advance(&mut reference, &[0.0; FRAME]);
+            let mut muted = [-0.0; FRAME];
+            assert!(!filters.echo(&mut muted, &reference));
+            assert_eq!(muted.map(f32::to_bits), [(-0.0f32).to_bits(); FRAME]);
+
+            for (hop, end) in [FRAME, 736, 517, FRAME].into_iter().enumerate() {
+                advance(
+                    &mut reference,
+                    &sparse_pulses(81_293 + 79 * hop as u32, phase, end),
+                );
+                let background = noise(13_477 + 113 * hop as u32, 0.000_02);
+                let mut mic =
+                    std::array::from_fn(|i| 0.53 * reference[i + TAPS - 1] + background[i]);
+                let before = Echo::energy(&mic);
+                assert!(
+                    filters.echo(&mut mic, &reference),
+                    "phase {phase}, hop {hop}"
+                );
+                assert!(
+                    Echo::energy(&mic) < 0.39 * before,
+                    "insufficient attenuation, phase {phase}, hop {hop}"
+                );
+                assert!(mic.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m49g_sparse_independent_input_stays_dry_across_output_pause() {
+        use crate::input_processing::DuplexFilters;
+
+        let mut filters = DuplexFilters::default();
+        let mut reference = [0.0; WINDOW];
+        // Train the same direct path as the controls' reference signal.
+        for hop in 0..6 {
+            advance(&mut reference, &noise(31_340 + 23 * hop, 0.30));
+            let mut mic = std::array::from_fn(|i| 0.53 * reference[i + TAPS - 1]);
+            assert!(filters.echo(&mut mic, &reference));
+        }
+
+        for (hop, (phase, end)) in [(3, FRAME), (1, 736), (0, 0), (0, 0), (2, 550), (1, FRAME)]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = 83_213 + 181 * hop as u32;
+            advance(&mut reference, &sparse_pulses(seed, phase, end));
+            let local = sparse_pulses(401_837 + 131 * hop as u32, (phase + 1) % 4, FRAME);
+            let mut mic = std::array::from_fn(|i| if local[i] == 0.0 { -0.0 } else { local[i] });
+            let dry = mic.map(f32::to_bits);
+            assert!(!filters.echo(&mut mic, &reference), "hop {hop}");
+            assert_eq!(mic.map(f32::to_bits), dry, "hop {hop}");
         }
     }
 }

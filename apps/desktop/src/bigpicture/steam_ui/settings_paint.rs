@@ -167,6 +167,116 @@ mod w19_settings_scale_tests {
             assert_eq!(settings_text_scale_pct(ui.ctx()), 125);
         }));
     }
+
+    #[test]
+    fn m49g_text_preview_cancel_and_resized_return_repaint_the_category() {
+        let ctx = egui::Context::default();
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0));
+        let label = "Accessibility";
+        let paint = |ui: &mut egui::Ui| {
+            let screen = ui.ctx().content_rect();
+            let measured = launcher_shell_metrics(screen, screen, 2.0, 1.0, 1.0, 1.0)
+                .expect("current viewport must supply the shell ruler");
+            let scale = measured.rail_scale;
+            let rail = Rect::from_min_size(
+                screen.min,
+                vec2(rail_width(screen.width(), scale), screen.height()),
+            );
+            let row = rail_row(
+                rail,
+                screen.top() + 40.0 * scale,
+                launcher_rail_row_height(scale, 1.0, 44.0),
+            );
+            let content = launcher_category_content(row, screen.width(), scale, false);
+            let bounds = content.label;
+            let painter = ui.painter().with_clip_rect(bounds);
+            let galley = launcher_category_galley(
+                &painter,
+                label,
+                FontId::proportional(16.0),
+                Color32::WHITE,
+                bounds.width(),
+                content.ink_scale,
+            );
+            let sample = (
+                galley.job.sections[0].format.font_id.size,
+                galley.elided,
+                bounds,
+                content.ink_scale,
+            );
+            painter.galley(bounds.min, galley, Color32::WHITE);
+            sample
+        };
+        let draw = |screen, frame: &mut dyn FnMut(&mut egui::Ui)| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| frame(ui),
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            out.shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(shape.clip_rect)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut first, mut cancelled) = (None, None);
+        let wide_clips = draw(wide, &mut |ui| {
+            publish_native_text_scale(ui.ctx(), 100);
+            publish_settings_text_preview(ui.ctx(), Some(150));
+            first = Some(paint(ui));
+            publish_settings_text_preview(ui.ctx(), None);
+            cancelled = Some(paint(ui));
+            // Another draft is active when the page stops drawing. The
+            // later painter must not need an affirmative clear from it.
+            publish_settings_text_preview(ui.ctx(), Some(150));
+        });
+        let first = first.unwrap();
+        let cancelled = cancelled.unwrap();
+        assert!((first.3 - 1.42).abs() < 0.001);
+        assert!((first.0 - 16.0 * 1.42 * 1.5).abs() < 0.001);
+        assert!((cancelled.0 - 16.0 * 1.42).abs() < 0.001);
+        assert!(!first.1 && !cancelled.1);
+        assert_eq!(wide_clips, [first.2, cancelled.2]);
+
+        let away_clips = draw(narrow, &mut |_| {});
+        assert!(
+            away_clips.is_empty(),
+            "no Settings painter on the away frame"
+        );
+
+        let (mut returned, mut manual_min, mut manual_max) = (None, None, None);
+        let narrow_clips = draw(narrow, &mut |ui| {
+            returned = Some(paint(ui));
+            publish_settings_text_preview(ui.ctx(), Some(100));
+            manual_min = Some(paint(ui));
+            publish_settings_text_preview(ui.ctx(), Some(150));
+            manual_max = Some(paint(ui));
+        });
+        let returned = returned.unwrap();
+        let manual_min = manual_min.unwrap();
+        let manual_max = manual_max.unwrap();
+        assert_eq!(returned.0, 16.0, "the old 150% draft must not repaint");
+        assert_eq!(returned.3, 1.0);
+        assert_eq!(manual_min, returned);
+        assert_eq!(manual_max.0, 24.0);
+        assert!(
+            !manual_min.1 && manual_max.1,
+            "the narrow width must exercise elision"
+        );
+        assert!(
+            first.2.right() > returned.2.right(),
+            "the old rail clip is not reused"
+        );
+        assert_eq!(narrow_clips, [returned.2, manual_min.2, manual_max.2]);
+    }
 }
 
 fn scale_readback_id() -> egui::Id {

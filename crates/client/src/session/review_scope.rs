@@ -459,4 +459,122 @@ mod tests {
         assert!(s.begin_own_write(a,&fresh,false).is_none());
         assert!(rx.try_recv().is_err());
     }
+
+    #[test]
+    fn w53_m49d_same_game_reopen_rejects_retired_account_and_epoch_results() {
+        let app = 42;
+        let retired = origin();
+        // Exercise each identity component separately. Both actors start their
+        // local order at zero, so even the same game and same order can collide.
+        for reopened in [
+            Origin { viewer: 9, login: retired.login },
+            Origin { viewer: retired.viewer, login: 9 },
+        ] {
+            let (sink, rx) = fixture_sink();
+            let mut old = Scope::default();
+            let (failed_order, _) = old.begin_own_read(app).unwrap();
+            let old_failed = Completion::Own {
+                origin: retired, app, order: failed_order,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: Arc::new(()),
+                    result: Err("synthetic initial read failure".into()),
+                }),
+            };
+            assert_eq!(old.finish(old_failed, Some(retired), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { result: Err(_), .. }));
+            let (old_read, _) = old.begin_own_read(app).unwrap();
+            let old_ticket = Arc::new(());
+            let settled_old_read = Completion::Own {
+                origin: retired, app, order: old_read,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: old_ticket.clone(), result: Ok(None),
+                }),
+            };
+            assert_eq!(old.finish(settled_old_read, Some(retired), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { ticket, result: Ok(None), .. }
+                if Arc::ptr_eq(&ticket, &old_ticket)));
+            let old_write = old.begin_own_write(app, &old_ticket, false).unwrap();
+            assert!(old.begin_own_read(app).is_none());
+            let old_request = Arc::new(());
+            // The actor drops this scope on disconnect; inject already-issued
+            // receipts below to exercise the independent finish guard directly.
+            drop(old);
+
+            let mut current = Scope::default();
+            let (fresh_failed, _) = current.begin_own_read(app).unwrap();
+            let error_ticket = Arc::new(());
+            let failure = Completion::Own {
+                origin: reopened, app, order: fresh_failed,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: error_ticket.clone(),
+                    result: Err("synthetic reopened read failure".into()),
+                }),
+            };
+            assert_eq!(current.finish(failure, Some(reopened), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { ticket, result: Err(_), .. }
+                if Arc::ptr_eq(&ticket, &error_ticket)));
+            assert!(!current.ready.contains_key(&app));
+            let (fresh_read, _) = current.begin_own_read(app).unwrap();
+            assert_eq!(fresh_read, old_read);
+            let late_read = Completion::Own {
+                origin: retired, app, order: old_read,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: old_ticket, result: Ok(None),
+                }),
+            };
+            assert_eq!(current.finish(late_read, Some(reopened), &sink), None);
+            assert!(rx.try_recv().is_err());
+            assert!(!current.ready.contains_key(&app));
+            let fresh_ticket = Arc::new(());
+            let fresh_result = Completion::Own {
+                origin: reopened, app, order: fresh_read,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: fresh_ticket.clone(), result: Ok(None),
+                }),
+            };
+            assert_eq!(current.finish(fresh_result, Some(reopened), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { ticket, result: Ok(None), .. }
+                if Arc::ptr_eq(&ticket, &fresh_ticket)));
+            let fresh_write = current.begin_own_write(app, &fresh_ticket, false).unwrap();
+            assert_eq!(fresh_write, old_write);
+            assert!(current.begin_own_read(app).is_none());
+            assert!(current.begin_own_read(app).is_none());
+            let late_write = Completion::Own {
+                origin: retired, app, order: old_write,
+                event: Some(Event::ReviewSaved {
+                    app_id: app, request: old_request, deleted: false, result: Ok(()),
+                }),
+            };
+            assert_eq!(current.finish(late_write, Some(reopened), &sink), None);
+            assert!(rx.try_recv().is_err());
+
+            let fresh_request = Arc::new(());
+            let current_failure = Completion::Own {
+                origin: reopened, app, order: fresh_write,
+                event: Some(Event::ReviewSaved {
+                    app_id: app, request: fresh_request.clone(), deleted: false,
+                    result: Err("synthetic indeterminate current write".into()),
+                }),
+            };
+            assert_eq!(current.finish(current_failure, Some(reopened), &sink), Some(app));
+            assert!(matches!(rx.try_recv().unwrap(), Event::ReviewSaved { request, result: Err(_), .. }
+                if Arc::ptr_eq(&request, &fresh_request)));
+            // The recovered read is explicit and single; the uncertain write is
+            // not replayed and its ticket was consumed.
+            let (recovery_read, _) = current.begin_own_read(app).unwrap();
+            assert!(!current.deferred_reads.contains(&app));
+            assert!(current.begin_own_write(app, &fresh_ticket, false).is_none());
+            let recovery_ticket = Arc::new(());
+            let fresh_readback = Completion::Own {
+                origin: reopened, app, order: recovery_read,
+                event: Some(Event::MyReview {
+                    app_id: app, ticket: recovery_ticket.clone(), result: Ok(None),
+                }),
+            };
+            assert_eq!(current.finish(fresh_readback, Some(reopened), &sink), None);
+            assert!(matches!(rx.try_recv().unwrap(), Event::MyReview { ticket, result: Ok(None), .. }
+                if Arc::ptr_eq(&ticket, &recovery_ticket)));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 }

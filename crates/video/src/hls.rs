@@ -21,7 +21,8 @@ pub struct Media {
 
 /// Resolve a playlist URI against the playlist's own URL.
 pub fn resolve(base: &str, uri: &str) -> String {
-    if uri.contains("://") {
+    // A relative reference can contain an absolute URL in its query.
+    if uri.contains("://") && reqwest::Url::parse(uri).is_ok() {
         return uri.to_string();
     }
     if let Ok(b) = reqwest::Url::parse(base) {
@@ -170,5 +171,74 @@ hls_264_3_video.m3u8
         for (_, d) in &m.segments {
             assert!(d.is_finite() && *d >= 0.05, "bad segment duration {d}");
         }
+    }
+
+    #[test]
+    fn quality_change_uses_the_selected_playlist_and_its_own_segment_timeline() {
+        let text = "#EXTM3U\r\n\
+#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\r\n\
+hd/index.m3u8\r\n\
+#EXT-X-STREAM-INF:BANDWIDTH=950000,RESOLUTION=640x360\r\n\
+sd/index.m3u8";
+        let variants = parse_master(text, "https://fixtures.invalid/title/master.m3u8");
+        let low = crate::pick_variant(&variants, 640);
+        let high = crate::pick_variant(&variants, 1920);
+        assert_eq!((low, high), (0, 1));
+        assert_eq!(variants[low].url, "https://fixtures.invalid/title/sd/index.m3u8");
+        assert_eq!(variants[high].url, "https://fixtures.invalid/title/hd/index.m3u8");
+
+        let low_text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:2,\nfile-10.m4s\n#EXTINF:2,\nfile-11.m4s\n#EXT-X-ENDLIST";
+        let high_text = "#EXTM3U\r\n#EXT-X-MAP:URI=\"init.mp4\"\r\n\
+#EXTINF:1.25,\r\nfile-10.m4s\r\n#EXT-X-DISCONTINUITY\r\n\
+#EXTINF:2.75,\r\nfile-42.m4s";
+        let a = crate::Plan::from_media(parse_media(low_text, &variants[low].url));
+        let b = crate::Plan::from_media(parse_media(high_text, &variants[high].url));
+        assert_eq!((a.end(), b.end()), (4.0, 4.0));
+        assert_eq!((a.segs.len(), b.segs.len()), (2, 2));
+        assert_eq!(b.init_url(), "https://fixtures.invalid/title/hd/init.mp4");
+        assert_eq!(b.segs[1].start, 1.25);
+        assert_eq!(b.segs[1].dur, 2.75);
+        assert_eq!(b.index_at(1.24), 0);
+        assert_eq!(b.index_at(1.25), 1);
+        assert_eq!(a.segs[a.index_at(1.25)].url, "https://fixtures.invalid/title/sd/file-10.m4s");
+        assert_eq!(b.segs[b.index_at(1.25)].url, "https://fixtures.invalid/title/hd/file-42.m4s");
+    }
+
+    #[test]
+    fn relative_variant_with_absolute_url_in_query_still_uses_master_base() {
+        let playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\n\
+hd/index.m3u8?ref=https://marker.invalid/stream";
+        let variants = parse_master(playlist, "https://fixtures.invalid/title/master.m3u8");
+        assert_eq!(variants[0].url, "https://fixtures.invalid/title/hd/index.m3u8?ref=https://marker.invalid/stream");
+    }
+
+    #[test]
+    fn media_segment_with_absolute_url_in_query_still_uses_selected_variant_base() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:1.25,\nfile-10.m4s\n#EXT-X-DISCONTINUITY\n\
+#EXTINF:2.75,\nfile-42.m4s?ref=https://marker.invalid/part";
+        let plan = crate::Plan::from_media(parse_media(playlist, "https://fixtures.invalid/title/hd/index.m3u8"));
+        assert_eq!(plan.end(), 4.0);
+        assert_eq!(plan.segs[plan.index_at(1.25)].url, "https://fixtures.invalid/title/hd/file-42.m4s?ref=https://marker.invalid/part");
+    }
+
+    #[test]
+    fn init_map_with_absolute_url_in_query_still_uses_variant_base() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?ref=https://marker.invalid/init\"\n\
+#EXTINF:1.25,\nfile-10.m4s\n#EXT-X-ENDLIST";
+        let plan = crate::Plan::from_media(parse_media(playlist, "https://fixtures.invalid/title/hd/index.m3u8"));
+        assert_eq!(plan.init_url(), "https://fixtures.invalid/title/hd/init.mp4?ref=https://marker.invalid/init");
+    }
+
+    #[test]
+    fn absolute_segment_uri_is_not_rebased_and_simple_fallback_is_unchanged() {
+        let absolute = "https://cdn.invalid/other/seg.m4s?ref=https://marker.invalid/source";
+        assert_eq!(resolve("https://fixtures.invalid/title/hd/index.m3u8", absolute), absolute);
+        assert_eq!(resolve("invalid_base/m/index.m3u8", "seg.m4s"), "invalid_base/m/seg.m4s");
+        assert_eq!(
+            resolve("https://fixtures.invalid/title/hd/index.m3u8", "//cdn.invalid/other/seg.m4s"),
+            "https://cdn.invalid/other/seg.m4s"
+        );
     }
 }

@@ -248,7 +248,10 @@ pub(crate) fn paint_sp_slider_control(
             geom.track
         };
         p.rect_filled(ink, track_cr, unfilled_color);
-        if geom.active_fill.width() > 0.5 {
+        // A full rail has real visible fill before its inset thumb travel.
+        // Keep zero empty, but do not use a nearly collapsed travel width
+        // to suppress an otherwise visible segment or the maximum endcap.
+        if (full_track && frac > 0.0) || geom.active_fill.width() > 0.5 {
             // With a full rail, the solid fill starts at its visible cap.
             // The thumb still tracks the true fraction over the inset travel.
             let filled = if full_track {
@@ -3959,6 +3962,98 @@ fn dropdown_overlay(
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+
+    #[test]
+    fn m49g_qam_full_rail_paints_max_even_when_thumb_travel_is_subpoint() {
+        use crate::bigpicture::steam_ui::qam::performance::{
+            paint_performance_slider, paired_performance_row_height,
+        };
+        let title = "Limite de fréquence";
+        let caption = "120 FPS";
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 640.0));
+        for s in [1.0_f32, 1.5] {
+            for width in [(24.0 * s + 0.25) / 0.68, 220.0] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut textures = FrameTextures::default();
+                let mut travel = Rect::NOTHING;
+                let mut hit = Rect::NOTHING;
+                let mut release = None;
+                let mut frame = |value, events| {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        let height = paired_performance_row_height(ui.painter(), width, s, title, caption);
+                        let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, height * s));
+                        travel = paint_performance_slider(ui.painter(), row, title, caption,
+                            Some(value), &[], true, s, None);
+                        assert!(travel.is_positive(), "missing travel: s={s}, width={width}, value={value}, height={height}, clip={:?}, row={row:?}", ui.clip_rect());
+                        let radius = SpMetrics::SLIDER_HANDLE_DIAMETER * s * 0.5;
+                        hit = Rect::from_min_max(travel.left_center(), travel.right_center()).expand(radius);
+                        let reply = ui.interact(hit, Id::unique("m49g-qam-rail"), Sense::click_and_drag());
+                        assert_eq!(reply.rect, hit);
+                        release = (reply.drag_stopped() || reply.clicked()).then(|| {
+                            let x = reply.interact_pointer_pos().unwrap().x;
+                            ((x - travel.left()) / travel.width()).clamp(0.0, 1.0)
+                        });
+                    });
+                    textures.finish(&mut out);
+                    (out.shapes, travel, hit, release)
+                };
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                let (zeros, travel, hit, _) = frame(0.0, vec![]);
+                assert!(!zeros.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(ink) if ink.fill == SpPalette::BLUE_8)));
+                for (from, to, value, expected) in [
+                    (hit.left_center() + vec2(1.0, 0.0), hit.right_center() - vec2(1.0, 0.0), 0.0, 1.0),
+                    (hit.right_center() - vec2(1.0, 0.0), hit.left_center() + vec2(1.0, 0.0), 1.0, 0.0),
+                ] {
+                    frame(value, vec![egui::Event::PointerMoved(from), button(from, true)]);
+                    frame(value, vec![egui::Event::PointerMoved(to)]);
+                    let (_, actual_travel, actual_hit, picked) = frame(value,
+                        vec![egui::Event::PointerMoved(to), button(to, false)]);
+                    assert_eq!(actual_travel, travel);
+                    assert_eq!(actual_hit, hit);
+                    assert_eq!(picked, Some(expected));
+                }
+                let (max, actual_travel, actual_hit, _) = frame(1.0, vec![]);
+                assert_eq!((actual_travel, actual_hit), (travel, hit));
+                let full = max.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(ink) if ink.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(ink.rect),
+                    _ => None,
+                }).expect("full unfilled rail face at every usable width");
+                let blue = max.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(ink) if ink.fill == SpPalette::BLUE_8 => Some(ink.rect),
+                    _ => None,
+                }).expect("full usable rail must have blue ink at maximum, even with subpoint thumb travel");
+                assert_eq!(blue, full, "maximum fills both visual caps, not just thumb travel");
+                let thumb = max.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(*c),
+                    _ => None,
+                }).expect("maximum thumb");
+                assert_eq!(thumb.center, travel.right_center());
+                assert!(hit.contains_rect(Rect::from_center_size(thumb.center, Vec2::splat(thumb.radius * 2.0))));
+                let halo = max.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.stroke.color == SpPalette::SURFACE_TRANSLUCENT_15 => Some((c, shape.clip_rect)),
+                    _ => None,
+                }).expect("focused maximum halo");
+                assert_eq!(halo.0.center, thumb.center);
+                let label = max.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == caption => Some((text, shape.clip_rect)),
+                    _ => None,
+                }).expect("neighboring value laid out with the actual paired header");
+                assert!(!label.0.galley.elided);
+                let caption_bounds = label.0.galley.rect.translate(label.0.pos.to_vec2());
+                assert!(label.1.expand(1.0).contains_rect(caption_bounds));
+                assert!(caption_bounds.bottom() < halo.1.top(),
+                    "focus ink is clipped below the complete, separate value");
+            }
+        }
+    }
+
 
     #[test]
     fn m46u_classic_field_titles_use_spare_line_without_covering_the_control() {

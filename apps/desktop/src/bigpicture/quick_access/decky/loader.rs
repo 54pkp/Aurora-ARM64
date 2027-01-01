@@ -1051,6 +1051,47 @@ mod tests {
     }
 
     #[test]
+    fn m49g_closed_tab_and_plugin_failures_preserve_shared_retry_deadline() {
+        let mut backoff = ReconnectBackoff::new();
+        let mut guard = standard::AuthRetryGuard::new();
+        let t0 = StdInstant::now();
+        let before = t0 + BACKOFF_BASE - Duration::from_millis(1);
+        let deadline = t0 + BACKOFF_BASE;
+
+        // A genuine common transport failure owns the cooldown.
+        assert_eq!(guard.record_outcome(Err(Failure::Steam), false, t0), 1);
+        assert_eq!(backoff.record_failure(Failure::Steam, t0), BACKOFF_BASE);
+
+        // An old tab closes while its open is still pending. Its transport
+        // failure would back off if it belonged to a live open.
+        assert!(ReconnectBackoff::should_backoff(Failure::Interrupted));
+        assert_eq!(guard.record_outcome(Err(Failure::Interrupted), true, before), 0);
+
+        // Distinct plugin selections can fail at the same instant. These
+        // install/identity results must neither restart nor clear the shared gate.
+        for failure in [Failure::Unavailable, Failure::Version] {
+            assert_eq!(guard.record_outcome(Err(failure), false, before), 1);
+            assert_eq!(backoff.record_failure(failure, before), Duration::ZERO);
+        }
+        assert_eq!(backoff.failures(), 1);
+        assert_eq!(backoff.remaining(before), Duration::from_millis(1));
+        assert_eq!(guard.check(backoff.check(before), before), Err(Failure::Steam));
+        assert_eq!(guard.check(backoff.check(deadline), deadline), Ok(()));
+
+        // A live failure after expiry still escalates; a later success
+        // resets the streak, so the next real failure starts at the base delay.
+        assert_eq!(guard.record_outcome(Err(Failure::Busy), false, deadline), 1);
+        let escalated = backoff.record_failure(Failure::Busy, deadline);
+        assert_eq!(escalated, BACKOFF_BASE * 2);
+        let reopened = deadline + escalated;
+        assert_eq!(guard.check(backoff.check(reopened), reopened), Ok(()));
+        assert_eq!(guard.record_outcome(Ok(()), false, reopened), 1);
+        backoff.record_success();
+        assert_eq!(backoff.failures(), 0);
+        assert_eq!(backoff.record_failure(Failure::Interrupted, reopened), BACKOFF_BASE);
+    }
+
+    #[test]
     fn m31m_reset_connect_backoff_clears_backoff_and_auth_retry_guard_synchronously() {
         reset_connect_backoff();
         let t0 = StdInstant::now();

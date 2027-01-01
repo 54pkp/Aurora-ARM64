@@ -104,4 +104,57 @@ mod tests {
         assert!(!mixed_contact(false,true));
         assert!(!mixed_contact(false,false));
     }
+
+    #[test]
+    fn m49b_confirmed_empty_refresh_does_not_restore_retired_category_after_repopulation() {
+        // Production draw_ready appends a read-only Refresh row even when
+        // project_values yields no categories. Unlike message/suspend this
+        // is an actual painted selection in the current Ready view.
+        let ready = |values| {
+            let mut rows = super::super::project_values(values).unwrap();
+            rows.push(RowModel { choice: Choice::Refresh, checked: false, count: 0 });
+            rows
+        };
+        let mut memory = ReadbackMemory::default();
+        let chosen = Choice::Category(9);
+        let before = ready(vec![(7, 1, true), (9, 2, false), (11, 2, true)]);
+        memory.record(1, before.clone(), Some(chosen));
+
+        // A changed readback reorders the opt-in group and keeps the exact
+        // ID while counts and check states change (names are not authority).
+        let changed = ready(vec![(9, 3, true), (11, 2, true), (7, 1, false)]);
+        assert!(memory.changed(2, &changed));
+        assert!(!memory.select_detail(2, &changed, chosen));
+        memory.suspend();
+        assert_eq!(memory.returning(&changed), Some(chosen));
+        memory.record(2, changed.clone(), Some(chosen));
+        assert!(!memory.changed(2, &changed));
+
+        // Unavailable is not a new readback. Confirmed empty, however,
+        // paints only Refresh and must replace the old category focus.
+        memory.suspend();
+        assert_eq!(memory.returning(&changed), Some(chosen));
+        let empty = ready(vec![]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].choice, Choice::Refresh);
+        assert_eq!(memory.returning(&empty), None);
+        memory.record(3, empty, Some(Choice::Refresh));
+
+        memory.suspend();
+        let repopulated = ready(vec![(11, 2, true), (9, 3, true), (7, 1, false)]);
+        assert_eq!(memory.returning(&repopulated), Some(Choice::Refresh));
+        memory.record(4, repopulated.clone(), Some(Choice::Refresh));
+        assert!(!memory.select_detail(3, &repopulated, chosen));
+        assert!(!memory.select_detail(4, &repopulated, Choice::Refresh));
+        assert!(memory.select_detail(4, &repopulated, chosen));
+
+        // A replacement with the same checked count or position is not ID
+        // evidence; even after returning from read-only detail, retire it.
+        memory.suspend();
+        let replacement = ready(vec![(11, 2, true), (99, 3, true), (7, 1, false)]);
+        assert_eq!(memory.returning(&replacement), None);
+        memory.record(5, replacement.clone(), None);
+        memory.suspend();
+        assert_eq!(memory.returning(&replacement), None);
+    }
 }

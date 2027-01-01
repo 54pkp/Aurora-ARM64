@@ -1418,4 +1418,88 @@ mod tests {
         assert!(!may_close(Some(Launch::Other), None, owner));
         assert!(may_close(Some(Launch::Other), owner, owner));
     }
+
+    #[test]
+    fn m49g_repeated_exit_candidates_without_fresh_confirmation_do_not_finish() {
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let idle = Some(Launch::Other);
+        let mut watch = Watch::default();
+
+        assert_eq!(watch.sample(t(0), Some(Launch::Game)), Action::Started);
+        assert_eq!(watch.sample(t(500), idle), Action::Wait);
+        // Repeated provisional exit signals need independent confirmation.
+        assert_eq!(watch.sample(t(2500), idle), Action::Finished);
+        assert!(!watch.confirm_finished(t(2501), None, None));
+        assert_eq!(watch.sample(t(2600), idle), Action::Wait);
+        assert_eq!(watch.sample(t(4599), idle), Action::Wait);
+        assert_eq!(watch.sample(t(4600), idle), Action::Finished);
+        assert!(!watch.confirm_finished(t(4601), None, Some(Launch::Game)));
+        assert_eq!(watch.sample(t(4650), Some(Launch::Game)), Action::Wait);
+
+        // Neither the missing observation nor the returning game leaves
+        // a stale exit latched; a fresh quiet interval can still finish.
+        assert_eq!(watch.sample(t(4700), idle), Action::Wait);
+        assert_eq!(watch.sample(t(6699), idle), Action::Wait);
+        assert_eq!(watch.sample(t(6700), idle), Action::Finished);
+        assert!(watch.confirm_finished(t(6701), Some(ReviewScan::Empty), idle));
+    }
+
+    #[test]
+    fn m49g_client_restart_retires_old_review_but_a_new_run_can_finish_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let old = request_fixture();
+        let idle = Some(Launch::Other);
+        let game = Some(Launch::Game);
+        let replacement = (OWNER.0, OWNER.1 + 1);
+        let fresh_reaper = (REAPER.0, REAPER.1 + 2);
+        let fresh_game = (GAME.0, GAME.1 + 1);
+
+        let mut old_watch = Watch::default();
+        let mut old_trace = ReviewTrace::default();
+        assert_eq!(old_watch.sample(at(0), game), Action::Started);
+        old_trace.observe(game, Some(REAPER), true);
+        assert_eq!(old_trace.scope(Some(old)), old.candidate(REAPER));
+
+        // The same PID with a new birth is neither the old owner nor a
+        // shutdown grant. The ordinary watch can still observe the game.
+        old_trace.observe(game, Some(REAPER), false);
+        assert!(old_trace.scope(Some(old)).is_none());
+        assert_eq!(old_watch.sample(at(1), game), Action::Wait);
+        assert_eq!(old_watch.sample(at(2), None), Action::Wait);
+        assert_eq!(old_watch.sample(at(3), idle), Action::Wait);
+        assert_eq!(old_watch.sample(at(5), idle), Action::Finished);
+        assert!(old_watch.confirm_finished(at(5), None, idle));
+        assert!(!may_close(idle, Some(old.client), Some(replacement)));
+        old_trace.observe(game, Some(REAPER), true);
+        assert!(old_trace.scope(Some(old)).is_none());
+
+        let new = ReviewRequest { launch: old.launch + 1, client: replacement, ..old };
+        let mut watch = Watch::default();
+        let mut trace = ReviewTrace::default();
+        let mut window = ReviewWindow::new();
+        assert_eq!(watch.sample(at(6), game), Action::Started);
+        trace.observe(game, Some(fresh_reaper), true);
+        let run = trace.scope(Some(new)).unwrap();
+        window.sample(run, WindowSample::Matched(fresh_game, 7u8));
+        assert_eq!(watch.sample(at(7), idle), Action::Wait);
+        trace.observe(idle, None, true);
+        assert_eq!(watch.sample(at(9), idle), Action::Finished);
+        assert!(watch.confirm_finished(at(9), Some(ReviewScan::Empty), idle));
+        assert_eq!(trace.scope(Some(new)), Some(run));
+
+        let outcome = |terminal| FollowOutcome {
+            idle_client: Some(IdleClient(replacement)),
+            run: Some(run),
+            terminal,
+        };
+        let terminal = window.terminal(run, |pin, expected| {
+            assert_eq!((*pin, expected), (7, run));
+            Some(true)
+        });
+        assert_eq!(outcome(terminal).review_owner(Some(new), |owner| owner == replacement), Some(replacement));
+        let replay = window.terminal(run, |_, _| panic!("old terminal proof was already consumed"));
+        assert_eq!(outcome(replay).review_owner(Some(new), |_| panic!("duplicate review")), None);
+    }
 }

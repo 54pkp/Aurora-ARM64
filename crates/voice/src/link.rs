@@ -724,6 +724,135 @@ mod receive_quality_tests {
         }
     }
 
+    #[test]
+    fn m49g_roster_remove_rejoin_drops_quality_and_keeps_retained_peer() {
+        let start = PcmTime {
+            monotonic: Instant::now(),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        };
+        let next = tick(start, Duration::from_millis(100));
+        let mut speakers = Vec::new();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let packet = |speakers: &[u32], windows: &mut HashMap<u32, ReceiveWindow>,
+                      total: &mut LossStats, ssrc, seq, time| {
+            receive_audio_event_at(90, speakers, windows, total, ssrc, seq, &[1], time)
+        };
+        replace_receive_roster(90, &mut speakers, &mut windows, &[11, 7, 11, 0, 90]);
+        for (ssrc, seq) in [(7, 10), (7, 14), (11, 40), (11, 42)] {
+            assert!(packet(&speakers, &mut windows, &mut total, ssrc, seq, start).is_some());
+        }
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, start),
+            Some(LossStats { received: 4, missing: 4 }));
+
+        let delta = replace_receive_roster(90, &mut speakers, &mut windows, &[11, 13, 11]);
+        assert_eq!(delta, ReceiveRosterDelta { added: vec![13], removed: vec![7] });
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, next),
+            Some(LossStats { received: 2, missing: 1 }), "left member is no longer visible");
+        assert!(packet(&speakers, &mut windows, &mut total, 7, 13, next).is_none());
+        assert_eq!(total, LossStats { received: 4, missing: 4 });
+
+        let delta = replace_receive_roster(90, &mut speakers, &mut windows, &[7, 11, 7, 0, 90]);
+        assert_eq!(delta, ReceiveRosterDelta { added: vec![7], removed: vec![13] });
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, next),
+            Some(LossStats { received: 2, missing: 1 }), "rejoin does not restore retired quality");
+        assert!(packet(&speakers, &mut windows, &mut total, 7, 14, next).is_some());
+        assert!(packet(&speakers, &mut windows, &mut total, 7, 14, next).is_none());
+        assert!(packet(&speakers, &mut windows, &mut total, 11, 42, next).is_none());
+        assert!(packet(&speakers, &mut windows, &mut total, 11, 41, next).is_some());
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, next),
+            Some(LossStats { received: 4, missing: 0 }));
+        assert_eq!(total, LossStats { received: 6, missing: 3 });
+    }
+
+    #[test]
+    fn m49g_roster_recovery_batch_with_same_slot_rejoin_keeps_quality_pending() {
+        let start = PcmTime {
+            monotonic: Instant::now(),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        };
+        let next = tick(start, Duration::from_millis(200));
+        let mut phase = LinkPhase::Online;
+        let mut speakers = Vec::new();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let packet = |speakers: &[u32], windows: &mut HashMap<u32, ReceiveWindow>,
+                      total: &mut LossStats, ssrc, seq, time| {
+            receive_audio_event_at(90, speakers, windows, total, ssrc, seq, &[1], time)
+        };
+        replace_receive_roster(90, &mut speakers, &mut windows, &[7, 11]);
+        for (ssrc, seq) in [(7, 5), (7, 7), (11, 50), (11, 52)] {
+            assert!(packet(&speakers, &mut windows, &mut total, ssrc, seq, start).is_some());
+        }
+
+        let mut batch = vec![receive_path_changed(&mut phase, &mut windows, false).unwrap()];
+        replace_receive_roster(90, &mut speakers, &mut windows, &[11, 13]);
+        assert!(!windows.contains_key(&7));
+        replace_receive_roster(90, &mut speakers, &mut windows, &[11, 7, 11]);
+        assert_eq!(receive_quality_snapshot(phase, &windows, next), None);
+        batch.push(receive_path_changed(&mut phase, &mut windows, true).unwrap());
+        for (ssrc, seq) in [(7, 7), (11, 54)] {
+            batch.push(packet(&speakers, &mut windows, &mut total, ssrc, seq, next).unwrap());
+        }
+        finish_receive_step(&batch, &mut windows);
+        assert_eq!(receive_quality_snapshot(phase, &windows, next), None,
+            "mixed Back batch cannot count as usable post-recovery quality");
+        assert!(packet(&speakers, &mut windows, &mut total, 7, 7, next).is_none());
+        assert!(packet(&speakers, &mut windows, &mut total, 11, 54, next).is_none());
+        assert!(packet(&speakers, &mut windows, &mut total, 11, 53, next).is_some());
+        assert_eq!(receive_quality_snapshot(phase, &windows, next), None,
+            "late gap correction alone cannot make quality current");
+
+        let begin = batch.len();
+        batch.push(packet(&speakers, &mut windows, &mut total, 7, 8, next).unwrap());
+        finish_receive_step(&batch[begin..], &mut windows);
+        assert_eq!(receive_quality_snapshot(phase, &windows, next),
+            Some(LossStats { received: 1, missing: 0 }));
+        assert_eq!(total, LossStats { received: 8, missing: 2 });
+    }
+
+    #[test]
+    fn m49g_roster_duplicate_updates_do_not_refresh_or_erase_quality_deadline() {
+        let start = PcmTime {
+            monotonic: Instant::now(),
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+        };
+        let mut speakers = Vec::new();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        replace_receive_roster(90, &mut speakers, &mut windows, &[7, 11]);
+        for seq in [20, 22] {
+            assert!(receive_audio_event_at(
+                90, &speakers, &mut windows, &mut total, 7, seq, &[1], start,
+            ).is_some());
+        }
+        let almost = tick(start, RECEIVE_QUALITY_IDLE - Duration::from_millis(1));
+        let expired = tick(start, RECEIVE_QUALITY_IDLE);
+        for update in [&[11, 90, 7, 11][..], &[0, 7, 11, 7][..]] {
+            assert_eq!(replace_receive_roster(90, &mut speakers, &mut windows, update),
+                ReceiveRosterDelta::default());
+            assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, almost),
+                Some(LossStats { received: 2, missing: 1 }));
+        }
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, expired), None);
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, almost), None,
+            "expired timestamp remains retired even at an older readback");
+        assert!(receive_audio_event_at(
+            90, &speakers, &mut windows, &mut total, 7, 22, &[1], expired,
+        ).is_none());
+        assert!(receive_audio_event_at(
+            90, &speakers, &mut windows, &mut total, 7, 21, &[1], expired,
+        ).is_some());
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, expired), None,
+            "a late fill is not a new observation");
+        assert!(receive_audio_event_at(
+            90, &speakers, &mut windows, &mut total, 7, 25, &[1], expired,
+        ).is_some());
+        assert_eq!(receive_quality_snapshot(LinkPhase::Online, &windows, expired),
+            Some(LossStats { received: 1, missing: 0 }));
+        assert_eq!(total, LossStats { received: 4, missing: 2 });
+    }
+
 }
 
 /// One connection to a voice server.

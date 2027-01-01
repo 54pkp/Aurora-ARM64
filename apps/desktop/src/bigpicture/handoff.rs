@@ -1014,6 +1014,133 @@ mod tests {
     }
 
     #[test]
+    fn m49g_handoff_menu_cancel_then_relaunch_ignores_retired_edges() {
+        for pad in [false, true] {
+            let ctx = Context::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            let mut time = 0.0;
+            let key = |key, pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut draw = |gate: &mut Consent, request, mut input, events, covered| {
+                let menu = egui::Id::unique("m49g-launch-covering-menu");
+                let raw = egui::RawInput {
+                    events, time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0))),
+                    ..Default::default()
+                };
+                time += 0.05;
+                let (mut decision, mut saw_menu, mut key_up_left) = (None, false, false);
+                let mut output = ctx.run_ui(raw, |_| {
+                    if covered {
+                        egui::Popup::open_id(&ctx, menu);
+                    } else {
+                        egui::Popup::close_id(&ctx, menu);
+                    }
+                    // Match ROOT's distinct egui modal ID per launch request.
+                    let modal = egui::Modal::new(egui::Id::unique(("confirm-steam-handoff", false, request)))
+                        .show(&ctx, |ui| (ui.button("Cancel"), ui.button("Open Steam")));
+                    if covered {
+                        saw_menu |= egui::Popup::new(menu, ctx.clone(), modal.inner.0.rect.center(), modal.inner.0.layer_id)
+                            .open_memory(None)
+                            .show(|ui| ui.label("Launch menu"))
+                            .is_some();
+                    }
+                    decision = decision.or_else(|| gate.decide_for_request(
+                        request, std::mem::take(&mut input), &modal, Color32::WHITE,
+                    ));
+                    if ctx.current_pass_index() == 0 {
+                        key_up_left = ctx.input(|i| i.events.iter().any(|event| {
+                            matches!(event, Event::Key { key: Key::Enter, pressed: false, .. })
+                        }));
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+                (decision, saw_menu, key_up_left)
+            };
+            let first = 201u64;
+            let next = 202u64;
+            let mut a = Consent::default();
+            for _ in 0..4 {
+                assert_eq!(draw(&mut a, first, Input::default(), vec![], false).0, None);
+            }
+            bp.queued.push(Press::Move(Dir::Right));
+            assert_eq!(draw(&mut a, first, Input::take(&mut bp), vec![], false).0, None);
+            let a_start = Instant::now();
+            let a_down = if pad {
+                bp.queued.push(Press::A);
+                vec![]
+            } else {
+                vec![key(Key::Enter, true)]
+            };
+            assert_eq!(draw(&mut a, first, Input::take(&mut bp), a_down, false).0, None);
+            assert!(a.selected.is_some() && a.held.is_some(), "A must really be armed");
+
+            // The covering menu owns the old physical release. For the pad,
+            // ROOT sees the newly registered popup after it captured Input.
+            let a_up = if pad {
+                bp.handoff_tap = Some(a_start);
+                vec![]
+            } else {
+                vec![key(Key::Enter, false)]
+            };
+            assert_eq!(
+                draw(&mut a, first, Input::take(&mut bp), a_up.clone(), true),
+                (None, true, !pad),
+            );
+            assert!(a.held.is_none() && a.selected.is_none());
+            for _ in 0..4 {
+                assert_eq!(draw(&mut a, first, Input::default(), vec![], false).0, None);
+            }
+            bp.queued.push(Press::B);
+            assert_eq!(draw(&mut a, first, Input::take(&mut bp), vec![], false).0, Some(false));
+
+            // A recreated local gate in the same view cannot answer cancelled A again.
+            let mut retired = Consent::default();
+            bp.queued.push(Press::B);
+            assert_eq!(draw(&mut retired, first, Input::take(&mut bp), vec![], false).0, None);
+
+            // B uses a fresh notice ID and actually becomes selectable. A release
+            // presented after B shows and selects Open still cannot answer B.
+            let mut b = Consent::default();
+            for _ in 0..4 {
+                assert_eq!(draw(&mut b, next, Input::default(), vec![], false).0, None);
+            }
+            bp.queued.push(Press::Move(Dir::Right));
+            assert_eq!(draw(&mut b, next, Input::take(&mut bp), vec![], false).0, None);
+            assert!(b.selected.is_some());
+            if pad {
+                bp.handoff_tap = Some(a_start);
+            }
+            assert_eq!(draw(&mut b, next, Input::take(&mut bp), a_up, false).0, None);
+            assert!(b.held.is_none() && b.selected.is_some());
+
+            let b_start = Instant::now();
+            let b_down = if pad {
+                bp.queued.push(Press::A);
+                vec![]
+            } else {
+                vec![key(Key::Enter, true)]
+            };
+            assert_eq!(draw(&mut b, next, Input::take(&mut bp), b_down, false).0, None);
+            assert!(b.held.is_some());
+            let b_up = if pad {
+                bp.handoff_tap = Some(b_start);
+                vec![]
+            } else {
+                vec![key(Key::Enter, false)]
+            };
+            assert_eq!(draw(&mut b, next, Input::take(&mut bp), b_up.clone(), false).0, Some(true));
+            if pad {
+                bp.handoff_tap = Some(b_start);
+            }
+            assert_eq!(draw(&mut b, next, Input::take(&mut bp), b_up, false).0, None);
+        }
+    }
+
+    #[test]
     fn w53_handoff_covered_by_popup_or_higher_modal_does_not_consume_escape_or_b() {
         for zh in [false, true] {
             for scale in [100, 150] {

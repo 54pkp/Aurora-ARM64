@@ -449,6 +449,49 @@ mod tests {
     }
 
     #[test]
+    fn late_wifi_default_recovers_before_the_boot_deadline_but_not_at_it() {
+        let start = Instant::now();
+        let local = format!(
+            "{HEADER}wlan0 0000000A 00000000 0001 0 0 600 00FFFFFF 0 0 0\n"
+        );
+        let rejected = V6.replace("00000003", "00000201").replace("wlan0", "lo");
+        let v4_default = format!(
+            "{local}wlan0 00000000 0100000A 0003 0 0 600 00000000 0 0 0\n"
+        );
+        let initial = route_sample(Some(&local), Some(&rejected));
+        assert_eq!(initial, RouteSample::Missing);
+
+        for (family, v4, v6) in [
+            ("IPv4", Some(v4_default.as_str()), None),
+            ("IPv6", None, Some(V6)),
+        ] {
+            let ready = || route_sample(v4, v6);
+            let unknown = || route_sample(Some(&local), Some("read interrupted"));
+            assert_eq!(ready(), RouteSample::Ready, "{family}");
+            assert_eq!(unknown(), RouteSample::Unknown);
+
+            let mut wait = Wait::for_initial_sample("fixture", 7, start, initial);
+            assert_eq!(wait.check(start, || panic!("early probe")), Some(CHECK));
+            assert_eq!(wait.check(start + LIMIT - CHECK * 4, ready), Some(CHECK), "{family}");
+            assert_eq!(wait.check(start + LIMIT - CHECK * 3, unknown), Some(CHECK), "{family}");
+            assert_eq!(
+                wait.check(start + LIMIT - CHECK * 2, ready),
+                Some(CHECK),
+                "{family}: first stable sample was released too early",
+            );
+            assert_eq!(wait.check(start + LIMIT - CHECK, ready), None, "{family}");
+
+            let mut too_late = Wait::for_initial_sample("fixture", 7, start, initial);
+            assert_eq!(too_late.check(start + LIMIT - CHECK, ready), Some(CHECK), "{family}");
+            assert_eq!(
+                too_late.check(start + LIMIT, || panic!("deadline tried to poll")),
+                None,
+                "{family}: the existing fallback deadline must still release the wait",
+            );
+        }
+    }
+
+    #[test]
     fn only_the_untouched_saved_splash_can_dispatch() {
         let wait = Wait::new("fixture", 7, Instant::now());
         let mut form = crate::login::LoginForm::default();

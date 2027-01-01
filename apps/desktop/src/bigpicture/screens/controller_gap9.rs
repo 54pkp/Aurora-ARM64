@@ -89,6 +89,66 @@ fn rect(s: Sheet, view: Rect) -> Rect {
     Rect::from_min_size(view.min + vec2(s.x, s.y), vec2(s.w, s.h))
 }
 
+
+/// Keep keyboard focus IDs stable when the menu repaints, but only apply a
+/// mutating pointer release to the exact command state that owned its down.
+#[derive(Clone, Copy, PartialEq)]
+struct EditTarget {
+    row: Rect,
+    ppp: u32,
+    rear: RearKey,
+    program: R5Program,
+    has_override: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EditContact {
+    frame: u64,
+    target: Option<EditTarget>,
+    armed: bool,
+    released: bool,
+}
+
+fn observed_edit_release(ui: &Ui, id: Id, target: Option<EditTarget>) -> Option<Rect> {
+    use egui::{Event, PointerButton};
+
+    let ctx = ui.ctx();
+    let key = id.with(("r5-edit-contact", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let prior = ctx.data(|data| data.get_temp::<EditContact>(key));
+    let mut next = EditContact { frame, target, armed: false, released: false };
+    if let (Some(target), Some(prior)) = (target, prior)
+        && prior.target == Some(target)
+    {
+        if prior.frame == frame {
+            return prior.released.then_some(target.row);
+        }
+        if prior.frame.checked_add(1) == Some(frame) {
+            let inside = |pos: egui::Pos2| target.row.contains(pos) && pos.y < target.row.bottom();
+            next.armed = prior.armed;
+            ui.input(|i| {
+                for event in &i.raw.events {
+                    match *event {
+                        Event::PointerMoved(pos) if !inside(pos) => next.armed = false,
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                            next.armed = inside(pos);
+                            next.released = false;
+                        }
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                            next.released = next.armed && inside(pos);
+                            next.armed = false;
+                        }
+                        // Focus owns projected cancellation and terminal-up validation.
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
+    ctx.data_mut(|data| data.insert_temp(key, next));
+    target.filter(|_| next.released).map(|target| target.row)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &Ui,
@@ -135,8 +195,26 @@ pub(super) fn show(
     for (i, c) in MENU.into_iter().enumerate() {
         let r = rect(sheet.row(i, u), view);
         let enabled = available(c);
+        let id = row_id(i);
+        let hit_clip = clip.intersect(card);
+        let mutates = matches!(c, Command::ClearMain | Command::RestoreSimple);
+        if mutates {
+            let target = (enabled && ready && ui.is_enabled() && ui.is_visible()
+                && r.is_positive() && hit_clip.contains_rect(r))
+                .then_some(EditTarget {
+                    row: r, ppp: ui.ctx().pixels_per_point().to_bits(), rear, program, has_override,
+                });
+            let released = observed_edit_release(ui, id, target);
+            if enabled {
+                focus.witness_next_pointer_click(id, released);
+            }
+        }
         let focused = if enabled {
-            let hit = focus.item(ui, row_id(i), r, clip.intersect(card), Place::Page);
+            let hit = if mutates {
+                focus.item_with_terminal_up(ui, id, r, hit_clip, Place::Page)
+            } else {
+                focus.item(ui, id, r, hit_clip, Place::Page)
+            };
             if ready && hit.activated {
                 match action(i, c) {
                     Outcome::Back => cancelled = true,
@@ -278,6 +356,105 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use crate::bigpicture::focus::Dir;
+
+    #[test]
+    fn m49g_rebuilt_clear_cannot_spend_a_held_contact() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut tex = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let view = Rect::from_min_size(pos2(0., 80.), vec2(1920., 920.));
+        let grid = sheet(view.width(), view.height(), 1.).unwrap();
+        let root = Id::unique("m49g-rebuild");
+        let base = R5Program { main: R5Button::A, ..R5Program::default() };
+        let replaced = R5Program { main: R5Button::B, ..base };
+        let empty = R5Program { main: R5Button::Unbound, ..base };
+        let mut frame = |program: R5Program, opener, dir, confirm, events| {
+            let mut out = Outcome::Idle;
+            let mut paint = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, dir, confirm);
+                out = show(ui, &mut focus, view, grid, 1., root, RearKey::R5, program,
+                    program.main.label(), false, opener, true, false);
+            });
+            tex.finish(&mut paint);
+            (out, focus.current)
+        };
+        let row = |i| Some(root.with(("r5-cmd", i)));
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, modifiers: Modifiers::NONE, button: PointerButton::Primary,
+        };
+        let pos = rect(grid.row(3, 1.), view).center();
+        assert_eq!(frame(base, 3, None, false, vec![]).1, row(3usize));
+        assert!(matches!(frame(base, 3, None, false,
+            vec![Event::PointerMoved(pos), button(pos, true)]).0, Outcome::Idle));
+        // Why the identity matters: the per-game binding can be refreshed while this same
+        // sheet (and the stable keyboard-row ID) stays open and the pointer is still down.
+        let (out, selected) = frame(replaced, 3, None, false, vec![button(pos, false)]);
+        assert!(matches!(out, Outcome::Idle), "an old clear must not apply to the refreshed binding");
+        assert_eq!(selected, row(3usize));
+        assert!(matches!(frame(replaced, 3, None, false, vec![button(pos, true)]).0, Outcome::Idle));
+        assert!(matches!(frame(replaced, 3, None, false, vec![button(pos, false)]).0,
+            Outcome::Edit(3, R5Edit::Main(R5Button::Unbound))));
+        // Disabled clearing repairs focus to a valid opener; Back dominates an edit intent.
+        let (out, selected) = frame(empty, 5, None, true, vec![]);
+        assert!(matches!(out, Outcome::Idle));
+        assert_eq!(selected, row(5usize));
+        let esc = Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(matches!(frame(empty, 5, None, true, vec![esc]).0, Outcome::Back));
+    }
+
+
+
+    #[test]
+    fn m49g_command_copy_stays_in_separate_columns_across_locale_and_scale() {
+        for locale in [i18n::Lang::Spanish, i18n::Lang::French, i18n::Lang::Russian] {
+            crate::builtin::with_language(locale, || {
+                for unit in [1.0, 1.42, 1.5] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut tex = crate::test_textures::FrameTextures::default();
+                    let view = Rect::from_min_size(pos2(8., 40.), vec2(568. * unit, 790. * unit));
+                    let grid = sheet(view.width(), view.height(), unit).unwrap();
+                    let root = Id::unique("m49g-localized-columns");
+                    let program = R5Program { press: super::super::R5Press::Long,
+                        main: R5Button::Right, ..R5Program::default() };
+                    let displayed = super::super::preset_action_label("Quick Access");
+                    let mut focus = Focus::default();
+                    let mut result = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, false);
+                        assert!(matches!(show(ui, &mut focus, view, grid, unit, root,
+                            RearKey::R5, program, displayed, true, 1, true, false),
+                            Outcome::Idle));
+                    });
+                    tex.finish(&mut result);
+                    assert_eq!(focus.current, Some(root.with(("r5-cmd", 1usize))));
+                    for i in [0, 1, 2, 5] {
+                        let row = rect(grid.row(i, unit), view);
+                        let mut pair = result.shapes.iter().filter_map(|item| match &item.shape {
+                            egui::Shape::Text(t) if item.clip_rect == row => {
+                                Some(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
+                            }
+                            _ => None,
+                        });
+                        let a = pair.next().expect("painted command label");
+                        let b = pair.next().expect("painted status or command");
+                        assert_eq!(pair.count(), 0);
+                        assert!(a.is_positive() && b.is_positive());
+                        assert!(row.contains_rect(a) && row.contains_rect(b));
+                        assert!(a.right() < b.left(), "localized row {i} at {unit}: {a:?} {b:?}");
+                    }
+                }
+            });
+        }
+    }
+
+
     #[test]
     fn command_menu_copy_uses_the_selected_catalog_without_changing_routes() {
         use i18n::Lang::*;

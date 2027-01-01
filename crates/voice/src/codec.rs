@@ -446,4 +446,120 @@ mod tests {
         }
         assert!(!lost);
     }
+
+
+    fn m49g_last_decoded_samples(decoder: &mut Decoder) -> usize {
+        let mut samples: c_int = -1;
+        // SAFETY: decoder uniquely owns a valid Opus decoder, and this
+        // read-only control writes one opus_int32 to the supplied pointer.
+        let status = unsafe {
+            sys::opus_decoder_ctl(
+                decoder.0,
+                sys::OPUS_GET_LAST_PACKET_DURATION_REQUEST,
+                &mut samples as *mut c_int,
+            )
+        };
+        assert_eq!(status, sys::OPUS_OK);
+        usize::try_from(samples).unwrap()
+    }
+
+    #[test]
+    fn m49g_codec_empty_packet_does_not_advance_short_frame_state_as_plc() {
+        const SENTINEL: f32 = 9.0;
+        let encoder = Encoder::new().unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let silence = [0.0; FRAME / 2];
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        // SAFETY: 10 ms is a legal Opus frame; both buffers are sized for
+        // the supplied lengths, and only this test accesses the encoder.
+        let count = unsafe {
+            sys::opus_encode_float(
+                encoder.0,
+                silence.as_ptr(),
+                silence.len() as c_int,
+                packet.as_mut_ptr(),
+                packet.len() as c_int,
+            )
+        };
+        assert!((1..=packet.len() as c_int).contains(&count));
+        let mut pcm = [SENTINEL; MAX_DECODED + 1];
+        assert_eq!(
+            decoder.decode(&packet[..count as usize], &mut pcm).unwrap(),
+            FRAME / 2
+        );
+        assert!(pcm[FRAME / 2..].iter().all(|&s| s == SENTINEL));
+        pcm.fill(SENTINEL);
+        assert!(decoder.decode(&[], &mut pcm).is_err());
+        assert!(decoder.recover(&[], &mut pcm).is_err());
+        assert!(pcm.iter().all(|&s| s == SENTINEL));
+        assert_eq!(m49g_last_decoded_samples(&mut decoder), FRAME / 2);
+        assert_eq!(decoder.conceal(&mut pcm).unwrap(), FRAME);
+        assert_eq!(m49g_last_decoded_samples(&mut decoder), FRAME);
+        assert!(pcm[..FRAME].iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(pcm[FRAME..].iter().all(|&s| s == SENTINEL));
+    }
+
+    #[test]
+    fn m49g_codec_reset_after_consecutive_loss_matches_fresh_continuous_silence() {
+        const SENTINEL: f32 = 9.0;
+        let (mut encoder, mut decoder) = (Encoder::new().unwrap(), Decoder::new().unwrap());
+        let identity = decoder.allocation_identity();
+        let mut packet = [0u8; MAX_PACKET_BYTES];
+        let silence = [0.0; FRAME];
+        let mut output = [SENTINEL; MAX_DECODED + 1];
+        // The encoder advances every tick, but three consecutive frames
+        // are dropped before they reach the decoder.
+        for tick in 0..6 {
+            let n = encoder.encode(&silence, &mut packet).unwrap();
+            output.fill(SENTINEL);
+            let samples = if tick < 3 {
+                decoder.decode(&packet[..n], &mut output).unwrap()
+            } else {
+                decoder.conceal(&mut output).unwrap()
+            };
+            assert_eq!(samples, FRAME, "tick {tick}");
+            assert!(
+                output[..samples]
+                    .iter()
+                    .all(|s| s.is_finite() && s.abs() <= 1.0)
+            );
+            assert!(output[samples..].iter().all(|&s| s == SENTINEL));
+        }
+        output.fill(SENTINEL);
+        assert!(decoder.decode(&[], &mut output).is_err());
+        assert!(output.iter().all(|&s| s == SENTINEL));
+        assert_eq!(m49g_last_decoded_samples(&mut decoder), FRAME);
+        let mut fresh = Decoder::new().unwrap();
+        assert!(decoder.reset());
+        assert_eq!(decoder.allocation_identity(), identity);
+        assert_eq!(
+            m49g_last_decoded_samples(&mut decoder),
+            m49g_last_decoded_samples(&mut fresh),
+            "reset must retire the old loss duration before the next packet"
+        );
+        let mut expected = [SENTINEL; MAX_DECODED + 1];
+        for tick in 6..12 {
+            let n = encoder.encode(&silence, &mut packet).unwrap();
+            let p = &packet[..n];
+            output.fill(SENTINEL);
+            expected.fill(SENTINEL);
+            assert_eq!(
+                decoder.decode(p, &mut output).unwrap(),
+                FRAME,
+                "tick {tick}"
+            );
+            assert_eq!(
+                fresh.decode(p, &mut expected).unwrap(),
+                FRAME,
+                "tick {tick}"
+            );
+            assert_eq!(output, expected, "tick {tick}: fresh-state equivalence");
+            assert!(
+                output[..FRAME]
+                    .iter()
+                    .all(|s| s.is_finite() && s.abs() <= 1.0)
+            );
+            assert!(output[FRAME..].iter().all(|&s| s == SENTINEL));
+        }
+    }
 }
