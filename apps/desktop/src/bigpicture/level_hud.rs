@@ -147,6 +147,10 @@ pub(super) struct LevelHud {
     target: Option<LevelTarget>,
     volume_target: Option<LevelTarget>,
     light_target: Option<LevelTarget>,
+    // A native side key can leave a projected value while the backend
+    // settles. Keep its lane/target provenance even after the card is gone.
+    pending_volume_key: Option<LevelTarget>,
+    pending_light_key: Option<LevelTarget>,
     volume: Option<(u8, bool)>,
     light: Option<u8>,
     next_audio: f64,
@@ -388,6 +392,16 @@ impl LevelHud {
         let now = self.sampled_floor(now);
         let target = level_target(s, kind);
         if self.target != target { self.clear(); }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        match kind {
+            Kind::Volume { .. } if s.controls.pending_audio && target.is_some() => {
+                self.pending_volume_key = target.clone();
+            }
+            Kind::Brightness { .. } if s.controls.pending_light && target.is_some() => {
+                self.pending_light_key = target.clone();
+            }
+            _ => {}
+        }
         self.show(kind, now);
         self.target = target;
     }
@@ -498,10 +512,16 @@ impl LevelHud {
 
         // Do not promote pending projections to readback or renew the
         // entrance on an unchanged receipt. Both settled drags and keys
-        // update the same card through publish below.
+        // update the same card through publish below. Settle an expired or
+        // superseded side-key projection without replaying its popup: its
+        // measured value advances the baseline, not the presentation clock.
         let (light_receipt, light) = if !light_pending {
             let observed = light_route.then_some(measured_percent(s.brightness_percent)).flatten();
             let receipt = update_observed_level(&mut self.light, shown_light, observed);
+            let key = self.pending_light_key.take();
+            let receipt = if key.is_some() && key == self.light_target
+                && !(matches!(active, Some(Kind::Brightness { .. })) && self.target == key)
+            { LevelReceipt::Quiet } else { receipt };
             (receipt, (receipt == LevelReceipt::Changed).then_some(Kind::Brightness {
                 percent: observed,
                 available: observed.is_some() || s.can_set_brightness,
@@ -511,6 +531,10 @@ impl LevelHud {
             let observed = audio_route.then_some(measured_percent(s.volume_percent)).flatten()
                 .map(|pct| (pct, s.volume_muted));
             let receipt = update_observed_level(&mut self.volume, shown_volume, observed);
+            let key = self.pending_volume_key.take();
+            let receipt = if key.is_some() && key == self.volume_target
+                && !(matches!(active, Some(Kind::Volume { .. })) && self.target == key)
+            { LevelReceipt::Quiet } else { receipt };
             (receipt, (receipt == LevelReceipt::Changed).then_some(Kind::Volume {
                 percent: observed.map(|(pct, _)| pct),
                 muted: observed.is_some_and(|(_, muted)| muted),
@@ -1261,6 +1285,67 @@ mod tests {
         assert_eq!(h.target, Some(LevelTarget::Volume(output)));
     }
 
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_native_sidelane_receipt_cannot_replace_or_reopen_a_retired_card() {
+        use super::super::system::{Output, Target};
+
+        for select_brightness in [false, true] {
+            let mut h = LevelHud::default();
+            let mut s = SystemStatus {
+                volume_percent: Some(95), brightness_percent: Some(100),
+                can_set_volume: true, can_set_brightness: true, ..Default::default()
+            };
+            s.controls.current = Some(Output {
+                target: Target::Wire { id: 7, serial: 10, name: "fixture-sink".into() },
+                label: "Fixture speakers".into(),
+            });
+            h.observe(&s, 0.0, false);
+
+            // Two short side-key previews (actual first write reaches 100%).
+            // The producer keeps publishing projections until the latest
+            // mute attempt settles, so the HUD still knows only 95% settled.
+            s.controls.pending_audio = true;
+            s.volume_percent = Some(100);
+            h.show_for(&s, Kind::volume(&s), 0.1);
+            s.volume_muted = true;
+            h.show_for(&s, Kind::volume(&s), 0.2);
+            assert_eq!(h.entry.unwrap().kind.display().2, Some(0));
+            h.observe(&s, 0.3, false);
+            assert_eq!(h.volume, Some((95, false)));
+            if select_brightness {
+                h.show_for(&s, Kind::brightness(&s), 1.2);
+            }
+
+            // Old mute write fails after its card expired or lost ownership.
+            // Actual 100% is a distinct readback, not a new external change.
+            s.controls.pending_audio = false;
+            s.controls.audio_error = true;
+            s.volume_muted = false;
+            h.observe(&s, 2.2, false);
+            assert_eq!(h.volume, Some((100, false)));
+            if select_brightness {
+                let card = h.entry.unwrap();
+                assert_eq!(card.kind, Kind::brightness(&s));
+                assert_eq!((card.start, card.last), (1.2, 1.2));
+            } else {
+                assert!(h.entry.is_none());
+            }
+            h.observe(&s, 2.3, false);
+            assert_eq!(h.entry.map(|e| e.last), select_brightness.then_some(1.2));
+
+            // Stop suppressing after the exact settled sample. A real
+            // external mute at the same level can now produce a new card.
+            s.controls.audio_error = false;
+            s.volume_muted = true;
+            h.observe(&s, 2.4, false);
+            let card = h.entry.unwrap();
+            assert_eq!(card.kind, Kind::volume(&s));
+            assert_eq!(card.kind.display().2, Some(0));
+            assert_eq!((card.start, card.last), (2.4, 2.4));
+        }
+    }
 
     #[test]
     fn m29e_qam_suppression_and_current_scaled_level_readback_do_not_own_focus() {
