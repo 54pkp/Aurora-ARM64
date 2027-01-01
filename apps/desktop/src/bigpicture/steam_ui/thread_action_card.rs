@@ -265,13 +265,13 @@ impl Actions {
     }
 
     fn draw_editor_inner(&mut self, bp: &mut BigPicture, ui: &mut Ui, f: &Frame, scope: Id, detail: bool) {
-        self.draw_reply_frame(bp, ui, f.view, f.s, &f.t, f.now, scope, detail);
+        self.draw_reply_frame(bp, ui, f.view, f.s, &f.t, f.now, scope, detail, f.app.tray.wayland());
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_reply_frame(
         &mut self, bp: &mut BigPicture, ui: &mut Ui, view: Rect, scale: f32,
-        theme: &ui::Theme, now: f64, scope: Id, detail: bool,
+        theme: &ui::Theme, now: f64, scope: Id, detail: bool, native_wayland: bool,
     ) {
         let Some(ed) = self.editor.as_mut() else { return; };
         let ctx = &ui.ctx().clone();
@@ -317,12 +317,13 @@ impl Actions {
         let home_field = (!detail).then(|| editor_field(ctx, bounds, scale, &ed.keyboard)).flatten();
         let owned = routed && !ed.concealed;
         let mut draft = self.draft.clone();
-        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
         if owned {
             // The spelling strip can change the *same* pass's dock. Stage
             // physical changes without publishing them to the editor draft.
-            ed.keyboard.route_activity_ime(ctx, ed.target);
+            ed.keyboard.route_activity_ime_from(ctx, ed.target, native_wayland);
         }
+        // Establish IME adjacency on the original event order before removing clipboard commands.
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut)));
         let physical_word_rejected = if owned && !input.back && !input.toggle {
             osk::edit_bounded_reply_physical(&mut ed.keyboard, &mut draft, ctx,
                 i18n::language() == i18n::Lang::SimplifiedChinese, LIMIT)
@@ -1020,7 +1021,7 @@ fn w53_dlc_filter_and_thread_reply_keep_pinyin_candidate_atomic_at_limit() {
                     if open { reply.open_editor(&ctx, scope); }
                     let mut presses = press.into_iter().map(|p| (p, false)).collect();
                     reply.route_editor(&ctx, &mut presses);
-                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail, false);
                 });
                 textures.finish(&mut out);
                 out.shapes.iter().any(|shape| painted_limit_notice(&shape.shape, &label))
@@ -1089,6 +1090,88 @@ fn w53_dlc_filter_and_thread_reply_keep_pinyin_candidate_atomic_at_limit() {
 
 #[cfg(test)]
 #[test]
+#[allow(deprecated)] // Old backends' lifecycle events are not Wayland transaction receipts.
+fn w53_m41q_home_and_detail_reply_clear_keeps_only_owned_commits() {
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, ImeEvent, RawInput, ViewportId};
+
+    let original = "A\u{754c}e\u{301}B";
+    let same = "\u{540c}";
+    let selected = osk::ActivityCursor::capture(original, 1, Some(4), false);
+    let pre = |s: &str| Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None });
+    let commit = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+    let text = |s: &str| Event::Text(s.into());
+    for (detail, scale) in [(false, 1.0_f32), (true, 1.5)] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+        let scope = Id::unique(("m41q-reply", detail));
+        let opener = scope.with(("thread-action-card", "reply"));
+        bp.focus.current = Some(opener);
+        let mut reply = Actions::default();
+        reply.draft = original.into();
+        reply.cursor = Some(selected);
+
+        // The two identical Commit strings are separate transactions. The later
+        // equal Text has no native echo receipt at all and is a separate edit.
+        for frame in 0..=16 {
+            let events = match frame {
+                2 => vec![pre("previous")],
+                4 | 7 | 12 => vec![pre("ni")],
+                5 | 8 => vec![pre("")],
+                6 | 11 => vec![commit("stale"), text("stale")],
+                9 => vec![Event::Ime(ImeEvent::Disabled)],
+                10 => vec![Event::Ime(ImeEvent::Enabled)],
+                13 | 14 => vec![pre(""), commit(same), text(same)],
+                15 => vec![text(same)],
+                _ => Vec::new(),
+            };
+            let mut raw = RawInput { screen_rect: Some(bounds), time: Some(1.0 + f64::from(frame)),
+                focused: true, events, ..Default::default() };
+            let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            let mut out = ctx.run_ui(raw, |ui| {
+                if frame == 0 { reply.open_editor(&ctx, scope); }
+                let mut presses = match frame {
+                    3 | 16 => vec![(Press::B, false)],
+                    6 | 11 | 13 | 14 => vec![(Press::Rt, false)],
+                    _ => Vec::new(),
+                };
+                reply.route_editor(&ctx, &mut presses);
+                reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(),
+                    1.0 + f64::from(frame), scope, detail, true);
+            });
+            textures.finish(&mut out);
+            let count = (frame as usize).saturating_sub(12).min(3);
+            let expected = if count == 0 { original.to_string() } else { format!("A{}B", same.repeat(count)) };
+            assert_eq!(reply.draft, expected, "detail={detail} frame={frame}");
+            assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending, "frame={frame}");
+            assert_eq!(bp.focus.current, Some(opener), "frame={frame}");
+            if (1..16).contains(&frame) {
+                let receipt = out.platform_output.ime.expect("the actual Home/Detail field offered native editing");
+                assert!(receipt.rect.is_positive() && receipt.cursor_rect.is_positive());
+                let ed = reply.editor.as_ref().expect("the first Back only retires composition");
+                let cursor = if count == 0 { selected } else {
+                    osk::ActivityCursor::capture(&expected, 1+count, None, false)
+                };
+                assert_eq!(ed.keyboard.activity_cursor(ed.target, &reply.draft), Some(cursor), "frame={frame}");
+            } else if frame == 16 {
+                assert!(reply.editor.is_none() && out.platform_output.ime.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w53_m41j_reply_cleared_preedit_cannot_rearm_home_or_detail_after_back() {
     use crate::bigpicture::{input, steam_skin_switch::ActiveSkin};
     use crate::test_textures::FrameTextures;
@@ -1148,7 +1231,7 @@ fn w53_m41j_reply_cleared_preedit_cannot_rearm_home_or_detail_after_back() {
                     // A mixed terminal/trigger batch never advances the review.
                     if matches!(step, 3 | 7 | 8) { presses.push((Press::Rt, false)); }
                     reply.route_editor(&ctx, &mut presses);
-                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail, false);
                     dock = osk::painted_keyboard_rect(&ctx);
                 });
                 textures.finish(&mut out);
@@ -1237,7 +1320,7 @@ fn w53_thread_reply_never_edits_until_actual_field_visible() {
                         let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
                         reply.route_editor(&ctx, &mut presses);
                         assert!(presses.is_empty());
-                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
+                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail, false);
                         assert_eq!(reply.draft, expected, "step={step} scale={scale} top={dock_top} detail={detail}");
                         assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
                         assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Ime(_)))));
@@ -1397,7 +1480,7 @@ fn check_thread_reply_wayland_ime(missing_anchor: bool) {
                         let mut presses: Vec<_> = button.into_iter().map(|p| (p, false)).collect();
                         reply.route_editor(&ctx, &mut presses);
                         assert!(presses.is_empty(), "private editor consumed routed batch {scenario}");
-                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
+                        reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail, false);
                         actual_keyboard = osk::painted_keyboard_rect(&ctx);
                         current_pass_ime = ctx.output(|o| o.ime);
                         if step == 4 {
@@ -1572,7 +1655,7 @@ fn w53_home_reply_first_paint_after_dock_preference_publish_avoids_actual_keyboa
                     ui.set_clip_rect(bounds);
                     if step == -1 { reply.open_editor(&ctx, scope); }
                     reply.route_editor(&ctx, &mut presses);
-                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, false);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, false, false);
                     dock = osk::painted_keyboard_rect(&ctx);
                 });
                 textures.finish(&mut out);
@@ -1781,7 +1864,7 @@ fn w53_detail_multiline_reply_enables_pinyin_on_open_and_pointer_only_roundtrip(
                     reply.route_editor(&ctx, &mut presses);
                     debug_assert!(presses.is_empty());
                 }
-                reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, true);
+                reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, true, false);
                 keyboard_rect = osk::painted_keyboard_rect(&ctx);
             });
             textures.finish(&mut out);
