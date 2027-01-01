@@ -2145,6 +2145,31 @@ fn recovery_reveal(offset: f32, limit: f32, clip: Rect, row: Rect) -> f32 {
     } else { offset }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RecoveryScroll {
+    offset: f32,
+    focus: Option<(Id, Rect)>,
+}
+
+impl RecoveryScroll {
+    fn update(
+        &mut self, clip: Rect, limit: f32, scroll: f32, scrolling: bool,
+        focus: Option<(Id, Rect)>, moved: bool, by_pointer: bool,
+    ) -> f32 {
+        self.offset = (self.offset.clamp(0.0, limit) - scroll).clamp(0.0, limit);
+        // Entry and reflow can assign a focus target without a directional
+        // move. Reveal that painted row once, but don't undo manual scrolling
+        // over a stable controller focus or chase a pointer hover.
+        if !scrolling && (moved || (!by_pointer && self.focus != focus)) {
+            if let Some((_, row)) = focus {
+                self.offset = recovery_reveal(self.offset, limit, clip, row);
+            }
+        }
+        self.focus = focus;
+        self.offset
+    }
+}
+
 fn paint_recovery_action(
     ui: &Ui, t: &Theme, p: &egui::Painter, rect: Rect, hit: &super::focus::Hit,
     galley: std::sync::Arc<egui::Galley>, steam: bool, kind: Kind, enabled: bool, s: f32,
@@ -2207,21 +2232,19 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let key = Id::new(("bp-login-recovery-scroll", ui.ctx().viewport_id()));
     let state_key = (scope, s.to_bits(), factor.to_bits(), clip);
     let limit = layout.scroll_limit(clip);
-    let mut offset = ui.ctx().data(|d| d.get_temp::<((RecoveryScope, u32, u32, Rect), f32)>(key))
-        .filter(|(stamp, _)| *stamp == state_key).map_or(0.0, |(_, offset)| offset).clamp(0.0, limit);
+    let mut position = ui.ctx().data(|d| d.get_temp::<((RecoveryScope, u32, u32, Rect), RecoveryScroll)>(key))
+        .filter(|(stamp, _)| *stamp == state_key).map_or_else(RecoveryScroll::default, |(_, position)| position);
     let (scroll, scrolling) = login_scroll_delta(ui, key.with((scope, factor.to_bits())), clip, limit > 0.0);
-    offset = (offset - scroll).clamp(0.0, limit);
-    if !scrolling && bp.focus.moved {
-        let focused = bp.focus.current.and_then(|current| {
-            buttons.iter().zip(&layout.buttons).find_map(|((id, _, _, _, action), rect)| {
-                (Some(current) == recovery_button_id(scope, *id, *action == Choice::Back)).then_some(*rect)
-            }).or_else(|| {
-                (err.offline_ready && Some(current) == recovery_button_id(scope, err_auto_id(), false)).then_some(layout.notice)
-            })
-        });
-        if let Some(row) = focused { offset = recovery_reveal(offset, limit, clip, row); }
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(key, (state_key, offset)));
+    let focused = bp.focus.current.and_then(|current| {
+        buttons.iter().zip(&layout.buttons).find_map(|((id, _, _, _, action), rect)| {
+            (Some(current) == recovery_button_id(scope, *id, *action == Choice::Back)).then_some((current, *rect))
+        }).or_else(|| {
+            (err.offline_ready && Some(current) == recovery_button_id(scope, err_auto_id(), false))
+                .then_some((current, layout.notice))
+        })
+    });
+    let offset = position.update(clip, limit, scroll, scrolling, focused, bp.focus.moved, bp.focus.by_pointer);
+    ui.ctx().data_mut(|d| d.insert_temp(key, (state_key, position)));
     let shift = vec2(0.0, -offset);
     let col_w = layout.notice.width();
     let cx = f.view.center().x;
@@ -2480,6 +2503,58 @@ fn connection_recovery_keeps_back_reachable_with_long_labels() {
         assert_eq!(focus.current, Some(target));
         assert_eq!(selected, press.then_some(ids[2]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m43f_recovery_reveals_returned_focus_without_overriding_manual_scroll() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0, 190.0));
+    let mut checked = None;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let actions = [
+            "Verbindung mit den gespeicherten Einstellungen erneut versuchen",
+            "Mit den lokalen Einstellungen im Offline-Modus starten",
+            "Abbrechen",
+        ].map(str::to_owned);
+        let labels = [
+            "Connection error",
+            "Die Verbindung ist vorübergehend nicht verfügbar. Bitte prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
+            "",
+            "",
+        ];
+        let ink = LoginInk::new(true, &Theme::default());
+        let layout = recovery_controls_for_copy(ui.painter(), clip, clip.width(), 1.0, 1.5,
+            &actions, labels, "Offline", true, true, &ink);
+        let limit = layout.scroll_limit(clip);
+        let retry = layout.buttons[0];
+        let back = layout.buttons[2];
+        let first = Some((err_retry_id().with((12_u64, Some(7_u64), false)), retry));
+        let returned = Some((err_cancel_id().with((13_u64, None::<u64>, false)), back));
+        let mut scroll = RecoveryScroll::default();
+        let first_offset = scroll.update(clip, limit, 0.0, false, first, false, false);
+        let manual = scroll.update(clip, limit, limit, true, first, false, false);
+        let stable = scroll.update(clip, limit, 0.0, false, first, false, false);
+        let restored = scroll.update(clip, limit, 0.0, false, returned, false, false);
+        let displaced = back.translate(vec2(0.0, 24.0));
+        let reflow = scroll.update(clip, limit, 0.0, false, Some((returned.unwrap().0, displaced)),
+            false, false);
+        let hover = scroll.update(clip, limit, 0.0, false, first, false, true);
+        let moved = scroll.update(clip, limit, 0.0, false, first, true, false);
+        checked = Some((retry, back, displaced, first_offset, manual, stable, restored, reflow, hover, moved));
+    });
+    crate::test_textures::finish_frame(&ctx, &mut out);
+    let (retry, back, displaced, first, manual, stable, restored, reflow, hover, moved) = checked.unwrap();
+    assert!(!clip.contains_rect(retry), "short view must reproduce the clipped preferred button");
+    assert!(clip.contains_rect(retry.translate(vec2(0.0, -first))));
+    assert_eq!(manual, 0.0);
+    assert_eq!(stable, manual, "a later neutral frame must preserve deliberate manual scrolling");
+    assert!(clip.contains_rect(back.translate(vec2(0.0, -restored))));
+    assert!(clip.contains_rect(displaced.translate(vec2(0.0, -reflow))));
+    assert!(reflow > restored, "a shifted, newly clipped row must be revealed without another D-pad edge");
+    assert_eq!(hover, reflow, "pointer hover does not auto-scroll");
+    assert!(clip.contains_rect(retry.translate(vec2(0.0, -moved))));
 }
 
 // ---------- 4. Signing-in splash ----------
