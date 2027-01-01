@@ -701,8 +701,19 @@ fn draw_bound(
         let visible = preview.intersect(clip).intersect(ui.clip_rect());
         let source = version.source();
         let resolved = resolve_preview(ui, preview, visible, source.as_deref());
+        // Decoding may finish while another source is published. Fence the
+        // row just like the painter: even a live old default URI is not
+        // evidence that the current art is Default, nor authority to act.
+        let (resolved, refresh_row) = if resolved.is_ready() {
+            let current = PreviewVersion::read(app, kind, page_active, admitted, feedback.as_ref());
+            recheck_preview(resolved, &version, &current, source.as_deref(), is_registered_uri)
+        } else {
+            (resolved, false)
+        };
+        if refresh_row {
+            ui.ctx().request_repaint();
+        }
         let preview_ready = resolved.is_ready()
-            && source.as_deref().is_some_and(is_registered_uri)
             && visible.contains(preview.min)
             && visible.contains(preview.max);
         y += if odin_body {
@@ -713,7 +724,8 @@ fn draw_bound(
 
         let change_id = Id::unique(("bp-game-change-art", app, kind));
         let reset_id = Id::unique(("bp-game-reset-art", app, kind));
-        let scope = binding.filter(|_| available && !pending && !version.probing && picker.kind().is_none()).map(|binding| {
+        let scope = binding.filter(|_| available && !pending && !version.probing
+            && !refresh_row && picker.kind().is_none()).map(|binding| {
             Id::unique((
                 "w52-properties-art-activation",
                 binding,
@@ -734,7 +746,7 @@ fn draw_bound(
         } else {
             receipt_label(receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available && !passive).then(|| t!("Unavailable")))
-                .or_else(|| version.probing.then(|| preview_placeholder(false, true)))
+                .or_else(|| (version.probing || refresh_row).then(|| preview_placeholder(false, true)))
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
@@ -2047,6 +2059,135 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn w53_m43r_late_default_texture_cannot_confirm_replaced_art_in_same_frame() {
+        use crate::local_art::preview_test_art::{PendingProbe, Registration};
+        use egui::load::{
+            LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+        };
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+        struct Swap {
+            app: AppId,
+            default_uri: String,
+            old: SizedTexture,
+            new: SizedTexture,
+            armed: AtomicBool,
+            slot: Mutex<(Option<PendingProbe>, Option<Registration>)>,
+        }
+        impl TextureLoader for Swap {
+            fn id(&self) -> &str { "w53-m43r-synthetic-art" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint)
+                -> TextureLoadResult
+            {
+                let uri = w::parse_sized(uri).map_or(uri, |(base, ..)| base);
+                let mut slot = self.slot.lock().unwrap();
+                if uri == self.default_uri {
+                    if self.armed.swap(false, Ordering::Relaxed) {
+                        drop(slot.0.take());
+                        slot.1 = Some(Registration::new(self.app, "capsule", "png", vec![0], [8, 32]));
+                    }
+                    return Ok(TexturePoll::Ready { texture: self.old });
+                }
+                if slot.1.as_ref().is_some_and(|art| art.uri == uri) {
+                    return Ok(TexturePoll::Ready { texture: self.new });
+                }
+                Err(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let app = 4_210_201_751;
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let old = ctx.load_texture("synthetic wide default",
+                egui::ColorImage::filled([32, 8], Color32::RED), egui::TextureOptions::LINEAR);
+            let new = ctx.load_texture("synthetic tall replacement",
+                egui::ColorImage::filled([8, 32], Color32::GREEN), egui::TextureOptions::LINEAR);
+            let old_id = old.id();
+            let new_id = new.id();
+            let capsule = PendingProbe::new(app, "capsule");
+            capsule.publish_empty();
+            let _hero = PendingProbe::new(app, "hero");
+            let _logo = PendingProbe::new(app, "logo");
+            let loader = Arc::new(Swap {
+                app, default_uri: model::art::capsule(app),
+                old: SizedTexture::new(old_id, vec2(32.0, 8.0)),
+                new: SizedTexture::new(new_id, vec2(8.0, 32.0)),
+                armed: AtomicBool::new(false),
+                slot: Mutex::new((Some(capsule), None)),
+            });
+            ctx.add_texture_loader(loader.clone());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 1000.0));
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.active = true;
+            bp.open(Page::GameManage(app), 1.0);
+            bp.manage.property_tab = GamePropertiesTab::Customization;
+            let start = |_: &mut ArtworkPicker, _: &egui::Context, _: Binding, _: &'static str,
+                _: Option<String>| -> Result<(), ChangeError> { panic!("replay opened chooser") };
+            for (phase, expected, default_label) in [
+                (0, Some((old_id, Color32::RED, 4.0)), true),
+                (1, None, false),
+                (2, Some((new_id, Color32::GREEN, 0.25)), false),
+            ] {
+                loader.armed.store(phase == 1, Ordering::Relaxed);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    draw_bound(&mut bp, ui, DrawAuthority {
+                        owner: 7, launch_epoch: 3, allowed: true, start_picker: &start,
+                        reset_art: |_, _, _| panic!("replay reset art"),
+                    }, app, Some(7), false, 20.0, 25.0, 420.0, screen, 1.25, true,
+                        6.0, 55.0, 60.0, false, false);
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    let caption = |label: &str| output.shapes.iter().any(|shape|
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label));
+                    assert_eq!(caption(t!("Default")), default_label, "phase {phase}");
+                    assert!(caption(t!("Change")), "action row remains visible");
+                    let submitted: Vec<_> = output.shapes.iter().filter_map(|shape|
+                        match &shape.shape {
+                            egui::Shape::Mesh(mesh) if [old_id, new_id].contains(&mesh.texture_id)
+                                => Some(mesh.texture_id),
+                            _ => None,
+                        }).collect();
+                    assert_eq!(submitted, expected.map(|(id, _, _)| id).into_iter().collect::<Vec<_>>());
+                    let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    let actual: Vec<_> = meshes.iter().filter_map(|shape| match &shape.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if [old_id, new_id].contains(&mesh.texture_id)
+                            => Some((shape.clip_rect, mesh)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(actual.len(), usize::from(expected.is_some()));
+                    if let Some((id, color, ratio)) = expected {
+                        let (clip, mesh) = actual[0];
+                        assert_eq!(mesh.texture_id, id);
+                        assert_eq!(frame.image(id).unwrap().pixels.first(), Some(&color));
+                        let bounds = mesh.calc_bounds();
+                        assert!(clip.expand(0.001).contains_rect(bounds));
+                        assert!((bounds.width() / bounds.height() - ratio).abs() < 0.001);
+                        assert!(mesh.vertices.iter().any(|v| v.uv == Pos2::ZERO));
+                        assert!(mesh.vertices.iter().any(|v| v.uv == pos2(1.0, 1.0)));
+                    }
+                });
+            }
+            assert!(loader.slot.lock().unwrap().1.is_some(), "decode crossed a source publication");
+            drop((old, new));
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            textures.finish(&mut out);
+            assert!(textures.image(old_id).is_none());
+            assert!(textures.image(new_id).is_none());
+        });
+    }
+
 
     #[test]
     fn w53_m29yg_reset_applied_transfers_focus_to_change_same_frame_once() {
