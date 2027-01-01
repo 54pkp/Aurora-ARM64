@@ -350,7 +350,10 @@ impl Layout {
         let button_width = g.text_width.min(160.0*g.scale);
         if button_width < min { return None; } // preserve the ordinary accessible action at extreme widths
         let button_height = self.face_height(p, button_width, font, t!("Preview"));
-        let primary_height = min.max(self.text_height+2.0*g.inset);
+        // Preview/cache keep their own rows, but the full painted poster or
+        // placeholder belongs to the existing selection radio.
+        let primary_height = min.max(self.text_height + 2.0*g.inset)
+            .max(g.thumb_height + 2.0*g.inset);
         let gap = 3.0*g.scale;
         let height = self.height.max(primary_height+gap+button_height+g.inset);
         // Align the button near the primary's horizontal centre for vertical
@@ -503,6 +506,64 @@ fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m47f_missing_movie_poster_uses_the_same_radio_when_title_rows_change() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1000.0));
+        let long = "Synthetic film \u{7535}\u{5f71} multilingual title ".repeat(12);
+        let card = MovieCard::Owned(701);
+        let mut saw_single = false;
+        let mut saw_wrapped = false;
+        for scale in [1.0, 1.42, 1.5] {
+            for width in [32.0, 140.0, 300.0, 700.0] {
+                for title in ["Film", long.as_str()] {
+                    for cache in [None, Some("Download")] {
+                        let mut measured = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                let p = ui.painter();
+                                let font = FontId::proportional(16.0*scale);
+                                let layout = Layout::new(p, width, scale, title, "Available".into(),
+                                    font.clone(), FontId::proportional(12.0*scale));
+                                let title_rows = layout.title.rows.len();
+                                let title_matches = layout.title.job.text.as_str() == title;
+                                let inline = layout.inline_actions(p, width, font, cache);
+                                let row = Rect::from_min_size(pos2(80.25,90.25),
+                                    vec2(width,inline.map_or(layout.height, |g| g.height)));
+                                let primary = inline.map_or(row, |g| g.primary(row));
+                                let art = layout.geo.art(row);
+                                layout.paint_with_primary(ui, p, row, primary, card, false, true, Some(&[]));
+                                measured = Some((row, primary, art, title_rows, title_matches,
+                                    inline.map(|g| g.button(row)), inline.and_then(|g| g.cache_button(row))));
+                            },
+                        );
+                        textures.finish(&mut out);
+                        let (row,primary,art,rows,title_matches,preview,cache_face) = measured.unwrap();
+                        saw_single |= rows == 1;
+                        saw_wrapped |= rows == 2;
+                        assert!((1..=2).contains(&rows) && title_matches);
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(rect)
+                            if rect.rect == art && rect.fill == Color32::from_rgb(16,18,22))));
+                        assert!(primary.contains_rect(art) && row.contains_rect(primary),
+                            "scale={scale} width={width} rows={rows} radio={primary:?} art={art:?}");
+                        assert!(primary.contains(pos2(art.center().x, art.bottom()-0.5)));
+                        assert_eq!(preview.is_none(), width == 32.0);
+                        for face in [preview, cache_face].into_iter().flatten() {
+                            assert!(row.contains_rect(face) && !primary.intersects(face) && !art.intersects(face));
+                            assert!(face.width() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+                            assert!(face.height() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+                        }
+                        assert_eq!(cache_face.is_some(), preview.is_some() && cache.is_some());
+                    }
+                }
+            }
+        }
+        assert!(saw_single && saw_wrapped);
+        assert_eq!(card.id(), Some(701));
+    }
 
     #[test]
     fn m33g_inline_preview_targets_share_one_card_at_supported_scales() {

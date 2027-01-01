@@ -828,6 +828,18 @@ impl Manager {
                             self.retry_unavailable(id,d.url.to_owned()).await;return;
                         }
                     }
+                    // A late close from an old observer is per-transport when
+                    // a newer verified connection is already serving this view.
+                    // The last connection and manager-role loss remain visible.
+                    if self.health.is_connected()
+                        && matches!(&handle.state, HandleState::Open { role: Role::Observer, .. })
+                        && self.handles.iter().any(|(&other_id, other)| {
+                            other_id > id && matches!(&other.state, HandleState::Open { .. })
+                        })
+                    {
+                        let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
+                        return;
+                    }
                     let status = match handle.state {
                         HandleState::Connecting => BridgeStatus::BackendUnavailable,
                         HandleState::Open { .. } | HandleState::AwaitingReview { .. } => BridgeStatus::Disconnected,
@@ -3671,6 +3683,85 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(super::ConnCommand::Send(_))));
         assert!(!manager.by_handle.contains_key(&1));
         assert!(manager.by_handle.contains_key(&2));
+    }
+
+
+    #[tokio::test]
+    async fn m47f_older_observer_close_preserves_open_replacement_and_last_close_reports_offline() {
+        let (mut manager, mut out, _old, mut sibling) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+
+        manager.event(super::ConnEvent::Closed(1)).await;
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Page(page)) if page["id"] == 1 && page["event"] == "close"
+        ));
+        assert!(out.try_recv().is_err(), "old transport cannot report the live view offline");
+        assert!(manager.health.is_connected());
+        assert!(manager.handles.contains_key(&2));
+        assert!(!sibling.is_closed());
+        assert!(sibling.try_recv().is_err());
+
+        manager.command(super::BridgeCommand::Close { id: 1 }).await;
+        manager.event(super::ConnEvent::Closed(1)).await;
+        assert!(out.try_recv().is_err(), "duplicate retired events have no visible effect");
+        assert!(manager.health.is_connected());
+
+        manager.event(super::ConnEvent::Closed(2)).await;
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Page(page)) if page["id"] == 2 && page["event"] == "close"
+        ));
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Status(BridgeStatus::Disconnected))
+        ));
+        assert!(manager.health.is_retryable());
+        assert!(manager.handles.is_empty());
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn m47f_cancel_old_before_opening_replacement_has_no_view_notice() {
+        let (mut manager, mut out, mut closing, mut sibling) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        manager.command(super::BridgeCommand::Close { id: 1 }).await;
+        assert!(matches!(closing.try_recv(), Ok(super::ConnCommand::Close)));
+        assert!(out.try_recv().is_err());
+
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        manager.event(super::ConnEvent::Closed(1)).await;
+        assert!(out.try_recv().is_err());
+        assert!(manager.health.is_connected());
+        assert!(manager.handles.contains_key(&2));
+        assert!(sibling.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn m47f_manager_role_loss_still_reports_disconnected_with_open_observer() {
+        let (mut manager, mut out, _manager_peer, _observer_peer) =
+            manager_with_inert_verified_endpoints(confirmed_fixture_result);
+        manager_deliver_fixture_opened(&mut manager, &mut out, 1).await;
+        manager_deliver_fixture_opened(&mut manager, &mut out, 2).await;
+        let HandleState::Open { role, .. } = &mut manager.handles.get_mut(&1).unwrap().state else {
+            panic!("expected opened manager fixture");
+        };
+        *role = Role::Manager;
+
+        manager.event(super::ConnEvent::Closed(1)).await;
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Page(page)) if page["id"] == 1 && page["event"] == "close"
+        ));
+        assert!(matches!(
+            out.try_recv(),
+            Ok(BridgeOutput::Status(BridgeStatus::Disconnected))
+        ));
+        assert!(out.try_recv().is_err());
+        assert!(manager.health.is_retryable());
+        assert!(manager.handles.contains_key(&2));
     }
 
     #[tokio::test]

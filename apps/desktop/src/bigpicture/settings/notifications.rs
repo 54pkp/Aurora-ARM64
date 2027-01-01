@@ -5365,6 +5365,91 @@ mod notif_persist_tests {
     }
 
     #[test]
+    fn w53_m47f_notification_reentry_dnd_does_not_retarget_child_or_mark_badge() {
+        use EventCategory::{AchievementUnlocked, ChatMessage, DownloadComplete};
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut policy = notif_rules::NotificationPolicy::default();
+        policy.set_popup_schedule(PopupSchedule::Always);
+        let saved = policy.clone();
+        let mut flags = AppFlags {
+            toast_messages: true, toast_notifications: true, ..Default::default()
+        };
+        let mut state = client::State::default();
+        state.notifications = Some(model::Notifications { unread: 3, ..Default::default() });
+        state.unread.insert(71, 4); // Chat unread is not the Steam bell count.
+
+        let path = std::path::PathBuf::from("m47f-synthetic-policy.json");
+        let initial = NotifUiScope { owner: 7, login_epoch: 3, logged_in: true,
+            online: true, visit: 11, entered_at: 1, in_game: false };
+        let download_index = NOTIFICATION_PREVIEW_EVENTS.iter()
+            .position(|entry| entry.0 == DownloadComplete).unwrap();
+        let chat_index = NOTIFICATION_PREVIEW_EVENTS.iter()
+            .position(|entry| entry.0 == ChatMessage).unwrap();
+        let mut frame = |scope: Option<NotifUiScope>, pick: Option<usize>,
+                         flags: AppFlags, readable: bool| {
+            let mut view = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let Some(scope) = scope else { ui.label("Other settings"); return; };
+                observe_notif_visit(ui.ctx(), path.clone(), scope);
+                let (state, selected) = notification_preview_selection(ui.ctx());
+                if let Some(next) = pick {
+                    apply_notification_preview_selection(ui.ctx(), state, selected,
+                        ChoiceChange::Pick(next));
+                }
+                let category = notification_playing_category(ui.ctx()).0;
+                let rows = notification_preview_rows(ui.ctx(), readable.then_some(&policy),
+                    flags, preview_playback(true));
+                let Row::Info { value, .. } = &rows[2] else { panic!("in-game preview row") };
+                for row in rows.iter().skip(1) {
+                    if let Row::Info { label, value } = row {
+                        ui.label(label);
+                        ui.label(value);
+                    }
+                }
+                view = Some((category, value.clone()));
+            });
+            textures.with_frame(&mut output, |_, output| assert!(!output.shapes.is_empty()));
+            view
+        };
+
+        let expected = |category, label: &str| Some((category, label.to_owned()));
+        assert_eq!(frame(Some(initial), Some(download_index), flags, true),
+            expected(DownloadComplete, t!("Pop-ups and sound")));
+        assert_eq!(state.notification_badge(), 3);
+
+        // Simulate QAM changing the readback before an old Settings Off row
+        // is released. The old row must not negate the new shared value.
+        assert!(SharedNoticeFlag::Quiet.apply(&mut flags, false, false));
+        assert!(!SharedNoticeFlag::Quiet.apply(&mut flags, false, false));
+        assert_eq!(frame(Some(initial), None, flags, false),
+            expected(DownloadComplete, t!("Unavailable")));
+        assert_eq!(frame(Some(initial), None, flags, true),
+            expected(DownloadComplete, t!("Off")));
+        assert_eq!(state.notification_badge(), 3);
+
+        // Leave (with no accepted pick), reopen, then choose another child.
+        assert_eq!(frame(None, None, flags, true), None);
+        let reopened = NotifUiScope { visit: 12, entered_at: 2, ..initial };
+        assert_eq!(frame(Some(reopened), None, flags, true),
+            expected(AchievementUnlocked, t!("Off")));
+        assert_eq!(frame(Some(reopened), Some(chat_index), flags, true),
+            expected(ChatMessage, t!("Off")));
+        assert!(notification_playing_target(DownloadComplete, ChatMessage, true,
+            ChoiceChange::Pick(0)).is_none(), "old child receipt must not target the new row");
+
+        assert!(SharedNoticeFlag::Quiet.apply(&mut flags, true, false));
+        assert_eq!(frame(Some(reopened), None, flags, true),
+            expected(ChatMessage, t!("Pop-ups and sound")));
+        assert!(matches!(notification_playing_target(ChatMessage, ChatMessage, true,
+            ChoiceChange::Pick(0)), Some(notif_rules::PolicyEdit::Cell(
+                ChatMessage, Channel::WhilePlaying, false))));
+        assert_eq!(state.notification_badge(), 3);
+        assert_eq!(policy, saved, "shared DND and navigation must not edit saved rules");
+    }
+
+    #[test]
     fn w52_game_picker_never_uses_held_or_retired_catalog_rows() {
         use client::{Event, Link};
         let mut state = client::State::default();

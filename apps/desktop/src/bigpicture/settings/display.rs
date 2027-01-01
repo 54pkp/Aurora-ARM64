@@ -3503,6 +3503,50 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn m47f_scale_adjacent_paint_uses_the_refreshed_draft_until_visit_changes() {
+        let manual = ViewScalePreference::Manual(1.42);
+        let auto = manual.request_auto(true).unwrap();
+        for (section, owner, edit) in [
+            (DISPLAY, ScaleFocusOwner::Text, ScaleEdit::Text { expected: 100, next: 150 }),
+            (ACCESSIBILITY, ScaleFocusOwner::Text, ScaleEdit::Text { expected: 100, next: 150 }),
+            (DISPLAY, ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: manual }),
+        ] {
+            for dpr in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut start = 0;
+                for age in 0..4 {
+                    let mut input = egui::RawInput::default();
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                        .native_pixels_per_point = Some(dpr);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx();
+                        assert!((ctx.pixels_per_point() - dpr).abs() < 0.001);
+                        if age == 0 {
+                            start = sc_scale_01_seed_preview(ctx, section, owner, edit).frame;
+                            return;
+                        }
+                        assert_eq!(ctx.cumulative_frame_nr(), start + age);
+                        if age == 3 {
+                            assert!(refresh_scale_preview(ctx, section, 8, true).is_none());
+                            assert!(scale_preview(ctx, section).is_none());
+                            return;
+                        }
+                        let draft = refresh_scale_preview(ctx, section, 7, true).unwrap();
+                        assert_eq!(draft.edit, edit);
+                        assert_eq!(draft.owner, owner);
+                        // Settings' post-paint check compares the exact published draft.
+                        assert_eq!(scale_preview(ctx, section), Some(draft));
+                        assert_eq!(draft.frame, ctx.cumulative_frame_nr());
+                    });
+                    textures.finish(&mut out);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sc_scale_01_save_and_cancel_consume_the_initiating_row_once() {
         let ctx = egui::Context::default();
         let manual = ViewScalePreference::Manual(1.25);
@@ -7473,10 +7517,11 @@ pub(super) fn refresh_scale_preview(
             return None;
         }
         if let Some(p) = prior.filter(|p| keep && p.is_current(section, frame, now)) {
-            d.insert_temp(id, SettingsScalePreview { frame, ..p });
+            let refreshed = SettingsScalePreview { frame, ..p };
+            d.insert_temp(id, refreshed);
             d.remove::<RetiredDisplayScaleFocus>(return_id);
             d.remove::<RetiredAccessibilityScaleFocus>(access_return_id);
-            return Some(p);
+            return Some(refreshed);
         }
         d.remove::<SettingsScalePreview>(id);
         let anchor = d.get_temp::<DisplayScaleAnchor>(anchor_id);

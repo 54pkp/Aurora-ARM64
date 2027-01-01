@@ -813,6 +813,102 @@ mod tests {
     }
 
     #[test]
+    fn m47f_same_ssid_reconnect_keeps_link_and_witnessed_internet_separate() {
+        use super::super::{WifiBroadcast, WifiIpv6Readback, WifiRouteWitness};
+        use std::time::{Duration, Instant};
+
+        let opened = Instant::now();
+        let old_sample = opened - Duration::from_millis(1);
+        let new_sample = opened + Duration::from_millis(1);
+        let ap = || Some(WifiBroadcast { ssid: "Same synthetic SSID".into(), signal: Some(72) });
+        let a = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/10".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+            ip6: None,
+            default4: true,
+            default6: false,
+            connectivity: [Some(4), None],
+        };
+        let mut b = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/20".into()),
+            ip4: None,
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()),
+            default4: false,
+            default6: false,
+            connectivity: [None, Some(1)],
+        };
+        let mut a_group = a.finish(worker(), WifiIpv6Readback::default(), HttpProxyState::Automatic, ap());
+        a_group.reachability = a.stable_reachability(&a, &a_group.network.detail, &a_group.ipv6);
+        let a_receipt = Some((a_group, old_sample));
+        let old = ScopedWifiReadback::for_visit(a_receipt.as_ref(), opened - Duration::from_millis(2));
+        let (first, owner) = project_bound(Wifi::Connected, false, old);
+        assert_eq!(owner.unwrap().network.detail.device, "wlan-test");
+        assert_eq!((first.link, first.reachability, first.gateway),
+            (Wifi::Connected, WifiReachability::Full, Some("192.0.2.1")));
+
+        // Retries cannot promote a delayed old sample into the new visit,
+        // and an otherwise admissible receipt cannot bypass in-flight/cancel.
+        assert!(ScopedWifiReadback::for_visit(a_receipt.as_ref(), opened).is_none());
+        for (link, busy, receipt) in [
+            (Wifi::Connected, false, ScopedWifiReadback::for_visit(a_receipt.as_ref(), opened)),
+            (Wifi::Connecting, true, old),
+            (Wifi::Disconnected, false, old),
+        ] {
+            let (mut hidden, owner) = project_bound(link, busy, receipt);
+            hidden.settle_default_interfaces([(Some("wlan-test"), false), (None, true)]);
+            assert!(owner.is_none());
+            assert_eq!(hidden.reachability, WifiReachability::Unknown);
+            assert!(hidden.dns.is_empty());
+            assert!(!hidden.detail_value().contains("192.0.2."));
+        }
+
+        // The second adapter uses the same SSID and even the same profile label;
+        // the closing AP/config objects, not the label, admit this new receipt.
+        let mut detail = worker();
+        detail.device = "wlan-next".into();
+        detail.dns = vec!["fe80::53".into()];
+        let v6 = WifiIpv6Readback {
+            address: Some(("2001:db8::20".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        let group = |witness: &WifiRouteWitness| {
+            let mut next = witness.finish(detail.clone(), v6.clone(), HttpProxyState::NotConfigured, ap());
+            next.reachability = witness.stable_reachability(witness, &next.network.detail, &next.ipv6);
+            next
+        };
+        let b_receipt = Some((group(&b), new_sample));
+        let current = ScopedWifiReadback::for_visit(b_receipt.as_ref(), opened);
+        let (mut local, owner) = project_bound(Wifi::Connected, false, current);
+        local.settle_default_interfaces([(None, true), (None, true)]);
+        assert_eq!(owner.unwrap().network.detail.device, "wlan-next");
+        assert!(!a.same_routes(&b));
+        assert_eq!((local.link, local.reachability, local.ssid),
+            (Wifi::Connected, WifiReachability::NoInternet, Some("Same synthetic SSID")));
+        assert_eq!((local.ipv4, local.gateway, local.gateway6.as_deref()), (None, None, None));
+        assert!(local.detail_value().contains("fe80::53%wlan-next"));
+
+        b.default6 = true;
+        let unverified = group(&b);
+        assert_eq!(project_bound(Wifi::Connected, false, Some(&unverified)).0.reachability,
+            WifiReachability::NoInternet); // an attributable IPv6 default is not Internet proof
+        b.connectivity[1] = Some(4);
+        let recovered = group(&b);
+        let (mut online, owner) = project_bound(Wifi::Connected, false, Some(&recovered));
+        online.settle_default_interfaces([(Some("eth-fixture"), false), (Some("wlan-next"), false)]);
+        assert!(owner.is_some());
+        assert_eq!((online.link, online.reachability, online.gateway6.as_deref()),
+            (Wifi::Connected, WifiReachability::Full, Some("fe80::1%wlan-next")));
+        assert!(online.detail_value().contains("2001:db8::20/64"));
+        assert!(!online.detail_value().contains("192.0.2."));
+
+        let (mut switched, _) = project_bound(Wifi::Connected, false, Some(&recovered));
+        switched.settle_default_interfaces([(Some("eth-fixture"), false), (Some("vpn-fixture"), false)]);
+        assert_eq!((switched.link, switched.reachability, switched.gateway6.as_deref()),
+            (Wifi::Connected, WifiReachability::Full, None));
+        assert!(switched.detail_value().contains("fe80::53%wlan-next"));
+    }
+
+    #[test]
     fn w52_roam_root_shows_only_current_dual_stack_and_portal_evidence() {
         // Two distinct complete readbacks can share a broadcast SSID. An
         // absent/retired group never inherits the previous group's fields.

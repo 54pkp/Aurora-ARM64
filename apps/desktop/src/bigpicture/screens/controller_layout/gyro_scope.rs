@@ -970,4 +970,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m47f_gyro_layer_reopen_keeps_activation_and_response_with_exact_target() {
+        let app = 88;
+        let aim = serde_json::json!({
+            "scope_version": 2, "owner": 76561197960265735_u64, "account": 7,
+            "login_epoch": 3, "game": app, "choice": BindingChoice::Auto,
+            "layout_sha256": "a".repeat(64), "copy_sha256": "b".repeat(64),
+            "device": {"backend":"SDL3","id":"sdl-1-7","generation":7,"epoch":"fixture",
+                       "vendor":1,"product":2,"gyro_source":"synthetic-imu-a"},
+            "gyro_set_version": 1, "set": "Aim", "index": 0,
+        });
+        let layer = |name: &str, ordinal: u64| {
+            let mut target = aim.clone();
+            target["gyro_layer"] = name.into();
+            target["gyro_layer_index"] = ordinal.into();
+            target
+        };
+        let zoom = layer("Zoom", 1);
+        let inspect = layer("Inspect", 2);
+        let mut drive = zoom.clone();
+        drive["set"] = "Drive".into();
+        drive["index"] = 3.into();
+        let mut replug = zoom.clone();
+        replug["device"]["gyro_source"] = "synthetic-imu-b".into();
+
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad, activation: Default::default(),
+        };
+        let empty = ScopedAxisTuning::default();
+        let saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonHold, button_mask: activation_buttons()[0].1,
+            }),
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(165), deadzone_deg_s: Some(4) },
+            gyro_stick_response: ScopedGyroResponse { sensitivity_pct: Some(90), deadzone_deg_s: Some(7) },
+            ..empty
+        };
+        let other_gate = ScopedAxisTuning {
+            gyro_gate: Some(ScopedGyroGate {
+                activation: GyroActivation::ButtonNotHeld, button_mask: activation_buttons()[1].1,
+            }),
+            ..saved
+        };
+        let mut cfg = GameControllerConfig { gyro_behavior: GyroBehaviorMode::Off, ..Default::default() };
+        for target in [&aim, &zoom, &inspect, &drive] {
+            // Identical tuning deliberately cannot stand in for the exact target.
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, target, empty, saved));
+        }
+        let initial = cfg.native_axes.clone();
+        let mut review = ActivationReview::default();
+        let choices = |readback| choices_for(readback, caps, true, GyroBehaviorMode::AsMouse);
+        assert!(review.stage_candidate(&zoom, saved, other_gate, caps, true, false, 20));
+        assert_eq!(review.save_candidate_for(&zoom, saved, caps, true, false, 20), None);
+        assert_eq!(review.save_candidate_for(&zoom, saved, caps, true, false, 21), Some(other_gate));
+        for foreign in [&aim, &inspect, &drive, &replug] {
+            assert_eq!(review.save_candidate_for(foreign, saved, caps, true, false, 21), None);
+            assert!(!review.project(foreign, saved, vec![], choices(saved), true)
+                .intents.contains(&Some(ActivationPick::Save)));
+        }
+        assert!(client::pads::gyro_source_review_pending(&cfg.native_axes, &replug));
+        let pending = choices_for_review(empty, caps, true, GyroBehaviorMode::AsMouse, true);
+        assert!(!pending.iter().any(|(label, _)| label.starts_with(t!("Gyro sensitivity"))
+            || label.starts_with(t!("Gyro deadzone"))));
+        let mut rejected = initial.clone();
+        assert!(!NativeAxisGroup::set(app, &mut rejected, &replug, empty,
+            ScopedAxisTuning { gyro_gate: other_gate.gyro_gate, ..empty }));
+        assert_eq!(rejected, initial);
+
+        // The host calls retarget on a selection change. Going back to a
+        // previously staged layer does not restore its abandoned proposal.
+        let old_rev = review.revision();
+        review.retarget();
+        assert_ne!(review.revision(), old_rev);
+        assert!(review.stage_candidate(&inspect, saved, other_gate, caps, true, false, 22));
+        review.retarget();
+        assert_eq!(review.save_candidate_for(&zoom, saved, caps, true, false, 23), None);
+        assert!(!review.has_draft());
+        assert_eq!(cfg.native_axes, initial);
+
+        // A fresh chooser reads saved values. Applying response rows changes
+        // only this layer and only the active mode's component.
+        let restored = NativeAxisGroup::desired(app, &cfg.native_axes, &zoom).unwrap();
+        assert_eq!(restored, saved);
+        let gain = choices(restored).into_iter().filter_map(|(_, next)| next)
+            .find(|next| next.gyro_mouse_response.sensitivity_pct == Some(166)).unwrap();
+        assert_eq!(gain, ScopedAxisTuning {
+            gyro_mouse_response: ScopedGyroResponse { sensitivity_pct: Some(166), ..saved.gyro_mouse_response },
+            ..saved
+        });
+        assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &zoom, restored, gain));
+        let dz = choices(gain).into_iter().filter_map(|(_, next)| next)
+            .find(|next| next.gyro_mouse_response.deadzone_deg_s == Some(12)).unwrap();
+        assert_eq!(dz, ScopedAxisTuning {
+            gyro_mouse_response: ScopedGyroResponse { deadzone_deg_s: Some(12), ..gain.gyro_mouse_response },
+            ..gain
+        });
+        assert!(!NativeAxisGroup::set(app, &mut cfg.native_axes, &zoom, restored, dz));
+        assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &zoom, gain, dz));
+        for foreign in [&aim, &inspect, &drive] {
+            assert_eq!(NativeAxisGroup::desired(app, &cfg.native_axes, foreign), Some(saved));
+        }
+        let reopened = NativeAxisGroup::desired(app, &cfg.native_axes, &zoom).unwrap();
+        assert_eq!(reopened, dz);
+        assert_eq!(reopened.gyro_gate, saved.gyro_gate);
+        assert_eq!(reopened.gyro_stick_response, saved.gyro_stick_response);
+        assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::Off);
+    }
+
 }

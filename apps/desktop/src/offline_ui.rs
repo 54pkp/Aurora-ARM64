@@ -1335,6 +1335,15 @@ pub(crate) fn connection_recovery_label(login: &LoginForm, current_owner: bool) 
     }
 }
 
+// egui can resolve a release using the previous pass's widget rectangle.
+// When recovery copy reflows on this pass, only its current row may act.
+fn desktop_recovery_clicked(ui: &Ui, response: &egui::Response) -> bool {
+    response.clicked()
+        && ui.clip_rect().contains_rect(response.rect)
+        && (!response.clicked_by(egui::PointerButton::Primary)
+            || response.interact_pointer_pos().is_some_and(|p| response.rect.contains(p)))
+}
+
 struct DesktopRecoveryControls {
     actions: ConnectionActions,
     auto: bool,
@@ -1385,7 +1394,7 @@ fn recovery_desktop_contents(
         );
         #[cfg(test)]
         out.rows.push(response.rect);
-        if response.clicked() && ui.clip_rect().contains_rect(response.rect) {
+        if desktop_recovery_clicked(ui, &response) {
             out.actions.record(choice);
         }
     }
@@ -1410,7 +1419,7 @@ fn recovery_desktop_contents(
         let switch = egui::Rect::from_center_size(
             egui::pos2(rect.right() - 30.0, rect.center().y), vec2(40.0, 22.0),
         );
-        if response.clicked() && ui.clip_rect().contains_rect(rect) {
+        if desktop_recovery_clicked(ui, &response) {
             out.auto = !out.auto;
         }
         let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
@@ -1532,6 +1541,110 @@ fn m29h_desktop_offline_modal_scale_scroll_hit() {
         assert!(press_clip.contains_rect(pressed) && pressed.contains(p));
         let (released, release_clip, _) = content(vec![edge(false)], None, true);
         assert!(release_clip.contains_rect(released) && released.contains(p));
+    }
+}
+
+#[test]
+fn recovery_online_paint_does_not_accept_an_old_retry_release_in_another_row() {
+    use ConnectionChoice::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2};
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 390.0));
+    let labels = [
+        "Retry connection",
+        "Start in offline mode",
+        "Cancel",
+        "Next time, start offline automatically",
+    ];
+    let interrupted = "Aurora can't reach the Steam servers right now.";
+    let restored = "Back online";
+    for factor in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut time = 0.0;
+        let mut paint = |caption: &str, events: Vec<Event>| {
+            time += 0.025;
+            let mut result = None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(viewport),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    result = Some(
+                        egui::ScrollArea::vertical()
+                            .id_salt("same-recovery")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    recovery_desktop_contents(
+                                        ui,
+                                        &Theme::default(),
+                                        factor,
+                                        true,
+                                        true,
+                                        false,
+                                        "Connection error",
+                                        caption,
+                                        None,
+                                        labels,
+                                        "Offline not available",
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner,
+                    );
+                },
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            let out = result.unwrap();
+            (out.actions.choice(), out.rows)
+        };
+        for (before, after, forward) in [
+            (interrupted, restored, true),
+            (restored, interrupted, false),
+        ] {
+            paint(before, vec![]);
+            let (_, rows) = paint(before, vec![]);
+            let edge_y = if forward {
+                rows[0].bottom() - 2.0
+            } else {
+                rows[0].top() + 2.0
+            };
+            let p = pos2(rows[0].center().x, edge_y);
+            let edge = |p, pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(
+                paint(before, vec![Event::PointerMoved(p), edge(p, true)]).0,
+                None
+            );
+            let (choice, shifted) = paint(after, vec![edge(p, false)]);
+            assert!(
+                !shifted[0].contains(p),
+                "caption should move the button away from the old pointer"
+            );
+            assert_eq!(choice, None);
+            let (_, stable) = paint(after, vec![]);
+            let fresh = stable[0].center();
+            assert_eq!(
+                paint(after, vec![Event::PointerMoved(fresh), edge(fresh, true)]).0,
+                None
+            );
+            assert_eq!(paint(after, vec![edge(fresh, false)]).0, Some(Retry));
+            let back = stable[2].center();
+            assert_eq!(
+                paint(after, vec![Event::PointerMoved(back), edge(back, true)]).0,
+                None
+            );
+            assert_eq!(paint(after, vec![edge(back, false)]).0, Some(Back));
+        }
     }
 }
 

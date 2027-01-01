@@ -8850,7 +8850,7 @@ mod tests {
         ] {
             crate::builtin::with_language(lang, || {
                 for choice in [UseCloudWithBackup, KeepLocalUpload] {
-                    for change in 0..3 {
+                    for change in 0..4 {
                         let mut old = w46_compare_fixture();
                         old.bind_restore_space(Measured { required: 8_192, available: 65_536 });
                         let mut next = old.clone();
@@ -8860,10 +8860,17 @@ mod tests {
                                 next.conflicts[0].cloud_time += 1;
                                 next.files[0].time += 1;
                             }
-                            _ => next.bind_restore_space(Measured { required: 12_288, available: 65_536 }),
+                            2 => next.bind_restore_space(Measured { required: 12_288, available: 65_536 }),
+                            // The backend can renew the compared content without changing any
+                            // displayed metadata, path, or measured rectangle.
+                            _ => next.review = Some(Arc::new(())),
                         }
                         assert!(report_ready(&old) && report_ready(&next));
                         assert_eq!(same_live_report(&old, &next), change == 2);
+                        if change == 3 {
+                            assert!(same_review_rows(&old, &next));
+                            assert_eq!(old.restore_space(), next.restore_space());
+                        }
 
                         let mut modal = ReviewModal::default();
                         let dir = PathBuf::from("fixture/install");
@@ -8970,7 +8977,8 @@ mod tests {
                         frame += 1;
                         let down = pass(&mut modal, frame, vec![], &press(Press::Move(Dir::Down)));
                         assert_eq!(down.2, Continue);
-                        let at = point(&down.0, Continue);
+                        let held_control = if change == 3 { source } else { Continue };
+                        let at = point(&down.0, held_control);
                         let touch = |phase| egui::Event::Touch {
                             device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos: at, force: None,
                         };
@@ -8994,6 +9002,14 @@ mod tests {
                         let released = pass(&mut modal, frame,
                             vec![touch(egui::TouchPhase::End), edge(false), egui::Event::PointerGone], &[]);
                         assert_eq!((released.1, released.2, released.3), (None, cancel, None));
+                        if change == 3 {
+                            let bounds = |targets: &[ReviewTarget], control| targets.iter()
+                                .find(|(target, _)| *target == control).unwrap().1;
+                            assert_eq!(bounds(&contact.0, source), bounds(&released.0, source),
+                                "identical source geometry must not hide a stale hit");
+                            assert!(released.0.iter().any(|(control, _)| *control == cancel),
+                                "the long comparison keeps a complete, actionable Cancel");
+                        }
                         assert!(modal.session.as_ref().unwrap().admits_dispatch(choice, 7, true, Some(&next)));
 
                         frame += 1;

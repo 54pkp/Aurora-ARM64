@@ -745,6 +745,59 @@ fn m34d_passive_name_rank_receipt_preserves_exact_child_and_boundaries() {
 }
 
 #[cfg(test)]
+#[test]
+fn w53_m47f_dlc_disk_refresh_cannot_restore_a_same_title_replacement() {
+    let parent = 42;
+    let selected = 90;
+    let peer = 91;
+    let replacement = 92;
+    let long: String = "\u{6269}\u{5c55} \u{00e9}dition ".repeat(17);
+    let query = "\u{6269}\u{5c55}";
+    let rows = [(selected, long.clone()), (peer, long.clone())];
+    let sort = Sort::DiskDesc;
+    let copy = Id::new("m47f-copy");
+    let fallback = Id::new("m47f-search");
+    let target = dlc_payload_row_id(parent, selected);
+    let mut projection = dlc_filter::ProjectionCache::default();
+
+    let before = projection.project(&rows, &[Some(4096), None], query, sort);
+    assert_eq!(before.as_ref(), [0, 1]);
+    let before_signature = projection.presented_rows();
+    let old_clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+    let old_row = Rect::from_min_size(pos2(0.0, 210.0), vec2(640.0, 70.0));
+    let parked = EmptyReturn::park(PaintedOrder {
+        frame: 9, copy, sort, query: query.into(), child: selected, index: 0,
+        geometry: RowGeometry::measured(old_row, old_clip, 0.0),
+    }, (10, sort, query), parent, Some(target), fallback, false).unwrap();
+    let misses = projection.project(&[(selected, "Renamed".into())], &[], query, sort);
+    assert!(misses.is_empty());
+    assert_eq!(dlc_filter::status(true, 1, misses.len()), Status::NoMatch);
+
+    let refreshed = projection.project(&rows, &[Some(4096), Some(8192)], query, sort);
+    assert_eq!(unique_child_rank(&rows, &refreshed, selected), Some(1));
+    assert_ne!(projection.presented_rows(), before_signature);
+    assert_eq!(parked.returning_child(Some(copy), sort, query, Some(fallback), &rows, &refreshed),
+        Some(selected));
+
+    let small_clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 265.0));
+    let wrapped = Rect::from_min_size(pos2(0.0, 210.0), vec2(380.0, 100.0));
+    assert!(parked.painted.geometry.needs_reveal(false, wrapped, small_clip, 0.0));
+    assert!(!complete_row_clip(wrapped, small_clip));
+    let too_tall = Rect::from_min_size(wrapped.min, vec2(380.0, 300.0));
+    assert!(!parked.painted.geometry.needs_reveal(true, too_tall, small_clip, 0.0));
+
+    let replaced = [(replacement, long.clone()), (peer, long.clone())];
+    let substituted = projection.project(&replaced, &[Some(4096), Some(8192)], query, sort);
+    assert_eq!(substituted.as_ref(), refreshed.as_ref(), "same numeric ranks");
+    assert_eq!(parked.returning_child(Some(copy), sort, query, Some(fallback), &replaced, &substituted),
+        None, "same title and rank cannot impersonate the old child");
+    let duplicate = [(selected, long.clone()), (selected, long)];
+    let ambiguous = projection.project(&duplicate, &[], query, sort);
+    assert_eq!(parked.returning_child(Some(copy), sort, query, Some(fallback), &duplicate, &ambiguous),
+        None, "ambiguous exact IDs refuse restoration");
+}
+
+#[cfg(test)]
 pub(super) fn set_committed_name_order_for_fixture(ctx: &egui::Context, query: &str, sort: Sort) {
     let h = handle(ctx);
     let mut view = h.lock().unwrap_or_else(|e| e.into_inner());
