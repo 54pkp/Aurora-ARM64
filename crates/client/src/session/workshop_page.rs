@@ -2,7 +2,7 @@
 //! Do not turn a hidden/foreign/stale row into a metadata-only actionable entry.
 use super::{
     WorkshopQueryCaller, login_events::LoginEvents, workshop_entry_from_detail,
-    workshop_search::NATIVE_REQUEST_BIT,
+    workshop_search::{NATIVE_REQUEST_BIT, SubscribedRead, SubscribedReads},
 };
 use crate::{
     Event, Sink,
@@ -14,8 +14,8 @@ use proto::{
     CPublishedFileGetUserFilesRequest, CPublishedFileGetUserFilesResponse,
     CPublishedFileQueryFilesRequest, CPublishedFileQueryFilesResponse, PublishedFileDetails,
 };
-use std::collections::{HashMap, hash_map::Entry};
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::sync::{Arc, Mutex, Weak};
 
 // The Native catalog projects this row into a model without scope/visibility.
 // Use presence, not proto scalar defaults (e.g. an omitted type/visibility
@@ -57,6 +57,88 @@ fn native_workshop_row(row: &PublishedFileDetails, app: AppId) -> Result<(), Wor
 
 const NATIVE_PAGE_SIZE: u64 = 30;
 const NATIVE_PAGE_UNVERIFIED: &str = "Workshop page could not be verified.";
+
+// Browse uses numbered QueryFiles requests, never the optional opaque wire
+// cursor. A full, identical public page at a different number contradicts
+// forward progress. Do not guess from partial overlap or filtered pages.
+const BROWSE_PAGE_WITNESSES: usize = 8;
+
+#[derive(Default)]
+struct BrowsePages(VecDeque<(u32, [u64; NATIVE_PAGE_SIZE as usize])>);
+
+impl BrowsePages {
+    fn confirm(&mut self, page: u32, rows: &[WorkshopEntry]) -> Result<(), &'static str> {
+        if rows.len() != NATIVE_PAGE_SIZE as usize {
+            return Ok(());
+        }
+        let mut ids = std::array::from_fn(|idx| rows[idx].id);
+        ids.sort_unstable();
+        if self.0.iter().any(|(previous, known)| *previous != page && *known == ids) {
+            return Err(NATIVE_PAGE_UNVERIFIED);
+        }
+        self.0.retain(|(previous, _)| *previous != page);
+        if self.0.len() == BROWSE_PAGE_WITNESSES {
+            // Keep the first-page witness even over a long forward traversal.
+            let oldest = usize::from(self.0.front().is_some_and(|(previous, _)| *previous == 1));
+            self.0.remove(oldest);
+        }
+        self.0.push_back((page, ids));
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct BrowseQuery {
+    owner: SteamId,
+    launch_epoch: u64,
+    app_id: AppId,
+    query_type: u32,
+    search: Option<String>,
+    language: String,
+    days: u32,
+    tags: Vec<String>,
+}
+
+#[derive(Default)]
+struct BrowseEvidence {
+    query: Option<BrowseQuery>,
+    pages: BrowsePages,
+}
+
+#[derive(Default)]
+pub(super) struct BrowseReads {
+    turns: SubscribedReads,
+    evidence: Arc<Mutex<BrowseEvidence>>,
+}
+
+pub(super) struct BrowseRead {
+    turn: SubscribedRead,
+    evidence: Arc<Mutex<BrowseEvidence>>,
+}
+
+impl BrowseReads {
+    fn begin(&self, request: NativePageRequest, query: BrowseQuery) -> Option<BrowseRead> {
+        let turn = self.turns.begin(request.request_id)?;
+        {
+            let mut evidence = self.evidence.lock().ok()?;
+            if evidence.query.as_ref() != Some(&query) || request.page.max(1) == 1 {
+                *evidence = BrowseEvidence {
+                    query: Some(query),
+                    pages: BrowsePages::default(),
+                };
+            }
+        }
+        Some(BrowseRead {
+            turn,
+            evidence: Arc::clone(&self.evidence),
+        })
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.turns.retire();
+        self.evidence = Arc::default();
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NativePageRequest {
@@ -133,14 +215,49 @@ impl NativePageRead {
             && conn.steam_id() == self.request.owner
     }
 
-    pub(super) fn finish_browse(
+    pub(super) fn begin_browse(
+        &self,
+        reads: &BrowseReads,
+        query_type: u32,
+        search: &str,
+        language: &str,
+        days: u32,
+        tags: &[String],
+    ) -> Option<BrowseRead> {
+        let search = (!search.trim().is_empty()).then(|| search.to_owned());
+        reads.begin(
+            self.request,
+            BrowseQuery {
+                owner: self.request.owner,
+                launch_epoch: self.request.launch_epoch,
+                app_id: self.request.app_id,
+                query_type: if search.is_some() { 12 } else { query_type },
+                search,
+                language: language.to_owned(),
+                days,
+                tags: tags.to_vec(),
+            },
+        )
+    }
+
+    pub(super) async fn read_browse(
         &self,
         conn: &Connection,
-        response: Result<CPublishedFileQueryFilesResponse, net::Error>,
+        wire: &CPublishedFileQueryFilesRequest,
+        read: BrowseRead,
     ) {
-        self.finish(conn, || {
-            let page = response.map_err(|error| error.to_string())?;
-            self.decode_page(page.total, PagePosition::Browse, &page.publishedfiledetails)
+        let attempt = conn.call::<_, CPublishedFileQueryFilesResponse>(
+            "PublishedFile.QueryFiles#1",
+            wire,
+        );
+        let Some(response) = read.turn.run(attempt).await else {
+            return;
+        };
+        read.turn.finish(|| {
+            self.finish(conn, || {
+                let page = response.map_err(|error| error.to_string())?;
+                checked_browse_page(self.request, &page, &read.evidence).map_err(str::to_owned)
+            });
         });
     }
 
@@ -203,6 +320,21 @@ fn publish_native_page(
     if current() {
         output(event);
     }
+}
+
+fn checked_browse_page(
+    request: NativePageRequest,
+    page: &CPublishedFileQueryFilesResponse,
+    evidence: &Mutex<BrowseEvidence>,
+) -> Result<(u64, Vec<WorkshopEntry>), &'static str> {
+    let (total, items) =
+        checked_native_page(request, page.total, PagePosition::Browse, &page.publishedfiledetails)?;
+    evidence
+        .lock()
+        .map_err(|_| NATIVE_PAGE_UNVERIFIED)?
+        .pages
+        .confirm(request.page.max(1), &items)?;
+    Ok((total, items))
 }
 
 fn checked_native_page(
@@ -744,4 +876,104 @@ mod tests {
             ));
         }
     }
+    fn browse_query(search: &str) -> BrowseQuery {
+        let r = ticket(1);
+        BrowseQuery {
+            owner: r.owner,
+            launch_epoch: r.launch_epoch,
+            app_id: r.app_id,
+            query_type: 12,
+            search: Some(search.to_owned()),
+            language: "schinese".into(),
+            days: 7,
+            tags: vec!["maps".into()],
+        }
+    }
+
+    fn browse_reply(ids: impl IntoIterator<Item = u64>) -> CPublishedFileQueryFilesResponse {
+        CPublishedFileQueryFilesResponse {
+            total: Some(300),
+            publishedfiledetails: ids.into_iter().map(public).collect(),
+            // Numbered QueryFiles never consumes a cursor, valid or otherwise.
+            next_cursor: Some("repeated or unusable cursor".into()),
+        }
+    }
+
+    #[test]
+    fn w53_native_workshop_browse_rejects_repeated_numbered_page_without_guessing_overlap() {
+        let reads = BrowseReads::default();
+        let first = reads.begin(ticket(1), browse_query("alpha")).unwrap();
+        assert_eq!(checked_browse_page(ticket(1), &browse_reply(1..=30), &first.evidence)
+            .unwrap().1.len(), 30);
+        let next = reads.begin(ticket(2), browse_query("alpha")).unwrap();
+        assert!(checked_browse_page(ticket(2), &browse_reply((1..=30).rev()), &next.evidence)
+            .is_err(), "a reordered full replay is still not a new numbered page");
+        assert_eq!(checked_browse_page(ticket(2), &browse_reply(30..=59), &next.evidence)
+            .unwrap().1.len(), 30, "a partial overlap is legitimate");
+        let third = reads.begin(ticket(3), browse_query("alpha")).unwrap();
+        assert!(checked_browse_page(ticket(3), &browse_reply(30..=59), &third.evidence)
+            .is_err(), "the preceding page is also a witness, not just page 1");
+        let mut hidden = browse_reply(1..=30);
+        hidden.publishedfiledetails.iter_mut().for_each(|row| row.visibility = Some(2));
+        let (total, items) = checked_browse_page(ticket(3), &hidden, &third.evidence).unwrap();
+        assert_eq!(total, 300);
+        assert!(items.is_empty(), "explicitly excluded rows are not duplicates or visible proof");
+        assert!(checked_browse_page(ticket(3), &browse_reply(1..=29), &third.evidence).is_err());
+        let mut history = third.evidence.lock().unwrap();
+        for page in 4..=12 {
+            history.pages.confirm(page, &(1..=30).map(|idx| WorkshopEntry {
+                id: u64::from(page * 100 + idx), ..Default::default()
+            }).collect::<Vec<_>>()).unwrap();
+        }
+        assert_eq!(history.pages.0.len(), BROWSE_PAGE_WITNESSES);
+        drop(history);
+        let late = reads.begin(ticket(13), browse_query("alpha")).unwrap();
+        let mut replay = browse_reply(1..=30);
+        replay.total = Some(390);
+        assert!(checked_browse_page(ticket(13), &replay, &late.evidence).is_err());
+    }
+
+    #[tokio::test]
+    async fn w53_native_workshop_browse_new_filter_retires_late_same_app_success_and_failure() {
+        use std::future::ready;
+        let (out, rx) = output();
+        let login = LoginEvents::new(&out);
+        let mut reads = BrowseReads::default();
+        let first = reads.begin(ticket(1), browse_query("alpha")).unwrap();
+        checked_browse_page(ticket(1), &browse_reply(1..=30), &first.evidence).unwrap();
+        let old = reads.begin(ticket(2), browse_query("alpha")).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (reply, delayed) = tokio::sync::oneshot::channel::<()>();
+        let waiting_turn = reads.begin(ticket(3), browse_query("alpha")).unwrap();
+        let waiting = tokio::spawn(async move {
+            waiting_turn.turn.run(async {
+                entered_tx.send(()).unwrap();
+                delayed.await
+            }).await
+        });
+        entered_rx.await.unwrap();
+        let new_ticket = NativePageRequest { page: 1, ..ticket(4) };
+        let new = reads.begin(new_ticket, browse_query("beta")).unwrap();
+        assert!(reads.begin(ticket(2), browse_query("alpha")).is_none());
+        assert!(waiting.await.unwrap().is_none(), "already dispatched old read stops waiting");
+        assert!(reply.send(()).is_err(), "the superseded read dropped its late reply");
+        assert!(old.turn.run(ready("this RPC may already have replied")).await.is_none());
+        old.turn.finish(|| publish_native_page(ticket(2).request_id, || true,
+            || checked_browse_page(ticket(2), &browse_reply(1..=30), &old.evidence)
+                .map_err(str::to_owned), &login.chat));
+        old.turn.finish(|| publish_native_page(ticket(2).request_id, || true,
+            || Err("late failure".into()), &login.chat));
+        assert!(rx.try_recv().is_err(), "no late old-query success or failure");
+        new.turn.finish(|| publish_native_page(new_ticket.request_id, || true,
+            || checked_browse_page(new_ticket, &browse_reply(1..=30), &new.evidence)
+                .map_err(str::to_owned), &login.chat));
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopResults {
+            request_id, total: 300, items
+        } if request_id == new_ticket.request_id && items.first().unwrap().id == 1));
+        reads.retire();
+        let after_reconnect = reads.begin(new_ticket, browse_query("beta")).unwrap();
+        assert!(new.turn.run(ready(())).await.is_none(), "same ID cannot revive across transport");
+        assert!(after_reconnect.turn.run(ready(())).await.is_some());
+    }
+
 }

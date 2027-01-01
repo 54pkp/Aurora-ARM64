@@ -9123,6 +9123,7 @@ struct Online {
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
     workshop_attempts: crate::workshop::ItemAttempts,
     workshop_subscribed_reads: workshop_search::SubscribedReads,
+    workshop_browse_reads: workshop_page::BrowseReads,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     workshop_since: u64,
     // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
@@ -11981,6 +11982,7 @@ async fn online(
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
         workshop_attempts: Default::default(),
         workshop_subscribed_reads: Default::default(),
+        workshop_browse_reads: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         workshop_since: download_login,
         profile_events: login_events::LoginEvents::new(sink),
@@ -19181,6 +19183,18 @@ impl Online {
         } else {
             None
         };
+        let browse_turn = if !native_subscribed {
+            if let Some(read) = &native {
+                let Some(turn) = read.begin_browse(
+                    &self.workshop_browse_reads, query_type, &search, &language, days, &tags,
+                ) else { return };
+                Some(turn)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
             if native.as_ref().is_some_and(|read| !read.is_current(&conn)) { return; }
@@ -19239,12 +19253,13 @@ impl Online {
                 match_all_tags: Some(true),
                 ..Default::default()
             };
-            if native.is_some() { workshop_page::scope_browse(&mut req); }
-            let response = conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await;
             if let Some(read) = &native {
-                read.finish_browse(&conn, response);
+                let Some(turn) = browse_turn else { return };
+                workshop_page::scope_browse(&mut req);
+                read.read_browse(&conn, &req, turn).await;
                 return;
             }
+            let response = conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await;
             match response {
                 Ok(r) => {
                     let items = r
@@ -21731,6 +21746,7 @@ impl Online {
             if link!=Link::Online {
                 self.recent_players_reads.retire();
                 self.workshop_subscribed_reads.retire();
+                self.workshop_browse_reads.retire();
                 self.friend_groups.retire();
                 self.home_thread_family.retire();
                 self.friend_requests.retire();
@@ -21796,6 +21812,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
         self.workshop_subscribed_reads.retire();
+        self.workshop_browse_reads.retire();
         self.workshop_attempts.retire_all();
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.recent_players_reads.retire();
