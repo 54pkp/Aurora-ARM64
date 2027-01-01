@@ -13313,13 +13313,20 @@ fn qam_perf_fps_edit<T>(
     // One bounded capture per rail. Any owner/profile/geometry interruption
     // makes touch false and removes it instead of storing inactive owners.
     // A drag can end without an egui click: use the raw primary release.
+    // Hover can move again after Up in the same native batch. Judge Up at
+    // its own global position, against this layer's current visible rail;
+    // a later hover must neither cancel a valid release nor rescue a miss.
+    let layer = rows.ui.layer_id();
+    let to_global = ctx.layer_transform_to_global(layer).unwrap_or_default();
+    let grab_global = to_global * grab;
+    let release = raw_release.filter(|&at| grab_global.contains(at) && ctx.layer_id_at(at) == Some(layer));
     let (released, _) = primitives::visible_selection_pointer(
-        rows.ui, paint.item.with("paired-fps-rail"), grab, paint.visible, stable && touch,
-        over_rail && pointer_up && raw_release.is_some(), over_rail && pointer_down,
+        rows.ui, paint.item.with("paired-fps-rail"), grab_global, to_global * paint.visible, stable && touch,
+        pointer_up && release.is_some(), over_rail && pointer_down,
     );
     let from_pointer = released;
     let edit = if released {
-        QamPerfFpsInput::Pointer(raw_release?)
+        QamPerfFpsInput::Pointer(to_global.inverse() * release?)
     } else if delta != 0 {
         QamPerfFpsInput::Step(delta.signum())
     } else {
