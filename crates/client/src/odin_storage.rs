@@ -169,11 +169,15 @@ pub struct MoveSnapshot {
 impl MoveSnapshot {
     pub fn read(ticket: MoveTicket, progress: &Progress) -> Self {
         use std::sync::atomic::Ordering;
+        // Acquire the worker's phase before reading its counters: Copying
+        // publishes the walked total, and a terminal phase publishes the
+        // final counters. An acquire after the loads cannot order them.
+        let phase = progress.move_phase();
         Self {
             ticket,
+            phase,
             done_bytes: progress.done_bytes.load(Ordering::Relaxed),
             total_bytes: progress.total_bytes.load(Ordering::Relaxed),
-            phase: progress.move_phase(),
             storage_failure: None,
         }
     }
@@ -654,6 +658,83 @@ mod move_stop_ticket_tests {
         assert!(!ticket.matches_report(&report));
         report.new_install_dir = target.install_dir.clone(); report.to_library = "/fixture/elsewhere".into();
         assert!(!ticket.matches_report(&report));
+    }
+
+    #[test]
+    fn w53_move_cancel_and_same_app_remount_retry_keep_independent_disk_receipts() {
+        use crate::{Event, State, state::Phase};
+        use std::sync::atomic::Ordering;
+
+        let from = "/fixture/source";
+        let to = "/fixture/target";
+        let source = model::InstalledGame {
+            app_id: 42,
+            name: "Fixture".into(),
+            install_dir: "/fixture/source/steamapps/common/fixture".into(),
+            library: from.into(),
+            size_on_disk: 32,
+            last_updated: Some(1),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let ticket = |job, mount| {
+            let selection = Selection::selected(volume(from, 10), volume(to, mount)).unwrap();
+            MoveTicket::new(10, 3, source.app_id, job, selection, &source)
+        };
+        let old = ticket(9, 20);
+        let retry = ticket(10, 21); // Identical pathname, different target volume and job.
+        let roots = [PathBuf::from(from), PathBuf::from(to)];
+        let observed = |path: &Path| {
+            if path == Path::new(from) {
+                Ok(volume(from, 10))
+            } else if path == Path::new(to) {
+                Ok(volume(to, 21))
+            } else {
+                Err(StorageError::Unavailable)
+            }
+        };
+        let mut state = State::default();
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 10;
+        state.launch_epoch = 3;
+        let prior = Progress::default();
+        prior.total_bytes.store(80, Ordering::Relaxed);
+        state.apply(&Event::MoveAccepted(MoveSnapshot::read(old.clone(), &prior)));
+
+        // Inject copy counters and a terminal event without a filesystem worker.
+        prior.done_bytes.store(30, Ordering::Relaxed);
+        assert!(prior.request_move_cancel());
+        let stopping = MoveSnapshot::read(old.clone(), &prior);
+        assert_eq!(stopping.phase, MovePhase::StopRequested);
+        state.apply(&Event::MoveProgressScoped(stopping.clone()));
+        let pending = state.move_status(source.app_id).unwrap();
+        assert_eq!((pending.done_bytes, pending.total_bytes - pending.done_bytes), (30, 50));
+        assert!(state.moving.contains_key(&source.app_id));
+
+        let cancelled = MoveSnapshot { phase: MovePhase::Cancelled, ..stopping.clone() };
+        let deliver_cancelled = |state: &mut State| state.apply(&Event::MoveTerminal {
+            snapshot: cancelled.clone(),
+            result: Err("fixture cancelled".into()),
+        });
+        deliver_cancelled(&mut state);
+        assert_eq!(state.move_status(source.app_id), Some(&cancelled));
+        assert!(!state.moving.contains_key(&source.app_id));
+        assert_eq!(old.observed_mounts_with(&roots, &[], observed), MoveMountProofs { source: true, destination: false });
+
+        let next = Progress::default();
+        next.total_bytes.store(90, Ordering::Relaxed);
+        let accepted = MoveSnapshot::read(retry.clone(), &next);
+        state.apply(&Event::MoveAccepted(accepted.clone()));
+        state.apply(&Event::MoveProgressScoped(stopping)); // Queued before cancellation.
+        deliver_cancelled(&mut state); // Late duplicate for the replaced target.
+        let actual = state.move_status(source.app_id).unwrap();
+        assert_eq!(actual, &accepted);
+        assert_eq!(actual.phase, MovePhase::Preparing);
+        assert_eq!((actual.done_bytes, actual.total_bytes - actual.done_bytes), (0, 90));
+        assert_eq!(actual.ticket.observed_mounts_with(&roots, &[], observed), MoveMountProofs { source: true, destination: true });
+        assert!(state.moving.contains_key(&source.app_id));
     }
 
     #[test]
