@@ -76,6 +76,9 @@ fn rebase_layout_order(
 struct LayoutValues {
     before: OskPreferences,
     next: OskPreferences,
+    // Checkbox undo restores the visit's order, not an implicit move to last.
+    // Keep positions of temporarily unchecked rows until a publication retires them.
+    order: Vec<OskInputLanguage>,
     // A move is owned by a language and the exact neighbor it crossed,
     // never by a row index that a backend refresh can reuse.
     moves: Vec<(OskInputLanguage, OskInputLanguage)>,
@@ -83,7 +86,12 @@ struct LayoutValues {
 
 impl LayoutValues {
     fn new(before: OskPreferences) -> Self {
-        Self { next: before.clone(), before, moves: Vec::new() }
+        Self {
+            order: before.enabled_languages.clone(),
+            next: before.clone(),
+            before,
+            moves: Vec::new(),
+        }
     }
     fn refresh(&mut self, actual: &OskPreferences) -> bool {
         if &self.before == actual { return false; }
@@ -119,6 +127,19 @@ impl LayoutValues {
         next.current_layout = actual.current_layout.and_then(|old|
             if next.enabled_languages.contains(&old) { Some(old) }
             else { next.enabled_languages.first().copied() });
+        // A publication establishes a new order witness. Preserve its rank
+        // for temporarily unchecked published rows, without replaying retired
+        // crossings or reordering any visible rows around such a row.
+        self.order.clone_from(&next.enabled_languages);
+        let published = &actual.enabled_languages;
+        for (i, &lang) in published.iter().enumerate() {
+            if self.order.contains(&lang) { continue; }
+            let rank = |candidate: &OskInputLanguage| self.order.iter().position(|item| item == candidate);
+            let index = published[..i].iter().rev().find_map(rank).map(|i| i + 1)
+                .or_else(|| published[i + 1..].iter().find_map(rank))
+                .unwrap_or(self.order.len());
+            self.order.insert(index, lang);
+        }
         self.before = actual.clone();
         self.next = next;
         true
@@ -138,18 +159,31 @@ impl LayoutValues {
             // selected genuine layout, not an implicit default insertion.
             Item::Check(lang) if self.next.enabled_languages.is_empty() => {
                 self.next.enabled_languages.push(lang);
+                if !self.order.contains(&lang) { self.order.push(lang); }
                 true
             }
             Item::Check(lang) => {
-                let removing = self.next.enabled_languages.contains(&lang);
+                let adding = !self.next.enabled_languages.contains(&lang);
                 let changed = self.next.toggle_language(lang);
-                if changed && removing { self.moves.retain(|&(left, right)| left != lang && right != lang); }
+                if changed && adding {
+                    if !self.order.contains(&lang) { self.order.push(lang); }
+                    self.next.enabled_languages = self.order.iter().copied()
+                        .filter(|lang| self.next.enabled_languages.contains(lang)).collect();
+                }
                 changed
             }
             Item::Earlier(lang) => {
                 let anchor = self.next.enabled_languages.iter().position(|&item| item == lang)
                     .and_then(|i| i.checked_sub(1)).map(|i| self.next.enabled_languages[i]);
                 if let Some(anchor) = anchor && self.next.move_layout_earlier(lang) {
+                    // Move before the same enabled neighbour, keeping unchecked
+                    // rows in the witness without letting them block the move.
+                    if let Some(index) = self.order.iter().position(|&item| item == lang)
+                        && let Some(anchor_index) = self.order.iter().position(|&item| item == anchor)
+                    {
+                        self.order.remove(index);
+                        self.order.insert(anchor_index, lang);
+                    }
                     self.moves.retain(|&pair| pair != (lang, anchor));
                     self.moves.push((lang, anchor));
                     true
@@ -1296,6 +1330,153 @@ mod tests {
         assert!(values.refresh(&actual));
         assert_eq!(values.next,actual);
         assert!(!values.commit(&mut actual,|_,_|panic!("no edits left to save")).unwrap());
+    }
+
+    #[test]
+    fn m43n_layout_check_undo_preserves_order_current_and_explicit_moves() {
+        use OskInputLanguage::*;
+        let mut actual = OskPreferences {
+            enabled_languages: vec![EnUsQwerty, RuRu, FrFrAzerty],
+            current_layout: Some(RuRu),
+            ..Default::default()
+        };
+        let before = actual.clone();
+        let mut values = LayoutValues::new(before.clone());
+        assert!(values.choose(Item::Check(RuRu)));
+        assert_eq!(values.next.enabled_languages, [EnUsQwerty, FrFrAzerty]);
+        assert_eq!(values.next.current_layout, Some(EnUsQwerty));
+        assert!(values.choose(Item::Check(RuRu)));
+        assert_eq!(values.next, before, "rechecking must not silently reorder");
+        assert!(!values.commit(&mut actual, |_, _| panic!("undo must not save")).unwrap());
+
+        assert!(values.choose(Item::Earlier(FrFrAzerty)));
+        actual.enabled_languages.insert(0, ElGr);
+        actual.current_layout = Some(FrFrAzerty);
+        assert!(values.refresh(&actual));
+        assert!(values.choose(Item::Check(RuRu)));
+        assert!(values.choose(Item::Check(RuRu)));
+        let expected = [ElGr, EnUsQwerty, FrFrAzerty, RuRu];
+        assert_eq!(values.next.enabled_languages, expected);
+        assert_eq!(values.next.current_layout, Some(FrFrAzerty));
+        assert!(values.commit(&mut actual, |old, next| {
+            assert_eq!(old.enabled_languages, [ElGr, EnUsQwerty, RuRu, FrFrAzerty]);
+            assert_eq!(next.enabled_languages, expected);
+            Ok(())
+        }).unwrap());
+
+        let mut latest = actual.clone();
+        let mut removed = LayoutValues::new(latest.clone());
+        assert!(removed.choose(Item::Check(RuRu)));
+        latest.enabled_languages = vec![RuRu, ElGr, EnUsQwerty, FrFrAzerty];
+        assert!(removed.refresh(&latest));
+        assert!(removed.choose(Item::Check(RuRu)));
+        assert_eq!(removed.next, latest, "recheck follows newly published rank");
+
+        let mut reopened = LayoutValues::new(actual.clone());
+        for lang in [ElGr, EnUsQwerty, RuRu] {
+            assert!(reopened.choose(Item::Check(lang)));
+        }
+        assert!(!reopened.choose(Item::Check(FrFrAzerty)));
+        assert_eq!(reopened.next.enabled_languages, [FrFrAzerty]);
+        assert_eq!(reopened.next.current_layout, Some(FrFrAzerty));
+    }
+
+    #[test]
+    fn m43n_keyboard_touch_undo_done_and_reopen_keep_order_and_current() {
+        use OskInputLanguage::*;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 740.));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(KEYBOARD, 0.);
+        let scope = Scope {
+            visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+            owner: 42,
+            epoch: 1,
+        };
+        let before = OskPreferences {
+            enabled_languages: vec![EnUsQwerty, RuRu, FrFrAzerty],
+            current_layout: Some(RuRu),
+            ..Default::default()
+        };
+        let mut actual = before.clone();
+        let mut draft = LayoutDraft::new(scope, before.clone(), ctx.cumulative_frame_nr());
+        let mut time = 0.;
+        let mut pass = |draft: &mut LayoutDraft, presses: &[(Press, bool)], events: Vec<egui::Event>| {
+            time += 1. / 120.;
+            let mut closed = false;
+            let mut raw = egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let input = capture(draft, &ctx, presses);
+                closed = draw_draft(draft, ui, screen, 1.5, &input);
+            });
+            textures.finish(&mut out);
+            closed
+        };
+        assert!(!pass(&mut draft, &[], vec![]));
+        assert!(!pass(&mut draft, &[], vec![]));
+        let row = Item::Check(RuRu);
+        let root = opener().with(("keyboard-checklist", draft.opened));
+        assert_eq!(draft.focus.current, Some(row.id(root)));
+        assert!(!pass(&mut draft, &[(Press::A, false)], vec![]));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsQwerty, FrFrAzerty]);
+        assert_eq!(draft.values.next.current_layout, Some(EnUsQwerty));
+        assert!(!pass(&mut draft, &[(Press::A, true)], vec![]));
+        assert!(!pass(&mut draft, &[], vec![]));
+
+        let pos = draft.visible_rows.iter().find(|(item, _)| *item == row).unwrap().1.center();
+        let touch = |pressed| vec![
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None,
+            },
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        assert!(!pass(&mut draft, &[], touch(true)));
+        let mut cancelled = touch(false);
+        if let egui::Event::Touch { phase, .. } = &mut cancelled[0] {
+            *phase = egui::TouchPhase::Cancel;
+        }
+        assert!(!pass(&mut draft, &[], cancelled));
+        assert_eq!(draft.values.next.enabled_languages, [EnUsQwerty, FrFrAzerty]);
+        assert!(!pass(&mut draft, &[], vec![]));
+        assert!(!pass(&mut draft, &[], touch(true)));
+        assert!(!pass(&mut draft, &[], touch(false)));
+        assert_eq!(draft.values.next, before);
+        assert!(!pass(&mut draft, &[(Press::B, true)], vec![]));
+        assert!(!pass(&mut draft, &[], vec![]));
+        assert!(pass(&mut draft, &[(Press::B, false)], vec![]));
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(), &mut actual, |_, _| {
+            panic!("closing after a checkbox undo must not write")
+        }), SaveDisposition::Close);
+        assert_eq!(actual, before);
+
+        // Reopen a new visit-owned checklist with no inherited release or held A.
+        let mut reopened = LayoutDraft::new(scope, actual.clone(), ctx.cumulative_frame_nr());
+        assert!(!pass(&mut reopened, &[(Press::A, true)], touch(false)));
+        assert!(!pass(&mut reopened, &[], vec![]));
+        let root = opener().with(("keyboard-checklist", reopened.opened));
+        assert_eq!(reopened.focus.current, Some(row.id(root)));
+        assert_eq!(reopened.values.next, before);
+        assert!(!pass(&mut reopened, &[(Press::A, false)], vec![]));
+        assert!(!pass(&mut reopened, &[], vec![]));
+        assert!(pass(&mut reopened, &[(Press::B, false)], vec![]));
+        assert_eq!(reopened.finish_back(ctx.cumulative_frame_nr(), &mut actual, |old, next| {
+            assert_eq!(old, &before);
+            assert_eq!(next.enabled_languages, [EnUsQwerty, FrFrAzerty]);
+            assert_eq!(next.current_layout, Some(EnUsQwerty));
+            Ok(())
+        }), SaveDisposition::Saved);
+        assert_eq!(actual.enabled_languages, [EnUsQwerty, FrFrAzerty]);
+        assert_eq!(actual.current_layout, Some(EnUsQwerty));
     }
 
     #[test]
