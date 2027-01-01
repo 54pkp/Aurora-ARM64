@@ -171,16 +171,36 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
         }
         PostKind::Status => {
             p.text = div_inner(block, "blotter_userstatus_content").map(text_lines).unwrap_or_default();
-            // The body may quote another status; only the thread's own
-            // view-all control (or author header when absent) identifies this
-            // status. Conflicting links are not a record receipt.
-            let source = div_inner(block, "blotter_comment_thread")
-                .and_then(|thread| div_inner(thread, "blotter_viewallcomments_container"))
-                .or_else(|| div_inner(block, "blotter_author_block"));
+            // A quoted record can carry its own controls. Read the link and
+            // count only from the unique control after this status's own body,
+            // before its closing tag. An unproven count stays unknown.
+            let status = div_inner(block, "blotter_userstatus").unwrap_or_default();
+            let tail = if find_class(status, "blotter_userstatus_content").is_some() {
+                after_div(status, "blotter_userstatus_content")
+            } else {
+                ""
+            };
+            let threads = class_slices(tail, "blotter_comment_thread");
+            let own_control = if threads.len() == 1 {
+                div_inner(tail, "blotter_comment_thread").and_then(|thread| {
+                    let class = "blotter_viewallcomments_container";
+                    (class_slices(thread, class).len() == 1)
+                        .then(|| div_inner(thread, class))
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let source = if threads.is_empty() {
+                div_inner(status, "blotter_author_block")
+            } else {
+                own_control
+            };
             p.url = source.and_then(unique_status_link).unwrap_or_default();
+            p.set_comment_count(own_control.and_then(comment_control_count));
             // Keep an independent source witness only for the sole comment
             // control after this status's own body, never the header fallback
-            // or a mimic inside user text. Do not alter display URL/count.
+            // or a mimic inside user text. Do not grant authority from display metadata.
             p.status_thread_source = (|| {
                 let status = div_inner(block, "blotter_userstatus")?;
                 if class_slices(status, "blotter_author_block").len() != 1
@@ -232,7 +252,9 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
     if p.kind != PostKind::Review {
         p.set_like_count(blotter_like_count(block));
     }
-    p.set_comment_count(blotter_comment_count(block));
+    if p.kind != PostKind::Status {
+        p.set_comment_count(blotter_comment_count(block));
+    }
     (!p.action.is_empty() || !p.title.is_empty() || !p.text.is_empty() || !p.images.is_empty()).then_some(p)
 }
 
@@ -643,7 +665,10 @@ fn leading_labeled_count(label: &str, suffixes: &[&str]) -> Option<u32> {
 // list of rendered replies as a proxy for the count.
 fn blotter_comment_count(block: &str) -> Option<u32> {
     let thread = div_inner(block, "blotter_comment_thread")?;
-    let control = div_inner(thread, "blotter_viewallcomments_container")?;
+    comment_control_count(div_inner(thread, "blotter_viewallcomments_container")?)
+}
+
+fn comment_control_count(control: &str) -> Option<u32> {
     let mut labels = links_text(control).into_iter();
     let label = labels.next()?;
     if labels.next().is_some() {
