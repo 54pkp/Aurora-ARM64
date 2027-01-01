@@ -59,6 +59,7 @@ struct RowPaint {
     row: Id,
     rect: Rect,
     clip: Rect,
+    pixels_per_point: f32,
 }
 
 /// A contact first observed on a newly painted, moved or rescaled row is not
@@ -137,11 +138,14 @@ pub(super) fn current_row_release(ui: &Ui, row: Id, rect: Rect, clip: Rect, elig
         && ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
             && i.viewport().minimized != Some(true));
     let paint_key = Id::unique(("bluetooth-current-row-paint", ctx.viewport_id()));
+    // Equal point rectangles do not prove equal physical hit geometry after
+    // the window changes monitor scale or the UI zoom changes.
+    let pixels_per_point = ctx.pixels_per_point();
     let stable = ctx.data_mut(|d| {
         let mut roster = d.get_temp::<RowPaintRoster>(paint_key).unwrap_or_else(|| RowPaintRoster {
             frame, previous: Vec::new(), current: Vec::new(),
         });
-        let stable = roster.observe(frame, RowPaint { row, rect, clip }, active && clip.contains_rect(rect));
+        let stable = roster.observe(frame, RowPaint { row, rect, clip, pixels_per_point }, active && clip.contains_rect(rect));
         d.insert_temp(paint_key, roster);
         stable
     });
@@ -877,7 +881,7 @@ fn w52_m24g_bluetooth_new_or_rescaled_row_requires_prior_whole_paint() {
     let adjacent = Id::new("synthetic-bt-b");
     let rect = Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(200.0, 40.0));
     let clip = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
-    let a = RowPaint { row, rect, clip };
+    let a = RowPaint { row, rect, clip, pixels_per_point: 1.0 };
     let b = RowPaint { row: adjacent, ..a };
     let enlarged = RowPaint { rect: Rect::from_min_size(rect.min, rect.size() * 1.5), ..a };
     let mut roster = RowPaintRoster { frame: 1, previous: Vec::new(), current: Vec::new() };
@@ -1082,4 +1086,69 @@ fn w53_m43r_same_name_reorder_retires_contact_before_fresh_tap() {
             vec![b_connected],
         );
     }
+}
+
+#[test]
+fn m44i_bluetooth_retires_a_contact_on_native_dpi_reflow() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+    let row = Rect::from_min_size(egui::pos2(30.0, 60.0), egui::vec2(280.0, 72.0));
+    let key = Id::unique("m44i-bt-synthetic-stable-ticket");
+    let mut step = |dpi: f32, events: Vec<Event>, active: bool| {
+        let mut input = egui::RawInput {
+            focused: true,
+            screen_rect: Some(pane),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+        let mut result = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            result = Some((
+                ui.ctx().pixels_per_point(),
+                current_row_release(ui, key, row, pane, active),
+            ));
+        });
+        textures.finish(&mut out);
+        let (effective, released) = result.unwrap();
+        assert_eq!(effective, dpi);
+        released
+    };
+    let button = |pressed| Event::PointerButton {
+        pos: row.center(),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let touch = |id, phase| vec![
+        Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(id),
+            phase,
+            pos: row.center(),
+            force: None,
+        },
+        button(phase == TouchPhase::Start),
+    ];
+
+    assert!(!step(1.0, vec![], true));
+    assert!(!step(1.0, vec![button(true)], true));
+    assert!(
+        !step(1.5, vec![button(false)], true),
+        "an old mouse up cannot claim the same DIP rectangle on a new pixel grid"
+    );
+    assert!(!step(1.5, vec![button(true)], true));
+    assert!(step(1.5, vec![button(false)], true));
+
+    assert!(!step(1.5, touch(1, TouchPhase::Start), true));
+    assert!(!step(1.25, touch(1, TouchPhase::End), true));
+    assert!(!step(1.25, touch(2, TouchPhase::Start), true));
+    assert!(!step(1.25, vec![], false), "local keyboard/modal coverage");
+    assert!(!step(1.25, touch(2, TouchPhase::End), true));
+    assert!(!step(1.25, touch(3, TouchPhase::Start), true));
+    assert!(step(1.25, touch(3, TouchPhase::End), true));
 }
