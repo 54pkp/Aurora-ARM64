@@ -329,4 +329,79 @@ mod tests {
         assert!(matches!(next.poll(&s, 10, read, a), BoardStatus::Failed(_)));
         assert!(req.claim().unwrap().is_closed());
     }
+
+    #[test]
+    fn m44d_group_board_drop_isolates_same_page_and_reused_visit_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let a = access();
+        let read = Read::list(2, Language::from_steam("english").unwrap()).unwrap();
+        let mut s = state();
+        let new_owner = 76_561_198_000_074_219;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let old_wakes = wakes.clone();
+        let mut old = GroupBoardVisit::new(&s, 11, a).unwrap();
+        let req = old
+            .begin(
+                &s, 11, read, a,
+                Arc::new(move || { old_wakes.fetch_add(1, Ordering::Relaxed); }),
+            )
+            .unwrap();
+        let old_tx = req.claim().unwrap();
+        assert!(req.clone().claim().is_none());
+        assert_ne!(old.policy.scope().owner(), new_owner);
+        drop(old);
+        s.apply(&Event::LoggedIn {
+            steam_id: new_owner,
+            account: "another-synthetic".into(),
+        });
+        s.apply(&Event::LaunchEpoch { owner: new_owner, epoch: 4 });
+        s.apply(&Event::Link(Link::Online));
+
+        let mut new = GroupBoardVisit::new(&s, 11, a).unwrap();
+        let current = new.begin(&s, 11, read, a, Arc::new(|| {})).unwrap();
+        assert_eq!(req.read.url(), current.read.url());
+        assert_eq!(new.policy.scope().owner(), new_owner);
+        // Deliver on the original actor's already-claimed channels, after the
+        // next visit exists. Identical URL and numeric visit cannot retarget it.
+        assert!(old_tx.is_closed());
+        req.policy.reject(GroupReadStatus::Failed);
+        req.finish(old_tx, Err(BoardFailure::Endpoint(Failure::WrongBoard)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert!(matches!(new.poll(&s, 11, read, a), BoardStatus::Pending));
+
+        let tx = current.claim().unwrap();
+        current.policy.reject(GroupReadStatus::Failed);
+        current.finish(tx, Err(BoardFailure::Endpoint(Failure::WrongPage)));
+        assert!(matches!(
+            new.poll(&s, 11, read, a),
+            BoardStatus::Failed(BoardFailure::Endpoint(Failure::WrongPage))
+        ));
+    }
+
+    #[test]
+    fn m44d_group_board_busy_admission_does_not_stall_explicit_retry() {
+        let s = state();
+        let a = access();
+        let read = Read::list(2, Language::from_steam("english").unwrap()).unwrap();
+        let mut v = GroupBoardVisit::new(&s, 12, a).unwrap();
+        let first = v.begin(&s, 12, read, a, Arc::new(|| {})).unwrap();
+        let old_actor_copy = first.clone();
+        assert!(v.begin(&s, 12, read, a, Arc::new(|| {})).is_none());
+        first.reject(GroupReadStatus::Busy);
+        assert!(matches!(
+            v.poll(&s, 12, read, a),
+            BoardStatus::Failed(BoardFailure::Admission(GroupReadStatus::Busy))
+        ));
+        let second = v.begin(&s, 12, read, a, Arc::new(|| {})).unwrap();
+        assert!(old_actor_copy.claim().is_none());
+        old_actor_copy.reject(GroupReadStatus::Restricted);
+        assert!(matches!(v.poll(&s, 12, read, a), BoardStatus::Pending));
+        second.reject(GroupReadStatus::Offline);
+        assert!(matches!(
+            v.poll(&s, 12, read, a),
+            BoardStatus::Failed(BoardFailure::Admission(GroupReadStatus::Offline))
+        ));
+    }
+
 }
