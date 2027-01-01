@@ -1559,6 +1559,26 @@ impl History {
         self.sub_items.clear();
     }
 
+    fn retire_subscribed_after_mutation(&mut self) {
+        let displayed = self.sub_receipt.shown_page();
+        let turning = self.sub_receipt.loading()
+            && displayed.is_some_and(|page| page != self.sub_page);
+        if !turning {
+            // A mutation may finish after Back or a failed turn. Refresh the
+            // actually shown page and retain its exact return identity.
+            let page = displayed.unwrap_or(self.sub_page);
+            self.defer_catalog_focus(WorkshopTab::Subscribed, page);
+            self.sub_page = page;
+        }
+        // An explicit turn in flight keeps its destination, never the
+        // pre-mutation producer or the outgoing page's action proof.
+        self.sub_revision = 0;
+        self.sub_receipt = CatalogReceipt::default();
+        self.sub_total = 0;
+        self.sub_items.clear();
+    }
+
+
     fn clear_catalog_pages(&mut self) {
         self.forget_list_restore();
         self.clear_browse_page();
@@ -2368,18 +2388,7 @@ impl History {
                 row.change = Some(ticket.subscribe);
                 row.change_error = None;
                 if self.catalog_app == ticket.app_id {
-                    // A mutation may finish after Back. Retain the actual
-                    // currently focused identity through the subscribed requery.
-                    if let Some(displayed) = self.sub_receipt.shown_page() {
-                        self.defer_catalog_focus(WorkshopTab::Subscribed, displayed);
-                        self.sub_page = displayed;
-                    } else {
-                        self.defer_catalog_focus(WorkshopTab::Subscribed, self.sub_page);
-                    }
-                    self.sub_revision = 0;
-                    self.sub_receipt = CatalogReceipt::default();
-                    self.sub_total = 0;
-                    self.sub_items.clear();
+                    self.retire_subscribed_after_mutation();
                 }
                 if self.confirm_unsubscribe.is_some_and(|target| target.owner == ticket.owner
                     && target.app == ticket.app_id && target.item == ticket.file_id) {
@@ -9200,6 +9209,63 @@ mod tests {
         assert_eq!(bp.focus.current, Some(back));
         assert!(bp.workshop.catalog_return.is_none());
     }
+
+    #[test]
+    fn m43b_workshop_late_unsubscribe_reissues_the_explicit_pending_turn() {
+        let mut bp = m42h_managed_subscriptions();
+        let tab = WorkshopTab::Subscribed;
+        let initial = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+        bp.workshop.event(&m42h_results(initial, CATALOG_PAGE_SIZE + 2, &[74, 75]));
+        let anchor = ListAnchor { owner: 41, app: 620, item: 74, neighbor: Some(75) };
+        open_catalog_detail(&mut bp, tab, 1, anchor, 3.0);
+        let unsub = bp.workshop.fixture_attempt(620, 74, false);
+        workshop_toolbar_back(&mut bp, 41, 620, Some(74), 4.0);
+
+        let Some(Command::QueryNativeWorkshop { request_id: before, page: 2, .. }) =
+            step_catalog_page(&mut bp, 620, tab, "english", true, 1)
+        else { panic!("expected the explicit Next turn"); };
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(1));
+        assert!(bp.workshop.sub_receipt.loading());
+        assert!(bp.workshop.catalog_return.is_none());
+
+        bp.workshop.event(&Event::WorkshopMutationResult { ticket: unsub, result: Ok(()) });
+        assert_eq!(bp.workshop.sub_page, 2, "late unsubscribe must not undo Next");
+        assert!(bp.workshop.sub_receipt.needs_initial_load());
+        assert!(bp.workshop.sub_items.is_empty());
+        assert!(bp.workshop.catalog_return.is_none());
+        let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+        assert_ne!(fresh, before);
+        bp.workshop.event(&m42h_results(before, CATALOG_PAGE_SIZE + 1, &[99]));
+        assert!(bp.workshop.sub_receipt.loading());
+        assert!(bp.workshop.sub_items.is_empty());
+        bp.workshop.event(&m42h_results(fresh, CATALOG_PAGE_SIZE + 1, &[81]));
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(2));
+        assert_eq!(bp.workshop.sub_items.iter().map(|item| item.id).collect::<Vec<_>>(), [81]);
+        assert_eq!(bp.page(), Page::Workshop(41, 620, None));
+        // The old contact has the same geometry as the replacement. Neither
+        // its release nor an A edge in the same batch can expose the new item.
+        let bounds = Rect::from_min_size(pos2(20.0, 30.0), vec2(300.0, 96.0));
+        let old = ListRowScope { owner: 41, app: 620, tab, page: 1, epoch: 9,
+            page_epoch: 10, revision: initial, item: 74, subscription: Some(true),
+            bounds, clip: bounds.expand(10.0) };
+        let replacement = ListRowScope { page: 2, revision: fresh, item: 81, ..old };
+        let touch = |phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+            phase, pos: bounds.center(), force: None,
+        };
+        let mut activation = ListActivation::default();
+        activation.begin(1, true);
+        activation.observe(old, true, false, false, false, &[]);
+        activation.begin(2, true);
+        activation.observe(old, true, false, false, false, &[touch(egui::TouchPhase::Start)]);
+        activation.begin(3, true);
+        assert_eq!(activation.observe(replacement, true, true, true, true,
+            &[touch(egui::TouchPhase::End)]), DependencyIntent::Ignore);
+        activation.begin(4, true);
+        assert_eq!(activation.observe(replacement, true, true, true, false, &[]),
+            DependencyIntent::Open);
+    }
+
 
     #[test]
     fn w53_m29s_detail_persists_sanitizes_updated_changelog_and_clears_on_language_switch() {
