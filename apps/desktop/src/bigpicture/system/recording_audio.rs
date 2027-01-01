@@ -725,12 +725,26 @@ impl ProvedRejoinBlock {
     }
 }
 
+// Busy carries only a historical timing limit, never live evidence or PCM access.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RejoinSample {
+    Busy(ProvedRejoinBlock),
+    Proved(ProvedRejoinBlock),
+    Unproved,
+}
+
 #[derive(Default)]
-struct PcmSourceFence(Mutex<PcmSourceSnapshot>);
+struct PcmSourceFence {
+    state: Mutex<PcmSourceSnapshot>,
+    // Published only by a proved resume. Historical timing never admits a packet.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    last_resume: Mutex<Option<(u64, u64)>>,
+}
 
 impl PcmSourceFence {
     fn retire(&self, lost: bool) {
-        if let Ok(mut state) = self.0.lock()
+        if let Ok(mut state) = self.state.lock()
             && matches!(state.state,PcmSourceState::Current|PcmSourceState::Paused{..})
         {
             // A segment retired with an unresolved pause cannot certify a
@@ -746,7 +760,7 @@ impl PcmSourceFence {
         // Only completed, affirmative source evidence can reach here.
         // A canceled probe or disappearance of our private receiver on
         // shutdown is not this evidence. A known break overrides Stop.
-        if let Ok(mut state) = self.0.lock()
+        if let Ok(mut state) = self.state.lock()
             && !matches!(state.state, PcmSourceState::Lost(Some(_)))
         {
             state.state = PcmSourceState::Lost(Some(reason));
@@ -761,7 +775,7 @@ impl PcmSourceFence {
         allow_stopped: bool,
         current_is_proven: impl FnOnce() -> bool,
     ) -> Result<Option<u64>, &'static str> {
-        let Ok(state) = self.0.try_lock() else { return Ok(None); };
+        let Ok(state) = self.state.try_lock() else { return Ok(None); };
         match state.state {
             PcmSourceState::Current if current_is_proven() => Ok(Some(state.generation)),
             PcmSourceState::Stopped if allow_stopped => Ok(Some(state.generation)),
@@ -774,7 +788,7 @@ impl PcmSourceFence {
     // pause from an unknown route, without turning it into PCM permission.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn rebuilding(&self, now:u64, current_is_proven: impl FnOnce()->bool) -> bool {
-        let Ok(state)=self.0.try_lock() else { return false; };
+        let Ok(state)=self.state.try_lock() else { return false; };
         state.generation!=0 && match state.state {
             PcmSourceState::Paused{since,proved:true} =>
                 now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS),
@@ -788,22 +802,57 @@ impl PcmSourceFence {
     // subsequent observation can move that anchor. Use the existing first
     // SampleClock block/drift bound, not an added grace or rolling timeout.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn proved_rejoin_block(&self,previous_generation:u64,now:u64,
-        current_is_proven:impl FnOnce()->bool)->Option<ProvedRejoinBlock> {
-        let state=self.0.try_lock().ok()?;
-        if state.state!=PcmSourceState::Current || previous_generation.checked_add(1)!=Some(state.generation)
-            || state.anchor==0 || now<state.anchor || !current_is_proven() {
-            return None;
+    fn sample_rejoin(&self, previous_generation: u64, now: u64,
+        current_is_proven: impl FnOnce() -> bool) -> RejoinSample {
+        use std::sync::TryLockError;
+        // No callbacks while holding either lock. If the source is busy,
+        // resume's immutable stamp only bounds a subsequent metadata sample.
+        let snapshot = || {
+            let (generation, anchor, busy) = match self.state.try_lock() {
+                Ok(state) if state.state == PcmSourceState::Current =>
+                    (state.generation, state.anchor, false),
+                Err(TryLockError::WouldBlock) => {
+                    let Ok(last) = self.last_resume.try_lock() else { return RejoinSample::Unproved; };
+                    let Some((g, a)) = *last else { return RejoinSample::Unproved; };
+                    (g, a, true)
+                }
+                _ => return RejoinSample::Unproved, // Includes a poisoned source fence.
+            };
+            if previous_generation.checked_add(1) != Some(generation) || anchor == 0 || now < anchor {
+                return RejoinSample::Unproved;
+            }
+            let Some(end_ns) = pcm_frames_ns(CHUNK_BYTES / FRAME_BYTES)
+                .and_then(|span| anchor.checked_add(span)) else { return RejoinSample::Unproved; };
+            let Some(deadline_ns) = end_ns.checked_add(MAX_FIRST_CLOCK_DRIFT_NS) else {
+                return RejoinSample::Unproved;
+            };
+            if now >= deadline_ns { return RejoinSample::Unproved; }
+            let window = ProvedRejoinBlock { generation, anchor_ns: anchor, end_ns, deadline_ns };
+            if busy { RejoinSample::Busy(window) } else { RejoinSample::Proved(window) }
+        };
+        let first = snapshot();
+        if first == RejoinSample::Unproved || !current_is_proven() { return RejoinSample::Unproved; }
+        match first {
+            RejoinSample::Proved(before) => match snapshot() {
+                again @ (RejoinSample::Proved(after) | RejoinSample::Busy(after))
+                    if before == after => again,
+                _ => RejoinSample::Unproved,
+            },
+            other => other,
         }
-        let end_ns=state.anchor.checked_add(pcm_frames_ns(CHUNK_BYTES/FRAME_BYTES)?)?;
-        let deadline_ns=end_ns.checked_add(MAX_FIRST_CLOCK_DRIFT_NS)?;
-        (now<deadline_ns).then_some(ProvedRejoinBlock {
-            generation:state.generation,anchor_ns:state.anchor,end_ns,deadline_ns,
-        })
+    }
+
+    #[cfg(test)]
+    fn proved_rejoin_block(&self, previous_generation: u64, now: u64,
+        current_is_proven: impl FnOnce() -> bool) -> Option<ProvedRejoinBlock> {
+        match self.sample_rejoin(previous_generation, now, current_is_proven) {
+            RejoinSample::Proved(proof) => Some(proof),
+            _ => None,
+        }
     }
 
     fn observed_reason(&self) -> Option<&'static str> {
-        self.0.lock().ok().and_then(|state| match state.state {
+        self.state.lock().ok().and_then(|state| match state.state {
             PcmSourceState::Lost(reason) => reason,
             _ => None,
         })
@@ -811,12 +860,12 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn lost(&self) -> bool {
-        self.0.lock().map_or(true, |state| matches!(state.state, PcmSourceState::Lost(_)))
+        self.state.lock().map_or(true, |state| matches!(state.state, PcmSourceState::Lost(_)))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn active_stamp(&self)->io::Result<Option<(u64,u64)>> {
-        let state=self.0.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
+        let state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         match state.state {
             PcmSourceState::Current=>Ok(Some((state.generation,state.anchor))),
             PcmSourceState::Paused{..}=>Ok(None),
@@ -827,7 +876,7 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn pause(&self,now:u64,proved:bool,expected:Option<u64>,clear_proof:impl FnOnce()->bool)->io::Result<bool> {
-        let mut state=self.0.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
+        let mut state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         if now==0 {return Err(invalid("missing game audio pause clock"));}
         if expected.is_some_and(|generation|generation!=state.generation){return Ok(false);}
         match state.state {
@@ -851,23 +900,27 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn can_resume(&self,now:u64)->bool {
-        self.0.lock().is_ok_and(|state|matches!(state.state,
+        self.state.lock().is_ok_and(|state|matches!(state.state,
             PcmSourceState::Paused{since,proved:true} if now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS)))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn pause_within_limit(&self,now:u64)->bool {
-        self.0.lock().is_ok_and(|state|matches!(state.state,
+        self.state.lock().is_ok_and(|state|matches!(state.state,
             PcmSourceState::Paused{since,..} if now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS)))
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn resume(&self,anchor:u64)->io::Result<()> {
-        let mut state=self.0.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
+        let mut state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         if !matches!(state.state,PcmSourceState::Paused{since,proved:true}
             if anchor.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS)) {
             return Err(invalid("game audio pause cannot be rejoined"));
         }
+        // No polling, clock, I/O, or external code under this cache lock.
+        // Only a successful, proved transition can publish its fixed stamp.
+        *self.last_resume.lock().map_err(|_| invalid("game PCM resume stamp unavailable"))? =
+            Some((state.generation, anchor));
         state.anchor=anchor;
         state.state=PcmSourceState::Current;
         Ok(())
@@ -875,7 +928,7 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn retire_active_generation(&self,generation:u64)->io::Result<()> {
-        let mut state=self.0.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
+        let mut state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         if state.generation!=generation || state.state!=PcmSourceState::Current {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -885,7 +938,7 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn superseded(&self,generation:u64)->bool {
-        self.0.lock().is_ok_and(|state|
+        self.state.lock().is_ok_and(|state|
             generation<state.generation && matches!(state.state,PcmSourceState::Current|PcmSourceState::Paused{..}))
     }
 
@@ -894,7 +947,7 @@ impl PcmSourceFence {
         &self,
         already_admitted: bool,
     ) -> io::Result<std::sync::MutexGuard<'_, PcmSourceSnapshot>> {
-        let state = self.0.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        let state = self.state.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
         match state.state {
             PcmSourceState::Lost(reason) => Err(invalid(reason.unwrap_or("game PCM source generation was lost"))),
             PcmSourceState::Paused{..}=>Err(io::ErrorKind::WouldBlock.into()),
@@ -905,7 +958,7 @@ impl PcmSourceFence {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn submit_generation<T>(&self,generation:u64,already_admitted:bool,write:impl FnOnce()->io::Result<T>)->io::Result<T> {
-        let state=self.0.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
+        let state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         // No stale packet, even if an ordinary cover raced a rejoin.
         if generation!=state.generation || matches!(state.state,PcmSourceState::Paused{..}) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -952,7 +1005,7 @@ impl PcmSourceFence {
         generation: u64,
         take: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut state = self.0.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        let mut state = self.state.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
         match state.state {
             PcmSourceState::Lost(reason) => {
                 return Err(invalid(reason.unwrap_or("game PCM source generation was lost")));
@@ -994,6 +1047,59 @@ pub(super) fn proved_rejoin_block_fixture(pause_ns:u64,anchor_ns:u64,now:u64,
     fence.pause(pause_ns,proved_pause,Some(0),||true).ok()?;
     fence.resume(anchor_ns).ok()?;
     fence.proved_rejoin_block(previous_generation,now,||fresh_proof)
+}
+
+// Exercise the expired feed decision with the real source/octet/clock gates and
+// an in-memory reader and sink. The test schedules the *read-only* lock release.
+#[cfg(test)]
+pub(super) fn with_contended_rejoin_fixture<T>(pause: u64, anchor: u64, fresh: bool,
+    run: impl FnOnce(
+        &dyn Fn(u64, u64) -> RejoinSample,
+        &mut dyn FnMut(),
+        &mut dyn FnMut(ProvedRejoinBlock, u64, u64, &mut Vec<u8>) -> io::Result<TimestampedPcm>,
+    ) -> T,
+) -> T {
+    let fence = PcmSourceFence::default();
+    assert!(fence.pause(pause, true, Some(0), || true).unwrap());
+    fence.resume(anchor).unwrap();
+    let mut clock = SampleClock::after_drain(7, anchor).unwrap();
+    let mut chunks = PcmChunks::for_layout(InputLayout::Stereo);
+    std::thread::scope(|threads| {
+        let (held, acquired) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let source = &fence;
+        let reader = threads.spawn(move || source.readback_generation(false, || {
+            held.send(()).unwrap();
+            let _ = released.recv(); // Closing the sender also releases on test unwind.
+            true
+        }));
+        acquired.recv().unwrap();
+        let mut owner = Some((release, reader));
+        let mut release_reader = || {
+            if let Some((signal, reader)) = owner.take() {
+                drop(signal);
+                assert_eq!(reader.join().unwrap(), Ok(Some(1)));
+            }
+        };
+        let result = run(&|generation, now| fence.sample_rejoin(generation, now, || fresh),
+            &mut release_reader, &mut |proof, read_at, observed, sink| {
+            assert!(read_at <= observed);
+            let (generation, _) = fence.active_stamp()?.ok_or(io::ErrorKind::Interrupted)?;
+            let mut bytes = &[0x35; CHUNK_BYTES][..];
+            let step = fence.observe_generation(Some(generation),
+                || clock.observe_read(7, read_at, || chunks.read_from(&mut bytes)))?;
+            let PcmRead::Packet(mut pcm) = step else { panic!("complete synthetic block"); };
+            let packet = fence.observe_generation(Some(generation),
+                || clock.finish_live_read(7, generation, observed, Some(proof), &mut pcm))?;
+            fence.submit_generation(generation, false, || {
+                sink.extend_from_slice(&packet.pcm);
+                Ok(())
+            })?;
+            Ok(packet)
+        });
+        release_reader();
+        result
+    })
 }
 
 struct Admission {
@@ -1568,17 +1674,17 @@ impl GameAudio {
     // pass the original authority, freshness and generation fences.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn proved_rejoin_block(&self,epoch:u64,previous_generation:u64,now:u64)
-        ->Option<ProvedRejoinBlock> {
+        ->RejoinSample {
         #[cfg(target_endian = "little")]
         {
-            if !self.grant.current(epoch) {return None;}
-            let proof=self.grant.source_fence.proved_rejoin_block(previous_generation,now,||
+            if !self.grant.current(epoch) { return RejoinSample::Unproved; }
+            let sample=self.grant.source_fence.sample_rejoin(previous_generation,now,||
                 !self.grant.stopped.load(Ordering::Acquire)
-                    && evidence::fresh(self.grant.route_evidence.load(),now))?;
-            self.grant.current(epoch).then_some(proof)
+                    && evidence::fresh(self.grant.route_evidence.load(),now));
+            if self.grant.current(epoch) { sample } else { RejoinSample::Unproved }
         }
         #[cfg(not(target_endian = "little"))]
-        {let _=(epoch,previous_generation,now);None}
+        {let _=(epoch,previous_generation,now);RejoinSample::Unproved}
     }
 
     pub(super) fn next_pcm(&mut self, deadline: Instant, rejoin: Option<ProvedRejoinBlock>) -> io::Result<Option<TimestampedPcm>> {
@@ -3928,7 +4034,7 @@ mod tests {
         assert_eq!(video_end - last_end, frames_per_block_ns);
         assert_eq!(fence.readback_generation(false, || true), Ok(Some(0)));
         assert_eq!(fence.readback_generation(false, || false), Ok(None));
-        let busy = fence.0.lock().unwrap();
+        let busy = fence.state.lock().unwrap();
         assert_eq!(fence.readback_generation(false, || panic!("busy fence")), Ok(None));
         drop(busy);
 
@@ -4045,6 +4151,50 @@ mod tests {
             assert!(other.first && other.next_pts_ns == start);
             assert_eq!(bytes, vec![0; CHUNK_BYTES]);
         }
+    }
+
+    #[test]
+    fn w53_rejoin_contention_keeps_the_eagain_prefix_cutoff() {
+        let anchor = 3995_000_000;
+        for (now, stalled) in [(4045_000_000, false), (4045_000_001, true)] {
+            let mut clock = SampleClock::after_drain(7, anchor).unwrap();
+            let mut chunks = PcmChunks::default();
+            let mut half = &[0x5a; CHUNK_BYTES / 2][..];
+            assert!(matches!(clock.observe_read(7, anchor+10_000_000, || chunks.read_from(&mut half)).unwrap(),
+                PcmRead::Partial));
+            let mut eagain = PipeSignal(io::ErrorKind::WouldBlock);
+            let observed = clock.observe_read(7, now, || chunks.read_from(&mut eagain));
+            if stalled {
+                assert_eq!(observed.err().unwrap().kind(), io::ErrorKind::TimedOut);
+                assert!(clock.retired);
+            } else {
+                assert!(matches!(observed, Ok(PcmRead::Empty(bytes)) if bytes == CHUNK_BYTES/2));
+                assert!(!clock.retired);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_rejoin_poison_and_second_generation_are_not_temporary_contention() {
+        let fence = PcmSourceFence::default();
+        assert!(fence.pause(1100_000_000, true, Some(0), || true).unwrap());
+        fence.resume(3995_000_000).unwrap();
+        assert!(matches!(fence.sample_rejoin(0, 4008_000_000, || {
+            assert!(fence.state.try_lock().is_ok(), "proof callback must not own the source lock");
+            true
+        }), RejoinSample::Proved(_)));
+        assert!(fence.pause(4009_000_000, true, Some(1), || true).unwrap());
+        fence.resume(4010_000_000).unwrap();
+        let reader = fence.state.lock().unwrap();
+        assert_eq!(fence.sample_rejoin(0, 4015_000_000, || true), RejoinSample::Unproved);
+        drop(reader);
+        assert_eq!(fence.sample_rejoin(0, 4015_000_000, || true), RejoinSample::Unproved);
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = fence.state.lock().unwrap();
+            panic!("synthetic poisoned source");
+        }).is_err());
+        assert_eq!(fence.sample_rejoin(1, 4015_000_000, || panic!("poison has no proof")),
+            RejoinSample::Unproved, "the cached stamp cannot hide a poisoned source");
     }
 
     #[test]
