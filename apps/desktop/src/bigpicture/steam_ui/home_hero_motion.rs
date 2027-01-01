@@ -4457,6 +4457,191 @@ mod tests {
         assert_eq!(take_wakes(), vec![(egui::ViewportId::ROOT, Duration::ZERO)]);
     }
 
+    // One real Home renderer across both visits. A single blocking worker makes
+    // the old B result deterministically late without sleeps or fake textures.
+    #[test]
+    fn m42d_home_custom_visit_retires_late_selection_and_restarts_at_new_density() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let tmp = tempfile::tempdir().unwrap();
+        let grid = tmp.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let cards = [w53_card(54301, "A"), w53_card(54302, "B")];
+        let a_first = [224, 32, 48];
+        let a_next = [32, 48, 224];
+        let b_first = [236, 148, 32];
+        let b_next = [32, 208, 88];
+        for (card, colors) in cards.iter().zip([[a_first, a_next], [b_first, b_next]]) {
+            let file = std::fs::File::create(grid.join(format!("{}_hero.gif", card.app_id))).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            encoder.encode_frames(colors.into_iter().map(|rgb| {
+                image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(64, 32, image::Rgba([rgb[0], rgb[1], rgb[2], 255])),
+                    0, 0, image::Delay::from_numer_denom_ms(100, 1),
+                )
+            })).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1).enable_all().build().unwrap();
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_request_repaint_callback({
+            let wakes = Arc::clone(&wakes);
+            move |event| wakes.lock().unwrap().push((event.viewport_id, event.delay))
+        });
+        let drain = || {
+            // Barrier queued behind the actual custom::frame worker. No polling
+            // repeated UI frames to manufacture "ready" or count fake wakeups.
+            let marker = rt.spawn_blocking(|| ());
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), marker).await
+                    .expect("custom decode must release blocking worker").unwrap();
+            });
+        };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 320.0));
+        let mut draw = |at: f64, visit: u64, focus: Option<usize>, animate: bool, mounted: bool, list: &[HomeCarouselCard]| {
+            let mut meshes = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(at), screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                meshes.clear();
+                if mounted {
+                    ui.set_clip_rect(screen);
+                    let mut shapes = Vec::new();
+                    paint(ui, screen, list, focus, Some((tmp.path(), rt.handle(), 7)),
+                          at, 1.0, true, true, animate, visit, &mut shapes);
+                    for shape in shapes {
+                        if let egui::Shape::Mesh(mesh) = &shape {
+                            meshes.push((mesh.texture_id, mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0), mesh.vertices.clone()));
+                        }
+                        ui.painter().add(shape);
+                    }
+                }
+            });
+            let mut drawn = Vec::new();
+            let mut uploaded = Vec::new();
+            let mut freed = Vec::new();
+            textures.with_frame(&mut out, |frame, output| {
+                let tessellated = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                for (id, alpha, vertices) in &meshes {
+                    let id = *id;
+                    assert!(tessellated.iter().any(|primitive| matches!(&primitive.primitive,
+                        egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id && !mesh.indices.is_empty())),
+                        "painted Hero must survive tessellation");
+                    let image = frame.image(id).expect("painted Hero must have a real resident upload");
+                    assert_eq!(image.size, [64, 32], "native tiny art must not be resampled on DPR change");
+                    drawn.push((id, *alpha, image.pixels[16 * 64 + 32], vertices.clone()));
+                }
+                uploaded.extend(output.textures_delta.set.keys().copied());
+                freed.extend(output.textures_delta.free.iter().copied());
+            });
+            (drawn, uploaded, freed, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, out.pixels_per_point)
+        };
+
+        // A is presented and its dynamic frame really updates on the same ID.
+        assert!(draw(1.0, 1, Some(0), true, true, &cards[..1]).0.is_empty());
+        drain();
+        let first = draw(1.01, 1, Some(0), true, true, &cards[..1]);
+        assert_eq!(first.0.len(), 1);
+        let aid = first.0[0].0;
+        assert_eq!(first.0[0].1, 255);
+        assert!(w53_pixel_matches(first.0[0].2, a_first));
+        assert!(first.1.contains(&aid));
+        let later = draw(1.16, 1, Some(0), true, true, &cards[..1]);
+        assert_eq!(later.0[0].0, aid);
+        assert!(w53_pixel_matches(later.0[0].2, a_next));
+        assert!(later.1.contains(&aid));
+
+        // Block B's production decode; rapid A -> B -> A never admits B.
+        let (release_tx, release_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gate = rt.spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pending = draw(1.17, 1, Some(1), true, true, &cards);
+        assert_eq!(pending.0.len(), 1);
+        assert_eq!((pending.0[0].0, pending.0[0].1, pending.0[0].2),
+                   (aid, 255, later.0[0].2));
+        let reversed = draw(1.18, 1, Some(0), true, true, &cards);
+        assert_eq!(reversed.0, pending.0, "rapid reversal keeps the exact held pose");
+        let gone = draw(2.0, 1, None, true, false, &[]);
+        assert!(gone.0.is_empty());
+        assert!(gone.2.contains(&aid), "end-pass unmount must free the old GPU handle");
+        assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
+        // Drain egui's inherent release/focus settling ticks before observing
+        // the actual stale worker delivery. No Home paint keeps it alive.
+        for at in [2.01, 2.02] {
+            assert!(draw(at, 1, None, true, false, &[]).0.is_empty());
+        }
+        wakes.lock().unwrap().clear();
+        release_tx.send(()).unwrap();
+        rt.block_on(gate).unwrap();
+        drain();
+        assert!(wakes.lock().unwrap().is_empty(), "retired B must not wake another page");
+        assert_eq!(draw(2.03, 1, None, true, false, &[]).3, Duration::MAX);
+
+        // Return in a new visit, selecting B under reduced motion at a different
+        // physical density. It is a fresh poster, not the old job or A's phase.
+        ctx.set_pixels_per_point(1.5);
+        let cold = draw(100.0, 2, Some(1), false, true, &cards);
+        assert!(cold.0.is_empty());
+        drain();
+        let poster = draw(100.01, 2, Some(1), false, true, &cards);
+        assert_eq!(poster.4, 1.5);
+        assert_eq!(poster.0.len(), 1);
+        let bid = poster.0[0].0;
+        assert_ne!(bid, aid);
+        assert_eq!(poster.0[0].1, 255);
+        assert!(w53_pixel_matches(poster.0[0].2, b_first));
+        assert!(poster.1.contains(&bid));
+        for at in [100.02, 100.03] {
+            let held = draw(at, 2, Some(1), false, true, &cards);
+            assert_eq!(held.0, poster.0);
+            assert!(!held.1.contains(&bid), "static poster should not be reuploaded");
+        }
+        let _ = draw(100.10, 2, Some(1), true, true, &cards);
+        drain();
+        let resumed = draw(100.11, 2, Some(1), true, true, &cards);
+        assert_eq!(resumed.0, poster.0, "animation resumes from the new poster");
+        let advanced = draw(100.26, 2, Some(1), true, true, &cards);
+        assert_eq!(advanced.0[0].0, bid);
+        assert!(w53_pixel_matches(advanced.0[0].2, b_next));
+        assert!(advanced.1.contains(&bid), "advanced sample must update the real texture");
+
+        // The new visit has its own transition and new A handle. Once A is
+        // ready the first B->A sample still draws the outgoing B alone.
+        let pending_a = draw(100.27, 2, Some(0), true, true, &cards);
+        assert_eq!(pending_a.0.len(), 1);
+        assert_eq!((pending_a.0[0].0, pending_a.0[0].1, pending_a.0[0].2),
+                   (bid, 255, advanced.0[0].2));
+        drain();
+        let start = draw(100.28, 2, Some(0), true, true, &cards);
+        assert_eq!(start.0, pending_a.0, "first fade frame keeps the exact outgoing geometry");
+        let blend = draw(100.40, 2, Some(0), true, true, &cards);
+        assert_eq!(blend.0.len(), 2);
+        assert_eq!(blend.0[0].0, bid);
+        let fresh_a = blend.0[1].0;
+        assert_ne!(fresh_a, aid);
+        assert_ne!(fresh_a, bid);
+        assert!(blend.0[0].1 > 0 && blend.0[1].1 > 0 && blend.0[1].1 < 255);
+        assert!(blend.3 <= Duration::from_millis(9));
+        let end = draw(100.60, 2, Some(0), true, true, &cards);
+        assert_eq!(end.0.len(), 1);
+        assert_eq!((end.0[0].0, end.0[0].1), (fresh_a, 255));
+        let last = draw(101.0, 2, None, true, false, &[]);
+        assert!(last.0.is_empty());
+        assert!(last.2.contains(&fresh_a) && last.2.contains(&bid));
+        assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
+        drop(draw);
+        assert!(textures.image(aid).is_none());
+        assert!(textures.image(fresh_a).is_none());
+        assert!(textures.image(bid).is_none());
+    }
+
+
     #[test]
     fn w53_home_stock_warm_only_does_not_wake_but_visible_join_does() {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
