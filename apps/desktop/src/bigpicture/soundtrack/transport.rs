@@ -1283,7 +1283,7 @@ impl Playing {
                     PlaybackEnd::None => Ok(this),
                 }
             }
-            Transport::Seek(target) => {
+            Transport::Seek(target) | Transport::QamScrub { target_ms: target, .. } => {
                 let token = this.token;
                 let outcome = {
                     let grant = &this.grant;
@@ -2273,6 +2273,83 @@ mod tests {
 
         let sent = String::from_utf8_lossy(&ipc.get_ref().requests);
         assert_eq!(sent.matches("\"set_property\",\"pause\",true").count(), 1);
+    }
+
+
+    #[test]
+    fn m43l_qam_scrub_fake_ipc_preserves_only_the_presented_timescale() {
+        struct FakePeer { replies: io::Cursor<Vec<u8>>, requests: Vec<u8> }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.replies.read(buf) }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        for (shown_duration, live_duration, expected_ms) in [
+            (120_000, 240_000, None),
+            (120_000, 120_000, Some(89_999)),
+            (240_000, 240_000, Some(179_999)),
+        ] {
+            let mut active = Active::new(grant.clone(), 5);
+            let seen = active.grant_seen_at;
+            let stamp = |ms| seen.plus(Duration::from_millis(ms));
+            let publish = |active: &mut Active, position, duration, at| {
+                let view = Snapshot { app_id: 4, title: "Fixture".into(), paused: false,
+                    can_next: false, can_previous: false, generation: 6 };
+                assert!(active.worker_clock_readback(5, &grant, 6, Some(view),
+                    Path::new("synthetic-track"),
+                    Some(ClockValues::new(Some(position), Some(duration), true)), at));
+            };
+            publish(&mut active, 20_000, shown_duration, stamp(1));
+            let action = active.clock_view(stamp(1)).unwrap().qam_scrub(5, 0.75).unwrap();
+            let mut enqueued = None;
+            assert!(enqueue_transport(&mut active, 6, action, stamp(2), |token, ticket| {
+                assert_eq!(token, 5);
+                enqueued = Some(ticket);
+                true
+            }));
+            let queued = enqueued.unwrap();
+            let ticket = active.consume_pending(queued, stamp(3)).unwrap();
+            assert!(active.consume_pending(queued, stamp(3)).is_none());
+
+            // Make both clocks agree again *after* consumption; a plain
+            // in-bounds seek would now be allowed in the old timeline race.
+            publish(&mut active, 21_000, live_duration, stamp(4));
+            let replies = [
+                json!({"request_id": 1, "error": "success", "data": 22.5}),
+                json!({"request_id": 2, "error": "success", "data": live_duration / 1000}),
+                json!({"request_id": 3, "error": "success", "data": true}),
+                json!({"request_id": 4, "error": "success"}),
+            ].map(|v| v.to_string() + "\n").concat();
+            let mut peer = BufReader::new(FakePeer {
+                replies: io::Cursor::new(replies.into_bytes()),
+                requests: Vec::new(),
+            });
+            let mut serial = 0;
+            let mut events = PlaybackEvents::default();
+            let target = action.seek_ms().unwrap();
+            let result = seek_peer(&mut peer, &mut serial, &mut events, target, false, |values| {
+                assert!(values.admits(target), "in-bounds in both timelines");
+                active.seek_preflight_current(5, &grant, ticket, values, stamp(5))
+            }).unwrap();
+            let commands: Vec<Value> = std::str::from_utf8(&peer.get_ref().requests).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let seeks: Vec<_> = commands.iter().filter(|v| v["command"][0] == "seek").collect();
+            if let Some(ms) = expected_ms {
+                assert_eq!(result, SeekOutcome::Accepted(22_500));
+                assert_eq!(seeks.len(), 1);
+                assert_eq!(seeks[0]["command"], json!(["seek", ms as f64 / 1000.0, "absolute+exact"]));
+            } else {
+                assert_eq!(result, SeekOutcome::NotAccepted);
+                assert!(seeks.is_empty(), "a stale seek reached fake IPC");
+            }
+        }
     }
 
     #[test]

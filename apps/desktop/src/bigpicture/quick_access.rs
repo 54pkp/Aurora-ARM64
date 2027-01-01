@@ -3771,8 +3771,11 @@ fn soundtrack_settings_rows(
                     (from!=to).then_some(T::Player(C::Volume{from,to}))
                 })
             } else {
-                let pointer = fraction.zip(clock.duration_ms).map(|(f,d)| ((f * (d-1) as f64).round() as u64).min(d-1));
-                pointer.or_else(||(delta!=0).then(||clock.seek_target(delta>0)).flatten()).map(T::Seek)
+                if let Some(fraction) = fraction {
+                    clock.qam_scrub(key.token, fraction)
+                } else {
+                    (delta != 0).then(|| clock.seek_target(delta > 0)).flatten().map(T::Seek)
+                }
             }
         } else {
             steam_skin_panels::paint_qam_action_row(&painter,rect,"",labels[n],&value,focused,false,rows.s,&palette);

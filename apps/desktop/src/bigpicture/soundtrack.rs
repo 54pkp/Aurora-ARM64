@@ -22,7 +22,18 @@ pub(crate) enum Transport {
     Previous,
     Stop,
     Seek(u64),
+    // A touch release uses the rendered duration to turn a fraction into an absolute seek.
+    QamScrub { target_ms: u64, duration_ms: u64, token: u64 },
     Player(SettingChange),
+}
+
+impl Transport {
+    fn seek_ms(self) -> Option<u64> {
+        match self {
+            Self::Seek(target_ms) | Self::QamScrub { target_ms, .. } => Some(target_ms),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -239,6 +250,16 @@ impl TrackClockView {
     fn values(&self)->ClockValues {
         ClockValues::new(self.position_ms,self.duration_ms,self.seekable)
     }
+    pub(super) fn qam_scrub(&self, token: u64, fraction: f64) -> Option<Transport> {
+        let duration_ms = self.duration_ms.filter(|&ms| ms > 1)?;
+        if !self.seekable || !(0.0..=1.0).contains(&fraction) {
+            return None;
+        }
+        let end = duration_ms - 1;
+        let target_ms = ((fraction * end as f64).round() as u64).min(end);
+        Some(Transport::QamScrub { target_ms, duration_ms, token })
+    }
+
     pub(crate) fn seek_target(&self,forward:bool)->Option<u64>{
         let position=self.position_ms?;
         let end=self.duration_ms?.checked_sub(1)?;
@@ -420,7 +441,7 @@ impl Active {
             && self.pending.is_some_and(|p| {
                 p.generation == generation
                     && p.started_at.is_some()
-                    && matches!(p.action, Transport::Seek(_) | Transport::Player(_))
+                    && (p.action.seek_ms().is_some() || matches!(p.action, Transport::Player(_)))
             })
         {
             self.retire_pending();
@@ -530,7 +551,7 @@ impl Active {
             (None, Some(current)) => {
                 current.generation == generation
                     && current.started_at.is_some()
-                    && matches!(current.action, Transport::Seek(_))
+                    && current.action.seek_ms().is_some()
             }
             (None, None) => true,
             (Some(_), None) => false,
@@ -675,10 +696,12 @@ impl Active {
                     .then(|| DetailReadback::Ready(snapshot, clock.clone(), settings));
             }
             let pending = self.pending?;
+            // The detail page sees an inert seek placeholder, not the QAM touch witness.
+            let action = pending.action.seek_ms().map_or(pending.action, Transport::Seek);
             return (pending.generation == clock.generation
-                && matches!(pending.action, Transport::Previous | Transport::Pause | Transport::Resume
+                && matches!(action, Transport::Previous | Transport::Pause | Transport::Resume
                     | Transport::Next | Transport::Seek(_) | Transport::Player(_)))
-                .then_some(DetailReadback::Awaiting(pending.action));
+                .then_some(DetailReadback::Awaiting(action));
         }
         if snapshot.is_some()
             || self.grant.root.as_path() != root
@@ -707,8 +730,17 @@ impl Active {
     fn admits_seek(&self,generation:u64,action:Transport,now:ClockStamp)->bool{
         match action{
             Transport::Player(change) => self.settings.is_some_and(|(g,settings,seen)| g == generation && now.fresh_since(seen) && change.admits(settings)),
-            Transport::Seek(target)=>self.clock.as_ref().is_some_and(|clock|
-                clock.generation==generation&&now.fresh_since(clock.seen)&&clock.values().admits(target)),
+            Transport::Seek(target) | Transport::QamScrub { target_ms: target, .. } =>
+                self.clock.as_ref().is_some_and(|clock| {
+                    clock.generation == generation && now.fresh_since(clock.seen)
+                        && clock.values().admits(target)
+                        && match action {
+                            // Position may advance. Duration and the presenting actor must not change.
+                            Transport::QamScrub { duration_ms, token, .. } =>
+                                self.token == token && clock.duration_ms == Some(duration_ms),
+                            _ => true,
+                        }
+                }),
             _=>true,
         }
     }
@@ -801,7 +833,7 @@ impl Active {
             && ticket.started_at.is_some()
             && self.latest_generation == Some(ticket.generation)
             && self.closed_generation != Some(ticket.generation)
-            && matches!(ticket.action, Transport::Seek(_))
+            && ticket.action.seek_ms().is_some()
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -809,7 +841,7 @@ impl Active {
         &mut self, token: u64, grant: &Grant, ticket: PendingTransport,
         values: ClockValues, now: ClockStamp,
     ) -> bool {
-        let Transport::Seek(target) = ticket.action else { return false; };
+        let Some(target) = ticket.action.seek_ms() else { return false; };
         // The private peer's property round trips can outlive this exact
         // press or change its timeline. Never renew the original deadline.
         self.transport_write_current(token, grant, ticket, now)
@@ -960,7 +992,7 @@ impl PendingTransport {
                 Transport::Pause => view.generation == self.generation && view.paused,
                 Transport::Resume => view.generation == self.generation && !view.paused,
                 Transport::Next | Transport::Previous => view.generation > self.generation,
-                Transport::Stop|Transport::Seek(_)|Transport::Player(_) => false,
+                Transport::Stop | Transport::Seek(_) | Transport::QamScrub { .. } | Transport::Player(_) => false,
             }
     }
 
@@ -970,7 +1002,7 @@ impl PendingTransport {
             receipt.mono.checked_duration_since(at.mono).is_some_and(|age| !age.is_zero() && (change.reached(settings) || age >= FRESH)))
     }
     fn has_seek_readback(self, clock: &TrackClockView, origin: Option<u64>) -> bool {
-        let Transport::Seek(target) = self.action else { return false; };
+        let Some(target) = self.action.seek_ms() else { return false; };
         self.generation == clock.generation && self.started_at.is_some_and(|started| {
             clock.seen.mono.checked_duration_since(started.mono).is_some_and(|age| {
                 // After the deadline reveal actual readback, not assumed success.
@@ -1256,7 +1288,9 @@ fn enqueue_media_ticket(a: &mut Active, ticket: MediaKeyTicket, stamp: ClockStam
 fn enqueue_transport(a: &mut Active, generation: u64, action: Transport, stamp: ClockStamp,
     enqueue: impl FnOnce(u64, PendingTransport) -> bool) -> bool {
     let pending = PendingTransport { generation, action, queued_at: stamp, started_at: None };
-    if a.pending.is_some() || !enqueue(a.token, pending) { return false; }
+    if a.pending.is_some() || !a.admits_seek(generation, action, stamp) || !enqueue(a.token, pending) {
+        return false;
+    }
     a.pending = Some(pending);
     true
 }
@@ -1292,7 +1326,7 @@ fn transport_checked(
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     let Some(a) = v.as_mut() else { return false };
     let stamp=ClockStamp::now();
-    if !receipt_allows(a, stamp) || !a.admits_seek(generation,action,stamp) {
+    if !receipt_allows(a, stamp) {
         return false;
     }
     if action == Transport::Stop {
@@ -1314,7 +1348,7 @@ fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
             Transport::Resume => v.paused,
             Transport::Previous => v.can_previous,
             Transport::Next => v.can_next,
-            Transport::Stop|Transport::Seek(_) => true,
+            Transport::Stop | Transport::Seek(_) | Transport::QamScrub { .. } => true,
         }
 }
 pub(crate) fn play(
@@ -1621,6 +1655,55 @@ mod tests {
         let next=media_ticket(&mut active,Key::Next,stamp(8,1008)).unwrap();
         active.token=9;
         assert!(!media_ticket_current(&mut active,next,stamp(9,1009)));
+    }
+
+
+    #[test]
+    fn m43l_qam_scrub_refuses_same_generation_duration_change_at_enqueue() {
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let mut active = Active::new(grant.clone(), 5);
+        let seen = active.grant_seen_at;
+        let stamp = |ms| seen.plus(Duration::from_millis(ms));
+        let path = Path::new("synthetic-track");
+        let publish = |active: &mut Active, position, duration, at| {
+            let view = Snapshot { app_id: 4, title: "Fixture".into(), paused: false,
+                can_next: false, can_previous: false, generation: 6 };
+            assert!(active.worker_clock_readback(5, &grant, 6, Some(view), path,
+                Some(ClockValues::new(Some(position), Some(duration), true)), at));
+        };
+        publish(&mut active, 20_000, 120_000, stamp(1));
+        let shown_clock = active.clock_view(stamp(1)).unwrap().clone();
+        let shown = active.published_view_at(stamp(1)).unwrap().clone();
+        let old = shown_clock.qam_scrub(5, 0.75).unwrap();
+        // The existing rail maps fractions onto [0, duration - 1].
+        assert_eq!(old.seek_ms(), Some(89_999));
+
+        // Change the current worker data after the final presentation check,
+        // but before the queue gets its own lock. All identity/authority stays the same.
+        publish(&mut active, 21_000, 240_000, stamp(2));
+        assert_eq!(active.published_view_at(stamp(3)), Some(&shown));
+        assert!(active.admits_transport(6, old, stamp(3)));
+        assert!(active.admits_seek(6, Transport::Seek(89_999), stamp(3)),
+            "a stale target must be rejected specifically by the touch duration, not by bounds");
+        assert!(!enqueue_transport(&mut active, 6, old, stamp(3), |_, _| {
+            panic!("old duration reached the queue")
+        }));
+        assert!(active.pending.is_none());
+
+        // A new touch on the updated timescale uses the updated duration.
+        let fresh = active.clock_view(stamp(3)).unwrap().qam_scrub(5, 0.75).unwrap();
+        assert_eq!(fresh.seek_ms(), Some(179_999));
+        publish(&mut active, 22_000, 240_000, stamp(4));
+        let mut queued = Vec::new();
+        assert!(enqueue_transport(&mut active, 6, fresh, stamp(5), |token, ticket| {
+            queued.push((token, ticket.action.seek_ms()));
+            true
+        }));
+        assert!(!enqueue_transport(&mut active, 6, fresh, stamp(5), |_, _| {
+            panic!("touch was enqueued twice")
+        }));
+        assert_eq!(queued, [(5, Some(179_999))]);
     }
 
     #[test]
