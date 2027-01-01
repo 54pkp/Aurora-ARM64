@@ -197,6 +197,9 @@ pub(in crate::bigpicture::quick_access) struct View {
     status: Status,
     bookmark: Option<Bookmark>,
     returning: Option<Bookmark>,
+    // A verified list page can have no row bookmark (Back or a removed topic).
+    // Keep its inert reload hint only until this return is settled or refuted.
+    pending_list_history: Option<Read>,
     // Monotonic across visits for ABA retirement. No persisted state.
     attempt: u64,
     revision: u64,
@@ -218,7 +221,7 @@ pub(in crate::bigpicture::quick_access) struct View {
 impl Default for View {
     fn default() -> Self {
         Self { scope: None, access: Access::Unavailable, opener: None, read: None,
-            status: Status::Idle, bookmark: None, returning: None, attempt: 0, revision: 0, ordinal: 0,
+            status: Status::Idle, bookmark: None, returning: None, pending_list_history: None, attempt: 0, revision: 0, ordinal: 0,
             gate: Presented::default(), layout: None, restored: None, reply_landing: None,
             fold_overrides: 0, history: None }
     }
@@ -239,6 +242,7 @@ impl View {
     pub fn close(&mut self) {
         self.scope = None; self.opener = None; self.read = None;
         self.status = Status::Idle; self.bookmark = None; self.returning = None; self.access = Access::Unavailable;
+        self.pending_list_history = None;
         self.gate.retire();
         self.layout = None;
         self.restored = None;
@@ -275,6 +279,15 @@ impl View {
         self.history
     }
 
+    fn history_for_pending_read(&self) -> Option<History> {
+        if let Some(bookmark) = self.bookmark {
+            Some(History { read: bookmark.read, bookmark: Some(bookmark) })
+        } else {
+            let read = self.pending_list_history?;
+            Some(History { read, bookmark: self.returning.filter(|bookmark| bookmark.read == read) })
+        }
+    }
+
     /// Reopening stages only the exact list page. The new visit still
     /// needs its own ready gate and a fresh, explicit Load action.
     pub(super) fn restore_history(&mut self, history: History) -> Option<Position> {
@@ -286,6 +299,7 @@ impl View {
             return None;
         }
         self.read = Some(history.read);
+        self.pending_list_history = Some(history.read);
         self.returning = history.bookmark.filter(|b| b.read == history.read);
         self.bump().then(|| Position::new(self.action_id(Action::Load), 0.0, false))
     }
@@ -327,7 +341,11 @@ impl View {
         // A transient failure invalidates all borrowed content, not the
         // same-authority typed navigation anchor. A revoked authorization
         // must still retire both anchors immediately.
-        if problem.revoke() { self.bookmark = None; self.returning = None; }
+        if problem.revoke() {
+            self.bookmark = None;
+            self.returning = None;
+            self.pending_list_history = None;
+        }
         self.status = Status::Failed(problem);
         self.bump().then(|| self.failure_position(problem))
     }
@@ -353,10 +371,22 @@ impl View {
             return None;
         }
         let result = result.and_then(|p| if valid_page(ticket.read, p) { Ok(p) } else { Err(Problem::Parsed(Failure::WrongPage)) });
+        if ticket.read.topic().is_none()
+            && (result.is_ok() || matches!(result, Err(Problem::Parsed(Failure::WrongPage))))
+        {
+            // Same-page Retry is still explicit and can restore the exact
+            // topic if fresh evidence validates it. Reopen cannot offer a
+            // page the current response already rejected as history.
+            self.pending_list_history = None;
+        }
         self.status = match result {
             Ok(_) => Status::Ready(ticket.read),
             Err(e) => {
-                if e.revoke() { self.bookmark = None; self.returning = None; }
+                if e.revoke() {
+                    self.bookmark = None;
+                    self.returning = None;
+                    self.pending_list_history = None;
+                }
                 Status::Failed(e)
             }
         };
@@ -389,8 +419,9 @@ impl View {
             self.read = Some(bookmark.read);
             self.status = Status::Idle;
             self.returning = Some(bookmark);
+            self.pending_list_history = Some(bookmark.read);
             if !self.bump() { return None; }
-            self.history = self.returning.map(|bookmark| History { read: bookmark.read, bookmark: Some(bookmark) });
+            self.history = self.history_for_pending_read();
             // Lane.admit invalidates every earlier read. B does not submit
             // another one: the explicit Open discussions row is required.
             return Some(Intent::Restore(Position::new(self.action_id(Action::Load), 0.0, false)));
@@ -414,6 +445,7 @@ impl View {
                 // thread recovery, however, keeps its independent list origin.
                 if target.topic().is_none() {
                     self.returning = None;
+                    self.pending_list_history = None;
                 }
                 Some(intent)
             }
@@ -559,8 +591,7 @@ impl View {
                     } else { None };
                     Some(History { read: page.read, bookmark })
                 }
-                _ => self.bookmark.as_ref().or(self.returning.as_ref()).map(|b|
-                    History { read: b.read, bookmark: Some(*b) }),
+                _ => self.history_for_pending_read(),
             };
         }
         let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
@@ -2067,5 +2098,58 @@ mod tests {
             let painted = frames.frame(&mut view, None, None, false, vec![]);
             assert_ne!(painted.focus.map(|(id,_)| id), Some(recover));
         }
+    }
+
+    #[test]
+    fn m43r_discussion_return_history_requires_current_valid_page_and_survives_reopen_without_row() {
+        let scope1 = scope(1);
+        let mut view = View::default();
+        view.observe(Some(scope1), Access::Ready, origin());
+        let first = load(&mut view);
+        let page1 = paged_list(first.read(), 18, &(1..=15).collect::<Vec<_>>());
+        view.complete(first, Ok(&page1)).unwrap();
+        let list2 = Read::list(2, scope1.language).unwrap();
+        let second = read_intent(view.accept(Action::Page(list2), 0.0, Some(&page1)));
+        let page2 = paged_list(list2, 18, &[16, 17, 18]);
+        view.complete(second, Ok(&page2)).unwrap();
+
+        let original = Action::Topic(TopicId::new(17).unwrap());
+        let article = read_intent(view.accept(original, 300.0, Some(&page2)));
+        assert_eq!(view.history_for_pending_read().unwrap().read, list2);
+        assert!(matches!(view.back(), Some(Intent::Restore(_))));
+        let returning = load(&mut view);
+        assert!(view.complete(article, Ok(&paged_thread(article.read(), 17))).is_none());
+        let unavailable = empty_receipt(list2, "Synthetic topic", "Synthetic post");
+        assert!(matches!(unavailable, Err(Failure::WrongPage)));
+        let failed = view.complete(returning, unavailable.as_ref().map_err(|e| Problem::Parsed(*e))).unwrap();
+        assert_eq!(failed.focus, view.action_id(Action::Retry));
+        assert!(view.history_for_pending_read().is_none(), "a refuted page is not an inert reopen hint");
+        let retry = read_intent(view.accept(Action::Retry, 0.0, None));
+        assert_eq!(retry.read(), list2);
+        assert!(view.history_for_pending_read().is_none(), "Retry is not new verification");
+        let removed = paged_list(list2, 17, &[16, 18]);
+        let position = view.complete(retry, Ok(&removed)).unwrap();
+        assert_eq!(position.focus, view.action_id(Action::Back));
+        assert!(!position.manual);
+        assert!(view.accept(original, 0.0, Some(&removed)).is_none());
+
+        // The settled list's Back row carries a valid page, with no topic
+        // bookmark. Reopening again before loading must keep exactly that.
+        let hint = History { read: list2, bookmark: None };
+        let mut reopened = View::default();
+        reopened.observe(Some(scope(2)), Access::Ready, origin());
+        reopened.restore_history(hint).unwrap();
+        assert!(matches!(reopened.status, Status::Idle));
+        assert_eq!(reopened.history_for_pending_read(), Some(hint));
+        let reload = load(&mut reopened);
+        assert_eq!(reload.read(), list2);
+        reopened.complete(reload, Err(Problem::TimedOut)).unwrap();
+        assert_eq!(reopened.history_for_pending_read(), Some(hint));
+        let retry = read_intent(reopened.accept(Action::Retry, 0.0, None));
+        assert!(reopened.complete(reload, Ok(&removed)).is_none());
+        assert_eq!(reopened.history_for_pending_read(), Some(hint));
+        reopened.complete(retry, Err(Problem::Denied)).unwrap();
+        assert!(reopened.history_for_pending_read().is_none(), "revocation retires hints");
+        assert!(reopened.accept(Action::Retry, 0.0, None).is_none());
     }
 }
