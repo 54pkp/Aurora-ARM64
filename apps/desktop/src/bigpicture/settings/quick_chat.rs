@@ -16,6 +16,8 @@ struct DraftTextInput;
 impl DraftTextInput {
     fn take_native_ime(&mut self,_:&egui::Context,_:bool)->(String,bool){(String::new(),false)}
     fn composing(&self)->bool {false}
+    // This build does not offer a native IME composition to the draft.
+    fn pending_preedit_before_back(&self, _: &egui::Context) -> bool { false }
 }
 
 const KEYS: [&str; 8] = [

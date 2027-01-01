@@ -5596,6 +5596,7 @@ pub struct QuickAccess {
     voice_dispatch_frame: Option<(egui::ViewportId, u64)>,
     notification_preferences_open: bool,
     night_mode: NightModeConfig,
+    legacy_night_gates: [QamPresentedGate<quick_settings::NightInteraction>; 2],
     #[cfg(target_os = "linux")]
     decky: decky::Panel,
     // One input/paint frame stays owned even if a permission or view
@@ -5753,6 +5754,7 @@ impl QuickAccess {
             voice_dispatch_frame: None,
             notification_preferences_open: false,
             night_mode: NightModeConfig::default(),
+            legacy_night_gates: Default::default(),
             #[cfg(target_os = "linux")]
             decky: decky::Panel::default(),
             #[cfg(target_os = "linux")]
@@ -6465,7 +6467,8 @@ impl QuickAccess {
     }
 
     fn leave_current_section(&mut self) {
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        self.legacy_night_gates = Default::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.qam_radio.retire_airplane();
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         { self.adaptive_row_paint = QamAdaptiveRowPaint::default(); }
@@ -10963,6 +10966,7 @@ fn show_with_geometry(
                         false,
                         &palette,
                         &mut drawer.night_mode,
+                        &mut drawer.legacy_night_gates,
                         &mut drawer.recording_notice,
                     )
                 }
@@ -20670,6 +20674,60 @@ fn recording_rows(
     false
 }
 
+// Keep the stable focus IDs, but do not let a press on the old Night state
+// activate a replacement row. The generic toggle supplies the real gesture;
+// presenting or refreshing the witness is never an activation.
+fn legacy_night_activation(
+    gate: &mut QamPresentedGate<quick_settings::NightInteraction>,
+    shown: Option<quick_settings::NightInteraction>, frame: u64, neutral: bool, activated: bool,
+) -> bool {
+    let ready = gate.observe(shown, frame);
+    if ready && activated {
+        gate.spend(frame);
+        return true;
+    }
+    gate.presented(frame, shown.is_some(), neutral && !activated);
+    false
+}
+
+fn legacy_night_gesture(
+    rows: &DrawerRows<'_>, gate: &mut QamPresentedGate<quick_settings::NightInteraction>,
+    shown: Option<quick_settings::NightInteraction>, supported: bool, activated: bool,
+) -> bool {
+    let ctx = rows.ui.ctx();
+    let eligible = rows.active && rows.ui.is_enabled() && rows.ui.is_visible()
+        && rows.ui.opacity() >= 0.99 && super::handoff::focused(ctx) && !ctx.will_discard();
+    let neutral = rows.ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed()
+        && !i.pointer.any_released() && i.keys_down.is_empty()
+        && !i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. } | egui::Event::WindowFocused(false))));
+    let accept = legacy_night_activation(gate, shown.filter(|_| eligible && supported),
+        ctx.cumulative_frame_nr(), neutral, activated);
+    // Retain the existing Unavailable response on unsupported platforms;
+    // edit_night_control_if rejects it before entering the writer.
+    accept || (!supported && eligible && activated)
+}
+
+#[test]
+fn m44n_legacy_night_gesture_retires_old_contact_before_fresh_activation() {
+    let a = quick_settings::NightInteraction { revision: 2, wake: 3, output: (4, 5),
+        configured: Some(false), manual: false, activation_expiry: Some(100) };
+    let changed = [quick_settings::NightInteraction { revision: 3, ..a },
+        quick_settings::NightInteraction { wake: 4, ..a },
+        quick_settings::NightInteraction { output: (4, 6), ..a },
+        quick_settings::NightInteraction { activation_expiry: Some(200), ..a }];
+    for b in changed {
+        let mut gate = QamPresentedGate::default();
+        assert!(!legacy_night_activation(&mut gate, Some(a), 8, true, false));
+        assert!(!legacy_night_activation(&mut gate, Some(a), 9, false, false)); // down
+        assert!(!legacy_night_activation(&mut gate, Some(b), 10, false, true)); // old up
+        assert!(!legacy_night_activation(&mut gate, Some(b), 11, true, false));
+        assert!(legacy_night_activation(&mut gate, Some(b), 12, false, true)); // fresh
+        assert!(!legacy_night_activation(&mut gate, Some(b), 12, false, true)); // no replay
+        assert!(!legacy_night_activation(&mut gate, None, 13, false, true)); // withdrawn
+        assert!(!legacy_night_activation(&mut gate, Some(b), 14, false, true)); // late
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn system_rows(
     rows: &mut DrawerRows<'_>,
@@ -20679,6 +20737,7 @@ fn system_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
     night_mode: &mut NightModeConfig,
+    night_gates: &mut [QamPresentedGate<quick_settings::NightInteraction>; 2],
     recording_notice: &mut Option<QamRecordingNotice>,
 ) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -20702,27 +20761,35 @@ fn system_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let supported = qam_night_mode_supported();
+    let night_wake = current_wake_epoch();
+    let night_known = bp.settings.qam_display_readback_known(rows.ui.ctx());
     let night_paint = bp.settings.color_edit_witness();
     *night_mode = night_paint.night_mode;
     let night_revision = night_paint.revision();
-    let night_wake = current_wake_epoch();
     let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
+    let (shown, _) = qam_night_frame(*night_mode, night_revision, night_wake, night_time, supported && night_known);
     let manual_label = t!("Enable Night Mode Until Morning");
     if let Some(shown_active) = night_mode.manual_active_at(night_time) {
-        if toggle_row(rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, manual_label, shown_active) {
+        let activated = toggle_row(rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, manual_label, shown_active);
+        if legacy_night_gesture(rows, &mut night_gates[0], shown, supported, activated) {
             apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake,
-                NightControl::ManualUntilMorning { shown_active });
+                NightControl::ManualUntilMorning { shown_active }, shown);
         }
     } else {
+        night_gates[0] = Default::default();
         rows.note(&format!("{manual_label} · {}", t!("Unknown")));
     }
+    // A manual edit above may already have replaced the displayed revision.
+    let night_known = bp.settings.qam_display_readback_known(rows.ui.ctx());
     let night_paint = bp.settings.color_edit_witness();
     *night_mode = night_paint.night_mode;
     let night_revision = night_paint.revision();
-    if toggle_row(rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
-        night_mode.schedule_enabled())
-    {
-        apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake, NightControl::Schedule);
+    let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
+    let (shown, _) = qam_night_frame(*night_mode, night_revision, night_wake, night_time, supported && night_known);
+    let activated = toggle_row(rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
+        night_mode.schedule_enabled());
+    if legacy_night_gesture(rows, &mut night_gates[1], shown, supported, activated) {
+        apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake, NightControl::Schedule, shown);
     }
     let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
     if let Some(note) = bp.settings.qam_night_mode_notice(

@@ -14774,7 +14774,7 @@ impl BigPicture {
             let route = route_gear_root_batch(
                 &presses,
                 |press| self.game_gear_menu.as_mut().is_some_and(|gear| gear.handle_press(press, now)),
-                || nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds),
+                || { nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds); },
             );
             match route {
                 GearRootBatch::OpenMenu => {

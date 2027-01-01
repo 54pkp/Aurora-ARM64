@@ -19818,7 +19818,8 @@ mod m30zp_screens_anchor_tests {
     fn m43g_current_filtered_favorite_and_steamos_install_wait_never_admits_a_card() {
         isolated_process("m43g_current_filtered_favorite_and_steamos_install_wait_never_admits_a_card",
             None, |ctx, app, commands| {
-            use super::super::steam_ui::library::{self, LibraryAction};
+            use super::super::steam_ui::library::{self, LibraryAction, LibraryTab};
+            use std::collections::{BTreeSet, HashMap};
             use library_search::{LibraryInstallObservation as O, LibraryInstallScope as I, SteamOsFilter as S};
 
             fn label(shape: &egui::Shape, expected: &str) -> bool {
@@ -19914,12 +19915,12 @@ mod m30zp_screens_anchor_tests {
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
                         s: 1.0, view, pad: 24.0, now: 1.0, x: false, y: false, lb: false,
                         rb: false, lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    let model = build_steam_library_projection(&mut bp, &page, &mut f, false, SteamLibraryInputs {
+                    let model = Arc::new(build_steam_library_projection(&mut bp, &page, &mut f, false, SteamLibraryInputs {
                         folders: check.clone(), sources: sources.take().expect("one fixture pass"),
                         draw_deck_badges: false, steam_filter: filter.clone(),
                         explicit_search_sort: None, ready_apps: BTreeSet::new(),
                         shortcut_view: Default::default(), shortcut_revision: 0, sort_now: None,
-                    });
+                    }));
                     if paint {
                         action = library::draw(&mut bp, &mut page, &mut f, view.top(), &model).1;
                         let preferred: Vec<_> = bp.preferred.into_iter().collect();

@@ -6635,6 +6635,9 @@
 "Couldn't connect to Steam. Still offline." = "Impossible de se connecter à Steam. Vous êtes toujours hors ligne."
 "Left stick deadzone (this controller)" = "Zone morte du joystick gauche (cette manette)"
 "Request no longer current." = "La demande n’est plus d’actualité."
+"Reset global controller calibration" = "Réinitialiser la calibration globale des manettes"
+"Global calibration; per-controller overrides stay unchanged." = "Seule la calibration globale sera réinitialisée. Les réglages propres à chaque manette resteront inchangés."
+"Confirm reset" = "Confirmer la réinitialisation"
 "Reset calibration for this controller" = "Réinitialiser la calibration de cette manette"
 "Right stick deadzone (this controller)" = "Zone morte du joystick droit (cette manette)"
 "Sign in again to go online." = "Reconnectez-vous à votre compte pour passer en ligne."
@@ -7658,6 +7661,7 @@
 "Searched {count} fetched plugins" = "Recherche effectuée parmi {count} plugins récupérés"
 "Shortcut unchanged" = "Raccourci clavier inchangé"
 "Release the modifier keys to continue." = "Relâchez les touches de modification pour continuer."
+"Release the keys to continue." = "Relâchez les touches pour continuer."
 "Choose a different key combination." = "Choisissez une autre combinaison de touches."
 "Not marked as private" = "Non marqué comme privé"
 

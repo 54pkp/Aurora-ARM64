@@ -1147,7 +1147,7 @@ mod tests {
         }, system::notif_rules::ToastCorner};
         use std::time::Duration;
 
-        for steam in [false, true] {
+        for (steam, text_scale_pct) in [(false, 100), (true, 100), (false, 150), (true, 150)] {
             let ctx = egui::Context::default();
             // A bundled synthetic font is sufficient for the two test labels.
             let mut fonts = egui::FontDefinitions::default();
@@ -1179,7 +1179,7 @@ mod tests {
                     }
                     focus.paint_ring(ui, &theme, 1.0, 6.0, screen);
                     let _ = paint_ingame_toasts_scoped(ui, screen, &visible, &theme, true, 0.0,
-                        ToastCorner::TopRight, None, None, steam, false);
+                        ToastCorner::TopRight, None, None, steam, false, text_scale_pct);
                 });
                 let (prepared, egui_wait) = textures.with_frame(&mut out, |_, output| {
                     let egui_wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
