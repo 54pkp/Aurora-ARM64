@@ -208,6 +208,17 @@ pub(super) fn lit_drm_output(outputs: &serde_json::Value) -> Option<&str> {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static MANAGED_HOME: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
+/// Called only after `verify_window` accepted this launcher's native Wayland window.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn reader_home_context(ctx: &egui::Context) -> bool {
+    let session = SessionEnv::from_env();
+    // Direct DRM launches also pass that startup check, but do not register a
+    // supervisor's HOME. When the managed receipt exists, never lend it to a
+    // different root context. No input, device or compositor I/O here.
+    session.is_active() && !session.is_probe_mode() && is_drm_session()
+        && MANAGED_HOME.get().is_none_or(|home| home == ctx)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn game_focus_transition(return_home: bool) {
     if !return_home {

@@ -432,6 +432,7 @@ pub(in crate::bigpicture) fn apply_reader_view(scope:crate::bigpicture::input::R
 
 #[derive(Clone,Copy,Debug)]
 struct ReaderViewHintGates {
+    host_allowed: bool,
     public_scope: bool,
     has_snapshot: bool,
     login_generation: u64,
@@ -446,7 +447,7 @@ struct ReaderViewHintGates {
 
 impl ReaderViewHintGates {
     fn allowed(self) -> bool {
-        self.public_scope && self.has_snapshot && self.login_generation != 0
+        self.host_allowed && self.public_scope && self.has_snapshot && self.login_generation != 0
             && !self.in_game && self.playback == crate::bigpicture::Playback::Idle
             && !self.playing && !self.launching && !self.overlay_visible
             && !self.menu_open && !self.qam_open
@@ -456,10 +457,10 @@ impl ReaderViewHintGates {
 pub(in crate::bigpicture) fn reader_view_hint_allowed(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
     // Visual availability uses the same authenticated public page and
     // confirmed preference, not the transient first-pass action flag.
-    // Odin 3 Game Mode runs with `deck_preview = true`; demo/private
-    // boundaries are enforced by `public_reader_scope` and the guards below.
+    // As with the physical chord, a deck presentation flag alone is not an Odin session.
     // The actual chord still requires the last genuine retained focus.
     ReaderViewHintGates {
+        host_allowed: bp.reader_view_host_allowed(ctx, f.app.demo),
         public_scope: bp.public_reader_scope(ctx,f.app,crate::bigpicture::focus::reader::Layer::Page).is_some(),
         has_snapshot: reader_view_snapshot(bp,ctx).is_some(),
         login_generation: f.app.qam_identity_epochs().0,
@@ -1406,6 +1407,7 @@ mod tests{
             assert!(rows(&bp,&ctx).iter().any(|row|matches!(row,Row::Button{key,..} if key=="disp-reader-retry")));
         }
         let ready = ReaderViewHintGates {
+            host_allowed: true,
             public_scope: true,
             has_snapshot: true,
             login_generation: 1,
@@ -1419,6 +1421,7 @@ mod tests{
         };
         assert!(ready.allowed());
         for blocked in [
+            ReaderViewHintGates { host_allowed: false, ..ready },
             ReaderViewHintGates { public_scope: false, ..ready },
             ReaderViewHintGates { has_snapshot: false, ..ready },
             ReaderViewHintGates { login_generation: 0, ..ready },
