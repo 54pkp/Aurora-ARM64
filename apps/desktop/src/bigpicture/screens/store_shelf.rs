@@ -285,10 +285,24 @@ struct HomeRailMemo {
     visit: u64,
     frame: u64,
     cards: Vec<HomeRailCard>,
-    // The last painted X and entry-animation order belong to the same card.
-    anchor: Option<(HomeRailCard, f32, usize)>,
+    // Paint identity is the section's stable AppID focus key, independent
+    // of its current price. The complete card/offer projection above is
+    // still compared separately to retire stale activation and contacts.
+    anchor: Option<(Id, f32, usize)>,
     manual_in_flight: bool,
     retired_contact: bool,
+}
+
+fn home_rail_anchor(
+    previous: &HomeRailMemo, cards: &[HomeRailCard], focused: Option<Id>, deliberate: bool,
+) -> Option<(usize, f32, usize)> {
+    let (id, inset, order) = previous.anchor?;
+    if deliberate || previous.manual_in_flight || Some(id) != focused {
+        return None;
+    }
+    let mut matches = cards.iter().enumerate().filter(|(_, card)| card.focus == id);
+    let i = matches.next()?.0;
+    matches.next().is_none().then_some((i, inset, order))
 }
 
 pub(super) fn home_rail_domain(
@@ -369,12 +383,7 @@ pub(super) fn home_rail(
         || (hover_move && !down && !pressed && !released);
     let focused = bp.focus.current;
     let card_index = cards.iter().position(|card| Some(card.focus) == focused);
-    let witness = uninterrupted.and_then(|old| old.anchor)
-        .filter(|(card, _, _)| !deliberate
-            && !uninterrupted.is_some_and(|old| old.manual_in_flight)
-            && Some(card.focus) == focused)
-        .and_then(|(card, inset, old_order)| cards.iter().position(|next| *next == card)
-            .map(|i| (i, inset, old_order)));
+    let witness = uninterrupted.and_then(|old| home_rail_anchor(old, cards, focused, deliberate));
     let retained = witness.filter(|_| changed).map(|(i, inset, _)| (i, inset));
     let exact_return = card_index.filter(|i| returned == Some(cards[*i].focus));
     let (block_pointer, retired_contact) = super::store_editions::pointer_fence(
@@ -425,7 +434,7 @@ pub(super) fn home_rail(
             .map_or(order + i, |(_, _, old_order)| old_order);
         if hit.focused {
             if rect.intersect(clip).is_positive() {
-                anchor = Some((card, rect.left() - clip.left(), paint_order));
+                anchor = Some((card.focus, rect.left() - clip.left(), paint_order));
             }
             if bp.focus.moved && !placed {
                 bp.scroller(rail).reveal(at, at + tile.x, width, tile.x * 0.6 + gap);
@@ -1115,6 +1124,34 @@ mod tests {
 
 
     #[test]
+    fn w53_store_home_anchor_does_not_use_offer_as_paint_identity() {
+        let app = home_section_id("featured supplements", 42);
+        let neighbour = home_section_id("featured supplements", 43);
+        let other_section = home_section_id("top sellers", 42);
+        let card = |focus, price| HomeRailCard { focus, offer: Id::unique(price) };
+        let old = card(app, "unknown");
+        let refreshed = card(app, "32,99 EUR");
+        let sibling = card(neighbour, "32,99 EUR");
+        let other_rail = card(other_section, "32,99 EUR");
+        let mut prior = HomeRailMemo {
+            domain: Some(Id::unique("store home")), visit: 7, frame: 19,
+            cards: vec![old], anchor: Some((app, 32.0, 5)),
+            manual_in_flight: false, retired_contact: false,
+        };
+
+        // Insertion and quote changes still count as an input projection
+        // change, but do not invalidate the actual visible card's position.
+        assert!(prior.cards.as_slice() != &[sibling, refreshed]);
+        assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(app), false), Some((1, 32.0, 5)));
+        assert_eq!(home_rail_anchor(&prior, &[sibling, other_rail], Some(app), false), None);
+        assert_eq!(home_rail_anchor(&prior, &[old, refreshed], Some(app), false), None);
+        assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(neighbour), false), None);
+        assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(app), true), None);
+        prior.manual_in_flight = true;
+        assert_eq!(home_rail_anchor(&prior, &[sibling, refreshed], Some(app), false), None);
+    }
+
+    #[test]
     fn w53_native_store_rail_rebases_surviving_return_card_after_readback() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
         const CHILD: &str = "AURORA_W53_NATIVE_STORE_RAIL_CHILD";
@@ -1210,7 +1247,7 @@ mod tests {
                         _ => String::new(),
                     },
                     large: None, windows: true, price: store::Price {
-                        final_: Some(799), currency: "USD".into(), ..Default::default()
+                        final_: (app_id != E).then_some(799), currency: "USD".into(), ..Default::default()
                     },
                 }).collect(),
             }];
@@ -1290,6 +1327,14 @@ mod tests {
 
             let point = old_rect.center();
             frame(&mut app, &mut bp, &sections, &pending, false, touch(point, true));
+            // On the first post-return reflow, the exact card gets a late
+            // offer as unrelated, same-title recommendations insert before it.
+            for item in &mut sections[0].items[..4] {
+                item.name = name.into();
+            }
+            sections[0].items[4].price = store::Price {
+                initial: Some(1599), final_: Some(799), discount: 50, currency: "USD".into(),
+            };
             let (new_rect, stale, new_paint) =
                 frame(&mut app, &mut bp, &sections, &approved, true, vec![]);
             let new_rect = new_rect.unwrap();
