@@ -484,6 +484,13 @@ impl EditPointer {
         let surface = surface.filter(|_| !invalidated);
         if self.drag.is_some_and(|drag| Some(drag.surface) != surface) {
             self.cancel(selection);
+            // The entire transition batch is owned by the retiring gesture.
+            // Its up must not let another down in that batch bind to the new
+            // projection. If the batch ends held, drain its later up as well.
+            if !primary_down {
+                self.release();
+            }
+            return true;
         }
         let mut owned = invalidated || self.blocked();
         for event in events {
@@ -840,11 +847,12 @@ mod geometry_tests {
 
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 960.0));
         let resized = Rect::from_min_size(pos2(19.0, 11.0), vec2(1280.0, 880.0));
+        let portrait = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 1440.0));
         let mut frame = |edit: &mut EditPointer, selection: &mut Selection, screen: Rect,
                          scale: f32, dpr: f32, events: Vec<Event>| {
             let card = Rect::from_center_size(screen.center(), vec2(745.0, 450.0) * scale);
             let mut g = geometry(card, screen, scale, true);
-            g.edit_reset(scale);
+            let reset_center = g.edit_reset(scale).center();
             let editor_bounds = Rect::from_min_max(
                 g.clip.min, pos2(g.clip.right(), g.controls.top().min(g.cancel.top())),
             ).intersect(g.clip);
@@ -887,13 +895,15 @@ mod geometry_tests {
             let (surface, owned) = actual.unwrap();
             let surface = surface.unwrap();
             assert_eq!(surface.pixels_per_point, dpr);
-            (surface, owned)
+            (surface, owned, reset_center)
         };
 
-        for (screen, scale, dpr) in [
-            (wide, 1.0, 1.5), // DPR change alone, unchanged point geometry
-            (resized, 1.5, 1.0), // UI reflow/viewport resize alone
-            (resized, 1.5, 1.5), // both on the old release frame
+        for (screen, scale, dpr, coalesced) in [
+            (wide, 1.0, 1.5, false), // DPR change alone, unchanged point geometry
+            (wide, 1.5, 1.0, false), // UI scale alone
+            (portrait, 1.0, 1.0, false), // landscape to portrait
+            (resized, 1.5, 1.5, false), // both on the old release frame
+            (wide, 1.0, 1.5, true), // up + stale down/move in one host input batch
         ] {
             for (handle, (x, y, right, bottom)) in Handle::ALL.into_iter().zip([
                 (48, 30, 120, 75), (40, 30, 128, 75), (48, 25, 120, 80),
@@ -902,7 +912,7 @@ mod geometry_tests {
             ]) {
                 let mut edit = EditPointer::default();
                 let mut selection = before;
-                let (old, owned) = frame(&mut edit, &mut selection, wide, 1.0, 1.0, vec![]);
+                let (old, owned, _) = frame(&mut edit, &mut selection, wide, 1.0, 1.0, vec![]);
                 assert!(!owned);
                 let center = handle.visual_rect(before.frame_rect(old), 1.0).center();
                 let moved = center + vec2(old.canvas.width() * 0.05, old.canvas.height() * 0.05);
@@ -912,11 +922,22 @@ mod geometry_tests {
                 let expected = CropRect { x, y, width: right - x, height: bottom - y };
                 assert_eq!(selection.rect, expected);
 
-                let (new, owned) = frame(&mut edit, &mut selection, screen, scale, dpr,
-                    vec![Event::PointerMoved(moved), pointer(false, moved)]);
+                let mut batch = vec![Event::PointerMoved(moved), pointer(false, moved)];
+                if coalesced {
+                    // The DPR-only case preserves point geometry, so these
+                    // coordinates are actionable in the new projection too.
+                    batch.extend([pointer(true, center), Event::PointerMoved(moved)]);
+                }
+                let (new, owned, reset_center) = frame(&mut edit, &mut selection, screen, scale, dpr, batch);
                 assert_ne!(old, new);
                 assert!(owned, "old release cannot reach the preview/reset affordance");
                 assert_eq!(selection, before, "reflow must restore the pre-contact raw pixels");
+                if coalesced {
+                    assert!(edit.blocked(), "the rest of the held batch is still quarantined");
+                    assert!(frame(&mut edit, &mut selection, screen, scale, dpr,
+                        vec![pointer(false, reset_center)]).1, "old up over Reset is still owned");
+                    assert_eq!(selection, before, "late up cannot resize the source crop");
+                }
                 assert!(!edit.blocked());
 
                 let center = handle.visual_rect(before.frame_rect(new), scale).center();
