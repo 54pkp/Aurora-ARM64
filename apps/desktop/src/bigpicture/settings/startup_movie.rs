@@ -2277,6 +2277,64 @@ mod tests {
     }
 
     #[test]
+    fn m49b_removed_preview_source_cannot_latch_a_sibling_across_refresh() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, resume: true, ..Selection::default() };
+        let ticket = |generation| model::StartupMovieTicket {
+            owner: scope.owner, epoch: scope.epoch, generation,
+        };
+        let mut original = synthetic_catalog();
+        original.generation = 7;
+        let wanted = original.identity(9).unwrap().clone();
+        let opener = original.rows[0].key(scope, "preview");
+        let mut sibling = original.rows[0].clone();
+        sibling.id = 10;
+        sibling.playable.as_mut().unwrap().id = 10;
+        original.rows.insert(0, sibling.clone());
+        assert_eq!(saved.effective(scope.owner, &original), saved);
+        assert!(preview_admitted(saved, saved, &original, &wanted));
+        assert_ne!(opener, sibling.key(scope, "preview"));
+
+        let mut gate = LoadGate::default();
+        gate.observe_reply(scope.login(), MovieReply::Ready(ticket(7)), 1.0);
+        assert!(gate.refresh(scope.login(), 2.0, MovieReply::Ready(ticket(7))));
+        gate.observe_reply(scope.login(), MovieReply::Ready(ticket(7)), 2.1);
+        let masked = original.clone().for_gate(gate, scope.login());
+        assert!(masked.rows.is_empty() && !masked.available);
+        assert_eq!(saved.launch_mode(saved.effective(scope.owner, &masked), masked.available),
+            LaunchMode::Pending);
+        assert!(!preview_admitted(saved, saved, &masked, &wanted));
+
+        gate.observe_reply(scope.login(), MovieReply::Ready(ticket(8)), 3.0);
+        let removed = Catalog { generation: 8, rows: vec![sibling.clone()], ..original.clone() }
+            .for_gate(gate, scope.login());
+        assert!(removed.available && !gate.waiting);
+        assert_eq!(saved.launch_mode(saved.effective(scope.owner, &removed), removed.available),
+            LaunchMode::Fallback);
+        assert!(removed.needs_available_refresh(saved, scope.owner));
+        assert!(!preview_admitted(saved, saved, &removed, &wanted));
+        assert_eq!(saved.next(scope.owner, &removed, &Change::Choose(Some(wanted.clone()))), None);
+        let explicitly_chosen = saved.next(scope.owner, &removed,
+            &Change::Choose(removed.identity(10).cloned())).unwrap();
+        assert_eq!(explicitly_chosen.launch_mode(explicitly_chosen.effective(scope.owner, &removed),
+            removed.available), LaunchMode::Fixed(10));
+        assert!(explicitly_chosen.resume);
+
+        let mut refreshed = original;
+        refreshed.generation = 9;
+        refreshed.rows.swap(0, 1);
+        refreshed.rows[0].name = "Updated synthetic title".into();
+        refreshed.rows[0].thumbnail = Some("updated synthetic poster witness".into());
+        gate.observe_reply(scope.login(), MovieReply::Ready(ticket(9)), 4.0);
+        let refreshed = refreshed.for_gate(gate, scope.login());
+        assert_eq!(refreshed.rows[0].key(scope, "preview"), opener);
+        assert_eq!(saved.effective(scope.owner, &refreshed), saved);
+        assert!(preview_admitted(saved, saved, &refreshed, &wanted));
+        assert!(!preview_admitted(saved, explicitly_chosen, &refreshed, &wanted));
+        assert_ne!(refreshed.rows[0].key(Scope { visit: 6, ..scope }, "preview"), opener);
+    }
+
+    #[test]
     fn m26j_preview_follows_source_through_delayed_metadata_not_replacement() {
         let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
         let original = synthetic_catalog();

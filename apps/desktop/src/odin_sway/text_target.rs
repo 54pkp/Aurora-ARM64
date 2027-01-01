@@ -1876,6 +1876,58 @@ mod tests {
     }
 
     #[test]
+    fn m48y_reopened_editor_rejects_queued_text_and_late_return_after_target_replacement() {
+        // The next visit may retain the labels, PID and container while a
+        // native workspace moves or a Proton client supplies a new XID.
+        for (shell, from_workspace, to_workspace, from_xid, to_xid) in [
+            ("xdg_shell", 10, 20, None, None),
+            ("xwayland", 10, 10, Some(41), Some(42)),
+        ] {
+            let snapshot = |workspace, xid, app| {
+                let label = format!("steam_app_{app}");
+                json!({"type":"root","nodes":[{"type":"workspace","id":workspace,
+                    "visible":true,"nodes":[{"id":33,"pid":99,"type":"con","shell":shell,
+                    "name":"Same title","app_id":label,"window_properties":{"class":label},
+                    "focused":true,"visible":true,"fullscreen_mode":1,"window":xid}]}]})
+            };
+            let capture = |tree: Value| {
+                focused_app_and_workspace(&tree, false, Some(7)).map(|(view, native_workspace)| {
+                    OwnedWindow { view, started: 15, native_workspace }
+                })
+            };
+            let old = capture(snapshot(from_workspace, from_xid, 7)).unwrap();
+            let replacement = capture(snapshot(to_workspace, to_xid, 7)).unwrap();
+            assert_ne!(old, replacement, "{shell}");
+            assert!(capture(snapshot(to_workspace, to_xid, 8)).is_none(), "{shell}");
+
+            let now = std::time::Instant::now();
+            let old_input = InputLease::default();
+            let mut slot = Some(ReturnFocus::pending(11, 7));
+            assert!(bind_focus(&mut slot, 11, 7, 50, Some(old)));
+            assert!(old_input.observe(ticket_can_deliver(slot.as_ref(), 11, old)));
+            assert!(!ticket_can_deliver(slot.as_ref(), 11, replacement));
+            revoke_record(&mut slot, 11, None);
+            assert!(!old_input.observe(ticket_can_deliver(slot.as_ref(), 11, old)));
+            revoke_record(&mut slot, 11, Some(now));
+            assert!(matches!(take_focus_return(&mut slot, Some(7), Some(11), now),
+                FocusReturn::Exact { original, .. } if original == old));
+            assert!(return_ticket_current(slot.as_ref(), 11, now));
+
+            slot = Some(ReturnFocus::pending(12, 7));
+            assert!(!return_ticket_current(slot.as_ref(), 11, now));
+            assert!(!bind_focus(&mut slot, 11, 7, 50, Some(old)));
+            revoke_record(&mut slot, 11, Some(now));
+            assert!(matches!(take_focus_return(&mut slot, Some(7), Some(11), now),
+                FocusReturn::LeaveUnchanged));
+            assert!(bind_focus(&mut slot, 12, 7, 50, Some(replacement)));
+            assert!(!ticket_can_deliver(slot.as_ref(), 12, old));
+            assert!(InputLease::default().observe(ticket_can_deliver(slot.as_ref(), 12, replacement)));
+            assert!(!old_input.observe(ticket_can_deliver(slot.as_ref(), 11, replacement)));
+            assert!(!return_ticket_current(slot.as_ref(), 11, now));
+        }
+    }
+
+    #[test]
     fn w12_restore_is_exact_only_from_our_home_on_the_same_workspace() {
         let target = View { con: 42, pid: 123, shell: TargetShell::XWayland, xid: None };
         let game = json!({"id":42,"pid":123,"type":"floating_con","shell":"xwayland",

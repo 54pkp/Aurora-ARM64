@@ -323,9 +323,6 @@ impl Inventory {
                 // Discovery found this conflict before the display cap was
                 // applied. Truncation cannot make either manifest unique.
                 true
-            } else if observed.truncated {
-                // The display prefix is not evidence that a row vanished.
-                false
             } else {
                 let mut matches = observed.plugins.iter().filter(|p| p.name == old.name);
                 let current = matches.next();
@@ -337,7 +334,9 @@ impl Inventory {
                             || current.root != old.root
                             || (current.version.is_some() && current.version != old.version)
                     }
-                    None => observed.unreadable == 0,
+                    // An observed mismatch is evidence even in a capped list.
+                    // Absence from its display prefix is not.
+                    None => !observed.truncated && observed.unreadable == 0,
                 }
             };
             if stale {
@@ -582,6 +581,66 @@ mod tests {
         assert!(!retained.authors.contains_key("Echo"));
         assert_eq!(retained.authors.get("echo").map(String::as_str), Some("Second"));
         assert_eq!(retained.authors.get("Zulu").map(String::as_str), Some("Last"));
+        assert!(!retained.prune_stale_picker_rows(&observed));
+    }
+
+    #[test]
+    fn failed_refresh_with_capped_inventory_retires_only_observed_replacements() {
+        let plugin = |name: &str, version: Option<&str>| Plugin {
+            name: name.into(),
+            version: version.map(str::to_owned),
+            api_version: Some(1),
+            root: false,
+            status: Status::Unknown,
+            loaded_version: None,
+        };
+        let mut retained = Inventory {
+            plugins: vec![
+                plugin("Beta", Some("1")),
+                plugin("Delta", Some("1")),
+                plugin("Gamma", Some("1")),
+                plugin("Twin", Some("1")),
+                plugin("twin", Some("1")),
+                plugin("Zulu", Some("1")),
+            ],
+            authors: [
+                ("Beta".into(), "Old Beta".into()),
+                ("Twin".into(), "Old Twin".into()),
+                ("twin".into(), "Distinct author".into()),
+            ]
+            .into_iter()
+            .collect(),
+            hidden_count: 2,
+            ..Default::default()
+        };
+        retained.apply_order(&["Zulu".into(), "Twin".into(), "twin".into()]);
+        let mut observed = Inventory {
+            plugins: vec![
+                Plugin { root: true, ..plugin("Beta", Some("1")) },
+                plugin("Delta", Some("1")),
+                plugin("Gamma", None),
+                plugin("New", Some("1")),
+                plugin("Twin", Some("2")),
+            ],
+            truncated: true,
+            ..Default::default()
+        };
+        for n in 0..(MAX_PLUGINS - observed.plugins.len()) {
+            observed.plugins.push(plugin(&format!("Fixture {n:03}"), Some("1")));
+        }
+        observed.apply_order(&[]);
+        assert_eq!(observed.plugins.len(), MAX_PLUGINS);
+        assert_eq!(observed.plugins.last().unwrap().name, "Twin");
+        assert!(retained.prune_stale_picker_rows(&observed));
+        assert_eq!(
+            retained.plugins.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["Zulu", "twin", "Delta", "Gamma"],
+        );
+        assert_eq!(retained.plugins.last().unwrap().version.as_deref(), Some("1"));
+        assert_eq!(retained.hidden_count, 2);
+        assert!(!retained.authors.contains_key("Twin"));
+        assert!(!retained.authors.contains_key("Beta"));
+        assert_eq!(retained.authors.get("twin").map(String::as_str), Some("Distinct author"));
         assert!(!retained.prune_stale_picker_rows(&observed));
     }
 

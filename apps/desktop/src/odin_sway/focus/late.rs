@@ -453,4 +453,61 @@ mod menu_tests {
         w.revoke_late_native_on_event(&event("focus",&target));
         assert!(!w.menu_retired_presentation(&tree, reason), "fresh game focus not blocked");
     }
+
+    #[test]
+    fn m48y_menu_retired_game_teardown_cannot_steal_next_native_birth() {
+        for foreign_focus in [false, true] {
+            let now = Instant::now();
+            let owned = Cell::new(true);
+            let mut w = watcher(&owned, now);
+            let old = game(9, 201, Some("steam_app_42"));
+            let old_reason = w.event(&event("new", &old), now).unwrap();
+            assert!(w.presentation(&scene(&old), old_reason).is_some());
+            w.native_menu_boundary(Some(old_reason));
+            w.native_menu_boundary(None);
+            assert!(w.menu_retired_presentation(&scene(&old), old_reason));
+            assert_eq!(w.event(&event("title", &old), now), Some(old_reason));
+            assert!(w.menu_retired_presentation(&scene(&old), old_reason));
+
+            owned.set(false);
+            let first = event("new", &game(10, 202, None));
+            w.reserve_late_native(&first, now);
+            assert_eq!(w.event(&first, now), None);
+            let next = game(10, 202, Some("steam_app_99"));
+            let next_view = View::from(&next).unwrap();
+            assert_eq!(w.late_native_target(), Some(next_view));
+
+            let mut bounced = old.clone();
+            bounced["focused"] = json!(true);
+            // Delayed old focus claims do not show a visible target. Its
+            // close and a duplicate focus after close are also harmless.
+            for packet in [event("focus", &bounced), event("close", &old), event("focus", &bounced)] {
+                assert!(!w.revoke_late_native_on_event(&packet), "{packet}");
+                assert_eq!(w.event(&packet, now), None, "{packet}");
+                assert_eq!(w.late_native_target(), Some(next_view), "{packet}");
+            }
+            assert!(w.is_withdrawn(View::from(&old).unwrap()));
+            assert!(!w.menu_retired_presentation(&scene(&old), old_reason));
+            assert!(w.presentation(&scene(&old), old_reason).is_none());
+
+            owned.set(true);
+            if foreign_focus {
+                let mut desktop = game(30, 900, Some("foreign.desktop"));
+                desktop["focused"] = json!(true);
+                desktop["visible"] = json!(true);
+                assert!(w.revoke_late_native_on_event(&event("focus", &desktop)));
+                assert!(matches!(w.poll_late_native(&scene(&next), now), Poll::Stop));
+            } else {
+                let Poll::Ready(reason) = w.poll_late_native(&scene(&next), now) else {
+                    panic!("retired window teardown blocked the independently witnessed game");
+                };
+                assert_eq!(reason, Reason::PromoteGameFullscreen { game: next_view });
+                assert!(!w.menu_retired_presentation(&scene(&next), reason));
+                let plan = w.late_presentation(&scene(&next), reason, now).unwrap();
+                assert_eq!(plan.target, next_view);
+                assert_eq!(plan.home, View::from(&home()));
+                assert!(plan.lower_siblings.is_empty());
+            }
+        }
+    }
 }

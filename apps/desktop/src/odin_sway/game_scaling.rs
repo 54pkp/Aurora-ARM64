@@ -2221,6 +2221,108 @@ mod tests {
     }
 
     #[test]
+    fn w53_m48y_extreme_aspects_keep_positive_fits_and_refuse_zero_axis_receipts() {
+        let now = Instant::now();
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        for transposed in [false, true] {
+            let dimensions = |w, h| if transposed { (h, w) } else { (w, h) };
+            let orient = |r: Rect| if transposed {
+                rect(r.y, r.x, r.height, r.width)
+            } else { r };
+
+            // Exact lower boundary at one rendered pixel. Centering must put
+            // any indivisible trailing remainder after the visible rectangle.
+            let t = Target { epoch: 23, output: 7,
+                source: dimensions(32767, 3), destination: dimensions(10923, 5) };
+            let mut g = Gate::default();
+            assert!(g.ready(t));
+            let fit = g.begin(5, Mode::Fit, now).unwrap();
+            let r = Receipt { ticket: fit.ticket, mode: fit.mode, filter: None,
+                source: orient(rect(0, 0, 32767, 3)), destination: orient(rect(0, 2, 10923, 1)),
+                commit: 1 };
+            assert!(r.source.within(t.source) && r.destination.within(t.destination));
+            assert!(!g.confirm(Receipt { destination: orient(rect(0, 2, 10923, 0)), ..r }, now));
+            assert!(!g.confirm(Receipt { destination: orient(rect(0, 2, 10923, 2)), ..r }, now));
+            assert!(g.confirm(r, now));
+
+            // Flooring can produce zero in one axis. The provider rejects in
+            // that case; a one-pixel clamp is not a valid substitute receipt.
+            for (mode, size, viewport, raw_src, raw_dst, clamped_src, clamped_dst) in [
+                (Mode::Fit, dimensions(32768, 1), dimensions(32767, 3),
+                    rect(0, 0, 32768, 1), rect(0, 1, 32767, 0),
+                    rect(0, 0, 32768, 1), rect(0, 1, 32767, 1)),
+                (Mode::Fill, dimensions(32767, 1), dimensions(1, 32768),
+                    rect(16383, 0, 0, 1), rect(0, 0, 1, 32768),
+                    rect(16383, 0, 1, 1), rect(0, 0, 1, 32768)),
+            ] {
+                let mut g = Gate::default();
+                assert!(g.ready(Target { epoch: 24, output: 8, source: size, destination: viewport }));
+                let q = g.begin(5, mode, now).unwrap();
+                let raw = Receipt { ticket: q.ticket, mode, filter: None,
+                    source: orient(raw_src), destination: orient(raw_dst), commit: 1 };
+                assert!(!g.confirm(raw, now));
+                assert!(orient(clamped_src).within(size) && orient(clamped_dst).within(viewport));
+                assert!(!g.confirm(Receipt { source: orient(clamped_src),
+                    destination: orient(clamped_dst), ..raw }, now));
+                assert_eq!(g.pending, Some(q));
+                assert!(g.applied.is_none());
+                let rejected = Receipt { source: rect(0, 0, 0, 0), destination: rect(0, 0, 0, 0),
+                    commit: 0, ..raw };
+                assert!(valid_rejection(q, rejected, 1, now));
+                assert!(g.failed(q, FailureKind::Rejected));
+                assert_eq!(g.failure.unwrap().kind, FailureKind::Rejected);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m48y_odd_centered_integer_fit_switch_rejects_stale_and_outside_rects() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        for transposed in [false, true] {
+            let dimensions = |w, h| if transposed { (h, w) } else { (w, h) };
+            let orient = |r: Rect| if transposed {
+                rect(r.y, r.x, r.height, r.width)
+            } else { r };
+            let t = Target { epoch: 23, output: 7,
+                source: dimensions(7, 3), destination: dimensions(24, 11) };
+            let mut g = Gate::default();
+            assert!(g.seal_ready(NativeForegroundProof::new(scope, 5, t, 71, 123).unwrap(), t));
+            let int = g.begin(5, Mode::Integer, now).unwrap();
+            let i = Receipt { ticket: int.ticket, mode: int.mode, filter: None,
+                source: orient(rect(0, 0, 7, 3)), destination: orient(rect(1, 1, 21, 9)),
+                commit: 1 };
+            assert!(!g.confirm(Receipt { destination: orient(rect(2, 1, 21, 9)), ..i }, now));
+            assert!(g.confirm(i, now));
+            assert_eq!(g.applied_for(g.ready_ticket(5).unwrap()), Some(i));
+
+            let fit = g.begin(5, Mode::Fit, now).unwrap();
+            let f = Receipt { ticket: fit.ticket, mode: fit.mode, destination: orient(rect(0, 0, 24, 10)),
+                commit: 2, ..i };
+            assert!(g.ready_ticket(5).is_none());
+            assert!(!g.confirm(i, now), "late Integer cannot settle Fit");
+            assert!(!g.confirm(Receipt { destination: i.destination, ..f }, now));
+            assert!(!g.confirm(Receipt { destination: orient(rect(0, 1, 24, 10)), ..f }, now));
+            assert!(!g.confirm(Receipt { destination: orient(rect(1, 0, 24, 10)), ..f }, now));
+            assert!(g.confirm(f, now));
+            assert_eq!(g.applied_for(g.ready_ticket(5).unwrap()), Some(f));
+
+            let int = g.begin(5, Mode::Integer, now).unwrap();
+            assert!(!g.confirm(f, now), "late Fit cannot restore Integer");
+            let i = Receipt { ticket: int.ticket, commit: 3, ..i };
+            assert!(!g.confirm(Receipt { destination: f.destination, ..i }, now));
+            assert!(g.confirm(i, now));
+            assert_eq!(g.applied_for(g.ready_ticket(5).unwrap()), Some(i));
+
+            // An actual one-pixel-outside rectangle and arithmetic wrap are
+            // both invalid even if a stale caller supplied an absurd origin.
+            assert!(!orient(rect(3, 0, 22, 1)).within(t.destination));
+            assert!(!orient(rect(i32::MAX, 0, u32::MAX, 1)).within(t.destination));
+        }
+    }
+
+    #[test]
     fn w53_m28w_per_game_limit_bounds_internal_rejection_and_no_960_half_screen() {
         let now = Instant::now();
         let scope = Scope::new(1, 2, 3, 4).unwrap();
