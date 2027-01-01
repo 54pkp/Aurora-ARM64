@@ -1367,6 +1367,132 @@ mod tests {
     }
 
     #[test]
+    fn w53_native_achievement_burst_fades_then_promotes_fifo_without_replay() {
+        use super::super::{
+            screenshot_receipts::ReceiptLog,
+            session_isolation::{PresentationBoundary, retire_presentation},
+            sync_overlay_active_skin_ctx,
+        };
+        use egui::{FontDefinitions, FontFamily, Shape};
+
+        const A: AppId = 440;
+        const B: AppId = 730;
+        const TITLES: [&str; 5] = ["Shared award", "Second award", "Third award", "Fourth award", "Fifth award"];
+        let at = Instant::now();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        for family in ["semibold", "bold"] {
+            fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+        }
+        ctx.set_fonts(fonts);
+        sync_overlay_active_skin_ctx(&ctx, true);
+        let theme = Theme::aurora();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0));
+        let output = HookAchievementOutput { connection: 1, output: 2, resource: 3, peer: 4, birth: 5 };
+        let observation = |app, owner, login, launch| NativeHookAchievements {
+            scope: Some(HookAchievementScope { app, owner, login, launch }),
+            output: Some(output),
+        };
+        let old = observation(A, 11, 21, 31);
+        let next = observation(B, 12, 22, 32);
+        // Sample real title meshes and their live atlas, not the expected alpha
+        // curve in isolation. A duplicate shape cannot pass as one card.
+        let mut draw = |n: &mut Notifications, time, grant, observed| {
+            n.sync_native_hook(grant, &ctx, time);
+            let mut footprint = StackFootprint::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let placement = ToastPlacement::new(ui.ctx().content_rect(), Align2::RIGHT_TOP, false);
+                footprint = n.show_native_hook_stack(ui.ctx(), &theme, placement, false, observed, time);
+            });
+            let alpha = textures.with_frame(&mut out, |frame, out| {
+                TITLES.map(|title| {
+                    let shapes: Vec<_> = out.shapes.iter().filter(|shape|
+                        matches!(&shape.shape, Shape::Text(text) if text.galley.job.text == title)
+                    ).cloned().collect();
+                    assert!(shapes.len() <= 1, "duplicate visible title: {title}");
+                    let mut alpha = 0;
+                    for part in ctx.tessellate(shapes, out.pixels_per_point) {
+                        if let egui::epaint::Primitive::Mesh(mesh) = part.primitive {
+                            assert!(frame.image(mesh.texture_id).is_some(), "title atlas must be resident");
+                            for vertex in mesh.vertices {
+                                alpha = alpha.max(vertex.color.a());
+                            }
+                        }
+                    }
+                    alpha
+                })
+            });
+            (footprint.count, alpha)
+        };
+        let stored: Vec<_> = TITLES.iter().map(|&title| Achievement {
+            name: title.into(), unlocked: true, ..Default::default()
+        }).collect();
+        let polled: Vec<_> = stored.iter().enumerate().map(|(i, a)| (i as u32 + 1, a.clone())).collect();
+        let mut n = Notifications::default();
+        n.start_at(A, 100);
+        n.enqueue_stored_at(A, &stored, at, 100);
+        n.enqueue_stored_at(A, &stored, at, 100);
+        n.enqueue_at(A, 100, &polled, at, 100);
+        assert_eq!(n.waiting.iter().map(|item| item.achievement.name.as_str()).collect::<Vec<_>>(), &TITLES[3..]);
+        let _ = draw(&mut n, at, old, old);
+        let (count, hold) = draw(&mut n, at + Duration::from_secs(1), old, old);
+        assert_eq!(count, 3);
+        assert!(hold[..3].iter().all(|&alpha| alpha > 0));
+        assert_eq!(hold[3..], [0, 0]);
+        let first = n.active.iter().map(|item| item.id).collect::<Vec<_>>();
+        let expiry = at + TOAST_DURATION;
+        let fade_at = expiry - Duration::from_millis(110);
+        // A double-forward during the exit animation must not reset its clock,
+        // evict the older waiting awards, or paint a second copy.
+        n.enqueue_at(A, 100, &polled, fade_at, 104);
+        n.enqueue_stored_at(A, &stored, fade_at, 104);
+        let (count, fade) = draw(&mut n, fade_at, old, old);
+        assert_eq!(count, 3);
+        for i in 0..3 {
+            assert!(0 < fade[i] && fade[i] < hold[i], "award {i} must be fading out");
+            assert_eq!(n.active[i].id, first[i]);
+            assert_eq!(n.active[i].visible_until.get(), Some(expiry));
+        }
+        assert_eq!(fade[3..], [0, 0]);
+
+        let (count, at_expiry) = draw(&mut n, expiry, old, old);
+        assert_eq!(count, 2, "exact expiry frees the slots for the original FIFO backlog");
+        assert_eq!(at_expiry[..3], [0, 0, 0]);
+        assert_eq!(n.active.iter().map(|item| item.achievement.name.as_str()).collect::<Vec<_>>(), &TITLES[3..]);
+        assert!(n.active.iter().all(|item| item.admitted == at
+            && item.visible_until.get() == Some(expiry + TOAST_DURATION)));
+        let (count, promoted) = draw(&mut n, expiry + Duration::from_secs(1), old, old);
+        assert_eq!(count, 2);
+        assert_eq!(promoted[..3], [0, 0, 0]);
+        assert!(promoted[3..].iter().all(|&alpha| alpha > 0));
+
+        // The real exit/account boundary must retire both promoted awards and
+        // future events belonging to the old app; the exact same title and ID
+        // can be awarded independently to the other AppId under a new owner.
+        let cut = expiry + Duration::from_secs(2);
+        let mut receipts = ReceiptLog::default();
+        let (mut focused, mut had_focus, mut window) = (true, true, 1);
+        retire_presentation(0, PresentationBoundary::LaunchOrAccount, &mut n, &mut receipts,
+            (&mut focused, &mut had_focus, &mut window));
+        n.enqueue_stored_at(A, &stored, cut, 107);
+        assert_eq!(draw(&mut n, cut, NativeHookAchievements::default(), old), (0, [0; 5]));
+        n.start_at(B, 108);
+        n.enqueue_at(A, 100, &polled, cut, 108);
+        n.enqueue_stored_at(A, &stored, cut, 108);
+        assert_eq!(draw(&mut n, cut, next, next), (0, [0; 5]));
+        let generation = n.session.unwrap().1;
+        n.enqueue_at(B, generation, &polled[..1], cut, 108);
+        n.enqueue_stored_at(B, &stored[..1], cut, 108);
+        let _ = draw(&mut n, cut, next, next);
+        let (count, independent) = draw(&mut n, cut + Duration::from_secs(1), next, next);
+        assert_eq!(count, 1);
+        assert!(independent[0] > 0);
+        assert_eq!(independent[1..], [0, 0, 0, 0]);
+    }
+
+    #[test]
     fn w52_unpainted_offer_keeps_its_fifo_age_and_never_crosses_game_switch() {
         let admitted = Instant::now();
         let ttl = admitted + PENDING_TOAST_TTL;
