@@ -5529,6 +5529,129 @@ fn w53_home_recent_name_uses_only_current_exact_owned_catalog() {
 }
 
 
+fn home_play_next_eligible(
+    id: AppId, app: &model::OwnedApp, hidden: &std::collections::BTreeSet<AppId>,
+    playing: Option<AppId>,
+) -> bool {
+    id != 0 && app.app_id == id && game_kind(Some(&app.kind))
+        && !hidden.contains(&id) && playing != Some(id)
+}
+
+fn home_play_next_candidates(
+    state: &client::State, installed: Option<&InstalledRows>,
+    hidden: &std::collections::BTreeSet<AppId>,
+) -> Vec<client::store_recs::PlayNextCandidate> {
+    let Some(apps) = state.apps.as_ref() else { return Vec::new(); };
+    let history_map: std::collections::HashMap<AppId, u32> =
+        match state.player_games.get(&state.steam_id) {
+            Some(Ok(list)) => list.iter()
+                .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
+                .collect(),
+            _ => Default::default(),
+        };
+    let owned: Vec<_> = apps.iter()
+        .filter(|&(id, app)| home_play_next_eligible(*id, app, hidden, state.playing))
+        .map(|(&id, _)| (id, history_map.get(&id).copied(),
+            installed.map(|rows| rows.contains_key(&id))))
+        .collect();
+    client::store_recs::build_play_next_candidates_scoped(&owned, HOME_PLAY_NEXT_LIMIT)
+}
+
+#[test]
+fn m45g_home_play_next_filters_before_limiting_and_backfills_from_current_games() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut state = client::State::default();
+    state.steam_id = 41;
+    let ineligible = (1..=8).map(|id| (id, ["tool", "application", "video", "dlc", "music"][id as usize % 5]));
+    let library = [(100, "game"), (101, "demo"), (102, ""), (103, "game"), (104, "game")];
+    state.apps = Some(ineligible.chain(library).map(|(id, kind)|
+        (id, model::OwnedApp { app_id: id, kind: kind.into(), ..Default::default() })).collect());
+    state.apps.as_mut().unwrap().insert(88, model::OwnedApp { app_id: 108, kind: "game".into(), ..Default::default() });
+    let installed = BTreeMap::from_iter((1..=8).map(|id| (id, 0)));
+    state.player_games.insert(41, Ok((1..=8).map(|id| (id, 0))
+        .chain([(100, 0), (101, 12), (102, 80), (103, 0), (104, 0)])
+        .map(|(app_id, playtime_minutes)| model::PlayerGame {
+            app_id, name: String::new(), playtime_minutes, playtime_2weeks: 0,
+            last_played: None, icon: None,
+        }).collect()));
+    state.playing = Some(103);
+    let ranked = home_play_next_candidates(&state, Some(&installed), &BTreeSet::from([104]));
+    assert_eq!(ranked.iter().map(|candidate| candidate.app_id).collect::<Vec<_>>(), [100, 101, 102]);
+    state.apps = None;
+    assert!(home_play_next_candidates(&state, None, &BTreeSet::new()).is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HomePlayNextViewer {
+    owner: model::SteamId,
+    launch_epoch: u64,
+    demo: bool,
+    signed_in: bool,
+}
+
+fn home_play_next_viewer(app: &SteamApp) -> HomePlayNextViewer {
+    HomePlayNextViewer {
+        owner: app.state.steam_id,
+        launch_epoch: app.state.launch_epoch,
+        demo: app.demo || app.state.account == "demo",
+        signed_in: app.state.phase == client::state::Phase::LoggedIn,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HomePlayNextTrace {
+    viewer: HomePlayNextViewer,
+    visit: u64,
+    in_game: bool,
+    targets: [Option<Id>; HOME_PLAY_NEXT_LIMIT],
+}
+
+fn guard_home_play_next_transition(
+    bp: &mut BigPicture, ui: &Ui, model: &super::steam_ui::home::HomeModel,
+    viewer: HomePlayNextViewer,
+) {
+    let key = Id::unique(("home-play-next-trace", ui.ctx().viewport_id()));
+    let mut targets = model.play_next_focus_ids();
+    let current = HomePlayNextTrace {
+        viewer, visit: bp.page_focus_epoch, in_game: bp.in_game(),
+        targets: std::array::from_fn(|_| targets.next()),
+    };
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<HomePlayNextTrace>(key);
+        data.insert_temp(key, current);
+        previous
+    });
+    let Some(previous) = previous else { return; };
+    let same_viewer = previous.viewer == current.viewer;
+    if same_viewer && previous.visit == current.visit && previous.in_game == current.in_game
+        && previous.targets == current.targets
+    {
+        return;
+    }
+    // Contacts are bound to what was painted, even if a newer same-ID card
+    // occupies exactly the same rectangle.
+    super::steam_ui::home::retire_play_next_contacts(ui);
+    let Some(id) = bp.focus.current else { return; };
+    let old_slot = previous.targets.iter().position(|&target| target == Some(id));
+    let survives = current.targets.contains(&Some(id));
+    if old_slot.is_none() && !survives { return; }
+    bp.focus.take_press();
+    if same_viewer && survives {
+        // Keep the exact surviving controller selection and reveal new geometry.
+        if !bp.focus.by_pointer { bp.focus.moved = true; }
+        return;
+    }
+    let fallback = if same_viewer {
+        old_slot.and_then(|slot| {
+            let count = current.targets.iter().flatten().count();
+            current.targets[slot.min(count.saturating_sub(1))]
+        })
+    } else {
+        None
+    };
+    bp.focus.redirect_direction(fallback.unwrap_or_else(|| bp.steam_home_tab.id()));
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -5715,36 +5838,7 @@ fn build_home_model(
     };
 
     // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
-    let owned_for_play_next: Vec<(AppId, Option<u32>, Option<bool>)> = f
-        .app
-        .state
-        .apps
-        .as_ref()
-        .map(|apps| {
-            let history_map: std::collections::HashMap<AppId, u32> =
-                match f.app.state.player_games.get(&f.app.state.steam_id) {
-                    Some(Ok(list)) => list
-                        .iter()
-                        .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
-                        .collect(),
-                    _ => Default::default(),
-                };
-            apps.values()
-                .filter(|a| {
-                    !a.is_dlc()
-                        && !local::is_music_kind(&a.kind)
-                        && !hidden.contains(&a.app_id)
-                        && playing != Some(a.app_id)
-                })
-                .map(|a| {
-                    let mins = history_map.get(&a.app_id).copied();
-                    let is_inst = installed.map(|rows| rows.contains_key(&a.app_id));
-                    (a.app_id, mins, is_inst)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let play_next = client::store_recs::build_play_next_candidates_scoped(&owned_for_play_next, HOME_PLAY_NEXT_LIMIT);
+    let play_next = home_play_next_candidates(&f.app.state, installed, hidden);
     let mut recommended: Vec<HomeRecommendedCard> = Vec::with_capacity(16);
     for cand in play_next {
         let aid = cand.app_id;
@@ -5851,10 +5945,28 @@ fn apply_home_action(
     f: &mut Frame,
     action: super::steam_ui::home::HomeAction,
     model: &super::steam_ui::home::HomeModel,
+    painted_play_next_viewer: HomePlayNextViewer,
 ) {
-    use super::steam_ui::home::HomeAction;
+    use super::steam_ui::home::{HomeAction, HomeTab};
     match action {
         HomeAction::OpenGame(id) => open_game(bp, f, id),
+        HomeAction::OpenPlayNext(id) => {
+            if bp.page() != Page::Tab(Tab::Home) || bp.steam_home_tab != HomeTab::Recommended
+                || f.app.exiting || !painted_play_next_viewer.signed_in || painted_play_next_viewer.owner == 0
+                || home_play_next_viewer(f.app) != painted_play_next_viewer
+                || !model.has_play_next_card(id)
+            {
+                return;
+            }
+            let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
+            if f.app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_some_and(|app| home_play_next_eligible(id, app, &hidden, f.app.state.playing))
+            {
+                // A retired Library recommendation is not permission to open
+                // the Store page with the same AppID.
+                bp.open(Page::Game(id), f.now);
+            }
+        }
         HomeAction::OpenOptions(id) => bp.open_game_gear_menu(id, f.now),
         HomeAction::OpenLibrary => bp.switch_tab(Tab::Library, f.now, true),
         HomeAction::OpenStore => bp.switch_tab(Tab::Store, f.now, true),
@@ -6264,6 +6376,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
             now_unix() / 60, &pinned, &activity, &specials, &store_recommendations);
         let key = Id::unique(("steam-home-model", bp.in_game()));
+        let play_next_viewer = home_play_next_viewer(f.app);
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
@@ -6272,6 +6385,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
             });
+        guard_home_play_next_transition(bp, ui, &model, play_next_viewer);
         if let Some(previous) = previous {
             if !std::sync::Arc::ptr_eq(&previous.model, &model)
                 && (previous.model.store_scope != model.store_scope
@@ -6322,7 +6436,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let current_scope = home_news_source_scope(bp, f.app, updates_only);
         finish_home_news_source(ui.ctx(), source_scope.filter(|scope| Some(scope) == current_scope.as_ref()), &news);
         if let Some(act) = action {
-            apply_home_action(bp, ui, f, act, model.as_ref());
+            apply_home_action(bp, ui, f, act, model.as_ref(), play_next_viewer);
         }
         return height;
     }

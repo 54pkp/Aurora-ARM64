@@ -1264,7 +1264,8 @@ impl HomeRailInput {
         sc.clamp(content_w, row.width());
         let scroll = sc.pos;
         let moving = sc.pos != sc.target;
-        let pointer_ok = !manual && !moving && ui.is_enabled() && ui.is_visible();
+        let contacts_retired = key == HOME_PLAY_NEXT_RAIL && play_next_contacts_retired(ui);
+        let pointer_ok = !contacts_retired && !manual && !moving && ui.is_enabled() && ui.is_visible();
         let (down, released, pressed) = ui.input(|i| {
             let pressed = i.raw.events.iter().rev().find_map(|event| match event {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
@@ -2493,6 +2494,22 @@ const NEWS_UPDATES: &str = "home-news-updates";
 const NEWS_POPULAR: &str = "home-news-popular";
 const NEWS_SPECIALS: &str = "home-news-specials";
 
+pub(crate) fn retire_play_next_contacts(ui: &Ui) {
+    let pointer = HomeRailInput::pointer_id(ui, HOME_PLAY_NEXT_RAIL);
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|data| {
+        data.remove::<(Id, u64)>(pointer);
+        data.remove::<NewsGesture>(Id::unique(("bp-home-news-gesture", HOME_PLAY_NEXT_RAIL)));
+        data.insert_temp(pointer.with("retired"), frame);
+    });
+}
+
+fn play_next_contacts_retired(ui: &Ui) -> bool {
+    let pointer = HomeRailInput::pointer_id(ui, HOME_PLAY_NEXT_RAIL);
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data(|data| data.get_temp::<u64>(pointer.with("retired")) == Some(frame))
+}
+
 pub(crate) fn retire_store_recommendation_contacts(ui: &Ui) {
     for key in [HOME_STORE_RECS_RAIL, NEWS_POPULAR] {
         let id = HomeRailInput::pointer_id(ui, key);
@@ -2501,6 +2518,19 @@ pub(crate) fn retire_store_recommendation_contacts(ui: &Ui) {
 }
 
 impl HomeModel {
+    fn play_next_cards(&self) -> impl Iterator<Item = &HomeRecommendedCard> {
+        self.recommended.iter()
+            .filter(|card| self.active_tab == HomeTab::Recommended && card.owned_play_next)
+    }
+
+    pub(crate) fn play_next_focus_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.play_next_cards().map(|card| home_recommendation_id(card.app_id, true))
+    }
+
+    pub(crate) fn has_play_next_card(&self, id: AppId) -> bool {
+        self.play_next_cards().any(|card| card.app_id == id)
+    }
+
     fn store_cards(&self) -> impl Iterator<Item = &HomeRecommendedCard> {
         let (cards, store_only) = match self.active_tab {
             HomeTab::WhatsNew => (self.popular.as_slice(), false),
@@ -2608,6 +2638,7 @@ impl HomeNavigation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HomeAction {
     OpenGame(AppId),
+    OpenPlayNext(AppId),
     OpenOptions(AppId),
     OpenLibrary,
     OpenStore,
@@ -7593,7 +7624,7 @@ impl HomeRecommendationRail {
     }
 
     fn action(self, id: AppId) -> HomeAction {
-        match self { Self::PlayNext => HomeAction::OpenGame(id), Self::Store => HomeAction::OpenStoreRecommendation(id, false) }
+        match self { Self::PlayNext => HomeAction::OpenPlayNext(id), Self::Store => HomeAction::OpenStoreRecommendation(id, false) }
     }
 }
 
@@ -14674,7 +14705,7 @@ mod tests {
                 model.recommended = [card(30, false), card(20, true), card(29, true), card(31, false)]
                     .into_iter().filter(|card| if card.owned_play_next { owned } else { stores }).collect();
                 let first = if owned { play } else { store };
-                let expected_first = if owned { HomeAction::OpenGame(20) } else { HomeAction::OpenStoreRecommendation(30, false) };
+                let expected_first = if owned { HomeAction::OpenPlayNext(20) } else { HomeAction::OpenStoreRecommendation(30, false) };
                 let frames = [
                     (None, false, first, None),
                     (None, true, first, Some(expected_first)),
@@ -14707,6 +14738,47 @@ mod tests {
                 assert_eq!(bp.scroller(HOME_STORE_RECS_RAIL).pos, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn m45g_play_next_contact_retirement_requires_fresh_tap_on_same_app() {
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 860.0));
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::Recommended);
+        let app = 45_701;
+        model.recommended = vec![HomeRecommendedCard {
+            app_id: app, title: "Synthetic game".into(), subtitle: String::new(),
+            update_size: None, owned_play_next: true,
+        }];
+        let pointer = pos2(120.0, 130.0);
+        let edge = |pressed| vec![
+            Event::PointerMoved(pointer),
+            Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        let mut render = |now, events, retire| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, false);
+                if retire { retire_play_next_contacts(ui); }
+                action = draw_recommended_panel(&mut bp, ui, 28.0, 49.0, 485.0,
+                    screen, &model, true, true, 1.0).1;
+                bp.focus.end(&[], HomeTab::Recommended.id());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            action
+        };
+        assert_eq!(render(1.0, vec![Event::PointerMoved(pointer)], false), None);
+        assert_eq!(render(1.016, edge(true), false), None);
+        assert_eq!(render(1.032, edge(false), true), None, "retired scope, same visible AppID");
+        let quick_contact = [edge(true), edge(false)].concat();
+        assert_eq!(render(1.048, quick_contact, true), None, "same-pass old pixels cannot authorize a fresh release");
+        assert_eq!(render(1.064, edge(true), false), None);
+        assert_eq!(render(1.080, edge(false), false), Some(HomeAction::OpenPlayNext(app)));
     }
 
     #[test]
@@ -14898,7 +14970,7 @@ mod tests {
                 assert_eq!(render(&mut bp, 5.3, vec![], false, Some(0), Some(2)).0, None);
                 assert_eq!(render(&mut bp, 5.4, touch(pointer[0], false), false, None, None).0, None);
                 assert_eq!(render(&mut bp, 5.6, touch(pointer[0], true), false, None, None).0, None);
-                let open = if owned { HomeAction::OpenGame(apps[0]) }
+                let open = if owned { HomeAction::OpenPlayNext(apps[0]) }
                     else { HomeAction::OpenStoreRecommendation(apps[0], false) };
                 assert_eq!(render(&mut bp, 5.7, touch(pointer[0], false), false, Some(0), Some(2)).0,
                     Some(open), "a fresh tap still routes to A's exact AppID");
@@ -15976,7 +16048,7 @@ mod tests {
                     }
                     HomeTab::Recommended => {
                         let r = &model.recommended[0];
-                        (Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)), HomeAction::OpenGame(r.app_id))
+                        (Id::unique(("bp-steam-home-rec", r.app_id, r.owned_play_next)), HomeAction::OpenPlayNext(r.app_id))
                     }
                 };
                 let mut bp = BigPicture::default();
@@ -16703,7 +16775,7 @@ mod tests {
                     let game = &model.recommended[0];
                     (
                         Id::unique(("bp-steam-home-rec", game.app_id, game.owned_play_next)),
-                        HomeAction::OpenGame(game.app_id),
+                        HomeAction::OpenPlayNext(game.app_id),
                     )
                 }
             };
