@@ -108,10 +108,14 @@ fn movie_focus_rows(rows: &[Row]) -> Vec<MovieFocusRow> {
         let item: u64 = movie.parse().ok()?;
         if item == 0 || item.to_string() != movie { return None; }
         let cache = matches!(verb, "cache-download" | "cache-cancel" | "cache-retry");
-        if !cache && verb != "select" { return None; }
-        let selection = format!("startup-movie-{stamp}-select-{movie}");
+        if !cache && !matches!(verb, "select" | "preview") { return None; }
         let id = |key: &str| egui::Id::unique(("bp-set-row", host::APPEARANCE, key));
-        Some(MovieFocusRow { id: id(key), selection: id(&selection), cache })
+        let row = id(key);
+        // Preview is its own text-only focus identity, never part of the
+        // Select/cache artwork family (even if the two stamps compare equal).
+        let selection = if cache { id(&format!("startup-movie-{stamp}-select-{movie}")) }
+            else { row };
+        Some(MovieFocusRow { id: row, selection, cache })
     }).collect()
 }
 
@@ -146,6 +150,21 @@ fn movie_cache_target(old: &MovieFocusVisit, scope: Option<StartupMovieVisit>,
         return Some(None);
     }
     Some(Some(next.unwrap_or(witness.selection)))
+}
+
+/// Keep a surviving Select/Preview in place. If its exact focus owner
+/// disappears, stop at the rail rather than letting the generic old row index
+/// land on a replacement movie. Cache CTA and cover return have their own rules.
+fn retired_movie_card_target(old: &MovieFocusVisit, scope: Option<StartupMovieVisit>,
+    frame: u64, rows: &[MovieFocusRow], source: Option<egui::Id>,
+) -> Option<Option<egui::Id>> {
+    let source = source?;
+    let count = |rows: &[MovieFocusRow]| rows.iter().filter(|row| !row.cache && row.id == source).count();
+    let seen = count(&old.rows);
+    if seen == 0 { return None; }
+    let current = seen == 1 && scope.is_some() && scope == old.scope
+        && (old.frame..=old.frame.saturating_add(1)).contains(&frame) && count(rows) == 1;
+    (!current).then_some(None)
 }
 
 fn movie_focus_visit(previous: Option<&MovieFocusVisit>, scope: Option<StartupMovieVisit>,
@@ -2054,6 +2073,56 @@ mod tests {
         let (release, blocked, _) = movie_focus_visit(Some(&repeat), scope, 9, next.clone(), false, true);
         assert!(blocked);
         let (_, blocked, _) = movie_focus_visit(Some(&release), scope, 10, next, false, false);
+        assert!(!blocked);
+    }
+
+    #[test]
+    fn m42d_movie_grid_does_not_rebind_retired_select_or_preview() {
+        let key = |stamp: &str, verb: &str, item: u64| format!("startup-movie-{stamp}-{verb}-{item}");
+        let a = "0123456789abcdef";
+        let b = "1234567890abcdef";
+        let replacement = "234567890abcdef1";
+        let id = |stamp, verb, item| egui::Id::unique(("bp-set-row", host::APPEARANCE,
+            key(stamp, verb, item).as_str()));
+        let projected = |entries: &[(&str, &str, u64)]| movie_focus_rows(&entries.iter()
+            .map(|(stamp, verb, item)| button(&key(stamp, verb, *item))).collect::<Vec<_>>());
+        let scope = Some((11, 2, 8, 13));
+        let next_scope = Some((11, 2, 9, 14));
+        let rows = [(a,"select",1),(a,"preview",1),(b,"select",2),(b,"preview",2)];
+        let (old, _, _) = movie_focus_visit(None, scope, 7, projected(&rows), false, false);
+        let reordered = projected(&[(b,"select",2),(b,"preview",2),(a,"select",1),
+            (a,"preview",1),(a,"cache-cancel",1)]);
+        let art_changed = projected(&[(replacement,"select",1),(a,"preview",1)]);
+        let removed = projected(&[(b,"select",2),(b,"preview",2)]);
+        let replaced = projected(&[(replacement,"select",1),(replacement,"preview",1)]);
+        let duplicate = projected(&[(a,"select",1),(a,"preview",1),(a,"preview",1)]);
+        let target = |scope, frame, rows: &[MovieFocusRow], source| retired_movie_card_target(
+            &old, scope, frame, rows, Some(source));
+        let preview = id(a, "preview", 1);
+        let select = id(a, "select", 1);
+        for source in [select, preview] {
+            assert_eq!(target(scope, 8, &reordered, source), None, "exact row survives a partial refresh");
+            assert_eq!(target(scope, 8, &removed, source), Some(None), "other movie cannot own the row");
+            assert_eq!(target(scope, 8, &replaced, source), Some(None), "re-used item id is not the old source");
+            assert_eq!(target(next_scope, 8, &reordered, source), Some(None), "no return across visits");
+            assert_eq!(target(scope, 9, &reordered, source), Some(None), "no return across frame gaps");
+        }
+        assert_eq!(target(scope, 8, &art_changed, preview), None, "preview does not use artwork");
+        assert_eq!(target(scope, 8, &art_changed, select), Some(None));
+        assert_eq!(target(scope, 8, &duplicate, preview), Some(None), "ambiguous opener cannot restore");
+        assert_eq!(target(scope, 8, &removed, id(b, "preview", 2)), None);
+        // The first visible frame after the cover records the returned roster;
+        // the following ordinary frame must not see a pre-cover gap.
+        let (returned, _, _) = movie_focus_visit(Some(&old), scope, 29, reordered.clone(), false, false);
+        let (_, _, changed_after_return) = movie_focus_visit(Some(&returned), scope, 30, reordered, false, false);
+        assert!(!changed_after_return);
+        // A changed roster retires the held gesture through release, then
+        // permits a fresh edge on whatever is focused in the new roster.
+        let (changed, blocked, did_change) = movie_focus_visit(Some(&old), scope, 8, removed.clone(), true, false);
+        assert!(blocked && did_change);
+        let (released, blocked, _) = movie_focus_visit(Some(&changed), scope, 9, removed.clone(), false, true);
+        assert!(blocked);
+        let (_, blocked, _) = movie_focus_visit(Some(&released), scope, 10, removed, false, false);
         assert!(!blocked);
     }
 
@@ -12624,6 +12693,8 @@ mod columns {
                         bp.focus.end(&[nav_id(APPEARANCE)],nav_id(APPEARANCE));
                     });
                     textures.finish(&mut out);
+                    assert!(next.rows.iter().any(|row| row.id == id(a,"preview",1)),
+                        "the painted Preview sub-button must participate in the same roster");
                     let (reveal,current,picked)=outcome.expect("rendered actual cache row");
                     assert!(!picked);
                     assert_eq!(current,Some(expected));
@@ -14491,7 +14562,6 @@ mod columns {
                 && root_owns_input && !mixed_section && !skin_overlay
                 && !bp.settings.steam_theme_nav.is_open() && matches!(bp.page(), Page::Settings)
                 && ui.is_enabled() && crate::bigpicture::handoff::focused(ctx)
-                && !movie_return_block
             {
                 let state = &f.app.state;
                 let scope = (!f.app.demo && !f.app.exiting && !bp.in_game()
@@ -14503,10 +14573,15 @@ mod columns {
                 let rows = super::movie_focus_rows(&list_rows);
                 let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
                 let (next, blocked, changed) = super::movie_focus_visit(previous.as_ref(), scope, frame, rows, down, released);
-                movie_cache_block = blocked;
-                if changed && column_move == SettingsColumnMove::Stay {
+                // Record the returned roster even if the cover owns this
+                // frame's focus correction. Otherwise the next frame sees the
+                // pre-cover roster as stale and can undo the legitimate return.
+                movie_cache_block = blocked && !movie_return_block;
+                if changed && !movie_return_block && column_move == SettingsColumnMove::Stay {
+                    let source = was.or(bp.focus.current);
                     movie_cache_target = previous.as_ref().and_then(|old|
-                        super::movie_cache_target(old, scope, frame, &next.rows, was.or(bp.focus.current)));
+                        super::movie_cache_target(old, scope, frame, &next.rows, source)
+                            .or_else(|| super::retired_movie_card_target(old, scope, frame, &next.rows, source)));
                 }
                 if movie_cache_block {
                     bp.focus.take_press();
