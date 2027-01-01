@@ -365,6 +365,30 @@ impl InstallTargetRow {
         self.key == other.key && self.rect == other.rect && self.clip == other.clip
             && self.usable == other.usable
     }
+
+    // Called immediately before the real row is registered. Waiting until
+    // after its painter returns is too late to reject Focus's click/sound.
+    fn begin_contact(&mut self, ui: &Ui, focus: &mut Focus, prior: &[Self], eligible: bool) -> (bool, bool) {
+        let previous = prior.iter().find(|old| self.same_presentation(**old));
+        let continuous = eligible && previous.is_some() && install_row_fully_visible(self.rect, self.clip);
+        let (down, released) = if continuous {
+            ui.input(|i| super::super::recording_contact_edges(
+                &i.events, self.rect, previous.and_then(|old| old.contact), true,
+            ))
+        } else { (None, false) };
+        self.contact = down;
+        focus.witness_next_pointer_click(self.key, released.then_some(self.rect));
+        (continuous, released)
+    }
+
+    fn fully_revealed(self, hit: &super::super::focus::Hit) -> bool {
+        install_row_fully_visible(self.rect, self.clip) && hit.response.as_ref().is_some_and(|r|
+            r.enabled() && r.rect == self.rect && r.interact_rect == self.rect)
+    }
+
+    fn accepts(hit: &super::super::focus::Hit, can_select: bool, released: bool) -> bool {
+        can_select && hit.activated && (!hit.response.as_ref().is_some_and(|r| r.clicked()) || released)
+    }
 }
 
 fn install_input_allowed(active: bool, pass: usize, discarding: bool) -> bool {
@@ -1746,6 +1770,10 @@ pub(crate) fn locations(
                 let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
                 let row_rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, row_h));
                 let visible = !steam_skin || install_row_fully_visible(row_rect, clip);
+                let mut target = InstallTargetRow { key, rect: row_rect, clip, usable, contact: None };
+                let row_nav_active = !missing && input_active && !ui.ctx().will_discard() && ui.is_visible();
+                let eligible = row_nav_active && shown && !changed && !bp.focus.moved;
+                let (continuous, released) = target.begin_contact(ui, &mut bp.focus, &previously_revealed, eligible);
                 let hit = if steam_skin && !row_rect.intersect(clip).is_positive() {
                     // Keep controller navigation through offscreen rows without
                     // shaping long labels until those rows actually scroll in.
@@ -1789,12 +1817,8 @@ pub(crate) fn locations(
                 // retained, fully drawn target can receive a new selection. An
                 // ID is deliberately stable within a probe batch, so require
                 // the actual preceding geometry and the original pointer down.
-                let mut target = InstallTargetRow { key, rect: row_rect, clip, usable, contact: None };
-                let fully_revealed = install_row_fully_visible(row_rect, clip)
-                    && hit.response.as_ref().is_some_and(|r|
-                        r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
-                let row_nav_active = !missing && input_active && !ui.ctx().will_discard()
-                    && ui.is_visible();
+                let fully_revealed = target.fully_revealed(&hit);
+                let row_nav_active = row_nav_active && !ui.ctx().will_discard() && ui.is_visible();
                 let target_active = row_nav_active && fully_revealed;
                 // Capture the real controller-focused row (including a partially
                 // clipped row still scrolling in) for navigation recovery only.
@@ -1808,21 +1832,11 @@ pub(crate) fn locations(
                         root:path.to_owned(),volume:volume.clone(),read_line:None,waiting:false,
                     });
                 }
-                let previous = previously_revealed.iter().copied().find(|old| old.same_presentation(target));
-                let can_select = target_active && shown && !changed && !bp.focus.moved && previous.is_some();
-                let (down, released) = if can_select {
-                    ui.input(|input| super::super::recording_contact_edges(
-                        &input.events, row_rect, previous.and_then(|old| old.contact), true,
-                    ))
-                } else {
-                    (None, false)
-                };
-                target.contact = down;
+                let can_select = target_active && continuous && !bp.focus.moved;
                 if target_active && !changed {
                     revealed_now.push(target);
                 }
-                let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
-                if can_select && hit.activated && (!clicked || released)
+                if InstallTargetRow::accepts(&hit, can_select, released)
                     && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
                 {
                     // Retain the user's destination even on a refused pick, but
@@ -3889,6 +3903,124 @@ mod tests {
         assert!(!off.is_empty());
         assert_eq!(off, on, "QA export cannot alter visible render output");
         assert_eq!(chosen, internal, "QA export must not select a different library");
+    }
+
+    #[test]
+    fn m41v_install_reflow_rejects_focus_claim_and_keeps_next_down_live() {
+        use egui::{Event, Modifiers, PointerButton};
+        use crate::bigpicture::focus::Dir;
+        let ids = [0, 1, 2].map(|i| Id::unique(("m41v target", i)));
+        let pointer = pos2(120., 110.); // stationary inside the complete R1 in both layouts
+        let button = |pressed| Event::PointerButton {
+            pos: pointer, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let roots = ["/__m41v__/R0", "/__m41v__/R1", "/__m41v__/R2"];
+        let probes: [Probe; 3] = std::array::from_fn(|i| Ok((
+            install_media_fixture(roots[i], roots[i], (31 + i) as u64),
+            Space { available: 1 << 30, allocation_unit: 4096 },
+        )));
+        for dpr in [1.0, 1.5] {
+            // Stable release / resized + immediately fresh tap / resized + independent D-pad.
+            for (case, touch) in (0..3).flat_map(|case| [false, true].map(|touch| (case, touch))) {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                focus.current = Some(ids[0]);
+                let mut prior = Vec::new();
+                let mut picked = Vec::new();
+                let mut picker = Picker::default();
+                let mut chosen = PathBuf::new();
+                picker.select(&mut chosen, Path::new(roots[0]), &probes[0]);
+                let mut before = None;
+                for n in 0..10 {
+                    let contact = |pressed| {
+                        let mut events = Vec::new();
+                        if touch {
+                            events.push(Event::Touch {
+                                device_id: egui::TouchDeviceId(1), id: egui::TouchId(5),
+                                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                pos: pointer, force: None,
+                            });
+                        }
+                        events.push(button(pressed));
+                        events
+                    };
+                    let events = match (n, case) {
+                        (1, _) => vec![Event::PointerMoved(pointer)],
+                        (3, _) | (7, 1) => contact(true),
+                        (6, _) | (8, 1) => contact(false),
+                        _ => vec![],
+                    };
+                    let mut raw = egui::RawInput {
+                        events, focused: true, time: Some(1.0 + n as f64 / 60.0),
+                        screen_rect: Some(Rect::from_min_size(pos2(0.,0.), vec2(640.,480.))),
+                        ..Default::default()
+                    };
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let height = if case != 0 && n >= 4 { 162. } else { 288. };
+                    let list = Rect::from_min_size(pos2(28., 24.), vec2(390., height));
+                    let mut observed = None;
+                    let mut retained = Vec::new();
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        focus.begin(ui, (case == 2 && n == 7).then_some(Dir::Down), case == 2 && n == 9);
+                        install_location_list(ui, list, "m41v-location", |ui,y,width| {
+                            let clip = ui.clip_rect().intersect(list);
+                            for (index, key) in ids.into_iter().enumerate() {
+                                let rect = Rect::from_min_size(pos2(list.left(), *y), vec2(width, 50.));
+                                let mut row = InstallTargetRow { key, rect, clip, usable: true, contact: None };
+                                let live = !focus.moved && !ui.ctx().will_discard();
+                                let (same, released) = row.begin_contact(ui, &mut focus, &prior, live);
+                                let hit = focus.item(ui,key,rect,clip,Place::Page);
+                                let response = hit.response.as_ref();
+                                let full = row.fully_revealed(&hit);
+                                let clicked = response.is_some_and(|r| r.clicked());
+                                if InstallTargetRow::accepts(&hit, full && same, released) {
+                                    picker.select(&mut chosen, Path::new(roots[index]), &probes[index]);
+                                    picked.push(key);
+                                }
+                                if key == ids[1] {
+                                    observed = Some((row,full,clicked,hit.activated,
+                                        response.is_some_and(|r| r.is_pointer_button_down_on())));
+                                }
+                                if full { retained.push(row); }
+                                *y += 58.;
+                            }
+                            *y += 48.; // fits at 288pt, overflows the real inner scroll budget at 162pt
+                        });
+                    });
+                    textures.finish(&mut out);
+                    prior = retained;
+                    let (row, full, clicked, activated, on_down) = observed.expect("actual R1 registration");
+                    assert!(full && row.rect.contains(pointer), "R1 must remain a complete hit; DPR={dpr} step={n}");
+                    if n == 3 {
+                        assert!(on_down && row.contact.is_some());
+                        assert_eq!(focus.current, Some(ids[0]));
+                        before = Some(row);
+                    }
+                    if n == 6 {
+                        assert!(clicked, "the real egui release reached the old id; otherwise this isn't the regression");
+                        assert_eq!(row.same_presentation(before.unwrap()), case == 0);
+                        assert_eq!(activated, case == 0, "stale pointer cannot claim Focus before selection");
+                        assert_eq!(focus.current, Some(ids[if case == 0 { 1 } else { 0 }]));
+                        let chosen_index = usize::from(case == 0);
+                        assert_eq!(picked.len(), chosen_index);
+                        assert!(picker.marks_selected(&chosen, Path::new(roots[chosen_index]), &probes[chosen_index]));
+                    }
+                    if case == 1 && n == 7 { assert!(on_down && row.contact.is_some(), "first fresh down is live"); }
+                    if case == 1 && n == 8 {
+                        assert!(clicked && activated);
+                        assert_eq!(focus.current, Some(ids[1]));
+                    }
+                    if case == 2 && n == 7 {
+                        assert_eq!(focus.current, Some(ids[1]), "Down steps from R0, not R1");
+                        assert!(picked.is_empty() && picker.marks_selected(&chosen, Path::new(roots[0]), &probes[0]));
+                    }
+                }
+                assert_eq!(picked, vec![ids[1]], "one fresh pointer or controller selection");
+                assert!(picker.marks_selected(&chosen, Path::new(roots[1]), &probes[1]));
+            }
+        }
     }
 
     #[test]

@@ -91,6 +91,9 @@ pub struct Focus {
     lens_controller_frame: Option<(u64, egui::ViewportId, u64)>,
     registration_pass: Option<(u64, egui::ViewportId, u64)>,
     activation_claimed: bool,
+    // One registration only. An opt-in row supplies the full response rectangle
+    // of its admitted release, or None to retain geometry without claiming a click.
+    next_click_witness: Option<(Id, Option<Rect>)>,
     pointer_return_fence: bool,
     pointer_moved: bool,
     drawer_pointer_blocked: bool,
@@ -168,6 +171,7 @@ impl Default for Focus {
             lens_controller_frame: None,
             registration_pass: None,
             activation_claimed: false,
+            next_click_witness: None,
             pointer_return_fence: false,
             pointer_moved: false,
             drawer_pointer_blocked: false,
@@ -263,6 +267,7 @@ impl Focus {
     }
 
     fn begin_frame(&mut self, ui: &Ui, dir: Option<Dir>, press: bool, step: impl FnOnce(&mut Self, Dir, f64)) {
+        self.next_click_witness = None;
         self.drawer_press = None;
         self.drawer_owner_retired = false;
         if self.opened == 0.0 {
@@ -662,6 +667,12 @@ impl Focus {
         }
     }
 
+    /// Limit only the next matching row painter's *pointer click*, not its
+    /// registration, fresh hover, or physical controller arbitration.
+    pub(super) fn witness_next_pointer_click(&mut self, id: Id, released_rect: Option<Rect>) {
+        self.next_click_witness = Some((id, released_rect));
+    }
+
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {
@@ -699,6 +710,7 @@ impl Focus {
     }
 
     fn item_impl(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place, require_terminal_up: bool) -> Hit {
+        let click_witness = self.next_click_witness.take().filter(|(key, _)| *key == id);
         let valid = rect.is_positive() && rect_is_finite(rect);
         if !self.paused && place == Place::Page && self.enter_first_page_row && valid {
             self.enter_first_page_row = false;
@@ -735,11 +747,15 @@ impl Focus {
             .filter(|r| !self.activation_claimed
                 || !(r.clicked() || r.is_pointer_button_down_on() || r.dragged()));
         if let Some(r) = &response {
-            if !self.activation_claimed && r.hovered() && self.pointer_moved && self.current != Some(id) {
+            // Keep the actual Response even on a rejected up: it still proves
+            // this pass's new geometry for an independent down next frame.
+            let stale_click = r.clicked() && click_witness.is_some_and(|(_, allowed)|
+                allowed != Some(r.rect) || r.interact_rect != r.rect || !r.enabled());
+            if !stale_click && !self.activation_claimed && r.hovered() && self.pointer_moved && self.current != Some(id) {
                 self.current = Some(id);
                 self.by_pointer = true;
             }
-            if !self.activation_claimed && r.clicked() {
+            if !stale_click && !self.activation_claimed && r.clicked() {
                 self.current = Some(id);
                 self.by_pointer = false;
                 self.press = false;
