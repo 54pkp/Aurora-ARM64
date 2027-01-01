@@ -245,15 +245,62 @@ async fn inspect_with_geometry(key: Key, peer: &ManagedPeer, capture:bool) -> Op
     }).await.ok().flatten()
 }
 
+/// The UI launch revision is not a native process incarnation: a title may
+/// restart or replace its foreground client before a lifecycle event arrives.
+/// Keep metadata across ordinary cover, but never let an old consent follow
+/// another process with the same public recording scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeOwner { pub(super) pid: u32, pub(super) born: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnerWitness { key: Key, scope: RecordingScope, owner: NativeOwner }
+
+#[derive(Default)]
+struct OwnerContinuity {
+    current: Option<OwnerWitness>,
+    boundary_pending: bool,
+}
+
+impl OwnerContinuity {
+    fn observe(&mut self, witness: OwnerWitness) -> bool {
+        if self.current.as_ref().is_some_and(|old|
+            old.key == witness.key && old.owner != witness.owner)
+        {
+            self.boundary_pending = true;
+        }
+        self.current = Some(witness);
+        !self.boundary_pending
+    }
+
+    fn allows(&self, scope: &RecordingScope) -> bool {
+        !self.boundary_pending && self.current.as_ref().is_some_and(|w| &w.scope == scope)
+    }
+
+    // Do not apply a late process observation to a new witness.
+    fn validate_snapshot(&mut self, witness: &OwnerWitness, stamp: Option<ProcessStamp>) -> bool {
+        if self.current.as_ref() != Some(witness) || !self.allows(&witness.scope) {
+            return false;
+        }
+        let alive = stamp.is_some_and(|s| s.pid == witness.owner.pid && s.born == witness.owner.born);
+        if !alive { self.boundary_pending = true; }
+        alive
+    }
+
+    fn acknowledge(&mut self) -> bool {
+        std::mem::take(&mut self.boundary_pending)
+    }
+}
+
 struct Observer {
     key: Option<Key>,
     worker: Option<game_capture::Worker>,
     next: Instant,
     status: Availability,
+    owners: OwnerContinuity,
 }
 impl Observer {
     fn new() -> Self {
-        Self { key: None, worker: None, next: Instant::now(), status: Availability::NoOwnedSession }
+        Self { key: None, worker: None, next: Instant::now(), status: Availability::NoOwnedSession, owners: OwnerContinuity::default() }
     }
     fn revoke(&mut self) {
         // Drop immediately cancels the worker's shared one-way lease, including
@@ -293,9 +340,15 @@ pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
             return None;
         }
         worker.touch();
-        let observed = worker.scope();
-        state.status = if observed.is_some() { Availability::Eligible } else { Availability::Checking };
-        return observed;
+        let observed = worker.scope_and_owner();
+        if let Some((scope, owner)) = observed {
+            if state.owners.observe(OwnerWitness { key, scope: scope.clone(), owner }) {
+                state.status = Availability::Eligible;
+                return Some(scope);
+            }
+        }
+        state.status = Availability::Checking;
+        return None;
     }
     if Instant::now() >= state.next {
         state.next = Instant::now() + Duration::from_millis(SAMPLE_MS);
@@ -305,6 +358,35 @@ pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
         }
     }
     None
+}
+
+/// A cover may retain a sealed tail only while its original PID and birth
+/// are still alive. Copy the witness before /proc I/O, then validate it again
+/// under the observer lock. Missing proof never becomes capture authority.
+pub(crate) fn native_owner_current(scope: &RecordingScope) -> bool {
+    let witness = {
+        let Ok(state) = observer().lock() else { return false; };
+        if !state.owners.allows(scope) { return false; }
+        state.owners.current.clone()
+    };
+    let Some(witness) = witness else { return false; };
+    let stamp = process_stamp(witness.owner.pid);
+    let Ok(mut state) = observer().lock() else { return false; };
+    let valid = state.owners.validate_snapshot(&witness, stamp);
+    if !valid && state.owners.boundary_pending {
+        state.revoke();
+    }
+    valid
+}
+
+/// Only ROOT may clear this fence, after revoking the old UI and ring grants.
+/// The observer itself cannot authorize a new recording.
+pub(crate) fn native_owner_boundary_pending() -> bool {
+    observer().lock().map_or(true, |state| state.owners.boundary_pending)
+}
+
+pub(crate) fn acknowledge_native_owner_boundary() {
+    if let Ok(mut state) = observer().lock() { state.owners.acknowledge(); }
 }
 
 // A real managed resolution configure may change the private source dimensions
@@ -322,6 +404,7 @@ pub(super) fn fence_resolution_change(key:Key,pid:u32,birth:u64) {
 
 pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrames> {
     let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
+    if !state.owners.allows(scope) { return Err(io::Error::other("recording owner changed")); }
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?.open(scope)
 }
 
@@ -329,6 +412,7 @@ pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrame
 /// The caller still needs a separately confirmed, revocable screenshot grant.
 pub(super) fn open_snapshot(scope: &RecordingScope) -> io::Result<game_capture::GameSnapshot> {
     let state = observer().lock().map_err(|_| io::Error::other("game screenshot unavailable"))?;
+    if !state.owners.allows(scope) { return Err(io::Error::other("game screenshot owner changed")); }
     state.worker.as_ref().ok_or_else(|| io::Error::other("game screenshot unavailable"))?.open_snapshot(scope)
 }
 
@@ -345,6 +429,7 @@ pub(crate) fn begin_game_audio_intent(
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "game audio requires current confirmation"));
     }
     let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
+    if !state.owners.allows(scope) { return Err(io::Error::other("recording owner changed")); }
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?
         .begin_audio_intent_with_fence(scope,still_allowed,Some(manual_pcm))
 }
@@ -555,6 +640,60 @@ mod tests {
         assert!(parse_process_stamp(21, &raw("S", 55)).is_none());
         for state in ["Z", "X", "x"] {
             assert!(parse_process_stamp(20, &raw(state, 55)).is_none());
+        }
+    }
+
+    #[test]
+    fn m43j_same_app_replacement_fences_native_recording_owner_until_root_revokes() {
+        let key = Key { owner: 17, app: 7, launch: 9 };
+        let scope = RecordingScope { account: 17, app_id: 7, session: 9, output: "DSI-1".into() };
+        let witness = |key, pid, born| OwnerWitness {
+            key, scope: scope.clone(), owner: NativeOwner { pid, born },
+        };
+        for (pid, born) in [(21, 56), (20, 56), (21, 55)] {
+            let mut continuity = OwnerContinuity::default();
+            assert!(continuity.observe(witness(key, 20, 55)));
+            // Normal short cover does not acquire authority or change process.
+            assert!(continuity.allows(&scope));
+            assert!(continuity.observe(witness(key, 20, 55)));
+            // Same app, launch revision, output; only native process changes.
+            assert!(!continuity.observe(witness(key, pid, born)));
+            assert!(!continuity.allows(&scope));
+            assert!(!continuity.observe(witness(key, pid, born)));
+            assert!(continuity.acknowledge()); // old ROOT grant retired
+            assert!(!continuity.acknowledge());
+            assert!(continuity.observe(witness(key, pid, born)));
+        }
+        let mut continuity = OwnerContinuity::default();
+        assert!(continuity.observe(witness(key, 20, 55)));
+        let changed = Key { launch: 10, ..key };
+        let next_scope = RecordingScope { session: 10, ..scope.clone() };
+        assert!(continuity.observe(OwnerWitness {
+            key: changed, scope: next_scope.clone(), owner: NativeOwner { pid: 20, born: 56 },
+        }));
+        assert!(!continuity.allows(&scope));
+        assert!(continuity.allows(&next_scope));
+    }
+
+    #[test]
+    fn m43j_cover_close_and_late_owner_observation_never_reauthorize_another_process() {
+        let key = Key { owner: 17, app: 7, launch: 9 };
+        let scope = RecordingScope { account: 17, app_id: 7, session: 9, output: "DSI-1".into() };
+        let old = OwnerWitness { key, scope: scope.clone(), owner: NativeOwner { pid: 20, born: 55 } };
+        let replacement = OwnerWitness { owner: NativeOwner { pid: 20, born: 56 }, ..old.clone() };
+        let stamp = |pid, born| ProcessStamp { pid, parent: 10, born };
+
+        for invalid in [None, Some(stamp(20, 56)), Some(stamp(21, 55))] {
+            let mut continuity = OwnerContinuity::default();
+            assert!(continuity.observe(old.clone()));
+            assert!(continuity.validate_snapshot(&old, Some(stamp(20, 55))));
+            assert!(!continuity.validate_snapshot(&old, invalid));
+            assert!(!continuity.allows(&scope));
+            assert!(!continuity.validate_snapshot(&old, Some(stamp(20, 55)))); // late old evidence
+            assert!(!continuity.observe(replacement.clone()));
+            assert!(continuity.acknowledge());
+            assert!(!continuity.validate_snapshot(&old, Some(stamp(20, 55))));
+            assert!(continuity.validate_snapshot(&replacement, Some(stamp(20, 56))));
         }
     }
 

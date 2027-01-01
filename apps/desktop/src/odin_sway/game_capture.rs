@@ -372,13 +372,21 @@ impl Worker {
             if let Ok(mut at) = self.heartbeat.lock() { *at = lease_now(); }
         }
     }
-    pub(super) fn scope(&self) -> Option<RecordingScope> {
+    pub(super) fn scope_and_owner(&self) -> Option<(RecordingScope, recording_scope::NativeOwner)> {
         if !self.live() { return None; }
-        let scope = self.observed.lock().ok()?.as_ref()
-            .filter(|m| m.fresh_at(lease_now())).map(|m| m.scope.clone())?;
-        self.live().then_some(scope)
+        let observed = self.observed.lock().ok()?.as_ref()
+            .filter(|m| m.fresh_at(lease_now())).map(|m| {
+                (m.scope.clone(), recording_scope::NativeOwner {
+                    pid: m.candidate.scene.view.pid, born: m.candidate.scene.started,
+                })
+            })?;
+        self.live().then_some(observed)
     }
     fn cancel(&self) { retire_stream(&self.live,&self.inbox,StreamStatus::Closed); }
+    #[cfg(test)]
+    fn scope(&self) -> Option<RecordingScope> {
+        self.scope_and_owner().map(|(scope, _)| scope)
+    }
     pub(super) fn lose_source(&self) { retire_stream(&self.live,&self.inbox,StreamStatus::Lost); }
     pub(super) fn cancel_for_resolution_change(&self,pid:u32,birth:u64)->bool {
         let Ok(observed)=self.observed.lock() else { self.lose_source();return true; };

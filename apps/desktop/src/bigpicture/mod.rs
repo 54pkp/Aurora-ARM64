@@ -7576,6 +7576,11 @@ fn trigger_manual_key(app:&mut SteamApp,queued:&ReplayQueueStamp,phase:manual_cl
         // only a typed grant readback below may report retryable Busy.
         let mut manager=RecordingManager::try_global().and_then(|m|m.try_lock().ok())
             .ok_or(ManualKeyStopError::Failed("Recording state changed"))?;
+        if !crate::odin_sway::recording_scope::native_owner_current(scope) {
+            let launch = recording_identity(app);
+            retire_replaced_native_recording(app, &mut manager, launch);
+            return Err(expired);
+        }
         let (start_ready,ready_attempt,busy_attempt)=manual_key_readback(app,&manager,scope,now);
         let commit_now=Instant::now();
         if queued.target.launch_epoch==0 || replay_queue_target(app).as_ref()!=Some(&queued.target)
@@ -8082,6 +8087,31 @@ pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
     manager.clear_sealed_replay();
 }
 
+// Retire the old public-scope grant/receipt before a same-App native
+// process replacement may be published as a fresh observation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn retire_replaced_native_recording(
+    app: &mut SteamApp, manager: &mut RecordingManager, launch: Option<RecordingIdentity>,
+) -> bool {
+    use crate::odin_sway::recording_scope as native;
+    let stale = app.recording_ui.target(launch)
+        .is_some_and(|scope| !native::native_owner_current(scope));
+    if !stale && !native::native_owner_boundary_pending() { return false; }
+    publish_replay_queue_target(None);
+    app.bigpicture.save30_witness = None;
+    app.replay_exit_notice = None;
+    retire_manual_transition_toast(app);
+    retire_capture_failure_toast(app);
+    app.toasts.retain(|toast| toast.replay_source_matches(None));
+    cancel_recording_terminal_verifications();
+    clear_property_recording_review();
+    app.recording_ui.revoke();
+    manager.clear_sealed_replay();
+    manager.observe_running_scope(None);
+    native::acknowledge_native_owner_boundary();
+    true
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     client::voice::local_monitor::revoke_all();
@@ -8092,6 +8122,7 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    if retire_replaced_native_recording(app, &mut manager, launch) { return; }
     if ordinary_menu && !recording_private_cover(app, &app.bigpicture)
         && launch.is_some_and(|(owner, _, _)| app.recording_ui.matches_session(
             owner, app.state.launch_epoch, launch))
@@ -8131,6 +8162,13 @@ fn seal_recording_tail(
     let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch) else {
         return;
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !crate::odin_sway::recording_scope::native_owner_current(&scope) {
+        ui.revoke();
+        manager.clear_sealed_replay();
+        manager.observe_running_scope(None);
+        return;
+    }
     match effective_recording_mode(launch, manager.config().mode) {
         RecordingMode::Background if precover && offer && ui.target(launch) == Some(&scope)
             && !ui.has_review() && !ui.recent_busy(launch) =>
@@ -8171,6 +8209,12 @@ fn observe_recording_cover(
     if let Some(scope) = ui.sealed(launch, now).cloned().or_else(||
         ordinary_menu.then(|| covered_replay_for_launch(manager, launch).cloned()).flatten())
     {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !crate::odin_sway::recording_scope::native_owner_current(&scope) {
+            manager.clear_sealed_replay();
+            manager.observe_running_scope(None);
+            return;
+        }
         manager.observe_covered_scope(&scope);
     } else {
         manager.observe_running_scope(None);
@@ -8815,10 +8859,14 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     let instant = Instant::now();
     let (mut notices, mode, saving_before_drain, drained, recordings_dir, capture_failure_notice) = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let native_replaced = retire_replaced_native_recording(app, &mut manager, launch);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let native_replaced = false;
         let mode = effective_recording_mode(launch, manager.config().mode);
         // Leaving the ordinary menu, expiry or a mode change burns only an
         // unspent offer. Previously admitted workers keep the old drain rules.
-        let hard = boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
+        let hard = native_replaced || boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
         if hard || covered || mode!=RecordingMode::Manual {app.recording_ui.manual_key.retire();}
         if !hard && (mode != RecordingMode::Background || !covered || !ordinary_menu
             || app.recording_ui.sealed(launch, instant).is_none())
@@ -8861,6 +8909,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let observed: Option<RecordingScope> = None;
+        // Poll can see a new process before the UI launch event arrives.
+        // It returns None while the native owner fence is outstanding.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        retire_replaced_native_recording(app, &mut manager, launch);
         if let Some(scope) = observed.as_ref() {
             if app.recording_ui.sealed(launch, instant).is_some_and(|old| old != scope) {
                 app.recording_ui.clear_seal();
@@ -10396,6 +10448,10 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
     }
     let instant = std::time::Instant::now();
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if retire_replaced_native_recording(app, &mut manager, launch) {
+        return Err("Recording scope changed or expired");
+    }
     let mode = effective_recording_mode(launch, manager.config().mode);
     match action {
         RecordingUiAction::Review if manager.active_scope().is_none()
@@ -10418,6 +10474,11 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
             let (scope, expected) = app.recording_ui.sealed_manual(launch, instant)
                 .ok_or("Manual recording ticket expired or changed")?;
             let scope = scope.clone();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !crate::odin_sway::recording_scope::native_owner_current(&scope) {
+                retire_replaced_native_recording(app, &mut manager, launch);
+                return Err("Manual recording ticket expired or changed");
+            }
             if expected != ticket || manager.sealed_manual_ticket(&scope) != Some(ticket) {
                 return Err("Manual recording ticket expired or changed");
             }
@@ -10440,6 +10501,11 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
         {
             let scope = app.recording_ui.replay_scope_for_ticket(launch, ticket, instant)
                 .ok_or("Recording scope changed or expired")?.clone();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !crate::odin_sway::recording_scope::native_owner_current(&scope) {
+                retire_replaced_native_recording(app, &mut manager, launch);
+                return Err("Recording scope changed or expired");
+            }
             if manager.covered_replay_offer_ms(&scope).is_none_or(|ms| ms == 0) {
                 return Err("No authorized saved replay is available");
             }
