@@ -10409,6 +10409,58 @@ mod tests {
     }
 
     #[test]
+    fn m49r_alternating_activity_drafts_restore_exact_opener_and_one_confirm() {
+        let mut bp = BigPicture::default();
+        let a = status_fixture(Some(12));
+        let b = StatusScope { app_id: Some(13), visit: a.visit + 1, ..a };
+        let again = StatusScope { visit: a.visit + 2, ..a };
+
+        assert!(bp.open_status_draft(a));
+        let first = bp.detail_status.as_mut().unwrap();
+        first.text = "  synthetic A · 界  ".into();
+        let cursor = crate::bigpicture::osk::ActivityCursor::capture(&first.text, 5, Some(2), false);
+        first.cursor = Some(cursor);
+        assert!(first.finish_edit());
+        let stale = StatusIntent { scope: a, serial: first.serial,
+            revision: first.revision, action: StatusAction::Confirm };
+        assert!(bp.back_status_draft(Some(a), client::Link::Online));
+        assert_eq!(bp.focus.current, Some(status_editor_id(12)));
+
+        assert!(bp.open_status_draft(b));
+        assert_eq!(bp.focus.current, Some(status_editor_id(13)));
+        let other = bp.detail_status.as_mut().unwrap();
+        assert!(other.text.is_empty() && !other.can_confirm());
+        other.text = "synthetic B".into();
+        assert!(other.finish_edit());
+        let stale_b = StatusIntent { scope: b, serial: other.serial,
+            revision: other.revision, action: StatusAction::Confirm };
+        assert!(bp.back_status_draft(Some(b), client::Link::Online));
+
+        assert!(bp.open_status_draft(again));
+        assert_eq!(bp.focus.current, Some(status_editor_id(12)));
+        let current = bp.detail_status.as_mut().unwrap();
+        assert_eq!(current.text, "  synthetic A · 界  ");
+        assert_eq!(current.cursor, Some(cursor));
+        assert!(!current.can_confirm());
+        assert!(current.take_reviewed_text(stale).is_none());
+        assert!(current.take_reviewed_text(stale_b).is_none());
+        assert!(current.finish_edit());
+        let fresh = StatusIntent { scope: again, serial: current.serial,
+            revision: current.revision, action: StatusAction::Confirm };
+        // An obsolete gesture cannot consume the new review. The fresh intent
+        // yields exactly one prospective command body; no transport is invoked.
+        assert!(current.take_reviewed_text(stale).is_none());
+        assert!(current.take_reviewed_text(stale_b).is_none());
+        assert_eq!(current.take_reviewed_text(fresh).as_deref(), Some("synthetic A · 界"));
+        assert!(current.take_reviewed_text(fresh).is_none());
+        assert!(bp.back_status_draft(Some(again), client::Link::Online));
+        assert!(bp.open_status_draft(StatusScope { visit: again.visit + 1, ..b }));
+        assert_eq!(bp.focus.current, Some(status_editor_id(13)));
+        assert_eq!(bp.detail_status.as_ref().unwrap().text, "synthetic B");
+        assert!(!bp.detail_status.as_ref().unwrap().can_confirm());
+    }
+
+    #[test]
     fn w38_status_wait_abandonment_is_unknown_and_late_receipt_spares_new_text() {
         let mut bp = BigPicture::default();
         let scope = status_fixture(Some(12));

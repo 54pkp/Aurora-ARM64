@@ -2441,6 +2441,82 @@ mod m45x_vrr_osd_tests {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     #[test]
+    fn w53_qam_card_checks_a_b_a_and_reopen_before_reusing_any_readout_field() {
+        let wall = UNIX_EPOCH + Duration::from_secs(900);
+        let mono = Instant::now();
+        let ms = Duration::from_millis(1);
+        let a = (41, 7);
+        let b = (42, 7); // An AppID change alone retires the old report.
+        let a_next = (41, 8);
+        let sample = |owner: Launch, tick: u32, detail: &str| {
+            let stamp = wall + tick * ms;
+            let json = format!(r#"{{"app_id":"{}","launch_revision":{},"fg_active":true,{detail}}}"#,
+                owner.0, owner.1);
+            let report = parse_layer_report(json.as_bytes(), owner).unwrap()
+                .seal_sample(stamp, stamp, mono + tick * ms).unwrap();
+            Some((stamp, report))
+        };
+        let mut visit = (QamReportEpoch::default(), ReportLifetime::default(), QamCounterWindow::default());
+        let rows = |visit: &mut (QamReportEpoch, ReportLifetime, QamCounterWindow),
+                    launch, opened: u32, tick: u32, report, accepted: bool| {
+            let mut local = FrameGenSnapshot { launch: Some(launch), report, ..Default::default() };
+            let now = mono + tick * ms;
+            let wall_now = wall + tick * ms;
+            assert!(!visit.0.observe_clock(now, wall_now));
+            let ready = local.take_qam_readout_at(launch, wall + opened * ms, wall_now, now)
+                .filter(|&(stamp, r)| visit.0.allows(stamp, r));
+            let current = visit.1.read_qam(ready, launch, now, wall_now);
+            assert_eq!(current.is_some(), accepted, "report authorization at {tick}");
+            if !accepted { assert!(local.report.is_none(), "stale cache at {tick}"); }
+            let advancing = visit.2.observe(current.map(|(stamp, r, _)| (stamp, r)));
+            assert!(visit.0.confirm(current.map(|(stamp, _, until)| (stamp, until)), now));
+            let projected = current.map(|(_, mut r, _)| {
+                if !advancing && r.generated_count != Some(0) { r.generated_count = None; }
+                r
+            });
+            (layer_readouts(projected), projected.map(LayerReport::upscale).unwrap_or_default(),
+                observed_framegen(projected))
+        };
+        let missing = t!("Not measured");
+        let empty = || ([missing.to_owned(), missing.to_owned(), missing.to_owned()],
+            Default::default(), false);
+        let richly_measured = r#""native_fps":40,"output_fps":95,
+            "actual_gen_frames":201,"sgsr_active":true,"render_width":1280,
+            "render_height":720,"output_width":1920,"output_height":1080"#;
+        let first = rows(&mut visit, a, 0, 1, sample(a, 1, richly_measured), true);
+        assert_eq!(first.0, ["40.0", "95.0", missing]);
+        assert_eq!((first.1.active, first.1.render, first.1.output, first.2),
+            (Some(true), Some((1280, 720)), Some((1920, 1080)), false));
+        let live = rows(&mut visit, a, 0, 2,
+            sample(a, 2, &richly_measured.replace("201", "202")), true);
+        assert_eq!(live.0, ["40.0", "95.0", "202"]);
+        assert!(live.2);
+
+        visit = Default::default();
+        let late_a = sample(a, 4, richly_measured);
+        assert_eq!(rows(&mut visit, b, 3, 4, late_a, false), empty());
+        assert_eq!(rows(&mut visit, b, 3, 5, None, false), empty());
+        let b_native = rows(&mut visit, b, 3, 6, sample(b, 6, r#""native_fps":53.2"#), true);
+        assert_eq!(b_native, (["53.2".into(), missing.to_owned(), missing.to_owned()],
+            Default::default(), false));
+
+        visit = Default::default();
+        assert_eq!(rows(&mut visit, a_next, 7, 8, sample(a, 8, richly_measured), false), empty());
+        let current_a = sample(a_next, 9, richly_measured);
+        assert_eq!(rows(&mut visit, a_next, 7, 9, current_a, true).0, ["40.0", "95.0", missing]);
+        // Same game and revision, but a distinct visit. A report exactly at the
+        // new open boundary is not a fresh measurement for that visit.
+        visit = Default::default();
+        assert_eq!(rows(&mut visit, a_next, 9, 10, current_a, false), empty());
+        let sparse = sample(a_next, 11, r#""output_fps":61.9,"sgsr_active":false"#);
+        let next = rows(&mut visit, a_next, 9, 11, sparse, true);
+        assert_eq!(next.0, [missing, "61.9", missing]);
+        assert_eq!((next.1.active, next.1.render, next.1.output, next.2),
+            (Some(false), None, None, false));
+        assert_eq!(rows(&mut visit, a_next, 9, 5012, sparse, false), empty());
+    }
+
+    #[test]
     fn m47f_late_other_game_packet_and_expired_stamp_never_become_live_fg() {
         use std::time::{Duration, Instant, UNIX_EPOCH};
         let wall = UNIX_EPOCH + Duration::from_secs(1000);

@@ -832,6 +832,63 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49l_same_size_configure_drains_both_old_contacts_before_reusing_an_id() {
+        for first_release in [21, 22] {
+            let mut seat = Input::for_draft_route(true);
+            let old = pos(60.0, 70.0);
+            let new = pos(240.0, 180.0);
+            let ctx = egui::Context::default();
+            assert_eq!(m46z_frame(&ctx, seat.project_touch_down(21, old, true)), (true, false));
+            assert!(seat.touch_motion(21, new).is_some());
+            assert_eq!(m46z_frame(&ctx, seat.project_touch_down(22, new, true)), (true, false));
+            // Configure retires the projection; it must not forget which physical
+            // contacts are still held. The host separately resets its input.
+            assert!(seat.retire_configure().is_empty());
+            assert!(seat.finger.is_none());
+            assert_eq!(seat.touch_ids, [21, 22]);
+            assert!(seat.touch_motion(21, new).is_none());
+            assert!(seat.project_touch_up(first_release).is_empty());
+            assert!(seat.project_touch_down(first_release, new, true).is_empty());
+            let other = if first_release == 21 { 22 } else { 21 };
+            assert!(seat.project_touch_up(other).is_empty());
+            assert!(seat.touch_motion(first_release, new).is_none());
+            assert!(seat.project_touch_up(first_release).is_empty());
+            assert!(seat.touch_ids.is_empty());
+
+            // New consumer input state at the replacement geometry.
+            let next = egui::Context::default();
+            assert_eq!(m46z_frame(&next, seat.project_touch_down(21, new, true)), (true, false));
+            assert_eq!(m46z_frame(&next, seat.project_touch_up(21)), (false, true));
+            assert!(seat.project_touch_up(21).is_empty());
+        }
+    }
+
+    #[test]
+    fn m49l_close_drops_an_active_drag_and_only_a_new_contact_can_click() {
+        let mut seat = Input::for_draft_route(true);
+        let start = pos(60.0, 70.0);
+        let end = pos(240.0, 180.0);
+        let old = egui::Context::default();
+        assert_eq!(m46z_frame(&old, seat.project_touch_down(7, start, true)), (true, false));
+        let drag = seat.touch_motion(7, end).unwrap();
+        assert_eq!(m46z_frame(&old, vec![drag]), (true, false));
+
+        // The old surface is closed, not released onto the next page.
+        seat.release_on_close();
+        seat.release_on_close();
+        assert!(seat.finger.is_none() && seat.touch_ids.is_empty());
+        assert!(seat.touch_motion(7, end).is_none());
+        assert!(seat.project_touch_up(7).is_empty());
+        assert!(seat.touch_cancel().is_empty());
+
+        let new = egui::Context::default();
+        assert_eq!(m46z_frame(&new, seat.project_touch_down(7, end, true)), (true, false));
+        assert_eq!(m46z_frame(&new, seat.project_touch_up(7)), (false, true));
+        assert!(seat.project_touch_up(7).is_empty());
+    }
+
     #[test]
     fn w52_seat_touch_owner_mouse_first_drains_other_contacts() {
         let mut input = Input::default();

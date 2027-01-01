@@ -1926,6 +1926,112 @@
         }
     }
 
+    #[cfg(test)]
+    fn m49r_beta_preference_cancel_and_withdrawal_require_a_fresh_review() {
+        let app = 701;
+        let snapshot = model::OwnedApp {
+            app_id: app,
+            branches: vec![model::Branch {
+                name: "fixture-preview".into(), build_id: 23, updated: 101,
+                ..Default::default()
+            }],
+            depots: vec![model::DepotInfo {
+                id: 17, manifests: vec![("fixture-preview".into(), 31, 200)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let withdrawn = model::OwnedApp { app_id: app, ..Default::default() };
+        let scope = Id::unique("fixture-beta-catalog");
+        let opener = beta_branch_id(app, "fixture-preview").with("switch");
+        let rail = GamePropertiesTab::Betas.id();
+        let presentation = Id::unique("fixture-beta-presentation");
+        let preview = manage::BetaSwitchPreview {
+            app_id: app, from_branch: "public".into(), from_build: 19,
+            to_branch: "fixture-preview".into(), to_build: 23,
+            to_description: String::new(),
+            current_bytes: 190,
+            target_path: std::path::PathBuf::from("synthetic-install"),
+            estimated_target_bytes: 200,
+        };
+        let original = public_beta_pick_signature(&snapshot, app, "fixture-preview", scope, "public").unwrap();
+        let refreshed = public_beta_pick_signature(&snapshot, app, "fixture-preview", scope, "fixture-other").unwrap();
+        assert_ne!(original, refreshed, "same row/manifest cannot retain the old preference ticket");
+
+        let old = PublicBetaReview { signature: original, opened_frame: 4, opener,
+            presented_frame: 5, presentation };
+        let fresh = PublicBetaReview { signature: refreshed, opened_frame: 9, opener,
+            presented_frame: 10, presentation };
+        let cases = [
+            (6, Some(old), Some(original), true, opener, false),
+            (6, Some(old), Some(refreshed), false, rail, false),
+            (7, Some(old), public_beta_pick_signature(&withdrawn, app, "fixture-preview", scope, "public"), false, rail, false),
+            (8, Some(old), Some(original), false, opener, false),
+            (11, Some(fresh), Some(refreshed), false, opener, true),
+        ];
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (frame, review, signature, cancelled, expected_focus, expected_send) in cases {
+            let mut observed = None;
+            let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let live_opener = beta_review_opener(Some(opener), signature, true);
+                let target = beta_focus_return(review, live_opener, None, rail);
+                ui.ctx().memory_mut(|memory| memory.request_focus(target));
+                let rect = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(128.0, 44.0));
+                let control = ui.interact(rect, target, egui::Sense::click());
+                let live = public_beta_still_current(&preview, review,
+                    signature.map(|s| (&preview, s)), frame);
+                let fresh_input = review.is_some_and(|receipt| receipt.accepts_new_input(frame, presentation));
+                observed = Some((target, control.has_focus(),
+                    public_beta_can_send(live, true, cancelled, fresh_input)));
+            });
+            textures.finish(&mut frame_output);
+            assert_eq!(observed, Some((expected_focus, true, expected_send)), "beta frame {frame}");
+        }
+    }
+
+    #[cfg(test)]
+    fn m49r_beta_buffered_private_reply_is_discarded_on_same_scope_reentry() {
+        use client::AppBetaResult as R;
+        let scope: Scope = (1, 2, 701, 4, 5);
+        let now = Instant::now();
+        let mut slot = None;
+        assert_eq!(track_visit(&mut slot, Some(scope), 8, 8), None);
+        let (old_tx, old_rx) = tokio::sync::oneshot::channel();
+        let old = slot.as_mut().unwrap();
+        old.pending = Some(Pending { request: 91, deadline: now + RECEIPT_TTL, recv: old_rx });
+        old.last_request = Some(91);
+        old.note = Some(Note::Checking);
+        let receipt = |request_id, result| client::AppBetaReceipt {
+            owner: scope.0, epoch: scope.1, app_id: scope.2, request_id, result,
+        };
+        assert!(old_tx.send(receipt(91, R::Granted(vec!["fixture-retired".into()]))).is_ok());
+
+        // Even a fully buffered reply is not a live receipt after the form closes.
+        assert_eq!(track_visit(&mut slot, None, 9, 9), Some(scope));
+        assert!(slot.is_none());
+        assert_eq!(track_visit(&mut slot, Some(scope), 10, 10), None);
+        let current = slot.as_mut().unwrap();
+        current.observe(now, 10);
+        assert!(current.pending.is_none() && current.note.is_none());
+        assert!(current.granted_names().is_empty());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        current.pending = Some(Pending { request: 92, deadline: now + RECEIPT_TTL, recv: rx });
+        current.last_request = Some(92);
+        current.note = Some(Note::Checking);
+        current.observe(now, 11);
+        assert_eq!(current.note, Some(Note::Checking));
+        assert!(tx.send(receipt(92, R::Granted(vec!["fixture-current".into()]))).is_ok());
+        current.observe(now, 12);
+        assert_eq!(current.note, Some(Note::Granted));
+        assert_eq!(current.granted_names(), ["fixture-current"]);
+        assert!(current.pending.is_none());
+        assert!(!current.can_send(12));
+    }
+
+
+
     // Match the platform of Library's real preference and install-plan handlers.
     const PUBLIC_BETA_MUTATION_AVAILABLE: bool =
         cfg!(all(target_os = "linux", target_arch = "aarch64"));
@@ -3147,6 +3253,8 @@
             w53_public_beta_choice_failure_retires_without_revival();
             w53_m46l_beta_refresh_exit_and_same_name_game_return();
             w52_m26a_beta_review_requires_a_continuously_presented_current_surface();
+            m49r_beta_preference_cancel_and_withdrawal_require_a_fresh_review();
+            m49r_beta_buffered_private_reply_is_discarded_on_same_scope_reentry();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();
             m29yn_betas_reopen_manifest_refresh_and_copy_provenance();

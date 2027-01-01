@@ -19252,6 +19252,70 @@ mod tests {
     }
 
     #[test]
+    fn m49r_collection_drawer_keeps_clear_cancel_and_radio_switches_transactional() {
+        let mut model = sample_model(LibraryTab::Collections);
+        let scope = model.filter_scope.unwrap();
+        let key = CollectionKey::LocalGroup { owner: scope.owner, id: 42 };
+        model.drilled_collection = Some((key.clone(), "Synthetic shelf".into()));
+        model.selected_tags.toggle(Some("Action".into()));
+        model.deck_filter = DeckFilter::Verified;
+        model.install_scope = InstallScope::InstalledLocal;
+        let committed = FilterDraft::from_model(&model);
+
+        let open = |model: &LibraryModel| {
+            let mut drawer = LibraryFilterDrawerState::new(0.0);
+            drawer.bind_scope(scope);
+            drawer.bind_collection_scope(Some(&key));
+            assert_eq!(drawer.draft_for(model), Some(committed.clone()));
+            drawer
+        };
+        let stage = |drawer: &mut LibraryFilterDrawerState| {
+            drawer.stage_filter(LibraryAction::ToggleTag(Some("Indie".into())));
+            drawer.stage_filter(LibraryAction::ToggleCategory(29));
+            drawer.stage_filter(LibraryAction::ToggleDeckFilter(DeckFilter::PlayableOrVerified));
+            drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::NotInstalled));
+        };
+
+        let mut drawer = open(&model);
+        stage(&mut drawer);
+        model.drilled_collection.as_mut().unwrap().1 = "Renamed shelf".into();
+        assert!(drawer.collection_scope_matches(model.drilled_collection.as_ref().map(|p| &p.0)));
+        let staged = drawer.draft_for(&model).unwrap();
+        assert_eq!(staged.selected_tags.iter().collect::<Vec<_>>(), ["Action", "Indie"]);
+        assert_eq!(staged.gap16_facets.categories, [29]);
+        assert_eq!(staged.deck_filter, DeckFilter::PlayableOrVerified);
+        assert_eq!(staged.install_scope, InstallScope::NotInstalled);
+        assert_eq!(FilterDraft::from_model(&model), committed);
+
+        // Back out of the subgroup before using the whole-sheet Back.
+        drawer.gap16.edit = Some(gap16_filter::Group::Genre);
+        assert!(!drawer.handle_press(Press::B, 1.0));
+        assert_eq!(drawer.draft_for(&model), Some(staged));
+        drawer.gap16.suppress_input = false; // the next paint consumes suppression
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        assert_eq!(drawer.draft_for(&model), Some(FilterDraft::default()));
+        assert!(drawer.handle_press(Press::B, 2.0));
+        assert_eq!(drawer.finish_filter(true), (None, true), "a late Apply cannot spend a cancelled draft");
+        assert_eq!(FilterDraft::from_model(&model), committed);
+
+        // Y is the Sort sheet's dismissal, not a filter-commit shortcut.
+        let mut sort = LibraryFilterDrawerState::sort_menu(3.0);
+        sort.bind_scope(scope);
+        sort.bind_collection_scope(Some(&key));
+        assert!(sort.handle_press(Press::Y, 3.1));
+        assert_eq!(sort.finish_filter(true), (None, true));
+
+        let mut drawer = open(&model);
+        assert!(drawer.collection_scope_matches(Some(&key)));
+        drawer.stage_filter(LibraryAction::ClearFilters);
+        assert_eq!(drawer.finish_filter(true),
+            (Some(LibraryAction::ApplyFilters(FilterDraft::default())), true));
+        assert_eq!(drawer.finish_filter(true), (None, true), "whole draft emits exactly once");
+        assert_eq!(FilterDraft::from_model(&model), committed, "only the host writes committed filters");
+        assert_eq!(model.drilled_collection.as_ref().unwrap().0, key);
+    }
+
+    #[test]
     fn w16_filter_cancel_is_zero_write_and_refresh_retires_only_stale_drafts() {
         let mut model = sample_model(LibraryTab::AllGames);
         let mut drawer = LibraryFilterDrawerState::new(0.0);
