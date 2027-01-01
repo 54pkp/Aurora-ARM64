@@ -17108,21 +17108,8 @@ mod tests {
             return;
         }
 
-        use super::super::super::{Frame, PictureSurface, focus::Place, screens, steam_skin_switch::ActiveSkin};
-        use egui::{Event, Modifiers, PointerButton};
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        const APP: AppId = 4_000_035;
-        let login = |state: &mut client::State, owner, epoch| {
-            *state = client::State::default();
-            state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic-info".into() });
-            state.apply(&client::Event::Link(client::Link::Online));
-            state.apply(&client::Event::LaunchEpoch { owner, epoch });
-            state.apply(&client::Event::Apps(vec![model::OwnedApp { app_id: APP, kind: "game".into(), ..Default::default() }]));
-            state.apply(&w16_detail_catalog(owner, epoch, 1, None));
-            state.apply(&w16_detail_catalog(owner, epoch, 1, Some(&[APP])));
-        };
-
         for (route, scale, window, mode, lang) in [
             (GameInfoFeature::Store, 1.0, vec2(690.0, 570.0), ViewScalePreference::Manual(1.0), i18n::Lang::English),
             (GameInfoFeature::Support, 1.42, vec2(1920.0, 1080.0), ViewScalePreference::Auto { restore: 1.0 }, i18n::Lang::SimplifiedChinese),
@@ -17134,311 +17121,391 @@ mod tests {
                 ui::install_fonts(&ctx);
                 paint::set_reduced_motion_ctx(&ctx, true);
                 let mut textures = crate::test_textures::FrameTextures::default();
-                let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-                assert!(app.demo);
-                app.demo = false;
-                app.registry = extensions::Registry::default();
-                let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
-                app.client = client::Client::from_sender(tx);
-                login(&mut app.state, 7, 41);
-                let mut bp = BigPicture::default();
-                bp.active = true;
-                bp.surface = PictureSurface::Launcher;
-                bp.skin.set_skin(ActiveSkin::SteamGameMode);
-                bp.open(Page::Game(APP), 1.0);
-                bp.steam_detail_tab = DetailTab::GameInfo;
-                let screen = Rect::from_min_size(Pos2::ZERO, window);
-                let view = Rect::from_min_max(pos2(0.0, 54.0 * scale), screen.max - vec2(0.0, 48.0 * scale));
-                let id = route.focus_id(APP);
-                bp.focus.current = Some(id);
-                let mut short = sample_game_model(DetailTab::GameInfo);
-                short.app_id = APP;
-                short.game_info_summary = Some(DetailGameInfoSummary {
-                    description: if lang == i18n::Lang::SimplifiedChinese { "短说明".into() } else { "Short summary.".into() },
-                    cover: String::new(),
-                });
-                short.collections.clear();
-                short.category_badges.clear();
-                let mut long = short.clone();
-                long.game_info_summary.as_mut().unwrap().description = if lang == i18n::Lang::SimplifiedChinese {
-                    "沿着山路收集合成样本，保存进度后返回营地。".repeat(130)
-                } else {
-                    "Follow the paths, collect the samples, and return to the synthetic camp. ".repeat(130)
-                };
-                let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, model: &GameDetailModel,
-                    press: bool, events: Vec<Event>, stick: f32, exposed: bool, paint_clip: Rect, probe: bool| {
-                    let mut sample = None;
-                    let mut actions = Vec::new();
-                    let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
-                    let mut out = ctx.run_ui(egui::RawInput {
-                        screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
-                    }, |ui| {
-                        super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, Some(mode), scale);
-                        ui.set_clip_rect(paint_clip);
-                        if !exposed { ui.disable(); }
-                        bp.recording_fresh_a = press;
-                        bp.focus.begin(ui, None, press);
-                        let start = bp.scroller("page").pos;
-                        let mut f = Frame {
-                            app, actions: &mut actions, t: ui::Theme::default(), s: scale, view, pad: 24.0, now,
-                            x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: stick,
-                        };
-                        let mut model = model.clone();
-                        model.game_info_features = GameInfoFeature::ALL.map(|r| game_info_feature_allowed(f.app, APP, false, r));
-                        let scope = (exposed && bp.steam_detail_tab == model.active_tab)
-                            .then(|| detail_tab_view_scope(bp, &f, &model));
-                        let (height, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
-                            view, top: view.top() - start, scale, lb: false, rb: false, start: false,
-                            glyph_family: GlyphFamily::SteamDeck, logo_anchor: None, interface_high_contrast: Some(false),
-                            steam_launcher: true, standard_text_scale: true, steam_art: None, store_shots: vec![],
-                            social: None, share: None, family: None, primary_scope: None, secondary_scope: scope,
-                        }, &model, None, None, None, None, DetailNavView {
-                            interactive: exposed, tab_scope: scope, page_stick_scrolling: stick != 0.0 || probe,
-                            ..Default::default()
-                        }, Some(mode));
-                        let reveal = detail_reveal(ui.ctx(), &Page::Game(APP), bp.page_focus_epoch);
-                        // Sticky Detail publishes its actual body clip. In the non-sticky
-                        // branch gap2_strip_and_clip returns the original painter clip.
-                        let body_clip = reveal.map_or(paint_clip, |g| g.ring_clip(id));
-                        let reveal_clip = reveal.map_or(paint_clip, |g| g.target_clip(id));
-                        let focus = bp.focus.current;
-                        let row = bp.focus.focused().and_then(|(r, place)| (place == Place::Page).then_some(r));
-                        let footer = action_row_footer_select(bp, ui.ctx(), APP);
-                        let moved = bp.focus.moved;
-                        // Run the actual clamp against a copy of the same
-                        // scroller before applying any passive focus correction.
-                        let mut clamp_only = *bp.scroller("page");
-                        clamp_only.target += stick;
-                        clamp_only.clamp(height, view.height());
-                        let target = {
-                            let sc = bp.scroller("page");
-                            sc.target += stick;
-                            if let (true, Some(g), Some(rect), Some(id)) = (moved, reveal, row, focus) {
-                                g.reveal(sc, id, rect);
-                            }
-                            sc.clamp(height, view.height());
-                            // Advance to the real controller target between paints; the
-                            // animation itself is covered by the existing host tests.
-                            sc.pos = sc.target;
-                            sc.target
-                        };
-                        if let Some(ref action) = action {
-                            screens::apply_game_detail_action(bp, ui, &mut f, APP, action.clone());
-                        }
-                        sample = Some((row, footer, focus, moved, start, target, action, auxiliary.is_none(), body_clip, clamp_only.target, reveal_clip));
-                    });
-                    textures.finish(&mut out);
-                    let sample = sample.expect("real Game Info paint");
-                    assert!(sample.7 && actions.is_empty() && commands.try_recv().is_err());
-                    sample
-                };
-                let place_short = |bp: &mut BigPicture, rect: Rect, start: f32| {
-                    let sc = bp.scroller("page");
-                    sc.pos = (start + rect.bottom() - (view.bottom() - 12.0)).max(0.0);
-                    sc.target = sc.pos;
-                };
 
-                // Explicit short paragraphs guarantee a stable line-count
-                // change, but real galley/body measurements below still
-                // prove the actual shrink distance in every language/scale.
-                let paragraph = if lang == i18n::Lang::SimplifiedChinese { "\u{5408}\u{6210}\u{6bb5}\u{843d}\u{3002}" } else { "Synthetic line." };
-                let paragraphs = |n: usize| vec![paragraph; n].join("\n");
-                let mut before_shrink = short.clone();
-                before_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(64);
-                let mut visible_shrink = before_shrink.clone();
-                visible_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(63);
-                let mut clipped_shrink = before_shrink.clone();
-                clipped_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(32);
-                let set_scroll = |bp: &mut BigPicture, offset: f32| {
-                    let sc = bp.scroller("page");
-                    sc.pos = offset;
-                    sc.target = offset;
-                };
-
-                let measure = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                place_short(&mut bp, measure.0.unwrap(), measure.4);
-                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                assert_eq!((shown.1, shown.2), (Some(true), Some(id)));
-                let hidden = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true, view, false);
-                assert_eq!((hidden.1, hidden.2), (Some(false), Some(id)));
-                assert!(hidden.3 && hidden.5 > hidden.4 && hidden.6.is_none(),
-                    "same focused Feature is passively revealed after growth, never dispatched");
-                let settled = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true, view, false);
-                assert_eq!((settled.1, settled.2), (Some(true), Some(id)));
-                // Visible shrink: premeasure actual old/new row and clip at
-                // one unchanged offset. Probe suppresses only the passive
-                // reflow observer (like an active scroll), not layout/focus.
-                let measure = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                place_short(&mut bp, measure.0.unwrap(), measure.4);
-                let old_probe = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                let offset = old_probe.5;
-                set_scroll(&mut bp, offset);
-                let old_probe = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                set_scroll(&mut bp, offset);
-                let new_probe = frame(&mut bp, &mut app, &visible_shrink, false, vec![], 0.0, true, view, true);
-                let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
-                let new_hit = detail_secondary_hit_rect(new_probe.0.unwrap());
-                let old_clip = old_probe.8;
-                let new_clip = new_probe.8;
-                assert_eq!(old_clip, new_clip);
-                assert!(new_hit.top() < old_hit.top() && old_clip.contains_rect(old_hit)
-                    && new_clip.contains_rect(new_hit), "visible shrink fixture has two complete real hits");
-                set_scroll(&mut bp, offset);
-                let primed = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, false);
-                assert_eq!((primed.1, primed.2), (Some(true), Some(id)));
-                assert_eq!((detail_secondary_hit_rect(primed.0.unwrap()), primed.8), (old_hit, old_clip));
-                assert!(!primed.3 && primed.6.is_none() && (primed.5 - offset).abs() < 0.01);
-                let shrunk = frame(&mut bp, &mut app, &visible_shrink, false, vec![], 0.0, true, view, false);
-                assert_eq!((shrunk.1, shrunk.2), (Some(true), Some(id)));
-                assert_eq!(detail_secondary_hit_rect(shrunk.0.unwrap()), new_hit);
-                assert_eq!(shrunk.8, new_clip);
-                assert!(!shrunk.3 && shrunk.6.is_none() && (shrunk.5 - shrunk.9).abs() < 0.01,
-                    "visible shrink never spends focus motion or dispatch; only extent clamp may move offset");
-                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, true);
-                place_short(&mut bp, prior.0.unwrap(), prior.4);
-                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                assert_eq!(shown.1, Some(true));
-
-                let active = frame(&mut bp, &mut app, &long, false, vec![], 9.0, true, view, false);
-                assert!(!active.3 && (active.5 - active.4 - 9.0).abs() < 0.01 && active.6.is_none(),
-                    "a simultaneous stick scroll owns the outer offset");
-                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                place_short(&mut bp, prior.0.unwrap(), prior.4);
-                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                let point = shown.0.unwrap().center();
-                let pointer = |pressed| vec![Event::PointerMoved(point), Event::PointerButton {
-                    pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-                }];
-                assert!(frame(&mut bp, &mut app, &short, false, pointer(true), 0.0, true, view, false).6.is_none());
-                let stale = frame(&mut bp, &mut app, &long, true, pointer(false), 0.0, true, view, false);
-                assert!(stale.6.is_none() && stale.1 == Some(false));
-                assert_eq!(bp.page(), Page::Game(APP), "old pointer/A cannot open any destination");
-
-                // Start a new controller-owned reading scenario after the preceding
-                // pointer's final position, without pinning focus during each paint.
-                bp.focus.current = Some(id);
-                bp.focus.by_pointer = false;
-                let prior = frame(&mut bp, &mut app, &short, false, vec![Event::PointerGone], 0.0, true, view, false);
-                place_short(&mut bp, prior.0.unwrap(), prior.4);
-                frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                login(&mut app.state, 8, 42);
-                let cutover = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true, view, false);
-                assert!(!cutover.3 && cutover.6.is_none(), "new account cannot reuse old reveal");
-                app.state.apply(&client::Event::Link(client::Link::Offline));
-                let revoked = frame(&mut bp, &mut app, &long, true, vec![], 0.0, true, view, false);
-                assert!(revoked.1 == Some(false) && revoked.6.is_none(),
-                    "permission loss retires both route and Select");
-                login(&mut app.state, 7, 43);
-                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                place_short(&mut bp, prior.0.unwrap(), prior.4);
-                let shown = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                assert_eq!(shown.1, Some(true));
-                assert!(frame(&mut bp, &mut app, &long, false, vec![], 0.0, false, view, false).6.is_none());
-                let return_from_cover = frame(&mut bp, &mut app, &long, false, vec![], 0.0, true, view, false);
-                assert!(!return_from_cover.3 && return_from_cover.6.is_none(),
-                    "a covered frame cannot lend its old reveal");
-                let prior = frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false);
-                place_short(&mut bp, prior.0.unwrap(), prior.4);
-                assert_eq!(frame(&mut bp, &mut app, &short, false, vec![], 0.0, true, view, false).1, Some(true));
-                assert_eq!(bp.focus.current, Some(id), "the old visit owns the painted opener");
-                bp.open(Page::Game(APP + 1), 50.0);
-                // Real arrival saves the old opener for Back and clears the
-                // new visit's focus geometry. Do not inject that old ID into
-                // the new visit: begin() would then ask to reveal the fabricated opener.
-                assert_eq!(bp.focus.current, None);
-                let outgoing = frame(&mut bp, &mut app, &long, true, vec![], 0.0, false, view, false);
-                assert_eq!(outgoing.1, Some(false), "outgoing footer at scale {scale}");
-                assert!(!outgoing.3, "outgoing focus moved at scale {scale}");
-                assert!(outgoing.6.is_none(), "outgoing action at scale {scale}: {:?}", outgoing.6);
-                assert!(!bp.focus.exists(id), "outgoing Feature never registers in the new visit");
-                assert_eq!(bp.page(), Page::Game(APP + 1));
-                bp.back(51.0);
-                bp.steam_detail_tab = DetailTab::GameInfo;
-                assert_eq!(bp.focus.current, Some(id), "real Back restores the original opener");
-                // Clipped shrink: measure the exact old hit and genuine
-                // clamp-only target for the shorter content. The root viewport
-                // and its scroll extent stay unchanged. A restricted exposed
-                // paint clip models an occluded upper body; actual DetailReveal
-                // computes its body/top boundary (never a fabricated row).
-                let measure = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                place_short(&mut bp, measure.0.unwrap(), measure.4);
-                let old_probe = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                let offset = old_probe.5;
-                set_scroll(&mut bp, offset);
-                let old_probe = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, view, true);
-                let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
-                assert!(old_probe.8.contains_rect(old_hit));
-
-                set_scroll(&mut bp, offset);
-                let new_probe = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, view, true);
-                let clamp_offset = new_probe.9;
-                assert!((new_probe.5 - clamp_offset).abs() < 0.01 && clamp_offset <= offset);
-                set_scroll(&mut bp, clamp_offset);
-                let clamp_probe = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, view, true);
-                let clamp_hit = detail_secondary_hit_rect(clamp_probe.0.unwrap());
-                assert!(clamp_hit.top() < old_hit.top(), "clamp-only shorter body must leave a distinct hit position");
-                let cut = clamp_hit.top() + ((old_hit.top() - clamp_hit.top()) * 0.5)
-                    .min(clamp_hit.height() * 0.5);
-                let clipped_body = Rect::from_min_max(pos2(view.left(), cut.max(view.top())), view.max);
-
-                // Premeasure the restricted paint at both actual offsets.
-                // No branch depends on whether a font happened to leave it
-                // visible; assert the two geometrical preconditions first.
-                set_scroll(&mut bp, clamp_offset);
-                let clamp_probe = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, true);
-                let clamp_hit = detail_secondary_hit_rect(clamp_probe.0.unwrap());
-                let clip = clamp_probe.8;
-                assert_eq!(clip, clamp_probe.10, "real paint and reveal top boundary agree");
-                assert!((clamp_probe.4 - clamp_offset).abs() < 0.01
-                    && (clamp_probe.5 - clamp_offset).abs() < 0.01);
-                assert!(clamp_hit.top() < clip.top() && clamp_hit.bottom() > clip.top()
-                    && clip.height() >= clamp_hit.height() && !clip.contains_rect(clamp_hit),
-                    "clamp alone still clips the current hit at the real body top");
-                set_scroll(&mut bp, offset);
-                let old_probe = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, clipped_body, true);
-                let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
-                assert_eq!(old_probe.8, clip);
-                assert!(clip.contains_rect(old_hit) && (old_probe.5 - offset).abs() < 0.01);
-                set_scroll(&mut bp, offset);
-                let new_probe = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, true);
-                let new_hit = detail_secondary_hit_rect(new_probe.0.unwrap());
-                assert_eq!(new_probe.8, clip);
-                assert!(new_hit.top() < clip.top() && (new_probe.9 - clamp_offset).abs() < 0.01
-                    && new_probe.1 == Some(false));
-
-                set_scroll(&mut bp, offset);
-                let primed = frame(&mut bp, &mut app, &before_shrink, false, vec![], 0.0, true, clipped_body, false);
-                assert_eq!((primed.1, primed.2), (Some(true), Some(id)));
-                assert_eq!((detail_secondary_hit_rect(primed.0.unwrap()), primed.8, primed.10),
-                    (old_hit, clip, clip));
-                assert!(!primed.3 && primed.6.is_none() && (primed.5 - offset).abs() < 0.01);
-                let shrunk = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, false);
-                assert_eq!((shrunk.1, shrunk.2), (Some(false), Some(id)));
-                assert_eq!((detail_secondary_hit_rect(shrunk.0.unwrap()), shrunk.8, shrunk.10),
-                    (new_hit, clip, clip));
-                assert!(shrunk.3 && shrunk.5 < shrunk.4 && shrunk.6.is_none()
-                    && (shrunk.9 - clamp_offset).abs() < 0.01 && shrunk.5 < shrunk.9 - 0.01,
-                    "shorter text restores its same clipped Feature beyond plain clamp");
-                let revealed = frame(&mut bp, &mut app, &clipped_shrink, true, vec![], 0.0, true, clipped_body, false);
-                assert_eq!((revealed.1, revealed.2), (Some(true), Some(id)));
-                assert!(revealed.8.contains_rect(detail_secondary_hit_rect(revealed.0.unwrap()))
-                    && revealed.6.is_none(), "first re-exposed edge cannot enter");
-                let settled = frame(&mut bp, &mut app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, false);
-                assert_eq!((settled.1, settled.2), (Some(true), Some(id)));
-                assert!(settled.6.is_none() && !settled.3);
-                let fresh = frame(&mut bp, &mut app, &clipped_shrink, true, vec![], 0.0, true, clipped_body, false);
-                assert_eq!(fresh.6, Some(GameDetailAction::OpenInfoFeature(route)));
-                assert_eq!(bp.page(), match route {
-                    GameInfoFeature::Store => Page::StoreApp(APP),
-                    GameInfoFeature::Support => Page::Support(7, Some(APP)),
-                    GameInfoFeature::Properties => unreachable!(),
-                });
-                bp.back(99.0);
-                assert_eq!(bp.page(), Page::Game(APP));
-                assert_eq!(bp.focus.current, Some(id));
+                eprintln!("m40e feature {route:?} {scale} {lang:?}: host/new");
+                m40e_with_feature_fixture(
+                    || {
+                        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                        crate::app::SteamApp::new(&cc, None)
+                    },
+                    |app| {
+                        eprintln!("m40e feature {route:?} {scale} {lang:?}: host/seed");
+                        let mut commands = m40e_seed_feature_host(app);
+                        m40e_with_feature_fixture(BigPicture::default, |bp| {
+                            eprintln!("m40e feature {route:?} {scale} {lang:?}: replay/enter");
+                            m40e_replay_feature_reflow(&ctx, &mut textures, app, bp, &mut commands,
+                                route, scale, window, mode, lang);
+                        });
+                    },
+                );
             });
         }
         println!("{DONE}");
+    }
+
+
+    // Keep the original child and its default test stack. Store each large
+    // fixture in a separately allocated, unpolled stage and borrow it only
+    // after construction. Box::new(SteamApp::new(...)) would still materialize
+    // a large debug temporary while the replay locals are live.
+    #[inline(never)]
+    fn m40e_feature_storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut fixture = make();
+            std::future::ready(()).await;
+            visit(&mut fixture);
+        })
+    }
+
+    #[inline(never)]
+    fn m40e_with_feature_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut storage = m40e_feature_storage(make, visit);
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+    }
+
+    #[inline(never)]
+    fn m40e_feature_login(state: &mut client::State, owner: model::SteamId, epoch: u64) {
+        const APP: AppId = 4_000_035;
+        // Retire the entire previous synthetic State before applying the
+        // original event sequence. The default is constructed in its own
+        // stage; the wide Event temporaries are not in the app/page constructors.
+        m40e_with_feature_fixture(client::State::default, |fresh| std::mem::swap(state, fresh));
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic-info".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state.apply(&client::Event::Apps(vec![model::OwnedApp { app_id: APP, kind: "game".into(), ..Default::default() }]));
+        state.apply(&w16_detail_catalog(owner, epoch, 1, None));
+        state.apply(&w16_detail_catalog(owner, epoch, 1, Some(&[APP])));
+    }
+
+    #[inline(never)]
+    fn m40e_seed_feature_host(app: &mut crate::app::SteamApp)
+        -> tokio::sync::mpsc::UnboundedReceiver<client::Command>
+    {
+        assert!(app.demo);
+        app.demo = false;
+        app.registry = extensions::Registry::default();
+        let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        m40e_feature_login(&mut app.state, 7, 41);
+        commands
+    }
+
+    #[inline(never)]
+    fn m40e_replay_feature_reflow(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+        route: GameInfoFeature, scale: f32, window: egui::Vec2, mode: ViewScalePreference, lang: i18n::Lang,
+    ) {
+        use super::super::super::{Frame, PictureSurface, focus::Place, screens, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+        const APP: AppId = 4_000_035;
+        bp.active = true;
+        bp.surface = PictureSurface::Launcher;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Game(APP), 1.0);
+        bp.steam_detail_tab = DetailTab::GameInfo;
+        let screen = Rect::from_min_size(Pos2::ZERO, window);
+        let view = Rect::from_min_max(pos2(0.0, 54.0 * scale), screen.max - vec2(0.0, 48.0 * scale));
+        let id = route.focus_id(APP);
+        bp.focus.current = Some(id);
+        let mut short = sample_game_model(DetailTab::GameInfo);
+        short.app_id = APP;
+        short.game_info_summary = Some(DetailGameInfoSummary {
+            description: if lang == i18n::Lang::SimplifiedChinese { "短说明".into() } else { "Short summary.".into() },
+            cover: String::new(),
+        });
+        short.collections.clear();
+        short.category_badges.clear();
+        let mut long = short.clone();
+        long.game_info_summary.as_mut().unwrap().description = if lang == i18n::Lang::SimplifiedChinese {
+            "沿着山路收集合成样本，保存进度后返回营地。".repeat(130)
+        } else {
+            "Follow the paths, collect the samples, and return to the synthetic camp. ".repeat(130)
+        };
+        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, model: &GameDetailModel,
+            press: bool, events: Vec<Event>, stick: f32, exposed: bool, paint_clip: Rect, probe: bool| {
+            let mut sample = None;
+            let mut actions = Vec::new();
+            let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 10.0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), events, ..Default::default()
+            }, |ui| {
+                super::super::chrome::publish_root_launcher_geometry(ui.ctx(), screen, Some(mode), scale);
+                ui.set_clip_rect(paint_clip);
+                if !exposed { ui.disable(); }
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                let start = bp.scroller("page").pos;
+                let mut f = Frame {
+                    app, actions: &mut actions, t: ui::Theme::default(), s: scale, view, pad: 24.0, now,
+                    x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: stick,
+                };
+                let mut model = model.clone();
+                model.game_info_features = GameInfoFeature::ALL.map(|r| game_info_feature_allowed(f.app, APP, false, r));
+                let scope = (exposed && bp.steam_detail_tab == model.active_tab)
+                    .then(|| detail_tab_view_scope(bp, &f, &model));
+                let (height, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                    view, top: view.top() - start, scale, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None, interface_high_contrast: Some(false),
+                    steam_launcher: true, standard_text_scale: true, steam_art: None, store_shots: vec![],
+                    social: None, share: None, family: None, primary_scope: None, secondary_scope: scope,
+                }, &model, None, None, None, None, DetailNavView {
+                    interactive: exposed, tab_scope: scope, page_stick_scrolling: stick != 0.0 || probe,
+                    ..Default::default()
+                }, Some(mode));
+                let reveal = detail_reveal(ui.ctx(), &Page::Game(APP), bp.page_focus_epoch);
+                // Sticky Detail publishes its actual body clip. In the non-sticky
+                // branch gap2_strip_and_clip returns the original painter clip.
+                let body_clip = reveal.map_or(paint_clip, |g| g.ring_clip(id));
+                let reveal_clip = reveal.map_or(paint_clip, |g| g.target_clip(id));
+                let focus = bp.focus.current;
+                let row = bp.focus.focused().and_then(|(r, place)| (place == Place::Page).then_some(r));
+                let footer = action_row_footer_select(bp, ui.ctx(), APP);
+                let moved = bp.focus.moved;
+                // Run the actual clamp against a copy of the same
+                // scroller before applying any passive focus correction.
+                let mut clamp_only = *bp.scroller("page");
+                clamp_only.target += stick;
+                clamp_only.clamp(height, view.height());
+                let target = {
+                    let sc = bp.scroller("page");
+                    sc.target += stick;
+                    if let (true, Some(g), Some(rect), Some(id)) = (moved, reveal, row, focus) {
+                        g.reveal(sc, id, rect);
+                    }
+                    sc.clamp(height, view.height());
+                    // Advance to the real controller target between paints; the
+                    // animation itself is covered by the existing host tests.
+                    sc.pos = sc.target;
+                    sc.target
+                };
+                if let Some(ref action) = action {
+                    screens::apply_game_detail_action(bp, ui, &mut f, APP, action.clone());
+                }
+                sample = Some((row, footer, focus, moved, start, target, action, auxiliary.is_none(), body_clip, clamp_only.target, reveal_clip));
+            });
+            textures.finish(&mut out);
+            let sample = sample.expect("real Game Info paint");
+            assert!(sample.7 && actions.is_empty() && commands.try_recv().is_err());
+            sample
+        };
+        let place_short = |bp: &mut BigPicture, rect: Rect, start: f32| {
+            let sc = bp.scroller("page");
+            sc.pos = (start + rect.bottom() - (view.bottom() - 12.0)).max(0.0);
+            sc.target = sc.pos;
+        };
+
+        // Explicit short paragraphs guarantee a stable line-count
+        // change, but real galley/body measurements below still
+        // prove the actual shrink distance in every language/scale.
+        let paragraph = if lang == i18n::Lang::SimplifiedChinese { "\u{5408}\u{6210}\u{6bb5}\u{843d}\u{3002}" } else { "Synthetic line." };
+        let paragraphs = |n: usize| vec![paragraph; n].join("\n");
+        let mut before_shrink = short.clone();
+        before_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(64);
+        let mut visible_shrink = before_shrink.clone();
+        visible_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(63);
+        let mut clipped_shrink = before_shrink.clone();
+        clipped_shrink.game_info_summary.as_mut().unwrap().description = paragraphs(32);
+        let set_scroll = |bp: &mut BigPicture, offset: f32| {
+            let sc = bp.scroller("page");
+            sc.pos = offset;
+            sc.target = offset;
+        };
+
+        let measure = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        place_short(bp, measure.0.unwrap(), measure.4);
+        let shown = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        assert_eq!((shown.1, shown.2), (Some(true), Some(id)));
+        let hidden = frame(bp, app, &long, false, vec![], 0.0, true, view, false);
+        assert_eq!((hidden.1, hidden.2), (Some(false), Some(id)));
+        assert!(hidden.3 && hidden.5 > hidden.4 && hidden.6.is_none(),
+            "same focused Feature is passively revealed after growth, never dispatched");
+        let settled = frame(bp, app, &long, false, vec![], 0.0, true, view, false);
+        assert_eq!((settled.1, settled.2), (Some(true), Some(id)));
+        // Visible shrink: premeasure actual old/new row and clip at
+        // one unchanged offset. Probe suppresses only the passive
+        // reflow observer (like an active scroll), not layout/focus.
+        let measure = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        place_short(bp, measure.0.unwrap(), measure.4);
+        let old_probe = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        let offset = old_probe.5;
+        set_scroll(bp, offset);
+        let old_probe = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        set_scroll(bp, offset);
+        let new_probe = frame(bp, app, &visible_shrink, false, vec![], 0.0, true, view, true);
+        let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
+        let new_hit = detail_secondary_hit_rect(new_probe.0.unwrap());
+        let old_clip = old_probe.8;
+        let new_clip = new_probe.8;
+        assert_eq!(old_clip, new_clip);
+        assert!(new_hit.top() < old_hit.top() && old_clip.contains_rect(old_hit)
+            && new_clip.contains_rect(new_hit), "visible shrink fixture has two complete real hits");
+        set_scroll(bp, offset);
+        let primed = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, false);
+        assert_eq!((primed.1, primed.2), (Some(true), Some(id)));
+        assert_eq!((detail_secondary_hit_rect(primed.0.unwrap()), primed.8), (old_hit, old_clip));
+        assert!(!primed.3 && primed.6.is_none() && (primed.5 - offset).abs() < 0.01);
+        let shrunk = frame(bp, app, &visible_shrink, false, vec![], 0.0, true, view, false);
+        assert_eq!((shrunk.1, shrunk.2), (Some(true), Some(id)),
+            "visible shrink {route:?} {scale} {lang:?}: old_hit={old_hit:?} new_hit={new_hit:?} old_clip={old_clip:?} new_clip={new_clip:?} actual_hit={:?} body_clip={:?} reveal_clip={:?} start={} target={} clamp_only={} moved={} action={:?}",
+            shrunk.0.map(detail_secondary_hit_rect), shrunk.8, shrunk.10,
+            shrunk.4, shrunk.5, shrunk.9, shrunk.3, shrunk.6);
+        assert_eq!(detail_secondary_hit_rect(shrunk.0.unwrap()), new_hit);
+        assert_eq!(shrunk.8, new_clip);
+        assert!(!shrunk.3 && shrunk.6.is_none() && (shrunk.5 - shrunk.9).abs() < 0.01,
+            "visible shrink never spends focus motion or dispatch; only extent clamp may move offset");
+        let prior = frame(bp, app, &short, false, vec![], 0.0, true, view, true);
+        place_short(bp, prior.0.unwrap(), prior.4);
+        let shown = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        assert_eq!(shown.1, Some(true));
+
+        let active = frame(bp, app, &long, false, vec![], 9.0, true, view, false);
+        assert!(!active.3 && (active.5 - active.4 - 9.0).abs() < 0.01 && active.6.is_none(),
+            "a simultaneous stick scroll owns the outer offset");
+        let prior = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        place_short(bp, prior.0.unwrap(), prior.4);
+        let shown = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        let point = shown.0.unwrap().center();
+        let pointer = |pressed| vec![Event::PointerMoved(point), Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }];
+        assert!(frame(bp, app, &short, false, pointer(true), 0.0, true, view, false).6.is_none());
+        let stale = frame(bp, app, &long, true, pointer(false), 0.0, true, view, false);
+        assert!(stale.6.is_none() && stale.1 == Some(false));
+        assert_eq!(bp.page(), Page::Game(APP), "old pointer/A cannot open any destination");
+
+        // Start a new controller-owned reading scenario after the preceding
+        // pointer's final position, without pinning focus during each paint.
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        let prior = frame(bp, app, &short, false, vec![Event::PointerGone], 0.0, true, view, false);
+        place_short(bp, prior.0.unwrap(), prior.4);
+        frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        m40e_feature_login(&mut app.state, 8, 42);
+        let cutover = frame(bp, app, &long, false, vec![], 0.0, true, view, false);
+        assert!(!cutover.3 && cutover.6.is_none(), "new account cannot reuse old reveal");
+        app.state.apply(&client::Event::Link(client::Link::Offline));
+        let revoked = frame(bp, app, &long, true, vec![], 0.0, true, view, false);
+        assert!(revoked.1 == Some(false) && revoked.6.is_none(),
+            "permission loss retires both route and Select");
+        m40e_feature_login(&mut app.state, 7, 43);
+        let prior = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        place_short(bp, prior.0.unwrap(), prior.4);
+        let shown = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        assert_eq!(shown.1, Some(true));
+        assert!(frame(bp, app, &long, false, vec![], 0.0, false, view, false).6.is_none());
+        let return_from_cover = frame(bp, app, &long, false, vec![], 0.0, true, view, false);
+        assert!(!return_from_cover.3 && return_from_cover.6.is_none(),
+            "a covered frame cannot lend its old reveal");
+        let prior = frame(bp, app, &short, false, vec![], 0.0, true, view, false);
+        place_short(bp, prior.0.unwrap(), prior.4);
+        assert_eq!(frame(bp, app, &short, false, vec![], 0.0, true, view, false).1, Some(true));
+        assert_eq!(bp.focus.current, Some(id), "the old visit owns the painted opener");
+        bp.open(Page::Game(APP + 1), 50.0);
+        // Real arrival saves the old opener for Back and clears the
+        // new visit's focus geometry. Do not inject that old ID into
+        // the new visit: begin() would then ask to reveal the fabricated opener.
+        assert_eq!(bp.focus.current, None);
+        let outgoing = frame(bp, app, &long, true, vec![], 0.0, false, view, false);
+        assert_eq!(outgoing.1, Some(false), "outgoing footer at scale {scale}");
+        assert!(!outgoing.3, "outgoing focus moved at scale {scale}");
+        assert!(outgoing.6.is_none(), "outgoing action at scale {scale}: {:?}", outgoing.6);
+        assert!(!bp.focus.exists(id), "outgoing Feature never registers in the new visit");
+        assert_eq!(bp.page(), Page::Game(APP + 1));
+        bp.back(51.0);
+        bp.steam_detail_tab = DetailTab::GameInfo;
+        assert_eq!(bp.focus.current, Some(id), "real Back restores the original opener");
+        // Clipped shrink: measure the exact old hit and genuine
+        // clamp-only target for the shorter content. The root viewport
+        // and its scroll extent stay unchanged. A restricted exposed
+        // paint clip models an occluded upper body; actual DetailReveal
+        // computes its body/top boundary (never a fabricated row).
+        let measure = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        place_short(bp, measure.0.unwrap(), measure.4);
+        let old_probe = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        let offset = old_probe.5;
+        set_scroll(bp, offset);
+        let old_probe = frame(bp, app, &before_shrink, false, vec![], 0.0, true, view, true);
+        let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
+        assert!(old_probe.8.contains_rect(old_hit));
+
+        set_scroll(bp, offset);
+        let new_probe = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, view, true);
+        let clamp_offset = new_probe.9;
+        assert!((new_probe.5 - clamp_offset).abs() < 0.01 && clamp_offset <= offset);
+        set_scroll(bp, clamp_offset);
+        let clamp_probe = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, view, true);
+        let clamp_hit = detail_secondary_hit_rect(clamp_probe.0.unwrap());
+        assert!(clamp_hit.top() < old_hit.top(), "clamp-only shorter body must leave a distinct hit position");
+        let cut = clamp_hit.top() + ((old_hit.top() - clamp_hit.top()) * 0.5)
+            .min(clamp_hit.height() * 0.5);
+        let clipped_body = Rect::from_min_max(pos2(view.left(), cut.max(view.top())), view.max);
+
+        // Premeasure the restricted paint at both actual offsets.
+        // No branch depends on whether a font happened to leave it
+        // visible; assert the two geometrical preconditions first.
+        set_scroll(bp, clamp_offset);
+        let clamp_probe = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, true);
+        let clamp_hit = detail_secondary_hit_rect(clamp_probe.0.unwrap());
+        let clip = clamp_probe.8;
+        assert_eq!(clip, clamp_probe.10, "real paint and reveal top boundary agree");
+        assert!((clamp_probe.4 - clamp_offset).abs() < 0.01
+            && (clamp_probe.5 - clamp_offset).abs() < 0.01);
+        assert!(clamp_hit.top() < clip.top() && clamp_hit.bottom() > clip.top()
+            && clip.height() >= clamp_hit.height() && !clip.contains_rect(clamp_hit),
+            "clamp alone still clips the current hit at the real body top");
+        set_scroll(bp, offset);
+        let old_probe = frame(bp, app, &before_shrink, false, vec![], 0.0, true, clipped_body, true);
+        let old_hit = detail_secondary_hit_rect(old_probe.0.unwrap());
+        assert_eq!(old_probe.8, clip);
+        assert!(clip.contains_rect(old_hit) && (old_probe.5 - offset).abs() < 0.01);
+        set_scroll(bp, offset);
+        let new_probe = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, true);
+        let new_hit = detail_secondary_hit_rect(new_probe.0.unwrap());
+        assert_eq!(new_probe.8, clip);
+        assert!(new_hit.top() < clip.top() && (new_probe.9 - clamp_offset).abs() < 0.01
+            && new_probe.1 == Some(false));
+
+        set_scroll(bp, offset);
+        let primed = frame(bp, app, &before_shrink, false, vec![], 0.0, true, clipped_body, false);
+        assert_eq!((primed.1, primed.2), (Some(true), Some(id)));
+        assert_eq!((detail_secondary_hit_rect(primed.0.unwrap()), primed.8, primed.10),
+            (old_hit, clip, clip));
+        assert!(!primed.3 && primed.6.is_none() && (primed.5 - offset).abs() < 0.01);
+        let shrunk = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, false);
+        assert_eq!((shrunk.1, shrunk.2), (Some(false), Some(id)),
+            "clipped shrink {route:?} {scale} {lang:?}: old_hit={old_hit:?} new_hit={new_hit:?} clamp_hit={clamp_hit:?} clip={clip:?} expected_clamp_offset={clamp_offset} actual_hit={:?} body_clip={:?} reveal_clip={:?} start={} target={} clamp_only={} moved={} action={:?}",
+            shrunk.0.map(detail_secondary_hit_rect), shrunk.8, shrunk.10,
+            shrunk.4, shrunk.5, shrunk.9, shrunk.3, shrunk.6);
+        assert_eq!((detail_secondary_hit_rect(shrunk.0.unwrap()), shrunk.8, shrunk.10),
+            (new_hit, clip, clip));
+        assert!(shrunk.3 && shrunk.5 < shrunk.4 && shrunk.6.is_none()
+            && (shrunk.9 - clamp_offset).abs() < 0.01 && shrunk.5 < shrunk.9 - 0.01,
+            "shorter text restores its same clipped Feature beyond plain clamp");
+        let revealed = frame(bp, app, &clipped_shrink, true, vec![], 0.0, true, clipped_body, false);
+        assert_eq!((revealed.1, revealed.2), (Some(true), Some(id)));
+        assert!(revealed.8.contains_rect(detail_secondary_hit_rect(revealed.0.unwrap()))
+            && revealed.6.is_none(), "first re-exposed edge cannot enter");
+        let settled = frame(bp, app, &clipped_shrink, false, vec![], 0.0, true, clipped_body, false);
+        assert_eq!((settled.1, settled.2), (Some(true), Some(id)));
+        assert!(settled.6.is_none() && !settled.3);
+        let fresh = frame(bp, app, &clipped_shrink, true, vec![], 0.0, true, clipped_body, false);
+        assert_eq!(fresh.6, Some(GameDetailAction::OpenInfoFeature(route)));
+        assert_eq!(bp.page(), match route {
+            GameInfoFeature::Store => Page::StoreApp(APP),
+            GameInfoFeature::Support => Page::Support(7, Some(APP)),
+            GameInfoFeature::Properties => unreachable!(),
+        });
+        bp.back(99.0);
+        assert_eq!(bp.page(), Page::Game(APP));
+        assert_eq!(bp.focus.current, Some(id));
     }
 
     #[test]
