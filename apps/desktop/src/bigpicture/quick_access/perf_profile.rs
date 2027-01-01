@@ -863,6 +863,8 @@ fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
 struct SaverState {
     pending: Option<(PathBuf, ProfileStore, u64)>,
     pending_hardware: bool,
+    refresh_waiter: Option<(u64, oneshot::Sender<()>)>,
+    refresh_retired_through: u64,
     deadline: Option<Instant>,
     flush_now: bool,
     shutdown: bool,
@@ -871,6 +873,15 @@ struct SaverState {
     last_error: Option<(u64, std::io::ErrorKind)>,
     last_verified: Option<(u64, ProfileStore)>,
     wake_ctx: Option<egui::Context>,
+}
+
+impl SaverState {
+    fn wake_refresh_waiter(&mut self) {
+        if self.refresh_waiter.as_ref().is_some_and(|(rev, _)| *rev <= self.flushed_gen)
+            && let Some((_, tx)) = self.refresh_waiter.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 struct AsyncSaver {
@@ -891,16 +902,17 @@ impl Default for AsyncSaver {
 
 impl Drop for AsyncSaver {
     fn drop(&mut self) {
-        if let Some(handle) = self.worker.take() {
-            {
-                let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                st.flush_now = true;
-                st.shutdown = true;
-                st.wake_ctx = None;
-                self.shared.1.notify_all();
-            }
-            let _ = handle.join();
+        if self.worker.is_none() && self.next_gen == 0 { return; }
+        {
+            // Also retire the no-worker synchronous fallback's editor. Its
+            // last verified revision is not authority for a late explicit retry.
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.flush_now = true;
+            st.shutdown = true;
+            st.wake_ctx = None;
+            self.shared.1.notify_all();
         }
+        if let Some(handle) = self.worker.take() { let _ = handle.join(); }
     }
 }
 
@@ -980,6 +992,7 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
                     st.last_error = Some((seq, err.kind()));
                 }
             }
+            st.wake_refresh_waiter();
             cv.notify_all();
             if st.pending.is_none() {
                 st.wake_ctx.take()
@@ -1176,10 +1189,12 @@ impl AsyncSaver {
             }
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = seq;
-            return match result {
+            let result = match result {
                 Ok(readback) => { st.last_verified = Some((seq, readback)); Ok(seq) }
                 Err(err) => { st.last_error = Some((seq, err.kind())); Err(err.to_string()) }
             };
+            st.wake_refresh_waiter();
+            return result;
         }
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending = Some((path, store, seq));
@@ -1239,10 +1254,26 @@ impl AsyncSaver {
             st.flushed_gen = st.flushed_gen.max(revision);
         }
         st.pending_hardware = false;
+        st.refresh_retired_through = self.next_gen;
+        st.wake_refresh_waiter();
         st.deadline = None;
         st.flush_now = false;
         st.wake_ctx = None;
         self.shared.1.notify_all();
+    }
+
+    fn refresh_readback(&self, plan: PanelRefreshSyncPlan, retry: bool) -> RefreshReadback {
+        let revision = self.next_gen;
+        let (tx, ready) = oneshot::channel();
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.flushed_gen >= revision {
+            let _ = tx.send(());
+        } else {
+            // At most one stopped-game selection can be current. Replacing a
+            // subscriber closes its old receiver; no waiter occupies an IO worker.
+            state.refresh_waiter = Some((revision, tx));
+        }
+        RefreshReadback { ready, proof: SavedRefreshProof { revision, plan, retry, writer: Arc::clone(&self.shared) } }
     }
 
     fn drained(&self) -> bool {
@@ -1311,6 +1342,78 @@ pub(super) struct PanelRefreshSyncPlan {
     pub(super) scope: PanelRefreshScope,
     pub(super) request: PanelRefreshRequest,
     pub(super) apply_hardware: bool,
+}
+
+impl PanelRefreshSyncPlan {
+    fn stopped_game(self, running: Option<AppId>) -> bool {
+        matches!(self.scope, PanelRefreshScope::PerGame(id) if id != 0 && Some(id) != running)
+            && !self.apply_hardware
+    }
+
+    fn matches_saved_override(self, store: &ProfileStore) -> bool {
+        let PanelRefreshScope::PerGame(id) = self.scope else { return false };
+        let request = if store.is_per_game_enabled(Some(id)) {
+            panel_refresh_request_from_target(store.active_profile(Some(id)).refresh_target)
+        } else {
+            PanelRefreshRequest::Auto // Disabling the per-game profile clears its override.
+        };
+        id != 0 && !self.apply_hardware && self.request == request
+    }
+}
+
+struct SavedRefreshProof {
+    revision: u64,
+    plan: PanelRefreshSyncPlan,
+    retry: bool,
+    writer: Arc<(Mutex<SaverState>, Condvar)>,
+}
+
+impl SavedRefreshProof {
+    fn current(&self) -> bool {
+        let st = self.writer.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.revision > st.refresh_retired_through && st.flushed_gen == self.revision
+            && (!self.retry || !st.shutdown) && !st.in_flight && st.pending.is_none()
+            && st.last_error.is_none_or(|(bad, _)| bad < self.revision)
+            && st.last_verified.as_ref().is_some_and(|(saved, store)|
+                *saved == self.revision && self.plan.matches_saved_override(store))
+    }
+}
+
+struct RefreshReadback {
+    ready: oneshot::Receiver<()>,
+    proof: SavedRefreshProof,
+}
+
+/// The actual QAM worker. Both stores are injectable in regression tests;
+/// live operations and the checked panel writer keep their existing authority.
+async fn dispatch_refresh_after_save(
+    saved: Option<RefreshReadback>,
+    selected: impl Fn() -> bool + Send + 'static,
+    apply: impl FnOnce(&dyn Fn() -> bool) -> Result<PanelRefreshReceipt, PanelRefreshError> + Send + 'static,
+) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    let proof = if let Some(RefreshReadback { ready, proof }) = saved {
+        if ready.await.is_err() || !proof.current() {
+            return Err(PanelRefreshError::ApplyFailed("performance profile save not verified; panel preference unchanged"));
+        }
+        Some(proof)
+    } else { None };
+    tokio::task::spawn_blocking(move || {
+        let current = || selected() && proof.as_ref().is_none_or(SavedRefreshProof::current);
+        if !current() {
+            return Err(PanelRefreshError::ApplyFailed("superseded by newer refresh selection"));
+        }
+        apply(&current)
+    }).await.unwrap_or(Err(PanelRefreshError::ApplyFailed("panel refresh worker panicked")))
+}
+
+#[derive(Clone, Copy)]
+struct StoppedRefreshEdit {
+    session: ProfileSaveSession,
+    view: RefreshEditView,
+    live: LiveProfileContext,
+    revision: u64,
+    plan: PanelRefreshSyncPlan,
+    retry: bool,
 }
 
 fn refresh_scope_affects_live_display(
@@ -4328,6 +4431,7 @@ pub(super) struct Panel {
     refresh_retry_inflight: bool,
     refresh_view: Option<RefreshEditView>,
     refresh_reply_view: Option<RefreshEditView>,
+    stopped_refresh: Option<StoppedRefreshEdit>,
     #[cfg(target_os = "linux")]
     armada_write_lock: Arc<Mutex<()>>,
     #[cfg(target_os = "linux")]
@@ -4651,6 +4755,7 @@ impl Panel {
         self.retire_refresh_retry();
         self.refresh_view = None;
         self.refresh_reply_view = None;
+        self.stopped_refresh = None;
         #[cfg(test)]
         {
             self.refresh_receipt = None;
@@ -4715,6 +4820,7 @@ impl Panel {
             self.launch_help = PerfLaunchHelp::default();
             if self.live_context.is_some() {
                 self.live_context_since = Some(Instant::now());
+                self.stopped_refresh = None;
                 self.retire_profile_controls();
                 self.armada.retire();
                 self.armada_unconfirmed = None;
@@ -4770,6 +4876,7 @@ impl Panel {
 
     fn observe_save_session(&mut self, session: ProfileSaveSession) {
         if self.save_session.is_some_and(|old| old != session) {
+            self.stopped_refresh = None;
             self.saver.retire_unstarted();
             self.loaded = false;
             self.pending_load = None;
@@ -4872,6 +4979,11 @@ impl Panel {
             // A rapid reopen can beat the inactivity timeout. Do not let the
             // previous drawer's sample or in-flight probe populate this rail.
             self.panel_mode.begin_draw(None, Instant::now());
+            // A normal accepted edit retains its storage scope. A retry,
+            // however, belongs only to the exact failed editor visit.
+            if self.stopped_refresh.take().is_some_and(|edit| edit.retry) {
+                self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
+            }
             self.refresh_view = Some(view);
             self.refresh_reply_view = None;
             self.refresh_error = None;
@@ -5344,6 +5456,35 @@ impl Panel {
         observed_refresh_for_scope(&self.store, scope, running, revision, Some(sample), floor, now)
     }
 
+    fn edit_refresh_choice(&mut self, active: Option<AppId>, running: Option<AppId>,
+        scope: ProfileScope, shown: RefreshTarget, delta: i32) -> Option<PanelRefreshSyncPlan> {
+        if delta == 0 { return None; }
+        let next = stepped(&RefreshTarget::ALL, shown, delta);
+        self.store.update_active(active, |p| p.refresh_target = next).then(||
+            plan_refresh_target_sync_for_running(scope, next, running,
+                running_game_has_refresh_override(&self.store, running)))
+    }
+
+    fn stopped_refresh_readback(&mut self, plan: PanelRefreshSyncPlan, previous_save: u64, retry: bool)
+        -> Option<RefreshReadback> {
+        let view = self.refresh_view?;
+        let session = self.save_session?;
+        let live = self.live_context?;
+        let revision = previous_save.checked_add(1)?;
+        if self.saver.next_gen != revision || !plan.stopped_game(live.running)
+            || !matches!(plan.scope, PanelRefreshScope::PerGame(id) if view.app == Some(id))
+            || !plan.matches_saved_override(&self.store) { return None; }
+        self.stopped_refresh = Some(StoppedRefreshEdit { session, view, live, revision, plan, retry });
+        Some(self.saver.refresh_readback(plan, retry))
+    }
+
+    fn stopped_retry_plan(&self, failed: u64) -> Option<PanelRefreshSyncPlan> {
+        let edit = self.stopped_refresh?;
+        (edit.revision == failed && self.saver.next_gen == failed && self.profile_retry_revision(edit.session, false) == Some(failed)
+            && self.refresh_view == Some(edit.view) && self.live_context == Some(edit.live)
+            && edit.plan.matches_saved_override(&self.store)).then_some(edit.plan)
+    }
+
     fn apply_panel_refresh(
         &mut self,
         plan: PanelRefreshSyncPlan,
@@ -5352,6 +5493,7 @@ impl Panel {
         ctx: egui::Context,
         retry_key: Option<RefreshRetryKey>,
         explicit_retry: bool,
+        saved: Option<RefreshReadback>,
     ) {
         if isolated || client::store::preview_root().is_some() {
             return;
@@ -5381,22 +5523,12 @@ impl Panel {
         self.refresh_reply_view = self.refresh_view;
         let apply_hardware = plan.apply_hardware && cfg!(target_os = "linux");
         frame.app._rt.spawn(async move {
-            let reply = tokio::task::spawn_blocking(move || {
-                let current = || seq.load(Ordering::SeqCst) == ticket
-                    && retry_permit.as_ref().is_none_or(|p| p.load(Ordering::SeqCst));
-                if !current() {
-                    return Err(PanelRefreshError::ApplyFailed(
-                        "superseded by newer refresh selection",
-                    ));
-                }
-                panel_refresh::apply_and_persist_refresh_global_checked(
-                    plan.scope, plan.request, apply_hardware, current,
-                )
-            })
-            .await
-            .unwrap_or(Err(PanelRefreshError::ApplyFailed(
-                "panel refresh worker panicked",
-            )));
+            let reply = dispatch_refresh_after_save(saved,
+                move || seq.load(Ordering::SeqCst) == ticket
+                    && retry_permit.as_ref().is_none_or(|p| p.load(Ordering::SeqCst)),
+                move |current| panel_refresh::apply_and_persist_refresh_global_checked(
+                    plan.scope, plan.request, apply_hardware, current),
+            ).await;
             if tx.send(reply).is_ok() {
                 ctx.request_repaint();
             }
@@ -6343,16 +6475,10 @@ impl Panel {
                 rows, step, qa_id("perf-profile-refresh"), icons::MONITOR,
                 t!("Refresh rate"), refresh_target_label(profile.refresh_target),
             );
-            if refresh_delta != 0 {
-                let next = stepped(&RefreshTarget::ALL, profile.refresh_target, refresh_delta);
-                if self.store.update_active(active_app, |p| p.refresh_target = next) {
-                    changed = true;
-                    let running_has_override =
-                        running_game_has_refresh_override(&self.store, f.app.state.playing);
-                    pending_refresh_sync = Some(plan_refresh_target_sync_for_running(
-                        scope, next, f.app.state.playing, running_has_override,
-                    ));
-                }
+            if let Some(plan) = self.edit_refresh_choice(active_app, f.app.state.playing,
+                scope, profile.refresh_target, refresh_delta) {
+                changed = true;
+                pending_refresh_sync = Some(plan);
             }
 
             let game_display_override = if owns_native && scope == ProfileScope::Global {
@@ -6646,9 +6772,9 @@ impl Panel {
         #[cfg(test)]
         self.sync_active_override(active_app);
 
+        let previous_save = self.saver.next_gen;
         if changed {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let previous_save = self.saver.next_gen;
+            self.stopped_refresh = None;
             #[cfg(target_os = "linux")]
             if !isolated && (!memory_only_reset || self.store.active_profile(active_app) != profile) {
                 self.publish_armada_tuning(&f.app.state, active_app, rows.ui.ctx(), before_tuning,
@@ -6703,8 +6829,12 @@ impl Panel {
             self.retire_refresh_retry();
         }
         if let Some(plan) = pending_refresh_sync {
-            self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone(),
-                refresh_key.filter(|_| retry_input || scope_sync_input), false);
+            let stopped = plan.stopped_game(f.app.state.playing);
+            let saved = stopped.then(|| self.stopped_refresh_readback(plan, previous_save, false)).flatten();
+            if !stopped || saved.is_some() {
+                self.apply_panel_refresh(plan, isolated, f, rows.ui.ctx().clone(),
+                    refresh_key.filter(|_| retry_input || scope_sync_input), false, saved);
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -6808,9 +6938,13 @@ impl Panel {
                         icons::REFRESH, t!("Retry save"), "", false)
                 {
                     // Retry only the current full selected configuration, not an old captured request.
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let previous_save = self.saver.next_gen;
+                    let stopped = self.stopped_retry_plan(revision);
                     self.persist(false, Some(rows.ui.ctx().clone()), false, true);
+                    if let Some(plan) = stopped
+                        && let Some(saved) = self.stopped_refresh_readback(plan, previous_save, true) {
+                        self.apply_panel_refresh(plan, false, f, rows.ui.ctx().clone(), None, false, Some(saved));
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if inherited_hud.is_some() && self.saver.next_gen > previous_save && let Some(app) = hud_app {
                         self.hud_edit = HudEdit::new(HudProfileValue::for_app(&self.store, app), &self.saver);
@@ -6828,7 +6962,7 @@ impl Panel {
             {
                 // The other profile-save path is above this row. This is
                 // only the explicit same-plan checked panel transaction.
-                self.apply_panel_refresh(offer.plan, isolated, f, rows.ui.ctx().clone(), Some(offer.key), true);
+                self.apply_panel_refresh(offer.plan, isolated, f, rows.ui.ctx().clone(), Some(offer.key), true, None);
             }
         }
         if !steam_skin || self.diagnostics_open() {
@@ -15476,6 +15610,120 @@ mod w21_timing_tests {
 mod w94_p02b05_perf_refresh_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn w53_stopped_rate_follows_only_the_verified_profile_write_or_its_explicit_retry() {
+        use client::perf_profile::PROFILES_FILENAME;
+        use std::sync::atomic::AtomicUsize;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let a = Some(42);
+        let owner = ProfileSaveSession { owner: 7, login: 11, transport: 19, authenticated: true, isolated: false };
+        let view = RefreshEditView { app: a, scope: ProfileScope::PerGame(42), visit: Some(2) };
+        for attempt in ["ok", "retry", "different-visit", "different-login", "superseded", "closed-retry"] {
+            let temp = tempfile::tempdir().unwrap();
+            let main = temp.path().join(PROFILES_FILENAME);
+            let side = temp.path().join("panel_refresh.json");
+            let mut editor = Panel::default();
+            editor.observe_save_session(owner);
+            editor.loaded = true;
+            editor.live_context = Some(LiveProfileContext::new(owner.owner, owner.transport, None, 1));
+            editor.observe_refresh_edit_view(view);
+            editor.store.global.refresh_target = RefreshTarget::Hz120;
+            for id in [42, 77] {
+                editor.store.set_per_game_enabled(id, true);
+                editor.store.update_active(Some(id), |p| p.refresh_target = RefreshTarget::Hz60);
+            }
+            save_to_path(&main, &editor.store).unwrap();
+            let initial = editor.store.clone();
+            editor.persistence.load(&initial, LoadStatus::Loaded, 0);
+            let mut secondary = panel_refresh::PanelRefreshStore::load_or_init_from_path(side.clone(), || Some(OdinRefreshRate::Hz120));
+            for id in [42, 77] { secondary.set_game_override(id, OdinRefreshRate::Hz60).unwrap(); }
+            let old_bytes = std::fs::read(&side).unwrap();
+            let writes = Arc::new(AtomicUsize::new(0));
+            let read_target = || {
+                let mut reopened = panel_refresh::PanelRefreshStore::load_or_init_from_path(side.clone(), || panic!("lost panel store"));
+                assert_eq!(reopened.observe_active_game(Some(77)), Some(OdinRefreshRate::Hz60));
+                assert_eq!(reopened.observe_active_game(None), Some(OdinRefreshRate::Hz120));
+                reopened.observe_active_game(a).unwrap()
+            };
+            let plan = editor.edit_refresh_choice(a, None, view.scope, RefreshTarget::Hz60, 1).unwrap();
+            assert!(!plan.apply_hardware && plan.stopped_game(None));
+            let send = |readback| {
+                let path = side.clone();
+                let writes = Arc::clone(&writes);
+                runtime.block_on(dispatch_refresh_after_save(Some(readback), || true, move |current| {
+                    assert!(current(), "the panel writer must receive the same verified gate");
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    panel_refresh::PanelRefreshStore::load_or_init_from_path(path, || panic!("lost panel store"))
+                        .apply_and_persist_with(plan.scope, plan.request, plan.apply_hardware,
+                            |_| panic!("stopped game cannot apply hardware"), || panic!("cannot probe hardware"))
+                }))
+            };
+            let mut previous = editor.saver.next_gen;
+            let retry = matches!(attempt, "retry" | "closed-retry");
+            if retry || attempt == "different-visit" {
+                // Windows denies replacement of this exact synthetic primary file.
+                // On other platforms inject an unwritable parent for the main store alone.
+                #[cfg(windows)]
+                let (blocked, primary_handle) = {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    (main.clone(), std::fs::OpenOptions::new().read(true).share_mode(1).open(&main).unwrap())
+                };
+                #[cfg(not(windows))]
+                let blocked = main.join(PROFILES_FILENAME);
+                editor.persist_to(blocked, None, true, false);
+                #[cfg(windows)]
+                drop(primary_handle);
+                let failed = editor.saver.next_gen;
+                let gate = editor.stopped_refresh_readback(plan, previous, false).unwrap();
+                assert!(send(gate).is_err());
+                assert_eq!(writes.load(Ordering::SeqCst), 0);
+                assert_eq!(std::fs::read(&side).unwrap(), old_bytes);
+                assert_eq!(load_from_path(&main), (initial.clone(), LoadStatus::Loaded));
+                assert_eq!(read_target(), OdinRefreshRate::Hz60);
+                assert_eq!(editor.stopped_retry_plan(failed), Some(plan));
+                assert_eq!(editor.stopped_retry_plan(failed + 1), None);
+                if attempt == "different-visit" {
+                    editor.observe_refresh_edit_view(RefreshEditView { visit: Some(3), ..view });
+                    editor.observe_refresh_edit_view(view);
+                    assert_eq!(editor.stopped_retry_plan(failed), None);
+                    continue;
+                }
+                previous = failed;
+            }
+            // No forced flush: subscribe to the same queued save as the real explicit Retry row.
+            editor.persist_to(main.clone(), None, false, retry);
+            let gate = editor.stopped_refresh_readback(plan, previous, retry).unwrap();
+            if attempt == "closed-retry" {
+                drop(editor); // The flushed main revision remains real; the old retry loses its editor.
+                assert!(send(gate).is_err());
+                assert_eq!(writes.load(Ordering::SeqCst), 0);
+                assert_eq!(read_target(), OdinRefreshRate::Hz60);
+                continue;
+            }
+            if attempt == "different-login" {
+                editor.saver.flush();
+                editor.observe_save_session(ProfileSaveSession { login: 12, ..owner });
+            } else if attempt == "superseded" {
+                editor.persist_to(main.clone(), None, true, false); // same data, different revision
+            }
+            let receipt = send(gate);
+            if matches!(attempt, "different-login" | "superseded") {
+                assert!(receipt.is_err());
+                assert_eq!(writes.load(Ordering::SeqCst), 0);
+                assert_eq!(read_target(), OdinRefreshRate::Hz60);
+                continue;
+            }
+            assert_eq!(receipt.unwrap().observed_live, None);
+            assert_eq!(writes.load(Ordering::SeqCst), 1);
+            assert_eq!(read_target(), OdinRefreshRate::Hz120);
+            assert_eq!(load_from_path(&main), (editor.store.clone(), LoadStatus::Loaded));
+            assert_eq!(editor.store.active_profile(Some(77)), initial.active_profile(Some(77)));
+            assert_eq!(editor.store.global, initial.global);
+            editor.poll_save_receipts();
+            assert!(editor.stopped_retry_plan(editor.saver.next_gen).is_none());
+        }
+    }
 
     #[test]
     fn w94_p02b05_refresh_target_plans_and_syncs_60hz_120hz_auto_across_scopes() {
