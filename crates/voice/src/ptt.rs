@@ -431,6 +431,48 @@ mod tests {
     }
 
     #[test]
+    fn m43t_pad_owner_and_binding_cut_keeps_only_fresh_reenabled_edge() {
+        let before = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let after = PadCall { owner: 13, epoch: 14, generation: 15,
+            target: PadTarget::Room { group: 1, room: 2 } };
+        let (left, right) = ("PadL3", "PadR3");
+        let mut held = Held::new();
+        let root = held.replace_root_binding(held.root_generation, Some("Mouse4")).unwrap();
+        assert!(held.publish_root(root, "Mouse4", true));
+        let mouse = held.state("Mouse4");
+
+        let old_lease = held.pad_generation;
+        assert!(held.publish_pad(old_lease, before, left, true));
+        let old = held.state(left);
+        assert!(held.activity_is_current(left, before, old.epoch));
+        held.retire_pad(); // leaving the input scope cuts the first owner's hold
+        let disabled = held.pad_generation;
+        assert!(!held.state(left).down);
+        assert!(held.state(left).pad_call.is_none());
+        assert!(!held.activity_is_current(left, before, old.epoch));
+        assert!(!held.publish_pad(old_lease, before, left, true)); // queued repeat
+        assert!(!held.publish_pad(old_lease, before, left, false)); // late release
+
+        held.retire_pad(); // re-enter with the successor owner and binding
+        let current_lease = held.pad_generation;
+        assert!(!held.publish_pad(disabled, after, right, true));
+        assert!(!held.state(left).down && !held.state(right).down);
+        assert!(held.publish_pad(current_lease, after, right, false)); // the reader's fresh neutral
+        assert!(held.publish_pad(current_lease, after, right, true));
+        let fresh = held.state(right);
+        assert!(held.activity_is_current(right, after, fresh.epoch));
+        assert!(!held.activity_is_current(right, before, fresh.epoch));
+        assert!(held.publish_pad(current_lease, after, right, true));
+        assert!(!held.publish_pad(old_lease, before, left, false));
+        assert!(!held.publish_pad(current_lease, before, right, false));
+        assert_eq!(held.state(right), fresh);
+        assert!(held.publish_pad(current_lease, after, right, false));
+        assert!(!held.activity_is_current(right, after, fresh.epoch));
+        assert!(held.state(right).pad_call.is_none());
+        assert_eq!(held.state("Mouse4"), mouse); // pad-only cut never retargets ROOT
+    }
+
+    #[test]
     fn w36_pad_revoke_discards_held_identity_and_old_edges() {
         let mut h = Held::new();
         let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Room {group: 1, room: 2} };
