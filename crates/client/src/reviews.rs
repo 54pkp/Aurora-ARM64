@@ -77,9 +77,67 @@ pub async fn load_filtered(app_id: AppId, language: &str, cursor: &str, filter: 
         return Err(format!("Steam said {}", resp.status()));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let mut page = parse(&v)?;
-    // An echoed opaque cursor is not a continuation; do not request it again.
-    if page.cursor.as_deref() == Some(cursor) {
+    // Validate against the exact sent selector, including the "all" and
+    // empty-language compatibility paths; never read the live locale again.
+    parse_requested(&v, app_id, input["languages"][0].as_str().unwrap_or_default(), cursor)
+}
+
+fn review_number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+/// Only a response consistent with the current read may advance its cursor.
+/// Keep the compatibility parser permissive for optional metadata; rejected
+/// reads use the existing history's error/retry path instead of merging rows.
+fn parse_requested(v: &Value, app_id: AppId, language: &str, cursor: &str) -> Result<AppReviews, String> {
+    let response = v.get("response").unwrap_or(v);
+    let incomplete = || "Steam didn't return reviews for this game".to_string();
+    // App identity is not supplied on every review record. An explicitly
+    // supplied conflicting or malformed identity is not safe to ignore,
+    // even when this row's recommendation id repeats a valid row.
+    let matches_app = |value: &Value| {
+        ["appid", "app_id"].into_iter().all(|key| {
+            value.get(key).filter(|field| !field.is_null())
+                .is_none_or(|field| review_number(field) == Some(u64::from(app_id)))
+        })
+    };
+    if !matches_app(response) {
+        return Err(incomplete());
+    }
+    if let Some(rows) = response["reviews"].as_array() {
+        for row in rows {
+            if !matches_app(row)
+                || row.get("language").filter(|field| !field.is_null()).is_some_and(|field| {
+                    field.as_str().is_none_or(|actual| actual.is_empty() || (language != "all" && actual != language))
+                })
+                || review_number(&row["recommendationid"]).is_none_or(|id| id == 0)
+                || row["review"].as_str().is_none()
+                || row["voted_up"].as_bool().is_none()
+            {
+                // No silent omission of incomplete rows, fabricated negative
+                // votes, or mixed-game reviews into the current visit.
+                return Err(incomplete());
+            }
+        }
+    }
+    let mut page = parse(v)?;
+    let next = page.cursor.as_deref();
+    let advances = next.is_some_and(|next| next != cursor);
+    let first = cursor == "*";
+    let total = review_number(&response["query_summary"]["total_reviews"]);
+    if (page.items.is_empty() && advances)
+        || (first && page.items.is_empty() && total.is_some_and(|n| n > 0))
+        || (first && advances && total.is_none_or(|n| n < page.items.len() as u64))
+        || (first && next == Some(cursor) && total.is_some_and(|n| n > page.items.len() as u64))
+    {
+        // An advancing empty page and a first page with no usable total
+        // cannot prove completion. In particular Big Picture relies on the
+        // first total to offer the continuation. Never invent it.
+        return Err(incomplete());
+    }
+    // A non-advancing opaque cursor at the end is already exhausted (and
+    // prior-page cycles are separately fenced by the view's history).
+    if next == Some(cursor) {
         page.cursor = None;
     }
     Ok(page)
@@ -91,7 +149,7 @@ pub fn parse(v: &Value) -> Result<AppReviews, String> {
     let v = v.get("response").unwrap_or(v);
     let incomplete = || "Steam didn't return reviews for this game".to_string();
     let s = &v["query_summary"];
-    let number = |x: &Value| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()));
+    let number = review_number;
     let num = |x: &Value| number(x).unwrap_or(0);
     let rows = match v.get("reviews") {
         Some(Value::Array(rows)) => rows.as_slice(),
@@ -329,6 +387,75 @@ mod tests {
         assert!(super::record_profile_rows(&mut seen.clone(), &mut total.clone(), &page(&[11,12,13], 12)).is_err());
         assert!(super::record_profile_rows(&mut seen, &mut total, &page(&[11,12,13], 0)).is_ok());
         assert_eq!(super::page_complete(2, 3, total.unwrap()), Ok(true));
+    }
+
+    // Call the same request-bound parser used by both production feeds.
+    #[test]
+    fn m44d_requested_page_rejects_incomplete_empty_or_unusable_continuation() {
+        use serde_json::json;
+        let read = |v: &serde_json::Value, cursor| super::parse_requested(v, 570, "english", cursor);
+        let row = json!({"recommendationid": "8", "review": "valid", "voted_up": false});
+        let advancing_empty = json!({"response":{"reviews":[],"cursor":"next"}});
+        assert!(read(&advancing_empty, "*").is_err());
+        assert!(read(&advancing_empty, "prev").is_err());
+        assert!(read(&json!({"reviews":[],"query_summary":{"total_reviews":9}}), "*").is_err());
+        assert!(read(&json!({"reviews":[row.clone()],"cursor":"next"}), "*").is_err());
+        assert!(read(&json!({"reviews":[row.clone()],"cursor":"next","query_summary":{"total_reviews":0}}), "*").is_err());
+        assert!(read(&json!({"reviews":[row.clone()],"cursor":"*","query_summary":{"total_reviews":9}}), "*").is_err());
+
+        let first = read(&json!({"reviews":[row.clone()],"cursor":"next+opaque/value=",
+            "query_summary":{"total_reviews":"9"}}), "*").unwrap();
+        assert_eq!(first.total, 9);
+        assert_eq!(first.items[0].id, "8");
+        assert!(!first.items[0].recommended);
+        assert_eq!(first.cursor.as_deref(), Some("next+opaque/value="));
+
+        // Later pages are allowed to omit the first-page totals. An echoed
+        // cursor is exhausted; a real empty terminal result is not an error.
+        let last = read(&json!({"reviews":[row],"cursor":"prev"}), "prev").unwrap();
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.cursor, None);
+        let end = read(&json!({"reviews":[],"cursor":"prev"}), "prev").unwrap();
+        assert!(end.items.is_empty() && end.cursor.is_none());
+        let zero = read(&json!({"query_summary":{"total_reviews":"0"},"reviews":[]}), "*").unwrap();
+        assert_eq!(zero.total, 0);
+        assert!(zero.items.is_empty() && zero.cursor.is_none());
+    }
+
+    #[test]
+    fn m44d_requested_page_binds_explicit_game_and_filter_without_inventing_optional_fields() {
+        use serde_json::json;
+        let good = json!({"recommendationid":"0042", "appid":"570", "language":"english",
+            "review":" expected ", "voted_up":true});
+        let optional_absent = json!({"recommendationid":43,"review":"","voted_up":false});
+        let page = json!({"response":{"appid":570,"reviews":[good.clone(),optional_absent],
+            "cursor":"next","query_summary":{"total_reviews":3}}});
+        let result = super::parse_requested(&page, 570, "english", "*").unwrap();
+        assert_eq!(result.items.iter().map(|r| (r.id.as_str(), r.text.as_str(), r.recommended))
+            .collect::<Vec<_>>(), [("42", "expected", true), ("43", "", false)]);
+        assert_eq!(result.items[0].author, 0); // optional metadata remains optional
+        assert_eq!(result.cursor.as_deref(), Some("next"));
+        let mut wrong_envelope = page.clone();
+        wrong_envelope["response"]["appid"] = json!(571);
+        assert!(super::parse_requested(&wrong_envelope,570,"english","*").is_err());
+        for invalid_row in [
+            json!({"recommendationid":42,"appid":571,"review":"wrong app duplicate","voted_up":true}),
+            json!({"recommendationid":44,"app_id":"571","review":"wrong app","voted_up":true}),
+            json!({"recommendationid":44,"appid":"bad","review":"malformed app","voted_up":true}),
+            json!({"recommendationid":44,"language":"french","review":"wrong language","voted_up":true}),
+            json!({"recommendationid":44,"review":"missing vote"}),
+            json!({"recommendationid":44,"voted_up":true}),
+            json!({"review":"missing id","voted_up":true}),
+        ] {
+            let bad = json!({"reviews":[good.clone(), invalid_row], "cursor":"next"});
+            assert!(super::parse_requested(&bad,570,"english","prev").is_err(), "{bad}");
+        }
+        // An explicit all-language selector accepts a different valid
+        // language, still requiring the same game and complete review row.
+        let mixed = json!({"reviews":[good.clone(), {"recommendationid":44,"language":"french",
+            "review":"autre","voted_up":true}, good]});
+        let all = super::parse_requested(&mixed,570,"all","prev").unwrap();
+        assert_eq!(all.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["42","44"]);
     }
 
     /// Live check against Steam: `cargo test -p client live_review_feed -- --ignored`.
