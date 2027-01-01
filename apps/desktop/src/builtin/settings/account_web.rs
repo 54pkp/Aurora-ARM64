@@ -174,6 +174,14 @@ impl Handoff {
 
     pub(crate) fn family_trigger(&mut self, ui: &Ui, ctx: &Ctx, trigger: &egui::Response) {
         self.restore_origin(trigger);
+        #[cfg(test)]
+        if self.capture.is_some() {
+            // A post-pass read_response can still resolve the preceding layout.
+            // Bind the actual painted rectangle to this button and this pass.
+            let key = egui::Id::unique(("family-web-test-hit", trigger.id));
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(key, (pass, trigger.interact_rect)));
+        }
         if trigger.clicked() && self.pending.is_none() {
             self.request(ui, ctx, Site::Family);
             if self.pending.is_some() { self.origin = Some(trigger.id); }
@@ -285,11 +293,12 @@ mod tests {
                 let rows = if rows.iter().any(|(label, _)| label.ends_with(t!("Open on Steam"))) { rows }
                     else { frames.paint(&mut page, &state, Some(17), vec![]) };
                 let pos = rows.iter().find(|(label, _)| label.ends_with(t!("Open on Steam"))).expect("visible real child Steam trigger").1;
-                let click = |frames: &mut Frames, page: &mut AccountPages| {
-                    frames.paint(page, &state, Some(17), vec![egui::Event::PointerMoved(pos), event(pos, true)]);
-                    frames.paint(page, &state, Some(17), vec![event(pos, false)]);
+                let click = |frames: &mut Frames, page: &mut AccountPages, visit, pos: egui::Pos2| {
+                    frames.paint(page, &state, Some(visit), vec![egui::Event::PointerMoved(pos), event(pos, true)]);
+                    assert!(page.web.pending.is_none(), "a press alone must not hand off");
+                    frames.paint(page, &state, Some(visit), vec![event(pos, false)]);
                 };
-                click(&mut frames, &mut page);
+                click(&mut frames, &mut page, 17, pos);
                 if !client::STANDALONE_ARM {
                     assert_eq!(page.web.capture.as_deref(), Some(&[Intent::Open(Site::Family)][..]));
                     assert!(page.web.pending.is_none());
@@ -307,16 +316,60 @@ mod tests {
                     pressed, repeat: false, modifiers: egui::Modifiers::NONE };
                 frames.paint(&mut page, &state, Some(17), vec![esc(true)]);
                 assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(false));
-                frames.paint(&mut page, &state, Some(17), vec![esc(false)]);
+                let returned = frames.paint(&mut page, &state, Some(17), vec![esc(false)]);
                 assert!(frames.gui.memory(|m| m.has_focus(origin)));
                 assert!(page.web.capture.as_ref().unwrap().is_empty());
-                click(&mut frames, &mut page);
+
+                // Returning focus can scroll the family form. Two different buttons
+                // carry this caption: use the painted opener, not its pre-dialog pixels.
+                let hit_key = egui::Id::unique(("family-web-test-hit", origin));
+                let (pass, opener) = frames.gui.data(|d| d.get_temp::<(u64, egui::Rect)>(hit_key))
+                    .expect("returned family button");
+                assert_eq!(pass.checked_add(1), Some(frames.gui.cumulative_pass_nr()),
+                    "the original opener must be present in the final return pass");
+                let fresh_pos = returned.iter().find_map(|(label, pos)| {
+                    (label.ends_with(t!("Open on Steam")) && opener.contains(*pos))
+                        .then_some(*pos)
+                }).expect("the original button must still have a visible Steam label");
+                click(&mut frames, &mut page, 17, fresh_pos);
                 assert!(page.web.pending.is_some());
+                assert_eq!(page.web.origin, Some(origin), "the same family button must reopen");
                 frames.paint(&mut page, &state, None, vec![]); // PIN/drawer owns this frame
-                frames.paint(&mut page, &state, Some(18), vec![]);
+                let fresh_visit = frames.paint(&mut page, &state, Some(18), vec![]);
                 assert!(page.web.pending.is_none() && page.web.restore.is_none());
                 assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(false));
                 assert!(page.web.capture.as_ref().unwrap().is_empty());
+
+                // A fresh visit may open a new prompt; losing window focus revokes it.
+                // The release from that old gesture may neither reopen nor dispatch.
+                let new_pos = fresh_visit.iter().find(|(label, _)| label.ends_with(t!("Open on Steam")))
+                    .expect("visible family action in a new visit").1;
+                click(&mut frames, &mut page, 18, new_pos);
+                assert!(page.web.pending.is_some());
+                frames.paint(&mut page, &state, Some(18), vec![egui::Event::WindowFocused(false)]);
+                assert!(page.web.pending.is_none() && page.web.origin.is_none() && page.web.restore.is_none());
+                let active = frames.paint(&mut page, &state, Some(18),
+                    vec![egui::Event::WindowFocused(true), event(new_pos, false)]);
+                assert!(page.web.pending.is_none());
+                assert_eq!(frames.gui.data(|d| d.get_temp::<bool>(key)), Some(false));
+                assert!(page.web.capture.as_ref().unwrap().is_empty());
+
+                // A newly armed, explicit confirmation yields exactly one offline intent.
+                let ready_pos = active.iter().find(|(label, _)| label.ends_with(t!("Open on Steam")))
+                    .expect("visible family action after refocus").1;
+                click(&mut frames, &mut page, 18, ready_pos);
+                assert!(page.web.pending.is_some());
+                let actions = frames.paint(&mut page, &state, Some(18), vec![]);
+                // The first matching shape is the heading; the action follows the notice.
+                let open_pos = actions.iter().rfind(|(label, _)| label == t!("Open in browser"))
+                    .expect("visible confirmation action").1;
+                frames.paint(&mut page, &state, Some(18), vec![egui::Event::PointerMoved(open_pos), event(open_pos, true)]);
+                assert!(page.web.capture.as_ref().unwrap().is_empty());
+                frames.paint(&mut page, &state, Some(18), vec![event(open_pos, false)]);
+                assert!(page.web.pending.is_none());
+                assert_eq!(page.web.capture.as_deref(), Some(&[Intent::Open(Site::Family)][..]));
+                frames.paint(&mut page, &state, Some(18), vec![event(open_pos, false)]);
+                assert_eq!(page.web.capture.as_deref(), Some(&[Intent::Open(Site::Family)][..]));
             }
         });
     }
