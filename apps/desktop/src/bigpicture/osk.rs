@@ -2771,10 +2771,15 @@ impl OskState {
         self.activity_ime_composing = false;
     }
 
+    /// Other Activity editors have no verified Wayland transaction source.
+    pub(super) fn route_activity_ime(&mut self, ctx: &egui::Context, target: Id) {
+        self.route_activity_ime_from(ctx, target, false);
+    }
+
     /// Normalize the actual platform commit in event order, without saving
     /// preedit characters. A late commit from the old target cannot insert.
     #[allow(deprecated)] // Accept older backends’ Enabled/Disabled, too.
-    pub(super) fn route_activity_ime(&mut self, ctx: &egui::Context, target: Id) {
+    pub(super) fn route_activity_ime_from(&mut self, ctx: &egui::Context, target: Id, native_wayland: bool) {
         use egui::{Event, ImeEvent, Key};
         let live = self.active_target == Some(target) && self.chat_selection_surface_current(ctx)
             && self.chat_selection_surface.is_some_and(|s| s.activity) && super::handoff::focused(ctx);
@@ -2805,21 +2810,31 @@ impl OskState {
                 [n.checked_sub(1),n.checked_add(1)].into_iter().flatten()
                     .any(|k| matches!(events.get(k),Some(Event::Ime(ImeEvent::Commit(text))) if value==text))
             }).collect();
+            // Wayland text-input-v3 Done queues an empty Preedit(None) immediately
+            // before every Commit, even for a direct commit without a candidate.
+            // winit drains that queue before RedrawRequested. Keep this receipt
+            // for its adjacent event only, not for an unrelated later frame.
+            let mut wayland_commit_prefix = false;
             for (n,event) in events.into_iter().enumerate() {
+                let paired = std::mem::take(&mut wayland_commit_prefix);
                 match event {
-                    Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel
+                    Event::Ime(ImeEvent::Preedit {text, active_range_chars}) if live && !replay && !cancel
                         && (!retired || !terminal) =>
                     {
-                        if !retired { self.activity_ime_armed = true; }
                         self.activity_ime_composing = !text.is_empty();
+                        if !retired {
+                            self.activity_ime_armed = !native_wayland || self.activity_ime_composing;
+                            wayland_commit_prefix = native_wayland && text.is_empty() && active_range_chars.is_none();
+                        }
                     }
                     Event::Ime(ImeEvent::Commit(text)) => {
-                        if live && !replay && !cancel && !replacement && self.activity_ime_armed && !text.is_empty() {
+                        if live && !replay && !cancel && !replacement && (self.activity_ime_armed || paired) && !text.is_empty() {
                             i.events.push(Event::Text(text));
                         }
                         self.activity_ime_armed=false; self.activity_ime_composing=false;
                     }
-                    Event::Ime(ImeEvent::Enabled) if live && !replay && !cancel && !retired => self.activity_ime_armed=true,
+                    // egui-winit does not forward Enabled on the Wayland path.
+                    Event::Ime(ImeEvent::Enabled) if !native_wayland && live && !replay && !cancel && !retired => self.activity_ime_armed=true,
                     Event::Ime(ImeEvent::Disabled | ImeEvent::DeleteSurrounding {..}) => {
                         self.activity_ime_armed=false; self.activity_ime_composing=false;
                     }
@@ -3106,6 +3121,47 @@ mod w52_activity_edit_restore_tests {
         assert!(step(vec![p("mixed"), c("late"), t("late")], false).is_empty());
         assert!(step(vec![p(""), p("fresh")], false).is_empty());
         assert_eq!(step(vec![t("ok"), c("ok"), t("ok")], false), ["ok"]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn w53_m41q_activity_clear_requires_native_transaction_provenance() {
+        use egui::{Event, ImeEvent};
+        let p = |s: &str| Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None });
+        let c = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+        let t = |s: &str| Event::Text(s.into());
+        for native_wayland in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let target = Id::unique(("m41q-native-clear", native_wayland));
+            let mut k = OskState::local_draft();
+            k.bind_activity_cursor(target, "AB", None);
+            let mut step = |events, retire| {
+                let mut texts = Vec::new();
+                let mut out = ctx.run_ui(input(events), |_| {
+                    if retire { k.retire_occluded_activity_input(); }
+                    k.observe_activity_selection(&ctx, target);
+                    k.route_activity_ime_from(&ctx, target, native_wayland);
+                    texts = ctx.input(|i| i.events.iter().filter_map(|e| match e {
+                        Event::Text(s) => Some(s.clone()), _ => None,
+                    }).collect());
+                });
+                textures.finish(&mut out);
+                texts
+            };
+            assert!(step(vec![p("old")], true).is_empty());
+            assert!(step(vec![p("ni")], false).is_empty());
+            assert!(step(vec![p("")], false).is_empty());
+            // Unknown backends need not deliver the native pair in one egui input.
+            let without_receipt = if native_wayland { vec![] } else { vec!["same"] };
+            assert_eq!(step(vec![c("same"), t("same")], false), without_receipt);
+            assert!(step(vec![Event::Ime(ImeEvent::Disabled)], false).is_empty());
+            assert!(step(vec![Event::Ime(ImeEvent::Enabled)], false).is_empty());
+            assert_eq!(step(vec![c("same")], false), without_receipt);
+            assert_eq!(step(vec![p(""), c("same"), t("same"), p(""), c("same")], false), ["same", "same"]);
+            assert_eq!(step(vec![t("same")], false), ["same"]);
+        }
     }
 
     #[test]
