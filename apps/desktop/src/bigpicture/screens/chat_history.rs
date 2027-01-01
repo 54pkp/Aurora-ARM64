@@ -2864,16 +2864,21 @@ mod tests {
             // for both direct messages and group rooms.
             if mode >= 10 && matches!(target, ChatTarget::Friend(_)) { continue; }
             let mut proved = false;
-            // Geometry search over fixed short actual viewports, not timing or
-            // warm-up retries. Both kinds must have a real omitted parent paint.
-            for height in [520.0, 560.0, 600.0, 640.0, 680.0, 720.0, 760.0] {
+            let mut open_parent_painted = false;
+            // The preference is a multiplier, not the pixel scale of the ROOT page.
+            // At width 760 the original 520..760 hosts can still paint history with
+            // the ordinary tray open. Keep them as controls. The compact hosts span
+            // both layouts (a DM voice row is not guaranteed for a group), including
+            // the 44-point hit floor. No extra idle frames or forced parent clip.
+            for height in [760.0, 520.0, 560.0, 600.0, 640.0, 680.0, 720.0,
+                400.0, 352.0, 324.0, 288.0, 240.0] {
                 app.state = client::State::default();
                 if mode >= 10 {
                     app.chat_tab_restore_session = Session::default();
                     app.prefs.chat_tab_restore = Saved::default();
                 }
                 app.state.steam_id = owner;
-                if mode >= 4 { app.state.account = "synthetic".into(); }
+                app.state.account = "synthetic".into();
                 app.state.launch_epoch = 17;
                 app.state.phase = client::state::Phase::LoggedIn;
                 app.state.link = client::Link::Online;
@@ -3017,20 +3022,17 @@ mod tests {
                         // direct chat_page draw or a manually minted receipt.
                         bp.frame(app, ui, &mut actions);
                         paint_only = bp.chat_picker_back_paint_only(app, ui.ctx(), target);
-                        if matches!(mode, 6 | 7) && bp.focus.exists(chat_history_id())
+                        if bp.focus.exists(chat_history_id())
                             && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
                             hit = first_live_wheel_hit(ui.ctx(), chat_history_id());
                         }
                     });
                     textures.finish(&mut output);
-                    if matches!(mode, 6 | 7) {
-                        // Match the real Steam transcript background to this retained
-                        // pass's enabled history hit; never aim at screen centre or
-                        // substitute the clipped hit height for the layout's full height.
-                        last_body.set(hit.and_then(|hit| first_live_wheel_body(&output, hit,
-                            super::super::super::steam_skin_views::STEAM_BG_DEEP)));
-                        wheel_sample.set(sample);
-                    }
+                    // The same retained hit + actual submitted background distinguish an
+                    // open tray with a still-visible parent from a genuine omission.
+                    last_body.set(hit.and_then(|hit| first_live_wheel_body(&output, hit,
+                        super::super::super::steam_skin_views::STEAM_BG_DEEP)));
+                    if matches!(mode, 6 | 7) { wheel_sample.set(sample); }
                     assert!(actions.is_empty());
                     assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
                     let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
@@ -3050,9 +3052,19 @@ mod tests {
                     }
                     (history, paint_only)
                 };
-                let _ = step(&mut bp, &mut app, true, vec![], vec![]);
-                let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { continue; };
-                let Some((top, ..)) = layout.laid.get(3) else { continue; };
+                let (seeded, _) = step(&mut bp, &mut app, true, vec![], vec![]);
+                assert!(ctx.viewport_id() == egui::ViewportId::ROOT && bp.active && !bp.in_game()
+                    && bp.is_steam_skin() && !app.demo && is_signed_in(&app.state)
+                    && crate::offline_ui::session_owner(&app.state) == Some(owner));
+                assert_eq!(bp.page(), Page::Chat(target), "first real host frame left the synthetic chat");
+                assert_eq!(bp.chat_for, Some(target));
+                assert!(bp.chat_visible(target, &ctx) && bp.drafts.accepts_picker_owner(&app.state));
+                assert!(seeded.picker_origin_frame.is_none_or(|frame| seeded.reading.is_some_and(|r| r.frame == frame))
+                    && seeded.picker_reading.is_none(), "seed cannot mint a covered reader");
+                let layout = bp.chat_layout_cache.as_ref().filter(|l| l.target == target)
+                    .expect("first real host frame did not lay the synthetic history");
+                assert_eq!(layout.laid.len(), 10, "wrong initial history projection: {target:?} {height}");
+                let (top, ..) = &layout.laid[3];
                 let old_pos = (*top - 12.0).max(0.0);
                 let alternate = if mode >= 8 {
                     // Capture a genuinely painted different anchor, not the
@@ -3084,7 +3096,20 @@ mod tests {
                 }
                 bp.focus.current = Some(opener);
                 let (covered, _) = step(&mut bp, &mut app, false, vec![Press::Y], vec![]);
-                if covered.picker_reading.is_none() { continue; }
+                let Some(held) = covered.picker_reading else {
+                    // An open tray by itself does not prove it hid the parent.
+                    if bp.chat_emoticon_picker && !bp.drafts.quick_chat_open() && last_body.get().is_some() {
+                        open_parent_painted |= height >= 520.0;
+                        assert!(!covered.picker_read_hold);
+                    }
+                    continue;
+                };
+                assert!(bp.chat_emoticon_picker && !bp.drafts.quick_chat_open());
+                assert!(last_body.get().is_none() && covered.reading.is_none(), "covered parent still painted");
+                assert_eq!(reading.frame.checked_add(1), Some(held.covered_frame));
+                assert_eq!(held.position.frame, reading.frame);
+                assert_eq!(held.position.pos, reading.pos);
+                assert_eq!(held.position.anchors, reading.anchors);
                 let (covered, _) = step(&mut bp, &mut app, false, vec![], vec![]);
                 assert!(covered.picker_reading.is_some() && covered.reading.is_none());
                 assert!(bp.chat_emoticon_picker);
@@ -3263,8 +3288,10 @@ mod tests {
                     .expect("same unique visible row survived the earlier arrival");
                 assert!((restored.inset - old.inset).abs() <= 1.0);
                 if mode < 2 || mode >= 4 { assert_eq!(bp.focus.current, Some(opener)); }
-                // The subsequently independent wheel owns the read position.
-                let events = vec![Event::PointerMoved(view.center()), Event::MouseWheel {
+                // Aim at the actual, live parent. In a short ROOT the window
+                // centre can be over a voice/header row instead of the transcript.
+                let (_, ink) = last_body.get().expect("returned live transcript and enabled history hit");
+                let events = vec![Event::PointerMoved(ink.center()), Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0),
                     modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
                 }];
@@ -3307,6 +3334,7 @@ mod tests {
                 proved = true;
                 break;
             }
+            assert!(open_parent_painted, "missing ordinary open-tray / visible-parent control: {target:?} mode {mode} scale {scale}");
             assert!(proved, "no actual short ordinary-picker-covered parent for {target:?} mode {mode} scale {scale}");
         }
         }
