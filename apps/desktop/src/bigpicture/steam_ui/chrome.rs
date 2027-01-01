@@ -1858,18 +1858,6 @@ fn paint_detail_blur(ui: &Ui, bar: Rect, app_id: model::AppId, opacity: f32) {
     }
 }
 
-fn is_media_page(page: &Page) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        matches!(page, Page::Media(_))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = page;
-        false
-    }
-}
-
 fn is_cancel_download_page(page: &Page) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -1882,27 +1870,28 @@ fn is_cancel_download_page(page: &Page) -> bool {
     }
 }
 
-fn steam_media_footer_prompts_inner(
+#[cfg(any(test, target_os = "linux"))]
+pub(in crate::bigpicture) fn steam_media_footer_prompts_inner(
     drawer_open: bool,
     modal_open: bool,
-    (x_hint, y_hint): (Option<String>, Option<String>),
+    actions: screens::SteamMediaFooterActions,
+    change_game: bool,
     back_label: &str,
 ) -> Vec<(Press, String)> {
+    use screens::SteamMediaOverlay as Overlay;
     let mut hints: Vec<(Press, String)> = Vec::with_capacity(6);
-    let show_options = x_hint.is_some() || y_hint.is_some();
     if !drawer_open && !modal_open {
         hints.push((Press::Guide, t!("Menu").into()));
-        if let Some(x) = x_hint {
-            hints.push((Press::X, x));
+        if actions.select_game {
+            hints.push((Press::X, if change_game {
+                i18n::steam_loc_or("#MediaManager_AppFilterChange_Footer", "Change Game")
+            } else { Overlay::SelectGame.footer_label() }));
         }
-        if let Some(y) = y_hint {
-            hints.push((Press::Y, y));
+        if actions.filter {
+            hints.push((Press::Y, Overlay::Filter.footer_label()));
         }
-        if show_options {
-            hints.push((
-                Press::Start,
-                i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options")),
-            ));
+        if actions.options {
+            hints.push((Press::Start, Overlay::Options.footer_label()));
         }
     }
     hints.push((Press::A, t!("Select").into()));
@@ -1912,8 +1901,9 @@ fn steam_media_footer_prompts_inner(
         back_label.into()
     };
     hints.push((Press::B, b_label));
-    // The grid owns all five right-hand actions. Keep other media states unchanged.
-    if !drawer_open && !modal_open && !show_options {
+    // Keep Quick Access for non-gallery surfaces, not as a replacement for
+    // the intentionally absent Options affordance on a cloud card.
+    if !drawer_open && !modal_open && actions == screens::SteamMediaFooterActions::default() {
         hints.push((Press::QuickAccess, t!("Quick Access").into()));
     }
     hints
@@ -1929,9 +1919,6 @@ fn steam_page_footer_prompts(
     back_label: &str,
     home: Option<HomeFooter>,
 ) -> Vec<(Press, String)> {
-    if is_media_page(page) {
-        return steam_media_footer_prompts_inner(drawer_open, modal_open, (x_hint, y_hint), back_label);
-    }
     if !drawer_open && !modal_open && matches!(page, Page::Tab(Tab::Home))
         && let Some(home) = home
     {
@@ -4675,6 +4662,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         back,
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
+    #[cfg(target_os = "linux")]
+    let hints = if let Page::Media(game) = &page {
+        let covered = drawer_open || bp.shortcut_picker.is_some();
+        let actions = screens::media::steam_footer_actions(bp, ui, f, *game);
+        steam_media_footer_prompts_inner(covered, modal_open, actions, *game != 0, back)
+    } else { hints };
     let mut hints = hints;
     apply_detail_row_footer_select(&mut hints, detail_row_footer_select(bp, ui, &page));
     if cancel_download_open && !drawer_open && !other_modal_open && !osk_open {
@@ -4821,6 +4814,10 @@ fn draw_footer_items_with_menu_cap(
 
     let hide_help_select = bp.focus_arbitrator.active_layer() == super::super::focus_arbitrator::ForegroundLayer::RightQam
         && bp.quick_access.as_ref().is_some_and(|qam| !qam.help_guide_allows_select_hint(ui.ctx()));
+    #[cfg(target_os = "linux")]
+    let media_f9 = base_bindings && !pad_mode && matches!(page, Page::Media(_));
+    #[cfg(not(target_os = "linux"))]
+    let media_f9 = false;
     let prompts: Vec<FooterPrompt<'_>> = hints
         .iter()
         .enumerate()
@@ -4829,6 +4826,9 @@ fn draw_footer_items_with_menu_cap(
         .map(|(idx, (press, label))| {
             let glyph = if !pad_mode && *press == Press::Guide && let Some(glyph) = menu_glyph {
                 glyph
+            } else if media_f9 && *press == Press::Start {
+                // The media body owns F9, not the generic menu binding.
+                SteamGlyph::KeyCap("F9")
             } else if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
@@ -8316,26 +8316,20 @@ mod tests {
             let media = steam_media_footer_prompts_inner(
                 false,
                 false,
-                (Some("选择游戏".into()), Some("筛选".into())),
+                screens::SteamMediaFooterActions::gallery(true),
+                false,
                 t!("Back"),
             );
             assert_eq!(media, expected);
-            #[cfg(target_os = "linux")]
-            assert_eq!(
-                steam_page_footer_prompts(
-                    &Page::Media(0),
-                    false,
-                    false,
-                    false,
-                    (Some("选择游戏".into()), Some("筛选".into())),
-                    t!("Back"),
-                    None,
-                ),
-                expected
+            let cloud = steam_media_footer_prompts_inner(
+                false, false, screens::SteamMediaFooterActions::gallery(false), false, t!("Back"),
             );
-
-            // Overlay open (no X/Y hints) omits Start Options while preserving localized Back.
-            let overlay = steam_media_footer_prompts_inner(false, false, (None, None), t!("Back"));
+            assert_eq!(cloud, expected.iter().filter(|(p, _)| *p != Press::Start).cloned().collect::<Vec<_>>());
+            // None of the three gallery commands belongs to the storage child
+            // or to the background of an internal overlay.
+            let overlay = steam_media_footer_prompts_inner(
+                false, false, screens::SteamMediaFooterActions::default(), false, t!("Back"),
+            );
             let overlay_presses: Vec<Press> = overlay.iter().map(|(p, _)| *p).collect();
             assert_eq!(
                 overlay_presses,
@@ -8347,7 +8341,8 @@ mod tests {
             let drawer = steam_media_footer_prompts_inner(
                 true,
                 false,
-                (Some("选择游戏".into()), Some("筛选".into())),
+                screens::SteamMediaFooterActions::gallery(true),
+                false,
                 "Close",
             );
             assert_eq!(

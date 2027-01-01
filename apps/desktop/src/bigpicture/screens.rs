@@ -335,25 +335,40 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
 }
 
 // One binding contract for both the Steam media footer and its overlay
-// dispatch. Start/F9 (or a context click) retains priority over face buttons.
+// dispatch. Each action has its own admission; X/Y never imply Options.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SteamMediaOverlay {
+pub(in crate::bigpicture) enum SteamMediaOverlay {
     SelectGame,
     Filter,
     Options,
 }
 
 #[cfg(any(test, target_os = "linux"))]
-impl SteamMediaOverlay {
-    fn from_footer_buttons(x: bool, y: bool, options: bool) -> Option<Self> {
-        if options { Some(Self::Options) }
-        else if x { Some(Self::SelectGame) }
-        else if y { Some(Self::Filter) }
-        else { None }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::bigpicture) struct SteamMediaFooterActions {
+    pub select_game: bool,
+    pub filter: bool,
+    pub options: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SteamMediaFooterActions {
+    pub fn gallery(options: bool) -> Self {
+        Self { select_game: true, filter: true, options }
     }
 
-    fn footer_label(self) -> String {
+    pub fn dispatch(self, x: bool, y: bool, start: bool, f9: bool) -> Option<SteamMediaOverlay> {
+        if self.options && (start || f9) { Some(SteamMediaOverlay::Options) }
+        else if self.select_game && x { Some(SteamMediaOverlay::SelectGame) }
+        else if self.filter && y { Some(SteamMediaOverlay::Filter) }
+        else { None }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SteamMediaOverlay {
+    pub fn footer_label(self) -> String {
         // Prefer the installed Steam catalog. Exact offline fallbacks for
         // these tokens (RE extractor) cover all five supported locales.
         use i18n::Lang::*;
@@ -374,7 +389,7 @@ impl SteamMediaOverlay {
 
 #[cfg(test)]
 mod re5_media_footer_tests {
-    use super::SteamMediaOverlay as Overlay;
+    use super::{SteamMediaFooterActions as Actions, SteamMediaOverlay as Overlay};
 
     #[test]
     fn re5_media_footer_tokens_match_single_dispatch_and_priorities() {
@@ -388,11 +403,18 @@ mod re5_media_footer_tests {
             (false, true, true, Some(Overlay::Options)),
             (true, true, true, Some(Overlay::Options)),
         ] {
-            assert_eq!(Overlay::from_footer_buttons(x, y, options), expected);
+            let local = Actions::gallery(true);
+            assert_eq!(local.dispatch(x, y, options, false), expected);
+            assert_eq!(local.dispatch(x, y, false, options), expected);
+            let cloud = Actions::gallery(false);
+            let cloud_expected = if x { Some(Overlay::SelectGame) } else if y { Some(Overlay::Filter) } else { None };
+            assert_eq!(cloud.dispatch(x, y, options, false), cloud_expected);
+            assert_eq!(cloud.dispatch(x, y, false, options), cloud_expected);
+            assert_eq!(Actions::default().dispatch(x, y, options, options), None);
         }
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
-            assert_eq!(Overlay::from_footer_buttons(true, false, false).unwrap().footer_label(), "选择游戏");
-            assert_eq!(Overlay::from_footer_buttons(false, true, false).unwrap().footer_label(), "筛选");
+            assert_eq!(Actions::gallery(true).dispatch(true, false, false, false).unwrap().footer_label(), "选择游戏");
+            assert_eq!(Actions::gallery(true).dispatch(false, true, false, false).unwrap().footer_label(), "筛选");
             assert_eq!(Overlay::Options.footer_label(), "选项");
         });
         crate::builtin::with_language(i18n::Lang::English, || {
@@ -416,12 +438,6 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
                 Some(t!("Search games").into())
             }
         }
-        #[cfg(target_os = "linux")]
-        Page::Media(app_id) if steam_skin && !bp.media.overlay_open() => Some(if app_id != 0 {
-            i18n::steam_loc_or("#MediaManager_AppFilterChange_Footer", "Change Game")
-        } else {
-            SteamMediaOverlay::SelectGame.footer_label()
-        }),
         Page::Tab(Tab::Downloads) if steam_skin && !bp.in_game() => None,
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Filter").into()),
@@ -457,8 +473,6 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Sort").into()),
         Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
-        #[cfg(target_os = "linux")]
-        Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::Filter.footer_label()),
         Page::Tab(Tab::Downloads) if steam_skin && !bp.in_game() => Some(i18n::steam_loc_or("#Downloads_ChangeDevice", t!("Manage Downloads"))),
         Page::Tab(Tab::Downloads) if steam_skin => None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

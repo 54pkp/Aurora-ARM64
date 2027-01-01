@@ -6007,6 +6007,7 @@ fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnO
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     storage_visit: Option<StorageMediaVisit>,
+    footer_frame: Option<SteamMediaFooterFrame>,
     scope: Option<(u64, AppId, PathBuf)>,
     scope_login_epoch: u64,
     shared: bool,
@@ -9432,6 +9433,8 @@ impl Gallery {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
+    // Read-only storage, viewers and early returns do not publish gallery actions.
+    bp.media.footer_frame = None;
     clip_export::prune(&mut bp.media, f.app);
     if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
@@ -9442,6 +9445,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         return storage_media_page(bp,ui,f,id);
     }
     let gallery = &mut bp.media;
+    let footer_same_visit = gallery.preview_visit == Some(bp.page_focus_epoch);
     let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
         .is_some_and(|old| old != bp.page_focus_epoch);
     if visit_changed {
@@ -10552,7 +10556,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     }
 
     if steam_skin {
-        return page_steam(bp, ui, f, id, f.view, same);
+        return page_steam(bp, ui, f, id, f.view, same, footer_same_visit);
     }
 
     let mut stage_area = area;
@@ -10885,6 +10889,59 @@ struct MediaD01Scope {
     visit: u64,
     online: bool,
     game: AppId,
+}
+
+#[derive(Clone, Copy)]
+struct SteamMediaFooterFrame {
+    scope: MediaD01Scope,
+    viewport: egui::ViewportId,
+    pass: u64,
+    focus: Option<Id>,
+    actions: super::SteamMediaFooterActions,
+}
+
+impl SteamMediaFooterFrame {
+    fn read(self, scope: MediaD01Scope, viewport: egui::ViewportId, pass: u64,
+        focus: Option<Id>) -> super::SteamMediaFooterActions {
+        if (self.scope, self.viewport, self.pass, self.focus) == (scope, viewport, pass, focus) {
+            self.actions
+        } else {
+            super::SteamMediaFooterActions::default()
+        }
+    }
+}
+
+impl MediaD01Scope {
+    fn for_page(bp: &BigPicture, f: &Frame<'_>, game: AppId) -> Self {
+        Self { owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+            visit: bp.page_focus_epoch, online: f.app.state.online(), game }
+    }
+}
+
+pub(in crate::bigpicture) fn steam_footer_actions(bp: &BigPicture, ui: &Ui, f: &Frame<'_>,
+    game: AppId) -> super::SteamMediaFooterActions {
+    if bp.media.storage_visit.is_some() || bp.media.overlay_open() || !ui.is_enabled()
+        || !ui.is_visible() || ui.ctx().will_discard() {
+        return super::SteamMediaFooterActions::default();
+    }
+    let Some(frame) = bp.media.footer_frame else { return super::SteamMediaFooterActions::default(); };
+    frame.read(MediaD01Scope::for_page(bp, f, game), ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr(),
+        bp.focus.current)
+}
+
+fn steam_media_footer_projection(admitted: bool, rows: &[&SteamMediaRow], focus: Option<Id>,
+    painted_focus: Option<Id>, selection_ready: bool) -> (super::SteamMediaFooterActions, Option<usize>) {
+    use super::SteamMediaFooterActions as Actions;
+    if !admitted { return (Actions::default(), None); }
+    let mut matches = rows.iter().copied().filter(|row| Some(row.focus_id()) == focus);
+    let Some(row) = matches.next() else {
+        // Empty/neutral shelf can still open its existing Refresh/recording
+        // menu, but must not implicitly target the last selected local file.
+        return (Actions::gallery(true), None);
+    };
+    let local = matches.next().is_none() && row.cloud.is_none() && row.thumb.is_some()
+        && painted_focus == focus && selection_ready;
+    (Actions::gallery(local), local.then_some(row.index))
 }
 
 struct MediaD01Parent {
@@ -11798,14 +11855,12 @@ fn known_steam_media_game_name(app: &SteamApp, id: AppId) -> Option<&str> {
             .find_map(|g| nonblank_media_name(Some(&g.name))))
 }
 
-fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
+fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect,
+    same: bool, footer_same_visit: bool) -> f32 {
     use super::super::steam_skin::SpPalette;
 
     let scale = super::steam_views_scale(bp, ui, f);
-    let scope = MediaD01Scope {
-        owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
-        visit: bp.page_focus_epoch, online: f.app.state.online(), game: id,
-    };
+    let scope = MediaD01Scope::for_page(bp, f, id);
     let retired_overlay = bp.media.steam_overlay.is_some()
         && (!same || bp.media.d01_scope.is_some_and(|old| old != scope));
     if retired_overlay {
@@ -12490,11 +12545,29 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut confirmed_discard_req = None;
     let mut open_fullscreen_req = false;
 
-    // Footer & gamepad/keyboard overlay triggers:
-    // X -> Select Game (D01), Y -> Filter/Sort/Tab/Grid-List (D01), Start/F9/Right-Click -> Options (D01).
+    // Resolve after Grid/List has registered its current focus. The identical
+    // per-action projection is used by the same-frame dispatcher and chrome.
+    let focused = bp.focus.current;
+    let painted_anchor = focus_anchor.filter(|(tile, _)| Some(*tile) == focused);
     let has_focused_cloud = page_items.iter().any(|row| row.cloud.is_some()
-        && bp.focus.current == Some(row.focus_id()));
-    let f9_pressed = interact && ui.input(|i| i.key_pressed(egui::Key::F9));
+        && focused == Some(row.focus_id()));
+    let card_edge = tile_play_origin.is_some() || bp.media.select_index.is_some()
+        || retry_local_requested || retry_cloud_requested || open_options_for_tile.is_some();
+    let edge_live = interact && same && footer_same_visit && next_tab.is_none() && !bp.focus.moved
+        && !card_edge && !projection_changed && f.lt == f.rt && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx());
+    let (footer_actions, footer_origin) = steam_media_footer_projection(edge_live, &page_items,
+        focused, painted_anchor.map(|(tile, _)| tile), bp.media.selection_ready(same));
+    bp.media.footer_frame = Some(SteamMediaFooterFrame {
+        scope, viewport: ui.ctx().viewport_id(), pass: ui.ctx().cumulative_pass_nr(),
+        focus: focused, actions: footer_actions,
+    });
+    // Repaint after a setup/reveal/change frame with no live bindings.
+    if browse && same && (!footer_same_visit || projection_changed || bp.focus.moved || card_edge || f.lt != f.rt) {
+        ui.ctx().request_repaint();
+    }
+    let f9_pressed = edge_live && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
     if let Some((idx, tile_id, fraction)) = open_options_for_tile {
         // The modal owns the context-clicked card and its visible pose.
         bp.media.steam_shelf_focus_anchor = fraction.map(|y| (tile_id, y));
@@ -12502,17 +12575,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
         bp.media.remember_d01_local_card(Some(idx));
         ui.ctx().request_repaint();
-    } else if interact && same && next_tab.is_none() && !bp.focus.moved {
-        if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, !has_focused_cloud && (f.start || f9_pressed)) {
-            let origin = page_items.iter().find(|row| row.cloud.is_none() && bp.focus.current == Some(row.focus_id()))
-                .map(|row| row.index)
-                .or_else(|| (overlay == SteamMediaOverlay::Options && has_entry).then_some(active_idx));
-            bp.media.steam_shelf_focus_anchor =
-                focus_anchor.filter(|(tile, _)| bp.focus.current == Some(*tile));
-            bp.media.open_steam_overlay(&mut bp.focus, overlay);
-            bp.media.remember_d01_local_card(origin);
-            ui.ctx().request_repaint();
-        }
+    } else if let Some(overlay) = footer_actions.dispatch(f.x, f.y, f.start, f9_pressed) {
+        bp.media.steam_shelf_focus_anchor = painted_anchor;
+        bp.media.open_steam_overlay(&mut bp.focus, overlay);
+        bp.media.remember_d01_local_card(footer_origin);
+        ui.ctx().request_repaint();
     }
 
     if interact && same && next_tab.is_none() && !bp.media.media_modal_open() && (f.lt != f.rt) {
@@ -17621,6 +17688,88 @@ mod tests {
                 title: String::new(), game_name: String::new(), timestamp: String::new(),
                 clip_duration: Some("0:02".to_owned()), local_only: true,
             },
+        }
+    }
+
+    #[test]
+    fn w53_media_footer_projects_current_local_cloud_and_non_gallery_focus() {
+        use super::SteamMediaOverlay as Overlay;
+        use crate::bigpicture::screens::SteamMediaFooterActions as Actions;
+
+        let local = synthetic_strip_row("fake/local.png", 100, 3);
+        let cloud = SteamMediaRow {
+            cloud: Some(super::CloudShot {
+                key: "offline-fixture".into(), owner: 71, file_id: 88, app_id: 42,
+                title: "fixture".into(), raw_title: "fixture".into(), preview: None,
+                full: None, created: 10, size: 1,
+            }),
+            thumb: None,
+            ..synthetic_strip_row("fake/unused.png", 99, 3)
+        };
+        let local_focus = Some(local.focus_id());
+        let cloud_focus = Some(cloud.focus_id());
+        let rows = [&local, &cloud];
+        let project = |live, focus, painted, ready| super::steam_media_footer_projection(live, &rows, focus, painted, ready);
+
+        let (actions, origin) = project(true, local_focus, local_focus, true);
+        assert_eq!(origin, Some(3));
+        assert_eq!(actions.dispatch(true, true, true, false), Some(Overlay::Options));
+        assert_eq!(actions.dispatch(false, false, false, true), Some(Overlay::Options));
+        let (cloud_actions, cloud_origin) = project(true, cloud_focus, cloud_focus, true);
+        assert_eq!(cloud_origin, None, "cloud must never use a matching local index");
+        assert_eq!(cloud_actions.dispatch(false, false, true, true), None);
+        assert_eq!(cloud_actions.dispatch(true, false, false, true), Some(Overlay::SelectGame));
+        assert_eq!(cloud_actions.dispatch(false, true, true, false), Some(Overlay::Filter));
+        assert_eq!(project(true, local_focus, None, true), (Actions::gallery(false), None));
+        assert_eq!(project(true, local_focus, local_focus, false), (Actions::gallery(false), None));
+        assert_eq!(project(true, None, None, true), (Actions::gallery(true), None));
+        for owner in [None, cloud_focus, local_focus] {
+            assert_eq!(project(false, owner, owner, true), (Actions::default(), None));
+        }
+        // The receipt is not transferable to another focus, pass, account,
+        // viewport or visit, even if that new scene has the same action labels.
+        let scope = super::MediaD01Scope { owner: 71, login: 3, visit: 4, online: false, game: 42 };
+        let viewport = egui::ViewportId::ROOT;
+        let receipt = super::SteamMediaFooterFrame { scope, viewport, pass: 20, focus: local_focus, actions };
+        assert_eq!(receipt.read(scope, viewport, 20, local_focus), actions);
+        assert_eq!(receipt.read(scope, viewport, 20, cloud_focus), Actions::default());
+        assert_eq!(receipt.read(scope, viewport, 21, local_focus), Actions::default());
+        assert_eq!(receipt.read(super::MediaD01Scope { visit: 5, ..scope }, viewport, 20, local_focus), Actions::default());
+        assert_eq!(receipt.read(super::MediaD01Scope { login: 4, ..scope }, viewport, 20, local_focus), Actions::default());
+        assert_eq!(receipt.read(scope, egui::ViewportId::from_hash_of("fake view"), 20, local_focus), Actions::default());
+
+        // Real footer shaping and F9 edge extraction share the projected
+        // action set. This is independent of network, media files, or a device.
+        use crate::bigpicture::{input::{Press, take_footer_key}, steam_ui::chrome::steam_media_footer_prompts_inner};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (projected, covered, expected) in [
+            (actions, false, vec![Press::X, Press::Y, Press::Start]),
+            (cloud_actions, false, vec![Press::X, Press::Y]),
+            (Actions::default(), false, vec![]),
+            (Actions::default(), true, vec![]),
+        ] {
+            let event = |pressed| egui::Event::Key {
+                key: egui::Key::F9, physical_key: Some(egui::Key::F9), pressed,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            };
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![event(true)], ..Default::default() },
+                |ui| {
+                    let hints = steam_media_footer_prompts_inner(covered, false, projected, false, "Back");
+                    let f9 = take_footer_key(ui.ctx(), egui::Key::F9);
+                    result = Some((hints, projected.dispatch(false, false, false, f9), f9));
+                });
+            textures.finish(&mut out);
+            let (hints, dispatched, f9) = result.unwrap();
+            assert!(f9);
+            assert_eq!(hints.iter().filter_map(|(p, _)|
+                matches!(p, Press::X | Press::Y | Press::Start).then_some(*p)).collect::<Vec<_>>(), expected);
+            assert!(hints.iter().any(|(p, _)| *p == Press::A));
+            assert!(hints.iter().any(|(p, _)| *p == Press::B));
+            assert_eq!(dispatched, expected.contains(&Press::Start).then_some(Overlay::Options));
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![event(false)], ..Default::default() }, |_| {});
+            textures.finish(&mut out);
         }
     }
 
