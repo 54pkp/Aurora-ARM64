@@ -552,4 +552,57 @@ mod preview_tests {
         }
     }
 
+
+    #[test]
+    fn w53_m46r_wire_readback_keeps_new_same_second_sources_unread() {
+        use crate::notification_receipt::{ConfirmedNotificationReads, NotificationFetch};
+
+        let wire = |id, source, read| {
+            let mut notice = row(id, read);
+            notice.timestamp = Some(120);
+            notice.body_data = Some(format!(r#"{{"title":"Same caption","source_appid":{source}}}"#));
+            notice
+        };
+        let fetch = |declared_unread: Option<u32>, rows: &[proto::webui::SteamNotificationData]| {
+            let items: Vec<_> = rows.iter().map(convert).collect();
+            let unread = declared_unread.unwrap_or_else(|| items.iter().filter(|n| !n.read).count() as u32);
+            NotificationFetch {
+                declared_unread,
+                data: model::Notifications { unread, items, ..Default::default() },
+            }
+        };
+        let old = wire(7, 70, false);
+        let readback = wire(7, 70, true);
+        let fresh_a = wire(8, 80, false);
+        let fresh_b = wire(9, 90, false);
+        let scope = (3, 12);
+        let mut receipts = ConfirmedNotificationReads::default();
+        let mut confirmed = fetch(Some(0), std::slice::from_ref(&readback));
+        receipts.merge(scope, &mut confirmed, [7].into_iter());
+        assert_eq!(confirmed.frozen_ids(), Some(vec![]));
+
+        let mut stale = fetch(None, &[fresh_b.clone(), old.clone(), fresh_a.clone(),
+            old.clone(), fresh_a.clone()]);
+        receipts.merge(scope, &mut stale, std::iter::empty());
+        assert_eq!(stale.data.unread, 3, "fallback counts unread raw rows before presentation dedup");
+        assert_eq!(stale.frozen_ids(), None, "duplicate and missing total cannot authorize bulk read");
+        assert_eq!(stale.data.items.iter().map(|n| (n.id, n.source_app, n.read)).collect::<Vec<_>>(),
+            [(9, Some(90), false), (7, Some(70), true), (8, Some(80), false),
+             (7, Some(70), true), (8, Some(80), false)]);
+
+        let mut exact = fetch(Some(3), &[fresh_b.clone(), old.clone(), fresh_a.clone()]);
+        receipts.merge(scope, &mut exact, std::iter::empty());
+        assert_eq!(exact.data.unread, 2);
+        assert_eq!(exact.frozen_ids(), Some(vec![8, 9]));
+
+        let mut popups = PreviewHistory::default();
+        assert!(popups.popup_previews_at(scope.0, &[readback], |_| None, Some(120)).is_empty());
+        let burst = [fresh_b, old, fresh_a.clone(), fresh_a];
+        let shown = popups.popup_previews_at(scope.0, &burst, |_| None, Some(120));
+        assert_eq!(shown.iter().map(|n| (n.id, n.source_app, n.read)).collect::<Vec<_>>(),
+            [(9, Some(90), false), (8, Some(80), false)]);
+        assert!(popups.popup_previews_at(scope.0, &burst, |_| None, Some(120)).is_empty());
+        assert!(burst.iter().all(|n| !n.read()), "popup receipts cannot mutate inbox flags");
+    }
+
 }

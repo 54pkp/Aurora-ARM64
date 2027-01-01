@@ -7,7 +7,7 @@
 //! Unit tests exercise the scheduler with in-memory output, never audio or processes.
 
 use super::ReaderSettings;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const MAX_LABEL_BYTES: usize = 512;
@@ -292,6 +292,10 @@ impl Mailbox {
         }
     }
 
+    fn readout_failed(&self, supported: bool) -> bool {
+        self.settings.enabled && (self.failed || !supported)
+    }
+
     fn accepts_public_focus(&self, supported: bool) -> bool {
         // Keep publishing valid targets throughout the cooldown. Waiting to
         // publish until the timer expires could re-offer a stationary row.
@@ -566,14 +570,139 @@ fn speech_params(settings: ReaderSettings, lang: i18n::Lang, classic: bool) -> S
 }
 
 #[derive(Default)]
+struct StatusWakeGate {
+    retired: bool,
+    in_flight: usize,
+}
+
+struct StatusWake {
+    repaint: Box<dyn Fn() + Send + Sync>,
+    gate: Mutex<StatusWakeGate>,
+    idle: Condvar,
+}
+
+impl StatusWake {
+    fn notify(&self) {
+        let flight = {
+            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.retired {
+                return;
+            }
+            gate.in_flight += 1;
+            StatusWakeFlight(self)
+        };
+        (self.repaint)();
+        drop(flight);
+    }
+
+    fn retire(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.retired = true;
+        let _idle = self.idle
+            .wait_while(gate, |gate| gate.in_flight != 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct StatusWakeFlight<'a>(&'a StatusWake);
+
+impl Drop for StatusWakeFlight<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.in_flight -= 1;
+        if gate.in_flight == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+type StatusWakeSlot = Mutex<Weak<StatusWake>>;
+
+/// Owned by the live ROOT host, not by the process-wide reader. Retirement
+/// drains any already leased repaint and prevents later dispatch.
+pub(crate) struct StatusWakeRegistration {
+    slot: Weak<StatusWakeSlot>,
+    target: Arc<StatusWake>,
+}
+
+impl Drop for StatusWakeRegistration {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.upgrade() {
+            let mut registered = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if registered.ptr_eq(&Arc::downgrade(&self.target)) {
+                *registered = Weak::new();
+            }
+        }
+        self.target.retire();
+    }
+}
+
+#[derive(Default)]
 struct Engine {
     state: Mutex<Mailbox>,
     changed: Condvar,
+    status_wake: Arc<StatusWakeSlot>,
 }
 
 impl Engine {
     fn lock(&self) -> MutexGuard<'_, Mailbox> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn subscribe_status_wake(&self, repaint: impl Fn() + Send + Sync + 'static) -> StatusWakeRegistration {
+        let target = Arc::new(StatusWake {
+            repaint: Box::new(repaint),
+            gate: Mutex::default(),
+            idle: Condvar::new(),
+        });
+        let previous = {
+            let mut registered = self.status_wake.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *registered, Arc::downgrade(&target))
+        };
+        if let Some(previous) = previous.upgrade() {
+            previous.retire();
+        }
+        StatusWakeRegistration { slot: Arc::downgrade(&self.status_wake), target }
+    }
+
+    fn update_readout<T>(&self, supported: bool, update: impl FnOnce(&mut Mailbox) -> T) -> T {
+        let (result, target) = {
+            let mut state = self.lock();
+            let previous = state.readout_failed(supported);
+            let result = update(&mut state);
+            let target = if previous != state.readout_failed(supported) {
+                // Capture the consumer at the transition, not a replacement
+                // host that may register after the mailbox is unlocked.
+                self.status_wake.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+            } else {
+                None
+            };
+            (result, target)
+        };
+        if let Some(target) = target {
+            // Neither mailbox, registration slot nor gate is held here.
+            target.notify();
+        }
+        result
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_worker_probe(&self, revision: u64, available: bool) {
+        self.update_readout(true, |state| state.finish_probe(revision, available));
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_worker_speech(
+        &self,
+        generation: u64,
+        language: i18n::Lang,
+        receipt: OutputReceipt,
+        drained: bool,
+        now: Instant,
+    ) {
+        self.update_readout(true, |state| {
+            state.finish_drained_at(generation, language, receipt, drained, now);
+        });
     }
 }
 
@@ -582,15 +711,21 @@ fn engine() -> &'static Engine {
     ENGINE.get_or_init(Engine::default)
 }
 
+/// Register the live ROOT's repaint request only. The callback must not
+/// synchronously retire its own registration; ROOT owns that lifecycle.
+/// Registration does not replay the state: ROOT already reads it on paint.
+pub(crate) fn subscribe_status_wake(repaint: impl Fn() + Send + Sync + 'static) -> StatusWakeRegistration {
+    engine().subscribe_status_wake(repaint)
+}
+
 /// Publish the current locally persisted, explicitly enabled preference.
 /// The hot path is only an in-memory mailbox update. Initial enable can
 /// create one sleeping background thread; it alone performs process I/O.
 pub(crate) fn set_current(settings: ReaderSettings) {
     let engine = engine();
-    let changed = {
-        let mut state = engine.lock();
+    let changed = engine.update_readout(cfg!(all(target_os = "linux", not(test))), |state| {
         state.configure(settings, i18n::language())
-    };
+    });
     if changed {
         engine.changed.notify_one();
         #[cfg(all(target_os = "linux", not(test)))]
@@ -694,8 +829,7 @@ pub(crate) fn accepts_public_focus() -> bool {
 /// This is an unavailable/error indication, not a claim that sound reached
 /// the speakers. A current successful reprobe clears only backend absence.
 pub(crate) fn failed() -> bool {
-    let state = engine().lock();
-    state.settings.enabled && (state.failed || !cfg!(all(target_os = "linux", not(test))))
+    engine().lock().readout_failed(cfg!(all(target_os = "linux", not(test))))
 }
 
 #[cfg(target_os = "linux")]
@@ -708,7 +842,7 @@ fn ensure_worker(engine: &'static Engine) {
         .spawn(move || linux::run(engine))
         .is_err()
     {
-        engine.lock().worker_start_failed();
+        engine.update_readout(true, Mailbox::worker_start_failed);
     }
 }
 
@@ -829,11 +963,11 @@ mod linux {
             match next(engine) {
                 Ready::Probe(revision) => {
                     let available = available();
-                    engine.lock().finish_probe(revision, available);
+                    engine.finish_worker_probe(revision, available);
                 }
                 Ready::Speech(job) => {
                     let (result, drained) = render(engine, &job);
-                    engine.lock().finish_drained_at(
+                    engine.finish_worker_speech(
                         job.generation, i18n::language(), result, drained, Instant::now(),
                     );
                 }
@@ -985,6 +1119,131 @@ mod linux {
             let (_state, _) = engine.changed.wait_timeout(state, POLL)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+#[cfg(test)]
+mod status_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn on() -> ReaderSettings {
+        ReaderSettings { enabled: true, ..Default::default() }
+    }
+
+    fn initial_probe(engine: &Engine, now: Instant) -> u64 {
+        let mut state = engine.lock();
+        assert!(state.configure_at(on(), i18n::Lang::English, now));
+        state.take_probe().expect("initial synthetic backend probe")
+    }
+
+    #[test]
+    fn readout_probe_wake_is_distinct_current_and_outside_reader_locks() {
+        let engine = Arc::new(Engine::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let _bound = engine.subscribe_status_wake({
+            let engine = Arc::downgrade(&engine);
+            let observed = observed.clone();
+            move || {
+                let engine = engine.upgrade().unwrap();
+                let failed = engine.state.try_lock().unwrap().readout_failed(true);
+                let wake = engine.status_wake.try_lock().unwrap().upgrade().unwrap();
+                assert!(wake.gate.try_lock().is_ok(), "lease gate held through wake");
+                observed.lock().unwrap().push(failed);
+            }
+        });
+        let revision = initial_probe(&engine, Instant::now());
+        let count = || observed.lock().unwrap().len();
+        assert_eq!(count(), 0, "registration and initial healthy state are quiet");
+        // Both stale outcomes, a duplicate unavailable result, and a
+        // duplicate successful probe are non-transitions.
+        engine.finish_worker_probe(revision.wrapping_sub(1), false);
+        assert_eq!(count(), 0);
+        engine.finish_worker_probe(revision, false);
+        engine.finish_worker_probe(revision, false);
+        engine.finish_worker_probe(revision.wrapping_sub(1), true);
+        assert_eq!(*observed.lock().unwrap(), [true]);
+        let due = engine.lock().unavailable_until.expect("unchanged retry deadline");
+        assert!(matches!(
+            engine.lock().next_work(due, i18n::Lang::English),
+            Work::Probe(retry) if retry == revision
+        ));
+        engine.finish_worker_probe(revision, true);
+        engine.finish_worker_probe(revision, true);
+        assert_eq!(*observed.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn readout_failure_recovery_and_cancel_use_current_worker_receipts_only() {
+        let engine = Engine::default();
+        let count = Arc::new(AtomicUsize::new(0));
+        let _bound = engine.subscribe_status_wake({
+            let count = count.clone();
+            move || { count.fetch_add(1, Ordering::SeqCst); }
+        });
+        let en = i18n::Lang::English;
+        let now = Instant::now();
+        let revision = initial_probe(&engine, now);
+        engine.finish_worker_probe(revision, true);
+        let take = |at| {
+            let mut state = engine.lock();
+            assert_eq!(state.admit("Public synthetic row", at, en), SpeechAdmission::Claimed);
+            state.take_speech().unwrap().generation
+        };
+        let cancelled = take(now);
+        assert!(engine.lock().revoke_if_live());
+        engine.finish_worker_speech(cancelled, en, OutputReceipt::Failed, true, now);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let failed = take(now);
+        engine.finish_worker_speech(failed, en, OutputReceipt::NonZeroOrTimedOut, true, now);
+        engine.finish_worker_speech(failed, en, OutputReceipt::Failed, true, now);
+        engine.finish_worker_probe(revision, true);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(engine.lock().readout_failed(true), "probe must not clear output failure");
+        let later = now + DRAINED_OUTPUT_RETRY_COOLDOWN;
+        let retried = take(later);
+        engine.finish_worker_speech(retried, en, OutputReceipt::Success, true, later);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        let undrained = take(later + FOCUS_SETTLE);
+        assert!(engine.lock().revoke_if_live());
+        engine.finish_worker_speech(undrained, en, OutputReceipt::Interrupted, false, later);
+        assert_eq!(count.load(Ordering::SeqCst), 3, "unreaped output remains unavailable");
+        engine.finish_worker_probe(revision, true);
+        assert!(engine.lock().readout_failed(true));
+        assert_eq!(count.load(Ordering::SeqCst), 3, "unreaped failure is not cleared");
+        engine.update_readout(true, |state| state.configure_at(ReaderSettings::default(), en, later));
+        assert!(!engine.lock().readout_failed(true));
+        assert_eq!(count.load(Ordering::SeqCst), 4, "off hides the failure readout");
+    }
+
+    #[test]
+    fn readout_old_targets_and_destroyed_consumer_cannot_repaint() {
+        let engine = Engine::default();
+        let before = Arc::new(AtomicUsize::new(0));
+        let first = engine.subscribe_status_wake({
+            let before = before.clone();
+            move || { before.fetch_add(1, Ordering::SeqCst); }
+        });
+        let previous = first.target.clone();
+        let after = Arc::new(AtomicUsize::new(0));
+        let successor = engine.subscribe_status_wake({
+            let after = after.clone();
+            move || { after.fetch_add(1, Ordering::SeqCst); }
+        });
+        // A worker could already have captured the old target before it
+        // was replaced. Retiring the old handle must not clear the successor.
+        previous.notify();
+        drop(first);
+        assert_eq!(before.load(Ordering::SeqCst), 0);
+        let revision = initial_probe(&engine, Instant::now());
+        engine.finish_worker_probe(revision, false);
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+        let captured = successor.target.clone();
+        drop(successor);
+        assert!(engine.status_wake.lock().unwrap().upgrade().is_none());
+        captured.notify();
+        engine.finish_worker_probe(revision, true);
+        assert_eq!(after.load(Ordering::SeqCst), 1);
     }
 }
 

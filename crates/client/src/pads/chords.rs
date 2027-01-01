@@ -256,8 +256,9 @@ pub struct GuideChordRecognizer {
     force_close_hold: Option<ForceCloseHold>,
     /// Active key-repeat tracker for held brightness/volume chords.
     active_repeat: Option<RepeatState>,
-    /// Last one-shot chord (or bare Guide menu) action and timestamp for switch-bounce debouncing.
-    last_action_fired: Option<(GuideChordAction, u64)>,
+    /// Per-action switch-bounce timestamps; the mask distinguishes a fire at t=0 from no fire.
+    one_shot_fired_at_ms: [u64; 6],
+    one_shot_seen: u8,
     /// Whether the most recent [`Self::on_button`] event was swallowed.
     last_event_swallowed: bool,
 }
@@ -287,7 +288,8 @@ impl GuideChordRecognizer {
             cheat_sheet_shown: false,
             force_close_hold: None,
             active_repeat: None,
-            last_action_fired: None,
+            one_shot_fired_at_ms: [0; 6],
+            one_shot_seen: 0,
             last_event_swallowed: false,
         }
     }
@@ -308,7 +310,7 @@ impl GuideChordRecognizer {
         self.cheat_sheet_shown = false;
         self.force_close_hold = None;
         self.active_repeat = None;
-        self.last_action_fired = None;
+        self.one_shot_seen = 0;
         self.last_event_swallowed = false;
     }
 
@@ -593,14 +595,8 @@ impl GuideChordRecognizer {
             && !cheat_sheet_shown
             && now_ms.saturating_sub(since) < self.config.cheat_sheet_hold_ms
         {
-            if let Some((last_action, last_ms)) = self.last_action_fired
-                && last_action == GuideChordAction::OpenSteamMenu
-                && now_ms.saturating_sub(last_ms) < DEFAULT_CHORD_DEBOUNCE_MS
-            {
-                return None;
-            }
-            self.last_action_fired = Some((GuideChordAction::OpenSteamMenu, now_ms));
-            Some(GuideChordAction::OpenSteamMenu)
+            let action = GuideChordAction::OpenSteamMenu;
+            self.admit_one_shot(action, now_ms).then_some(action)
         } else {
             None
         }
@@ -665,16 +661,34 @@ impl GuideChordRecognizer {
             });
         } else {
             self.active_repeat = None;
-            if let Some((last_action, last_ms)) = self.last_action_fired
-                && last_action == action
-                && now_ms.saturating_sub(last_ms) < DEFAULT_CHORD_DEBOUNCE_MS
-            {
+            if !self.admit_one_shot(action, now_ms) {
                 return None;
             }
-            self.last_action_fired = Some((action, now_ms));
         }
 
         Some(action)
+    }
+
+    fn admit_one_shot(&mut self, action: GuideChordAction, now_ms: u64) -> bool {
+        use GuideChordAction::*;
+        let slot = match action {
+            ToggleQuickAccess => 0,
+            ToggleOnScreenKeyboard => 1,
+            CaptureScreenshot => 2,
+            ToggleMagnifier => 3,
+            CyclePerformanceOverlay => 4,
+            OpenSteamMenu => 5,
+            _ => return true,
+        };
+        let bit = 1 << slot;
+        if self.one_shot_seen & bit != 0
+            && now_ms.saturating_sub(self.one_shot_fired_at_ms[slot]) < DEFAULT_CHORD_DEBOUNCE_MS
+        {
+            return false;
+        }
+        self.one_shot_fired_at_ms[slot] = now_ms;
+        self.one_shot_seen |= bit;
+        true
     }
 
     fn poll_button_hold(
@@ -1273,6 +1287,96 @@ mod tests {
             menu_rec.on_button(GamepadButton::Guide, false, 220),
             Some(GuideChordAction::OpenSteamMenu)
         );
+    }
+
+
+    #[test]
+    fn overlapping_one_shots_cannot_overwrite_each_others_debounce() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        // Replay both ingress formats. Guide and A first share timestamp zero;
+        // X overlaps A, then A bounces while X is still down.
+        for snapshots in [false, true] {
+            let mut rec = GuideChordRecognizer::new();
+            let mut mask = 0;
+            let mut edge = |rec: &mut GuideChordRecognizer, button: GamepadButton, down, at| {
+                if !snapshots {
+                    return rec.on_button(button, down, at).into_iter().collect::<Vec<_>>();
+                }
+                if down {
+                    mask |= button.bit();
+                } else {
+                    mask &= !button.bit();
+                }
+                rec.update_xinput_mask(mask, at)
+            };
+            assert!(edge(&mut rec, Guide, true, 0).is_empty());
+            assert_eq!(edge(&mut rec, A, true, 0), vec![ToggleQuickAccess]);
+            assert_eq!(edge(&mut rec, X, true, 5), vec![ToggleOnScreenKeyboard]);
+            assert!(edge(&mut rec, A, false, 8).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, A, true, 10).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, A, false, 12).is_empty());
+            // A's own exact threshold, not the time of X or the suppressed bounce.
+            assert_eq!(
+                edge(&mut rec, A, true, DEFAULT_CHORD_DEBOUNCE_MS),
+                vec![ToggleQuickAccess]
+            );
+            assert!(edge(&mut rec, Guide, false, 31).is_empty());
+            assert!(rec.should_swallow_button(A) && rec.should_swallow_button(X));
+            assert!(edge(&mut rec, A, false, 32).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(edge(&mut rec, X, false, 33).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(!rec.should_swallow_button(A) && !rec.should_swallow_button(X));
+        }
+    }
+
+    #[test]
+    fn bare_guide_debounce_survives_an_intervening_chord() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        let mut rec = GuideChordRecognizer::new();
+        assert_eq!(rec.on_button(Guide, true, 100), None);
+        assert_eq!(rec.on_button(Guide, false, 102), Some(OpenSteamMenu));
+        assert_eq!(rec.on_button(Guide, true, 105), None);
+        assert_eq!(rec.on_button(A, true, 106), Some(ToggleQuickAccess));
+        assert_eq!(rec.on_button(Guide, false, 107), None);
+        assert_eq!(rec.on_button(A, false, 108), None);
+        assert_eq!(rec.on_button(Guide, true, 110), None);
+        assert_eq!(rec.on_button(Guide, false, 113), None);
+        assert_eq!(rec.on_button(Guide, true, 130), None);
+        assert_eq!(rec.on_button(Guide, false, 132), Some(OpenSteamMenu));
+    }
+
+    #[test]
+    fn disconnect_without_releases_resets_all_one_shot_debounce() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        let mut rec = GuideChordRecognizer::new();
+        assert!(rec.update_xinput_mask(Guide.bit(), 100).is_empty());
+        assert_eq!(
+            rec.update_xinput_mask(Guide.bit() | A.bit() | X.bit(), 102),
+            vec![ToggleQuickAccess, ToggleOnScreenKeyboard]
+        );
+        assert!(rec.should_swallow_button(A) && rec.should_swallow_button(X));
+        // Disconnect delivers no key-up. A fresh sample for the next device
+        // must not inherit the Guide hold or either action's debounce.
+        rec.reset();
+        assert!(!rec.is_guide_held());
+        assert!(!rec.should_swallow_button(A) && !rec.should_swallow_button(X));
+        assert!(rec.tick(103).is_empty());
+        assert_eq!(
+            rec.update_xinput_mask(Guide.bit() | A.bit() | X.bit(), 105),
+            vec![ToggleQuickAccess, ToggleOnScreenKeyboard]
+        );
+        assert!(rec.update_xinput_mask(A.bit() | X.bit(), 106).is_empty());
+        assert!(rec.update_xinput_mask(0, 107).is_empty());
+        assert!(!rec.should_swallow_button(A) && !rec.should_swallow_button(X));
     }
 
     #[test]

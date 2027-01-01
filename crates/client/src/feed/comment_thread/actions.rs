@@ -739,4 +739,159 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn m46r_feed_reply_retires_old_older_page_and_does_not_duplicate() {
+        let target = target();
+        let writes = Cell::new(0);
+        let post = |start, total, ids: &[u64]| {
+            let mut wire = WirePage {
+                actor: Some(target.actor),
+                thread_id: Some(55),
+                start: Some(start),
+                count: Some(ids.len() as i32),
+                total: Some(total),
+                kind: Some(STATUS_THREAD),
+                feature: Some(u64::from(target.post_id)),
+                can_post: Some(true),
+                ..Default::default()
+            };
+            wire.comments = ids
+                .iter()
+                .map(|&id| WireComment {
+                    id: Some(id),
+                    author: Some(if id == 66 {
+                        target.view.viewer
+                    } else {
+                        target.actor
+                    }),
+                    timestamp: Some(7),
+                    text: Some(
+                        if id == 66 {
+                            "synthetic reply"
+                        } else {
+                            "same second"
+                        }
+                        .into(),
+                    ),
+                    ..Default::default()
+                })
+                .collect();
+            wire
+        };
+        let old_head: Vec<_> = (101..=116).rev().collect();
+        let before = || post(0, 18, &old_head);
+        let mut new_head = vec![66];
+        new_head.extend_from_slice(&old_head[..15]);
+        let old_first = checked_page(&target, None, before()).unwrap();
+        let old_cursor = old_first.next.unwrap();
+        let old_tail = read_scoped(
+            &target,
+            Some(&old_cursor),
+            || true,
+            |req| {
+                assert_eq!(req.steamid, Some(target.actor));
+                assert_eq!(req.postid, Some(u64::from(target.post_id)));
+                ready(Ok(CPlayerGetPostedStatusResponse {
+                    accountid: Some(model::steam_id_to_account(target.actor)),
+                    postid: Some(u64::from(target.post_id)),
+                    status_text: Some("fixture parent".into()),
+                    appid: Some(target.app),
+                    ..Default::default()
+                }))
+            },
+            |req| {
+                assert_eq!(req.start, Some(15));
+                ready(Ok(post(15, 18, &[101, 100, 99])))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            old_tail
+                .comments
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [100, 99]
+        );
+        let retired = FriendThreadReceipt {
+            owner: target.clone(),
+            attempt: 10,
+            result: Ok(old_tail),
+            confirmed_withdrawal: false,
+        };
+        let prepare = || {
+            run(
+                &target,
+                ActionPhase::Prepare(reply()),
+                || true,
+                || ready(Witness::from_wire(&target, before())),
+                |_| {
+                    writes.set(writes.get() + 1);
+                    ready(Ok(post_ack()))
+                },
+            )
+        };
+        let ActionResult::Review(cancelled) = prepare().await.unwrap() else {
+            panic!("prepare is read-only");
+        };
+        assert!(matches!(
+            run(
+                &target,
+                ActionPhase::Confirm(cancelled),
+                || false,
+                || ready(Witness::from_wire(&target, before())),
+                |_| {
+                    writes.set(writes.get() + 1);
+                    ready(Ok(post_ack()))
+                }
+            )
+            .await,
+            Err(Error::Retired)
+        ));
+        assert_eq!(writes.get(), 0);
+        let ActionResult::Review(offer) = prepare().await.unwrap() else {
+            panic!("prepare is read-only");
+        };
+        let mut reads = VecDeque::from([before(), post(0, 19, &new_head)]);
+        let result = run(&target, ActionPhase::Confirm(offer), || true,
+                || ready(Witness::from_wire(&target, reads.pop_front().unwrap())),
+                |mutation| {
+                    assert!(matches!(mutation, Mutation::Reply(req) if req.text.as_deref() == Some("synthetic reply")));
+                    writes.set(writes.get() + 1);
+                    ready(Ok(MutationReceipt::Reply(PostReply {
+                        comment: Some(66),
+                        thread: Some(55),
+                        count: Some(19),
+                        upvotes: Some(0),
+                    })))
+                }).await.unwrap();
+        assert!(matches!(
+            result,
+            ActionResult::Confirmed(FriendThreadActionEffect::ReplyPosted {
+                comment_id: 66,
+                total: 19
+            })
+        ));
+        assert_eq!(writes.get(), 1);
+        assert!(reads.is_empty());
+        assert!(retired.into_current(Some((&target, 11))).is_none());
+        let updated_tail = || post(15, 19, &[102, 101, 100, 99]);
+        assert!(matches!(
+            checked_page(&target, Some(&old_cursor), updated_tail()),
+            Err(Failure::PageChanged)
+        ));
+        let mut first = checked_page(&target, None, post(0, 19, &new_head)).unwrap();
+        let cursor = first.next.take().unwrap();
+        let tail = checked_page(&target, Some(&cursor), updated_tail()).unwrap();
+        assert!(tail.next.is_none());
+        first.comments.extend(tail.comments);
+        let mut expected = vec![66];
+        expected.extend((99..=116).rev());
+        assert_eq!(
+            first.comments.iter().map(|row| row.id).collect::<Vec<_>>(),
+            expected
+        );
+    }
 }

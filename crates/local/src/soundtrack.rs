@@ -702,6 +702,93 @@ mod tests {
     }
 
     #[test]
+    fn keeps_same_title_on_distinct_discs_in_numeric_track_order() {
+        let tmp = TempDir::new("distinct-disc-paths");
+        let ost_dir = tmp.path().join("Lib/steamapps/music/Path Identity OST");
+        write_file(&ost_dir.join("Disc 10/Track 2.flac"), b"last");
+        write_file(&ost_dir.join("Disc 2/Track 11.flac"), b"middle");
+        write_file(&ost_dir.join("Disc 2/Track 2.flac"), b"first");
+
+        let album = enumerate_soundtrack_tracks(&ost_dir).expect("enumerate synthetic album");
+        let tracks: Vec<_> = album
+            .tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.disc_number,
+                    track.track_number,
+                    track.title.as_str(),
+                    track.relative_path.as_str(),
+                    track.path.as_path(),
+                    track.size_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(
+            tracks,
+            vec![
+                (
+                    Some(2),
+                    Some(2),
+                    "Track 2",
+                    "Disc 2/Track 2.flac",
+                    ost_dir.join("Disc 2/Track 2.flac").as_path(),
+                    5
+                ),
+                (
+                    Some(2),
+                    Some(11),
+                    "Track 11",
+                    "Disc 2/Track 11.flac",
+                    ost_dir.join("Disc 2/Track 11.flac").as_path(),
+                    6
+                ),
+                (
+                    Some(10),
+                    Some(2),
+                    "Track 2",
+                    "Disc 10/Track 2.flac",
+                    ost_dir.join("Disc 10/Track 2.flac").as_path(),
+                    4
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_scan_removes_only_the_exact_track_then_reads_its_replacement() {
+        let tmp = TempDir::new("fresh-rescan");
+        let ost_dir = tmp.path().join("Lib/steamapps/music/Fresh Scan OST");
+        let removed = ost_dir.join("CD 1/01 - Shared.ogg");
+        let survivor = ost_dir.join("CD 2/01 - Shared.ogg");
+        write_file(&removed, b"old");
+        write_file(&survivor, b"survivor");
+
+        let initial = enumerate_soundtrack_tracks(&ost_dir).expect("initial scan");
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial.tracks[0].path, removed);
+        assert_eq!(initial.tracks[1].path, survivor);
+        assert_eq!(initial.total_bytes(), 11);
+
+        fs::remove_file(&removed).expect("remove only one synthetic track");
+        let rescanned = enumerate_soundtrack_tracks(&ost_dir).expect("scan after removal");
+        assert_eq!(rescanned.tracks.as_slice(), &initial.tracks[1..]);
+        assert_eq!(rescanned.total_bytes(), 8);
+
+        write_file(&removed, b"replacement");
+        let replaced = enumerate_soundtrack_tracks(&ost_dir).expect("scan after replacement");
+        assert_eq!(replaced.len(), 2);
+        assert_eq!(replaced.tracks[0].path, initial.tracks[0].path);
+        assert_eq!(
+            replaced.tracks[0].relative_path,
+            initial.tracks[0].relative_path
+        );
+        assert_eq!(replaced.tracks[0].size_bytes, 11);
+        assert_eq!(replaced.tracks[1], initial.tracks[1]);
+        assert_eq!(replaced.total_bytes(), 19);
+    }
+
+    #[test]
     fn empty_soundtrack_dir_and_symlink_cycles_are_handled_safely() {
         let tmp = TempDir::new("empty-and-symlink");
         let empty_ost = tmp.path().join("Lib/steamapps/music/Empty OST");

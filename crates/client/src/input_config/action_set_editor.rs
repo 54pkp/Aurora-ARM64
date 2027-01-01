@@ -208,6 +208,107 @@ mod tests {
     }
 
     #[test]
+    fn m46r_reordered_equal_titles_copy_then_delete_layer_preserves_startup_and_siblings() {
+        use std::cell::Cell;
+
+        // Imported captions can coincide even though newly authored duplicate
+        // captions are rejected. The preset order is deliberately non-id order.
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "actions" { "Foot" { "title" "Play" } "Wheel" { "title" "Play" } }
+            "aurora_legacy_startup_set" "Wheel"
+            "preset" { "id" "1" "name" "Wheel" "aurora_ordinary_bindings" { "A" "pad Y" } }
+            "preset" { "id" "0" "name" "Foot" "aurora_ordinary_bindings" { "A" "pad X" } }
+        }"#).unwrap();
+        let other_layer = doc.add_authored_layer("Wheel", "Wheel Overlay").unwrap();
+        doc.set_authored_ordinary_binding("Wheel", Some(&other_layer), Control::B,
+            Some(&Output::Pad(Control::X))).unwrap();
+        assert_eq!(doc.editable_action_sets().unwrap(), vec![
+            ("Wheel".into(), "Play".into()), ("Foot".into(), "Play".into()),
+        ]);
+        let startup_map = doc.legacy_map();
+        assert_eq!(startup_map.0[&Control::A], vec![Output::Pad(Control::Y)]);
+        let foot_map = doc.legacy_map_for_set(Some("Foot"), &[]).unwrap();
+        assert_eq!(foot_map.0[&Control::A], vec![Output::Pad(Control::X)]);
+        let other_map = doc.legacy_map_for_set(Some("Wheel"), &[&other_layer]).unwrap();
+        let original = doc.write();
+        let raw = RefCell::new(original.clone());
+        let writes = Cell::new(0);
+        let choices = Mutex::new(Selections::default());
+        let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
+        choices.lock().unwrap().choices.insert(42, choice.clone());
+        let read = || Ok(raw.borrow().clone());
+        let replace = |before: &str, after: &[u8]| {
+            assert_eq!(raw.borrow().as_str(), before);
+            *raw.borrow_mut() = std::str::from_utf8(after).unwrap().to_owned();
+            writes.set(writes.get() + 1);
+            Ok(())
+        };
+        let check = |reopened: &LayoutDocument| {
+            assert_eq!(reopened.custom_legacy_startup_set(), Some("Wheel"));
+            assert_eq!(reopened.legacy_map(), startup_map);
+            assert_eq!(reopened.legacy_map_for_set(Some("Foot"), &[]), Some(foot_map.clone()));
+            assert_eq!(reopened.editable_action_layers().unwrap().first(),
+                Some(&(other_layer.clone(), "Wheel Overlay".to_owned(), "Wheel".to_owned())));
+            assert_eq!(reopened.legacy_map_for_set(Some("Wheel"), &[&other_layer]), Some(other_map.clone()));
+        };
+        let digest = layout_sha256(&doc);
+        assert!(ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, 0, &choice, &digest,
+            || true, read, replace, |d| d.copy_action_set("Foot", "Play")).is_err());
+        let live = Cell::new(true);
+        assert!(ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, 0, &choice, &digest,
+            || live.replace(false), read, replace, |d| d.copy_action_set("Foot", "Copy")).is_err());
+        assert_eq!(*raw.borrow(), original);
+        assert_eq!(writes.get(), 0);
+
+        let (rev, fresh, copy) = ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, 0, &choice,
+            &digest, || true, read, replace, |d| d.copy_action_set("Foot", "Copy")).unwrap();
+        assert_eq!(rev, 1);
+        assert_ne!(copy, "Foot");
+        assert_ne!(copy, "Wheel");
+        let reopened = LayoutDocument::parse(&raw.borrow()).unwrap();
+        check(&reopened);
+        assert_eq!(reopened.legacy_map_for_set(Some(&copy), &[]), Some(foot_map.clone()));
+        let (rev, fresh, layer) = ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, rev, &choice,
+            &fresh, || true, read, replace, |d| {
+                let layer = d.add_authored_layer(&copy, "Copy Overlay")?;
+                d.set_authored_ordinary_binding(&copy, Some(&layer), Control::B, Some(&Output::Pad(Control::A)))?;
+                Ok(layer)
+            }).unwrap();
+        assert_eq!(rev, 2);
+        let before_delete = raw.borrow().clone();
+        let attempt_delete = |parent: &str, current: &Cell<bool>| {
+            ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, rev, &choice, &fresh,
+                || current.replace(false), read, replace, |d| {
+                    d.remove_authored_layer(parent, &layer)?;
+                    Ok(layer.clone())
+                })
+        };
+        assert_eq!(attempt_delete("Wheel", &Cell::new(true)).unwrap_err(), "layer ownership changed");
+        assert_eq!(attempt_delete(&copy, &Cell::new(true)).unwrap_err(),
+            "action-set editor selection or scope changed");
+        assert_eq!(*raw.borrow(), before_delete);
+        assert_eq!(writes.get(), 2);
+
+        let (next, final_digest, removed) = ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, rev,
+            &choice, &fresh, || true, read, replace, |d| {
+                d.remove_authored_layer(&copy, &layer)?;
+                Ok(layer.clone())
+            }).unwrap();
+        assert_eq!((next, removed), (3, layer.clone()));
+        let final_doc = LayoutDocument::parse(&raw.borrow()).unwrap();
+        check(&final_doc);
+        assert_eq!(final_doc.editable_action_layers().unwrap(), vec![
+            (other_layer.clone(), "Wheel Overlay".to_owned(), "Wheel".to_owned()),
+        ]);
+        assert_eq!(final_doc.legacy_map_for_set(Some(&copy), &[]), Some(foot_map));
+        assert_eq!(layout_sha256(&final_doc), final_digest);
+        assert!(ActionSetSummary::edit_custom_set_cas(&choices, 7, 42, rev, &choice, &fresh,
+            || true, read, replace, |d| { d.remove_authored_layer("Wheel", &other_layer)?; Ok(()) }).is_err());
+        assert_eq!(writes.get(), 3);
+        assert_eq!(*raw.borrow(), final_doc.write());
+    }
+
+    #[test]
     fn m29r_guarded_private_writers_reject_missing_scope_or_retired_lease_before_disk() {
         let choice = BindingChoice::Custom(LayoutId("12345678901234567890123456789012".into()));
         let digest = "a".repeat(64);

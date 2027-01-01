@@ -683,7 +683,7 @@ fn reply_field(bounds: Rect, scale: f32, keyboard_height: f32, dock_top: bool) -
 }
 
 fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'static str,label:&str,
-    left:f32,y:f32,width:f32,bounds:Rect,enabled:bool)->(f32,bool)
+    left:f32,y:f32,width:f32,bounds:Rect,active:bool,available:bool)->(f32,bool)
 {
     let p=ui.painter().with_clip_rect(bounds);
     let mut job=egui::text::LayoutJob::simple(label.to_owned(),w::font(19.0*s),Color32::WHITE,(width-20.0*s).max(1.0));
@@ -692,10 +692,18 @@ fn button(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope:Id,rev:u64,tag:&'sta
     let height=(48.0*s).max(galley.size().y+16.0*s).max(paint::MIN_HIT_TARGET_PX);
     let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
     let id=scope.with(("thread-action-card",tag));
+    let enabled=active && available;
     let visible=enabled && bounds.contains_rect(super::detail_secondary_hit_rect(rect));
     let controller=super::detail_secondary_controller(bp,id);
     if !enabled && bp.focus.current==Some(id) { bp.focus.take_press(); }
-    let hit=bp.focus.item(ui,id,rect,if visible {bounds} else {Rect::NOTHING},Place::Page);
+    // A clipped or temporarily covered live action remains in the logical
+    // scroll order. An unavailable action is only painted; an empty pointer
+    // clip alone would still add it to the D-pad focus chain.
+    let hit=if available {
+        bp.focus.item(ui,id,rect,if visible {bounds} else {Rect::NOTHING},Place::Page)
+    } else {
+        crate::bigpicture::focus::Hit { focused:false, activated:false, glow:0.0, response:None }
+    };
     if let Some(response) = &hit.response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     }
@@ -772,7 +780,7 @@ fn draw_inner(actions:&Actions,bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,scope
     };
     if let Some(feedback)=actions.feedback { y=text(bp,y,&i18n::tr_dyn(feedback)); }
     let mut row=|bp:&mut BigPicture,y:f32,tag,label:&str,enabled,c| {
-        let (bottom,accepted)=button(bp,ui,s,dim,scope,actions.revision,tag,label,left,y,width,bounds,active&&enabled);
+        let (bottom,accepted)=button(bp,ui,s,dim,scope,actions.revision,tag,label,left,y,width,bounds,active,enabled);
         if accepted && choice.is_none() {choice=Some(c);}
         bottom
     };
@@ -1745,7 +1753,7 @@ fn w52_detail_thread_confirm_requires_new_full_painted_revision_at_all_scales() 
                 bp.recording_fresh_a=fresh;
                 bp.focus.begin(ui,None,fresh);
                 let (bottom,accepted)=button(&mut bp,ui,scale,Color32::GRAY,scope,rev,"confirm",
-                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,clip,allowed);
+                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,clip,true,allowed);
                 assert!(bottom>=80.0+48.0*scale);
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
@@ -1783,7 +1791,7 @@ fn w52_home_thread_confirm_touch_rejects_replaced_read_and_disabled_review_at_al
                 bp.focus.current=Some(id); bp.recording_fresh_a=false;
                 bp.focus.begin(ui,None,false);
                 let (bottom,accepted)=button(&mut bp,ui,scale,Color32::GRAY,scope,revision,"confirm",
-                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,view,enabled);
+                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,view,true,enabled);
                 assert!(bottom>=80.0+48.0*scale);
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
@@ -2201,11 +2209,83 @@ fn w52_home_thread_confirm_needs_fresh_empty_repeat_and_new_painted_revision() {
                 bp.focus.current=Some(id); bp.focus.by_pointer=false; bp.recording_fresh_a=fresh;
                 bp.focus.begin(ui,None,fresh);
                 let (bottom,accepted)=button(&mut bp,ui,scale,Color32::GRAY,scope,rev,"confirm",
-                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,clip,allowed);
+                    "Synthetic confirmation · 确认 · длинный текст",24.0,80.0,250.0,clip,true,allowed);
                 assert!(bottom>=80.0+48.0*scale);
                 assert_eq!(accepted,expected); bp.focus.end(&[id],id);
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_thread_card_skips_unavailable_actions_before_cancel_without_replaying_input() {
+    use crate::bigpicture::focus::Dir;
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+
+    for (scale, home) in [(1.0_f32, true), (1.42, false), (1.5, true), (1.5, false)] {
+        let ctx = Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let mut actions = Actions::default();
+        actions.draft = "离线合成：long_unbroken_identifier_abcdefghijklmnop_abcdefg".repeat(3);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 760.0));
+        let card = Rect::from_min_size(pos2(20.0, 0.0), vec2(220.0, 760.0));
+        let scope = Id::new(("thread-card-action-availability", home));
+        let anchor = scope.with("heading");
+        let row = |tag| scope.with(("thread-action-card", tag));
+        let mut now = 0.0;
+        let mut frame = |actions: &Actions, active: bool, dir, fresh, events: Vec<Event>| {
+            now += 0.05;
+            let mut input = RawInput {
+                screen_rect: Some(view), time: Some(now), focused: true, events, ..Default::default()
+            };
+            let vp = input.viewports.entry(ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(scale);
+            vp.focused = Some(true);
+            let mut observed = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                bp.recording_fresh_a = fresh;
+                bp.focus.begin(ui, dir, fresh);
+                bp.focus.item(ui, anchor, Rect::from_min_size(pos2(20.0, 2.0), vec2(220.0, 44.0)),
+                    view, Place::Page);
+                let (_, choice) = draw_inner(&actions, &mut bp, ui, scale, Color32::GRAY, scope, "Fixture",
+                    "Offline", 20.0, 220.0, 55.0, card, active, home);
+                let registered = [bp.focus.exists(row("reply")), bp.focus.exists(row("prepare")),
+                    bp.focus.exists(row("cancel"))];
+                bp.focus.end(&[anchor], anchor);
+                observed = Some((bp.focus.current, choice, registered));
+            });
+            textures.finish(&mut output);
+            observed.unwrap()
+        };
+
+        assert_eq!(frame(&actions, true, None, false, vec![]).1, None);
+        assert_eq!(frame(&actions, true, Some(Dir::Down), true, vec![]),
+            (Some(row("cancel")), None, [false, false, true]));
+        // Owner inactivity does not delete a still-available row from focus.
+        assert_eq!(frame(&actions, false, None, true, vec![]),
+            (Some(row("cancel")), None, [false, false, true]));
+        assert_eq!(frame(&actions, true, None, true, vec![]).1, None);
+        assert_eq!(frame(&actions, true, None, true, vec![]).1, Some(Choice::Cancel));
+
+        // Use the exact painted Reply hit. Unavailability retires that
+        // contact; reappearing before its up still cannot borrow the release.
+        actions.availability.0 = Some(true);
+        assert_eq!(frame(&actions, true, None, false, vec![]).2, [true, true, true]);
+        let pointer = ctx.read_response(row("reply")).expect("visible reply").rect.center();
+        assert_eq!(frame(&actions, true, None, false, vec![]).1, None);
+        let touch = |pressed| Event::PointerButton { pos: pointer, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        assert_eq!(frame(&actions, true, None, false, vec![Event::PointerMoved(pointer), touch(true)]).1, None);
+        actions.availability.0 = None;
+        assert_eq!(frame(&actions, true, None, true, vec![]).1, None);
+        actions.availability.0 = Some(true);
+        assert_eq!(frame(&actions, true, None, false, vec![touch(false)]).1, None);
+        assert_eq!(frame(&actions, true, None, false, vec![touch(true)]).1, None);
+        assert_eq!(frame(&actions, true, None, false, vec![touch(false)]).1, Some(Choice::Edit));
     }
 }

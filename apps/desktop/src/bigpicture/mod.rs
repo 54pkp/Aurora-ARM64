@@ -1762,6 +1762,7 @@ fn w52_native_group_notice_requires_current_transcript_not_navigation_seed() {
 
 #[derive(Default)]
 pub struct BigPicture {
+    reader_root_wake: ReaderRootWake,
     editor_footer_ime: EditorFooterIme,
     surface: PictureSurface,
     playback: Playback,
@@ -3605,6 +3606,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.reader_root_wake.retire();
         self.retire_launcher_magnifier(ctx);
         self.settings.retire_color_navigation();
         self.settings.retire_selected_stick_readback();
@@ -6177,6 +6179,12 @@ pub(crate) fn sync_managed_game_hud(
 }
 
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
+    if ctx.viewport_id() == egui::ViewportId::ROOT
+        && (!visible || !app.bigpicture.active || !app.bigpicture.is_steam_skin()
+            || app.demo || app.exiting)
+    {
+        app.bigpicture.reader_root_wake.retire();
+    }
     if soundtrack::observe(app) { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !app.demo && !app.exiting {
@@ -11550,6 +11558,35 @@ fn observe_accessibility_reader_privacy(ctx: &egui::Context, covered: bool) -> f
     }
 }
 
+/// Tied to the real Big Picture ROOT lifetime, never stored in egui data.
+/// The worker may queue a ROOT wake, but cannot hold this host alive.
+#[derive(Default)]
+struct ReaderRootWake(
+    Option<(egui::Context, system::accessibility::reader::StatusWakeRegistration)>,
+);
+
+impl ReaderRootWake {
+    fn sync(&mut self, ctx: &egui::Context, visible: bool) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        if !visible {
+            self.retire();
+        } else if !self.0.as_ref().is_some_and(|(bound, _)| bound == ctx) {
+            self.retire();
+            let root = ctx.clone();
+            let registration = system::accessibility::reader::subscribe_status_wake(move || {
+                root.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            self.0 = Some((ctx.clone(), registration));
+        }
+    }
+
+    fn retire(&mut self) {
+        self.0 = None;
+    }
+}
+
 fn set_accessibility_reader(ctx: &egui::Context, settings: system::accessibility::ReaderSettings) {
     if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
     #[cfg(not(test))]
@@ -12243,6 +12280,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        app.bigpicture.reader_root_wake.sync(ui.ctx(), false);
         if app.bigpicture.magnifier_session.is_some() { magnifier::suspend(ui.ctx()); }
         #[cfg(target_os = "linux")]
         settings::cancel_recording_recovery_view(ui.ctx());
@@ -12286,6 +12324,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         };
         paint::qa_allow_game_title(title_id.filter(|id| *id > 0 && *id < 0x8000_0000).and_then(|id| app.state.app_name(id)));
     }
+    let reader_root_visible = ui.is_visible() && bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    bp.reader_root_wake.sync(ui.ctx(), reader_root_visible);
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
     speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
         && focus::reader::preference_read_known(ui.ctx());
@@ -12318,6 +12358,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     publish_accessibility_reader_boundary(
         ui.ctx(), app.state.link, accessibility_reader_output_generation(&bp.sys_status),
     );
+    let reader_root_visible = ui.is_visible() && bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    bp.reader_root_wake.sync(ui.ctx(), reader_root_visible);
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
     speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting

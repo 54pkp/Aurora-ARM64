@@ -898,6 +898,72 @@ mod tests {
         effect
     }
 
+
+    #[test]
+    fn w53_m46r_reader_keeps_only_retained_focus_across_same_names_and_return() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let page = scope(Layer::Page);
+        let returned = Scope { visit: page.visit + 1, ..page };
+        let first = Id::unique("m46r-public-first");
+        let second = Id::unique("m46r-public-second");
+        let latest = Id::unique("m46r-public-latest");
+        let same_name = "Public control";
+        let latest_name = "Current public value";
+
+        let mut frame = |owner, target, label: &str, reflow, cover| {
+            let mut passes = 0;
+            let mut effects = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                passes += 1;
+                let ctx = ui.ctx().clone();
+                let provisional = reflow && ctx.current_pass_index() == 0;
+                begin(&ctx, true);
+                begin_layer(&ctx, Some(owner));
+                let chosen = if provisional { first } else { target };
+                let text = if provisional { "Discarded intermediate value" } else { label };
+                let (_, rect) = ui.allocate_space(egui::vec2(120.0, 24.0));
+                ctx.memory_mut(|m| m.request_focus(chosen));
+                let hit = ui.interact(rect, chosen, egui::Sense::click());
+                let visible = hit.has_focus() && ui.clip_rect().contains_rect(hit.rect);
+                assert!(visible, "fixture must paint and focus its row");
+                ui.painter().rect_filled(hit.rect, 0.0, egui::Color32::WHITE);
+                offer_reader_label(&ctx, hit.id, visible, text);
+                if provisional {
+                    ctx.request_discard("M46R: replace speculative layout");
+                }
+                let selection = if cover && provisional {
+                    revoke_frame(&ctx)
+                } else {
+                    select_public(&ctx, Some(owner), Some(hit.id), Some(hit.id))
+                };
+                for effect in [selection, end(&ctx, true)] {
+                    if effect != Effect::None {
+                        effects.push(effect);
+                    }
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(passes, if reflow { 2 } else { 1 });
+            effects
+        };
+
+        assert_eq!(frame(page, first, same_name, false, false), [Effect::Speak(same_name.into())]);
+        assert!(frame(page, first, same_name, false, false).is_empty());
+        assert_eq!(frame(page, second, same_name, false, false), [Effect::Speak(same_name.into())]);
+        assert!(frame(page, second, same_name, false, false).is_empty());
+        assert_eq!(frame(page, latest, latest_name, true, false), [Effect::Speak(latest_name.into())]);
+        assert!(frame(page, latest, latest_name, false, false).is_empty());
+        assert_eq!(frame(page, latest, latest_name, true, true), [Effect::Cancel]);
+        assert_eq!(frame(returned, latest, latest_name, false, false), [Effect::Speak(latest_name.into())]);
+        assert!(frame(returned, latest, latest_name, false, false).is_empty());
+
+        // Even without a no-focus frame, a new visit is not the prior ticket.
+        let returned_again = Scope { visit: returned.visit + 1, ..returned };
+        assert_eq!(frame(returned_again, latest, latest_name, false, false), [Effect::Speak(latest_name.into())]);
+    }
+
+
     #[test]
     fn w52_reader_pickup_reoffers_only_one_fresh_matching_visible_target() {
         let ctx = Context::default();

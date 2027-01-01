@@ -21,6 +21,16 @@ impl ReadbackMemory {
         if self.live { return None; }
         self.selected.filter(|choice| rows.iter().any(|row| row.choice == *choice))
     }
+    /// A valid read-only Details opener is a new selection of the last
+    /// current, already painted category. It cannot change the Ready model.
+    pub(super) fn select_detail(&mut self, version:u64, rows:&[RowModel], choice:Choice) -> bool {
+        if self.changed(version,rows) || !matches!(choice,Choice::Category(_))
+            || !rows.iter().any(|row| row.choice==choice)
+        { return false; }
+        self.selected=Some(choice);
+        true
+    }
+
     /// Called only after the current nonempty Ready projection was actually
     /// painted. Neither a requested toggle nor a transient status can alter it.
     pub(super) fn record(&mut self, version: u64, rows: Vec<RowModel>, focused: Option<Choice>) {
@@ -67,6 +77,24 @@ mod tests {
         assert!(!memory.last.as_ref().unwrap().1[1].checked);
         assert!(!memory.changed(3, &[b,confirmed]));
         assert!(memory.returning(&[confirmed,b]).is_none());
+    }
+
+    #[test]
+    fn m46r_detail_selection_is_only_the_current_real_category() {
+        let a=row(7,true,2);
+        let b=row(9,false,3);
+        let mut memory=ReadbackMemory::default();
+        memory.record(1,vec![a,b],Some(a.choice));
+        assert!(!memory.select_detail(2,&[a,b],b.choice));
+        assert!(!memory.select_detail(1,&[b,a],b.choice));
+        assert!(!memory.select_detail(1,&[a,b],Choice::Category(11)));
+        assert!(!memory.select_detail(1,&[a,b],Choice::Refresh));
+        assert!(memory.select_detail(1,&[a,b],b.choice));
+        assert_eq!(memory.last.as_ref().unwrap().0,1);
+        memory.suspend();
+        assert!(!memory.select_detail(1,&[a,b],a.choice));
+        assert_eq!(memory.returning(&[b,a]),Some(b.choice));
+        assert!(memory.returning(&[a]).is_none());
     }
 
     #[test]

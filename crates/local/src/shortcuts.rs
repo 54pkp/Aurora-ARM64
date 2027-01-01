@@ -1948,12 +1948,30 @@ impl ShortcutVdfEntry {
         if let Some(BinaryKvValue::Object { fields, .. }) =
             self.find_field_mut("tags").map(|f| &mut f.value)
         {
-            for tag in to_add {
-                fields.push(BinaryKvField {
-                    key: fields.len().to_string().into_bytes(),
-                    value: BinaryKvValue::String(tag.as_bytes().to_vec()),
-                });
-            }
+            // Imported/third-party groups can have sparse keys and typed
+            // extension children. Keep them in place, and allocate only new keys.
+            let additions = {
+                let occupied: std::collections::HashSet<&[u8]> =
+                    fields.iter().map(|f| f.key.as_slice()).collect();
+                let mut next = fields.len();
+                to_add
+                    .into_iter()
+                    .map(|tag| {
+                        let key = loop {
+                            let key = next.to_string().into_bytes();
+                            next += 1;
+                            if !occupied.contains(key.as_slice()) {
+                                break key;
+                            }
+                        };
+                        BinaryKvField {
+                            key,
+                            value: BinaryKvValue::String(tag.as_bytes().to_vec()),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            fields.extend(additions);
         } else {
             let tag_fields = to_add
                 .into_iter()
@@ -2414,6 +2432,132 @@ impl ShortcutVdf {
 
 #[cfg(test)]
 mod tests {
+    use super::{BinaryKvField, BinaryKvValue, Shortcut, ShortcutVdf, UpsertOutcome, BIN_END_ALT};
+
+
+    #[test]
+    fn shortcut_sparse_group_add_uses_unoccupied_keys_in_binary_roundtrip() {
+        let mut doc = ShortcutVdf::empty();
+        let kiosk = sample_chinese_shortcut();
+        doc.upsert(&kiosk, &["我的分组", "模拟器"]).unwrap();
+        let e = &mut doc.entries[0];
+        let unknown = BinaryKvField {
+            key: b"FutureMetadata".to_vec(),
+            value: BinaryKvValue::Uint64(0xf1e2_d3c4_b5a6_9788),
+        };
+        e.fields.push(unknown.clone());
+        let tags = e.find_field_mut("tags").unwrap();
+        let BinaryKvValue::Object { fields, end_tag } = &mut tags.value else { panic!("missing group object") };
+        fields[1].key = b"4".to_vec();
+        fields.insert(1, BinaryKvField {
+            key: b"3".to_vec(),
+            value: BinaryKvValue::Int32(-911),
+        });
+        *end_tag = BIN_END_ALT;
+        let original_tag_fields = fields.clone();
+        let baseline = doc.to_bytes();
+        let mut doc = ShortcutVdf::parse_bytes(&baseline).unwrap();
+        assert_eq!(doc.to_bytes(), baseline);
+        let prior = doc.entries()[0].to_shortcut().unwrap();
+        let raw_exe = doc.entries()[0].raw_exe();
+
+        assert!(matches!(doc.upsert(&kiosk, &["中文 \"主机\"", "双人 游戏", "模拟器", "双人 游戏"]).unwrap(), UpsertOutcome::Updated { index: 0, .. }));
+        let encoded = doc.to_bytes();
+        let mut doc = ShortcutVdf::parse_bytes(&encoded).unwrap();
+        assert_eq!(doc.to_bytes(), encoded);
+        let row = &doc.entries()[0];
+        assert_eq!(row.to_shortcut(), Some(prior));
+        assert_eq!(row.raw_exe(), raw_exe);
+        assert_eq!(row.find_field("FutureMetadata"), Some(&unknown));
+        assert_eq!(row.tags(), ["我的分组", "模拟器", "中文 \"主机\"", "双人 游戏"]);
+        let BinaryKvValue::Object { fields, end_tag } = &row.find_field("tags").unwrap().value else { panic!("missing group object") };
+        assert_eq!(*end_tag, BIN_END_ALT);
+        assert_eq!(&fields[..3], &original_tag_fields);
+        assert_eq!(fields.iter().map(|f| f.key.as_slice()).collect::<Vec<_>>(), [b"0", b"3", b"4", b"5", b"6"]);
+        // Use the actual KeyValues keyed reader: a duplicate numeric key would
+        // make the incoming group inaccessible through its assigned number.
+        let root = vdf::binary::parse(&encoded).unwrap();
+        let groups = root.path(&["shortcuts", "0", "tags"]).unwrap();
+        assert_eq!(groups.str("3"), Some("-911"));
+        assert_eq!(groups.str("4"), Some("模拟器"));
+        assert_eq!(groups.str("5"), Some("中文 \"主机\""));
+        assert_eq!(groups.str("6"), Some("双人 游戏"));
+        assert!(matches!(doc.upsert(&kiosk, &["中文 \"主机\"", "双人 游戏"]).unwrap(), UpsertOutcome::Unchanged { index: 0, .. }));
+        assert_eq!(doc.to_bytes(), encoded);
+    }
+
+    #[test]
+    fn shortcut_dense_group_preserves_title_launch_fields_and_rejects_invalid_group() {
+        let mut doc = ShortcutVdf::empty();
+        let kiosk = sample_chinese_shortcut();
+        doc.upsert(&kiosk, &["常用"]).unwrap();
+        doc.upsert(&kiosk, &["动作 游戏", " \"收藏\" "]).unwrap();
+        let encoded = doc.to_bytes();
+        assert!(doc.upsert(&kiosk, &["未保存", "停\0止"]).is_err());
+        assert_eq!(doc.to_bytes(), encoded);
+        let reparsed = ShortcutVdf::parse_bytes(&encoded).unwrap();
+        assert_eq!(reparsed.to_bytes(), encoded);
+        assert_eq!(super::parse(&encoded), [kiosk]);
+        let root = vdf::binary::parse(&encoded).unwrap();
+        let groups = root.path(&["shortcuts", "0", "tags"]).unwrap();
+        assert_eq!(groups.str("0"), Some("常用"));
+        assert_eq!(groups.str("1"), Some("动作 游戏"));
+        assert_eq!(groups.str("2"), Some("\"收藏\""));
+    }
+
+
+    #[test]
+    fn shortcut_group_update_persists_in_isolated_vdf_without_touching_launch_data() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aurora-m46r-shortcut-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("shortcuts.vdf");
+        let result = std::panic::catch_unwind(|| {
+            let mut doc = ShortcutVdf::empty();
+            let kiosk = sample_chinese_shortcut();
+            doc.upsert(&kiosk, &["原分组", "模拟器"]).unwrap();
+            let row = &mut doc.entries[0];
+            let BinaryKvValue::Object { fields, .. } = &mut row.find_field_mut("tags").unwrap().value else {
+                panic!("missing group object");
+            };
+            fields[1].key = b"2".to_vec();
+            let original_exe = row.raw_exe();
+            doc.save_file(&path).unwrap();
+            let baseline = std::fs::read(&path).unwrap();
+
+            let mut reloaded = ShortcutVdf::load_file(&path).unwrap();
+            assert_eq!(reloaded.to_bytes(), baseline);
+            assert!(reloaded.upsert(&kiosk, &["未提交", "坏\0分组"]).is_err());
+            assert_eq!(reloaded.to_bytes(), baseline);
+            assert_eq!(std::fs::read(&path).unwrap(), baseline);
+            reloaded.upsert(&kiosk, &["周末 \"双人\""]).unwrap();
+            reloaded.save_file(&path).unwrap();
+            let written = std::fs::read(&path).unwrap();
+            assert_eq!(ShortcutVdf::load_file(&path).unwrap(), reloaded);
+            assert_eq!(reloaded.entries()[0].raw_exe(), original_exe);
+            assert_eq!(super::parse(&written), [kiosk]);
+            let root = vdf::binary::parse(&written).unwrap();
+            let groups = root.path(&["shortcuts", "0", "tags"]).unwrap();
+            assert_eq!(groups.str("2"), Some("模拟器"));
+            assert_eq!(groups.str("3"), Some("周末 \"双人\""));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        });
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        if let Err(err) = result { std::panic::resume_unwind(err); }
+    }
+
+    fn sample_chinese_shortcut() -> Shortcut {
+        Shortcut {
+            app_id: 0x8000_4601,
+            name: "模拟器 \"中文 游戏\"".into(),
+            exe: "/opt/测试 游戏/Emulator Player.AppImage".into(),
+            start_dir: "/opt/测试 游戏".into(),
+            launch_options: r#"--title "双人 游戏" --profile '第一 档'"#.into(),
+            icon: "/opt/测试 游戏/游戏 图标.png".into(),
+            hidden: false,
+        }
+    }
     #[test]
     fn validated_desktop_profile_keys_preserve_argument_boundaries_and_plugin() {
         use super::plugin_fields::{desktop_profile_key as key, validate_launch_options};
