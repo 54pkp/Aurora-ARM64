@@ -93,6 +93,7 @@ pub(super) struct Contact {
     pub(super) last: Point,
     surface: Surface,
     frame: u64,
+    native_scale: Option<f32>,
     origin_pos: Pos2,
     last_pos: Pos2,
     dragged: bool,
@@ -113,25 +114,41 @@ impl Contact {
                 scale: 1.0,
             },
             0,
+            None,
         )
     }
 
-    fn capture(source: ContactSource, origin: Point, pos: Pos2, surface: Surface, frame: u64) -> Self {
+    fn capture(
+        source: ContactSource,
+        origin: Point,
+        pos: Pos2,
+        surface: Surface,
+        frame: u64,
+        native_scale: Option<f32>,
+    ) -> Self {
         Self {
             source,
             origin,
             last: origin,
             surface,
             frame,
+            native_scale,
             origin_pos: pos,
             last_pos: pos,
             dragged: false,
         }
     }
 
-    fn continues(&mut self, hit: TextureHitMap, surface: Surface, frame: u64) -> bool {
+    fn continues(
+        &mut self,
+        hit: TextureHitMap,
+        surface: Surface,
+        frame: u64,
+        native_scale: Option<f32>,
+    ) -> bool {
         let continuous = self.frame.checked_add(1) == Some(frame)
             && self.surface == surface
+            && self.native_scale == native_scale
             && hit.contains(self.origin_pos)
             && hit.contains(self.last_pos);
         if continuous {
@@ -221,7 +238,11 @@ pub(super) fn collect(
     let mut primary_held = contact.is_some_and(|c| c.source == ContactSource::Pointer);
     // Do not carry an old down through an unpainted frame or a changed
     // hit map, even when both recorded points still happen to be visible.
-    if contact.as_mut().is_some_and(|c| !c.continues(hit, surface, frame)) {
+    // The drawer can repaint at a different native DPR without moving its
+    // logical rectangle or changing its WebKit texture dimensions.
+    let native_scale = input.raw.viewports.get(&input.raw.viewport_id)
+        .and_then(|viewport| viewport.native_pixels_per_point);
+    if contact.as_mut().is_some_and(|c| !c.continues(hit, surface, frame, native_scale)) {
         out.cancel(contact);
     }
     let pixel = |pos| hit.page_pixel(pos);
@@ -305,7 +326,7 @@ pub(super) fn collect(
                     break;
                 }
                 starts += 1;
-                *contact = Some(Contact::capture(source, p, pos, surface, frame));
+                *contact = Some(Contact::capture(source, p, pos, surface, frame, native_scale));
                 out.events.push(("down", p));
             }
             Edge::Move(source, pos) => {
@@ -422,12 +443,23 @@ mod tests {
             events: Vec<Event>,
             surface: Surface,
         ) -> Batch {
+            self.pass_surface_dpr(contact, events, surface, None)
+        }
+
+        fn pass_surface_dpr(
+            &mut self,
+            contact: &mut Option<Contact>,
+            events: Vec<Event>,
+            surface: Surface,
+            native_scale: Option<f32>,
+        ) -> Batch {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 800.));
-            let raw = RawInput {
+            let mut raw = RawInput {
                 events,
                 screen_rect: Some(screen),
                 ..Default::default()
             };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = native_scale;
             let mut batch = Batch::default();
             let mut frame_output = self.ctx.run_ui(raw, |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
@@ -881,6 +913,49 @@ mod tests {
                 let fresh = fixture.pass_surface(&mut contact, vec![press(false)], current);
                 assert_eq!(fresh.events, [("up", now)]);
                 assert_eq!(fresh.tap, Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn m42k_decky_native_dpr_retires_the_old_contact_with_unchanged_logical_surface() {
+        let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+        let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1. };
+        let p = pos2(50., 50.);
+        // Both the native Wayland pointer-only projection and an explicit
+        // touch ID must drop their old Up, then accept a distinct fresh pair.
+        for tagged in [false, true] {
+            for (old, new) in [(1., 1.25), (1.25, 1.42), (1.42, 1.5), (1.5, 1.)] {
+                let mut fixture = TestUi::default();
+                let mut contact = None;
+                let down = |id| if tagged {
+                    projected_touch_start(1, id, p)
+                } else {
+                    vec![Event::PointerMoved(p), button(p.x, p.y, true)]
+                };
+                let up = |id| if tagged {
+                    projected_touch_end(1, id, p, p)
+                } else {
+                    vec![button(p.x, p.y, false), Event::PointerGone]
+                };
+                for change in [false, true] {
+                    assert_eq!(fixture.pass_surface_dpr(&mut contact, down(7), surface, Some(old)).events,
+                        [("down", [40, 40])]);
+                    let released = fixture.pass_surface_dpr(
+                        &mut contact, up(7), surface, Some(if change { new } else { old }),
+                    );
+                    let kind = if change { "cancel" } else { "up" };
+                    assert_eq!(released.events, [(kind, [40, 40])], "tagged={tagged} DPR={old}->{new}");
+                    assert_eq!(released.tap, Some(!change));
+                    assert!(contact.is_none());
+                    assert!(fixture.pass_surface_dpr(&mut contact, up(7), surface, Some(new)).events.is_empty());
+
+                    let mut fresh = down(8);
+                    fresh.extend(up(8));
+                    let next = fixture.pass_surface_dpr(&mut contact, fresh, surface, Some(new));
+                    assert_eq!(next.events, [("down", [40, 40]), ("up", [40, 40])]);
+                    assert_eq!(next.tap, Some(true));
+                }
             }
         }
     }
