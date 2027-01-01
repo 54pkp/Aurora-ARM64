@@ -75,7 +75,14 @@ pub fn steamos_rating(category: u8) -> Option<u8> {
 
 /// Pure PICS facts only; current owner/install evidence is bound by the caller.
 pub fn catalog_facts(app: &model::OwnedApp) -> FacetFacts {
-    FacetFacts { categories: app.categories.clone(), languages: app.supported_languages.clone(),
+    // Live Library facets reject an affirmative language declaration if the
+    // same canonical identity is explicitly denied. Keep the raw spelling
+    // for legacy V1 rules that match exact (case-insensitive) tokens.
+    let languages = app.supported_languages.iter().filter(|raw| {
+        !raw.trim().is_empty()
+            && !app.denied_languages.iter().any(|denied| i18n::library_languages_match(raw, denied))
+    }).cloned().collect();
+    FacetFacts { categories: app.categories.clone(), languages,
         deck_compat: deck_rating(app.deck), steamos_compat: steamos_rating(app.steamos_compat),
         ..Default::default() }
 }
@@ -133,5 +140,79 @@ mod tests {
         assert!(!install_matches(&install, Some(false), None));
         assert!(!install_matches(&install, Some(false), Some(true)));
         assert!(install_matches(&install, Some(false), Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod m43m_collection_facets_tests {
+    use super::*;
+
+    fn names(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn m43m_catalog_language_denials_win_without_crossing_variants() {
+        let app = model::OwnedApp {
+            categories: vec![2, 29],
+            supported_languages: names(&["Korean", " KOREANA ", "zh-cn", "pt-br", "foo_bar", "  "]),
+            denied_languages: names(&[" KO ", "zh-tw", "pt-pt", "foo bar"]),
+            ..Default::default()
+        };
+        let facts = catalog_facts(&app);
+        assert_eq!(facts.languages, names(&["zh-cn", "pt-br", "foo_bar"]));
+        let categories = BTreeSet::from([2, 29]);
+        for (query, expected) in [
+            (&["koreana", "zh-tw"][..], false),
+            (&["KO", "zh-tw", "pt-pt", "foo bar"][..], false),
+            (&["ko", "Simplified Chinese"][..], true),
+            (&["brazilian", "pt-pt"][..], true),
+            (&["FOO_BAR"][..], true),
+        ] {
+            let languages = query.iter().map(|name| (*name).to_owned()).collect();
+            for version in [2, 3] {
+                assert_eq!(
+                    metadata_matches(version, &categories, &languages, None, &facts),
+                    expected,
+                    "V{version} {query:?}"
+                );
+            }
+        }
+        let one_category_missing = BTreeSet::from([2, 99]);
+        let raw_exact = BTreeSet::from(["PT-BR".to_owned()]);
+        let alias = BTreeSet::from(["brazilian".to_owned()]);
+        assert!(metadata_matches(1, &one_category_missing, &raw_exact, None, &facts));
+        assert!(!metadata_matches(1, &categories, &alias, None, &facts));
+        assert!(!metadata_matches(2, &one_category_missing, &alias, None, &facts));
+    }
+
+    #[test]
+    fn m43m_saved_fixture_recovers_from_empty_after_confirmed_catalog_read() {
+        let mut app = model::OwnedApp {
+            categories: vec![2],
+            supported_languages: names(&["Korean"]),
+            denied_languages: names(&["ko"]),
+            ..Default::default()
+        };
+        let categories = BTreeSet::from([2]);
+        let selected = BTreeSet::from([" KO ".to_owned(), "ja".to_owned()]);
+        let empty = BTreeSet::new();
+        let members = |app: &model::OwnedApp, languages: &BTreeSet<String>| {
+            [app].into_iter()
+                .filter(|entry| metadata_matches(3, &categories, languages, None, &catalog_facts(entry)))
+                .count()
+        };
+        assert_eq!(members(&app, &selected), 0, "contradictory declaration");
+        assert_eq!(members(&app, &empty), 1, "no active language facet");
+        app.supported_languages = names(&[" "]);
+        assert_eq!(members(&app, &selected), 0, "blank is not positive evidence");
+        app.supported_languages.clear();
+        assert_eq!(members(&app, &selected), 0, "denial alone is not a match");
+        app.denied_languages.clear();
+        assert_eq!(members(&app, &selected), 0, "missing snapshot is not positive evidence");
+        app.supported_languages = names(&["KOREANA"]);
+        assert_eq!(members(&app, &selected), 1, "fresh uncontradicted declaration");
+        app.categories.clear();
+        assert_eq!(members(&app, &selected), 0, "all category labels must still match");
     }
 }
