@@ -13916,7 +13916,7 @@ fn w53_m43r_network_shrink_paints_and_registers_tail_before_next_input() {
         let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
-        bp.open(Page::Settings, scale);
+        bp.open(Page::Settings, 1.0);
         bp.settings.section = INTERNET;
         bp.scroller("rows").pos = 24.0;
         bp.scroller("rows").target = 38.0;
