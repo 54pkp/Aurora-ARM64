@@ -253,6 +253,8 @@ pub(super) struct LayerReport {
     pub native_mfps: Option<u32>,
     pub output_mfps: Option<u32>,
     pub generated_count: Option<u64>,
+    // Producer metadata is a continuity boundary, never a measured rate.
+    producer_multiplier: Option<u64>,
 }
 
 impl LayerReport {
@@ -326,6 +328,7 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
         native_mfps: rate("native_fps"),
         output_mfps: if fg { rate("output_fps") } else { None },
         generated_count: if generating { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
+        producer_multiplier: if generating { report.get("multiplier").and_then(|v| v.as_u64()) } else { None },
     };
     (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()
         || values.sgsr_active.is_some()).then_some(values)
@@ -398,6 +401,7 @@ impl FrameGenSnapshot {
 struct CounterScope {
     launch: Launch,
     legacy: bool,
+    producer_multiplier: Option<u64>,
     sgsr: Option<bool>,
     render: Option<(u32, u32)>,
     output: Option<(u32, u32)>,
@@ -408,6 +412,7 @@ impl From<LayerReport> for CounterScope {
         Self {
             launch: report.launch,
             legacy: report.legacy,
+            producer_multiplier: report.producer_multiplier,
             sgsr: report.sgsr_active,
             render: report.render_size,
             output: report.output_size,
@@ -780,18 +785,18 @@ impl From<LayerReport> for LayerRates {
 // rates agree. Keep those independent rates rather than inventing a pause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CounterReceipt {
-    Consistent(Option<u64>),
+    Consistent { count: Option<u64>, multiplier: Option<u64> },
     Contradicted,
 }
 
 impl CounterReceipt {
-    fn reconcile(self, count: Option<u64>) -> Self {
-        if self == Self::Consistent(count) { self } else { Self::Contradicted }
+    fn reconcile(self, current: Self) -> Self {
+        if self == current { self } else { Self::Contradicted }
     }
 
     fn count(self) -> Option<u64> {
         match self {
-            Self::Consistent(count) => count,
+            Self::Consistent { count, .. } => count,
             Self::Contradicted => None,
         }
     }
@@ -841,7 +846,10 @@ impl ReportLifetime {
         // Counter-only conflicts invalidate that counter permanently for the
         // timestamp, without suppressing equal independent measured rates.
         let rates = LayerRates::from(report);
-        let mut counter = CounterReceipt::Consistent(report.generated_count);
+        let mut counter = CounterReceipt::Consistent {
+            count: report.generated_count,
+            multiplier: report.producer_multiplier,
+        };
         if let Some((owner, previous, old_rates, old_counter)) = self.receipt
             && owner == launch
         {
@@ -850,7 +858,7 @@ impl ReportLifetime {
                 return None;
             }
             if timestamp == previous {
-                counter = old_counter.reconcile(report.generated_count);
+                counter = old_counter.reconcile(counter);
             }
         }
         self.receipt = Some((launch, timestamp, rates, counter));
@@ -1942,6 +1950,55 @@ mod tests {
             read(5, 5, Some(404), Some(404), true);
             read(6, 6, Some(0), Some(0), false);
         }
+    }
+
+    #[test]
+    fn w53_m42l_producer_multiplier_boundary_preserves_only_measured_rates() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        let launch = (42, 5);
+        let origin = UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let mut qam = ReportLifetime::default();
+        let mut counter = QamCounterWindow::default();
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, origin, now);
+        let mut read = |tick, sequence, multiplier: &str, total, expected| {
+            let stamp = origin + Duration::from_secs(sequence);
+            let at = now + Duration::from_secs(tick);
+            let wall = origin + Duration::from_secs(tick);
+            let bytes = format!(
+                r#"{{"app_id":"42","launch_revision":5,"fg_active":true,"native_fps":61.25,"output_fps":120,"multiplier":{multiplier},"actual_gen_frames":{total}}}"#,
+            );
+            let report = parse_layer_report(bytes.as_bytes(), launch).unwrap();
+            let (_, current, _) = qam.read_qam(Some((stamp, report)), launch, at, wall).unwrap();
+            let advancing = counter.observe(Some((stamp, current)));
+            let count = current.generated_count.filter(|&n| n == 0 || advancing);
+            assert_eq!(count, expected, "QAM at tick {tick}");
+            assert_eq!((current.native_mfps, current.output_mfps), (Some(61_250), Some(120_000)));
+
+            hud.observed = Some(Observed {
+                launch, output_generation: Some(4), at, layer: Some((stamp, report)), direct: None,
+            });
+            let (metrics, staged, _) = hud.readout_at(launch, at, wall);
+            let staged = staged.unwrap();
+            assert_eq!(metrics.generated, expected, "HUD at tick {tick}");
+            assert_eq!(metrics.output_fps, Some(120.0));
+            assert_eq!((staged.native_mfps, staged.output_mfps), (Some(61_250), Some(120_000)));
+        };
+
+        read(1, 1, "2", 40, None);
+        read(2, 2, "2", 41, Some(41));
+        read(3, 3, "3", 42, None); // The first 3x receipt has no 3x counter predecessor.
+        read(4, 4, "3", 43, Some(43));
+        read(5, 5, "3", 43, None); // New receipt, same count: real output, no live generation.
+        read(6, 6, "3", 44, Some(44));
+        read(7, 6, "2", 44, None); // Same stamp, same rates/count, contradictory mode.
+        read(7, 6, "3", 44, None); // Replaying either version cannot re-arm this receipt.
+        read(8, 8, "3", 45, None); // The contradiction cannot seed a new increment.
+        read(9, 9, "3", 46, Some(46));
+        read(10, 10, "null", 47, None); // Legacy metadata is not a bridge between modes.
+        read(11, 11, "null", 48, Some(48));
     }
 
     #[test]
