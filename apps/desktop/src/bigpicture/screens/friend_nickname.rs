@@ -41,11 +41,31 @@ impl DraftProblem {
     }
 }
 
+enum PendingReceipt {
+    Live(client::NicknameEditPending),
+    #[cfg(test)]
+    Synthetic(std::sync::mpsc::Receiver<client::NicknameOutcome>),
+}
+
+impl PendingReceipt {
+    fn poll(&mut self) -> Option<client::NicknameOutcome> {
+        match self {
+            Self::Live(receipt) => receipt.poll(),
+            #[cfg(test)]
+            Self::Synthetic(receipt) => match receipt.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(client::NicknameOutcome::Unknown),
+            },
+        }
+    }
+}
+
 enum Stage {
     Edit,
     Conflict { current: String, entered: u64 },
     Clear,
-    Pending(client::NicknameEditPending, Instant),
+    Pending(PendingReceipt, Instant),
     Result(client::NicknameOutcome),
 }
 
@@ -270,7 +290,7 @@ impl Editor {
         let result = self.request_ready(live, observed, frame, &desired)
             .then(|| sink(self.scope.friend, self.original.clone(), desired)).flatten();
         self.advance(match result {
-            Some(p) => Stage::Pending(p, now + Duration::from_secs(15)),
+            Some(p) => Stage::Pending(PendingReceipt::Live(p), now + Duration::from_secs(15)),
             None => Stage::Result(client::NicknameOutcome::Rejected),
         });
     }
@@ -392,6 +412,37 @@ fn row(bp:&mut BigPicture, ui:&mut Ui, f:&Frame, edit:&Editor, key:&'static str,
         && ui.ctx().cumulative_frame_nr()>edit.instance
 }
 
+/// An already presented Pending Back can own this frame before the
+/// asynchronous result changes its row key or geometry. This only defers
+/// painting that result; the existing row admission still authorizes Back.
+fn pending_back_owns_frame(bp: &BigPicture, ui: &Ui, edit: &Editor) -> bool {
+    if !matches!(edit.stage, Stage::Pending(..)) || bp.focus.moved
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !super::super::handoff::focused(ui.ctx())
+    {
+        return false;
+    }
+    let ctx = ui.ctx();
+    let cache = Id::unique(("bp-friend-invite-witness", ctx.viewport_id(), 14u8));
+    let frame = ctx.cumulative_frame_nr();
+    let prior = ctx.data(|d| d.get_temp::<FriendInviteWitness<(u64, u64, u64, &'static str)>>(cache));
+    let Some(prior) = prior.filter(|w| w.frame.checked_add(1) == Some(frame)
+        && w.shown.scope == edit.scope.friend
+        && w.shown.action == (edit.instance, edit.revision, edit.final_revision, "cancel"))
+    else { return false; };
+    let controller = bp.focus.controller_press_on(edit.id("cancel"));
+    ui.input(|input| {
+        let pointer_busy = input.pointer.primary_down() || input.pointer.primary_pressed()
+            || input.pointer.primary_released()
+            || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let (down, released) = super::super::recording_contact_edges(
+            &input.events, prior.shown.rect, prior.down, !controller && !bp.recording_fresh_a,
+        );
+        (controller && bp.recording_fresh_a && prior.focused && !pointer_busy)
+            || down.is_some() || released
+    })
+}
+
 fn note(ui:&Ui,f:&Frame,y:&mut f32,msg:&str) {
     *y=paint::wrapped(ui.painter(),pos2(f.view.left()+f.pad,*y),msg,w::font(24.0*f.s),
         f.t.text,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX).bottom()+12.0*f.s;
@@ -445,7 +496,13 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
     edit.observe_ime(ui);
     if !edit.keyboard { edit.sync_final_text(); }
     let revision=edit.revision;
-    edit.poll(ui.ctx());
+    if pending_back_owns_frame(bp, ui, &edit) {
+        // Keep the exact presented Back for its live press/release. If the
+        // gesture fails admission, an idle frame can still show the result.
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    } else if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        edit.poll(ui.ctx());
+    }
     if edit.revision!=revision {redirect(bp,edit.id(if edit.amendable() {"edit"} else {"cancel"}));}
     let observed=f.app.state.personas.get(&edit.scope.friend.recipient).map(|p| &p.nickname);
     if matches!(edit.stage, Stage::Conflict { .. }) && !edit.conflict_readback_current(observed) {
@@ -699,6 +756,106 @@ mod tests {
         textures.finish(&mut out);
         assert!(actions.is_empty());
         (out, focused, chat)
+    }
+
+    #[test]
+    fn m45e_nickname_friend_removed_under_osk_retires_before_reselect() {
+        use egui::{Event, ImeEvent};
+        with_nickname_demo("m45e_nickname_friend_removed_under_osk_retires_before_reselect",
+            "AURORA_M45E_NICKNAME_REMOVED_CHILD", |ctx, app| {
+            let mut textures = FrameTextures::default();
+            let opener = Id::unique(("bp-friend-act", "nickname"));
+            let mut bp = BigPicture::default();
+            bp.open(Page::Friend(13), 1.0);
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+            bp.focus.current = Some(opener);
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+            let edit = bp.friend_nickname.as_mut().expect("original real nickname opener");
+            edit.text = "retired draft".into();
+            let prior = edit.id("field");
+            bp.osk.field_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 30.0)));
+
+            app.state.friends.remove(&13);
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                retire(&mut bp, app, ui.ctx());
+            });
+            textures.finish(&mut out);
+            assert!(bp.friend_nickname.is_none() && bp.osk.field_rect.is_none());
+            assert!(!bp.osk_open());
+            bp.back(2.0);
+            bp.open(Page::Friend(17), 3.0);
+
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+            bp.focus.current = Some(opener);
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+            nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+            let edit = bp.friend_nickname.as_ref().expect("same display name, different friend");
+            assert_ne!(edit.id("field"), prior);
+            assert_eq!(edit.scope.friend.recipient, 17);
+            let mut leaked_text = false;
+            let mut out = ctx.run_ui(egui::RawInput { focused: true,
+                events: vec![Event::Ime(ImeEvent::Commit("old material".into())), Event::Text("old material".into())],
+                ..Default::default() }, |ui| {
+                prepare_native_ime(&mut bp, ui.ctx());
+                leaked_text = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(s) if s == "old material")));
+            });
+            textures.finish(&mut out);
+            assert!(!leaked_text && bp.friend_nickname.as_ref().unwrap().text.is_empty());
+            bp.back(3.1);
+            bp.back(3.2);
+            assert!(bp.friend_nickname.is_none());
+            assert_eq!(bp.focus.current, Some(opener));
+        });
+    }
+
+    #[test]
+    fn m45e_nickname_pending_back_owns_late_receipt_and_reopen() {
+        with_nickname_demo("m45e_nickname_pending_back_owns_late_receipt_and_reopen",
+            "AURORA_M45E_NICKNAME_BACK_CHILD", |ctx, app| {
+            let mut textures = FrameTextures::default();
+            let opener = Id::unique(("bp-friend-act", "nickname"));
+            for old_outcome in [client::NicknameOutcome::Observed, client::NicknameOutcome::Rejected] {
+                let mut bp = BigPicture::default();
+                bp.open(Page::Friend(13), 1.0);
+                let current = scope(&bp, app, 13).expect("synthetic live page");
+                let (reply, receipt) = std::sync::mpsc::channel();
+                let mut edit = Editor::new(current, ctx.cumulative_frame_nr(), None, opener);
+                edit.keyboard = false;
+                edit.text = "first private draft".to_owned();
+                edit.advance(Stage::Pending(PendingReceipt::Synthetic(receipt), Instant::now() + Duration::from_secs(15)));
+                bp.focus.current = Some(edit.id("cancel"));
+                bp.friend_nickname = Some(edit);
+                let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                assert!(labels.iter().any(|label| label == t!("Waiting for confirmation")));
+                reply.send(old_outcome).unwrap();
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+                assert!(bp.friend_nickname.is_none(), "presented Back must beat a result in that frame");
+                assert_eq!(bp.focus.current, Some(opener));
+
+                // Reopen through the real friend action; no retired receipt
+                // can overwrite the new private draft or its focus.
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, true, vec![]);
+                let edit = bp.friend_nickname.as_mut().expect("new nickname visit");
+                assert!(edit.text.is_empty());
+                edit.text = "fresh private draft".into();
+                let (reply, receipt) = std::sync::mpsc::channel();
+                edit.keyboard = false;
+                edit.advance(Stage::Pending(PendingReceipt::Synthetic(receipt), Instant::now() + Duration::from_secs(15)));
+                reply.send(client::NicknameOutcome::Rejected).unwrap();
+                let (labels, _) = nickname_frame(ctx, &mut textures, &mut bp, app, 1.0, false, vec![]);
+                assert!(labels.iter().any(|label| label == t!("Failed")));
+                let edit = bp.friend_nickname.as_ref().unwrap();
+                assert_eq!(edit.text, "fresh private draft");
+                assert!(edit.amendable());
+                assert_eq!(bp.focus.current, Some(edit.id("edit")));
+                bp.back(3.0);
+                assert!(matches!(bp.friend_nickname.as_ref().unwrap().stage, Stage::Edit));
+                assert_eq!(bp.friend_nickname.as_ref().unwrap().text, "fresh private draft");
+            }
+        });
     }
 
     #[test]
