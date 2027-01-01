@@ -117,6 +117,29 @@ fn mixed_bookmark_scroll(offset: f32, screen_top: f32, tile_height: f32,
     target.is_finite().then_some(target.max(0.0))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MixedScrollStep {
+    Retarget(f32),
+    Hold,
+}
+
+// Keep the exact relative destination on later paint frames, rather than
+// allowing the generic focus reveal to replace it with its own margin. The
+// page scroller is still free to clamp at the end of a shorter projection.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mixed_scroll_restore_step(
+    requested: Option<f32>, continuing: bool, position: f32, target: f32,
+) -> Option<MixedScrollStep> {
+    if let Some(requested) = requested {
+        if !target.is_finite() || (target - requested).abs() > 0.5 {
+            return Some(MixedScrollStep::Retarget(requested));
+        }
+    }
+    let animating = position.is_finite() && target.is_finite() && (target - position).abs() > 0.5;
+    ((continuing || requested.is_some()) && animating).then_some(MixedScrollStep::Hold)
+}
+
 /// Row breaks are arithmetic (two regions), not a per-frame scan or a second
 /// list. The unranked region always begins on a new row with its own heading.
 #[derive(Clone,Copy,Debug)]
@@ -241,7 +264,7 @@ fn paint_mixed_member_decorations(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll, paint_mixed_member_decorations};
+    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, MixedScrollStep, menu_touch_edges, mixed_bookmark_scroll, mixed_scroll_restore_step, paint_mixed_member_decorations};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -373,6 +396,7 @@ mod native {
         index: usize,
         ids: std::sync::Arc<[Id]>,
         visible_offset: Option<f32>,
+        restoring_offset: bool,
     }
 
     #[derive(Clone)]
@@ -544,15 +568,23 @@ mod native {
                 let placed = tile(index);
                 let reordered = id == order.selected && old.as_ref().and_then(|o| o.focused)
                     .is_some_and(|(old_id, y)| old_id == id && (y - (placed.top() - top)).abs() > 0.5);
-                if !reordered && !(returning || restored || empty_return.is_some() || old_removed) {
-                    return None;
-                }
+                let continuing = order.restoring_offset && id == order.selected;
+                let reflowed = continuing && old.as_ref().and_then(|o| o.geometry)
+                    .is_some_and(|(old_tile, old_body)| {
+                        (old_tile.height() - placed.height()).abs() > 0.5
+                            || (old_body.top() - body.top()).abs() > 0.5
+                            || (old_body.bottom() - body.bottom()).abs() > 0.5
+                    });
                 let scroll = bp.scroller("page");
-                let target = mixed_bookmark_scroll(order.visible_offset?, placed.top(), placed.height(),
-                    body.top(), body.height(), scroll.pos)?;
-                ((target - scroll.pos).abs() > 0.5).then_some(target)
-            }).is_some_and(|target| {
-                bp.scroller("page").target = target;
+                let requested = if reordered || reflowed || returning || restored || empty_return.is_some() || old_removed {
+                    mixed_bookmark_scroll(order.visible_offset?, placed.top(), placed.height(),
+                        body.top(), body.height(), scroll.pos)
+                } else { None };
+                mixed_scroll_restore_step(requested, continuing, scroll.pos, scroll.target)
+            }).is_some_and(|step| {
+                if let MixedScrollStep::Retarget(target) = step {
+                    bp.scroller("page").target = target;
+                }
                 bp.focus.take_press();
                 bp.focus.suppress_drawer_pointer();
                 ui.ctx().request_repaint();
@@ -673,7 +705,7 @@ mod native {
                     body.contains_rect(placed).then_some(placed.top() - body.top())
                 };
                 FocusOrder { scope, collection: collection.clone(), selected, index,
-                    ids: plan.order.clone(), visible_offset }
+                    ids: plan.order.clone(), visible_offset, restoring_offset: relative_restore }
             });
             ui.data_mut(|d| {
                 if let Some(bookmark)=bookmark {d.insert_temp(order_key,bookmark);}
@@ -684,7 +716,11 @@ mod native {
                 // Mixed rows restore their own FocusOrder, not the ordinary grid's reflow witness.
                 reflow:None,
                 anchor:index.and_then(|i|crate::bigpicture::screens::library_search::GridAnchor::at(i,plan.rows.len(),|n|plan.rows[n].focus)),
-                revealing:recovering.filter(|id|Some(*id)==focus),manual_owner:manual_owner.filter(|id|Some(*id)==focus),
+                // The exact bookmark owns its unfinished interpolation. Mark
+                // only the generic reveal here, so a later manual takeover
+                // cannot inherit that generic reveal from the old animation.
+                revealing:recovering.filter(|id|!relative_restore&&Some(*id)==focus),
+                manual_owner:manual_owner.filter(|id|Some(*id)==focus),
                 opened_detail:action.is_some(),empty:false,
                 });
             });
@@ -1112,6 +1148,76 @@ mod tests{
         assert_eq!(mixed_bookmark_scroll(64.0, 404.0, 240.0, 40.0, 260.0, 100.0), Some(444.0));
         assert_eq!(mixed_bookmark_scroll(64.0, 10.0, 160.0, 40.0, 320.0, 0.0), Some(0.0));
         assert_eq!(mixed_bookmark_scroll(f32::NAN, 404.0, 160.0, 40.0, 320.0, 100.0), None);
+    }
+
+    #[test]
+    fn w53_mixed_return_keeps_exact_typed_offset_through_scroll_interpolation() {
+        use crate::bigpicture::focus::Scroller;
+
+        // All three visible names and numeric IDs match. The refreshed
+        // projection drops the ordinary shortcut and reindexes the emulator.
+        let steam = (0, 42_u32);
+        let shortcut = (1, 42);
+        let emulator = (2, 42);
+        let card = |key, source, rank| Candidate {
+            key, source, focus: Id::new(key), sort_name: "Same title".into(),
+            return_route: (key != steam).then(|| Id::new(("raw", key))),
+            rank: Rank::SteamOrder(rank),
+        };
+        let before = Plan::build(vec![
+            card(steam, Source::Steam(0), 0),
+            card(shortcut, Source::Shortcut(0), 1),
+            card(emulator, Source::Shortcut(1), 2),
+        ]);
+        let after = Plan::build(vec![
+            card(emulator, Source::Shortcut(0), 1),
+            card(steam, Source::Steam(0), 0),
+        ]);
+        let wanted = Id::new(emulator);
+        let opener = after.retained_focus(&before.order, before.index(wanted).unwrap(), wanted);
+        assert_eq!(opener.and_then(|id| after.by_focus(id)).unwrap().key, emulator);
+        let index = opener.and_then(|id| after.index(id)).unwrap();
+        assert_eq!(index, 1);
+        assert!(after.by_focus(Id::new(shortcut)).is_none());
+
+        // Back preserved the old visible relative offset (8), not the old
+        // ordinal or absolute canvas position. Walk unsettled paint offsets.
+        let packed = Packed::new(after.rows.len(), after.ranked, 1, 420.0, 0.0);
+        let top = packed.top(index);
+        let (viewport, height) = (320.0, 160.0);
+        let requested = mixed_bookmark_scroll(8.0, top + 40.0, height, 40.0, viewport, 0.0);
+        assert_eq!(requested, Some(412.0));
+        let mut scroll = Scroller::default();
+        let Some(MixedScrollStep::Retarget(target)) =
+            mixed_scroll_restore_step(requested, false, scroll.pos, scroll.target)
+        else { panic!("first return must set exact relative destination"); };
+        scroll.target = target;
+        for intermediate in [120.0, 200.0] {
+            scroll.pos = intermediate;
+            assert!(top + height - scroll.pos > viewport, "card still clipped at this paint");
+            // This is the old second-paint fallback; it mutates the same
+            // production Scroller method and loses the user's saved offset.
+            let mut generic = scroll;
+            generic.reveal(top, top + height, viewport, viewport * 0.2);
+            assert_eq!(generic.target, 356.0);
+            // Exact retarget is not reissued as the animation advances.
+            assert_eq!(mixed_scroll_restore_step(None, true, scroll.pos, scroll.target),
+                Some(MixedScrollStep::Hold));
+        }
+        scroll.pos = scroll.target;
+        assert_eq!(top - scroll.pos, 8.0);
+        assert_eq!(mixed_scroll_restore_step(None, true, scroll.pos, scroll.target), None);
+
+        // A shorter legal content end wins without a retry loop. A real new
+        // manual owner also interrupts the old bookmark.
+        scroll.pos = 120.0;
+        scroll.clamp(670.0, viewport);
+        assert_eq!(scroll.target, 350.0);
+        assert_eq!(mixed_scroll_restore_step(None, true, scroll.pos, scroll.target),
+            Some(MixedScrollStep::Hold));
+        assert_eq!(mixed_scroll_restore_step(None, false, scroll.pos, scroll.target), None);
+        scroll.pos = 350.0;
+        assert_eq!(mixed_scroll_restore_step(None, true, scroll.pos, scroll.target), None);
     }
 
     #[test]
