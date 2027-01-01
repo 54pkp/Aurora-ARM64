@@ -676,7 +676,11 @@ impl Playout {
         source: &PresentedQueue,
     ) {
         if let Some((c, before, after)) = reading {
-            match self.clock.sample(c, self.accepted, self.last_ns, before, after) {
+            // After a cut the counter can include a buffer with no usable
+            // submission timestamp. The previous good stamp is only a floor
+            // for *future submissions*, not a timing witness for this total.
+            let stamp = if self.accepted > self.clock.cut_floor { self.last_ns } else { 0 };
+            match self.clock.sample(c, self.accepted, stamp, before, after) {
                 Ok(Some(p)) => {
                     self.clock.observe_frontier(
                         p,
@@ -767,18 +771,12 @@ impl Playout {
             && signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire) == self.epoch;
         if !timely_mix || bad_clock {
             if let Some(ticket) = chunk.ticket { source.discard_ticket(ticket); }
-            if !timely_mix || !current_epoch {
-                if !timely_mix {
-                    if let Some(ticket) = self.staged.ticket { source.discard_ticket(ticket); }
-                }
-                self.staged.reset();
-                self.stable_samples = 0;
-            }
-            self.history.discard_ticket(source);
+            // Bytes accepted by the driver cannot be recalled. Don't carry
+            // the *unsubmitted* suffix, overlap or partial-period credit over
+            // an unorderable return, even when the stream and PCM epoch live on.
+            Timeline::cut_buffered(&mut self.staged, &mut self.stable_samples, &mut self.history, source);
             self.clock.reset();
-            if !timely_mix || !chunk.media_ok || !current_epoch {
-                self.clock.mark_drained(end);
-            }
+            self.clock.mark_drained(end);
         } else if chunk.media_ok && chunk.contiguous && chunk.ticket.is_some() && current_epoch {
             self.history.append(self.accepted, chunk.ticket, pcm);
         } else if !current_epoch {
@@ -795,14 +793,10 @@ impl Playout {
                 self.clock.mark_drained(end);
             }
         }
-        if ns == 0 {
-            self.last_ns = 0;
-        } else if ns > self.last_ns {
-            self.last_ns = ns;
-        }
+        self.last_ns = self.last_ns.max(ns);
         self.accepted = end;
         signal.io_pulse.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if timely_mix && chunk.media_ok && current_epoch {
+        if timely_mix && !bad_clock && chunk.media_ok && current_epoch {
             note_completed_mix(signal, &mut self.stable_samples, frames, finished);
         } else {
             self.stable_samples = 0;
@@ -2624,5 +2618,142 @@ mod tests {
         assert_eq!(playout.clock.presented.unwrap().frontier, 12_240);
         assert!(q.try_copy(scope(14), at(base, 450), &mut out).is_some());
         assert_eq!(out, [-0.125; PLAYED_WINDOW]);
+    }
+
+    fn replay_bad_submit_stamp(bad_ns: u64) {
+        use super::super::{Pull, Signal};
+        use std::sync::atomic::Ordering;
+        const FIRST_NS: u64 = 1_000_000_000;
+        let base = PcmTime::now();
+        let signal = Signal::default();
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        let old = scope(14);
+        assert!(q.attach_once() && q.arm_scope(old));
+        let mut player = Playout::new(0);
+        let mut loud: Pull = Box::new(|out| out.fill(0.5));
+        let mut prefix = [0i16; 704 * 2];
+        let mut a = player.staged.fill_checked(&mut loud, &signal, &q, 0, true, &mut prefix, || base);
+        player.prepare_submit(&signal, &q, base, &mut a, &mut prefix);
+        assert!(player.complete_submit(&signal, &q, &a, &prefix, 704, FIRST_NS, base).unwrap());
+        assert_eq!(player.stable_samples, 704);
+        let mut second = [0i16; 512 * 2];
+        let t = at(base, 15);
+        let mut b = player.staged.fill_checked(&mut loud, &signal, &q, 0, true, &mut second, || t);
+        player.prepare_submit(&signal, &q, t, &mut b, &mut second);
+        assert!(second.iter().all(|&v| v == 16_384));
+        // Capture can rearm the same verified output while this queue call is in flight.
+        let next = scope(15);
+        assert!(q.arm_scope(next));
+        let fresh = q.begin_window().unwrap();
+        assert!(player.complete_submit(&signal, &q, &b, &second, 512, bad_ns, at(base, 16)).unwrap());
+        assert_eq!(player.accepted, 1_216); // the driver accepted bytes; it gave no fresh time proof
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+        let mut muted: Pull = Box::new(|_| {});
+        let mut partial = [1i16; 128 * 2];
+        let t = at(base, 20);
+        let mut recovery = player.staged.fill_checked(&mut muted, &signal, &q, 0, true, &mut partial, || t);
+        assert!(partial.iter().all(|&s| s == 0), "bad submission stamp replayed pre-gap audio into muted recovery");
+        assert!(recovery.ticket.unwrap().same_scope(fresh));
+        assert!(player.history.ticket.is_none() && player.history.samples.iter().all(|&s| s == 0));
+        assert_eq!((player.last_ns, player.stable_samples, signal.pulse.load(Ordering::Relaxed)), (FIRST_NS, 0, 0));
+        // Later graph reports cannot time the already accepted, unclocked count.
+        // Until a newer submission supplies its own stamp there is no frontier.
+        for ms in [17_u64, 18] {
+            let when = at(base, ms);
+            let mut clock = report(ms);
+            clock.queued = 128;
+            clock.buffered = 0;
+            clock.delay = 0;
+            player.observe_clock(Some((clock, when, when)), &q);
+        }
+        assert!(player.clock.presented.is_none());
+        player.prepare_submit(&signal, &q, t, &mut recovery, &mut partial);
+        assert!(player.complete_submit(&signal, &q, &recovery, &partial, 128, FIRST_NS + 20_000_000, t).unwrap());
+        assert_eq!((player.history.start, player.history.end, player.stable_samples), (1_216, 1_344, 128));
+    }
+
+    #[test]
+    fn m42v_zero_submit_stamp_cannot_replay_tail_or_reset_time_floor() {
+        replay_bad_submit_stamp(0);
+    }
+
+    #[test]
+    fn m42v_repeated_submit_stamp_cannot_bridge_pulse_or_replay_tail() {
+        replay_bad_submit_stamp(1_000_000_000);
+    }
+
+    #[test]
+    fn m42v_backward_submit_stamp_cannot_bridge_pulse_or_replay_tail() {
+        replay_bad_submit_stamp(999_000_000);
+    }
+
+    #[test]
+    fn m42v_same_name_replacement_first_partial_mute_and_late_old_return() {
+        use super::super::{OutputRetirement, Pull, Signal};
+        use crate::audio::DeviceRoute;
+        use std::sync::Arc;
+        let old_route = DeviceRoute { id: "synthetic-speaker".into(), instance: 7, serial: 11 };
+        let replacement = DeviceRoute { serial: 12, ..old_route.clone() };
+        assert_eq!(old_route.id, replacement.id);
+        let mut old_scope = scope(14);
+        old_scope.output_device = (old_route.serial, old_route.instance);
+        let mut new_scope = old_scope;
+        new_scope.output_device = (replacement.serial, replacement.instance);
+        new_scope.output_generation += 1;
+        let os = Arc::new(Signal::default());
+        assert!(os.verify());
+        let oq = Arc::new(PresentedQueue::new());
+        let (retire, live, cut) = (os.clone(), os.clone(), os.clone());
+        let handle = OutputRetirement::with_clocked_frame_control(
+            move || retire.retire(), move || live.live(), move || cut.discard_playback_pcm(), oq.clone(),
+        );
+        assert!(oq.arm_scope(old_scope));
+        let mut old = Playout::new(0);
+        let base = PcmTime::now();
+        let mut loud: Pull = Box::new(|out| out.fill(0.5));
+        let mut pcm = [0; FRAME * 2];
+        let old_chunk = old.staged.fill_checked(&mut loud, &os, &oq, 0, true, &mut pcm, || base);
+        let old_ticket = old_chunk.ticket.unwrap();
+        assert!(old.complete_submit(&os, &oq, &old_chunk, &pcm, FRAME, 1_000_000_000, base).unwrap());
+        let old_late = old.staged.fill_checked(&mut loud, &os, &oq, 0, true, &mut pcm[..256 * 2], || at(base, 21));
+        assert!(pcm[..256 * 2].iter().all(|&s| s == 16_384));
+        handle.retire();
+
+        let ns = Signal::default();
+        assert!(ns.verify());
+        let nq = PresentedQueue::new();
+        assert!(nq.attach_once() && nq.arm_scope(new_scope));
+        let mut new = Playout::new(0);
+        let first_ticket = nq.begin_window().unwrap();
+        let mut muted: Pull = Box::new(|_| {});
+        let mut active: Pull = Box::new(|out| out.fill(-0.25));
+        let mut fresh = [1; FRAME * 2];
+        for (ms, frames) in [(30, 256), (36, FRAME - 256), (51, FRAME)] {
+            let t = at(base, ms);
+            let buf = &mut fresh[..2 * frames];
+            let pull = if ms == 30 { &mut muted } else { &mut active };
+            let mut chunk = new.staged.fill_checked(pull, &ns, &nq, 0, true, buf, || t);
+            new.prepare_submit(&ns, &nq, t, &mut chunk, buf);
+            assert!(chunk.ticket.unwrap().same_scope(first_ticket));
+            assert!(new.complete_submit(&ns, &nq, &chunk, buf, frames, 1_000_000_000 + ms * 1_000_000, t).unwrap());
+            if ms == 30 {
+                assert!(buf.iter().all(|&s| s == 0));
+                assert!(!old.complete_submit(&os, &oq, &old_late, &pcm[..512], 256, 1_021_000_000, at(base, 32)).unwrap());
+                oq.discard_ticket(old_ticket);
+                assert!(nq.begin_window().unwrap().same_scope(first_ticket));
+                assert_eq!(new.history.end, 256);
+            }
+        }
+        let t = at(base, 90);
+        assert!(new.history.publish(Progress { frontier: PLAYED_WINDOW as u64, at: t }, &nq).unwrap());
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(nq.try_copy(old_scope, t, &mut out).is_none());
+        let receipt = nq.try_copy(new_scope, t, &mut out).unwrap();
+        assert_eq!(receipt.origin, new_scope);
+        assert!(out[..FRAME].iter().all(|&s| s == 0.0));
+        assert!(out[FRAME..].iter().all(|&s| s == -0.25));
+        assert!(nq.try_copy(new_scope, t, &mut out).is_none());
     }
 }
