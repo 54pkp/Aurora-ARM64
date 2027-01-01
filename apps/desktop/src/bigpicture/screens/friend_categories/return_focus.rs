@@ -40,12 +40,33 @@ pub(in super::super) fn repair_presented_projection(
         return false;
     }
     let key = Id::unique(("bp-friends-presented-projection", bp.in_game(), ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
     let previous = ui.data_mut(|d| {
-        let previous = d.get_temp::<Arc<FriendRoster>>(key);
-        d.insert_temp(key, roster.clone());
+        let previous = d.get_temp::<(u64, Arc<FriendRoster>)>(key);
+        d.insert_temp(key, (frame, roster.clone()));
         previous
     });
-    let Some(old) = previous.filter(|_| !returned) else { return false; };
+    let Some((frame, old)) = previous else { return false; };
+    let same = old.owner_login == roster.owner_login && old.revision.zip(roster.revision)
+        .is_some_and(|(a, b)| valid_revision(a) && valid_revision(b) && same_session(a, b));
+    if returned {
+        // The one-shot Back path has already tried the original member and
+        // group. Improve only its neutral fallback, in the same session.
+        // A live neighbor header is a focus location, not a member action.
+        if !same || bp.focus.current != Some(Id::unique("bp-friends-tab-friends")) {
+            return false;
+        }
+        let Some(opener) = super::admitted_row_at(ui, frame) else { return false; };
+        let Some(index) = old.sections.iter().position(|section| {
+            section.category.is_some() && section.row_by_focus.contains_key(&opener)
+                && !roster.sections.iter().any(|live| live.partition() == section.partition())
+        }) else { return false; };
+        let Some(header) = nearest_live_header(&old.sections, &roster.sections, index) else {
+            return false;
+        };
+        bp.focus.current = Some(header);
+        return true;
+    }
     let selected = bp.focus.current.and_then(|key| {
         old.sections.iter().enumerate().find_map(|(index, section)| {
             if section.header_id() == Some(key) {
@@ -77,8 +98,6 @@ pub(in super::super) fn repair_presented_projection(
     }
     if let Some((index, member)) = selected {
         let category = old.sections[index].category.is_some();
-        let same = old.owner_login == roster.owner_login && old.revision.zip(roster.revision)
-            .is_some_and(|(a, b)| valid_revision(a) && valid_revision(b) && same_session(a, b));
         bp.focus.current = same.then(|| {
             live_section.and_then(|section| {
                 if let Some(sid) = member.filter(|sid| section.members.contains(sid)
@@ -921,5 +940,113 @@ fn m28z_friend_projection_keeps_the_live_neighbor_after_a_covered_delete() {
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(ran);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m46n_deleted_group_back_uses_live_prior_neighbor_without_replaying_input() {
+    use super::super::{
+        Page, Tab, open_friend_category, restore_friend_category_return,
+        retire_friend_category_return_elsewhere,
+    };
+    use crate::bigpicture::focus::Place;
+    use egui::{RawInput, Rect, pos2, vec2};
+    use model::Relationship;
+
+    let old_rev = (7, 8, 9, 10);
+    let new_rev = (7, 8, 9, 11);
+    let foreign_rev = (7, 8, 10, 11);
+    let member = 17;
+    let neutral = Id::unique("bp-friends-tab-friends");
+    let viewport = Rect::from_min_size(pos2(0., 0.), vec2(640., 420.));
+    let row = Rect::from_min_size(pos2(20., 100.), vec2(320., 50.));
+    let make = |rev: Revision, ids: &[i32], ordinary_member: bool| {
+        let mut sections: Vec<_> = ids.iter().map(|&id| {
+            let mut sec = FriendSectionOrder::from_members(None, vec![member], vec![], vec![]);
+            sec.category = Some((id, "Duplicate display name".into()));
+            sec.bind_revision(rev);
+            sec
+        }).collect();
+        if ordinary_member {
+            sections.push(FriendSectionOrder::from_members(None, vec![member], vec![], vec![]));
+        }
+        Arc::new(FriendRoster {
+            stamp: rev.3, owner_login: (rev.0, rev.1), revision: Some(rev),
+            category_prefs: Default::default(), sections,
+            online: 1, total: usize::from(!ids.is_empty() || ordinary_member), first: None,
+        })
+    };
+    let old = make(old_rev, &[2, 258, 514, 770], false);
+    let source = &old.sections[1];
+    let opener = source.row_id(member);
+    let current = make(new_rev, &[770, 2, 1026, 514], false);
+    let previous = make(new_rev, &[1026, 2], false);
+    let missing = make(new_rev, &[1026], false);
+    let foreign = make(foreign_rev, &[2, 514], false);
+    let same_header = make(new_rev, &[770, 258, 514], false);
+    let same_friend = make(new_rev, &[2, 514], true);
+    let ordinary = same_friend.sections.last().unwrap().row_id(member);
+    for (name, live, witness, stays_friend, expected) in [
+        ("successor wins despite reorder", &current, true, false, header_id(new_rev, 514)),
+        ("left only", &previous, true, false, header_id(new_rev, 2)),
+        ("new names are not witnesses", &missing, true, false, neutral),
+        ("different connection", &foreign, true, false, neutral),
+        ("unproved opener", &current, false, false, neutral),
+        ("original collapsed header", &same_header, true, false, header_id(new_rev, 258)),
+        ("same person moved to ordinary", &same_friend, true, true, ordinary),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::game_drawer();
+        bp.switch_tab(Tab::Friends, 0.1, true);
+        let mut state = client::State::default();
+        state.friends.insert(member, Relationship::Friend);
+        let mut collapsed = Collapse::default();
+        if name == "original collapsed header" {
+            collapsed.ids.insert(258);
+        }
+        bp.focus.current = Some(opener);
+        let scope = Id::new("old-friend-view");
+        let mut frame = |time: f64, f: &mut dyn FnMut(&mut Ui)| {
+            let mut out = ctx.run_ui(RawInput {
+                time: Some(time), screen_rect: Some(viewport), focused: true, ..Default::default()
+            }, |ui| f(ui));
+            textures.finish(&mut out);
+        };
+        for press in [false, true] {
+            frame(if press { 0.8 } else { 0.6 }, &mut |ui| {
+                bp.focus.begin(ui, None, press && witness);
+                assert!(!repair_presented_projection(&mut bp, ui, &state, &old, &collapsed, false));
+                let mut gate = super::InputGate::begin(ui, scope, true, true);
+                let hit = bp.focus.item(ui, opener, row, viewport, Place::Page);
+                assert_eq!(gate.allow(opener, row, viewport, &hit), press && witness);
+                if press {
+                    open_friend_category(&mut bp, ui.ctx(), 0.8, source, member);
+                }
+                gate.finish(ui);
+                bp.focus.end(&[opener], Id::NULL);
+            });
+        }
+        assert_eq!(bp.page(), Page::Friend(member), "{name}");
+        retire_friend_category_return_elsewhere(&bp, &ctx);
+        bp.back(1.0);
+        assert_eq!(bp.focus.current, Some(opener), "{name}");
+        if !stays_friend {
+            state.friends.remove(&member);
+        }
+        frame(1.2, &mut |ui| {
+            bp.focus.begin(ui, None, true);
+            let returned = restore_friend_category_return(&mut bp, ui, &state, live, &collapsed, 0);
+            assert!(returned, "{name}");
+            let repaired = repair_presented_projection(&mut bp, ui, &state, live, &collapsed, returned);
+            assert_eq!(bp.focus.current, Some(expected), "{name}");
+            assert_eq!(repaired, expected != neutral
+                && expected != ordinary && expected != header_id(new_rev, 258), "{name}");
+            assert!(bp.focus.moved && !bp.focus.by_pointer);
+            assert!(!bp.focus.take_press(), "old A must remain retired: {name}");
+            assert!(!restore_friend_category_return(&mut bp, ui, &state, live, &collapsed, 0));
+        });
     }
 }

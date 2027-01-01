@@ -557,12 +557,6 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
                 Some(CheckClick { page, expected })),
         )
     });
-    // A historical success from this exact app is not the outcome of a new
-    // pending/rejected attempt. Retain other games' independent histories.
-    let current_reason = |id| {
-        if active.contains(&id) || state.cloud_syncing.contains(&id) { Some(t!("Syncing…")) }
-        else { current_check(id).and_then(CheckProgress::nonterminal_or_failure_label) }
-    };
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
     if online && matches!(receipts.pending, CloudPendingReadout::Failed)
         && let Some(key) = client::failed_cloud_pending_key(state)
@@ -622,18 +616,17 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
             })));
     }
     rows.extend(check_rows);
-    // A new pending-queue read can temporarily remove an app from Ready.
-    // Show this attempt's outcome, not a fresh action, until a current key
-    // positively re-admits that app. Never query the installed copy here.
-    let admitted_apps = receipts.pending.ready().map(|(_, apps)| apps);
+    // An exact attempt can settle while the independent queue is loading,
+    // failed or has dropped this app. Keep its outcome visible without
+    // granting any action until Ready positively re-admits the app.
     for (&id, &(progress, _)) in &current_attempts {
-        if admitted_apps.is_some_and(|apps| apps.contains(&id)) { continue; }
-        if let Some(reason) = current_reason(id) {
+        let busy = active.contains(&id) || state.cloud_syncing.contains(&id);
+        if let Some(row) = unlisted_check_row(&receipts.pending, id, busy, progress) {
             if matches!(progress, CheckProgress::Waiting { .. })
                 && let Some((ctx, _, _)) = presentation {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
-            rows.push(info(&t!("Check pending saves: App {id}", id = id), reason));
+            rows.push(row);
         }
     }
     for (&id, &turn) in &receipts.conflicts {
@@ -1087,6 +1080,15 @@ impl CheckProgress {
             _ => None,
         }
     }
+}
+
+fn unlisted_check_row(pending: &CloudPendingReadout, id: AppId, busy: bool,
+    progress: CheckProgress) -> Option<Row> {
+    if pending.ready().is_some_and(|(_, apps)| apps.contains(&id)) { return None; }
+    let reason = if busy { t!("Syncing…") }
+        else if matches!(progress, CheckProgress::Checked { .. }) { t!("Checked; no transfer") }
+        else { progress.nonterminal_or_failure_label()? };
+    Some(info(&t!("Check pending saves: App {id}", id = id), reason))
 }
 
 /// Project only the two scalar history rows from the already-admitted
@@ -3068,6 +3070,75 @@ mod tests {
             });
         }
     }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn m46n_unlisted_app_keeps_exact_check_receipt_during_queue_refresh() {
+        use client::cloud::{CloudPendingPublication as Publication, CloudPendingPublicationState as P};
+
+        let id = 41;
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+        let next = CloudPendingKey { read: 2, ..key };
+        let mut state = online_state(key.owner, key.login_epoch);
+        let mut receipts = Receipts::default();
+        let fixture = tempfile::tempdir().unwrap();
+        let source = client::CloudReportSource::capture(7, 8, id, fixture.path()).unwrap();
+        let attempt = CheckAttempt {
+            visit: AttemptScope { owner: Owner::current(&state).unwrap(), view: None,
+                connection: Arc::new(()), root_generation: 1 },
+            pending: key, source: source.clone(), request: Some(81), sequence: 1, since: 10.0,
+            prior_turn: observed_app_turn(&state, id),
+        };
+        for (key, state_of_queue) in [
+            (key, P::Loading),
+            (key, P::Ready { pending: [id].into_iter().collect(), owned: [id].into_iter().collect() }),
+            (next, P::Loading),
+        ] {
+            apply(&mut receipts, &mut state, Event::CloudPendingPaired(Publication { key, state: state_of_queue }));
+        }
+        assert!(matches!(receipts.pending, CloudPendingReadout::Loading));
+        let display = |r: &Receipts, s: &State, busy| unlisted_check_row(&r.pending, id, busy, attempt.progress(s, 11.0));
+        assert!(matches!(display(&receipts, &state, false), Some(Row::Info { value, .. })
+            if value == t!("Waiting for confirmation")));
+        let settle = |state: &mut State, receipts: &mut Receipts, request, read| {
+            let report = model::CloudReport { app_id: id, ..Default::default() };
+            for event in [
+                Event::CloudSyncing { app_id: id },
+                Event::CloudQuotaReadStarted { owner: key.owner, epoch: key.login_epoch, app_id: id, read },
+                Event::CloudReport { report: report.clone(), held_launch: None },
+                Event::CloudSourceRead { source: source.clone(), read, request: Some(request), report },
+            ] { apply(receipts, state, event); }
+        };
+        settle(&mut state, &mut receipts, 82, 1);
+        assert!(matches!(display(&receipts, &state, false), Some(Row::Info { value, .. })
+            if value == t!("Waiting for confirmation")), "a different request never settles the pending check");
+
+        settle(&mut state, &mut receipts, 81, 2);
+        assert!(matches!(display(&receipts, &state, true), Some(Row::Info { value, .. })
+            if value == t!("Syncing…")), "live busy evidence still takes precedence");
+        assert!(matches!(display(&receipts, &state, false), Some(Row::Info { label, value })
+            if label == t!("Check pending saves: App {id}", id = id) && value == t!("Checked; no transfer")));
+
+        for (key, state_of_queue) in [
+            (next, P::Ready { pending: Default::default(), owned: [id].into_iter().collect() }),
+            (CloudPendingKey { read: 3, ..key }, P::Loading),
+            (CloudPendingKey { read: 3, ..key }, P::Ready {
+                pending: [id].into_iter().collect(), owned: [id].into_iter().collect(),
+            }),
+        ] {
+            apply(&mut receipts, &mut state, Event::CloudPendingPaired(Publication { key, state: state_of_queue }));
+            let (_, listed) = pending_readout_rows(CloudConnection::Online, &receipts.pending, &Default::default(),
+                |_, app, _| { assert_eq!(app, id); info("listed", "once") });
+            if listed.is_empty() {
+                assert!(matches!(display(&receipts, &state, false), Some(Row::Info { value, .. })
+                    if value == t!("Checked; no transfer")));
+            } else {
+                assert_eq!(listed.len(), 1);
+                assert!(display(&receipts, &state, false).is_none(), "Ready must not duplicate the normal row");
+            }
+        }
+    }
+
     #[test]
     fn m25n_new_same_app_receipt_beats_an_old_check_caption_without_releasing_retry() {
         let mut state = online_state(7, 8);

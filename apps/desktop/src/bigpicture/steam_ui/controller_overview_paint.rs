@@ -123,7 +123,9 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
     // sp_button expands the painted rectangle to the input floor on both axes.
     // Leave one point between hits if that expansion is larger than the normal gap.
     let hit_growth = |length: f32| (paint::MIN_HIT_TARGET_PX - length).max(0.0) * 0.5;
-    let button_h = 40.0 * s;
+    // View Layout registers the painted rectangle directly, while Edit
+    // and gear go through sp_button's minimum hit-target expansion.
+    let button_h = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let gear_w = 40.0 * s;
     // The standard gap contains the optional 24 CSS px catalog cue,
     // with 2 px above it and 10 px below it. It shares the old chooser ID.
@@ -686,6 +688,51 @@ pub(crate) fn paint_current_layout_labels_with_arrow(
 mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
+
+
+    #[test]
+    fn w53_controller_overview_view_layout_touch_owns_the_reduced_scale_hit_floor() {
+        use egui::{Event, Id, Modifiers, PointerButton, RawInput, Sense};
+        for (width, scale, top) in [(800.0, 0.55, 17.0), (150.0, 0.55, -34.0), (240.0, 0.85, -57.0)] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 520.0));
+            let layout = overview_layout(view, top, scale);
+            // The live enabled View path registers this rectangle directly.
+            // The adjacent Edit and gear sp_buttons can expand to 44pt.
+            let min_hit = |r: Rect| r.expand2(vec2(
+                (paint::MIN_HIT_TARGET_PX - r.width()).max(0.0) * 0.5,
+                (paint::MIN_HIT_TARGET_PX - r.height()).max(0.0) * 0.5,
+            ));
+            let targets = [layout.inspect, min_hit(layout.edit), min_hit(layout.settings)];
+            let at = layout.inspect.center() - vec2(0.0, 21.0);
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            let click = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            for (time, edge) in [(1.0, None), (1.1, Some(true)), (1.2, Some(false))] {
+                let events = edge.map_or_else(Vec::new, |pressed| vec![Event::PointerMoved(at), click(pressed)]);
+                let mut clicked = [false; 3];
+                let mut output = ctx.run_ui(RawInput {
+                    events, screen_rect: Some(view), focused: true, time: Some(time), ..Default::default()
+                }, |ui| {
+                    for (i, target) in targets.into_iter().enumerate() {
+                        let visible = target.intersect(view).intersect(ui.clip_rect());
+                        let response = ui.interact(visible, Id::unique(("overview-toolbar", i)), Sense::click());
+                        clicked[i] = visible.contains_rect(target) && response.clicked_by(PointerButton::Primary);
+                    }
+                });
+                textures.finish(&mut output);
+                assert_eq!(clicked, [edge == Some(false), false, false],
+                    "width={width}, scale={scale}, top={top}, direct View target={:?}", layout.inspect);
+            }
+            assert!(layout.inspect.height() >= paint::MIN_HIT_TARGET_PX);
+            assert!(!targets[0].intersect(targets[1]).is_positive());
+            assert!(!targets[0].intersect(targets[2]).is_positive());
+            let (_, note) = overview_note_rects(&layout, scale);
+            assert!(note.top() > layout.settings.bottom());
+            assert!(note.bottom() < top + layout.top_h);
+        }
+    }
 
     #[test]
     fn controller_toolbar_hit_targets_do_not_overlap_at_reduced_scale() {

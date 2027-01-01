@@ -244,12 +244,23 @@ fn note_for(view: Option<NetworkShareView>, lang: i18n::Lang) -> String {
     text.push_str(tr("Applies only to future managed game launches; existing privacy protections still apply."));
     let state = match view {
         None => Some(tr("Unavailable")),
-        Some(view) if view.pending.is_some() => {
-            text.push_str(" · ");
-            text.push_str(tr("Saving settings…"));
-            Some(tr("Pending"))
+        Some(view) if view.pending.is_some() || view.failed.is_some() => {
+            let (target, state) = if let Some(desired) = view.pending {
+                text.push_str(" · ");
+                text.push_str(tr("Saving settings…"));
+                (desired, "Pending")
+            } else {
+                (view.failed.unwrap_or(u8::MAX), "Failed")
+            };
+            // The current policy stays in the value field; show the scoped
+            // proposal in the status even when the chooser has no options.
+            // Never publish a cached or unrecognized target as a live draft.
+            if selected_mode(view).is_some() && network_share_valid(target) {
+                text.push_str(" · ");
+                text.push_str(mode_label_for(target, lang));
+            }
+            Some(tr(state))
         }
-        Some(view) if view.failed.is_some() => Some(tr("Failed")),
         Some(view) if !view.published => Some(tr("Unavailable")),
         Some(_) => None,
     };
@@ -836,4 +847,76 @@ mod tests {
         let blocked = gate.present(Some(v), 13, view, false, true, true, false).unwrap();
         assert!(!gate.accept(blocked, view, true));
     }
+    #[test]
+    fn m46n_network_privacy_pending_and_failed_target_stay_separate_from_actual() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut gate = Gate::default();
+            let v = visit(7, 8);
+            let actual = NetworkShareView { mode: NEVER, published: true, ..Default::default() };
+            let waiting = NetworkShareView { pending: Some(3), ..actual };
+            let failed = NetworkShareView { failed: Some(3), ..actual };
+            let tr = |s| i18n::tr_for_language(lang, s);
+            let pending_suffix = format!("{} · {}", mode_label_for(3, lang), tr("Pending"));
+            let failed_suffix = format!("{} · {}", mode_label_for(3, lang), tr("Failed"));
+
+            // Real row constructors read the current presentation. The pending
+            // broadening has no actionable choices; readback failure restores
+            // the chooser, not the failed value as the current selection.
+            for (owner, view, expected) in [
+                (Some(v), actual, ""),
+                (Some(v), waiting, pending_suffix.as_str()),
+                (Some(v), failed, failed_suffix.as_str()),
+                (Some(v), actual, ""), // explicit cancellation cleared the draft
+                (None, failed, ""), // former owner's data must not be displayed
+                (Some(visit(7, 9)), NetworkShareView { published: false, ..failed }, ""),
+                (Some(visit(7, 9)), actual, ""),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let shown = gate.present(owner, ui.ctx().cumulative_frame_nr(), view,
+                        false, false, true, false);
+                    let row = match shown {
+                        Some(shown) => picker_row(shown, lang),
+                        None => unavailable_row(),
+                    };
+                    match row {
+                        Row::Info { value, .. } if owner.is_none() => {
+                            assert!(!value.contains(mode_label_for(3, i18n::language())));
+                        }
+                        Row::Info { value, .. } => {
+                            assert_eq!(view, waiting);
+                            assert!(value.starts_with(mode_label_for(NEVER, lang)));
+                            assert!(value.ends_with(expected), "pending action target is absent: {value}");
+                        }
+                        Row::Choice { note, value, step, .. } => {
+                            if view.published {
+                                assert_eq!(value, mode_label_for(NEVER, lang));
+                                assert_eq!(step.menu.unwrap().selected, Some(usize::from(NEVER)));
+                            } else {
+                                assert_eq!(value, tr("Unavailable"));
+                                assert_eq!(step.menu.unwrap().selected, None);
+                            }
+                            if expected.is_empty() {
+                                assert!(!note.contains(mode_label_for(3, lang)));
+                            } else {
+                                assert!(note.ends_with(expected), "failed action target is absent: {note}");
+                            }
+                        }
+                        _ => panic!("unexpected network privacy row"),
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            for view in [
+                NetworkShareView { pending: Some(4), ..actual },
+                NetworkShareView { failed: Some(4), ..actual },
+            ] {
+                let note = note_for(Some(view), lang);
+                // Do not describe an invalid mode as the edit target.
+                assert!(!note.contains(tr("Unavailable")));
+            }
+        }
+    }
+
 }

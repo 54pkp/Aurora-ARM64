@@ -571,8 +571,17 @@ fn queue_rows(view:&Active)->Vec<Row>{
         let known=view.scope.remote().and_then(|_|view.snapshot.and_then(|r|r.values[index as usize]));
         if let Some(on)=known {
             let enabled=view.pending.is_none() && view.scope.remote().is_some();
+            // Keep the switch on the last confirmed value. Only the row
+            // being edited shows the requested value, never as a saved state.
+            let note = match view.pending.as_ref().and_then(|request| request.change) {
+                Some((field, wanted)) if field == index => format!(
+                    "{}: {}", t!("Pending"), if wanted { t!("On") } else { t!("Off") },
+                ).into(),
+                _ if !enabled => std::borrow::Cow::Borrowed(t!("Checking")),
+                _ => std::borrow::Cow::Borrowed(""),
+            };
             rows.push(toggle_enabled(child_key(serial,revision,&format!("flag-{index}")),&title,
-                if enabled {""} else {t!("Checking")},on,enabled,
+                &note,on,enabled,
                 act(move|bp,f,ctx|{
                     if !panel_current(serial,bp,f,ctx){return;}
                     NAV.with(|slot|{
@@ -1998,6 +2007,146 @@ mod tests {
         let mut captured=None;
         assert!(request_queue(view,expected,change,|dispatch|captured=Some(dispatch)));
         captured.unwrap()
+    }
+
+
+    #[test]
+    fn m46n_pending_queue_intent_is_distinct_from_readback_across_reopen() {
+        let owner = exclusion_scope();
+        let region = client::DiscoveryQueueRegion::explicit("JP").unwrap();
+        for (pane, other) in [(Pane::Discovery, Pane::NewOnSteam), (Pane::NewOnSteam, Pane::Discovery)] {
+            for (index, original) in [(0u8, false), (5, true)] {
+                let kind = pane.queue().unwrap();
+                let mut view = queue_fixture(owner, pane, 73);
+                view.snapshot = Some(passive_snapshot(kind, region, [Some(original); 6]));
+
+                // An ordinary refresh never claims there is a change.
+                let read = capture_queue(&mut view, None, None);
+                assert!(queue_rows(&view).iter().skip(1).all(|row|
+                    matches!(row, Row::Toggle { on, enabled:false, note, .. }
+                        if *on == original && note == t!("Checking"))));
+                assert!(read.reply.send(Ok(passive_snapshot(kind, region, [Some(original); 6]))).is_ok());
+                poll(&mut view);
+
+                let stamp = (view.serial, view.revision);
+                let target = !original;
+                let write = capture_queue(&mut view, Some(stamp), Some((index,target)));
+                let expected = format!("{}: {}", t!("Pending"), if target { t!("On") } else { t!("Off") });
+                let rows = queue_rows(&view);
+                assert_eq!(rows.len(), 7);
+                for (field, row) in rows.iter().skip(1).enumerate() {
+                    assert!(matches!(row, Row::Toggle { on, enabled:false, note, .. }
+                        if *on == original
+                        && note == if field == usize::from(index) { expected.as_str() } else { t!("Checking") }),
+                        "only field {index} advertises the intended value, without changing its confirmed switch");
+                }
+
+                // Leave with a confirmed-looking reply already queued. The
+                // other panel and the reopened visit must read independently.
+                let lease = write.request;
+                let mut new_values = [Some(original); 6];
+                new_values[usize::from(index)] = Some(target);
+                assert!(write.reply.send(Ok(client::DiscoveryPreferencesReadback {
+                    kind, region, change:Some((index,target)), values:new_values,
+                    verification:client::DiscoveryPreferencesVerification::Matched,
+                })).is_ok());
+                let mut nav = Some(view);
+                drop(take_retired_panel(&mut nav, None));
+                assert!(nav.is_none() && lease.upgrade().is_none());
+
+                let mut switched = queue_fixture(owner, other, 74);
+                let other_kind = other.queue().unwrap();
+                let other_read = capture_queue(&mut switched, None, None);
+                assert_eq!((other_read.kind,other_read.change),(other_kind,None));
+                assert!(queue_rows(&switched).iter().all(|row| !matches!(row,Row::Toggle{..})));
+                assert!(other_read.reply.send(Ok(passive_snapshot(other_kind, region, [Some(original); 6]))).is_ok());
+                poll(&mut switched);
+                assert!(queue_rows(&switched).iter().skip(1).take(6).all(|row|
+                    matches!(row,Row::Toggle{on,enabled:true,note,..} if *on==original && note.is_empty())));
+
+                let mut offline = owner;
+                offline.online = false;
+                offline.connection = None;
+                let mut closed = queue_fixture(offline, pane, 75);
+                assert!(!request_queue(&mut closed,None,None,|_| panic!("offline request")));
+                assert!(queue_rows(&closed).iter().all(|row| matches!(row,Row::Info{..})));
+
+                let mut reconnected = owner;
+                reconnected.connection = Some(owner.connection.unwrap() + 1);
+                let mut reopened = queue_fixture(reconnected, pane, 76);
+                assert!(reopened.snapshot.is_none());
+                assert!(!request_queue(&mut reopened,Some(stamp),Some((index,target)),|_| panic!("retired write")));
+                let read = capture_queue(&mut reopened,None,None);
+                assert_eq!((read.kind, read.change),(kind,None));
+                assert!(read.reply.send(Ok(passive_snapshot(kind,region,[Some(original);6]))).is_ok());
+                poll(&mut reopened);
+                assert!(matches!(&queue_rows(&reopened)[usize::from(index)+1],
+                    Row::Toggle { on, enabled:true, note, .. } if *on==original && note.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn m46n_pending_queue_intent_retires_on_link_loss_before_reply() {
+        let owner = exclusion_scope();
+        let mut offline = owner;
+        offline.connection = None;
+        offline.online = false;
+        offline.generation += 1;
+        assert!(owner.transport_parent_return(offline));
+        let pane = Pane::Discovery;
+        let region = client::DiscoveryQueueRegion::explicit("JP").unwrap();
+        let kind = pane.queue().unwrap();
+        let mut view = queue_fixture(owner, pane, 80);
+        view.snapshot = Some(passive_snapshot(kind,region,[Some(false);6]));
+        let write = capture_queue(&mut view,None,Some((4,true)));
+        assert!(write.request.upgrade().is_some());
+        let mut nav = Some(view);
+        drop(take_retired_panel(&mut nav,Some(offline)));
+        assert!(nav.is_none());
+        assert!(write.request.upgrade().is_none() && write.reply.is_closed());
+        assert!(write.reply.send(Ok(client::DiscoveryPreferencesReadback {
+            kind,region,change:Some((4,true)),values:[Some(true);6],
+            verification:client::DiscoveryPreferencesVerification::Matched,
+        })).is_err());
+        let mut offline_view = queue_fixture(offline,pane,81);
+        assert!(!request_queue(&mut offline_view,None,Some((4,true)),|_|panic!("offline change")));
+        assert!(queue_rows(&offline_view).iter().skip(1).all(|row|
+            matches!(row,Row::Info{value,..} if value==t!("Unknown"))));
+    }
+
+    #[test]
+    fn m46n_pending_queue_intent_is_replaced_only_by_terminal_evidence() {
+        use client::DiscoveryPreferencesVerification as V;
+        let pane = Pane::NewOnSteam;
+        let kind = pane.queue().unwrap();
+        let region = client::DiscoveryQueueRegion::explicit("JP").unwrap();
+        for (verification, actual, notice) in [
+            (Some(V::Matched),Some(true),Notice::Saved),
+            (Some(V::Mismatch),Some(false),Notice::Mismatch),
+            (None,None,Notice::Failed),
+        ] {
+            let mut view = queue_fixture(exclusion_scope(),pane,82);
+            view.snapshot = Some(passive_snapshot(kind,region,[Some(false);6]));
+            let write = capture_queue(&mut view,None,Some((2,true)));
+            let mut values = [Some(false); 6];
+            values[2] = actual;
+            assert!(write.reply.send(verification.map_or_else(
+                || Err("synthetic transport failure".into()),
+                |verification| Ok(client::DiscoveryPreferencesReadback {
+                    kind,region,change:Some((2,true)),values,verification,
+                }),
+            )).is_ok());
+            poll(&mut view);
+            assert!(view.pending.is_none() && write.request.upgrade().is_none());
+            assert_eq!(view.notice,notice);
+            match actual {
+                Some(actual) => assert!(matches!(&queue_rows(&view)[3],
+                    Row::Toggle { on, enabled:true, note, .. } if *on==actual && note.is_empty())),
+                None => assert!(matches!(&queue_rows(&view)[3],
+                    Row::Info {value,..} if value==t!("Unknown"))),
+            }
+        }
     }
 
     #[test]

@@ -731,7 +731,8 @@ pub(crate) fn format_bytes_human(bytes: u64) -> String {
 /// Aurora never writes to `/run/vela-npu/power/` and never toggles `vela-npu.service`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReadOnlyNpuSummary {
-    pub active: bool,
+    // Missing or unrecognized status is not an observation of an inactive unit.
+    service_active: Option<bool>,
     pub preset_label: String,
     pub hmx_temp_c: Option<f32>,
     pub hvx_temp_c: Option<f32>,
@@ -743,7 +744,7 @@ pub(crate) struct ReadOnlyNpuSummary {
 impl Default for ReadOnlyNpuSummary {
     fn default() -> Self {
         Self {
-            active: false,
+            service_active: None,
             preset_label: String::new(),
             hmx_temp_c: None,
             hvx_temp_c: None,
@@ -764,7 +765,7 @@ impl ReadOnlyNpuSummary {
         ddr_temp_c: Option<f32>,
     ) -> Self {
         Self {
-            active,
+            service_active: Some(active),
             preset_label: preset_label.into(),
             hmx_temp_c: sanitize_temp_c(hmx_temp_c),
             hvx_temp_c: sanitize_temp_c(hvx_temp_c),
@@ -782,9 +783,17 @@ impl ReadOnlyNpuSummary {
         hvx_millicelsius: Option<&str>,
         ddr_millicelsius: Option<&str>,
     ) -> Self {
-        let active = service_state.trim().eq_ignore_ascii_case("active");
+        let state = service_state.trim();
+        if !state.eq_ignore_ascii_case("active") {
+            // Runtime files can outlive the service or disappear independently.
+            // Only publish their payload with an affirmative current state.
+            return Self {
+                service_active: state.eq_ignore_ascii_case("inactive").then_some(false),
+                ..Self::default()
+            };
+        }
         Self::new(
-            active,
+            true,
             preset_label.trim(),
             hmx_millicelsius.and_then(parse_thermal_millicelsius),
             hvx_millicelsius.and_then(parse_thermal_millicelsius),
@@ -805,10 +814,10 @@ impl ReadOnlyNpuSummary {
     /// Format a read-only NPU status summary in the requested UI language.
     pub(crate) fn format_summary(&self, locale: DisplayLocale) -> String {
         let lang = locale.lang();
-        let state = if self.active {
-            label_for!(lang, t!("Active|NPU service state"))
-        } else {
-            label_for!(lang, t!("Inactive|NPU service state"))
+        let state = match self.service_active {
+            Some(true) => label_for!(lang, t!("Active|NPU service state")),
+            Some(false) => label_for!(lang, t!("Inactive|NPU service state")),
+            None => label_for!(lang, t!("Unknown")),
         };
         let preset = if self.preset_label.trim().is_empty() {
             label_for!(lang, t!("Unknown"))
@@ -1029,6 +1038,46 @@ pub(crate) fn fan_sensor_readback() -> FanSensorReadback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npu_readback_retires_stale_files_until_current_active_state() {
+        let old = ReadOnlyNpuSummary::parse_read_only(
+            "active\n", "old-preset", Some("42000"), Some("41000"), Some("40000"),
+        );
+        let en = DisplayLocale::En;
+        let old_text = old.format_summary(en);
+        assert!(old_text.contains("Active, old-preset") && old_text.contains("HMX 42.0"));
+
+        for raw in ["", "  ", "unknown", "failed", "activating", "deactivating"] {
+            let fresh = ReadOnlyNpuSummary::parse_read_only(
+                raw, "old-preset", Some("42000"), Some("41000"), Some("40000"),
+            );
+            assert!(!fresh.writable() && fresh.is_read_only());
+            let text = fresh.format_summary(en);
+            assert!(
+                text.contains("(Unknown, Unknown, Read-Only)"),
+                "{raw:?}: {text}"
+            );
+            assert!(!text.contains("old-preset") && !text.contains("HMX"), "{text}");
+        }
+        assert!(ReadOnlyNpuSummary::default().format_summary(en).contains("(Unknown,"));
+
+        let idle = ReadOnlyNpuSummary::parse_read_only(
+            " InAcTiVe\n", "old-preset", Some("42000"), Some("41000"), Some("40000"),
+        );
+        assert!(idle.format_summary(en).contains("(Inactive, Unknown, Read-Only)"));
+        assert_eq!(idle.hmx_temp_c, None);
+
+        let recovered = ReadOnlyNpuSummary::parse_read_only(
+            " ACTIVE\n", "new-preset", Some("0"), Some(""), None,
+        );
+        assert_eq!(recovered.hmx_temp_c, Some(0.0));
+        assert_eq!(recovered.hvx_temp_c, None);
+        assert_eq!(recovered.ddr_temp_c, None);
+        let text = recovered.format_summary(en);
+        assert!(text.contains("(Active, new-preset, Read-Only)") && text.contains("HMX 0.0"));
+        assert!(!text.contains("HVX") && !text.contains("DDR") && !text.contains("old-preset"));
+    }
 
     #[test]
     fn tachometer_zeros_are_measurements_and_sentinels_are_unknown() {
