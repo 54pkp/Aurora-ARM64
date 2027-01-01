@@ -206,6 +206,7 @@ impl Lens {
 #[derive(Clone, Copy)]
 struct Surface {
     page: PublicPage,
+    focus: Option<egui::Id>,
     screen: Rect,
     placement: Rect,
     ppp: f32,
@@ -259,7 +260,11 @@ impl LauncherLens {
         if activity == PointerActivity::Retired || self.last_surface.is_some_and(|old|
             old.page != surface.page || old.screen != surface.screen
             || old.placement != surface.placement || old.ppp != surface.ppp || old.zoom != surface.zoom
-            || (old.frame != surface.frame && old.frame.checked_add(1) != Some(surface.frame)))
+            || (old.frame != surface.frame && old.frame.checked_add(1) != Some(surface.frame))
+            // A live list can replace the painted focus in the same public
+            // visit (e.g. a removed News card returns to its tab). In that
+            // case a stationary cursor/contact no longer owns the anchor.
+            || (old.focus != surface.focus && activity == PointerActivity::Steady))
         {
             self.using_pointer = false;
             self.retired_pointer_frame = Some(surface.frame);
@@ -362,19 +367,25 @@ pub(super) fn present(ctx: &Context, screen: Rect, placement: Rect, focus: &Focu
         .filter(|rect| rect.is_positive() && rect.is_finite())
         .map(|rect| rect.center())
         .filter(|&pos| pos.is_finite() && screen.contains(pos));
+    let surface = Surface {
+        page, focus: focused.and(focus.current), screen, placement,
+        ppp: ctx.pixels_per_point(), zoom, frame: ctx.cumulative_frame_nr(),
+    };
+    present_surface(ctx, surface, focused, focus.lens_controller_owned(ctx));
+}
+
+fn present_surface(ctx: &Context, surface: Surface, focused: Option<Pos2>, controller_owned: bool) {
     // Existing edges only. A held button or old Focus::by_pointer cannot
     // grant the lens a pointer anchor after a different public surface.
     let (pointer, activity) = ctx.input(|i| (i.pointer.hover_pos(),
         pointer_activity(&i.events, i.pointer.primary_pressed() || i.pointer.delta() != egui::Vec2::ZERO)));
-    let pointer = pointer.filter(|&pos| pos.is_finite() && screen.contains(pos));
-    let surface = Surface {page,screen,placement,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
-    let pass=ctx.cumulative_pass_nr();
-    let controller_owned = focus.lens_controller_owned(ctx);
+    let pointer = pointer.filter(|&pos| pos.is_finite() && surface.screen.contains(pos));
+    let pass = ctx.cumulative_pass_nr();
     let plugin = ctx.plugin_or_default::<LauncherLens>();
     let mut plugin = plugin.lock();
-    let anchor=plugin.anchor(surface,focused,pointer,activity,controller_owned);
-    plugin.pending = anchor.and_then(|pos| Lens::new_in(screen, placement, pos, zoom))
-        .map(|lens|Offer{lens,frame:surface.frame,pass,ppp:surface.ppp});
+    let anchor = plugin.anchor(surface, focused, pointer, activity, controller_owned);
+    plugin.pending = anchor.and_then(|pos| Lens::new_in(surface.screen, surface.placement, pos, surface.zoom))
+        .map(|lens| Offer {lens, frame: surface.frame, pass, ppp: surface.ppp});
 }
 
 #[cfg(test)]
@@ -441,7 +452,7 @@ mod tests {
     fn m28w_lens_footer_reflow_and_obscured_output_retire_pointer_until_fresh_edge() {
         let screen = viewport();
         let mut plugin = LauncherLens::default();
-        let surface = Surface { page:fixture_page(),screen,placement:screen,ppp:1.0,zoom:2.0,frame:0 };
+        let surface = Surface { page:fixture_page(),focus:None,screen,placement:screen,ppp:1.0,zoom:2.0,frame:0 };
         let focus = Some(screen.max-vec2(45.0,20.0));
         let pointer = Some(screen.min+vec2(12.0,13.0));
         assert_eq!(plugin.anchor(surface,focus,pointer,PointerActivity::Edge,false),pointer);
@@ -518,7 +529,7 @@ mod tests {
         let page=fixture_page();
         let focus=Some(screen.max-vec2(4.0,4.0));
         let pointer=Some(screen.min+vec2(10.0,10.0));
-        let first=Surface{page,screen,placement:screen,ppp:1.25,zoom:2.0,frame:0};
+        let first=Surface{page,focus:None,screen,placement:screen,ppp:1.25,zoom:2.0,frame:0};
         let mut lens=LauncherLens::default();
         assert_eq!(lens.anchor(first,focus,pointer,PointerActivity::Edge,false),pointer);
         assert_eq!(lens.anchor(Surface{frame:1,..first},focus,pointer,PointerActivity::Steady,false),pointer);
@@ -555,7 +566,7 @@ mod tests {
     fn m26b_lens_retires_touch_before_projected_pointer_and_restores_focus() {
         use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
         let screen = viewport();
-        let first = Surface { page: fixture_page(), screen, placement:screen, ppp: 1.25, zoom: 2.0, frame: 0 };
+        let first = Surface { page: fixture_page(), focus:None, screen, placement:screen, ppp: 1.25, zoom: 2.0, frame: 0 };
         let focus = Some(pos2(620.0, 340.0));
         let pointer = Some(pos2(23.0, 42.0));
         let touch = |phase| Event::Touch {
@@ -582,6 +593,94 @@ mod tests {
             assert_eq!(lens.anchor(frame(4), focus, pointer, start, false), pointer);
             // Outside an invalidation the normal direction wins as before.
             assert_eq!(lens.anchor(frame(5), focus, pointer, edge, true), focus);
+        }
+    }
+
+
+    #[test]
+    fn m43f_same_visit_focus_replacement_retires_stationary_pointer_at_live_edges() {
+        use egui::{Event, PointerButton, Modifiers, TouchDeviceId, TouchId, TouchPhase};
+
+        let screen = Rect::from_min_size(pos2(23.37, 31.63), vec2(641.5, 359.75));
+        let placement = Rect::from_min_max(screen.min + vec2(0.0, 46.0), screen.max - vec2(0.0, 44.0));
+        let first_id = egui::Id::unique("news-old");
+        let new_id = egui::Id::unique("news-tab");
+        let first = screen.min + vec2(100.0, 96.0);
+        let fresh = screen.max - vec2(24.0, 50.0);
+
+        for ppp in [1.0, 1.42, 1.5] {
+            let ctx = Context::default();
+            ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let edge = screen.min + vec2(0.21, 0.33) / ppp;
+            let near = edge + vec2(3.25, 0.0);
+            let zoom = 2.0;
+            let touch = |phase| Event::Touch{device_id: TouchDeviceId(3), id: TouchId(9), phase,
+                pos: near, force: None};
+            let button = |pressed| Event::PointerButton{pos: near, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE};
+            let steps = [
+                (first_id, first, vec![Event::PointerMoved(near)], false, Some(near), false),
+                (first_id, first, vec![Event::PointerMoved(edge)], false, Some(edge), false),
+                (first_id, first, vec![], false, Some(edge), false),
+                (new_id, fresh, vec![], false, Some(fresh), false),
+                (new_id, fresh, vec![Event::PointerMoved(near)], true, None, false),
+                (new_id, fresh, vec![], false, Some(fresh), false),
+                (new_id, fresh, vec![touch(TouchPhase::Start), Event::PointerMoved(near), button(true)],
+                    false, Some(near), false),
+                (new_id, fresh, vec![touch(TouchPhase::End), button(false), Event::PointerGone],
+                    false, Some(fresh), false),
+                // A real pointer edge can claim the replacement; current
+                // controller ownership still wins the corresponding race.
+                (first_id, first, vec![Event::PointerMoved(edge)], false, Some(edge), false),
+                (new_id, fresh, vec![Event::PointerMoved(near)], false, Some(fresh), true),
+                (new_id, fresh, vec![Event::PointerMoved(edge)], false, Some(edge), false),
+                // A viewport scale change retires even a projected motion
+                // in the old geometry; a separate new edge can re-arm.
+                (new_id, fresh, vec![Event::PointerMoved(near)], false, Some(fresh), false),
+                (new_id, fresh, vec![Event::PointerMoved(edge)], false, Some(edge), false),
+            ];
+            for (idx, (focus, focused, events, covered, expected, controller_owned)) in steps.into_iter().enumerate() {
+                let ppp = if idx < 11 { ppp } else if ppp == 1.5 { 1.0 } else { 1.5 };
+                let fill = if idx < 3 { Color32::RED } else { Color32::GREEN };
+                let mut raw = egui::RawInput{screen_rect: Some(screen), time: Some(1.0 + idx as f64),
+                    events, ..Default::default()};
+                raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx();
+                    ui.painter().rect_filled(screen, 0.0, fill);
+                    let surface = Surface {page: fixture_page(), focus: Some(focus), screen,
+                        placement, ppp: ctx.pixels_per_point(), zoom, frame: ctx.cumulative_frame_nr()};
+                    present_surface(ctx, surface, Some(focused), controller_owned);
+                    if covered {
+                        suspend(ctx);
+                        ui.painter().rect_filled(screen, 0.0, Color32::BLUE);
+                    }
+                });
+                textures.finish(&mut out);
+                assert_eq!(out.pixels_per_point, ppp);
+                let copies: Vec<_> = out.shapes.iter()
+                    .filter(|shape| shape.transform_after_tessellation.scaling == zoom)
+                    .collect();
+                if let Some(expected) = expected {
+                    let lens = Lens::new_in(screen, placement, expected, zoom).unwrap();
+                    assert!(!lens.target.contains(expected));
+                    assert!(placement.contains_rect(lens.target));
+                    assert!(screen.expand(0.02).contains_rect(lens.transform.inverse() * lens.target));
+                    assert!(lens.target.expand(0.02).contains(lens.transform * expected));
+                    assert_eq!(copies.len(), 1, "ppp={ppp} step={idx}");
+                    let shape = copies[0];
+                    assert_eq!(shape.transform_after_tessellation, lens.transform, "ppp={ppp} step={idx}");
+                    assert!(lens.target.contains_rect(shape.clip_rect));
+                    assert!(matches!(&shape.shape, Shape::Rect(r) if r.fill == fill));
+                    let meshes = ctx.tessellate(out.shapes, ppp);
+                    assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                            if !m.indices.is_empty() && m.vertices.iter().any(|v| v.color == fill))
+                        && lens.target.contains_rect(p.clip_rect) && p.clip_rect.is_positive()));
+                } else {
+                    assert!(copies.is_empty(), "cover replayed at ppp={ppp}");
+                }
+            }
         }
     }
 
