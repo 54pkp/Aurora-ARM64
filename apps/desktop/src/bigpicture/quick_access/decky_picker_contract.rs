@@ -238,6 +238,69 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m45e_same_name_picker_selection_stays_with_current_view_and_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(tmp.path()).unwrap();
+        let first_dir = parent.join("first");
+        let next_dir = parent.join("next");
+        std::fs::create_dir(&first_dir).unwrap();
+        std::fs::create_dir(&next_dir).unwrap();
+        let displayed_name = "fixture.APK";
+        let first_path = first_dir.join(displayed_name);
+        let next_path = next_dir.join(displayed_name);
+        let other_suffix = next_dir.join("fixture.zip");
+        std::fs::write(&first_path, b"inert fixture").unwrap();
+        std::fs::write(&next_path, b"inert fixture").unwrap();
+        std::fs::write(&other_suffix, b"inert fixture").unwrap();
+
+        let mut first = ModalReceiptScope::default();
+        assert!(first.bind(17) && first.permits_view(17));
+        let old = first.begin(17).unwrap();
+        first.cancel();
+        let reopened = first.begin(17).unwrap();
+        assert_ne!(old, reopened); // same plugin, new picker request
+        assert!(!first.finish(old) && first.accepts(reopened));
+        assert!(!first.retire_view(31) && first.accepts(reopened));
+        assert!(first.retire_view(17));
+        first.resume();
+        assert!(!first.permits_view(17) && !first.finish(reopened));
+
+        let mut next = ModalReceiptScope::default();
+        assert!(next.bind(31) && next.permits_view(31) && !next.permits_view(17));
+        let current = next.begin(31).unwrap();
+        assert_eq!(old.serial, current.serial); // local request counter restarts
+        assert!(!next.finish(old) && !next.finish(reopened) && next.accepts(current));
+
+        let extensions = ["apk".to_string()];
+        let file = rules(&extensions);
+        assert!(!file.selected(&next_dir, displayed_name, &first_path, false, &first_path, || true));
+        assert!(!file.selected(&next_dir, displayed_name, &next_path, false, &first_path, || true));
+        assert!(!file.selected(&next_dir, "fixture.zip", &other_suffix, false, &other_suffix, || true));
+        assert!(!folder_matches(0, &next_dir) && !folder_matches(1, &next_path));
+        assert!(folder_matches(1, &next_dir));
+        assert!(file.selected(&next_dir, displayed_name, &next_path, false, &next_path, || true));
+        assert!(next.finish(current));
+        assert!(!next.finish(current));
+    }
+
+    #[test]
+    fn m45e_reordered_rows_at_same_geometry_retire_the_active_contact() {
+        let geometry = [0., 0., 480., 720., 0., 480., 0., 1.];
+        let mut pointer = PickerPointer::default();
+        assert!(!pointer.allows(1, geometry, false, false, false));
+        assert!(pointer.allows(2, geometry, false, true, true));
+        // A changed snapshot is passed as scrolling by NativeModalHub even
+        // when its rows have identical bounds and the pointer hasn't moved.
+        assert!(!pointer.allows(3, geometry, true, true, false));
+        assert!(!pointer.allows(3, geometry, false, true, false)); // another paint pass
+        assert!(!pointer.allows(4, geometry, false, true, false));
+        assert!(!pointer.allows(5, geometry, false, false, true)); // old release
+        assert!(!pointer.allows(5, geometry, false, false, true));
+        assert!(pointer.allows(6, geometry, false, true, true)); // fresh contact
+    }
+
     #[test]
     fn w52_native_modal_receipt_is_bound_to_one_request_and_view() {
         let mut old = ModalReceiptScope::default();
