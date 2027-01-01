@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 // Some legacy controller-detail surfaces have no action sink here and ignore
-// the setter's return. Keep one bounded, game-scoped visible failure receipt;
-// do not claim that an uncommitted mapping is active.
+// the setter's return. Keep one bounded failure receipt tied to the visit and
+// the binding that actually remained saved; never reuse it after a replacement.
 thread_local! {
-    static LAYOUT_SAVE_FAILURE: std::cell::Cell<Option<Visit>> = const { std::cell::Cell::new(None) };
+    static LAYOUT_SAVE_FAILURE: std::cell::RefCell<Option<(Visit, BindingChoice)>> =
+        const { std::cell::RefCell::new(None) };
     static GAME_SAVE_FAILURE: std::cell::Cell<Option<model::AppId>> = const { std::cell::Cell::new(None) };
 }
 
@@ -40,8 +41,28 @@ fn game_save_failed(id: model::AppId) -> bool {
     GAME_SAVE_FAILURE.get() == Some(id)
 }
 
+fn layout_save_failure_current(
+    visit: Visit,
+    same_saved: impl FnOnce(&BindingChoice) -> bool,
+) -> bool {
+    LAYOUT_SAVE_FAILURE.with(|receipt| {
+        let mut receipt = receipt.borrow_mut();
+        let Some((origin, saved)) = receipt.as_ref() else { return false };
+        if *origin != visit {
+            return false;
+        }
+        if same_saved(saved) {
+            return true;
+        }
+        // Once this visit sees a different value, an eventual return to the
+        // same value must not resurrect the old failure receipt.
+        *receipt = None;
+        false
+    })
+}
+
 pub(in crate::bigpicture) fn layout_save_failed_for(visit: Visit) -> bool {
-    LAYOUT_SAVE_FAILURE.get() == Some(visit)
+    layout_save_failure_current(visit, |saved| client::app_binding(visit.game) == *saved)
 }
 
 /// Per-game virtual controller target preference stored strictly in Aurora JSON.
@@ -1427,6 +1448,7 @@ impl Selection {
         if self.visit == Some(visit) && &self.saved == saved {
             return false;
         }
+        layout_save_failure_current(visit, |previous| previous == saved);
         *self = Self { visit: Some(visit), saved: saved.clone(), ..Self::default() };
         true
     }
@@ -1454,7 +1476,9 @@ impl Selection {
     // Neither the ordinal nor the translated title participates in a save.
     pub(in crate::bigpicture) fn describe_choice(&self, choice: &BindingChoice) -> String {
         let value = self.choice_caption(choice);
-        if self.visit.is_some_and(layout_save_failed_for) {
+        if self.visit.is_some_and(|visit|
+            layout_save_failure_current(visit, |previous| previous == &self.saved))
+        {
             format!("{} · {value}", t!("Could not save; the previous binding is unchanged."))
         } else {
             value
@@ -1524,12 +1548,10 @@ impl Selection {
             return false;
         }
         if !write(&item.choice) {
-            LAYOUT_SAVE_FAILURE.set(Some(visit));
+            LAYOUT_SAVE_FAILURE.replace(Some((visit, self.saved.clone())));
             return false;
         }
-        if LAYOUT_SAVE_FAILURE.get() == Some(visit) {
-            LAYOUT_SAVE_FAILURE.set(None);
-        }
+        layout_save_failure_current(visit, |_| false);
         self.undo = (!restoring && !matches!(self.saved, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_)))
             .then(|| self.saved.clone());
         self.saved = item.choice.clone();
@@ -1676,6 +1698,69 @@ mod tests {
         assert!(state.select_previous());
         assert!(state.commit(visit, &BindingChoice::Auto, |choice| *choice == old));
         assert!(!state.select_previous() && state.saved == old);
+    }
+
+    #[test]
+    fn m42l_failed_undo_rebind_retires_old_preview_but_keeps_new_current_undo() {
+        let visit = Visit { owner: 45, game: 42, opened: 17 };
+        let former = BindingChoice::Community(7);
+        let replacement = BindingChoice::Community(19);
+        let mut state = Selection::default();
+        state.bind(visit, &former);
+        state.items = catalog(Vec::new());
+        assert!(state.select_default());
+        assert!(state.commit(visit, &former, |choice| *choice == BindingChoice::Auto));
+        assert!(state.select_previous());
+        assert!(!state.commit(visit, &BindingChoice::Auto, |choice| {
+            assert_eq!(choice, &former);
+            false
+        }));
+
+        let failure = t!("Could not save; the previous binding is unchanged.");
+        assert!(state.describe_choice(&BindingChoice::Auto).starts_with(failure));
+        assert!(!state.bind(visit, &BindingChoice::Auto));
+        assert_eq!(state.undo.as_ref(), Some(&former));
+
+        let mut other = Selection::default();
+        let next_game = Visit { game: 43, ..visit };
+        other.bind(next_game, &BindingChoice::Auto);
+        assert!(!other.describe_choice(&BindingChoice::Auto).starts_with(failure));
+        assert!(!state.commit(next_game, &BindingChoice::Auto, |_| panic!("old game wrote")));
+        assert!(!state.commit(visit, &replacement, |_| panic!("old saved value wrote")));
+
+        // Mirrors the actual picker rebinding to the newly observed value.
+        assert!(state.bind(visit, &replacement));
+        assert!(state.preview.is_none() && state.undo.is_none());
+        assert!(!state.describe_choice(&replacement).starts_with(failure));
+        assert!(!layout_save_failure_current(visit, |saved| *saved == BindingChoice::Auto));
+        assert!(!state.commit(visit, &replacement, |_| panic!("retired preview wrote")));
+
+        // A fresh action still creates one undo against the replacement.
+        state.items = catalog(Vec::new());
+        assert!(state.select_default());
+        assert!(state.commit(visit, &replacement, |choice| *choice == BindingChoice::Auto));
+        assert!(state.select_previous());
+        assert!(state.commit(visit, &BindingChoice::Auto, |choice| *choice == replacement));
+        assert!(!state.select_previous());
+        assert_eq!(state.saved, replacement);
+    }
+
+    #[test]
+    fn m42l_readonly_failure_receipt_expires_after_observed_replacement() {
+        let visit = Visit { owner: 46, game: 42, opened: 17 };
+        let mut state = Selection::default();
+        let old = BindingChoice::Community(7);
+        state.bind(visit, &old);
+        state.items = catalog(Vec::new());
+        assert!(state.select_default());
+        assert!(!state.commit(visit, &old, |_| false));
+
+        assert!(!layout_save_failure_current(Visit { opened: 18, ..visit }, |_| {
+            panic!("different visit read a failure")
+        }));
+        assert!(layout_save_failure_current(visit, |saved| saved == &old));
+        assert!(!layout_save_failure_current(visit, |saved| *saved == BindingChoice::Auto));
+        assert!(!layout_save_failure_current(visit, |_| panic!("retired receipt returned")));
     }
 
     #[test]
