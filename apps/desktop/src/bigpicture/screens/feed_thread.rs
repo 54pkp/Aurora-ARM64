@@ -156,6 +156,7 @@ struct Reader {
     resume: Option<ParkedReply>,
     suspended: Option<SuspendedReply>,
     editor_scroll: Option<ThreadScroll>,
+    editor_comment: Option<ReplyReadingAnchor>,
     scale: f32,
 }
 
@@ -256,6 +257,102 @@ impl ThreadScroll {
         scroll.target=finite(self.target);
         scroll
     }
+}
+
+/// A display-only reply return coordinate. It never identifies a write target.
+#[derive(Clone, Copy)]
+struct ReplyReadingAnchor {
+    comment: u64,
+    author: model::SteamId,
+    gap: f32,
+    preferred: Id,
+}
+
+impl ReplyReadingAnchor {
+    fn exact_row(comment: u64, rows: &[FriendThreadComment]) -> Option<&FriendThreadComment> {
+        let mut matches = rows.iter().filter(|row| row.id == comment && row.id != 0);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn capture(
+        rows: &[FriendThreadComment], geometry: &status_thread::CommentGeometry<'_>,
+        scale: f32, focus: Option<Id>,
+    ) -> Option<Self> {
+        let clip = geometry.bounds;
+        if !clip.is_finite() || !clip.is_positive() || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let visible = || geometry.rows().into_iter().flatten()
+            .filter(|(_, rect)| rect.is_finite() && rect.intersect(clip).is_positive());
+        let (comment, rect) = focus.and_then(|focus| visible().find(|(comment, _)| {
+            geometry.visible_reading_stop(*comment, 0.0, Some(focus)) == Some(focus)
+        })).or_else(|| visible().next())?;
+        let row = Self::exact_row(comment, rows)?;
+        let gap = (rect.top() - clip.top()) / scale;
+        let preferred = geometry.visible_reading_stop(comment, 0.0, focus)?;
+        gap.is_finite().then_some(Self { comment, author: row.author, gap, preferred })
+    }
+
+    fn matches(self, rows: &[FriendThreadComment]) -> bool {
+        Self::exact_row(self.comment, rows).is_some_and(|row| row.author == self.author)
+    }
+
+    fn delta(self, row_top: f32, row_height: f32, clip_top: f32, clip_height: f32, scale: f32) -> Option<f32> {
+        if ![row_top, row_height, clip_top, clip_height, scale, self.gap].into_iter().all(f32::is_finite)
+            || row_height <= 0.0 || clip_height <= 0.0 || scale <= 0.0 { return None; }
+        // The old paragraph may wrap to fewer lines; keep a current reading
+        // segment visible rather than aligning a point outside the comment.
+        let desired = (self.gap * scale).clamp(-(row_height - 1.0).max(0.0), (clip_height - 1.0).max(0.0));
+        let delta = row_top - clip_top - desired;
+        delta.is_finite().then_some(delta)
+    }
+
+    fn restore(
+        self, rows: &[FriendThreadComment], geometry: &status_thread::CommentGeometry<'_>,
+        scroll: &mut Scroller, scale: f32,
+    ) -> Option<(f32, Id)> {
+        if !self.matches(rows) || !scroll.pos.is_finite() { return None; }
+        let (_, row) = geometry.rows()?.find(|(comment, _)| *comment == self.comment)?;
+        let clip = geometry.bounds;
+        let delta = self.delta(row.top(), row.height(), clip.top(), clip.height(), scale)?;
+        let target = (scroll.pos + delta).max(0.0);
+        if !target.is_finite() { return None; }
+        let shift = if delta.abs() >= 0.5 { scroll.pos - target } else { 0.0 };
+        let focus = geometry.visible_reading_stop(self.comment, shift, Some(self.preferred))?;
+        if shift != 0.0 {
+            scroll.pos = target;
+            scroll.target = target;
+        }
+        Some((shift, focus))
+    }
+}
+
+fn restore_reply_reading(
+    bp: &mut BigPicture, ctx: &Context, anchor: ReplyReadingAnchor,
+    rows: &[FriendThreadComment], geometry: &status_thread::CommentGeometry<'_>, scale: f32,
+) -> Option<f32> {
+    let (shift, focus) = anchor.restore(rows, geometry, bp.scroller("page"), scale)?;
+    bp.focus.current = Some(focus);
+    bp.focus.by_pointer = false;
+    // This coordinate is positioned already; no second reveal.
+    bp.focus.moved = false;
+    bp.focus.take_press();
+    bp.recording_fresh_a = false;
+    if shift != 0.0 { ctx.request_repaint(); }
+    // The prefix was already painted. If it remains visible, repaint
+    // the full reader at the corrected scroll instead.
+    Some(if geometry.content_top().max(geometry.content_top() + shift) <= geometry.bounds.top() {
+        shift
+    } else { 0.0 })
+}
+
+fn restore_suspended_reply(actions: &mut Actions, suspended: SuspendedReply) -> ThreadScroll {
+    actions.draft = suspended.text;
+    actions.cursor = suspended.cursor.filter(|c| c.current(&actions.draft));
+    actions.set_return(Choice::Edit);
+    actions.advance();
+    suspended.scroll
 }
 
 fn park_key(ctx: &Context) -> Id { Id::new(("native-home-thread-draft-return",ctx.viewport_id())) }
@@ -505,7 +602,7 @@ pub(super) fn open(
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         pending_home_snapshot:None, history_reveal: HistoryReveal::default(),
         access: None, revision: 0, actions:Actions::default(), intent:None,
-        resume, suspended:None, editor_scroll:None, scale:f.s,
+        resume, suspended:None, editor_scroll:None, editor_comment:None, scale:f.s,
     }))));
 }
 
@@ -557,6 +654,7 @@ impl Reader {
             self.suspended=None;
         }
         self.editor_scroll=None;
+        self.editor_comment=None;
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
@@ -569,7 +667,9 @@ impl Reader {
     fn suspend_for_readback(&mut self, fallback_scroll: ThreadScroll) {
         let scroll = self.editor_scroll.unwrap_or(fallback_scroll);
         let suspended = suspend_local_reply(&mut self.actions, scroll).or_else(|| self.suspended.take());
+        let editor_comment = self.editor_comment;
         self.set_failed(Stage::Unknown);
+        self.editor_comment = suspended.as_ref().and(editor_comment);
         self.suspended = suspended;
     }
 
@@ -629,6 +729,7 @@ impl Reader {
                             self.suspended = None;
                             self.resume = None;
                             self.editor_scroll = None;
+                            self.editor_comment = None;
                         }
                         let filtered = page.comments.is_empty() && !page.confirmed_empty;
                         let remaining = MAX_COMMENTS.saturating_sub(self.rows.len());
@@ -738,7 +839,10 @@ impl Reader {
         }
         ctx.request_repaint();
     }
-    fn action_choice(&mut self,choice:Choice,bp:&mut BigPicture,f:&Frame,ctx:&Context) {
+    fn action_choice(
+        &mut self, choice: Choice, bp: &mut BigPicture, f: &Frame, ctx: &Context,
+        reading: Option<ReplyReadingAnchor>,
+    ) {
         if !real_pass(ctx) || !uncovered(bp,f.app,ctx) || self.pending.is_some()
             || self.stage.retries_older() || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current) {return;}
         let Some(post)=self.origin.source(bp,f.app).filter(|post|self.visit.is_current(&f.app.state,post,self.origin.language)) else{return;};
@@ -752,6 +856,7 @@ impl Reader {
         if choice==Choice::Edit && self.actions.availability.0==Some(true) && self.actions.offer.is_none() {
             self.visit.cancel_actions(); self.intent=None;
             self.editor_scroll=Some(ThreadScroll::capture(bp.scroller("page"),f.s));
+            self.editor_comment=reading;
             self.actions.set_return(choice); self.actions.open_editor(ctx,screen);
             self.actions.feedback=None; bp.focus.take_press(); bp.recording_fresh_a=false;
             crate::overlay::revoke_pending_screenshot(); ctx.request_repaint(); return;
@@ -913,16 +1018,14 @@ pub(super) fn page(
         if may_restore_suspended_reply(reader.actions.availability.0,
             reader.stage.has_verified_content(), reader.pending.is_some())
         {
-            reader.actions.draft = suspended.text;
-            reader.actions.cursor = suspended.cursor.filter(|c| c.current(&reader.actions.draft));
-            reader.actions.set_return(Choice::Edit);
-            reader.actions.advance();
-            reader.editor_scroll = Some(suspended.scroll);
+            reader.editor_scroll = Some(restore_suspended_reply(&mut reader.actions, suspended));
             bp.focus.current = Some(reader.actions.focus(screen));
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
             bp.focus.take_press();
             bp.recording_fresh_a = false;
+        } else {
+            reader.editor_comment = None;
         }
     }
     if real_pass && display && let Some(parked)=reader.resume.take() {
@@ -942,9 +1045,17 @@ pub(super) fn page(
     }
     if reader.actions.editor.is_some() && display {
         reader.actions.draw_editor(bp,ui,f,screen);
+        if real_pass && reader.actions.editor.is_none()
+            && bp.focus.current != Some(screen.with(("thread-action-card", "reply")))
+        {
+            // A successful review handoff still focuses its action card.
+            // Only local editor cancellation restores the reading position.
+            reader.editor_comment = None;
+        }
         return f.view.height();
     }
     let mut top=top;
+    let editor_comment = if real_pass && display { reader.editor_comment.take() } else { None };
     if real_pass && display {
         reader.scale=f.s;
         if let Some(scroll)=reader.editor_scroll.take() {
@@ -958,7 +1069,10 @@ pub(super) fn page(
     let stage = if !display && reader.stage.has_verified_content() { Stage::Unknown } else { reader.stage };
     let revision=reader.revision;
     let source=origin.source(bp,f.app);
-    let mut selection=None;
+    let selection = std::cell::Cell::new(None);
+    let mut reading = None;
+    let mut restored_reading = false;
+    let prior_focus = bp.focus.current;
     let action_active=display && !stage.retries_older() && real_pass && reader.pending.is_none();
     let (height, action) = status_thread::draw_home_scoped_with_prefix(bp,ui,f,top,screen,revision,
         stage,rows,display&&reader.cursor.is_some(),real_pass&&!reader.actions.busy(),
@@ -967,17 +1081,35 @@ pub(super) fn page(
                 if display || reader.actions.feedback.is_some() {
                     let (next,choice)=card::draw_home(&reader.actions,bp,ui,f,screen,&post.author_name,
                         &post.text,left,width,y,bounds,action_active);
-                    selection=choice; return next;
+                    selection.set(choice); return next;
                 }
             }
             y
         },
-        |_,ui,id,rect,bounds,hit,active,controller|card::home_reader_control(ui,screen,revision,id,rect,bounds,hit,active,controller));
+        |_,ui,id,rect,bounds,hit,active,controller|card::home_reader_control(ui,screen,revision,id,rect,bounds,hit,active,controller),
+        |bp,ui,geometry| {
+            if !real_pass || !display || !stage.has_verified_content() { return 0.0; }
+            if let Some(anchor) = editor_comment
+                && !manual_scroll && bp.focus.last_dir.is_none()
+                && let Some(shift) = restore_reply_reading(bp, ui.ctx(), anchor, rows, geometry, f.s)
+            {
+                restored_reading = true;
+                return shift;
+            }
+            if action_active && selection.get() == Some(Choice::Edit) {
+                reading = ReplyReadingAnchor::capture(rows, geometry, f.s, prior_focus);
+            }
+            0.0
+        });
     if real_pass {
         if keep_reading_position {
             settle_unrevealed_history_focus(bp, screen);
         }
-        if let Some(choice)=selection {reader.action_choice(choice,bp,f,ui.ctx());}
+        if restored_reading {
+            // No control may consume an event against pre-return geometry.
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+        } else if let Some(choice)=selection.get() {reader.action_choice(choice,bp,f,ui.ctx(),reading);}
         else {match action {
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
                 reader.begin(f, ui.ctx(), true),
@@ -1510,6 +1642,110 @@ mod tests {
         assert!(actions.busy());
         actions.cancel();
         assert!(!actions.engaged() && !actions.busy());
+    }
+
+    #[test]
+    fn w53_home_draft_return_reanchors_actual_reordered_long_reply_by_id_and_author() {
+        use egui::{RawInput, Rect, pos2, vec2};
+
+        for (scale, keep_identity) in [(1.42_f32, true), (1.5, true), (1.42, false)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let scope = Id::new(("home-long-reply-return", scale.to_bits(), keep_identity));
+            let mut bp = BigPicture::default();
+            let text = "同一段长回复和多行说明 · identical words · 🧭 ".repeat(40);
+            let first = FriendThreadComment { author: 7, text: text.clone(), ..comment(10) };
+            let second = FriendThreadComment { author: 8, text: text.clone(), ..comment(20) };
+            let added = FriendThreadComment { text: "older page · 更早的回复 ".repeat(50), ..comment(30) };
+            let original = [first.clone(), second.clone()];
+            let old_view = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 380.0));
+            bp.scroller("page").pos = 212.0;
+            bp.scroller("page").target = 212.0;
+            let mut anchor = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(old_view), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(old_view);
+                let focus = scope.with((10u64, 1i32));
+                bp.focus.current = Some(focus);
+                bp.focus.begin(ui, None, false);
+                status_thread::draw_home_reply_return_rows_for_test(
+                    &mut bp, ui, scope, 1, &original, old_view, 1.0, -52.0,
+                    |_, _, geometry| {
+                        anchor = ReplyReadingAnchor::capture(&original, geometry, 1.0, Some(focus));
+                        0.0
+                    },
+                );
+                bp.focus.end(&[], scope.with("heading"));
+            });
+            textures.finish(&mut out);
+            let anchor = anchor.expect("the original long, clipped reply was painted");
+            assert_eq!((anchor.comment, anchor.author), (10, 7));
+            assert_eq!(anchor.gap, -52.0);
+            assert!(can_append(&original, std::slice::from_ref(&added)));
+
+            // The existing exact readback cancellation preserves only local text
+            // and its current selection, not an action/offer.
+            let draft = "未发送的长草稿🙂与选择范围".repeat(12);
+            let cursor = ActivityCursor::capture(&draft, 6, Some(2), false);
+            let mut actions = Actions::default();
+            actions.availability.0 = Some(true);
+            actions.draft = draft.clone();
+            actions.cursor = Some(cursor);
+            let scroll = ThreadScroll::capture(bp.scroller("page"), 1.0);
+            let suspended = suspend_local_reply(&mut actions, scroll).unwrap();
+            settle_read_actions(&mut actions, (Some(true), None));
+            assert!(may_restore_suspended_reply(actions.availability.0, true, false));
+            let scroll = restore_suspended_reply(&mut actions, suspended);
+            assert_eq!(actions.draft, draft);
+            assert_eq!(actions.cursor, Some(cursor));
+            assert!(!actions.busy());
+
+            let mut current = vec![second, added, first];
+            if !keep_identity { current[2].author = 9; }
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(292.0, 340.0));
+            *bp.scroller("page") = scroll.restore(scale);
+            let unchanged = bp.scroller("page").pos;
+            let mut observed = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(view), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(actions.focus(scope));
+                bp.focus.begin(ui, None, true);
+                bp.recording_fresh_a = true;
+                status_thread::draw_home_reply_return_rows_for_test(
+                    &mut bp, ui, scope, 2, &current, view, scale, 160.0 * scale - unchanged,
+                    |bp, ui, geometry| {
+                        let rect = geometry.rows().and_then(|mut rows| rows.find(|(id, _)| *id == 10)).map(|(_, row)| row);
+                        let result = restore_reply_reading(bp, ui.ctx(), anchor, &current, geometry, scale);
+                        let reading = rect.and_then(|row| result.map(|shift| row.top() + shift));
+                        let focus = bp.focus.current;
+                        let right_row = focus.is_some_and(|id| {
+                            geometry.visible_reading_stop(10, result.unwrap_or(0.0), Some(id)) == Some(id)
+                        });
+                        observed = Some((result, reading, right_row));
+                        result.unwrap_or(0.0)
+                    },
+                );
+            });
+            textures.finish(&mut out);
+            let (result, reading, right_row) = observed.expect("actual Home wrapping ran");
+            if keep_identity {
+                assert!(result.is_some_and(|shift| shift < 0.0));
+                assert!((reading.unwrap() - anchor.gap * scale).abs() < 0.5);
+                assert!(right_row, "focus is a visible stop of the original author/ID");
+                assert!(bp.focus.current.is_some_and(|id| bp.focus.exists(id)));
+                assert!(!bp.recording_fresh_a && !bp.focus.moved);
+                assert!(bp.scroller("page").pos > unchanged);
+            } else {
+                assert!(result.is_none() && reading.is_none() && !right_row);
+                assert_eq!(bp.scroller("page").pos, unchanged);
+                assert_eq!(bp.focus.current, Some(actions.focus(scope)));
+            }
+        }
     }
 
     #[test]

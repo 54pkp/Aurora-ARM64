@@ -306,10 +306,11 @@ fn thread_geometry(ui: &Ui, p: &egui::Painter, key: MetricKey,
     g
 }
 
-/// Numeric detail-only observer of the same layout the painter will use.
+/// Read-only observer of the same comment layout the painter will use.
 pub(in crate::bigpicture) struct CommentGeometry<'a> {
     rows: &'a [FriendThreadComment],
     metrics: &'a [RowMetric],
+    stops: &'a [(Id, Rect)],
     left: f32,
     top: f32,
     width: f32,
@@ -324,6 +325,22 @@ impl CommentGeometry<'_> {
     }
 
     pub(in crate::bigpicture) fn content_top(&self) -> f32 { self.top }
+
+    // Only passive reading stops are eligible, never a link or action.
+    pub(in crate::bigpicture) fn visible_reading_stop(
+        &self, comment: u64, shift: f32, preferred: Option<Id>,
+    ) -> Option<Id> {
+        let mut matches = self.rows.iter().enumerate().filter(|(_, row)| row.id == comment);
+        let (idx, _) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        let metric = self.metrics.get(idx)?;
+        let offset = vec2(self.left, self.top + shift);
+        let visible = || self.stops[metric.first_stop..metric.first_link].iter()
+            .filter(move |(_, rect)| rect.translate(offset).intersect(self.bounds).is_positive())
+            .map(|(id, _)| *id);
+        preferred.filter(|id| visible().any(|visible| visible == *id))
+            .or_else(|| visible().next())
+    }
 }
 
 type CommentReflow<'a> = Option<&'a mut dyn FnMut(&mut BigPicture, &Ui, &CommentGeometry<'_>) -> f32>;
@@ -341,7 +358,7 @@ fn draw_comment_rows(
         scale: s.to_bits(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(), read_step: step.to_bits(), linked };
     let g = thread_geometry(ui, &p, key, rows, width, s, step);
     let shift = reflow.map_or(0.0, |reflow| reflow(bp, ui, &CommentGeometry {
-        rows, metrics: &g.rows, left, top, width, bounds,
+        rows, metrics: &g.rows, stops: &g.stops, left, top, width, bounds,
     }));
     let top = top + shift;
     let (first, end) = if bounds.is_positive() && left <= bounds.right() && left+width >= bounds.left() {
@@ -488,8 +505,9 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+    mut reflow: impl FnMut(&mut BigPicture, &Ui, &CommentGeometry<'_>) -> f32,
 ) -> (f32, Option<Action>) {
-    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate,None)
+    draw_with_prefix(bp,ui,f,top,scope,revision,stage,rows,has_next,active,true,false,prefix,activate,Some(&mut reflow))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -573,6 +591,18 @@ fn draw_with_prefix(
         y = rect.bottom();
     }
     ((y - top - shift + 36.0 * s).max(f.view.height()), output)
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture) fn draw_home_reply_return_rows_for_test(
+    bp: &mut BigPicture, ui: &mut Ui, scope: Id, revision: u64, rows: &[FriendThreadComment],
+    view: Rect, scale: f32, top: f32,
+    mut observe: impl FnMut(&mut BigPicture, &Ui, &CommentGeometry<'_>) -> f32,
+) {
+    // Exercise the same wrapping, layout cache and passive focus stops as Home,
+    // without creating an app, account, client, or network transport.
+    let _ = draw_comment_rows(bp, ui, 16.0, top, view.width() - 32.0, scale, view,
+        scope, revision, false, true, rows, &mut |_, _, _, _, _, _, _, _| false, Some(&mut observe));
 }
 
 #[cfg(test)]
