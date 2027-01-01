@@ -601,6 +601,25 @@ fn register_retirement(ctx: &egui::Context) {
 
 #[derive(Clone)]
 struct Review { row: OptionRow, target: bool, before: Snapshot, opened: u64 }
+#[derive(Clone, Copy)]
+struct ReviewDiscard { stamp: Stamp, row: OptionRow, focus: Option<Id> }
+
+fn review_owns_focus(row: OptionRow, focus: Option<Id>) -> bool {
+    [row.key, CANCEL, CONFIRM].into_iter().any(|key| focus == Some(row_id(key)))
+}
+
+impl ReviewDiscard {
+    fn destination(self, stamp: Stamp, focus: Option<Id>, row_enabled: bool, retry: bool)
+        -> Option<&'static str>
+    {
+        // A discarded review is neither a write nor a reusable bookmark.
+        if !self.stamp.continues(stamp) || self.focus != focus || !review_owns_focus(self.row, focus) {
+            return None;
+        }
+        Some(if retry { RETRY } else if row_enabled { self.row.key } else { OPEN })
+    }
+}
+
 struct Pending { row: OptionRow, target: bool, receiver: oneshot::Receiver<EmailOptionsResult> }
 /// Cooked display history only: it contains neither a snapshot nor an Act,
 /// and expiry remains anchored to the original actor observation.
@@ -630,6 +649,7 @@ struct View {
     seen: Stamp,
     watch: Option<EmailOptionsWatch>,
     review: Option<Review>,
+    discard: Option<ReviewDiscard>,
     pending: Option<Pending>,
     notice: Option<(EmailOption, Notice)>,
     recovery_row: Option<OptionRow>,
@@ -736,11 +756,22 @@ pub(in crate::bigpicture::settings) fn consume_back(bp: &mut BigPicture) -> bool
     let Some(back) = bp.settings.email_review_back.take() else { return false };
     if back.scope.visit != bp.page_focus_epoch { return false; }
     let Some(handle) = back.handle.upgrade() else { return false };
-    let row = handle.try_lock().ok().and_then(|mut slot| {
+    let cancelled = handle.try_lock().ok().and_then(|mut slot| {
         let view = slot.as_mut()?;
-        cancel_review(back.scope,view.seen.scope,&mut view.review).map(|r|r.row.key)
+        let focus = bp.focus.current;
+        let review = view.review.as_ref().filter(|review| review_owns_focus(review.row, focus))?;
+        let discard = ReviewDiscard { stamp: view.seen, row: review.row, focus };
+        cancel_review(back.scope, view.seen.scope, &mut view.review)?;
+        view.discard = Some(discard);
+        Some(())
     });
-    if let Some(key) = row { focus_row(bp, key); true } else { false }
+    // Back cannot certify this frame's read or scope. Quarantine the old
+    // gesture immediately; the next projection alone resolves recovery.
+    if cancelled.is_some() {
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        true
+    } else { false }
 }
 
 fn shown_value(option: EmailOption, global: Option<bool>, row: Option<bool>, effective: Option<bool>) -> Option<bool> {
@@ -884,7 +915,7 @@ fn open_action(stamp: Stamp) -> Act {
         if !action_current(bp,f,ctx,stamp,OPEN,Face::Open) || current_handle(ctx).is_some() { return; }
         let reentry = take_reentry_arm(ctx, stamp, bp.focus.current);
         let watch = f.app.client.try_watch_account_email_options(&f.app.state);
-        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None })));
+        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None, discard:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None })));
         let key = handle_key(ctx);
         let return_id = return_key(ctx);
         ctx.data_mut(|d| {
@@ -979,13 +1010,20 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
                 view.fail(review.row, Error::NotCurrent);
             }
         }
+        if !confirm {
+            view.discard = Some(ReviewDiscard { stamp, row: review.row, focus: bp.focus.current });
+        }
         drop(slot);
         let return_id=return_key(ctx);
         ctx.data_mut(|d| {
             if confirm {d.insert_temp(return_id,FocusReturn{scope:stamp.scope,row:review.row,after:ReturnAfter::Write});}
             else {d.remove::<FocusReturn>(return_id);}
         });
-        focus_row(bp,if confirm {OPEN} else {review.row.key});
+        if confirm { focus_row(bp, OPEN); }
+        else {
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
         ctx.request_repaint();
     })
 }
@@ -1014,6 +1052,32 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                 let state=&f.app.state;
                 let read=view.read(state);
                 plan.read=Some((&read).into());
+                // Retire old review authority before computing Retry and
+                // option faces, then focus from the same projection.
+                if let Some(review) = view.review.as_ref() {
+                    let owns_focus = review_owns_focus(review.row, bp.focus.current);
+                    let still_current = matches!(&read, State::Ready(now) if same_snapshot(&review.before, now, state));
+                    if !still_current || !owns_focus {
+                        if owns_focus {
+                            view.discard = Some(ReviewDiscard { stamp, row: review.row, focus: bp.focus.current });
+                        }
+                        view.review = None;
+                        bp.settings.email_review_back = None;
+                    }
+                }
+                let retry = view.review.is_none() && view.pending.is_none() && matches!(&read, State::Unavailable(_));
+                if !ctx.will_discard() && ctx.current_pass_index() == 0
+                    && let Some(discard) = view.discard.take()
+                {
+                    let row_enabled = matches!(&read, State::Ready(snapshot)
+                        if view.review.is_none() && view.pending.is_none()
+                            && display_value(snapshot, state, discard.row.option).is_some()
+                            && reason(snapshot, state, discard.row.option).is_empty());
+                    if let Some(key) = discard.destination(stamp, bp.focus.current, row_enabled, retry) {
+                        if key == RETRY { view.recovery_row = Some(discard.row); }
+                        focus_row(bp, key);
+                    }
+                }
                 if let State::Unavailable(error) = &read
                     && view.failed.is_none() && view.pending.is_none() && view.review.is_none() {
                     plan.passive_failure = Some(*error);
@@ -1034,7 +1098,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                     // single passive status stays visible beside recovery.
                     rows.push(view.failure_readout(stamp, std::time::Instant::now(), *error));
                 }
-                if view.review.is_none() && view.pending.is_none() && matches!(&read, State::Unavailable(_)) {
+                if retry {
                     // Ensure the explicitly revealed Retry itself conveys why
                     // even when its neighbouring status card is still clipped.
                     let label = plan.passive_failure.map_or_else(|| t!("Try again").to_owned(),
@@ -1042,23 +1106,6 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                     push_button(rows, &mut plan, RETRY, label, Face::Retry, retry_action(stamp));
                 } else if bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, RETRY))) {
                     focus_row(bp, OPEN);
-                }
-                if let Some(review) = view.review.as_ref() {
-                    let owns_focus = [review.row.key, CANCEL, CONFIRM].into_iter().any(|key|
-                        bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, key))));
-                    let still_current = review.before.is_current(state)
-                        && matches!(read, State::Ready(ref now) if same_snapshot(&review.before, now, state));
-                    if !still_current || !owns_focus {
-                        let row = review.row;
-                        view.review = None;
-                        bp.settings.email_review_back = None;
-                        if owns_focus {
-                            // Clear the old review before any of its input can
-                            // reach the replacement row. The original key is
-                            // still drawn even if its permission became read-only.
-                            focus_row(bp, row.key);
-                        }
-                    }
                 }
                 for (index, row) in OPTIONS.into_iter().enumerate() {
                     let (value, mut note, snapshot)=match &read {
@@ -1202,6 +1249,31 @@ mod tests {
     }
 
     #[test]
+    fn m43c_email_discard_focus_follows_current_readback_and_never_another_visit() {
+        let s = stamp();
+        for (i, row) in OPTIONS.into_iter().enumerate() {
+            let focus = Some(row_id(if i % 2 == 0 { CANCEL } else { CONFIRM }));
+            let discard = ReviewDiscard { stamp: s, row, focus };
+            let next = Stamp { frame: s.frame + 1, pass: s.pass + 1, ..s };
+            assert_eq!(discard.destination(next, focus, true, false), Some(row.key),
+                "cancel returns to the exact enabled option, including the last row");
+            assert_eq!(discard.destination(next, focus, false, true), Some(RETRY),
+                "readback failure selects read-only Retry, not the disabled option");
+            assert_eq!(discard.destination(next, focus, false, false), Some(OPEN));
+            assert_eq!(discard.destination(next, Some(row_id(OPEN)), true, false), None);
+            assert_eq!(discard.destination(Stamp { frame: s.frame + 2, ..next }, focus, true, false), None);
+            for scope in [Scope { owner: s.scope.owner + 1, ..s.scope },
+                Scope { login: s.scope.login + 1, ..s.scope },
+                Scope { connection: s.scope.connection + 1, ..s.scope },
+                Scope { visit: s.scope.visit + 1, ..s.scope },
+                Scope { viewport: egui::ViewportId::from_hash_of("other"), ..s.scope }]
+            {
+                assert_eq!(discard.destination(Stamp { scope, ..next }, focus, true, false), None);
+            }
+        }
+    }
+
+    #[test]
     fn w52_email_ui_painted_confirmation_requires_second_frame_same_scope_and_geometry() {
         let s=stamp();
         let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,50.0));
@@ -1232,7 +1304,7 @@ mod tests {
         assert_eq!(cancel_review(s.scope,s.scope,&mut review),Some("offline-review"));
         assert_eq!(cancel_review(s.scope,s.scope,&mut review),None);
         let (tx,rx)=oneshot::channel();
-        let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,
+        let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None, discard:None,
             pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None})));
         let ctx=egui::Context::default();
         let key=handle_key(&ctx);ctx.data_mut(|d|d.insert_temp(key,handle.clone()));
@@ -1241,7 +1313,7 @@ mod tests {
         assert!(tx.send(Err(Error::WriteUnconfirmed)).is_err());
         assert!(current_handle(&ctx).is_none());
         let (tx,rx)=oneshot::channel();
-        let mut new=View{seen:Stamp{scope:Scope{connection:10,..s.scope},..s},watch:None,review:None,
+        let mut new=View{seen:Stamp{scope:Scope{connection:10,..s.scope},..s},watch:None,review:None, discard:None,
             pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None};
         drop(tx);
         new.poll(&client::State::default());
@@ -1266,7 +1338,7 @@ mod tests {
             Scope{visit:12,..s.scope},Scope{viewport:egui::ViewportId::from_hash_of("other"),..s.scope}] {
             assert_eq!(old.value(Stamp{scope,..s},now,0),None);
         }
-        let mut view = View { seen:s, watch:None, review:None, pending:None,
+        let mut view = View { seen:s, watch:None, review:None, discard:None, pending:None,
             notice:None, recovery_row:None, failed:None, confirmed:None, last_confirmed:Some(old) };
         let state = client::State::default();
         let (_tx,rx) = oneshot::channel();
@@ -1290,7 +1362,7 @@ mod tests {
         let mut values = [None; OPTIONS.len()];
         values[2] = Some(false);
         let mut view = View {
-            seen: s, watch: None, review: None,
+            seen: s, watch: None, review:None, discard:None,
             pending: Some(Pending { row: OPTIONS[2], target: false, receiver: rx }),
             notice: None, recovery_row: None, failed: None, confirmed: None,
             last_confirmed: Some(LastConfirmed { scope: s.scope, until, values }),
@@ -1320,7 +1392,7 @@ mod tests {
         let state = client::State::default();
         let row = OPTIONS[2];
         let (tx, rx) = oneshot::channel();
-        let mut view = View { seen: s, watch: None, review: None,
+        let mut view = View { seen: s, watch: None, review:None, discard:None,
             pending: Some(Pending { row, target: true, receiver: rx }), notice: None,
             recovery_row: None, failed: None, confirmed: None, last_confirmed: None };
         let error = Error::WriteUnconfirmed;
@@ -1431,7 +1503,7 @@ mod tests {
                                 register_retirement(ui.ctx());
                                 let s = stamp_at(ui, base);
                                 let id = handle_key(ui.ctx());
-                                let handle = Arc::new(Mutex::new(Some(View { seen:s, watch:None, review:None,
+                                let handle = Arc::new(Mutex::new(Some(View { seen:s, watch:None, review:None, discard:None,
                                     pending:None, notice:None, recovery_row:Some(row), failed:None,
                                     confirmed:None,last_confirmed:None })));
                                 ui.ctx().data_mut(|d|d.insert_temp(id,handle));
@@ -1671,7 +1743,7 @@ mod tests {
         let mut output=ctx.run_ui(Default::default(),|ui| {
             let ctx=ui.ctx();register_retirement(ctx);
             let mut s=stamp();s.scope.viewport=ctx.viewport_id();s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
-            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None})));
+            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None, discard:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None})));
             let key=handle_key(ctx);let book=book_key(ctx);
             ctx.data_mut(|d|{d.insert_temp(key,handle.clone());d.insert_temp(book,PaintBook{prior:None,current:Some(Painted{stamp:s,visible:true,visible_keys:vec![OPEN],hits:vec![]})});});
             hold=Some(handle);
