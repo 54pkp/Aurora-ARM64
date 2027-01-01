@@ -13,12 +13,14 @@ enum Stage {
     Waiting,
     Dispatching,
     Started { attempt:u64 },
-    Stopping { attempt:u64 },
+    Stopping { attempt:u64, edge:Instant },
 }
 struct Segment {
     scope:RecordingScope,
     serial:u64,
-    armed_at:Instant,
+    // The arm time until Start is spent; then the accepted Start edge. Two
+    // separately authenticated producer stamps may have the same clock tick.
+    edge_not_before:Instant,
     expires:Instant,
     // A transient pre-stop refusal consumes its producer edge. A later
     // independently stamped press must be strictly newer than that refusal.
@@ -35,7 +37,7 @@ impl ManualClipKey {
         if self.current.is_some() || now>=expires || !scope.valid(){return false;}
         let Some(serial)=self.serial.checked_add(1)else{return false;};
         self.serial=serial;
-        self.current=Some(Segment{scope,serial,armed_at:now,expires,stop_retry_after:None,stage:Stage::Waiting});
+        self.current=Some(Segment{scope,serial,edge_not_before:now,expires,stop_retry_after:None,stage:Stage::Waiting});
         true
     }
     pub(crate) fn waiting(&self)->bool {
@@ -57,7 +59,7 @@ impl ManualClipKey {
     pub(crate) fn phase(&self,scope:&RecordingScope,now:Instant,start_ready:bool,ready_attempt:Option<u64>)->Option<Phase>{
         let s=self.current.as_ref().filter(|s|&s.scope==scope)?;
         match s.stage {
-            Stage::Waiting if start_ready && now<s.expires && now>=s.armed_at =>
+            Stage::Waiting if start_ready && now<s.expires && now>=s.edge_not_before =>
                 Some(Phase::Start{segment:s.serial}),
             Stage::Started{attempt} if ready_attempt==Some(attempt) =>
                 Some(Phase::Stop{segment:s.serial,attempt}),
@@ -70,15 +72,16 @@ impl ManualClipKey {
         start_ready:bool,ready_attempt:Option<u64>)->bool {
         if self.phase(scope,now,start_ready,ready_attempt)!=Some(phase){return false;}
         let Some(s)=self.current.as_mut()else{return false;};
-        if queued_at<s.armed_at || queued_at>now {return false;}
+        if queued_at<s.edge_not_before || queued_at>now {return false;}
         match phase {
             Phase::Start{..} => {
                 if queued_at>=s.expires{return false;}
+                s.edge_not_before=queued_at;
                 s.stage=Stage::Dispatching;
             }
             Phase::Stop{attempt,..} => {
                 if s.stop_retry_after.is_some_and(|after|queued_at<=after){return false;}
-                s.stage=Stage::Stopping{attempt};
+                s.stage=Stage::Stopping{attempt,edge:queued_at};
             },
         }
         true
@@ -93,9 +96,15 @@ impl ManualClipKey {
     /// readback and fresh edge; never queue, extend the lease or retry here.
     pub(crate) fn stop_busy(&mut self,scope:&RecordingScope,phase:Phase,queued_at:Instant,now:Instant)->bool {
         let Phase::Stop{segment,attempt}=phase else{return false;};
-        let Some(s)=self.current.as_mut().filter(|s| &s.scope==scope && s.serial==segment
-            && matches!(s.stage,Stage::Started{attempt:a}|Stage::Stopping{attempt:a} if a==attempt)) else{return false;};
-        if queued_at<s.armed_at || queued_at>now || s.stop_retry_after.is_some_and(|after|queued_at<=after){
+        let Some(s)=self.current.as_mut().filter(|s| &s.scope==scope && s.serial==segment) else{return false;};
+        // Busy can precede spend. After spend it must belong to that Stop's
+        // exact admitted producer edge, not another producer or retry.
+        match s.stage {
+            Stage::Started{attempt:a} if a==attempt => {},
+            Stage::Stopping{attempt:a,edge} if a==attempt && edge==queued_at => {},
+            _=>return false,
+        }
+        if queued_at<s.edge_not_before || queued_at>now || s.stop_retry_after.is_some_and(|after|queued_at<=after){
             return false;
         }
         s.stop_retry_after=Some(now);
@@ -107,7 +116,7 @@ impl ManualClipKey {
         if self.current.as_ref().is_some_and(|s| &s.scope==scope && match phase{
             Phase::Start{segment}=>s.serial==segment && s.stage==Stage::Waiting,
             Phase::Stop{segment,attempt}=>s.serial==segment && matches!(s.stage,
-                Stage::Started{attempt:a}|Stage::Stopping{attempt:a} if a==attempt),
+                Stage::Started{attempt:a}|Stage::Stopping{attempt:a,..} if a==attempt),
         }){self.retire();}
     }
 }
@@ -220,5 +229,56 @@ mod tests{
         let mut other=s.clone();other.output="replacement".into();
         assert!(key.phase(&other,expires,true,None).is_none());
         key.retire_wrong_scope(&other);assert!(key.phase(&s,expires,true,None).is_none());
+    }
+
+    #[test]
+    fn m42m_manual_clip_stop_rejects_edge_which_predates_accepted_start() {
+        let s = scope();
+        let t = Instant::now();
+        let early = t + Duration::from_millis(10);
+        let started = t + Duration::from_millis(20);
+        let ready = t + Duration::from_millis(60);
+        let mut key = ManualClipKey::default();
+        assert!(key.arm(s.clone(), t, t + Duration::from_secs(20)));
+        let start = key.phase(&s, started, true, None).unwrap();
+        assert!(key.spend(&s, start, started, started, true, None));
+        let Phase::Start { segment } = start else { panic!() };
+        key.start_result(&s, segment, Some(7));
+        let stop = key.phase(&s, ready, false, Some(7)).unwrap();
+
+        assert!(!key.spend(&s, stop, early, ready, false, Some(7)));
+        assert!(!key.stop_busy(&s, stop, early, ready));
+        assert_eq!(key.phase(&s, ready, false, Some(7)), Some(stop));
+        assert!(key.spend(&s, stop, ready, ready, false, Some(7)));
+        key.retire_phase(&s, stop);
+        assert!(key.phase(&s, ready, false, Some(7)).is_none());
+    }
+
+    #[test]
+    fn m42m_manual_clip_busy_must_match_the_exact_spent_stop_edge() {
+        let s = scope();
+        let t = Instant::now();
+        let t1 = t + Duration::from_millis(10);
+        let t2 = t + Duration::from_millis(20);
+        let t3 = t + Duration::from_millis(30);
+        let t4 = t + Duration::from_millis(40);
+        let mut key = ManualClipKey::default();
+        assert!(key.arm(s.clone(), t, t + Duration::from_secs(20)));
+        let start = key.phase(&s, t, true, None).unwrap();
+        assert!(key.spend(&s, start, t, t, true, None));
+        let Phase::Start { segment } = start else { panic!() };
+        key.start_result(&s, segment, Some(7));
+        let stop = key.phase(&s, t2, false, Some(7)).unwrap();
+        assert!(key.spend(&s, stop, t2, t2, false, Some(7)));
+
+        assert!(!key.stop_busy(&s, stop, t1, t3)); // earlier producer
+        assert!(!key.stop_busy(&s, stop, t3, t3)); // different producer, not spent
+        assert!(key.phase(&s, t3, false, Some(7)).is_none());
+        assert!(key.stop_busy(&s, stop, t2, t3)); // precise typed pre-stop Busy
+        assert!(!key.stop_busy(&s, stop, t2, t3)); // duplicate result
+        assert!(!key.spend(&s, stop, t3, t3, false, Some(7))); // captured before retry was published
+        assert!(key.spend(&s, stop, t4, t4, false, Some(7))); // independent fresh press
+        key.retire_phase(&s, stop);
+        assert!(key.phase(&s, t4, false, Some(7)).is_none());
     }
 }
