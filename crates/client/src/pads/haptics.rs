@@ -239,6 +239,25 @@ impl AcceptedMotor {
         MotorWrite::Accepted(self.lease.map(|lease| lease.serial))
     }
 
+    /// The worker may have uploaded an effect while another intent used this
+    /// same open motor. Don't play that old upload after any accepted write,
+    /// even when the newer effect's bounded lifetime has already elapsed.
+    #[cfg(any(not(windows), test))]
+    pub(super) fn write_pending_evdev(
+        &mut self,
+        cursor: (u64, u64),
+        source: MotorSource,
+        motors: (u16, u16),
+        ms: u32,
+        now: Instant,
+        deliver: impl FnOnce() -> Option<Instant>,
+    ) -> MotorWrite {
+        if !self.route_is_current(cursor.0) || self.serial != cursor.1 {
+            return MotorWrite::Blocked;
+        }
+        self.write(source, MotorTransport::Evdev, motors, ms, now, deliver)
+    }
+
     pub(super) fn release_sdl(&mut self, now: Instant, keep: impl FnOnce(PulseStamp) -> bool,
         stop_exact: impl FnOnce() -> bool,
     ) {
@@ -866,6 +885,95 @@ fn w53_game_evdev_rescales_and_erases_only_the_original_accepted_effect() {
     motor.finish_evdev(id);
     assert_eq!(motor.write(MotorSource::Diagnostic(51),MotorTransport::Sdl,(1,1),120,now,
         ||panic!("later UI remains live")),MotorWrite::Blocked);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_late_evdev_identify_cannot_interrupt_an_accepted_ui_pulse() {
+    let t = Instant::now();
+    let mut motor = AcceptedMotor::default();
+    let pending = motor.cursor();
+    assert_eq!(motor.write(MotorSource::Other, MotorTransport::Sdl, (4, 5), 120, t,
+        || None), MotorWrite::Rejected);
+    assert_eq!(motor.cursor(), pending, "failure must not consume the writer stamp");
+
+    let t2 = t + Duration::from_millis(1);
+    let MotorWrite::Accepted(Some(new_owner)) =
+        motor.write(MotorSource::Other, MotorTransport::Sdl, (6, 7), 30, t2, || Some(t2))
+    else { panic!("fixture failed to accept the newer UI effect"); };
+    let mut plays = 0;
+    assert_eq!(motor.write_pending_evdev(pending, MotorSource::Other, (4, 5), 120, t2, || {
+        plays += 1;
+        Some(t2)
+    }), MotorWrite::Blocked);
+    assert_eq!(plays, 0);
+    assert_eq!(motor.cursor(), (pending.0, new_owner));
+    assert_eq!(motor.lease.unwrap().transport, MotorTransport::Sdl);
+    assert_eq!(motor.lease.unwrap().motors, (6, 7));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_pending_evdev_retired_on_successor_expiry_rebind_or_handle_retirement() {
+    let t = Instant::now();
+    let mut motor = AcceptedMotor::default();
+    let old = motor.cursor();
+    assert!(motor.write(MotorSource::Other, MotorTransport::Sdl, (8, 9), 25, t, || Some(t)).accepted());
+    let later = t + Duration::from_millis(26);
+    assert_eq!(motor.write_pending_evdev(old, MotorSource::Diagnostic(7), (4, 5), 120, later,
+        || Some(later)), MotorWrite::Blocked, "expiry of the successor doesn't renew an old request");
+
+    let before_rebind = motor.cursor();
+    motor.invalidate_route();
+    assert_eq!(motor.write_pending_evdev(before_rebind, MotorSource::Diagnostic(8), (4, 5), 120,
+        later, || panic!("old route has no write capability")), MotorWrite::Blocked);
+
+    let fresh = motor.cursor();
+    let MotorWrite::Accepted(Some(serial)) = motor.write_pending_evdev(
+        fresh, MotorSource::Diagnostic(9), (4, 5), 120, later, || Some(later)
+    ) else { panic!("fresh request on rebound route must be allowed"); };
+    assert_eq!(motor.evdev_motors(serial, later), Some((4, 5)));
+    let before_retirement = motor.cursor();
+    motor.retire();
+    motor.finish_evdev(serial);
+    assert_eq!(motor.write_pending_evdev(before_retirement, MotorSource::Other, (4, 5), 120,
+        later, || panic!("retired handle must not write")), MotorWrite::Blocked);
+    assert!(!motor.owns_evdev(serial, later));
+    let mut replacement = AcceptedMotor::default();
+    let cursor = replacement.cursor();
+    assert!(replacement.write_pending_evdev(cursor, MotorSource::Diagnostic(10), (6, 7), 120,
+        later, || Some(later)).accepted(), "same-slot new handle owns its own pulse");
+}
+
+#[cfg(test)]
+#[test]
+fn w53_zero_policy_retry_cannot_stop_a_fresh_game_pulse() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut motor = AcceptedMotor::default();
+    let old = MotorSource::Game { origin: 7, ticket: 6 };
+    let new = MotorSource::Game { origin: 7, ticket: 7 };
+    assert!(motor.write(old, MotorTransport::Sdl, (30, 60), 120, t, || Some(t)).accepted());
+    let pending = motor.cursor();
+    let mut zeroes = 0;
+    motor.reconcile_game(at(1), |_,_| Some((0, 0)), |m, ms| {
+        assert_eq!((m, ms), ((0, 0), 0));
+        zeroes += 1;
+        false // immediate stop rejected, retry scheduled only for this lease
+    });
+    assert_eq!(zeroes, 1);
+    assert!(!motor.can_refresh_game(old, at(2)));
+    let MotorWrite::Accepted(Some(serial)) =
+        motor.write(new, MotorTransport::Sdl, (40, 80), 120, at(2), || Some(at(2)))
+    else { panic!("fresh physical input must be admitted"); };
+    motor.reconcile_game(at(17), |origin, ticket| {
+        assert_eq!((origin, ticket), (7, 7));
+        Some((40, 80))
+    }, |_,_| panic!("the retired timer must not zero the current owner"));
+    assert_eq!(motor.write_pending_evdev(pending, old, (30, 60), 120, at(17),
+        || panic!("old fallback must not write after quick re-press")), MotorWrite::Blocked);
+    assert_eq!(motor.cursor().1, serial);
+    assert!(motor.can_refresh_game(new, at(17)));
 }
 
 #[cfg(test)]

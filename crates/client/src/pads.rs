@@ -8473,13 +8473,11 @@ mod platform {
             };
             let accepted = {
                 let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
-                let result = if !motor.route_is_current(generation) || (game.is_some() && motor.cursor().1 != pending_serial) {
-                    super::haptics::MotorWrite::Blocked
-                } else {
-                    motor.write(source, super::haptics::MotorTransport::Evdev,
-                        (strong_magnitude, weak_magnitude), super::haptics::RumbleConfig::TEST_PULSE_MS,
-                        Instant::now(), || (current() && f.write_all(bytes).is_ok()).then(Instant::now))
-                };
+                let result = motor.write_pending_evdev(
+                    (generation, pending_serial), source, (strong_magnitude, weak_magnitude),
+                    super::haptics::RumbleConfig::TEST_PULSE_MS, Instant::now(),
+                    || (current() && f.write_all(bytes).is_ok()).then(Instant::now),
+                );
                 // Publish the accepted receipt before releasing the motor
                 // ledger; the reader cannot mistake a just-accepted effect
                 // for a still-pending request and retire it.
