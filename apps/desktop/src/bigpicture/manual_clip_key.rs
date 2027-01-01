@@ -281,4 +281,117 @@ mod tests{
         key.retire_phase(&s, stop);
         assert!(key.phase(&s, t4, false, Some(7)).is_none());
     }
+
+    #[test]
+    fn m43v_manual_registered_key_and_guard_share_one_phase_without_recent_fallback() {
+        use super::super::{ReplayQueueIntent, ReplayQueueOwner, ReplayQueueTarget,
+            quick_access::chord_bridge::ReplayGuardHold};
+
+        let now = Instant::now();
+        let game = ReplayQueueTarget {
+            scope: scope(), launch_epoch: 4, login_generation: 5, game_instance: 6,
+        };
+        for keyboard_first in [false, true] {
+            let mut key = ManualClipKey::default();
+            let mut queue = ReplayQueueOwner::default();
+            let mut guard = ReplayGuardHold::default();
+            assert!(key.arm(game.scope.clone(), now, now + Duration::from_secs(20)));
+            let start = key.phase(&game.scope, now, true, None).unwrap();
+            queue.publish_intent(Some(game.clone()), ReplayQueueIntent::Manual(start));
+
+            let publication = queue.guard_publication().unwrap();
+            assert!(queue.stamp_registered_key(publication, false, now).is_none());
+            guard.taking(Some(publication));
+            let capture_key = |q: &mut ReplayQueueOwner| {
+                q.stamp_registered_key(publication, true, now).unwrap()
+            };
+            let capture_pad = |q: &mut ReplayQueueOwner, h: &mut ReplayGuardHold| {
+                q.stamp_guard_hold(h.take(true).unwrap(), now).unwrap()
+            };
+            let (winner, duplicate) = if keyboard_first {
+                (capture_key(&mut queue), capture_pad(&mut queue, &mut guard))
+            } else {
+                (capture_pad(&mut queue, &mut guard), capture_key(&mut queue))
+            };
+            assert!(queue.admit(&winner, Some(&game), now));
+            assert!(queue.guard_publication().is_none());
+            assert!(!queue.admit(&duplicate, Some(&game), now + Duration::from_millis(250)));
+            assert!(guard.take(true).is_none());
+            assert!(key.spend(&game.scope, start, now, now, true, None));
+            let Phase::Start { segment } = start else { panic!() };
+            key.start_result(&game.scope, segment, Some(41));
+            let t = now + Duration::from_millis(250);
+            assert!(key.phase(&game.scope, t, false, None).is_none());
+
+            let stop = key.phase(&game.scope, t, false, Some(41)).unwrap();
+            queue.publish_intent(Some(game.clone()), ReplayQueueIntent::Manual(stop));
+            assert!(!queue.admit(&duplicate, Some(&game), t));
+            assert!(queue.stamp_registered_key(publication, true, t).is_none());
+            let stop_publication = queue.guard_publication().unwrap();
+            assert!(queue.stamp_registered_key(stop_publication, false, t).is_none());
+            let fresh = queue.stamp_registered_key(stop_publication, true, t).unwrap();
+            assert!(queue.admit(&fresh, Some(&game), t));
+            assert!(key.spend(&game.scope, stop, t, t, false, Some(41)));
+            key.retire_phase(&game.scope, stop);
+            assert!(key.phase(&game.scope, t, true, Some(41)).is_none());
+        }
+    }
+
+    #[test]
+    fn m43v_manual_down_before_cover_cannot_use_reopened_or_changed_foreground() {
+        use super::super::{ReplayQueueIntent, ReplayQueueOwner, ReplayQueueTarget,
+            quick_access::chord_bridge::ReplayGuardHold, recording_batch_entry_allowed};
+
+        let now = Instant::now();
+        let t = now + Duration::from_millis(250);
+        let a = ReplayQueueTarget {
+            scope: scope(), launch_epoch: 4, login_generation: 5, game_instance: 6,
+        };
+        let b = ReplayQueueTarget {
+            scope: RecordingScope { app_id: a.scope.app_id + 1, ..a.scope.clone() },
+            game_instance: a.game_instance + 1,
+            ..a.clone()
+        };
+        for show_other_game in [false, true] {
+            let mut key = ManualClipKey::default();
+            let mut queue = ReplayQueueOwner::default();
+            let mut guard = ReplayGuardHold::default();
+            let expiry = now + Duration::from_secs(20);
+            assert!(key.arm(a.scope.clone(), now, expiry));
+            let start = key.phase(&a.scope, now, true, None).unwrap();
+            queue.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(start));
+            let original = queue.guard_publication().unwrap();
+            guard.taking(Some(original));
+            let delayed_key = queue.stamp_registered_key(original, true, now).unwrap();
+
+            // Same uncovered sample can contain a QAM/OSK opener. The opener
+            // wins the entire drain before any recording action is admitted.
+            assert!(!recording_batch_entry_allowed(true, true, false));
+            queue.publish(None);
+            key.retire();
+            assert!(key.phase(&a.scope, t, true, None).is_none());
+            if show_other_game {
+                queue.publish(Some(b.clone())); // Different authorized Background owner.
+                let recent = queue.guard_publication().unwrap();
+                assert!(!queue.admit(&delayed_key, Some(&b), t));
+                assert!(queue.stamp_registered_key(recent, true, t).is_none());
+            }
+            assert!(key.arm(a.scope.clone(), t, expiry)); // Fresh explicit approval on return.
+            let next = key.phase(&a.scope, t, true, None).unwrap();
+            assert_ne!(start, next);
+            queue.publish_intent(Some(a.clone()), ReplayQueueIntent::Manual(next));
+            assert!(!queue.admit(&delayed_key, Some(&a), t));
+            assert!(queue.stamp_registered_key(original, true, t).is_none());
+            let release = guard.take(true).unwrap();
+            assert!(queue.stamp_guard_hold(release, t).is_none());
+            assert!(guard.take(true).is_none());
+
+            guard.taking(queue.guard_publication()); // New physical hold under the current owner.
+            let fresh = queue.stamp_guard_hold(guard.take(true).unwrap(), t).unwrap();
+            assert!(recording_batch_entry_allowed(true, false, false));
+            assert!(queue.admit(&fresh, Some(&a), t));
+            assert!(key.spend(&a.scope, next, t, t, true, None));
+        }
+    }
+
 }
