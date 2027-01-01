@@ -10397,28 +10397,32 @@ mod row_renderer {
                         let entry = dropdowns::ChoiceEntry {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
-                        let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
-                            field_height, body_input, |bp, key, rect| {
+                        let (next_y, next_step) = dropdowns::draw_choice_with_track(bp, f, &child, y, appearance, entry,
+                            field_height, body_input, |bp, key, rect, measured_track| {
                                 let title = if key == osk_position_dropdown::THEME_PREVIEW_ROW_KEY {
                                     "Keyboard theme preview"
                                 } else { qa_title.unwrap_or("") };
                                 let row = register_row(bp, &child, &mut rendered_rows,
                                     &mut first_row, &mut reveal, key, rect, title);
+                                let scale_track = scale_slider.map(|slider| measured_track.map_or_else(
+                                    || dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0,
+                                    |track| track.translate(row.2.min - rect.min)));
+                                let scale_clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                let scale_clip = if measured_track.is_some() {
+                                    scale_clip.intersect(child.clip_rect())
+                                } else { scale_clip };
                                 #[cfg(test)]
                                 if key == "disp-acc-text-scale"
-                                    && let Some(slider) = scale_slider
+                                    && let Some(track) = scale_track
                                     && child.ctx().data(|d| d.get_temp::<bool>(super::scale_fixture_probe()).unwrap_or(false))
                                 {
-                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
-                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
                                     child.ctx().data_mut(|d| d.insert_temp(super::scale_fixture_probe().with("track"),
-                                        (row.2, track, clip, control_scale)));
+                                        (row.2, track, scale_clip, control_scale)));
                                 }
 
                                 if row.1.focused && SettingsPageLayout::uses_scale_reveal(section, key)
-                                    && let Some(slider) = scale_slider
+                                    && let Some(track) = scale_track
                                 {
-                                    let (track, _) = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale);
                                     if let Some(target) = body_input.display_reveal_target(rect, Some(track))
                                         && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
                                     {
@@ -10455,16 +10459,14 @@ mod row_renderer {
                                     reader_footer=Some((row.0,track,clip,super::reader_footer_directions(
                                         ready,slider,slider_fraction,(at_start,at_end),track,clip)));
                                 }
-                                if let Some(slider) = scale_slider && row.1.focused {
-                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
-                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                if let Some((slider, track)) = scale_slider.zip(scale_track) && row.1.focused {
                                     let pointer_edge = child.input(|i| i.pointer.primary_pressed()
                                         || i.pointer.primary_down() || i.pointer.primary_released());
                                     let ready = body_input.active && !body_input.scrolling && child.is_enabled()
                                         && !pointer_edge && body_input.visible(rect, Some(track))
                                         && dropdowns::settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction);
                                     scale_footer = Some((row.0, super::scale_footer_directions(
-                                        ready, slider_fraction, (at_start, at_end), track, clip)));
+                                        ready, slider_fraction, (at_start, at_end), track, scale_clip)));
                                 }
                                 row
                             });
@@ -14333,11 +14335,11 @@ mod columns {
             let (card, track, original_clip, u) = full.control.expect("the real text scale track");
             assert!(original_clip.contains_rect(track));
             fixture.restore_row_at(landed);
-            // Narrow the actual Settings viewport and intersect the Ui clip,
-            // leaving 55 rendered units from the start of the taller text card.
-            fixture.view.max.y = card.top() + 76.0 * u;
+            // Clip the same measured rail that was actually painted, not the
+            // legacy constant offset. The short aperture still admits it after reveal.
+            fixture.view.max.y = track.center().y + 21.0 * u;
             let short = Rect::from_min_max(pos2(original_clip.left(), card.top()),
-                pos2(original_clip.right(), card.top() + 55.0 * u));
+                pos2(original_clip.right(), track.center().y));
             assert!(track.bottom() > short.bottom());
             let first = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
             assert_eq!(first.focus, Some(row));
@@ -14374,6 +14376,41 @@ mod columns {
                 assert!(track.height() > clip.height());
                 assert_eq!(blocked.footer.unwrap_or((false, false)), (false, false));
                 assert!(!blocked.painted_step);
+            }
+
+            // Repeat the actual restored-focus paint/step path across locales
+            // and across the distinct saved view/text scale settings.
+            for lang in [i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::Spanish,
+                i18n::Lang::SimplifiedChinese]
+            {
+                for mode in [FixtureViewMode::Auto { restore: 1.0 },
+                    FixtureViewMode::Manual(1.0), FixtureViewMode::Manual(1.5)]
+                {
+                    for text in [100, 150] {
+                        let landed = ScaleFixture::text_row_landing(lang, mode, text);
+                        let mut fixture = ScaleFixture::new(ACCESSIBILITY, lang);
+                        fixture.restore_row_at(landed);
+                        let frame = fixture.frame(mode, text, None, true, None, 0.0, None, vec![]);
+                        let (card, track, clip, _) = frame.control.expect("real localized text rail");
+                        assert!(card.contains_rect(track) && clip.contains_rect(track));
+                        assert_eq!(frame.focus, Some(fixture.text_row()));
+                        assert_eq!(frame.footer, Some((text == 150, text == 100)));
+                        let tiny = Rect::from_min_max(track.min,
+                            pos2(track.right(), track.center().y));
+                        let clipped = fixture.frame(mode, text, None, true, Some(Dir::Left), 0.0,
+                            Some(tiny), vec![]);
+                        assert!(!clipped.painted_step);
+                        assert!(!clipped.footer.is_some_and(|(left, right)| left || right));
+                        fixture.restore_row_at(landed);
+                        let _ = fixture.frame(mode, text, None, true, None, 0.0, None, vec![]);
+                        let stable = fixture.frame(mode, text, None, true, Some(Dir::Left),
+                            0.0, None, vec![]);
+                        if text == 150 {
+                            assert!(stable.painted_step);
+                            assert_eq!(stable.footer, Some((false, false)));
+                        }
+                    }
+                }
             }
         });
     }
