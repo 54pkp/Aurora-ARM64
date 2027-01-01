@@ -5302,6 +5302,43 @@ mod row_renderer {
         )
     }
 
+
+    struct RecordingActionRow {
+        row: Rect,
+        button: Rect,
+        label: std::sync::Arc<egui::Galley>,
+        inset: f32,
+    }
+
+    impl RecordingActionRow {
+        fn measure(q: &egui::Painter, at: egui::Pos2, width: f32, u: f32, label: &str,
+            font: egui::FontId, label_ink: Color32) -> Self {
+            let inset = 12.0 * u;
+            let button_w = (160.0 * u).min(width * 0.42).max(1.0);
+            let label_w = (width - button_w - 3.0 * inset).max(1.0);
+            let label = layout_wrapped(q, label, font, label_ink, label_w, usize::MAX);
+            let h = (label.size().y + 2.0 * inset).max(64.0 * u).max(paint::MIN_HIT_TARGET_PX);
+            let row = Rect::from_min_size(at, vec2(width, h));
+            let button = Rect::from_center_size(pos2(row.right() - inset - button_w / 2.0, row.center().y),
+                vec2(button_w, (40.0 * u).max(paint::MIN_HIT_TARGET_PX).min(h)));
+            Self { row, button, label, inset }
+        }
+
+        fn paint(self, q: &egui::Painter, cta: &str, font: egui::FontId, label_ink: Color32,
+            u: f32, disabled: bool, focused: bool) {
+            let button = self.button;
+            q.rect_filled(button, paint::radius(2.0 * u), if disabled { Color32::from_rgb(30, 33, 38) }
+                else if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(66, 69, 76) });
+            let ink = if disabled { SpPalette::GREYNEUTRAL_11 }
+                else if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+            paint::line(q, button.center(), Align2::CENTER_CENTER, cta, font, ink,
+                (button.width() - 8.0 * u).max(1.0));
+            let label_h = self.label.size().y;
+            q.galley(pos2(self.row.left() + self.inset, self.row.center().y - label_h / 2.0),
+                self.label, label_ink);
+        }
+    }
+
     // A tall-card slot belongs to the actual visible field, regardless of
     // whether its presentation is a status, a button or a checking face.
     fn take_tall_system_card(remaining: &mut u8) -> bool {
@@ -5881,6 +5918,79 @@ mod row_renderer {
         }));
     }
 
+
+
+    #[test]
+    fn w53_recording_long_error_and_real_save_button_at_150_percent() {
+        use super::RecordingSettingsButton as Button;
+        use crate::bigpicture::system::recording::{
+            RecordingCapabilityReadback as Readback, RecordingMode, RecordingReadbackPhase as Phase,
+        };
+        use dropdowns::{W21BodyActivation as Activation, W21BodyInput};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 500.0));
+        let reason = "Game audio output changed. Restore it and review recording again, or choose video only.";
+        let status = super::recording_summary::session_status(
+            Some(Readback { phase: Phase::Failed { reason }, sealed_replay_ms: None }), None,
+        );
+        let save = Button::SaveRecent;
+        let id = Id::unique(("bp-set-row", GAME_RECORDING, save.scoped_key(9).as_str()));
+        let hit = Hit { focused: true, activated: true, glow: 1.0, response: None };
+        let mut frame = |clip: Rect, offset: f32, press: bool| {
+            let mut report = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let q = ui.painter();
+                let painter = q.with_clip_rect(clip.intersect(q.clip_rect()));
+                let u = 1.0;
+                let scale = settings_paint::text_scale_factor(150);
+                let font = |size| settings_paint::with_text_scale(egui::FontId::proportional(size), scale);
+                let width = 310.0;
+                let pad = steam_skin_settings::settings_field_inset(width, u);
+                let (label, value) = native_wrapped_info(&painter, t!("Recording status"), &status,
+                    font(16.0), font(15.0), width - 2.0 * pad);
+                let wrapped = value.rows.len() > 1 && !value.elided && value.job.text == status;
+                let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, value.size().y, u);
+                let information = Rect::from_min_size(pos2(16.0, 24.0 - offset), vec2(width, height));
+                steam_skin_settings::paint_wrapped_settings_info(&painter, information, pad, label, value, u);
+                let layout = RecordingActionRow::measure(&painter, pos2(16.0, information.bottom() + 8.0),
+                    width, u, save.title(RecordingMode::Background), font(16.0), SpPalette::HIGH_EMPHASIS);
+                let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                    clip, reveal: std::cell::Cell::new(None) };
+                let edge = if press { body.activate(ui, id, &hit, layout.row, Some(layout.button)) }
+                    else { Activation::None };
+                report = Some((information, layout.row, layout.button, wrapped, edge, body.reveal.get()));
+                layout.paint(&painter, save.cta(), font(16.0), SpPalette::HIGH_EMPHASIS, u, false, true);
+            });
+            textures.finish(&mut output);
+            let (info, row, button, wrapped, activation, reveal) = report.expect("recording rows drawn");
+            let visible_text = |copy: &str, bounds: Rect| output.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return false; };
+                let area = Rect::from_min_size(text.pos, text.galley.size());
+                text.galley.job.text == copy && !text.galley.elided && bounds.contains_rect(area)
+                    && shape.clip_rect.contains_rect(area)
+            });
+            (info, row, button, wrapped, activation, reveal, visible_text(&status, info),
+                visible_text(save.cta(), button))
+        };
+
+        let (info, row, button, wrapped, _, _, error_painted, save_painted) = frame(screen, 0.0, false);
+        assert!(wrapped && error_painted && save_painted, "150% paints the complete error and Save text");
+        assert!(info.bottom() < row.top() && row.contains_rect(button));
+        let clipped = screen.with_max_y(button.center().y);
+        let (_, _, clipped_button, _, edge, reveal, _, _) = frame(clipped, 0.0, true);
+        assert!(!clipped.contains_rect(clipped_button));
+        assert_eq!(edge, Activation::None);
+        assert_eq!(reveal, Some((id, row)));
+        let scroll = row.bottom() - clipped.bottom() + 2.0;
+        let (_, moved_row, moved_button, _, edge, _, _, save_painted) = frame(clipped, scroll, false);
+        assert!(clipped.contains_rect(moved_row) && clipped.contains_rect(moved_button) && save_painted);
+        assert_eq!(edge, Activation::None, "scrolling into view is not a second press");
+        let (_, _, _, _, edge, _, _, _) = frame(clipped, scroll, true);
+        assert_eq!(edge, Activation::Confirm);
+    }
 
     // Check the actual emitted text mesh, not just a clipped logical label.
     #[cfg(test)]
@@ -10467,17 +10577,13 @@ mod row_renderer {
                                 y=layout.card.bottom()+row_gap;
                                 continue;
                             }
-                            let inset = 12.0*u;
-                            let button_w = (160.0*u).min(width*0.42).max(1.0);
-                            let label_w = (width-button_w-3.0*inset).max(1.0);
                             let label_ink = if disabled { SpPalette::GREYNEUTRAL_11 } else if danger {
                                 steam_skin_settings::COLOR_SETTING_DANGER
                             } else { SpPalette::HIGH_EMPHASIS };
-                            let galley = layout_wrapped(&q,&label,field_label_font.clone(),label_ink,label_w,usize::MAX);
-                            let h = (galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
-                            let rect = Rect::from_min_size(pos2(x,y),vec2(width,h));
-                            let button = Rect::from_center_size(pos2(rect.right()-inset-button_w/2.0,rect.center().y),
-                                vec2(button_w,(40.0*u).max(paint::MIN_HIT_TARGET_PX).min(h)));
+                            let layout = RecordingActionRow::measure(&q, pos2(x, y), width, u,
+                                &label, field_label_font.clone(), label_ink);
+                            let rect = layout.row;
+                            let button = layout.button;
                             // Only the direct authenticated Manage return may
                             // rebind the old logical opener to this new lease.
                             #[cfg(target_os="linux")]
@@ -10502,12 +10608,7 @@ mod row_renderer {
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(), None, act);
                                 hit.focused
                             };
-                            q.rect_filled(button,paint::radius(2.0*u),if disabled {Color32::from_rgb(30,33,38)}
-                                else if focused {SpPalette::FOCUS_BG} else {Color32::from_rgb(66,69,76)});
-                            let ink = if disabled {SpPalette::GREYNEUTRAL_11} else if focused {SpPalette::FOCUS_INK} else {SpPalette::HIGH_EMPHASIS};
-                            paint::line(&q,button.center(),Align2::CENTER_CENTER,cta,field_label_font.clone(),ink,(button.width()-8.0*u).max(1.0));
-                            let label_h = galley.size().y;
-                            q.galley(pos2(rect.left()+inset,rect.center().y-label_h/2.0),galley,label_ink);
+                            layout.paint(&q, cta, field_label_font.clone(), label_ink, u, disabled, focused);
                             y = rect.bottom()+row_gap;
                             continue;
                         }
@@ -11325,7 +11426,7 @@ mod categories {
                 recording_controls, recording_identity};
             use super::RecordingSettingsButton as B;
             use crate::bigpicture::settings::recording_property_input::{
-                observed_settings_save, recording_replay_instruction, recording_save_status,
+                observed_settings_save, recording_replay_instruction,
             };
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
@@ -11355,29 +11456,25 @@ mod categories {
             let no_session = feedback.is_none() && super::recording_summary::no_session(&control,&visit.authority,
                 visit.discard_review.is_some() || visit.consent_started.is_some()
                 || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return());
-            let status = if let Some(save) = &reentry {
-                save.label.clone()
-            } else if let Some(feedback) = feedback {
-                recording_save_status(feedback, None)
-            } else if control.awaiting_return {
-                t!("Return to the game to start recording").to_owned()
-            } else if control.reviewing {
-                t!("Record only this game, without audio").to_owned()
-            } else if mode == RecordingMode::Off && !bp.is_steam_skin() {
-                t!("Off").to_owned()
-            } else if mode == RecordingMode::Off {
-                // The existing manager provider supplies its real safe status
-                // and save failures. Off preference is not evidence of a
-                // completed stop; never replace a transition with quiet text.
-                match rows.first() {
-                    Some(Row::Info{value,..})=>value.clone(),
-                    _=>t!("Unknown").into(),
-                }
-            } else {
-                super::recording_summary::session_status(source, control.state.as_ref())
-            };
+            let summary = super::recording_summary::project_session_summary(
+                &control, source, reentry.as_ref().map(|save| (save.state, save.label.as_str())),
+                || {
+                    if !bp.is_steam_skin() {
+                        return t!("Off").to_owned();
+                    }
+                    // Keep the manager's existing safe Off presentation; a
+                    // saved preference is not proof that a stop completed.
+                    match rows.first() {
+                        Some(Row::Info { value, .. }) => value.clone(),
+                        _ => t!("Unknown").into(),
+                    }
+                },
+            );
             if let Some(row) = rows.first_mut() {
-                *row = Row::Info { label: t!("Game Recording").into(), value: status };
+                *row = Row::Info { label: t!("Game Recording").into(), value: summary.status };
+            }
+            if let Some(value) = summary.save_result {
+                rows.push(Row::Info { label: t!("Save").into(), value });
             }
             let modes = super::GLOBAL_RECORDING_MODES;
             for row in &mut rows {
