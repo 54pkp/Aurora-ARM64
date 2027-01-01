@@ -1859,7 +1859,7 @@ struct GearTap {
 struct GearInputGuard {
     // Retire contacts on a typography/view transition even if rounding or the
     // current single-column width leaves the two visible rectangles identical.
-    layout_domain: Option<(u8, u32, u32)>,
+    layout_domain: Option<(u8, u32, u32, egui::ViewportId, egui::LayerId, u64)>,
     frame: Option<u64>,
     previous: Vec<GearRowWitness>,
     observed: Vec<GearRowWitness>,
@@ -1914,8 +1914,12 @@ fn gear_row_witness_eligible(
         && stationary && retained && fully_visible
 }
 
+fn gear_properties_navigation(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
+    view == GearMenuView::Root && row.key == "properties"
+}
+
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
-    row.host_intent.is_some() || view == GearMenuView::Manage
+    row.host_intent.is_some() || view == GearMenuView::Manage || gear_properties_navigation(view, row)
         || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
 }
 
@@ -2098,9 +2102,10 @@ impl GameGearMenuState {
             self.retire_input();
         } else if owner != 0 && epoch != 0 {
             self.login = Some((owner, epoch));
-        } else {
-            self.retire_input(); // no authenticated proof for a guarded row
         }
+        // An unchanged offline visit still has a UI owner, but not proof for
+        // an authenticated action. A known login changing or disappearing
+        // retires the whole visit above, including offline navigation.
     }
 
     /// Consumed by the overlay owner immediately after the actual draw.
@@ -3133,7 +3138,8 @@ pub(crate) fn draw_gear_menu(
             parent_rows.as_ref().map_or(&[], |root| root.rows.as_slice()),
             rows, header_title, scope_label, s, text_s)
     } else { (0.0, 0.0) };
-    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits());
+    let domain = (text_pct, s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+        ui.ctx().viewport_id(), ui.layer_id(), focus::input_context_id(ui.ctx()));
     if state.input_guard.layout_domain.replace(domain) != Some(domain) {
         state.input_guard.previous.clear();
         state.input_guard.observed.clear();
@@ -3389,6 +3395,8 @@ pub(crate) fn draw_gear_menu(
             Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h))
         };
         let guarded = gear_guarded_row(view, row);
+        let properties_navigation = gear_properties_navigation(view, row);
+        let fully_visible = gear_full_rect(rect, body_clip);
         let visible = rect.intersect(body_clip);
         let local_response = (enabled && local_pointer && visible.is_positive())
             .then(|| body_ui.interact(visible, id, egui::Sense::click()));
@@ -3406,9 +3414,14 @@ pub(crate) fn draw_gear_menu(
             });
         }
         let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        let witness = observed_login.filter(|_| gear_row_witness_eligible(
+        // Properties enters the existing read-only-capable General page. An
+        // offline overlay may prove its own current paint, not a login or
+        // permission to mutate anything on that page.
+        let witness_owner = observed_login.or_else(|| properties_navigation
+            .then_some((model.steam_account, 0)));
+        let witness = witness_owner.filter(|_| gear_row_witness_eligible(
             pointer_eligible, passive_return, enabled, stationary, drag_blocked,
-            !ui.ctx().will_discard(), gear_full_rect(rect, body_clip))).map(|(owner, epoch)| GearRowWitness {
+            !ui.ctx().will_discard(), fully_visible)).map(|(owner, epoch)| GearRowWitness {
                 owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
                 rect, clip: body_clip,
             });
@@ -3442,7 +3455,9 @@ pub(crate) fn draw_gear_menu(
                 state.focus.current = Some(id);
                 state.focus.by_pointer = true;
             }
-            if confirmed_click {
+            let reveal_clipped_properties = properties_navigation && local_click && !fully_visible
+                && fresh_frame && !press && dir.is_none() && !ui.ctx().will_discard();
+            if confirmed_click || reveal_clipped_properties {
                 state.focus.current = Some(id);
                 state.focus.by_pointer = false;
             }
@@ -6667,7 +6682,21 @@ fn w13_properties_steam_input_sheet_has_real_policy_indices_and_cancel_never_wri
 }
 
 fn resolution_choices(current: Option<&str>) -> Vec<&str> {
-    let mut choices = vec!["Default", "Native", "640x360", "800x450", "800x600", "960x540", "1024x576", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
+    // These are the stock picker caps, not a list of physical KMS modes.
+    // The existing runtime preference accepts these canonical WxH values.
+    // 960x540 is the existing Aurora option; keep it in More by default.
+    let mut choices = vec![
+        "Default", "Native",
+        "5120x2880", "3840x2160", "2560x1440", "1920x1080", "1600x900",
+        "1280x720", "1024x576", "800x450", "640x360",
+        "3840x2400", "2560x1600", "1920x1200", "1600x1000", "1280x800",
+        "1024x640", "800x500", "640x400",
+        "5120x2160", "3840x1600", "3440x1440", "2560x1080", "2160x900",
+        "1920x800", "1680x720", "1440x600", "1280x540",
+        "7680x2160", "6400x1800", "5760x1620", "5120x1440", "3840x1080", "2560x720",
+        "1600x1200", "1400x1050", "1024x768", "800x600", "640x480", "2040x1080",
+        "960x540",
+    ];
     if let Some(mode) = current && !choices.contains(&mode) { choices.push(mode); }
     choices
 }
@@ -6694,7 +6723,7 @@ fn resolution_picker_groups(current: Option<&str>, output: Option<(u32, u32)>, i
             (Some((ow,oh)), Some((w,h))) =>
                 Some((w,h)) == inherited || (w,h)==(ow,oh)
                     || (choice != "960x540" && w<=ow && h<=oh
-                        && ((f64::from(w)/f64::from(h))/(f64::from(ow)/f64::from(oh))-1.0).abs()<=0.025),
+                        && (f64::from(w)/f64::from(h) - f64::from(ow)/f64::from(oh)).abs() < 0.001),
             _ => false,
         };
         if common { sizes.push(choice); } else { extra.push(choice); }
@@ -6851,6 +6880,34 @@ fn w50_resolution_picker_groups_only_actual_supported_modes_and_retains_legacy_c
     let (main, _) = resolution_picker_groups(None, Some((1280,800)), Some((1600,900)));
     assert!(main.contains(&"1280x800") && main.contains(&"1600x900"));
     assert!(!main.contains(&"1920x1080"));
+
+    let caps = resolution_choices(None);
+    assert_eq!(caps.len(), 41, "38 stock caps, two sentinels, one Aurora choice");
+    let full_hd = crate::app::ResolutionPreset::FullHd;
+    for cap in &caps {
+        assert!(property_resolution_saved_limit(cap, full_hd, false).is_ok(), "unsavable stock choice: {cap}");
+    }
+    let (main, more) = resolution_picker_groups(None, Some((1024,768)), None);
+    assert_eq!(main, ["Native","Default","1024x768","800x600","640x480"]);
+    assert!(more.contains(&"1920x1200"));
+    let (main, more) = resolution_picker_groups(None, Some((1920,1200)), None);
+    assert_eq!(main, ["Native","Default","1920x1200","1600x1000","1280x800","1024x640","800x500","640x400"]);
+    for (mode, size) in [("1024x768",(1024,768)), ("1920x1200",(1920,1200))] {
+        let group = if size == (1024,768) { &more } else { &main };
+        let index = group.iter().position(|&m| m == mode).expect("the explicit cap appears in its current display group");
+        assert_eq!(resolution_picker_choice(group, index, None), Some(ResolutionPickerChoice::Value(mode)));
+        for internal in [false, true] {
+            assert_eq!(property_resolution_saved_limit(mode, full_hd, internal), Ok(Some((size.0,size.1,internal))));
+            assert_eq!(property_resolution_saved_limit("Native", full_hd, internal), Ok(None));
+            assert_eq!(property_resolution_saved_limit("Default", full_hd, internal), Ok(Some((1920,1080,internal))));
+        }
+    }
+    // Reclassifying the output changes the display group, never the current
+    // value or the unrelated internal-display checkbox. Cancel has no choice.
+    let (main, more) = resolution_picker_groups(Some("1920x1200"), Some((1920,1080)), None);
+    assert!(!main.contains(&"1920x1200"));
+    assert_eq!(more.iter().filter(|&&s| s == "1920x1200").count(), 1);
+    assert_eq!(resolution_picker_choice(&more, more.len(), None), None);
 }
 
 fn property_global_background_downloads(f: &mut Frame<'_>) -> Option<bool> {
@@ -22956,7 +23013,11 @@ mod tests {
 
         state.scroll.pos = state.scroll.target;
         assert!(!state.handle_press(Press::A, 2.1));
-        assert_eq!(frame(&mut state, 2.1), (
+        assert_eq!(frame(&mut state, 2.1), ((None, false), true));
+        assert!(!state.take_accepted_confirm(), "first fully painted frame is reveal-only");
+        assert_eq!(frame(&mut state, 2.2), ((None, false), true));
+        assert!(!state.handle_press(Press::A, 2.3));
+        assert_eq!(frame(&mut state, 2.3), (
             (Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General)), true),
             true,
         ));
@@ -25155,6 +25216,89 @@ mod tests {
         let sample = matching.next().expect("direct body_ui.interact response for this frame and row");
         assert!(matching.next().is_none(), "one local response in the retained draw");
         sample.interact_rect
+    }
+
+    #[test]
+    fn w53_detail_gear_properties_requires_fresh_complete_current_paint() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for online in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut model = sample_game_gear_model(false, true);
+            model.detail_gear = true;
+            if !online { model.steam_account = 0; }
+            let row = gear_row_id(model.app_id, GearMenuView::Root, "properties", 0);
+            let mut state = GameGearMenuState::new(model.app_id, 0.0);
+            state.focus.current = Some(row);
+            let mut now = 2.0;
+            let mut draw = |state: &mut GameGearMenuState, clip, zoom, pad, events| {
+                now += 0.1;
+                state.observe_login(model.steam_account, u64::from(online));
+                if pad { state.handle_press(Press::A, now); }
+                let mut action = (None, false);
+                let mut current_hit = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(now), focused: true, events, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(clip);
+                    for press in crate::bigpicture::input::keyboard(ui.ctx(), false) {
+                        state.handle_press(press, now);
+                    }
+                    action = draw_gear_menu(state, ui, screen, zoom, now, 0.0, &model);
+                    current_hit = ui.ctx().viewport(|v| v.this_pass.widgets.get(row).map(|r| r.interact_rect));
+                });
+                textures.finish(&mut out);
+                (action, current_hit, state.take_accepted_confirm())
+            };
+            let expected = (Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General)), true);
+            let enter = |pressed, repeat| Event::Key {
+                key: Key::Enter, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+            };
+            let touch = |id, pos, down| vec![
+                Event::PointerMoved(pos),
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(id), pos, force: None,
+                    phase: if down { TouchPhase::Start } else { TouchPhase::End } },
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+            ];
+            assert_eq!(draw(&mut state, screen, 1.0, false, vec![]).0, (None, false));
+            let full = draw(&mut state, screen, 1.0, false, vec![]).1.expect("wide root has a live Properties row");
+            assert!(state.input_guard.observed.iter().any(|w| w.id == row && w.rect == full));
+            let partial = Rect::from_min_max(pos2(0.0, full.top() + 1.0), screen.max);
+            let (action, hit, cue) = draw(&mut state, partial, 1.0, true, vec![]);
+            assert_eq!((action, cue), ((None, false), false));
+            assert!(hit.is_some_and(|r| r.is_positive() && r.height() < full.height()));
+            assert_eq!(state.focus.current, Some(row));
+            assert!(!state.input_guard.observed.iter().any(|w| w.id == row));
+
+            state.scroll = Scroller::default();
+            assert_eq!(draw(&mut state, screen, 1.0, true, vec![]).0, (None, false), "first full paint only");
+            state.scroll.target = 2.0;
+            let moving = draw(&mut state, screen, 1.0, true, vec![]);
+            assert_eq!((moving.0, moving.2), ((None, false), false), "moving row has no confirmation");
+            state.scroll = Scroller::default();
+            draw(&mut state, screen, 1.0, false, vec![]);
+            let old = draw(&mut state, screen, 1.0, false, vec![]).1.unwrap().center();
+            assert_eq!(draw(&mut state, screen, 1.0, false, touch(1, old, true)).0, (None, false));
+            assert!(state.input_guard.tap.is_some());
+            let stale = draw(&mut state, screen, 1.25, true, touch(1, old, false));
+            assert_eq!((stale.0, stale.2), ((None, false), false));
+            assert!(state.input_guard.tap.is_none());
+            let repeat = draw(&mut state, screen, 1.25, true, vec![enter(true, true)]);
+            assert_eq!((repeat.0, repeat.2), ((None, false), false));
+            draw(&mut state, screen, 1.25, false, vec![enter(false, false)]);
+            let fresh = draw(&mut state, screen, 1.25, false, vec![enter(true, false)]);
+            assert_eq!((fresh.0, fresh.2), (expected.clone(), online));
+            let released = draw(&mut state, screen, 1.25, false, vec![enter(false, false)]);
+            assert_eq!((released.0, released.2), ((None, false), false));
+            let at = released.1.unwrap().center();
+            assert_eq!(draw(&mut state, screen, 1.25, false, touch(2, at, true)).0, (None, false));
+            assert_eq!(draw(&mut state, screen, 1.25, false, touch(2, at, false)).0, expected);
+            assert_eq!(draw(&mut state, screen, 1.25, false, touch(2, at, false)).0, (None, false));
+
+            assert!(state.handle_press(Press::B, 0.0), "ordinary root Back still closes the menu");
+        }
     }
 
     #[test]
