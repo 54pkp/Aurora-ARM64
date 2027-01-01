@@ -1249,13 +1249,19 @@ fn family_row_overflow(width:f32,s:f32,label_width:f32,value_width:f32)->bool {
 #[allow(clippy::too_many_arguments)]
 fn family_action_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
     id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)->super::super::focus::Hit{
-    action_with_geometry(bp, ui, f, y, left, width, id, icon, label, value, short, selected).0
+    action_with_geometry(bp, ui, f, y, left, width, id, icon, label, value, short, selected).hit
+}
+
+struct ActionPaint {
+    hit: super::super::focus::Hit,
+    visible: Option<Rect>,
+    painted: Option<Rect>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
     id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)
-    -> (super::super::focus::Hit, Option<Rect>) {
+    -> ActionPaint {
     let label_width = |caption| paint::text_width(ui.painter(), caption, w::font_semibold(21.0 * f.s));
     let value_font = if f.is_steam_skin() { w::font(15.0 * f.s) } else { w::font_medium(18.0 * f.s) };
     let value_width = paint::text_width(ui.painter(), value, value_font);
@@ -1279,10 +1285,10 @@ fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,w
     // A registered sliver is reveal-only. Do not record an actionable
     // geometry witness if the real response is smaller or belongs to a
     // discarded pass; the next A or pointer contact must be independent.
-    let visible = rect.is_finite() && rect.is_positive() && ui.is_enabled() && ui.is_visible()
+    let painted = rect.is_finite() && rect.is_positive() && ui.is_enabled() && ui.is_visible()
         && rect.width() + 0.01 >= paint::MIN_HIT_TARGET_PX && rect.height() + 0.01 >= paint::MIN_HIT_TARGET_PX
-        && clip.contains_rect(rect) && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && hit.response.as_ref().is_some_and(|response| response.enabled()
+        && clip.contains_rect(rect) && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let visible = painted && hit.response.as_ref().is_some_and(|response| response.enabled()
             && response.rect == rect && response.interact_rect == rect);
     if overflow {
         hit.response = hit.response.take().map(|response| {
@@ -1291,7 +1297,7 @@ fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,w
         });
     }
     hit.activated &= visible;
-    (hit, visible.then_some(rect))
+    ActionPaint { hit, visible: visible.then_some(rect), painted: painted.then_some(rect) }
 }
 
 fn copy_use_note(copy_use: CopyUse) -> &'static str {
@@ -2219,12 +2225,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             }
         }
         bp.manage.family_copy.catalog = Some(book);
-        let (cancel_hit, cancel_rect)=action_with_geometry(bp,ui,f,y,left,width,cancel_id,icons::X,
+        let ActionPaint { hit: cancel_hit, visible: cancel_rect, .. } =
+            action_with_geometry(bp,ui,f,y,left,width,cancel_id,icons::X,
             t!("Cancel"),"",t!("Cancel"),false);
         let cancel = cancel_hit.activated;
         let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
         let already_focused = bp.focus.current == Some(confirm_id);
-        let (hit, confirm_rect)=action_with_geometry(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
+        let ActionPaint { hit, visible: confirm_rect, .. } =
+            action_with_geometry(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
             t!("Confirm preferred copy"),"",t!("Confirm"),true);
         let mut painted = BlockButtons { frame, scale_bits: f.s.to_bits(), viewport: ui.ctx().viewport_id(), wake,
             close: cancel_rect.unwrap_or(Rect::NOTHING), review: confirm_rect, held: None };
@@ -2308,11 +2316,17 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             let id = owner_row_id(key, target.lender);
             let already_focused = bp.focus.current == Some(id);
             let short_owner = copy.short_owner_label();
-            let (hit, visible) = action_with_geometry(bp, ui, f, y, left, width, id,
-                icons::USERS, &label, t!("Select"), &short_owner, false);
+            let ActionPaint { hit, visible, painted } = action_with_geometry(
+                bp, ui, f, y, left, width, id, icons::USERS, &label, t!("Select"), &short_owner, false,
+            );
+            // Focus deliberately withholds Responses on a redirect paint.
+            // Retain only its fully painted face, never its press/contact.
+            // The next frame still requires an exact live Response and new input.
+            if let Some(rect) = if redirect.is_some() { painted } else { visible } {
+                paint.visible.push(OwnerHit { owner: target.lender, rect });
+            }
             if let Some(rect) = visible {
                 let row_hit = OwnerHit { owner: target.lender, rect };
-                paint.visible.push(row_hit);
                 let (same_release, held) = pointer.resolve(row_hit, stable,
                     hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on()));
                 if held { paint.held = Some(row_hit); }
@@ -5254,6 +5268,7 @@ mod tests {
                         });
                     };
 
+                    let raw_events = std::cell::RefCell::new(Vec::new());
                     let mut paint_frame = |app: &mut crate::app::SteamApp,
                                            bp: &mut BigPicture,
                                            dir: Option<super::super::super::focus::Dir>,
@@ -5267,6 +5282,7 @@ mod tests {
                                 screen_rect: Some(screen),
                                 time: Some(now),
                                 focused: true,
+                                events: std::mem::take(&mut *raw_events.borrow_mut()),
                                 ..Default::default()
                             },
                             |ui| {
@@ -5530,7 +5546,49 @@ mod tests {
                     assert_eq!(bp.focus.current, Some(owner_row_id(key, owner_b)));
 
                     let _ = paint_frame(&mut app, &mut bp, None, true);
-                    let review_b = bp.manage.family_copy.review.expect("independent press opens review for B");
+                    // Hold a real contact on B's confirmation across an occupied -> free
+                    // ABA between paints. Same owner and geometry are not the same report.
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    let held_confirm = bp.manage.family_copy.review.unwrap().buttons.unwrap().review.unwrap();
+                    let contact = |pos, id, pressed| {
+                        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+                        let mut events = vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                            Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id),
+                                phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                                pos, force: None },
+                        ];
+                        if !pressed { events.push(Event::PointerGone); }
+                        events
+                    };
+                    raw_events.replace(contact(held_confirm.center(), 1, true));
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    assert_eq!(
+                        bp.manage.family_copy.review.unwrap().buttons.unwrap().held,
+                        Some(BlockAction::Review),
+                    );
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    w47_copy_running(&mut app.state, app_id, vec![
+                        model::FamilyPlayingMember { member: owner_b, owner: owner_b },
+                    ]);
+                    assert_eq!(Catalog::read(&app.state, key).unwrap().copy_use(owner_b), CopyUse::InUse);
+                    deliver_idle_occupancy(&mut app);
+                    raw_events.replace(contact(held_confirm.center(), 1, false));
+                    let _ = paint_frame(&mut app, &mut bp, None, true);
+                    assert!(bp.manage.family_copy.review.is_none());
+                    assert_eq!(bp.focus.current, Some(owner_row_id(key, owner_b)));
+                    assert!(drain_commands(&mut cmd_rx).is_empty(), "old touch and A cannot confirm through an occupancy ABA");
+                    let restored = bp.manage.family_copy.chooser_paint.as_ref().unwrap();
+                    assert!(restored.held.is_none(), "redirect publishes position, never a held contact");
+                    let owner_rect = restored.visible.iter().find(|row| row.owner == owner_b)
+                        .expect("exact restored owner is already fully painted").rect;
+                    raw_events.replace(contact(owner_rect.center(), 2, true));
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    raw_events.replace(contact(owner_rect.center(), 2, false));
+                    let _ = paint_frame(&mut app, &mut bp, None, false);
+                    assert!(drain_commands(&mut cmd_rx).is_empty(), "a fresh touch reopens the review, not the write");
+                    let review_b = bp.manage.family_copy.review.expect("first independent touch opens review for B");
                     assert_eq!(review_b.lender, owner_b);
                     let _ = paint_frame(&mut app, &mut bp, None, false);
                     let confirm_b = Id::unique(("family-confirm", key, owner_b, review_b.frame));
