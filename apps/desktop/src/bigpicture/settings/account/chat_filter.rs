@@ -180,12 +180,21 @@ enum AttemptPhase {
     Refreshing,
 }
 
-// Keep the user's intended edit, not the receipt used to submit it. A
-// rejected/ambiguous result can never authorize replay against that receipt.
+// Keep the intended edit, not the old review receipt. An expired local
+// draft has never been confirmed by the user, unlike an explicit save
+// attempt whose admission/result may be unconfirmed. Refresh preserves
+// this distinction but cannot authorize replay against an old receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntentOrigin {
+    Unsubmitted,
+    SaveConfirmed,
+}
+
 #[derive(Clone, Copy)]
 struct Attempt {
     edit: ChatPolicyEdit,
     phase: AttemptPhase,
+    origin: IntentOrigin,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -198,6 +207,23 @@ enum AttemptOutcome {
 }
 
 impl Attempt {
+    fn expired_draft(edit: ChatPolicyEdit) -> Self {
+        Self { edit, phase: AttemptPhase::RefreshRequired, origin: IntentOrigin::Unsubmitted }
+    }
+
+    fn confirmed_save(edit: ChatPolicyEdit, queued: bool) -> Self {
+        Self { edit, phase: if queued { AttemptPhase::Saving } else { AttemptPhase::RefreshRequired },
+            origin: IntentOrigin::SaveConfirmed }
+    }
+
+    fn label(self) -> &'static str {
+        match (self.origin, self.phase) {
+            (IntentOrigin::Unsubmitted, _) => t!("Unsaved changes"),
+            (IntentOrigin::SaveConfirmed, AttemptPhase::Saving) => t!("Saving…"),
+            (IntentOrigin::SaveConfirmed, _) => t!("Not confirmed"),
+        }
+    }
+
     fn outcome(self, status: ChatPolicyStatus, fresh: Option<ChatPolicyValues>) -> AttemptOutcome {
         use AttemptOutcome::*;
         if status == ChatPolicyStatus::SessionChanged {
@@ -634,10 +660,7 @@ fn confirm(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn,draft:Dr
     let queued=r.visit.review(&f.app.state)==Some(draft.review)
         && f.app.client.try_edit_chat_policy(&f.app.state,&mut r.visit,draft.review,draft.edit,
             move||wake.request_repaint());
-    r.attempt=Some(Attempt {
-        edit: draft.edit,
-        phase: if queued {AttemptPhase::Saving} else {AttemptPhase::RefreshRequired},
-    });
+    r.attempt=Some(Attempt::confirmed_save(draft.edit, queued));
     let current=status(&mut r.visit,r.origin,&f.app.state);
     // Pending has only Back; don't focus a Retry row that isn't rendered.
     let next=retry_focus(r.origin,current);
@@ -725,8 +748,7 @@ fn build_review_rows(
         rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
             discard_intent(bp,f,ctx,turn))));
     }else if let Some(attempt)=attempt{
-        let label=if attempt.phase==AttemptPhase::Saving {t!("Saving…")} else {t!("Not confirmed")};
-        rows.push(desired_row(attempt.edit,label));
+        rows.push(desired_row(attempt.edit,attempt.label()));
         if attempt.phase!=AttemptPhase::Saving{
             rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
                 discard_intent(bp,f,ctx,turn))));
@@ -790,7 +812,7 @@ fn project_review_rows(
     if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
         // Expiry/hint retires the proof, not the user's same-visit intent.
         review.draft = None;
-        review.attempt = Some(Attempt { edit: draft.edit, phase: AttemptPhase::RefreshRequired });
+        review.attempt = Some(Attempt::expired_draft(draft.edit));
         focus = Some(retry_focus(origin,observed));
     }
     if let Some(attempt) = review.attempt {
@@ -1004,7 +1026,7 @@ mod tests {
         let mut r=review(o,31);
         r.record_queued_read(turn,1.0,false); // Initial Manage read.
         assert!(r.read_return.is_none());
-        r.attempt=Some(Attempt{edit:ChatPolicyEdit::ExcludeFriends(true),phase:AttemptPhase::RefreshRequired});
+        r.attempt=Some(Attempt::confirmed_save(ChatPolicyEdit::ExcludeFriends(true),false));
         r.record_queued_read(turn,1.0,true); // Post-write refresh is still attempt-owned.
         assert!(r.read_return.is_none());
     }
@@ -1181,7 +1203,7 @@ mod tests {
             text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
             ignore_friends: ChatPolicyField::Value(false),
         };
-        let saving=Attempt { edit, phase: AttemptPhase::Saving };
+        let saving=Attempt::confirmed_save(edit,true);
         let rejected=ChatPolicyStatus::Failed(ChatPolicyFailure::ServerRejected);
         assert_eq!(saving.outcome(ChatPolicyStatus::Pending,None),AttemptOutcome::Unchanged);
         assert_eq!(retry_focus(o,ChatPolicyStatus::Pending),BACK);
@@ -1202,6 +1224,52 @@ mod tests {
         assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(fresh),None),AttemptOutcome::RefreshRequired);
         assert_eq!(refreshing.outcome(ChatPolicyStatus::SessionChanged,None),AttemptOutcome::Discard);
         assert_eq!(retry_focus(o,ChatPolicyStatus::SessionChanged),BACK);
+    }
+
+
+    #[test]
+    fn w53_m42h_chat_filter_both_fields_distinguish_unsubmitted_and_unconfirmed() {
+        let o = origin();
+        let turn = Turn { origin:o, ui_generation:1, visit:Some(17) };
+        let current = ChatPolicyValues {
+            text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
+            ignore_friends: ChatPolicyField::Value(false),
+        };
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let unsaved=t!("Unsaved changes");
+                let unconfirmed=t!("Not confirmed");
+                assert_ne!(unsaved,unconfirmed);
+                for edit in [ChatPolicyEdit::Mode(ChatFilterSetting::Disabled),ChatPolicyEdit::ExcludeFriends(true)] {
+                    let expired = Attempt::expired_draft(edit);
+                    let failed = Attempt::confirmed_save(edit,false);
+                    let rejected = ChatPolicyStatus::Failed(ChatPolicyFailure::ServerRejected);
+                    assert_eq!(expired.label(),unsaved);
+                    assert_eq!(failed.label(),unconfirmed);
+                    for (attempt,expected,other) in [(expired,unsaved,unconfirmed),(failed,unconfirmed,unsaved)] {
+                        let rows=build_review_rows(rejected,None,None,Some(attempt),o,turn);
+                        assert!(rows.iter().any(|row| matches!(row,Row::Info{label,..}
+                            if label.starts_with(&format!("{expected} · ")))));
+                        assert!(!rows.iter().any(|row| matches!(row,Row::Info{label,..}
+                            if label.starts_with(&format!("{other} · ")))));
+                        assert!(rows.iter().any(|row| matches!(row,Row::Button{key,..} if key==CANCEL)));
+                        assert!(!rows.iter().any(|row| matches!(row,Row::Button{key,..} if key==CONFIRM)));
+                        // An unsolicited observation is not a refreshing intent.
+                        assert_eq!(attempt.outcome(ChatPolicyStatus::Reported(current),Some(current)),
+                            AttemptOutcome::Unchanged);
+                        let refreshing=Attempt { phase:AttemptPhase::Refreshing,..attempt };
+                        assert_eq!(refreshing.label(),expected);
+                        assert_eq!(refreshing.outcome(ChatPolicyStatus::Pending,None),AttemptOutcome::Unchanged);
+                        assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(current),Some(current)),
+                            AttemptOutcome::Restage);
+                        let applied=edit.desired(current).unwrap();
+                        assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(applied),Some(applied)),
+                            AttemptOutcome::AlreadyApplied);
+                        assert_eq!(refreshing.outcome(ChatPolicyStatus::SessionChanged,None),AttemptOutcome::Discard);
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -1427,10 +1495,7 @@ mod tests {
         // Open synthetic review visit bound to current origin and context.
         let visit_seq = 77_u64;
         let mut rev = review(o, visit_seq);
-        rev.attempt = Some(Attempt {
-            edit: ChatPolicyEdit::Mode(ChatFilterSetting::Disabled),
-            phase: AttemptPhase::RefreshRequired,
-        });
+        rev.attempt = Some(Attempt::confirmed_save(ChatPolicyEdit::Mode(ChatFilterSetting::Disabled),false));
         let scope_before = rev.visit.scope();
         bp.settings.chat_filter.current = Some(rev);
         let vid = visit_id(o.viewport);
@@ -1498,8 +1563,8 @@ mod tests {
 
         // Frame C: Async refresh in flight (Refreshing) -> held key cannot cancel; release + neutral -> Cancel -> late readback never restages.
         bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(Attempt {
-            edit: ChatPolicyEdit::ExcludeFriends(true),
             phase: AttemptPhase::Refreshing,
+            ..Attempt::confirmed_save(ChatPolicyEdit::ExcludeFriends(true),false)
         });
         let mut release_raw = neutral_raw();
         release_raw.events.push(egui::Event::Key {
@@ -1522,10 +1587,7 @@ mod tests {
         // Frame D: Saving cannot be fake-cancelled (no CANCEL row while Pending,
         // and even an armed discard_intent is a no-op; once non-Pending without fresh
         // readback, rows() downgrades to RefreshRequired and exposes CANCEL).
-        let saving = Attempt {
-            edit: ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity),
-            phase: AttemptPhase::Saving,
-        };
+        let saving=Attempt::confirmed_save(ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity),true);
         assert_eq!(saving.outcome(ChatPolicyStatus::Pending, None), AttemptOutcome::Unchanged);
         bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(saving);
         let saving_turn = bp.settings.chat_filter.turn(o);
@@ -1579,6 +1641,17 @@ mod tests {
 
     #[test]
     fn w53_m39v_chat_filter_cancel_while_pending_refreshing_same_frame() {
+        pending_refresh_cancel_fixture(IntentOrigin::SaveConfirmed,ChatPolicyEdit::ExcludeFriends(true));
+    }
+
+    #[test]
+    fn w53_m42h_chat_filter_expired_unsubmitted_intent_cancel_and_late_refresh() {
+        for edit in [ChatPolicyEdit::Mode(ChatFilterSetting::Disabled), ChatPolicyEdit::ExcludeFriends(true)] {
+            pending_refresh_cancel_fixture(IntentOrigin::Unsubmitted,edit);
+        }
+    }
+
+    fn pending_refresh_cancel_fixture(intent_origin: IntentOrigin, edit: ChatPolicyEdit) {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1590,7 +1663,7 @@ mod tests {
             app.demo = false;
             app.exiting = false;
             with_filter_fixture(BigPicture::default, |bp| {
-                replay_pending_refresh_cancel(&ctx, &mut textures, app, bp, &mut rx);
+                replay_pending_refresh_cancel(&ctx, &mut textures, app, bp, &mut rx, intent_origin, edit);
             });
         });
     }
@@ -1600,6 +1673,8 @@ mod tests {
         ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
         app: &mut crate::app::SteamApp, bp: &mut BigPicture,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+        intent_origin: IntentOrigin,
+        edit: ChatPolicyEdit,
     ) {
         bp.active = true;
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
@@ -1639,10 +1714,11 @@ mod tests {
 
         let visit_seq = 78_u64;
         let mut rev = review(o, visit_seq);
-        rev.attempt = Some(Attempt {
-            edit: ChatPolicyEdit::ExcludeFriends(true),
-            phase: AttemptPhase::Refreshing,
-        });
+        let local_intent = match intent_origin {
+            IntentOrigin::Unsubmitted => Attempt::expired_draft(edit),
+            IntentOrigin::SaveConfirmed => Attempt::confirmed_save(edit,false),
+        };
+        rev.attempt = Some(Attempt { phase: AttemptPhase::Refreshing, ..local_intent });
         let scope = rev.visit.scope();
         bp.settings.chat_filter.current = Some(rev);
         ctx.data_mut(|d| d.insert_temp(visit_id(o.viewport), visit_seq));
@@ -1662,6 +1738,7 @@ mod tests {
             let mut invoked = 0;
             let mut pending_status = false;
             let mut intended = false;
+            let mut wrong_intent_label = false;
             let mut current_scope = false;
             let mut retained = false;
             let mut key_state = (false, false, false);
@@ -1693,8 +1770,18 @@ mod tests {
                             }
                             if let Row::Info { label, value } = row {
                                 pending_status |= label == t!("Status") && *value == status_text(ChatPolicyStatus::Pending);
-                                intended |= label.contains(t!("Not confirmed")) &&
-                                    *value == friends_exception_value_for_lang(i18n::language(), true);
+                                let (expected,wrong) = match intent_origin {
+                                    IntentOrigin::Unsubmitted => (t!("Unsaved changes"),t!("Not confirmed")),
+                                    IntentOrigin::SaveConfirmed => (t!("Not confirmed"),t!("Unsaved changes")),
+                                };
+                                let desired = match edit {
+                                    ChatPolicyEdit::Mode(value) => mode_label(value),
+                                    ChatPolicyEdit::ExcludeFriends(value) => friends_exception_value_for_lang(i18n::language(),value),
+                                };
+                                if *value == desired {
+                                    intended |= label.contains(expected);
+                                    wrong_intent_label |= label.contains(wrong);
+                                }
                             }
                         }
                         if activate {
@@ -1718,6 +1805,7 @@ mod tests {
             textures.finish(&mut full);
             assert!(current_scope && retained, "the projection must belong to the actual retained visit");
             assert!(actions_empty, "Cancel never emits an app action");
+            assert!(!wrong_intent_label, "refresh must retain the local intent's actual origin");
             (before, after, counts, invoked, pending_status, intended, key_state)
         };
 
@@ -1733,6 +1821,7 @@ mod tests {
             assert!(pending && intended);
             assert_eq!(invoked, usize::from(activate));
             assert_eq!(after, Some(AttemptPhase::Refreshing));
+            assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.unwrap().origin, intent_origin);
             assert_eq!(bp.settings.chat_filter.generation, generation);
             assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().visit.scope(), scope);
             assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
@@ -1772,6 +1861,41 @@ mod tests {
             assert!(cur.attempt.is_none() && cur.draft.is_none());
             assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         }
+
+        // Replace this exact synthetic account/visit before projecting the
+        // old response; exercise the real rows() prepare path rather than
+        // supplying the old observation to a new visit's private seam.
+        bp.settings.chat_filter.current.as_mut().unwrap().attempt =
+            Some(Attempt { phase: AttemptPhase::Refreshing, ..local_intent });
+        let old_turn = bp.settings.chat_filter.turn(o);
+        let mut old_cancel = None;
+        for row in build_review_rows(ChatPolicyStatus::Pending,None,None,
+            bp.settings.chat_filter.current.as_ref().unwrap().attempt,o,old_turn)
+        {
+            if let Row::Button { key, act: Act::Effect(run), .. } = row {
+                if key == CANCEL { old_cancel = Some(run); }
+            }
+        }
+        app.state.steam_id = o.owner + 1;
+        let mut retired = false;
+        let mut old_invoked = false;
+        let mut full = ctx.run_ui(raw(8.0,None), |ui| {
+            let mut actions = Vec::new();
+            let mut f = Frame {
+                app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                view, pad: 16.0, now: 8.0, x: false, y: false, lt: false, rt: false,
+                lb: false, rb: false, start: false, stick_scroll: 0.0,
+            };
+            retired = rows(bp,&mut f,ui.ctx()).is_none() && bp.settings.chat_filter.current.is_none();
+            if let Some(run) = old_cancel.take() {
+                old_invoked = true;
+                run(bp,&mut f,ui.ctx());
+            }
+        });
+        textures.finish(&mut full);
+        assert!(retired && old_invoked, "current root retires the old visit before a stale callback");
+        assert!(bp.settings.chat_filter.current.is_none());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
 }
