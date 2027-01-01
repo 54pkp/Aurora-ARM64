@@ -489,4 +489,108 @@ mod tests {
         assert!(attenuation > 25.0, "return attenuation {attenuation:.2} dB");
         println!("qualified return attenuation {attenuation:.2} dB");
     }
+
+    #[test]
+    fn w53_m46y_echo_first_return_keeps_only_pre_dropout_taps_under_one_frame() {
+        for leading in [3, 87, 487] {
+            for gap in [FRAME - 1, FRAME, FRAME + 1] {
+                let mut filter = Echo::default();
+                let mut reference = [0.0; WINDOW];
+                for hop in 0..8 {
+                    advance(&mut reference, &noise(32_147 + 71 * hop, 0.28));
+                    assert!(filter.process(&mut room(&reference, false), &reference));
+                }
+                let trailing = gap - leading;
+                advance(&mut reference, &noise(34_591, 0.25));
+                let mut previous = room(&reference, false);
+                previous[FRAME - trailing..].fill(-0.0);
+                filter.process(&mut previous, &reference);
+                assert!(
+                    previous[FRAME - trailing..]
+                        .iter()
+                        .all(|x| x.is_sign_negative() && *x == 0.0)
+                );
+
+                let mut cold = Echo::default();
+                for hop in 0..4 {
+                    advance(&mut reference, &noise(91_079 + 31 * hop, 0.28));
+                    // Same physical path is deliberate: otherwise new
+                    // correlation could reject stale taps independently.
+                    let mut raw = room(&reference, false);
+                    if hop == 0 {
+                        raw[..leading].fill(-0.0);
+                    }
+                    let (mut actual, mut expected) = (raw, raw);
+                    assert!(filter.process(&mut actual, &reference));
+                    assert!(cold.process(&mut expected, &reference));
+                    if gap >= FRAME {
+                        assert_eq!(
+                            actual.map(f32::to_bits),
+                            expected.map(f32::to_bits),
+                            "leading {leading}, gap {gap}, hop {hop}"
+                        );
+                    } else if hop == 0 {
+                        assert!(
+                            Echo::energy(&actual) < 0.5 * Echo::energy(&expected),
+                            "a sub-frame gap discarded the converged path: leading {leading}, gap {gap}"
+                        );
+                        assert!(
+                            actual[..leading]
+                                .iter()
+                                .all(|x| x.is_sign_negative() && *x == 0.0)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m46y_echo_invalid_mic_at_either_edge_does_not_taint_first_valid_return() {
+        for bad in [
+            f32::from_bits(0x7fc0_0042),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.000_1,
+            -1.000_1,
+        ] {
+            for pos in [0, FRAME - 1] {
+                let mut filter = Echo::default();
+                let mut reference = [0.0; WINDOW];
+                for hop in 0..8 {
+                    advance(&mut reference, &noise(32_147 + 71 * hop, 0.28));
+                    assert!(filter.process(&mut room(&reference, false), &reference));
+                }
+                advance(&mut reference, &noise(34_591, 0.25));
+                let mut damaged = room(&reference, false);
+                damaged[pos] = bad;
+                damaged[19] = -0.0;
+                let dry = damaged.map(f32::to_bits);
+                assert!(!filter.process(&mut damaged, &reference));
+                assert_eq!(damaged.map(f32::to_bits), dry, "bad {bad:?} at {pos}");
+
+                let mut cold = Echo::default();
+                for hop in 0..4 {
+                    advance(&mut reference, &noise(91_079 + 31 * hop, 0.28));
+                    let mut raw = room(&reference, false);
+                    if hop == 0 {
+                        raw[71] = 1.0;
+                        raw[221] = -1.0;
+                    }
+                    let (mut actual, mut expected) = (raw, raw);
+                    let applied = filter.process(&mut actual, &reference);
+                    assert_eq!(
+                        applied,
+                        cold.process(&mut expected, &reference),
+                        "bad {bad:?} at {pos}, hop {hop}"
+                    );
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                    assert!(actual.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+                    if hop > 0 {
+                        assert!(applied, "valid echo match did not recover on hop {hop}");
+                    }
+                }
+            }
+        }
+    }
 }

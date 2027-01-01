@@ -845,6 +845,48 @@ mod tests {
     }
 
     #[test]
+    fn m46z_catalog_snapshot_rejects_competing_versions_then_accepts_clean_refresh() {
+        let row = |name: &str, version: &str, disabled: bool| {
+            json!({"name": name, "version": version, "disabled": disabled})
+        };
+        let old_disabled = row("Example extension", "1.0.0", true);
+        let new_enabled = row("Example extension", "2.0.0", false);
+        let independent = row("Independent extension", "3.0.0", false);
+        let version_state = |snapshot: Vec<Loaded>| {
+            snapshot.into_iter().map(|row| (row.name, row.version, row.disabled)).collect::<Vec<_>>()
+        };
+        let old_state: Vec<(String, Option<String>, bool)> = vec![
+            ("Example extension".into(), Some("1.0.0".into()), true),
+            ("Independent extension".into(), Some("3.0.0".into()), false),
+        ];
+        let new_state: Vec<(String, Option<String>, bool)> = vec![
+            ("Independent extension".into(), Some("3.0.0".into()), false),
+            ("Example extension".into(), Some("2.0.0".into()), false),
+        ];
+
+        assert_eq!(
+            version_state(decode_inventory(json!([old_disabled, independent])).unwrap()),
+            old_state,
+        );
+        // A mixed catalog cannot elect a winner by row order, version or flag.
+        for (first, second) in [
+            (&old_disabled, &new_enabled),
+            (&new_enabled, &old_disabled),
+        ] {
+            assert_eq!(decode_inventory(json!([first, independent, second])), Err(Failure::Invalid));
+        }
+        // Missing state is not a synthetic success for a partially refreshed row.
+        assert_eq!(
+            decode_inventory(json!([independent, {"name":"Example extension", "version":"2.0.0"}])),
+            Err(Failure::Invalid),
+        );
+        assert_eq!(
+            version_state(decode_inventory(json!([independent, new_enabled])).unwrap()),
+            new_state,
+        );
+    }
+
+    #[test]
     fn rpc_reply_preserve_order_across_json_roundtrip() {
         // RPC dictionaries are ordered data: the frontend must see the exact
         // backend insertion order, including a subsequent user reorder.

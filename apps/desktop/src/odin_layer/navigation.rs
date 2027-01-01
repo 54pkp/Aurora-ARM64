@@ -98,7 +98,7 @@ fn navigation_key(code: u32) -> Option<Key> {
 
 impl Dispatch<Menu, u64> for State {
     fn event(state: &mut Self, proxy: &Menu, event: Notice, epoch: &u64, _: &Connection, _: &QueueHandle<Self>) {
-        if state.phase != WorkerPhase::Active || state.surface_epoch != *epoch {
+        if state.phase != WorkerPhase::Active || state.closed || state.surface_epoch != *epoch {
             return;
         }
         let route = &mut state.navigation;
@@ -143,6 +143,93 @@ impl Dispatch<Menu, u64> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // No live compositor/device: bind local proxy objects on an isolated
+    // connection and let the real navigation dispatch stamp every key edge.
+    impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_registry::WlRegistry,
+            _: wayland_client::protocol::wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {}
+    }
+
+    #[test]
+    fn closed_layer_discards_buffered_navigation_press_and_release() {
+        let (client, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<State>();
+        let q = queue.handle();
+        let registry = conn.display().get_registry(&q, ());
+        let epoch = 1;
+        let menu: Menu = registry.bind(1, 1, &q, epoch);
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut state = State {
+            trace: false, sender, commit_latch: Default::default(),
+            repaint: super::super::Wake::new(&egui::Context::default()),
+            phase: WorkerPhase::Active, surface_epoch: epoch, input_epoch: 17,
+            navigation: Route::default(), navigation_first_frame_pending: false,
+            first_menu_callback: false, menu_keyboard_entered: Default::default(),
+            menu_keyboard_revoked: Default::default(), closed: false, size: Some([640, 480]),
+            exact_size: Some([640, 480]), watch_outputs: false, watch_managed_output: false,
+            placement_outputs: Vec::new(), output_epoch: 1, clock_id: None, shortcut_hud: None,
+            shortcut_hud_drawn: false, seat: Default::default(), text: None, clipboard: Default::default(),
+        };
+        let capture = Arc::new(AtomicBool::new(true));
+        let ticket = Navigation::new((1, 42, 3), capture);
+        state.navigation.binding = Some((menu.clone(), ticket.clone()));
+        let action = |state: &mut State, menu: &Menu, epoch: u64, event: Notice| {
+            <State as Dispatch<Menu, u64>>::event(state, menu, event, &epoch, &conn, &q);
+        };
+        action(&mut state, &menu, epoch, Notice::Granted);
+        let stale: Menu = registry.bind(2, 1, &q, epoch);
+        action(&mut state, &stale, epoch, Notice::Action { code: 7, state: 1 });
+        action(&mut state, &menu, epoch + 1, Notice::Action { code: 7, state: 1 });
+        // Repeated held edges only emit one direction movement; a complete
+        // release followed by a fresh tap is still a distinct movement.
+        for (code, edge) in [(7, 1), (7, 1), (7, 0), (7, 1), (11, 1)] {
+            action(&mut state, &menu, epoch, Notice::Action { code, state: edge });
+        }
+        for (key, pressed) in [
+            (Key::ArrowUp, true), (Key::ArrowUp, false), (Key::ArrowUp, true), (Key::ArrowDown, true),
+        ] {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Message::InputStamped(17, Event::Key {
+                    key: actual, pressed: down, repeat: false, physical_key: None,
+                    modifiers,
+                }) if (actual, down) == (key, pressed) && modifiers == Modifiers::NONE
+            ));
+        }
+        assert!(events.try_recv().is_err());
+        // A layer-shell Closed receipt sets this bit within dispatch_pending;
+        // the phase can still be Active until the entire queue is drained.
+        state.closed = true;
+        action(&mut state, &menu, epoch, Notice::Action { code: 7, state: 0 });
+        action(&mut state, &menu, epoch, Notice::Action { code: 2, state: 1 });
+        assert!(events.try_recv().is_err(), "retired surface produced a menu input edge");
+        assert!(ticket.granted(), "retired surface lost exclusion provenance");
+
+        // A new visible menu visit cannot inherit the previous held keys.
+        state.navigation.destroy();
+        state.closed = false;
+        state.surface_epoch = epoch + 1;
+        state.input_epoch = 18;
+        let next: Menu = registry.bind(3, 1, &q, epoch + 1);
+        state.navigation.binding = Some((
+            next.clone(), Navigation::new((1, 42, 3), Arc::new(AtomicBool::new(true))),
+        ));
+        action(&mut state, &next, epoch + 1, Notice::Granted);
+        action(&mut state, &menu, epoch, Notice::Action { code: 11, state: 0 });
+        action(&mut state, &next, epoch + 1, Notice::Action { code: 11, state: 0 });
+        assert!(events.try_recv().is_err());
+        action(&mut state, &next, epoch + 1, Notice::Action { code: 11, state: 1 });
+        assert!(matches!(events.try_recv().unwrap(),
+            Message::InputStamped(18, Event::Key { key: Key::ArrowDown, pressed: true, .. })));
+    }
 
     #[test]
     fn native_navigation_refusal_distinguishes_denial_from_missing_reply() {

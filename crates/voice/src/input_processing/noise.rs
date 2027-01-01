@@ -164,3 +164,143 @@ impl Noise {
         change > 1e-12
     }
 }
+
+// Test through the live block entry point; never seed the model by hand.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn background(seed: u32, amplitude: f32) -> [f32; FRAME] {
+        let mut state = seed;
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * amplitude
+        })
+    }
+
+    fn trained() -> Noise {
+        let mut filter = Noise::default();
+        for hop in 0..12 {
+            let mut input = background(18_201 + 57 * hop, 0.045);
+            let applied = filter.process(&mut input);
+            if hop < 3 {
+                assert!(!applied, "fresh floor primed on hop {hop}");
+            }
+            if hop == 11 {
+                assert!(applied, "training signal did not establish a floor");
+            }
+        }
+        filter
+    }
+
+    #[test]
+    fn w53_m46y_noise_first_return_is_cold_at_the_split_dropout_boundary() {
+        for leading in [3, 87, 487] {
+            for gap in [FRAME - 1, FRAME, FRAME + 1] {
+                let mut filter = trained();
+                let trailing = gap - leading;
+                let mut last = background(77_443, 0.040);
+                last[FRAME - trailing..].fill(-0.0);
+                filter.process(&mut last);
+                assert!(
+                    last[FRAME - trailing..]
+                        .iter()
+                        .all(|x| x.is_sign_negative() && *x == 0.0)
+                );
+
+                let mut cold = Noise::default();
+                for hop in 0..5 {
+                    let mut input = background(341_005 + 57 * hop, 0.030);
+                    if hop == 0 {
+                        input[..leading].fill(-0.0);
+                    }
+                    let (mut actual, mut expected) = (input, input);
+                    let applied = filter.process(&mut actual);
+                    let cold_applied = cold.process(&mut expected);
+                    if gap >= FRAME {
+                        assert_eq!(
+                            applied, cold_applied,
+                            "leading {leading}, gap {gap}, hop {hop}"
+                        );
+                        assert_eq!(
+                            actual.map(f32::to_bits),
+                            expected.map(f32::to_bits),
+                            "leading {leading}, gap {gap}, hop {hop}"
+                        );
+                    } else if hop == 0 {
+                        assert!(
+                            applied && !cold_applied,
+                            "short natural pause discarded the floor: leading {leading}, gap {gap}"
+                        );
+                        assert_ne!(actual, expected);
+                        assert!(
+                            actual[..leading]
+                                .iter()
+                                .all(|x| x.is_sign_negative() && *x == 0.0)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m46y_noise_rejects_the_whole_damaged_block_before_resuming() {
+        for bad in [
+            f32::from_bits(0x7fc0_0042),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.000_1,
+            -1.000_1,
+        ] {
+            for pos in [0, 31, FRAME - 1] {
+                let mut filter = trained();
+                let mut damaged = background(341_005, 0.025);
+                damaged[pos] = bad;
+                let dry = damaged.map(f32::to_bits);
+                assert!(!filter.process(&mut damaged));
+                assert_eq!(damaged.map(f32::to_bits), dry, "bad {bad:?} at {pos}");
+
+                let mut cold = Noise::default();
+                let mut recovered = false;
+                for hop in 0..12 {
+                    let input = background(100_019 + 57 * hop, 0.025);
+                    let (mut actual, mut expected) = (input, input);
+                    let applied = filter.process(&mut actual);
+                    assert_eq!(
+                        applied,
+                        cold.process(&mut expected),
+                        "bad {bad:?} at {pos}, hop {hop}"
+                    );
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                    assert!(actual.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+                    recovered |= applied;
+                }
+                assert!(recovered);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m46y_noise_full_scale_impulse_is_dry_without_retiring_the_model() {
+        for peak in [1.0, -1.0] {
+            for pos in [0, 31, FRAME - 1] {
+                let mut filter = trained();
+                // Nonzero quiet backdrop avoids testing the dropout branch.
+                let mut impulse = [0.001; FRAME];
+                impulse[pos] = peak;
+                let dry = impulse.map(f32::to_bits);
+                assert!(!filter.process(&mut impulse));
+                assert_eq!(impulse.map(f32::to_bits), dry);
+
+                let mut resumed = background(341_005, 0.030);
+                let dry = resumed;
+                assert!(
+                    filter.process(&mut resumed),
+                    "valid peak {peak} at {pos} discarded the floor"
+                );
+                assert_ne!(resumed, dry);
+            }
+        }
+    }
+}

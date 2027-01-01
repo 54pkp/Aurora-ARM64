@@ -877,3 +877,93 @@ mod wave4_budget_tests {
         assert_eq!(rec.poll(t0), RecoveryDecision::Ready);
     }
 }
+
+#[cfg(test)]
+mod m46z_outage_tests {
+    use super::*;
+
+    #[test]
+    fn transient_disconnect_recovery_observes_real_deadlines_and_gets_a_fresh_budget_after_success() {
+        let mut recovery = DisconnectRecovery::new();
+        let first = Instant::now();
+        let first_deadline = first + RECONNECT_BACKOFF_SCHEDULE[0];
+        assert_eq!(recovery.record_failure(Failure::Interrupted, first), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+        // A suspended panel may paint no frames during the wait. Re-entry
+        // polls the original deadline; every repaint is still the same retry.
+        for t in [first, first + Duration::from_millis(200), first_deadline - Duration::from_millis(1)] {
+            assert_eq!(recovery.poll(t), RecoveryDecision::Wait {
+                remaining: first_deadline.duration_since(t),
+                attempt: 1,
+            });
+        }
+        let reentry = first_deadline + Duration::from_millis(20);
+        assert_eq!(recovery.poll(reentry), RecoveryDecision::RetryNow { attempt: 1 });
+        assert_eq!(recovery.poll(reentry), RecoveryDecision::RetryNow { attempt: 1 });
+        recovery.on_attempt_started();
+        assert_eq!(recovery.poll(reentry), RecoveryDecision::Ready);
+
+        // The retry itself drops before its worker can return a snapshot.
+        // Panel::collect maps this real outcome to Failure::Interrupted.
+        let second = reentry + Duration::from_millis(30);
+        assert_eq!(recovery.record_failure(Failure::Interrupted, second), Some(RECONNECT_BACKOFF_SCHEDULE[1]));
+        let second_deadline = second + RECONNECT_BACKOFF_SCHEDULE[1];
+        assert_eq!(recovery.poll(second_deadline - Duration::from_millis(1)), RecoveryDecision::Wait {
+            remaining: Duration::from_millis(1),
+            attempt: 2,
+        });
+        assert_eq!(recovery.poll(second_deadline), RecoveryDecision::RetryNow { attempt: 2 });
+        recovery.on_attempt_started();
+
+        // Only the worker's actual successful result starts a clean episode.
+        recovery.on_connected();
+        let fresh = second_deadline + Duration::from_secs(1);
+        assert_eq!(recovery.record_failure(Failure::Unreachable, fresh), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+        assert_eq!(recovery.poll(fresh + RECONNECT_BACKOFF_SCHEDULE[0]), RecoveryDecision::RetryNow { attempt: 1 });
+    }
+
+    #[test]
+    fn reconnect_does_not_unquarantine_a_sustained_outage_or_erase_a_siblings_budget() {
+        let mut guard = HealthGuard::new();
+        let mut recovery = DisconnectRecovery::new();
+        let t = Instant::now();
+        let affected = "Synthetic RPC plugin";
+        let sibling = "Synthetic sibling";
+        let unseen = "Synthetic untouched plugin";
+        let vote_gap = WINDOW / 10;
+        for step in 0..MIN_TIMEOUT_OBSERVATIONS {
+            let sample = t + vote_gap * step as u32;
+            let outcome = guard.record_rpc_timeout_at(affected, sample);
+            assert_eq!(outcome.quarantined, step + 1 >= MIN_TIMEOUT_OBSERVATIONS);
+            if step < MAX_CRASHES - 1 {
+                assert!(guard.record_crash_at(sibling, sample).can_load());
+            }
+        }
+        let disconnected = t + vote_gap * (MIN_TIMEOUT_OBSERVATIONS as u32 - 1);
+        assert!(!guard.can_load(affected));
+        assert!(guard.can_load(sibling));
+        assert!(guard.can_load(unseen));
+        assert_eq!(recovery.record_failure(Failure::Interrupted, disconnected), Some(RECONNECT_BACKOFF_SCHEDULE[0]));
+        let retry_at = disconnected + RECONNECT_BACKOFF_SCHEDULE[0];
+        assert_eq!(recovery.poll(retry_at), RecoveryDecision::RetryNow { attempt: 1 });
+        recovery.on_attempt_started();
+        recovery.on_connected();
+        assert_eq!(recovery.poll(retry_at), RecoveryDecision::Ready);
+
+        // Loader recovery and a reviewed plugin reload do not grant
+        // a quarantined RPC backend a fresh start without explicit retry.
+        assert!(!guard.on_plugin_reload(affected));
+        assert_eq!(guard.health_at(affected, retry_at).current_quarantine_notice(), Some(RPC_QUARANTINE_NOTICE_KEY));
+        assert!(guard.on_user_retry(affected));
+        assert!(!guard.on_user_retry(affected));
+        assert_eq!(guard.health_at(affected, retry_at).rpc_timeouts_in_window, 0);
+        assert_eq!(guard.health_at(affected, retry_at).current_quarantine_notice(), None);
+
+        // Manual retry of the owner must not erase pre-existing faults
+        // or transfer its telemetry to a sibling.
+        assert_eq!(guard.health_at(sibling, retry_at).crashes_in_window, MAX_CRASHES - 1);
+        assert_eq!(guard.health_at(sibling, retry_at).rpc_timeouts_in_window, 0);
+        assert!(guard.record_crash_at(sibling, retry_at).quarantined);
+        assert!(guard.can_load(affected));
+        assert!(guard.can_load(unseen));
+    }
+}

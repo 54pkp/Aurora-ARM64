@@ -644,6 +644,11 @@ impl<F: Fn(u32) -> Option<super::Process>> Watch<F> {
         let mut dialogs = Vec::new();
         for node in floating {
             let view = dialog(node)?;
+            // During a native menu transition, a stale focus bit on a hidden
+            // popup does not prove that the game still owns the foreground.
+            if !xwayland && node["focused"] == true && node["visible"] != true {
+                return None;
+            }
             let owned = self.still_owned(view)?;
             if view.pid != game.pid || view.id == game.id || view.id == launcher.id
                 || owned.process != w.process || locate_view(root, view).is_none()
@@ -1522,6 +1527,63 @@ mod tests {
         foreign_focus["nodes"][1]["nodes"][0]["nodes"][1]["focused"] = json!(false);
         foreign_focus["nodes"][1]["nodes"][0]["floating_nodes"][0]["focused"] = json!(false);
         assert_eq!(watch.split_pair(&foreign_focus, GAME, now), None);
+    }
+
+    #[test]
+    fn m46y_hidden_popup_focus_cannot_authorize_native_split() {
+        let now = Instant::now();
+        let mut watch = ready(now);
+        watch.event(&event("new", DIALOG, 0), now);
+        for stacked in [false, true] {
+            let mut tree = split(Some(DIALOG), vec![floating(DIALOG.id, DIALOG.pid, true)]);
+            if stacked {
+                let ws = &mut tree["nodes"][1]["nodes"][0];
+                ws["layout"] = json!("stacked");
+                ws["nodes"][0]["visible"] = json!(false);
+                for tile in ws["nodes"].as_array_mut().unwrap() {
+                    tile["rect"] = rect();
+                }
+            }
+            let visible = watch.split_pair(&tree, GAME, now).expect("visible owned dialog keeps focus");
+            assert_eq!(visible.game(), GAME);
+            let mut stale = tree.clone();
+            stale["nodes"][1]["nodes"][0]["floating_nodes"][0]["visible"] = json!(false);
+            assert!(watch.split_pair(&stale, GAME, now).is_none(),
+                "an invisible dialog with stale focus is not foreground for parking");
+            // An unfocused, hidden popup is not a permanent veto: a fresh game
+            // focus on the same scope and measured tiles can authorize the pair.
+            let ws = &mut stale["nodes"][1]["nodes"][0];
+            ws["floating_nodes"][0]["focused"] = json!(false);
+            ws["nodes"][1]["focused"] = json!(true);
+            assert_eq!(watch.split_pair(&stale, GAME, now), Some(visible));
+        }
+    }
+
+    #[test]
+    fn m46y_repeated_native_menu_visits_require_fresh_game_focus() {
+        use super::super::{MenuPhase, managed_menu_scene};
+        let full = (0, 0, 1920, 1080);
+        let before = m44r_menu_tree(full, full, true, false);
+        let covered = m44r_menu_tree(full, full, false, true);
+        let returned = m44r_menu_tree(full, full, false, false);
+        for _ in 0..3 {
+            let lease = managed_menu_scene(&before, LAUNCHER.pid, None, MenuPhase::Before, process)
+                .expect("fresh native fullscreen before switching menus");
+            let during = |tree| managed_menu_scene(tree, LAUNCHER.pid, Some(&lease), MenuPhase::Exclusive, process);
+            let back = |tree| managed_menu_scene(tree, LAUNCHER.pid, Some(&lease), MenuPhase::Returned, process);
+            assert!(during(&covered).is_some());
+            assert!(back(&covered).is_none(), "the menu still owns the keyboard");
+            let mut popup = covered.clone();
+            popup["nodes"][0]["nodes"][0]["floating_nodes"] =
+                json!([floating(DIALOG.id, DIALOG.pid, true)]);
+            assert!(during(&popup).is_none() && back(&popup).is_none());
+            let narrow = m44r_menu_tree(full, (0, 0, 960, 1080), false, false);
+            assert!(back(&narrow).is_none());
+            let mut hidden = returned.clone();
+            hidden["nodes"][0]["nodes"][0]["nodes"][0]["nodes"][0]["visible"] = json!(false);
+            assert!(back(&hidden).is_none());
+            assert!(back(&returned).is_some(), "the original full-width visible game regained focus");
+        }
     }
 
     #[test]

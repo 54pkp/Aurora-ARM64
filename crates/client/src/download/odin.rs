@@ -433,6 +433,32 @@ mod tests {
     }
 
     #[test]
+    fn ended_failed_transfer_ignores_late_pause_reconciliation() {
+        use std::sync::atomic::Ordering;
+        let p = depot::Progress::default();
+        *p.phase.lock().unwrap() = depot::Phase::Downloading;
+        p.paused.store(true, Ordering::Release);
+        p.downloaded.store(3_072, Ordering::Release);
+        p.disk_done.store(4_096, Ordering::Release);
+        let before = || (
+            *p.phase.lock().unwrap(),
+            p.paused.load(Ordering::Acquire),
+            p.downloaded.load(Ordering::Acquire),
+            p.disk_done.load(Ordering::Acquire),
+        );
+        let expected = before();
+        assert!(with_pause_window(&p, || true));
+        // The worker ends on error without entering the publication phase.
+        // A delayed pause/reconnect tick must not reconcile its stale state.
+        p.ended.store(true, Ordering::Release);
+        assert!(!with_pause_window(&p, || {
+            p.paused.store(false, Ordering::Release);
+            true
+        }));
+        assert_eq!(before(), expected);
+    }
+
+    #[test]
     fn directory_lock_survives_the_async_owner_and_does_not_create_files() {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -667,6 +693,21 @@ mod tests {
         assert_eq!(additional(8192, Some((8192, 4096)), 4096), 4096);
         assert_eq!(additional(8192, Some((4096, 4096)), 4096), 8192);
         assert_eq!(additional(8192, None, 4096), 8192);
+    }
+
+    #[test]
+    fn retry_capacity_keeps_the_manifest_reserve_on_the_selected_volume() {
+        let staged = [additional(8_192, Some((8_192, 4_096)), 4_096)];
+        let selected = Space { available: 8_192, allocation_unit: 4_096 };
+        assert_eq!(selected.require_staging(staged, selected.allocation_unit), Ok(8_192));
+
+        // A fresh capacity measurement on the retry leaves only the
+        // remaining file block, not the separate manifest allocation.
+        let retry = Space { available: 4_096, ..selected };
+        assert_eq!(
+            retry.require_staging(staged, retry.allocation_unit),
+            Err(StorageError::Insufficient { required: 8_192, available: 4_096 })
+        );
     }
 
     #[test]

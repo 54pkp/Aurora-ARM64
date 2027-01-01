@@ -523,11 +523,19 @@ pub fn validate_compat_tool_launch(
 ) -> Result<ToolPreflightReport, ToolPreflightError> {
     let parsed_options = parse_launch_options(&input.launch_options)?;
 
-    if !input.tool_dir.is_dir() {
-        return Err(ToolPreflightError::MissingToolDir {
-            tool_name: input.tool_name.clone(),
-            tool_dir: input.tool_dir.clone(),
-        });
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match input.tool_dir.metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        // An unreadable directory is not proof that the selected tool is gone.
+        Err(error) if !matches!(error.kind(), NotFound | NotADirectory) => {
+            return Err(ToolPreflightError::EntryAccess);
+        }
+        _ => {
+            return Err(ToolPreflightError::MissingToolDir {
+                tool_name: input.tool_name.clone(),
+                tool_dir: input.tool_dir.clone(),
+            });
+        }
     }
 
     let entry_binary = resolve_entry_binary(input)?;
@@ -1181,6 +1189,18 @@ fn tokenize_launch_options(raw: &str) -> Result<Vec<ParsedToken>, ToolPreflightE
     }
 
     Ok(tokens)
+}
+
+#[cfg(test)]
+#[test]
+fn m46z_tool_root_metadata_error_does_not_offer_missing_tool_reset() {
+    let path = std::env::temp_dir().join("unreadable\0tool");
+    let error = fs::metadata(&path).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    let input = ToolPreflightInput::new("Compatibility tool", path);
+    let denied = validate_compat_tool_launch(&input).unwrap_err();
+    assert_eq!(denied, ToolPreflightError::EntryAccess);
+    assert!(missing_compat_tool_name(&denied.ui_message()).is_none());
 }
 
 #[cfg(test)]

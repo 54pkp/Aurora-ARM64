@@ -524,6 +524,17 @@ fn receive_path_changed(
 }
 
 
+// The worker discards every Audio in a step that reports recovery, even if
+// the RTC delivered it after Back. Keep sequence admission and lifetime loss,
+// but do not publish that mixed batch as a fresh post-recovery observation.
+fn finish_receive_step(events: &[LinkEvent], windows: &mut HashMap<u32, ReceiveWindow>) {
+    if events.iter().any(|event| matches!(event, LinkEvent::Back)) {
+        for window in windows.values_mut() {
+            window.recent = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod receive_quality_tests {
     use super::*;
@@ -538,6 +549,39 @@ mod receive_quality_tests {
         ssrc: u32, seq: u64, at: PcmTime,
     ) -> bool {
         receive_audio_event_at(90, &[7, 11], windows, total, ssrc, seq, &[1], at).is_some()
+    }
+
+    #[test]
+    fn m46y_recovery_batch_retires_quality_not_sequence_admission() {
+        let start = PcmTime::now();
+        let mut windows = HashMap::new();
+        let mut total = LossStats::default();
+        let mut phase = LinkPhase::Online;
+        assert!(observe(&mut windows, &mut total, 7, 10, start));
+        assert!(observe(&mut windows, &mut total, 11, 50, start));
+        let mut events = vec![receive_path_changed(&mut phase, &mut windows, false).unwrap()];
+        events.push(receive_path_changed(&mut phase, &mut windows, true).unwrap());
+        for (ssrc, seq) in [(7, 12), (11, 52)] {
+            events.push(receive_audio_event_at(
+                90, &[7, 11], &mut windows, &mut total, ssrc, seq, &[1], start,
+            ).unwrap());
+        }
+        finish_receive_step(&events, &mut windows);
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+        assert_eq!(total, LossStats { received: 4, missing: 2 });
+        assert!(!observe(&mut windows, &mut total, 7, 12, start));
+        assert!(observe(&mut windows, &mut total, 7, 11, start));
+        assert_eq!(receive_quality_snapshot(phase, &windows, start), None);
+
+        // The caller can retain the old Back in its vector. Only results from
+        // the current step are relevant to independently received forward audio.
+        let begin = events.len();
+        events.push(receive_audio_event_at(
+            90, &[7, 11], &mut windows, &mut total, 11, 55, &[1], start,
+        ).unwrap());
+        finish_receive_step(&events[begin..], &mut windows);
+        assert_eq!(receive_quality_snapshot(phase, &windows, start),
+            Some(LossStats { received: 1, missing: 0 }));
     }
 
     #[test]
@@ -911,6 +955,7 @@ impl Link {
         let start = events.len();
         let result = self.step_on(&socket, local, max_wait, events);
         if result.is_ok() {
+            finish_receive_step(&events[start..], &mut self.receive_window);
             self.socket = Some((socket, local));
         } else {
             // A failed step cannot publish readiness or media from a retired
