@@ -524,6 +524,89 @@ mod tests {
     }
 
     #[test]
+    fn w53_m44d_same_text_attempts_and_explicit_retry_keep_their_own_receipts() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let owner = 5;
+        let target = Target::Group { group: 7, room: 8 };
+        let body = "same explicit text";
+        let attempt = || {
+            let command = Command::SendGroupMessage {
+                group_id: 7, chat_id: 8, text: body.into(),
+            };
+            Attempt::new(owner, Target::for_text(&command), || {})
+        };
+        let ack = |ordinal| Event::GroupMessage(model::GroupMessage {
+            group_id: 7, chat_id: 8, from: owner, text: body.into(), time: 100, ordinal,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: Vec::new(), mentioned_me: false, media: Vec::new(),
+        });
+        let expect_ack = |ordinal| match rx.try_recv() {
+            Ok(Event::GroupMessage(message)) => {
+                assert_eq!((message.time, message.ordinal), (100, ordinal));
+                assert_eq!(message.text, body);
+            }
+            _ => panic!("expected exactly this RPC's visible acceptance"),
+        };
+
+        let original = Window::new();
+        let (first, first_receipt) = attempt();
+        let (second, second_receipt) = attempt();
+        let first = original.sink(Some(first), owner, true, &output).unwrap();
+        let second = original.sink(Some(second), owner, true, &output).unwrap();
+        assert!(first_receipt.matches(owner, target));
+        assert!(second_receipt.matches(owner, target));
+        assert!(first_receipt.attempt_id() < second_receipt.attempt_id());
+        second(ack(2));
+        expect_ack(2);
+        assert_eq!(first_receipt.status(), Status::Pending);
+        assert_eq!(second_receipt.status(), Status::Accepted);
+        first(ack(1));
+        expect_ack(1);
+        assert_eq!(first_receipt.status(), Status::Accepted);
+        first(ack(1));
+        second(ack(2));
+        assert!(rx.try_recv().is_err());
+
+        let (refused, refused_receipt) = attempt();
+        let refused = original.sink(Some(refused), owner, true, &output).unwrap();
+        refused(Event::ChatTextUnconfirmed);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        refused(ack(3));
+        assert_eq!(refused_receipt.status(), Status::Unconfirmed);
+        assert!(rx.try_recv().is_err());
+
+        let (interrupted, interrupted_receipt) = attempt();
+        let interrupted = original.sink(Some(interrupted), owner, true, &output).unwrap();
+        let (stale_queue, stale_receipt) = attempt();
+        original.disconnect(&output);
+        assert!(matches!(rx.try_recv(), Ok(Event::ChatTextUnconfirmed)));
+        assert_eq!(interrupted_receipt.status(), Status::Unconfirmed);
+        let reconnected = Window::new();
+        assert!(reconnected.sink(Some(stale_queue), owner, true, &output).is_none());
+        assert_eq!(stale_receipt.status(), Status::Unconfirmed);
+        assert!(rx.try_recv().is_err(), "reconnect must not send or retry");
+
+        // A new user action issues a new receipt even for the very same text.
+        let (retry, retry_receipt) = attempt();
+        assert!(stale_receipt.attempt_id() < retry_receipt.attempt_id());
+        let retry = reconnected.sink(Some(retry), owner, true, &output).unwrap();
+        refused(ack(3));
+        interrupted(ack(4));
+        assert_eq!(refused_receipt.status(), Status::Unconfirmed);
+        assert_eq!(interrupted_receipt.status(), Status::Unconfirmed);
+        assert_eq!(retry_receipt.status(), Status::Pending);
+        assert!(rx.try_recv().is_err());
+        retry(ack(5));
+        expect_ack(5);
+        reconnected.disconnect(&output);
+        assert_eq!(retry_receipt.status(), Status::Accepted);
+        assert_eq!(first_receipt.status(), Status::Accepted);
+        assert_eq!(second_receipt.status(), Status::Accepted);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn retired_connection_cannot_publish_an_old_error() {
         let output: Sink = Arc::new(|_| panic!("old callback escaped"));
         let window = Window::new();
