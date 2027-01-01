@@ -3909,7 +3909,11 @@ fn direct_history_rows(owner:u64, friend:u64, before:Option<(u32,u32)>,
     let mut rows = std::collections::BTreeMap::new();
     for m in reply.messages {
         let from = base | u64::from(m.accountid?);
-        let key = (m.timestamp?, m.ordinal()); // protobuf default zero is a valid first ordinal
+        // A *present* zero is a valid first ordinal. Missing proto2 ordinal
+        // has no authoritative identity; do not substitute the accessor's
+        // default, even for a row that would look like the inclusive boundary.
+        // Fail the entire page so the existing reader keeps its proven cursor.
+        let key = (m.timestamp?, m.ordinal?);
         if key.0 == 0 || (from != owner && from != friend) || before.is_some_and(|b| key>b) {return None}
         if before == Some(key) {continue} // inclusive servers repeat the boundary
         let parsed = model::chat::parse_message(m.message());
@@ -23676,6 +23680,26 @@ mod m27d_cloud_continue_build_tests {
 #[cfg(test)]
 mod m27b_direct_wire_tests {
     use super::*;
+
+    // Round-trip the actual generated proto2 messages so None cannot be
+    // silently replaced by Some(0) in the synthetic wire fixture itself.
+    fn optional_ordinal_response(items: &[(u32, Option<u32>, u32, &str)]) -> CFriendMessagesGetRecentMessagesResponse {
+        use proto::Message;
+        let mut r = CFriendMessagesGetRecentMessagesResponse::default();
+        for &(t, o, who, text) in items {
+            r.messages.push(Default::default());
+            let m = r.messages.last_mut().unwrap();
+            m.timestamp = Some(t);
+            m.ordinal = o;
+            m.accountid = Some(who);
+            m.message = Some(text.into());
+        }
+        let decoded = CFriendMessagesGetRecentMessagesResponse::decode(r.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.messages.iter().map(|m| m.ordinal).collect::<Vec<_>>(),
+            items.iter().map(|(_, o, _, _)| *o).collect::<Vec<_>>());
+        decoded
+    }
+
     #[test]
     fn actual_wire_keeps_zero_ordinal_and_rejects_foreign_or_forward_rows() {
         let me=0x0110_0001_0000_000bu64; let peer=me+1;
@@ -23685,17 +23709,134 @@ mod m27b_direct_wire_tests {
         let recent=direct_history_request(me,peer,None);
         assert_eq!((recent.time_last,recent.ordinal_last,recent.count),(None,None,Some(50)));
         let response=|items:&[(u32,u32,u32,&str)]| {
-            let mut r=CFriendMessagesGetRecentMessagesResponse::default();
-            for &(t,o,who,text) in items {
-                r.messages.push(Default::default());
-                let m=r.messages.last_mut().unwrap();m.timestamp=Some(t);m.ordinal=Some(o);m.accountid=Some(who);m.message=Some(text.into());
-            }r
+            let explicit: Vec<_> = items.iter().map(|&(t,o,who,text)| (t,Some(o),who,text)).collect();
+            optional_ordinal_response(&explicit)
         };
         let page=direct_history_rows(me,peer,Some((30,2)),response(&[(30,2,12,"overlap"),(30,1,12,"same"),(30,0,12,"same"),(30,0,12,"same")])).unwrap();
         assert_eq!(page.iter().map(|(k,_)|*k).collect::<Vec<_>>(),[(30,0),(30,1)]);
         assert!(direct_history_rows(me,peer,Some((30,2)),response(&[(30,3,12,"forward")])).is_none());
         assert!(direct_history_rows(me,peer,None,response(&[(12,0,13,"foreign")])).is_none());
         assert!(direct_history_rows(me,peer,None,response(&[(12,0,12,"other"),(12,0,12,"conflict")])).is_none());
+
+        let recent = direct_history_rows(me,peer,None,response(&[(30,1,12,"same"),(30,0,12,"same"),(30,0,12,"same")])).unwrap();
+        assert_eq!(recent.iter().map(|(k,_)|*k).collect::<Vec<_>>(),[(30,0),(30,1)]);
+        assert_eq!(recent.len(),2);
+        // Some(0) remains legal both as a row and as an inclusive boundary.
+        let overlap=direct_history_rows(me,peer,Some((30,0)),response(&[(30,0,12,"overlap"),(29,0,12,"older")])).unwrap();
+        assert_eq!(overlap.iter().map(|(k,_)|*k).collect::<Vec<_>>(),[(29,0)]);
+        assert!(direct_history_rows(me,peer,None,response(&[(0,0,12,"invalid timestamp")])).is_none());
+        // An absent ordinal must not impersonate explicit zero, be deduped
+        // against it, or be treated as an overlap at the current cut.
+        for mut items in [
+            vec![(30,None,12,"same"),(30,Some(0),12,"same"),(29,Some(1),12,"older")],
+            vec![(30,None,12,"different"),(30,Some(0),12,"same"),(29,Some(1),12,"older")],
+            vec![(30,None,12,"same"),(29,Some(0),12,"older")],
+        ] {
+            for before in [None,Some((30,0)),Some((30,2))] {
+                assert!(direct_history_rows(me,peer,before,optional_ordinal_response(&items)).is_none());
+            }
+            items.reverse();
+            for before in [None,Some((30,0)),Some((30,2))] {
+                assert!(direct_history_rows(me,peer,before,optional_ordinal_response(&items)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m40p_missing_ordinal_page_keeps_messages_and_retry_frontier() {
+        use crate::{friend_history_cursor::{Read, Window}, Command, Event, Link, State};
+        use crate::state::Phase;
+        use model::Relationship;
+
+        // Mirror the actual actor page reply path through the production
+        // decoder, Window and State reducer. All identities/text are synthetic.
+        fn publish(actor: &mut Window, ui: &mut State, read: Read,
+            response: CFriendMessagesGetRecentMessagesResponse, more: bool) -> Option<bool> {
+            let rows = direct_history_rows(read.owner,read.friend,read.before,response);
+            let oldest = rows.as_ref().and_then(|page| page.first().map(|(key,_)| *key));
+            let ok = actor.finish(read,oldest,more,rows.is_some())?;
+            ui.apply(&Event::DirectHistoryPage {read,rows:if ok {rows} else {None},more});
+            Some(ok)
+        }
+        let me=0x0110_0001_0000_000bu64; let peer=me+1;
+        let mut ui=State::default();
+        ui.phase=Phase::LoggedIn; ui.account="fixture".into(); ui.steam_id=me;
+        ui.launch_epoch=4; ui.link=Link::Online; ui.friends.insert(peer,Relationship::Friend);
+        ui.apply(&Event::Message(model::ChatMessage {
+            friend:peer,from:me,time:32,text:"prior local row".into(),invite:None,group_invite:None,media:vec![],
+        }));
+        let mut actor=Window::default();
+        let first=actor.recent(me,4,peer,1).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(first));
+        assert_eq!(publish(&mut actor,&mut ui,first,
+            optional_ordinal_response(&[(30,None,12,"same"),(30,Some(0),12,"same")]),true),Some(false));
+        assert_eq!(actor.view(),(None,false,Some(1)));
+        assert_eq!(ui.friend_history_page(peer),(None,false,Some(1)));
+        assert_eq!(ui.chats.get(&peer).unwrap().iter().map(|m|m.text.as_str()).collect::<Vec<_>>(),["prior local row"]);
+
+        // First retry admits real Some(0)/Some(1) same-second twins, with
+        // one repeat deduped. The preexisting local row remains untouched.
+        let good=actor.recent(me,4,peer,2).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(good));
+        assert_eq!(publish(&mut actor,&mut ui,good,
+            optional_ordinal_response(&[(30,Some(1),12,"same"),(30,Some(0),12,"same"),(30,Some(0),12,"same")]),true),Some(true));
+        let snapshot = |ui:&State| ui.chats.get(&peer).unwrap().iter()
+            .map(|m| (m.time,m.from,m.text.clone())).collect::<Vec<_>>();
+        let saved=snapshot(&ui);
+        assert_eq!(saved.iter().map(|r|r.2.as_str()).collect::<Vec<_>>(),["same","same","prior local row"]);
+        assert_eq!(ui.friend_history_anchor_ordinals(peer),Some(vec![Some(0),Some(1),None]));
+        let frontier=actor.at((30,0)).unwrap();
+        assert_eq!(ui.friend_history_page(peer),(Some((30,0)),true,None));
+
+        // Both arrival orderings and both more flags fail atomically. The
+        // missing row at time=30 must not be skipped as the explicit-0 cut.
+        let mut serial=3;
+        for mut items in [
+            vec![(30,None,12,"same"),(30,Some(0),12,"same"),(28,Some(0),12,"older")],
+            vec![(30,None,12,"different"),(28,Some(0),12,"older")],
+        ] {
+            for more in [false,true] {
+                for reverse in [false,true] {
+                    if reverse { items.reverse(); }
+                    let Some(Command::ReadOlderDirectHistory(ui_frontier))=ui.older_friend_history(peer,(30,0)) else {panic!("no retry frontier")};
+                    assert_eq!(ui_frontier,frontier);
+                    let read=actor.older(ui_frontier,serial).unwrap();
+                    ui.apply(&Event::DirectHistoryStarted(read));
+                    assert_eq!(publish(&mut actor,&mut ui,read,optional_ordinal_response(&items),more),Some(false));
+                    assert_eq!(actor.at((30,0)),Some(frontier));
+                    assert_eq!(actor.view(),(Some((30,0)),true,Some(serial)));
+                    assert_eq!(ui.friend_history_page(peer),(Some((30,0)),true,Some(serial)));
+                    assert_eq!(snapshot(&ui),saved);
+                    assert_eq!(ui.friend_history_anchor_ordinals(peer),Some(vec![Some(0),Some(1),None]));
+                    serial+=1;
+                }
+            }
+        }
+        let Some(Command::ReadOlderDirectHistory(ui_frontier))=ui.older_friend_history(peer,(30,0)) else {panic!("no final retry")};
+        let read=actor.older(ui_frontier,serial).unwrap();
+        ui.apply(&Event::DirectHistoryStarted(read));
+        // A stale earlier page or a foreign owner/epoch/peer cannot replace
+        // the pending retry or its existing contents.
+        assert_eq!(publish(&mut actor,&mut ui,good,optional_ordinal_response(&[(1,Some(0),12,"stale")]),false),None);
+        for stale in [
+            Read{owner:me+5,..read},Read{epoch:5,..read},Read{friend:peer+1,..read},
+            Read{serial:serial-1,..read},
+        ] {
+            assert_eq!(actor.finish(stale,Some((1,0)),false,true),None);
+            ui.apply(&Event::DirectHistoryPage{read:stale,rows:None,more:false});
+            let stale_rows=direct_history_rows(stale.owner,stale.friend,stale.before,
+                optional_ordinal_response(&[(1,Some(0),12,"obsolete")]));
+            ui.apply(&Event::DirectHistoryPage{read:stale,rows:stale_rows,more:false});
+            assert_eq!(snapshot(&ui),saved);
+            assert_eq!(ui.friend_history_page(peer),(Some((30,0)),true,None));
+            assert!(actor.pending(read));
+        }
+        assert_eq!(publish(&mut actor,&mut ui,read,
+            optional_ordinal_response(&[(30,Some(0),12,"overlap"),(28,Some(0),12,"older"),(28,Some(0),12,"older")]),false),Some(true));
+        assert_eq!(ui.friend_history_page(peer),(Some((28,0)),false,None));
+        assert_eq!(ui.chats.get(&peer).unwrap().iter().map(|m|m.text.as_str()).collect::<Vec<_>>(),
+            ["older","same","same","prior local row"]);
+        assert_eq!(ui.friend_history_anchor_ordinals(peer),Some(vec![Some(0),Some(0),Some(1),None]));
     }
 }
 
