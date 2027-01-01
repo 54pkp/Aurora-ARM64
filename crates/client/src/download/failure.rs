@@ -127,10 +127,17 @@ impl From<StorageError> for Failure {
     }
 }
 
+fn is_capacity_io_error(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn storage_reason(error: &io::Error) -> Option<StorageError> {
     if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<StorageError>()) {
         return Some(*reason);
+    }
+    if is_capacity_io_error(error) {
+        return Some(StorageError::Full);
     }
     if error.kind() == io::ErrorKind::PermissionDenied {
         return Some(StorageError::PermissionDenied);
@@ -147,6 +154,9 @@ fn storage_reason(error: &io::Error) -> Option<StorageError> {
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn is_storage_io_error(error: &io::Error) -> bool {
+    if is_capacity_io_error(error) {
+        return true;
+    }
     #[cfg(unix)]
     {
         matches!(
@@ -186,6 +196,7 @@ fn io_failure_kind(storage: bool, kind: io::ErrorKind) -> FailureKind {
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotConnected
+            | io::ErrorKind::NetworkDown
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
     ) {
@@ -463,6 +474,52 @@ mod tests {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
+
+    #[test]
+    fn m43j_typed_link_down_and_capacity_are_not_generic_hard_failures() {
+        use io::ErrorKind::{NetworkDown, QuotaExceeded, StorageFull};
+
+        let f = Failure::from(io::Error::new(NetworkDown, "private-test-hop"));
+        assert_eq!(f.kind, FailureKind::Network);
+        assert!(f.is_transient_network());
+        assert!(f.is_resumable_hold());
+        assert!(f.preserves_verified_files());
+        assert!(!f.message.contains("private-test-hop"));
+
+        for kind in [StorageFull, QuotaExceeded] {
+            let f = Failure::from(io::Error::new(kind, "synthetic capacity error"));
+            assert_eq!(f.kind, FailureKind::Storage, "{kind:?}");
+            assert!(f.is_storage() && f.preserves_verified_files());
+            assert!(!f.is_transient_network() && !f.is_resumable_hold());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert_eq!(f.storage, Some(StorageError::Full));
+        }
+    }
+
+    #[test]
+    fn m43j_dual_cause_terminal_keeps_explicit_worker_cancel_and_storage_precedence() {
+        use crate::DownloadFinishError::{Cancelled, Failed};
+        use io::ErrorKind::{InvalidData, NetworkDown, StorageFull, TimedOut, UnexpectedEof};
+
+        // An independently known storage cause must never mint a reconnect
+        // ticket even when an intermediate layer reports a transport symptom.
+        assert_eq!(io_failure_kind(true, NetworkDown), FailureKind::Storage);
+        assert_eq!(io_failure_kind(true, TimedOut), FailureKind::Storage);
+        for (kind, expected) in [
+            (NetworkDown, FailureKind::Network),
+            (StorageFull, FailureKind::Storage),
+            (InvalidData, FailureKind::Other),
+            (UnexpectedEof, FailureKind::Other),
+        ] {
+            let make = || Failure::from(depot::Error::Io(io::Error::new(kind, "cancelled; connection reset; disk full")));
+            let f = make();
+            assert_eq!(f.kind, expected, "{kind:?}");
+            let without_receipt = Failed(f.message.clone());
+            assert_eq!(Failure::finish_worker::<()>(Err(f), false), Err(without_receipt));
+            assert_eq!(Failure::finish_worker::<()>(Err(make()), true), Err(Cancelled));
+        }
+        assert_eq!(Failure::finish_worker(Ok(42), true), Ok(42));
+    }
 
     #[test]
     fn w3_network_io_is_resumable_but_file_eof_is_not_and_holds_drop_endpoints() {
