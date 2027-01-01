@@ -842,6 +842,13 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
         if allowed {if let Some(edge)=cover {presses.push(edge);}}
         return;
     }
+    if let Some(from_keys) = editor_back_source(ctx, presses) {
+        // Painting may pop this editor later in the same frame. Do not let a
+        // redispatch of its Back then pop the underlying reader as well.
+        let fence = BackFence { nav: reader.origin.nav, frame: ctx.cumulative_frame_nr(), keyboard: from_keys };
+        let slot = back_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(slot, fence));
+    }
     reader.actions.route_editor(ctx,presses);
     bp.focus.take_press();
 }
@@ -942,13 +949,27 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
 #[derive(Clone, Copy)]
 struct BackFence { nav: DetailNavScope, frame: u64, keyboard: bool }
 
+fn fresh_back_key(ctx: &Context, accepts: impl Fn(egui::Modifiers) -> bool) -> bool {
+    ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. }
+            if accepts(*modifiers))))
+}
+
+// Keep pad edges independent of keyboard repeats. A rejected keyboard Back
+// cannot turn a competing A/RT in the same batch into a standalone edit.
+fn editor_back_source(ctx: &Context, presses: &mut Vec<(Press, bool)>) -> Option<bool> {
+    if presses.contains(&(Press::B, false)) { return Some(false); }
+    if !presses.contains(&(Press::B, true)) { return None; }
+    if fresh_back_key(ctx, |m| m.is_none()) { return Some(true); }
+    presses.clear();
+    None
+}
+
 pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, from_keys: bool, scale: f32)
     -> Option<FriendOverflowBack>
 {
     let frame = ctx.cumulative_frame_nr();
-    let fresh_key = !from_keys || ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
-        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. }
-            if modifiers.matches_logically(egui::Modifiers::NONE))));
+    let fresh_key = !from_keys || fresh_back_key(ctx, |m| m.matches_logically(egui::Modifiers::NONE));
     let back_key = back_key(ctx);
     let fence = ctx.data(|d| d.get_temp::<BackFence>(back_key));
     if fence.is_some_and(|f| bp.page() == Page::Game(f.nav.app) && bp.page_focus_epoch == f.nav.visit
@@ -2546,6 +2567,33 @@ mod tests {
 
 
     #[test]
+    fn m43k_detail_editor_back_requires_current_escape_or_pad_edge() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for (key, pad, expected) in [
+            (None, false, None),
+            (Some((true, false, egui::Modifiers::NONE)), false, Some(true)),
+            (Some((true, true, egui::Modifiers::NONE)), false, None),
+            (Some((false, false, egui::Modifiers::NONE)), false, None),
+            (Some((true, false, egui::Modifiers::SHIFT)), false, None),
+            (Some((true, true, egui::Modifiers::NONE)), true, Some(false)),
+        ] {
+            let events = key.into_iter().map(|(pressed,repeat,modifiers)| egui::Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed, repeat, modifiers,
+            }).collect();
+            let mut presses = vec![(Press::Rt, false), (Press::B, true)];
+            if pad { presses.push((Press::B, false)); }
+            let mut seen = None;
+            let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |_| {
+                seen = editor_back_source(&ctx, &mut presses);
+            });
+            textures.finish(&mut out);
+            assert_eq!(seen, expected, "key={key:?} pad={pad}");
+            assert_eq!(presses.is_empty(), expected.is_none(), "a held B cannot expose the competing RT");
+        }
+    }
+
+    #[test]
     fn w53_m42h_detail_reader_keeps_live_comment_on_reflow_and_editor_back() {
         let ctx = Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
@@ -2579,12 +2627,13 @@ mod tests {
                 let mut commands = Vec::new();
                 let mut rect = None;
                 let mut ran = false;
+                let mut duplicate_back = None;
                 let mut out = ctx.run_ui(event, |ui| {
                     ui.set_clip_rect(view);
                     if probe { bp.focus.current = Some(target); }
                     bp.recording_fresh_a = false;
                     bp.focus.begin(ui, None, false);
-                    if let Some(press) = press {
+                    if !open && let Some(press) = press {
                         capture_editor(bp, &ctx, app, &mut vec![(press,false)], true);
                     }
                     let f = Frame {app, actions: &mut commands, t: ui::Theme::default(), s, view,
@@ -2592,14 +2641,24 @@ mod tests {
                         start:false, stick_scroll:0.0};
                     let top = view.top() - bp.scroller("page").pos;
                     ran = page(bp,ui,&f,top,&model).is_some();
+                    if !open && matches!(press, Some(Press::B)) {
+                        duplicate_back = Some(matches!(consume_back(bp, &ctx, f.app, false, s),
+                            Some(FriendOverflowBack::Duplicate)));
+                    }
                     if probe { rect = bp.focus.focused().map(|(r,_)| r); }
                     if open {
                         let mut reader = stored.lock().unwrap();
                         reader.action_choice(Choice::Edit,bp,&f,&ctx);
+                        drop(reader);
+                        if let Some(press) = press {
+                            // Delayed delivery of the opening batch is not a new editor edge.
+                            capture_editor(bp, &ctx, f.app, &mut vec![(press,false)], true);
+                        }
                     }
                 });
                 textures.finish(&mut out);
                 assert!(ran, "retained real reader must own the detail view");
+                assert_ne!(duplicate_back, Some(false), "a redispatched editor B must not pop the reader");
                 assert!(commands.is_empty(), "paint and local editor must not emit commands");
                 rect.map(|r|r.top()-view.top())
             };
@@ -2626,6 +2685,9 @@ mod tests {
             assert!(editor_open(&ctx));
             frame(app,bp,435.0,1.42,Some(Press::B),false,false);
             assert!(!editor_open(&ctx));
+            assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+            assert_eq!(stored.lock().unwrap().actions.draft, "synthetic local reply");
+            assert!(owns_page(bp,&ctx), "one fresh B closes only the editor");
             {
                 let mut reader=stored.lock().unwrap();
                 reader.rows.insert(0,comment(81,"new comment arrives above the source".into()));
@@ -2636,6 +2698,19 @@ mod tests {
             assert!((restored-gap*1.42).abs()<0.1, "first resumed paint: {restored}");
             assert!((repeated-restored).abs()<0.1, "no second correction");
             assert_eq!(stored.lock().unwrap().reading_anchor.unwrap().comment,42);
+
+            // New visit to the editor, not a settling frame for the original B above.
+            frame(app,bp,435.0,1.42,Some(Press::B),true,false);
+            frame(app,bp,435.0,1.42,None,false,false);
+            assert!(editor_open(&ctx), "the previous opening-frame B is never replayed");
+            frame(app,bp,435.0,1.42,Some(Press::B),false,false);
+            assert!(!editor_open(&ctx));
+            assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+            {
+                let reader = stored.lock().unwrap();
+                assert_eq!(reader.actions.draft, "synthetic local reply");
+                assert!(!reader.actions.sending && !reader.has_offer() && !reader.has_pending());
+            }
             let back=consume_back(bp,&ctx,app,false,1.42);
             assert!(matches!(back,Some(FriendOverflowBack::Collapsed(id)) if id==origin.focus()));
             assert!(rx.try_recv().is_err(), "no comment was posted or read from a real service");

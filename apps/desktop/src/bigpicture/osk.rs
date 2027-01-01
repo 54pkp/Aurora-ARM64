@@ -1319,6 +1319,9 @@ impl CandidateUndo {
 // Per-paint metadata for fields that require whole-word admission. The
 // renderer still emits the ordinary OverlayAction protocol for other owners.
 struct AliasOverlayEdit {
+    // A detail reply may pass its own validated Back through its entry animation.
+    // This witness lives for this bounded draw only, never across owners or frames.
+    fresh_detail_back: bool,
     room: usize,
     chunks: Vec<BoundedOverlayChunk>,
     rejected_word: bool,
@@ -1326,7 +1329,7 @@ struct AliasOverlayEdit {
 
 impl AliasOverlayEdit {
     fn new(room: usize) -> Self {
-        Self { room, chunks: Vec::new(), rejected_word: false }
+        Self { room, chunks: Vec::new(), rejected_word: false, fresh_detail_back: false }
     }
 }
 
@@ -5990,7 +5993,18 @@ pub(super) fn draw_bounded_overlay(
     state: &mut OskState, text: &str, max: usize,
     ui: &Ui, t: &Theme, s: f32, screen: Rect, now: f64, go_label: &str, input: OskInput,
 ) -> BoundedOverlayActions {
-    state.alias_overlay_edit = Some(AliasOverlayEdit::new(alias_room_for_insert(state, text, max)));
+    draw_bounded_overlay_with_reply_back(state, text, max, ui, t, s, screen, now, go_label, input, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_bounded_overlay_with_reply_back(
+    state: &mut OskState, text: &str, max: usize,
+    ui: &Ui, t: &Theme, s: f32, screen: Rect, now: f64, go_label: &str, input: OskInput,
+    fresh_detail_back: bool,
+) -> BoundedOverlayActions {
+    let mut edit = AliasOverlayEdit::new(alias_room_for_insert(state, text, max));
+    edit.fresh_detail_back = fresh_detail_back && input.back;
+    state.alias_overlay_edit = Some(edit);
     let actions = draw_overlay(state, ui, t, s, screen, now, go_label, input);
     let edit = state.alias_overlay_edit.take().unwrap_or_else(|| AliasOverlayEdit::new(0));
     BoundedOverlayActions { actions, edit, max }
@@ -6248,10 +6262,15 @@ fn draw_overlay_pass(
         // An active game-layer overlay must still honor immediate B/ToggleOsk
         // dismissal during its 160ms slide-in animation so focus returns cleanly
         // to the game without stalling, while blocking all edits/submits.
-        let dismiss_back = !replayed_back && state.game_layer_back_cancels() && input.back;
+        // The detail editor already checked current viewport, frame, focus and owner.
+        // B needs no actionable keycap; never bypass a retired layer or duplicate pass.
+        let reply_back = owner_visible && !draining_layer && input.back
+            && state.alias_overlay_edit.as_ref().is_some_and(|edit| edit.fresh_detail_back);
+        let dismiss_back = reply_back || (!replayed_back && state.game_layer_back_cancels() && input.back);
         let dismiss_toggle = !replayed_back && state.game_layer_back_cancels() && input.toggle;
         input = OskInput { back: dismiss_back, toggle: dismiss_toggle, ..Default::default() };
-        state.discard_presses();
+        // Discarding first erases the popup: one B would then close two levels.
+        if !reply_back { state.discard_presses(); }
         state.cancel_confirm();
     }
     if input.toggle && (!input.back || state.cancel_owner || state.game_layer_back_cancels()) {
