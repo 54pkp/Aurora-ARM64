@@ -1430,6 +1430,92 @@ mod tests {
     }
 
     #[test]
+    fn long_suspend_rejects_stale_success_then_accepts_fresh_same_wake_retry() {
+        use ClockSyncFailure as Failure;
+        use ClockSyncSuccess as Success;
+
+        let anchor = BUILD_FLOOR_UTC_SECS + 100_000;
+        let before_suspend = anchor + 120;
+        let suspended_utc = before_suspend + 12 * 60 * 60;
+        let mut detector = ClockJumpDetector::default();
+        assert_eq!(detector.observe_in_wake_epoch(before_suspend, 10_000, 8), None);
+        assert_eq!(detector.observe_in_wake_epoch(suspended_utc, 11_000, 9), None);
+
+        let aligned = ClockSyncEvidence {
+            end_wake_epoch: 8,
+            before_utc: suspended_utc - 1,
+            after_utc: suspended_utc,
+            elapsed_secs: 1,
+            http_utc: Some(suspended_utc),
+            ntp_command_ok: true,
+        };
+        assert_eq!(
+            classify_clock_sync(8, 9, anchor, Ok(aligned)),
+            Err(Failure::WakeChanged)
+        );
+        assert_eq!(
+            classify_clock_sync(9, 9, anchor, Ok(aligned)),
+            Err(Failure::WakeChanged)
+        );
+
+        // A real jump back below the anchor after resume is not success.
+        let rolled_back = anchor - 121;
+        assert_eq!(detector.observe_in_wake_epoch(rolled_back, 12_000, 9), None);
+        assert!(
+            detect_cold_boot_epoch(rolled_back, anchor, DEFAULT_CLOCK_SKEW_THRESHOLD_SECS)
+                .needs_recovery()
+        );
+        let failed = ClockSyncEvidence {
+            end_wake_epoch: 9,
+            before_utc: suspended_utc,
+            after_utc: rolled_back,
+            http_utc: None,
+            ..aligned
+        };
+        assert_eq!(
+            classify_clock_sync(9, 9, anchor, Ok(failed)),
+            Err(Failure::BelowAnchor)
+        );
+        let recovered = ClockSyncEvidence { end_wake_epoch: 9, ..aligned };
+        assert_eq!(
+            classify_clock_sync(9, 9, anchor, Ok(recovered)),
+            Ok(Success::HttpDateAligned)
+        );
+    }
+
+    #[test]
+    fn repeated_dst_local_hour_does_not_look_like_utc_rollback_or_ntp_failure() {
+        use ClockSyncFailure as Failure;
+        use ClockSyncSuccess as Success;
+
+        // The displayed local time goes backwards; the UTC samples advance.
+        let before = parse_rfc2822_date_utc("Sun, 25 Oct 2026 02:59:59 +0200").unwrap();
+        let after = parse_rfc2822_date_utc("Sun, 25 Oct 2026 02:00:00 +0100").unwrap();
+        assert_eq!(after - before, 1);
+        let mut detector = ClockJumpDetector::default();
+        assert_eq!(detector.observe_in_wake_epoch(before, 5_000, 5), None);
+        assert_eq!(detector.observe_in_wake_epoch(after, 6_000, 5), None);
+
+        let evidence = ClockSyncEvidence {
+            end_wake_epoch: 5,
+            before_utc: before,
+            after_utc: after,
+            elapsed_secs: 1,
+            http_utc: None,
+            ntp_command_ok: true,
+        };
+        assert_eq!(
+            classify_clock_sync(5, 5, before, Ok(evidence)),
+            Err(Failure::NtpNotConfirmed)
+        );
+        let aligned = ClockSyncEvidence { http_utc: Some(after), ..evidence };
+        assert_eq!(
+            classify_clock_sync(5, 5, before, Ok(aligned)),
+            Ok(Success::HttpDateAligned)
+        );
+    }
+
+    #[test]
     fn rollback_of_monotonic_origin_is_not_a_recovery_receipt() {
         let mut detector = ClockJumpDetector::new(60);
         assert!(detector.observe(1000, 8000).is_none());
