@@ -921,6 +921,61 @@ mod tests {
     }
 
     #[test]
+    fn m44i_native_drawer_reversal_has_no_nominal_terminal_wake() {
+        use super::super::{menu::DrawerOpen, steam_skin::SpMotion};
+
+        for hz in [60.0, 120.0] {
+            for (name, duration, nominal) in [
+                ("left-Steam", SpMotion::MAIN_MENU_SLIDE_SECS, 0.300_f64),
+                ("right-QAM", 0.24, 0.240),
+            ] {
+                let dt = 1.0 / hz;
+                let start = 128.0;
+                let mut open = DrawerOpen::new(start);
+                let closed_at = start + dt;
+                let before_close = open.position(closed_at, None, duration, false).unwrap().0;
+                assert_eq!(
+                    open.position(closed_at, Some(closed_at), duration, false),
+                    Some((before_close, true)),
+                );
+
+                let reverse_at = closed_at + dt * 1.125;
+                let retracting = open.position(reverse_at, Some(closed_at), duration, false).unwrap().0;
+                assert!(0.0 < retracting && retracting < before_close);
+                open = open.reverse_close(reverse_at, closed_at, duration);
+                assert_eq!(
+                    open.present(reverse_at, None, duration, false),
+                    Some((retracting, true)),
+                );
+
+                let end = reverse_at + nominal;
+                let mut previous = retracting;
+                for i in 1.. {
+                    let jitter = if i % 2 == 0 { -0.125 } else { 0.125 };
+                    let now = reverse_at + dt * (f64::from(i) + jitter);
+                    if now >= end { break; }
+                    let (sample, moving) = open.present(now, None, duration, false).unwrap();
+                    assert!(moving && sample >= previous && sample <= 1.0, "{name} {hz} Hz {i}");
+                    previous = sample;
+                }
+                assert!(open.present(end - dt * 0.125, None, duration, false).unwrap().1);
+                assert_eq!(
+                    open.present(end, None, duration, false), Some((1.0, false)),
+                    "{name} {hz} Hz: terminal open must not request another frame",
+                );
+                assert_eq!(open.present(end + dt, None, duration, false), Some((1.0, false)));
+                assert!(open.position(end + nominal - dt * 0.125, Some(end), duration, false).unwrap().1);
+                assert_eq!(
+                    open.position(end + nominal, Some(end), duration, false), None,
+                    "{name} {hz} Hz: terminal close must release the layer",
+                );
+                assert_eq!(open.position(end + nominal + dt, Some(end), duration, false), None);
+            }
+        }
+    }
+
+
+    #[test]
     fn w52_motion_open_focus_reversal_and_jittered_terminal_do_not_add_a_present() {
         // Sixteen alternating near-120 Hz frames plus 8 ms give precisely
         // 140 ms nominal; f32 accumulation ends at 139.999986 ms.
