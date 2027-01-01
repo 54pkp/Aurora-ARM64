@@ -3774,7 +3774,7 @@ fn soundtrack_settings_rows(
                 if let Some(fraction) = fraction {
                     clock.qam_scrub(key.token, fraction)
                 } else {
-                    (delta != 0).then(|| clock.seek_target(delta > 0)).flatten().map(T::Seek)
+                    clock.qam_seek_step(key.token, delta)
                 }
             }
         } else {

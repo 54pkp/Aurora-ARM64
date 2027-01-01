@@ -22,7 +22,7 @@ pub(crate) enum Transport {
     Previous,
     Stop,
     Seek(u64),
-    // A touch release uses the rendered duration to turn a fraction into an absolute seek.
+    // Both QAM seek inputs retain the exact playback token and presented duration.
     QamScrub { target_ms: u64, duration_ms: u64, token: u64 },
     Player(SettingChange),
 }
@@ -258,6 +258,17 @@ impl TrackClockView {
         let end = duration_ms - 1;
         let target_ms = ((fraction * end as f64).round() as u64).min(end);
         Some(Transport::QamScrub { target_ms, duration_ms, token })
+    }
+
+    pub(super) fn qam_seek_step(&self, token: u64, delta: i32) -> Option<Transport> {
+        if delta == 0 {
+            return None;
+        }
+        Some(Transport::QamScrub {
+            target_ms: self.seek_target(delta > 0)?,
+            duration_ms: self.duration_ms?,
+            token,
+        })
     }
 
     pub(crate) fn seek_target(&self,forward:bool)->Option<u64>{
