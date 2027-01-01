@@ -131,7 +131,7 @@ fn pcm_frames_ns(frames: usize) -> Option<u64> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 mod evidence {
-    use super::{Admission, AtomicU64, Ordering, denied, io};
+    use super::{Admission, AtomicU64, MonitorActive, Ordering, denied, io};
 
     const MAX_AGE_NS: u64 = 650_000_000;
     const RETIRED: u64 = u64::MAX;
@@ -218,6 +218,12 @@ mod evidence {
         grant.require_live_probe()?;
         let now = clock()?;
         grant.require_live_probe()?;
+        publish_sample(grant, sample, now)
+    }
+
+    // Only the atomic publication and manual live gate may run under a
+    // source fence. Clock and consent callbacks must stay outside that lock.
+    fn publish_sample(grant: &Admission, sample: Sample, now: u64) -> io::Result<()> {
         let publish = || {
             if grant.route_evidence.publish(sample, now) {
                 Ok(())
@@ -231,6 +237,30 @@ mod evidence {
             Some(gate) => gate.read_live(publish),
             None => publish(),
         }
+    }
+
+    pub(super) fn monitor_active(
+        grant: &Admission,
+        sample: Sample,
+        clock: impl Fn() -> io::Result<u64>,
+        drain: impl FnOnce() -> io::Result<()>,
+        verify_after_drain: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let action = grant.source_fence.monitor_active_plan(sample.0, clock()?)?;
+        let anchor = match action {
+            MonitorActive::Ignore => return Ok(()),
+            MonitorActive::Refresh(_) => None,
+            MonitorActive::Resume(_) => {
+                drain()?;
+                let anchor = clock()?;
+                verify_after_drain()?;
+                Some(anchor)
+            }
+        };
+        grant.require_live_probe()?;
+        let now = clock()?;
+        grant.require_live_probe()?;
+        grant.source_fence.commit_monitor_active(action, anchor, || publish_sample(grant, sample, now))
     }
 
     pub(super) fn refresh(
@@ -736,6 +766,14 @@ pub(super) enum RejoinSample {
     Unproved,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[derive(Clone, Copy)]
+enum MonitorActive {
+    Refresh(u64),
+    Resume(u64),
+    Ignore,
+}
+
 #[derive(Default)]
 struct PcmSourceFence {
     state: Mutex<PcmSourceSnapshot>,
@@ -900,7 +938,63 @@ impl PcmSourceFence {
         Ok(true)
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn monitor_active_plan(&self, sampled: u64, now: u64) -> io::Result<MonitorActive> {
+        let state = self.state.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        match state.state {
+            PcmSourceState::Current if sampled <= state.anchor => Ok(MonitorActive::Ignore),
+            PcmSourceState::Current => Ok(MonitorActive::Refresh(state.generation)),
+            PcmSourceState::Paused { since, proved }
+                if now.checked_sub(since).is_some_and(|age| age <= AUDIO_REJOIN_LIMIT_NS) => {
+                // A reply delivered after a pause is not proof that its Pulse
+                // and graph observations started after the pause.
+                if sampled <= since {
+                    Ok(MonitorActive::Ignore)
+                } else if proved {
+                    Ok(MonitorActive::Resume(state.generation))
+                } else {
+                    Err(invalid("game audio pause could not be verified"))
+                }
+            }
+            PcmSourceState::Paused { .. } => Err(invalid("game audio rejoin expired")),
+            PcmSourceState::Stopped => Err(io::ErrorKind::Interrupted.into()),
+            PcmSourceState::Lost(reason) =>
+                Err(invalid(reason.unwrap_or("game PCM source generation was lost"))),
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn commit_monitor_active(
+        &self, action: MonitorActive, anchor: Option<u64>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        match (action, state.state) {
+            (_, PcmSourceState::Lost(reason)) =>
+                Err(invalid(reason.unwrap_or("game PCM source generation was lost"))),
+            (_, PcmSourceState::Stopped) => Err(io::ErrorKind::Interrupted.into()),
+            (MonitorActive::Refresh(generation), PcmSourceState::Current)
+                if generation == state.generation => publish(),
+            (MonitorActive::Resume(generation), PcmSourceState::Paused { since, proved: true })
+                if generation == state.generation => {
+                let anchor = anchor.filter(|anchor| anchor.checked_sub(since)
+                    .is_some_and(|age| age <= AUDIO_REJOIN_LIMIT_NS))
+                    .ok_or_else(|| invalid("game audio pause cannot be rejoined"))?;
+                let mut last = self.last_resume.lock()
+                    .map_err(|_| invalid("game PCM resume stamp unavailable"))?;
+                publish()?;
+                *last = Some((generation, anchor));
+                state.anchor = anchor;
+                state.state = PcmSourceState::Current;
+                Ok(())
+            }
+            // A reader may fence a newer episode between plan and commit.
+            // Do not republish or treat the obsolete success as a fault.
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
     fn can_resume(&self,now:u64)->bool {
         self.state.lock().is_ok_and(|state|matches!(state.state,
             PcmSourceState::Paused{since,proved:true} if now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS)))
@@ -912,7 +1006,7 @@ impl PcmSourceFence {
             PcmSourceState::Paused{since,..} if now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS)))
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(test)]
     fn resume(&self,anchor:u64)->io::Result<()> {
         let mut state=self.state.lock().map_err(|_|invalid("game PCM source fence unavailable"))?;
         if !matches!(state.state,PcmSourceState::Paused{since,proved:true}
@@ -2704,24 +2798,17 @@ mod linux {
 
     fn monitor_observation(grant:&Admission,observed:RouteObservation)->io::Result<()> {
         authorized(grant)?;
-        let now=current_mono_ns(grant)?;
         if !observed.active {
+            let now=current_mono_ns(grant)?;
             pause_episode(grant,now,true,None)?;
             return Ok(());
         }
-        if grant.source_fence.active_stamp()?.is_some() {
-            return evidence::publish(grant,observed.proof,||current_mono_ns(grant));
-        }
-        // An idle reader alone is not approval to re-anchor. A complete
-        // earlier paused-link observation and fresh exact active proof are
-        // both required, without recreating the stream or accepting a sink.
-        if !grant.source_fence.can_resume(now){return Err(invalid("game audio pause could not be verified"));}
-        grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?
-            .drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())?;
-        let anchor=current_mono_ns(grant)?;
-        authorized(grant)?;
-        evidence::publish(grant,observed.proof,||current_mono_ns(grant))?;
-        grant.source_fence.resume(anchor)
+        // Exact current route proof is committed to the matching PCM
+        // episode, never reassigned to whatever happens to be current later.
+        evidence::monitor_active(grant, observed.proof, || current_mono_ns(grant), || {
+            grant.pcm.lock().map_err(|_| denied("receiver buffer unavailable"))?
+                .drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())
+        }, || authorized(grant))
     }
 
     fn verify_receiver_owner(grant: &Admission) -> io::Result<()> {
@@ -4119,6 +4206,152 @@ mod tests {
         assert_eq!(fresh.pts_ns-old.end_ns().unwrap(),290_000_000);
         assert!(grant.source_fence.submit_generation(0,true,||->io::Result<()>{panic!("late old packet enters new episode")}).is_err());
         grant.source_fence.submit_generation(1,false,||Ok(())).unwrap();
+    }
+
+    #[test]
+    fn w53_m43b_active_monitor_proof_cannot_cross_a_pcm_pause() {
+        use std::cell::Cell;
+
+        let start = 5_000_000_000;
+        let pause = start + 30_000_000;
+        let anchor = start + 70_000_000;
+        let receipt = RecordingAudioReceipt::confirm(
+            &Scope(1, 7, 8, "test-output"), 2, owner(), true, Arc::new(|| true),
+        ).unwrap();
+        let grant = &receipt.0;
+        let mut entries = mono_graph_fixture();
+        let graph = graph_from(&entries);
+        let source = graph.playback(42, 1000, 110).unwrap();
+        let dest = graph.receiver(64, 1000, "isolated").unwrap();
+        let links = graph.check_links(source, dest, 1).unwrap().serials;
+        let format = graph.source_format(source).unwrap();
+        let sample = |entries: &[Value], at| evidence::sample_route(|| Ok(at), || Ok(()), || {
+            graph_from(entries).check_active_format(source, dest, format.as_ref(), links)
+        }).unwrap();
+        evidence::publish(grant, sample(&entries, start), || Ok(start)).unwrap();
+        let mut chunks = PcmChunks::for_layout(InputLayout::Mono);
+        assert!(matches!(chunks.read_from(&mut &[1, 2, 3][..]).unwrap(), PcmRead::Partial));
+
+        // The receiver reports no progress just before an in-flight active
+        // probe commits. A pause invalidates both its pending bytes and proof.
+        let calls = Cell::new(0);
+        evidence::monitor_active(grant, sample(&entries, start + 10_000_000), || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 1 {
+                assert!(grant.source_fence.pause(pause, false, Some(0), || {
+                    grant.route_evidence.suspend(pause)
+                }).unwrap());
+            }
+            Ok(pause + 1)
+        }, || panic!("old refresh cannot drain"), || panic!("old refresh cannot reauthorize")).unwrap();
+        assert_eq!(grant.route_evidence.load(), 0);
+        assert_eq!(grant.source_fence.readback_generation(false, || true), Ok(None));
+        assert!(grant.source_fence.submit_generation(0, true, || -> io::Result<()> {
+            panic!("old admitted PCM cannot reach mux")
+        }).is_err());
+
+        // The actual matching link is then explicitly observed paused.
+        mono_entry(&mut entries, 24)["info"]["state"] = json!("paused");
+        assert!(!graph_from(&entries).check_pinned_format_state(source, dest, format.as_ref(), links).unwrap());
+        assert!(grant.source_fence.pause(pause + 2, true, Some(1), || {
+            chunks.clear();
+            grant.route_evidence.suspend(pause + 2)
+        }).unwrap());
+        assert!(chunks.0.is_empty());
+
+        mono_entry(&mut entries, 24)["info"]["state"] = json!("active");
+        // At/before the original pause boundary the returned success cannot
+        // re-anchor even once the separate explicit pause was proved.
+        for old_at in [pause - 1, pause] {
+            evidence::monitor_active(grant, sample(&entries, old_at), || Ok(pause + 3),
+                || panic!("late active reply cannot drain"),
+                || panic!("late active reply cannot reauthorize")).unwrap();
+        }
+        assert_eq!(grant.route_evidence.load(), 0);
+        assert_eq!(grant.source_fence.readback_generation(true, || true), Ok(None));
+
+        let fresh = pause + 4;
+        let drained = Cell::new(false);
+        evidence::monitor_active(grant, sample(&entries, fresh), || {
+            Ok(if drained.get() { anchor } else { fresh })
+        }, || { drained.set(true); Ok(()) }, || Ok(())).unwrap();
+        assert!(drained.get());
+        assert_eq!(grant.source_fence.active_stamp().unwrap(), Some((1, anchor)));
+        assert_eq!(grant.route_evidence.load(), fresh);
+        assert_eq!(grant.source_fence.readback_generation(false, || true), Ok(Some(1)));
+
+        evidence::monitor_active(grant, sample(&entries, pause - 1), || Ok(anchor + 1),
+            || panic!("old reply cannot drain new episode"), || panic!("old reply cannot reauthorize")).unwrap();
+        assert_eq!(grant.route_evidence.load(), fresh);
+        let mono = [0x24; CHUNK_BYTES / 2];
+        let mut clock = SampleClock::after_drain(2, anchor).unwrap();
+        let proof = grant.source_fence.proved_rejoin_block(0, anchor + 1,
+            || evidence::fresh(grant.route_evidence.load(), anchor + 1)).unwrap();
+        let step = grant.source_fence.observe_generation(Some(1),
+            || clock.observe_read(2, anchor + 1, || chunks.read_from(&mut &mono[..]))).unwrap();
+        let PcmRead::Packet(mut stereo) = step else {
+            panic!("complete new synthetic mono block");
+        };
+        let packet = grant.source_fence.observe_generation(Some(1),
+            || clock.finish_live_read(2, 1, anchor + 20_000_000, Some(proof), &mut stereo)).unwrap();
+        assert_eq!(packet.source_generation, 1);
+        assert_eq!(packet.pts_ns, anchor);
+        assert_eq!(packet.end_ns(), Some(anchor + 20_000_000));
+        let mut sink = Vec::new();
+        grant.source_fence.submit_generation(packet.source_generation, false, || {
+            sink.extend_from_slice(&packet.pcm);
+            Ok(())
+        }).unwrap();
+        assert_eq!(sink, vec![0x24; CHUNK_BYTES]);
+    }
+
+    #[test]
+    fn w53_m43b_recovery_rejects_recycled_endpoint_and_changed_format() {
+        let start = 5_000_000_000;
+        for fault in 0..6 {
+            let receipt = RecordingAudioReceipt::confirm(
+                &Scope(1, 7, 8, "test-output"), 2, owner(), true, Arc::new(|| true),
+            ).unwrap();
+            let grant = &receipt.0;
+            let mut entries = mono_graph_fixture();
+            let graph = graph_from(&entries);
+            let source = graph.playback(42, 1000, 110).unwrap();
+            let dest = graph.receiver(64, 1000, "isolated").unwrap();
+            let links = graph.check_links(source, dest, 1).unwrap().serials;
+            let format = graph.source_format(source).unwrap();
+            let paused_at = start + 20_000_000;
+            mono_entry(&mut entries, 24)["info"]["state"] = json!("paused");
+            assert!(!graph_from(&entries).check_pinned_format_state(source, dest, format.as_ref(), links).unwrap());
+            assert!(grant.source_fence.pause(paused_at, true, Some(0), || grant.route_evidence.suspend(paused_at)).unwrap());
+            mono_entry(&mut entries, 24)["info"]["state"] = json!("active");
+            let good = entries.clone();
+            match fault {
+                0 => mono_entry(&mut entries, 21)["info"]["props"]["object.serial"] = json!(219),
+                1 => mono_entry(&mut entries, 11)["info"]["params"]["Format"][0]["rate"] = json!(48_000),
+                2 => mono_entry(&mut entries, 21)["info"]["params"]["Format"][0]["format"] = json!("F32P"),
+                3 => mono_entry(&mut entries, 24)["info"]["props"]["object.serial"] = json!(249),
+                4 => mono_entry(&mut entries, 11)["info"]["props"]["object.serial"] = json!(119),
+                _ => mono_entry(&mut entries, 21)["info"]["params"]["Format"] = Value::Null,
+            }
+            let returned = graph_from(&entries);
+            let reject = verify_pinned_graph_observation(&grant.source_fence, true, || {
+                if returned.playback(42, 1000, 110)? != source
+                    || returned.receiver(64, 1000, "isolated")? != dest {
+                    return Err(denied("game audio route generation changed"));
+                }
+                returned.check_pinned_format_state(source, dest, format.as_ref(), links)
+            });
+            assert!(reject.is_err(), "fault {fault}");
+            assert!(grant.source_fence.lost());
+            assert!(grant.source_fence.readback_generation(true, || true).is_err());
+            let late = evidence::sample_route(|| Ok(paused_at + 1), || Ok(()), || {
+                graph_from(&good).check_active_format(source, dest, format.as_ref(), links)
+            }).unwrap();
+            assert!(evidence::monitor_active(grant, late, || Ok(paused_at + 2),
+                || panic!("old admission must not drain"), || panic!("old admission must not reauthorize")).is_err());
+            assert_eq!(grant.route_evidence.load(), 0);
+        }
     }
 
     #[test]
