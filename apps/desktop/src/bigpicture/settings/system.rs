@@ -12756,6 +12756,204 @@ fn wifi_confirm_ap_detail(origin: &WifiOrigin, rows: &[net_diag::WifiNetwork]) -
     }
 }
 
+// Only a hidden protected network has two editable fields. This is also the
+// target policy for physical/virtual Tab and for previously retained focus.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_edit_target(hidden: bool, open: bool, requested: u8) -> u8 {
+    if !hidden { 1 } else if open { 0 } else { requested.min(1) }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_change_hidden_mode(open: &mut bool, psk: &mut String, show: &mut bool, active: &mut u8,
+    error: &mut Option<String>) {
+    let secret_error = error.as_deref().is_some_and(|message|
+        message == t!("Enter a password or select an open network.")
+            || net_diag::validate_wifi_psk(psk).err() == Some(message));
+    *open = !*open;
+    psk.clear();
+    *show = false;
+    *active = wifi_edit_target(true, *open, 1);
+    // Retire a password-specific error, not an independent SSID/radio error.
+    if *open && secret_error { *error = None; }
+}
+
+// Fit the active field and its inline feedback in the same pass as the
+// actual OSK, including the animated panel, scaling and floating layouts.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_edit_strip(bounds: Rect, keyboard: Option<Rect>, scale: f32, error: bool) -> Option<(Rect, Option<Rect>)> {
+    let free = bt_pair_uncovered_review(bounds, keyboard);
+    if !free.is_finite() || !free.is_positive() { return None; }
+    let width = (620.0 * scale).min(free.width());
+    let gap = (5.0 * scale).min(free.height() * 0.025);
+    let field_h = (46.0 * scale).min((free.height() - 2.0 * gap) * if error { 0.55 } else { 1.0 });
+    let note_h = if error { (45.0 * scale).min((free.height() - field_h - 3.0 * gap).max(0.0)) } else { 0.0 };
+    let total = field_h + if error { gap + note_h } else { 0.0 };
+    let left = free.center().x - width * 0.5;
+    let top = free.center().y - total * 0.5;
+    let field = Rect::from_min_size(pos2(left, top), vec2(width, field_h));
+    let note = error.then(|| Rect::from_min_size(pos2(left, field.bottom() + gap), vec2(width, note_h)));
+    Some((field, note))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct WifiJoinControls<'a> {
+    hidden: bool,
+    open: &'a mut bool,
+    password: &'a mut String,
+    revealed: &'a mut bool,
+    active: &'a mut u8,
+    editing: &'a mut bool,
+    error: &'a mut Option<String>,
+}
+
+// Register the live field and buttons once. The Open switch comes first so
+// revoked password targets cannot collect a pointer or pad edge this pass.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_join_controls(bp: &mut BigPicture, ui: &Ui, row: Rect, card: Rect, s: f32,
+    theme: &::ui::Theme, now: f64, radius: CornerRadius, text_col: Color32,
+    can_edit: bool, x: bool, toggle_visibility: bool, controls: WifiJoinControls<'_>) -> bool {
+    let WifiJoinControls { hidden, open: open_network, password: psk, revealed: show_psk,
+        active: active_field, editing: osk_open, error } = controls;
+    let (field_h, field_w) = (row.height(), row.width());
+    let screen = ui.ctx().content_rect().intersect(ui.clip_rect());
+    let p = ui.painter();
+    let mut submit = false;
+    let toggle_w = (165.0 * s).min(row.width() * 0.42);
+    let psk_rect = Rect::from_min_max(row.min, pos2(row.right() - toggle_w - 8.0 * s, row.bottom()));
+    let field = wifi_field(1);
+    let toggle = Id::unique("wifi-show-password");
+    let connect = Id::unique("wifi-submit");
+    let open_id = Id::unique("wifi-hidden-open");
+    let retired = hidden && *open_network && [Some(field), Some(toggle)].contains(&bp.focus.current);
+    if retired {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(open_id);
+    } else if ![Some(wifi_field(0)), Some(field), Some(toggle), Some(connect), Some(open_id)].contains(&bp.focus.current) {
+        bp.focus.current = Some(wifi_field(*active_field));
+    }
+    bp.preferred = Some(wifi_field(*active_field));
+    let toggle_rect = Rect::from_min_max(pos2(row.right() - toggle_w, row.top()), row.max);
+    let connect_rect = Rect::from_min_size(pos2(row.left(), card.bottom() - field_h - 12.0 * s), vec2(field_w, field_h));
+    let mut mode_changed = false;
+    if hidden {
+        let opt = Rect::from_min_size(pos2(row.left(), connect_rect.top() - field_h - 6.0 * s), vec2(field_w, field_h));
+        let hit = bp.focus.item(ui, open_id, opt, screen, Place::Bar);
+        if hit.activated && can_edit {
+            wifi_change_hidden_mode(open_network, psk, show_psk, active_field, error);
+            *osk_open = false;
+            bp.osk.reset_focus();
+            bp.focus.take_press();
+            bp.focus.redirect_direction(if *open_network { open_id } else { field });
+            bp.preferred = Some(wifi_field(*active_field));
+            mode_changed = true;
+            ui.ctx().request_repaint();
+        }
+        p.rect_filled(opt, radius, if hit.focused { theme.accent } else { theme.surface_hover });
+        let mark = if *open_network { "[x]" } else { "[ ]" };
+        p.text(opt.center(), Align2::CENTER_CENTER, format!("{mark} {}", t!("Open network (no password)")),
+            w::font_semibold(18. * s), if hit.focused { theme.on_accent } else { text_col });
+    }
+    let has_secret = !hidden || !*open_network;
+    if has_secret && can_edit {
+        let hit = bp.focus.item(ui, field, psk_rect, screen, Place::Bar);
+        if hit.focused { *active_field = 1; }
+        if !mode_changed && (hit.activated || (hit.focused && x)) {
+            *active_field = 1;
+            *osk_open = true;
+        }
+    }
+    for (id, rect, label) in [(toggle, toggle_rect, if *show_psk { t!("Hide password") } else { t!("Show password") }),
+        (connect, connect_rect, t!("Connect"))] {
+        if id == toggle && !has_secret { continue; }
+        let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+        p.rect_filled(rect, radius, if hit.focused { theme.accent } else { theme.surface_hover });
+        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18. * s),
+            if hit.focused { theme.on_accent } else { text_col });
+        if !mode_changed && can_edit && hit.activated {
+            if id == toggle { if !toggle_visibility && !*open_network { *show_psk = !*show_psk; } }
+            else { submit = true; }
+        }
+    }
+    if has_secret {
+        p.rect_filled(psk_rect, radius, theme.surface_hover);
+        let psk_active = !hidden || *active_field == 1;
+        if psk_active {
+            p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, theme.accent), egui::StrokeKind::Inside);
+        }
+        let masked_psk = wifi_mask(psk, *show_psk);
+        crate::bigpicture::osk::paint_single_line_field(
+            p,
+            psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+            &masked_psk,
+            t!("Password"),
+            w::font_semibold(19.0 * s),
+            theme,
+            now,
+            psk_active,
+            if psk_active { bp.osk.caret } else { psk.chars().count() },
+            psk_active && bp.osk.selected_all,
+        );
+    }
+    submit
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_join_security(configured: net_diag::WifiSecurity, hidden: bool, open: bool) -> (net_diag::WifiSecurity, bool) {
+    let mode = if hidden && open { net_diag::WifiSecurity::Open } else { configured };
+    (mode, mode.requires_password())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_edit_physical(state: &mut crate::bigpicture::osk::OskState, ctx: &egui::Context, hidden: bool,
+    open: bool, active: &mut u8, ssid: &mut String, psk: &mut String) {
+    loop {
+        *active = wifi_edit_target(hidden, open, *active);
+        let password = *active == 1;
+        let target = if password { &mut *psk } else { &mut *ssid };
+        state.sync_target(wifi_field(*active), target);
+        let (_, tab) = crate::bigpicture::osk::edit_physical_segment(
+            state, target, ctx, false, false, !password, hidden && !open);
+        if tab == 0 { break; }
+        *active = wifi_edit_target(hidden, open, *active ^ 1);
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_edit_action(state: &mut crate::bigpicture::osk::OskState, hidden: bool, open: bool,
+    active: &mut u8, ssid: &mut String, psk: &mut String, action: crate::bigpicture::osk::OverlayAction)
+    -> crate::bigpicture::osk::EditOutcome
+{
+    *active = wifi_edit_target(hidden, open, *active);
+    let password = *active == 1;
+    let target = if password { psk } else { ssid };
+    let max = if password { net_diag::MAX_WIFI_PSK_BYTES } else { net_diag::MAX_WIFI_SSID_BYTES };
+    state.sync_target(wifi_field(*active), target);
+    let out = crate::bigpicture::osk::apply_overlay_action(state, target, action, Some(max), false);
+    if out.tab_dir != 0 { *active = wifi_edit_target(hidden, open, *active ^ 1); }
+    out
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_paint_editor(ui: &Ui, state: &crate::bigpicture::osk::OskState, theme: &::ui::Theme, now: f64, s: f32,
+    radius: CornerRadius, bg: Color32, display: &str, hint: &str, error: Option<&str>) -> Option<(Rect, Option<Rect>)> {
+    use crate::bigpicture::osk;
+    let clip = ui.ctx().content_rect().intersect(ui.clip_rect());
+    let (field, note) = wifi_edit_strip(clip, osk::painted_keyboard_rect(ui.ctx()), s, error.is_some())?;
+    let p = ui.painter();
+    let pf = p.with_clip_rect(field);
+    pf.rect_filled(field, radius, theme.surface_hover);
+    pf.rect_stroke(field, radius, egui::Stroke::new(2.0, theme.accent), egui::StrokeKind::Inside);
+    let inner = field.shrink2(vec2((12.0*s).min(field.width()*0.04), (4.0*s).min(field.height()*0.05)));
+    let font = w::font_semibold((19.0*s).min(inner.height()*0.70));
+    osk::paint_single_line_field(&pf, inner, display, hint, font, theme, now, true, state.caret, state.selected_all);
+    if let (Some(note), Some(msg)) = (note, error) {
+        p.rect_filled(note, radius, bg);
+        let text = bt_pair_fit(p, msg, w::font(16.0*s), note.size(), true);
+        bt_pair_centered(p, note, text, theme.danger);
+    }
+    Some((field, note))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn show_wifi_modal(
     bp: &mut BigPicture,
@@ -12965,10 +13163,11 @@ pub(super) fn show_wifi_modal(
                 // Bind to the current exact scan generation, never an index.
                 *scan_epoch = Some(live.wifi_scan_epoch);
             }
+            *active_field = wifi_edit_target(*hidden, *open_network, *active_field);
             let was_open = *osk_open;
             let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y && !waiting && can_input);
             let toggle_visibility = toggle_visibility && (!*hidden || (!*open_network && *active_field == 1));
-            let osk_h = if was_open { crate::bigpicture::osk::overlay_height(screen, s, &bp.osk) } else { 0. };
+            let mut submit = false;
             let card_w = (620.0 * s).min((screen.width() - 48.0 * s).max(1.0));
             let field_w = (card_w - 48.0 * s).max(1.0);
             let title = if *hidden {
@@ -12985,125 +13184,70 @@ pub(super) fn show_wifi_modal(
                 .flatten()
                 .map(|text| super::layout_wrapped(&p, &text, w::font(16.0 * s), dim_col, field_w, 1));
             let field_top = wifi_confirm_field_top(s, title.size().y, detail.as_ref().map(|g| g.size().y));
-            let base = if *hidden && !was_open { 350.0 } else if *hidden { 296.0 } else { 236.0 };
+            let base = if *hidden { 350.0 } else { 236.0 };
             let card_h = (base - 62.0) * s + field_top;
-            let panel_height = screen.height() - osk_h;
-            let card_top = screen.top() + ((panel_height - card_h) * 0.5).max(0.0);
+            let card_top = screen.top() + ((screen.height() - card_h) * 0.5).max(0.0);
             let card = Rect::from_min_size(
                 pos2(screen.center().x - card_w * 0.5, card_top),
                 vec2(card_w, card_h),
             );
-            p.rect_filled(card, radius, bg);
-            p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-            let title_pos = pos2(card.left() + 24.0 * s, card.top() + 18.0 * s);
-            let detail_y = title_pos.y + title.size().y + 4.0 * s;
-            p.galley(title_pos, title, text_col);
-            if let Some(detail) = detail {
-                p.galley(pos2(title_pos.x, detail_y), detail, dim_col);
-            }
-
-            let mut submit = false;
-            if toggle_visibility { *show_psk = !*show_psk; }
-            let mut field_y = card.top() + field_top;
             let field_h = 46.0 * s;
-            if *hidden {
-                let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
-                p.rect_filled(ssid_rect, radius, f.t.surface_hover);
-                if !was_open && !waiting && can_input {
-                    let hit = bp.focus.item(ui, wifi_field(0), ssid_rect, screen, Place::Bar);
-                    if hit.focused { *active_field = 0; }
-                    if hit.activated || (hit.focused && f.x) { *active_field = 0; *osk_open = true; }
-                }
-                let active = *active_field == 0;
-                if active {
-                    p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
-                }
-                crate::bigpicture::osk::paint_single_line_field(
-                    &p,
-                    ssid_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
-                    ssid,
-                    t!("Network name (SSID)"),
-                    w::font_semibold(19.0 * s),
-                    &f.t,
-                    f.now,
-                    active,
-                    if active { bp.osk.caret } else { ssid.chars().count() },
-                    active && bp.osk.selected_all,
-                );
-                field_y += field_h + 14.0 * s;
-            }
-
-            let row = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
-            let toggle_w = (165.0 * s).min(row.width() * 0.42);
-            let psk_rect = if was_open { row } else {
-                Rect::from_min_max(row.min, pos2(row.right() - toggle_w - 8.0 * s, row.bottom()))
-            };
             if !was_open {
-                let field = wifi_field(1);
-                let toggle = Id::unique("wifi-show-password");
-                let connect = Id::unique("wifi-submit");
-                let open_id = Id::unique("wifi-hidden-open");
-                if ![Some(wifi_field(0)), Some(field), Some(toggle), Some(connect), Some(open_id)].contains(&bp.focus.current) {
-                    bp.focus.current = Some(wifi_field(*active_field));
+                p.rect_filled(card, radius, bg);
+                p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+                let title_pos = pos2(card.left() + 24.0 * s, card.top() + 18.0 * s);
+                let detail_y = title_pos.y + title.size().y + 4.0 * s;
+                p.galley(title_pos, title.clone(), text_col);
+                if let Some(detail) = detail.as_ref() {
+                    p.galley(pos2(title_pos.x, detail_y), detail.clone(), dim_col);
                 }
-                bp.preferred = Some(wifi_field(*active_field));
-                let toggle_rect = Rect::from_min_max(pos2(row.right() - toggle_w, row.top()), row.max);
-                let connect_rect = Rect::from_min_size(pos2(row.left(), card.bottom() - field_h - 12.0 * s), vec2(field_w, field_h));
-                if !waiting && can_input {
-                    let hit = bp.focus.item(ui, field, psk_rect, screen, Place::Bar);
-                    if hit.focused { *active_field = 1; }
-                    if hit.activated || (hit.focused && f.x) { *active_field = 1; *osk_open = true; }
-                }
-                if *hidden {
-                    let opt = Rect::from_min_size(pos2(row.left(), connect_rect.top() - field_h - 6.0 * s), vec2(field_w, field_h));
-                    let hit = bp.focus.item(ui, open_id, opt, screen, Place::Bar);
-                    if hit.activated && !waiting && can_input { *open_network = !*open_network; *show_psk = false; }
-                    p.rect_filled(opt, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
-                    let mark = if *open_network { "[x]" } else { "[ ]" };
-                    p.text(opt.center(), Align2::CENTER_CENTER, format!("{mark} {}", t!("Open network (no password)")),
-                        w::font_semibold(18. * s), if hit.focused { f.t.on_accent } else { text_col });
-                }
-                for (id, rect, label) in [(toggle, toggle_rect, if *show_psk { t!("Hide password") } else { t!("Show password") }),
-                    (connect, connect_rect, t!("Connect"))] {
-                    let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
-                    p.rect_filled(rect, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
-                    p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18. * s),
-                        if hit.focused { f.t.on_accent } else { text_col });
-                    if !waiting && can_input && hit.activated {
-                        if id == toggle { if !toggle_visibility && !*open_network { *show_psk = !*show_psk; } }
-                        else { submit = true; }
-                    }
-                }
-            }
-            p.rect_filled(psk_rect, radius, f.t.surface_hover);
-            let psk_active = !*hidden || *active_field == 1;
-            if psk_active {
-                p.rect_stroke(psk_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
-            }
-            let masked_psk = wifi_mask(psk, *show_psk);
-            crate::bigpicture::osk::paint_single_line_field(
-                &p,
-                psk_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
-                &masked_psk,
-                t!("Password"),
-                w::font_semibold(19.0 * s),
-                &f.t,
-                f.now,
-                psk_active,
-                if psk_active { bp.osk.caret } else { psk.chars().count() },
-                psk_active && bp.osk.selected_all,
-            );
 
-            if let Some(err) = error.as_deref() {
-                paint::line(
-                    &p,
-                    pos2(card.left() + 24.0 * s, psk_rect.bottom() + 10.0 * s),
-                    Align2::LEFT_TOP,
-                    err,
-                    w::font(16.0 * s),
-                    f.t.danger,
-                    field_w,
-                );
+                if toggle_visibility { *show_psk = !*show_psk; }
+                let mut field_y = card.top() + field_top;
+                if *hidden {
+                    let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+                    p.rect_filled(ssid_rect, radius, f.t.surface_hover);
+                    if !waiting && can_input {
+                        let hit = bp.focus.item(ui, wifi_field(0), ssid_rect, screen, Place::Bar);
+                        if hit.focused { *active_field = 0; }
+                        if hit.activated || (hit.focused && f.x) { *active_field = 0; *osk_open = true; }
+                    }
+                    let active = *active_field == 0;
+                    if active {
+                        p.rect_stroke(ssid_rect, radius, egui::Stroke::new(2.0, f.t.accent), egui::StrokeKind::Inside);
+                    }
+                    crate::bigpicture::osk::paint_single_line_field(
+                        &p,
+                        ssid_rect.shrink2(vec2(12.0 * s, 6.0 * s)),
+                        ssid,
+                        t!("Network name (SSID)"),
+                        w::font_semibold(19.0 * s),
+                        &f.t,
+                        f.now,
+                        active,
+                        if active { bp.osk.caret } else { ssid.chars().count() },
+                        active && bp.osk.selected_all,
+                    );
+                    field_y += field_h + 14.0 * s;
+                }
+
+                let row = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
+                submit = wifi_join_controls(bp, ui, row, card, s, &f.t, f.now, radius, text_col,
+                    !waiting && can_input, f.x, toggle_visibility, WifiJoinControls {
+                        hidden: *hidden, open: open_network, password: psk, revealed: show_psk,
+                        active: active_field, editing: osk_open, error,
+                    });
+                if let Some(err) = error.as_deref() {
+                    paint::line(
+                        &p,
+                        pos2(card.left() + 24.0 * s, row.bottom() + 10.0 * s),
+                        Align2::LEFT_TOP,
+                        err,
+                        w::font(16.0 * s),
+                        f.t.danger,
+                        field_w,
+                    );
+                }
             }
 
             if was_open && !waiting && can_input {
@@ -13116,27 +13260,18 @@ pub(super) fn show_wifi_modal(
                 osk_input.lb = f.lb; osk_input.rb = f.rb;
                 let physical_submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if physical_submit { osk_input.confirm = false; }
-                loop {
-                    let password = !*hidden || *active_field == 1;
-                    let target = if password { &mut *psk } else { &mut *ssid };
-                    bp.osk.sync_target(wifi_field(*active_field), target);
-                    // Password visibility is a paint choice, not clipboard/composition permission.
-                    let (_, tab) = crate::bigpicture::osk::edit_physical_segment(
-                        &mut bp.osk, target, ui.ctx(), false, false, !password, *hidden);
-                    if tab == 0 || !*hidden { break; }
-                    *active_field ^= 1;
-                }
+                wifi_edit_physical(&mut bp.osk, ui.ctx(), *hidden, *open_network, active_field, ssid, psk);
+                // Auto docks against the undocked field, not last frame's
+                // relocated strip (which would make it oscillate).
+                let field_y = card.top() + field_top + if *hidden && *active_field == 1 { field_h + 14.0 * s } else { 0.0 };
+                bp.osk.field_rect = Some(Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h)));
                 bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
                 // Allow the editor to consume Enter to finish preedit.
                 let mut next = physical_submit && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 for action in crate::bigpicture::osk::draw_overlay(
                     &mut bp.osk, ui, &f.t, s, screen, f.now, if *hidden && *active_field == 0 && !*open_network { t!("Next") } else { t!("Connect") }, osk_input,
                 ) {
-                    let password = !*hidden || *active_field == 1;
-                    let tgt = if password { &mut *psk } else { &mut *ssid };
-                    let max = if password { net_diag::MAX_WIFI_PSK_BYTES } else { net_diag::MAX_WIFI_SSID_BYTES };
-                    bp.osk.sync_target(wifi_field(*active_field), tgt);
-                    let out = crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, tgt, action, Some(max), false);
+                    let out = wifi_edit_action(&mut bp.osk, *hidden, *open_network, active_field, ssid, psk, action);
                     ui.ctx().request_repaint();
                     if out.hide {
                         *osk_open = false;
@@ -13144,7 +13279,6 @@ pub(super) fn show_wifi_modal(
                         bp.focus.current = Some(wifi_field(*active_field));
                         break;
                     }
-                    if out.tab_dir != 0 && *hidden { *active_field ^= 1; }
                     next |= out.submitted;
                 }
                 if next && *osk_open {
@@ -13156,8 +13290,7 @@ pub(super) fn show_wifi_modal(
                 }
             }
             if submit && !waiting && can_input {
-                let empty_hidden = *hidden && *open_network;
-                let needs_key = security.requires_password() && !empty_hidden;
+                let (mode, needs_key) = wifi_join_security(*security, *hidden, *open_network);
                 if let Err(msg) = net_diag::validate_wifi_ssid(ssid) {
                     *error = Some(msg.to_owned()); *active_field = 0;
                     bp.focus.current = Some(wifi_field(*active_field));
@@ -13172,7 +13305,6 @@ pub(super) fn show_wifi_modal(
                     *error = Some(t!("Another Wi-Fi change is pending.").into());
                 } else if radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope) {
                     let before = bp.sys_status.controls.wifi_receipt_epoch;
-                    let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
                     let accepted = if *hidden {
                         bp.system.connect_hidden_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, ui.ctx())
                     } else {
@@ -13212,6 +13344,30 @@ pub(super) fn show_wifi_modal(
                             *error = Some(wifi_admission_feedback(reason));
                             if !*osk_open { wifi_retry_focus(bp, *active_field); }
                         }
+                    }
+                }
+            }
+            if was_open {
+                // Consume input and the admission/error first. The painted
+                // field, masking and prompt now belong to this same frame.
+                let password = wifi_edit_target(*hidden, *open_network, *active_field) == 1;
+                let display = if password { wifi_mask(psk, *show_psk) } else { ssid.clone() };
+                let hint = if password { t!("Password") } else { t!("Network name (SSID)") };
+                if *osk_open {
+                    bp.osk.sync_target(wifi_field(*active_field), if password { psk } else { ssid });
+                }
+                if let Some((field, _)) = wifi_paint_editor(ui, &bp.osk, &f.t, f.now, s, radius, bg, &display, hint, error.as_deref()) {
+                    // Keep the original AP heading/detail when there is room.
+                    // On a short viewport they never displace the draft/error.
+                    let clip = screen.intersect(ui.clip_rect());
+                    let free = bt_pair_uncovered_review(clip, crate::bigpicture::osk::painted_keyboard_rect(ui.ctx()));
+                    let height = title.size().y + detail.as_ref().map_or(0.0, |g| 4.0*s + g.size().y);
+                    let at = pos2(field.left() + 12.0*s, field.top() - 8.0*s - height);
+                    if at.y >= free.top() {
+                        let head = p.with_clip_rect(free);
+                        let dy = at.y + title.size().y + 4.0*s;
+                        head.galley(at, title, text_col);
+                        if let Some(detail) = detail { head.galley(pos2(at.x, dy), detail, dim_col); }
                     }
                 }
             }
@@ -16381,6 +16537,151 @@ mod wave8_settings_tests {
             assert!(field >= 18.0 * s + title + 4.0 * s + detail + 10.0 * s);
             assert_eq!(wifi_confirm_field_top(s, 22.0 * s, None), 62.0 * s);
         }
+    }
+
+    #[test]
+    fn m44i_wifi_editor_avoids_the_painted_keyboard_and_shows_current_feedback() {
+        use crate::bigpicture::{osk, osk_prefs::{OskPositionMode as Dock, OskPreferences}};
+        for s in [1.0_f32, 1.5] {
+            for (mode, lower_field, expect_top) in [(Dock::DockTop, false, true), (Dock::DockBottom, true, false),
+                (Dock::AutoAvoidFocus, false, false), (Dock::AutoAvoidFocus, true, true)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut state = osk::OskState::default();
+                state.apply_preferences(OskPreferences { position: mode, ..Default::default() });
+                state.nav_sounds = false;
+                state.hover_haptics = false;
+                state.instant_menus = true;
+                let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 360.));
+                let theme = ::ui::Theme::default();
+                for (n, field) in [0_u8, 0, 1].into_iter().enumerate() {
+                    let (value, hint) = if field == 0 { ("Fictional-WLAN".to_owned(), "SSID") }
+                        else { (wifi_mask("synthetic-fixture", false), "Password") };
+                    state.sync_target(wifi_field(field), &value);
+                    state.field_rect = Some(Rect::from_center_size(pos2(320., if lower_field { 245. } else { 95. }), vec2(300.,42.)));
+                    let now = 1. + n as f64 * 0.32;
+                    let mut sample = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(now), ..Default::default() }, |ui| {
+                        let _ = osk::draw_overlay(&mut state, ui, &theme, s, screen, now, "Connect", Default::default());
+                        let panel = osk::painted_keyboard_rect(ui.ctx());
+                        let boxes = wifi_paint_editor(ui, &state, &theme, now, s, CornerRadius::same(4),
+                            theme.surface, &value, hint, Some("Synthetic retry"));
+                        sample = panel.zip(boxes);
+                    });
+                    textures.finish(&mut out);
+                    if n == 0 { continue; } // First real Area registration; assert both subsequent paint passes.
+                    let (keyboard, (edit, feedback)) = sample.expect("this pass painted both the keyboard and the Wi-Fi form");
+                    let feedback = feedback.unwrap();
+                    assert_eq!(keyboard.center().y < screen.center().y, expect_top);
+                    for (rect, wanted) in [(edit, value.as_str()), (feedback, "Synthetic retry")] {
+                        assert!(screen.contains_rect(rect) && rect.is_positive() && !rect.intersect(keyboard).is_positive());
+                        assert!(out.shapes.iter().any(|clipped| {
+                            let egui::Shape::Text(t) = &clipped.shape else { return false };
+                            let ink = t.galley.rect.translate(t.pos.to_vec2());
+                            t.galley.text() == wanted && rect.expand(1.0).contains_rect(ink)
+                                && clipped.clip_rect.expand(1.0).contains_rect(ink)
+                        }), "the current field or its inline feedback was not actually painted inside its band");
+                    }
+                    assert!(!out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+                        if t.galley.text() == "synthetic-fixture")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m44i_wifi_open_retires_draft_hits_and_accepts_only_explicit_connect() {
+        use crate::bigpicture::osk::OverlayAction;
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let mut psk = "synthetic-draft".to_owned();
+        let mut ssid = "Fictional".to_owned();
+        let (mut open, mut revealed, mut active, mut editing, mut error) = (false, true, 1, false, Some(t!("Enter a password or select an open network.").to_owned()));
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 360.));
+        let card = Rect::from_min_size(pos2(20., 2.), vec2(600.,350.));
+        let row = Rect::from_min_size(pos2(44.,126.), vec2(552.,46.));
+        let switch = Id::unique("wifi-hidden-open");
+        let reveal = Id::unique("wifi-show-password");
+        let submit = Id::unique("wifi-submit");
+        let mut requests = Vec::new();
+        let frame = |textures: &mut crate::test_textures::FrameTextures, requests: &mut Vec<_>, bp: &mut BigPicture, open: &mut bool, psk: &mut String, revealed: &mut bool,
+            active: &mut u8, editing: &mut bool, error: &mut Option<String>, dest, dir, a, x, events: Vec<Event>| {
+            if let Some(id) = dest { bp.focus.current = Some(id); }
+            let mut command = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui, dir, a);
+                command |= wifi_join_controls(bp, ui, row, card, 1., &::ui::Theme::default(), 1.,
+                    CornerRadius::same(4), Color32::WHITE, true, x, false, WifiJoinControls {
+                        hidden: true, open, password: psk, revealed, active, editing, error,
+                    });
+                bp.focus.end(&[switch], submit);
+            });
+            textures.finish(&mut out);
+            if command {
+                let (mode, requires) = wifi_join_security(net_diag::WifiSecurity::Wpa2, true, *open);
+                requests.push((mode, requires.then(|| psk.clone())));
+            }
+        };
+        macro_rules! step { ($id:expr,$dir:expr,$a:expr,$x:expr,$events:expr) => {
+            frame(&mut textures, &mut requests, &mut bp, &mut open, &mut psk, &mut revealed, &mut active, &mut editing, &mut error,
+                $id,$dir,$a,$x,$events)
+        } }
+        step!(Some(wifi_field(1)),None,false,false,vec![]);
+        let stale = crate::test_textures::last_pass_widget(&ctx, wifi_field(1)).unwrap().rect.center();
+        assert!(crate::test_textures::last_pass_widget(&ctx, reveal).is_some());
+        step!(Some(switch),None,true,false,vec![]);
+        assert!(open && psk.is_empty() && !revealed && !editing && error.is_none() && active == 0);
+        assert!(crate::test_textures::last_pass_widget(&ctx, wifi_field(1)).is_none());
+        assert!(crate::test_textures::last_pass_widget(&ctx, reveal).is_none());
+        for id in [wifi_field(1), reveal] {
+            step!(Some(id),None,true,true,vec![]);
+            assert!(open && !editing && !revealed && psk.is_empty());
+        }
+        step!(Some(switch),Some(crate::bigpicture::focus::Dir::Left),false,false,vec![]);
+        for pressed in [true,false] {
+            step!(None,None,false,false,vec![Event::PointerMoved(stale), Event::PointerButton {
+                pos: stale, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        assert!(!editing && open && psk.is_empty());
+        // The real physical and virtual paths may continue editing SSID, but
+        // neither Tab direction may open the retired destination.
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events: vec![
+            tab, Event::Text("A".into())], ..Default::default() }, |ui| {
+            wifi_edit_physical(&mut bp.osk, ui.ctx(), true, open, &mut active, &mut ssid, &mut psk);
+        });
+        textures.finish(&mut out);
+        assert_eq!((active,ssid.as_str(),psk.as_str()), (0,"FictionalA",""));
+        for action in [OverlayAction::Tab, OverlayAction::BackTab, OverlayAction::Char('B')] {
+            wifi_edit_action(&mut bp.osk, true, open, &mut active, &mut ssid, &mut psk, action);
+        }
+        assert_eq!((active,ssid.as_str(),psk.as_str()), (0,"FictionalAB",""));
+        // Send only to the mock sink above, never the system backend.
+        step!(Some(submit),None,true,false,vec![]);
+        step!(None,None,false,false,vec![]);
+        step!(Some(switch),None,true,false,vec![]);
+        assert!(!open && !revealed && !editing && active == 1 && psk.is_empty());
+        assert!(crate::test_textures::last_pass_widget(&ctx, wifi_field(1)).is_some());
+        assert!(crate::test_textures::last_pass_widget(&ctx, reveal).is_some());
+        assert_eq!(requests, [(net_diag::WifiSecurity::Open,None)]);
+
+        assert_eq!(active, 1); // Switching back to protected owns a fresh, empty Password field.
+        wifi_edit_action(&mut bp.osk, true, open, &mut active, &mut ssid, &mut psk, OverlayAction::Char('N'));
+        assert_eq!((active,ssid.as_str(),psk.as_str()), (1,"FictionalAB","N"));
+        assert_ne!(wifi_mask(&psk, revealed), psk);
+        bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid, security: net_diag::WifiSecurity::Wpa2,
+            psk, hidden: true, active_field: 1, osk_open: true, open_network: false, origin: WifiOrigin::Hidden,
+            scope: wifi_synthetic_visit(), scan_epoch: None, manual_retry: None, submitted_at: None, show_psk: false, error: None });
+        assert!(wifi_back(&mut bp));
+        assert!(matches!(bp.settings.wifi_modal, Some(WifiModalState::Connect { osk_open: false, .. })));
+        assert_eq!(bp.focus.current,Some(wifi_field(1)));
+        assert!(wifi_back(&mut bp));
+        assert!(bp.settings.wifi_modal.is_none());
+        assert_eq!(bp.focus.current,Some(wifi_row("net-wifi-hidden")));
     }
 
     #[test]
