@@ -2153,4 +2153,198 @@ pub(super) mod tests {
             live
         );
     }
+
+    #[test]
+    fn w53_m42n_osk_pickers_retire_combined_reflow_contacts_and_restore_the_opening_row() {
+        use super::super::dropdowns::{
+            capture_settings_dropdown, draw_settings_dropdown_host, settings_dropdown_open,
+            settings_picker_body, try_open_osk_position_row, try_open_osk_theme_row,
+        };
+        use super::super::super::Press;
+        use egui::{TouchDeviceId, TouchId, TouchPhase, pos2};
+
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+        let smaller = Rect::from_min_size(Pos2::ZERO, vec2(522.0, 370.0));
+        let old_body = full.with_max_y(full.bottom() - 36.0);
+        let new_body = smaller.with_max_y(smaller.bottom() - 90.0);
+        for (theme, scrim, escape) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let mut bp = boxed_bigpicture();
+            bp.open_settings_at(KEYBOARD, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            bp.settings.osk_prefs_loaded = true;
+            bp.settings.osk_prefs.position = OskPositionMode::ALL[0];
+            bp.settings.osk_prefs.theme = OskThemePreset::ALL[0];
+            bp.scroller("rows").pos = 27.0;
+            bp.scroller("rows").target = 53.0;
+
+            let before = bp.settings.osk_prefs.clone();
+            let (root, title, last) = if theme {
+                (theme_root_focus_id(), theme_title(), OskThemePreset::ALL.len() - 1)
+            } else {
+                (root_focus_id(), title(), OskPositionMode::ALL.len() - 1)
+            };
+            let target = Id::unique(("sp-dropdown-opt", title, last));
+            let target_label = if theme {
+                OskThemePreset::ALL[last].display_name(i18n::language())
+            } else {
+                OskPositionMode::ALL[last].display_name(i18n::language())
+            };
+            let writes = std::cell::RefCell::new(Vec::<OskPreferences>::new());
+            let mut time = 0.0;
+            let mut drive = |bp: &mut BigPicture,
+                             (viewport, body, scale): (Rect, Rect, f32),
+                             opening: bool,
+                             events: Vec<Event>,
+                             mut presses: Vec<(Press, bool)>| {
+                time += 0.21;
+                let mut hit = None;
+                let mut admitted = false;
+                let mut consumed = false;
+                let mut footer = false;
+                let mut result = Ok(false);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        time: Some(time),
+                        screen_rect: Some(viewport),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if opening {
+                            admitted = if theme {
+                                try_open_osk_theme_row(bp, &ctx, THEME_ROW_KEY, true, true)
+                            } else {
+                                try_open_osk_position_row(bp, &ctx, ROW_KEY, true, true)
+                            };
+                        }
+                        let frame = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                        consumed = frame.blocks_background && presses.is_empty();
+                        bp.focus.pause_frame();
+                        result = draw_settings_dropdown_host(
+                            bp, ui, settings_picker_body(viewport, body), scale, &frame,
+                            |_| footer = true,
+                            |next| writes.borrow_mut().push(next.clone()),
+                            |_, next| {
+                                writes.borrow_mut().push(next.clone());
+                                Ok(())
+                            },
+                        );
+                        hit = ctx.viewport(|v| v.this_pass.widgets.get(target).map(|r| r.interact_rect));
+                    },
+                );
+                textures.finish(&mut out);
+                assert_eq!(result.expect("in-memory writer"), footer);
+                assert!(consumed, "an open picker, including its closing frame, owns the input");
+                if opening {
+                    assert!(admitted);
+                }
+                let label_inside_hit = hit.is_some_and(|hit| {
+                    out.shapes.iter().any(|clipped| {
+                        fn contains_label(shape: &egui::Shape, label: &str, visible: Rect) -> bool {
+                            match shape {
+                                egui::Shape::Text(text) if text.galley.text() == label => {
+                                    visible.contains(text.pos + text.galley.size() * 0.5)
+                                }
+                                egui::Shape::Vec(shapes) => shapes
+                                    .iter()
+                                    .any(|shape| contains_label(shape, label, visible)),
+                                _ => false,
+                            }
+                        }
+                        contains_label(&clipped.shape, target_label, clipped.clip_rect.intersect(hit))
+                    })
+                });
+                (hit, label_inside_hit)
+            };
+            let wide = (full, old_body, 1.0);
+            let narrow = (smaller, new_body, 1.42);
+            let logical = |bp: &BigPicture| {
+                if theme { bp.settings.osk_theme_dropdown.focus.current }
+                else { bp.settings.osk_position_dropdown.focus.current }
+            };
+            let a = (Press::A, false);
+            drive(&mut bp, wide, true, vec![], vec![]);
+            drive(&mut bp, wide, false, vec![], vec![]);
+            for _ in 0..last {
+                drive(&mut bp, wide, false, vec![], vec![(Press::Move(Dir::Down), false)]);
+            }
+            let (old_hit, _) = drive(&mut bp, wide, false, vec![], vec![]);
+            assert_eq!(logical(&bp), Some(target));
+            let old_hit = old_hit.expect("painted last option");
+            assert!(old_body.contains_rect(old_hit));
+            let pos = if scrim { pos2(8.0, 8.0) } else { old_hit.center() };
+            let touch = |pressed| vec![
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary,
+                    pressed, modifiers: Modifiers::NONE },
+            ];
+            drive(&mut bp, wide, false, touch(true), vec![]);
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+            // Change all three together and end the old contact in the same
+            // batch as A. Neither an option nor a retired scrim may close it.
+            drive(&mut bp, narrow, false, touch(false), vec![a]);
+            assert!(settings_dropdown_open(&bp));
+            assert!(writes.borrow().is_empty());
+            assert_eq!(bp.settings.osk_prefs, before);
+            let (new_hit, label) = drive(&mut bp, narrow, false, vec![], vec![]);
+            let new_hit = new_hit.expect("logical option revealed in the new body");
+            assert_eq!(logical(&bp), Some(target));
+            assert_ne!(new_hit, old_hit);
+            assert!(new_body.contains_rect(new_hit) && new_hit.is_positive());
+            assert!(label, "revealed option's actual label is within its live hit rectangle");
+            assert!(ctx.interactive_rects_last_pass().contains(&new_hit));
+
+            // The same real host consumes B/Escape before a simultaneous A.
+            let key = Event::Key {
+                key: Key::Escape, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE,
+            };
+            if escape {
+                drive(&mut bp, narrow, false, vec![key], vec![a]);
+            } else {
+                drive(&mut bp, narrow, false, vec![], vec![a, (Press::B, false)]);
+            }
+            assert!(writes.borrow().is_empty());
+            assert!(!settings_dropdown_open(&bp));
+            assert_eq!(bp.page(), Page::Settings);
+            assert_eq!(bp.focus.current, Some(root));
+
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 100);
+            drive(&mut bp, wide, true, vec![], vec![]);
+            drive(&mut bp, wide, false, vec![], vec![]);
+            for _ in 0..last {
+                drive(&mut bp, wide, false, vec![], vec![(Press::Move(Dir::Down), false)]);
+            }
+            assert_eq!(logical(&bp), Some(target));
+            drive(&mut bp, wide, false, vec![], vec![a]);
+            let after = bp.settings.osk_prefs.clone();
+            assert_eq!(*writes.borrow(), [after.clone()], "fresh confirmation saves once");
+            if theme {
+                assert_eq!(after.theme, OskThemePreset::ALL[last]);
+                assert_eq!(after.position, before.position);
+            } else {
+                assert_eq!(after.position, OskPositionMode::ALL[last]);
+                assert_eq!(after.theme, before.theme);
+            }
+            assert!(!settings_dropdown_open(&bp));
+            assert_eq!(bp.focus.current, Some(root));
+            assert_eq!(bp.scroller("rows").pos, 27.0);
+            assert_eq!(bp.scroller("rows").target, 53.0);
+        }
+    }
+
 }
