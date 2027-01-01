@@ -25,6 +25,26 @@ fn unix_seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+// On Linux Instant does not count time spent suspended. Keep a second,
+// monotonic boot-time deadline for presentation only; never use wall time to
+// extend cards or infer which launch owns an unlock.
+fn presentation_boottime() -> Option<Duration> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut raw = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime writes one initialized timespec.
+        (unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut raw) } == 0
+            && raw.tv_sec >= 0 && (0..1_000_000_000).contains(&raw.tv_nsec))
+            .then(|| Duration::new(raw.tv_sec as u64, raw.tv_nsec as u32))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+fn boot_remaining(deadline: Option<Duration>, now: Option<Duration>) -> Option<Duration> {
+    Some(deadline?.saturating_sub(now?))
+}
+
 fn dated_unlock_age(unlock_time: u64, received_unix: u64) -> Duration {
     // Immediate IPC notices can legitimately carry no timestamp. Do not guess
     // one from the session or change their existing launch/identity checks.
@@ -93,13 +113,15 @@ struct PendingAchievement {
     id: u64,
     // Source age if dated; otherwise the first qualified receipt time.
     admitted: Instant,
+    admission_boot_deadline: Option<Duration>,
     achievement: Achievement,
 }
 
 impl PendingAchievement {
-    fn is_fresh_at(&self, now: Instant) -> bool {
+    fn is_fresh_at(&self, now: Instant, boot: Option<Duration>) -> bool {
         now.checked_duration_since(self.admitted)
             .is_some_and(|age| age < PENDING_TOAST_TTL)
+            && !boot_remaining(self.admission_boot_deadline, boot).is_some_and(|left| left.is_zero())
     }
 }
 
@@ -111,9 +133,11 @@ struct ActiveAchievement {
     slot: usize,
     achievement: Achievement,
     admitted: Instant,
+    admission_boot_deadline: Option<Duration>,
     // The ROOT update offers the candidate before the game may paint it.
     // Until then, it consumes queue age, not on-screen time.
     visible_until: Cell<Option<Instant>>,
+    visible_boot_deadline: Cell<Option<Duration>>,
     // A verified screenshot can borrow the slot without replaying this card.
     // Once suspended, the original admission TTL is a hard presentation cap.
     screenshot_remaining: Cell<Option<Duration>>,
@@ -133,14 +157,33 @@ impl ActiveAchievement {
         if self.screenshot_yielded.get() { deadline.min(admission_deadline) } else { deadline }
     }
 
-    fn pause_for_screenshot_at(&self, now: Instant) {
+    fn boot_deadline(&self) -> Option<Duration> {
+        if self.screenshot_remaining.get().is_some() {
+            return self.admission_boot_deadline;
+        }
+        match (self.visible_boot_deadline.get(), self.admission_boot_deadline) {
+            (Some(visible), Some(admission)) if self.screenshot_yielded.get() => {
+                Some(visible.min(admission))
+            }
+            (visible, admission) => visible.or(admission),
+        }
+    }
+
+    fn remaining_at(&self, now: Instant, boot: Option<Duration>) -> Duration {
+        let mono = self.deadline().saturating_duration_since(now);
+        boot_remaining(self.boot_deadline(), boot).map_or(mono, |left| mono.min(left))
+    }
+
+    fn pause_for_screenshot_at(&self, now: Instant, boot: Option<Duration>) {
         if self.screenshot_remaining.get().is_some() {
             return;
         }
-        let Some(until) = self.visible_until.get() else { return; };
-        let Some(remaining) = until.checked_duration_since(now)
-            .filter(|remaining| !remaining.is_zero() && *remaining <= TOAST_DURATION) else { return; };
-        if now >= self.admitted + PENDING_TOAST_TTL {
+        let Some(_) = self.visible_until.get() else { return; };
+        let remaining = self.remaining_at(now, boot);
+        if remaining.is_zero() || remaining > TOAST_DURATION
+            || now >= self.admitted + PENDING_TOAST_TTL
+            || boot_remaining(self.admission_boot_deadline, boot).is_some_and(|left| left.is_zero())
+        {
             return;
         }
         self.screenshot_remaining.set(Some(remaining));
@@ -148,19 +191,26 @@ impl ActiveAchievement {
         self.wake_last_painter();
     }
 
+    #[cfg(test)]
     fn begin_paint_at(&self, now: Instant) -> Option<Duration> {
-        if now < self.admitted || now >= self.deadline() {
+        self.begin_paint_with_boot_at(now, None)
+    }
+
+    fn begin_paint_with_boot_at(&self, now: Instant, boot: Option<Duration>) -> Option<Duration> {
+        if now < self.admitted || self.remaining_at(now, boot).is_zero() {
             return None;
         }
-        if let Some(remaining) = self.screenshot_remaining.take() {
-            self.visible_until.set(Some(now + remaining));
-        }
-        let until = self.visible_until.get().unwrap_or_else(|| {
-            let until = now + TOAST_DURATION;
-            self.visible_until.set(Some(until));
-            until
+        let restart = self.screenshot_remaining.take().or_else(|| {
+            self.visible_until.get().is_none().then_some(TOAST_DURATION)
         });
-        Some(until.duration_since(now))
+        if let Some(duration) = restart {
+            self.visible_until.set(Some(now + duration));
+            self.visible_boot_deadline.set(boot.and_then(|stamp| stamp.checked_add(duration)));
+        }
+        let mono = self.visible_until.get()?.saturating_duration_since(now);
+        // Use the visible clock for fade, not the shorter screenshot hard cap.
+        Some(boot_remaining(self.visible_boot_deadline.get(), boot)
+            .map_or(mono, |left| mono.min(left)))
     }
 
     fn wake_last_painter(&self) {
@@ -455,12 +505,16 @@ impl Notifications {
     }
 
     pub(super) fn yield_to_verified_screenshot_at(&mut self, now: Instant) {
+        let boot = presentation_boottime();
         self.active.retain(|toast| {
-            if now >= toast.admitted + PENDING_TOAST_TTL || now >= toast.deadline() {
+            if now >= toast.admitted + PENDING_TOAST_TTL
+                || boot_remaining(toast.admission_boot_deadline, boot).is_some_and(|left| left.is_zero())
+                || toast.remaining_at(now, boot).is_zero()
+            {
                 toast.wake_last_painter();
                 false
             } else {
-                toast.pause_for_screenshot_at(now);
+                toast.pause_for_screenshot_at(now, boot);
                 true
             }
         });
@@ -536,15 +590,15 @@ impl Notifications {
         self.queue.len() + self.active.len()
     }
 
-    fn promote_waiting(&mut self, now: Instant) {
+    fn promote_waiting(&mut self, now: Instant, boot: Option<Duration>) {
         self.active.retain(|toast| {
-            if now >= toast.deadline() {
+            if toast.remaining_at(now, boot).is_zero() {
                 toast.wake_last_painter();
                 false
             } else { true }
         });
-        self.queue.retain(|toast| toast.is_fresh_at(now));
-        self.waiting.retain(|toast| toast.is_fresh_at(now));
+        self.queue.retain(|toast| toast.is_fresh_at(now, boot));
+        self.waiting.retain(|toast| toast.is_fresh_at(now, boot));
         while self.ready_len() < MAX_QUEUED_TOASTS {
             let Some(toast) = self.waiting.pop_front() else { break };
             // Promotion does not restart the original admission deadline.
@@ -553,6 +607,13 @@ impl Notifications {
     }
 
     fn queue_completion(&mut self, achievement: &Achievement, now: Instant, event_age: Duration) {
+        self.queue_completion_at(achievement, now, event_age, presentation_boottime());
+    }
+
+    fn queue_completion_at(
+        &mut self, achievement: &Achievement, now: Instant, event_age: Duration,
+        boot: Option<Duration>,
+    ) {
         // Poll replies may arrive late. Keep a dated completion's known age
         // when translating once into the monotonic presentation clock; a poll
         // response or later promotion is not a fresh unlock.
@@ -560,7 +621,7 @@ impl Notifications {
             return;
         }
         let Some(admitted) = now.checked_sub(event_age) else { return };
-        self.promote_waiting(now);
+        self.promote_waiting(now, boot);
         let ready = self.ready_len() < MAX_QUEUED_TOASTS;
         if !ready && self.waiting.len() >= MAX_WAITING_TOASTS {
             return;
@@ -571,7 +632,8 @@ impl Notifications {
         }
         let Some(id) = self.next_presentation_id.checked_add(1) else { return; };
         self.next_presentation_id = id;
-        let toast = PendingAchievement { id, admitted, achievement };
+        let admission_boot_deadline = boot.and_then(|stamp| stamp.checked_add(PENDING_TOAST_TTL - event_age));
+        let toast = PendingAchievement { id, admitted, admission_boot_deadline, achievement };
         if ready {
             self.queue.push_back(toast);
         } else {
@@ -646,6 +708,12 @@ impl Notifications {
     }
 
     fn advance(&mut self, now: Instant, visible: bool) -> Option<Instant> {
+        self.advance_with_boot_at(now, visible, presentation_boottime())
+    }
+
+    fn advance_with_boot_at(
+        &mut self, now: Instant, visible: bool, boot: Option<Duration>,
+    ) -> Option<Instant> {
         if self.quiet {
             self.clear_presentation();
             return None;
@@ -659,6 +727,7 @@ impl Notifications {
                     self.queue.push_front(PendingAchievement {
                         id: active.id,
                         admitted: active.admitted,
+                        admission_boot_deadline: active.admission_boot_deadline,
                         achievement: active.achievement,
                     });
                 } else {
@@ -666,7 +735,7 @@ impl Notifications {
                 }
             }
         }
-        self.promote_waiting(now);
+        self.promote_waiting(now, boot);
         while visible && self.active.len() < MAX_VISIBLE_TOASTS {
             let Some(slot) = (0..MAX_VISIBLE_TOASTS)
                 .find(|&slot| !self.active.iter().any(|toast| toast.slot == slot)) else { break; };
@@ -676,7 +745,9 @@ impl Notifications {
                 slot,
                 achievement: toast.achievement,
                 admitted: toast.admitted,
+                admission_boot_deadline: toast.admission_boot_deadline,
                 visible_until: Cell::default(),
+                visible_boot_deadline: Cell::default(),
                 screenshot_remaining: Cell::default(),
                 screenshot_yielded: Cell::default(),
                 paint_target: RefCell::default(),
@@ -728,19 +799,23 @@ impl Notifications {
     fn update_at(&mut self, visible: bool, ctx: &egui::Context, now: Instant) {
         self.root_ctx = Some(ctx.clone());
         let before = self.visible_signature_at(now);
-        let until = self.advance(now, visible);
+        let boot = presentation_boottime();
+        self.advance_with_boot_at(now, visible, boot);
         if before != self.visible_signature_at(now) {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if let Some(until) = until {
-            ctx.request_repaint_after_for(until.saturating_duration_since(now), egui::ViewportId::ROOT);
+        if let Some(delay) = self.active.iter().map(|toast| toast.remaining_at(now, boot)).min() {
+            ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
         }
     }
 
     fn visible_signature_at(&self, now: Instant) -> [u64; MAX_VISIBLE_TOASTS] {
         let mut ids = [0; MAX_VISIBLE_TOASTS];
         if !self.quiet {
-            for (slot, toast) in ids.iter_mut().zip(self.active.iter().filter(|toast| now < toast.deadline())) {
+            let boot = presentation_boottime();
+            for (slot, toast) in ids.iter_mut().zip(
+                self.active.iter().filter(|toast| !toast.remaining_at(now, boot).is_zero())
+            ) {
                 *slot = toast.id;
             }
         }
@@ -836,8 +911,9 @@ impl Notifications {
         let mut stack = StackFootprint::default();
         if self.quiet { return stack; }
         let steam = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx);
+        let boot = presentation_boottime();
         for active in &self.active {
-            if now >= active.deadline() {
+            if active.remaining_at(now, boot).is_zero() {
                 if let Some(root) = &self.root_ctx { root.request_repaint_of(egui::ViewportId::ROOT); }
                 continue;
             }
@@ -857,7 +933,7 @@ impl Notifications {
                 };
                 if !fits { break; }
             }
-            if let Some(resting) = self.show_card_at_time(active, ctx, theme, aperture, reduced_motion, now) {
+            if let Some(resting) = self.show_card_at_time(active, ctx, theme, aperture, reduced_motion, (now, boot)) {
                 let resting = resting.intersect(content);
                 if !resting.is_positive() { break; }
                 stack.occupied = Some(stack.occupied.map_or(resting, |old| old.union(resting)));
@@ -870,14 +946,14 @@ impl Notifications {
 
     fn show_card_at_time(
         &self, active: &ActiveAchievement, ctx: &egui::Context, theme: &Theme,
-        placement: ToastPlacement, reduced_motion: bool, now: Instant,
+        placement: ToastPlacement, reduced_motion: bool, (now, boot): (Instant, Option<Duration>),
     ) -> Option<Rect> {
         let achievement = &active.achievement;
         let content = placement.bounds;
         let was_unpainted = active.visible_until.get().is_none()
             || active.screenshot_remaining.get().is_some();
-        let Some(remaining) = active.begin_paint_at(now) else {
-            if now >= active.deadline()
+        let Some(remaining) = active.begin_paint_with_boot_at(now, boot) else {
+            if active.remaining_at(now, boot).is_zero()
                 && let Some(root_ctx) = self.root_ctx.as_ref()
             {
                 // A frame interruption past expiry must immediately wake ROOT
@@ -892,7 +968,7 @@ impl Notifications {
         let _ = active.paint_target.replace(Some((ctx.clone(), viewport)));
         // ROOT previously scheduled the pending deadline. The independent
         // game painter also needs the real expiry, even with reduced motion.
-        let expiry_delay = active.deadline().saturating_duration_since(now);
+        let expiry_delay = active.remaining_at(now, boot);
         ctx.request_repaint_after_for(expiry_delay, viewport);
         if was_unpainted
             && let Some(root_ctx) = self.root_ctx.as_ref()
@@ -1808,6 +1884,37 @@ mod tests {
                 assert!(expired.queue.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn m45x_covered_fifo_and_painted_card_expire_across_boot_clock_jump() {
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(50);
+        let boot = |seconds| Some(Duration::from_secs(seconds));
+        let award = |name: &str| Achievement { name: name.into(), unlocked: true, ..Default::default() };
+        n.queue_completion_at(&award("painted"), t0, Duration::ZERO, boot(100));
+        n.queue_completion_at(&award("covered"), t0, Duration::ZERO, boot(100));
+        n.advance_with_boot_at(t0, false, boot(100));
+        assert_eq!(n.queue.len(), 2);
+        n.advance_with_boot_at(t0, true, boot(100));
+        assert_eq!(n.active[0].begin_paint_with_boot_at(t0, boot(100)), Some(TOAST_DURATION));
+
+        // Only 50 ms of CLOCK_MONOTONIC elapsed; six seconds passed on
+        // CLOCK_BOOTTIME. Rendering may run before ROOT finishes its pass.
+        assert_eq!(n.active[0].begin_paint_with_boot_at(t1, boot(106)), None, "the stale painted card must not replay on wake");
+        n.advance_with_boot_at(t1, false, boot(106));
+        assert_eq!(n.queue.len(), 1);
+        assert_eq!(n.queue[0].achievement.name, "covered");
+
+        // The still-valid covered card was not thrown away on the shorter
+        // suspend, but a later wake discards it before admitting a new offer.
+        n.queue_completion_at(&award("fresh"), t1, Duration::ZERO, boot(121));
+        n.advance_with_boot_at(t1, true, boot(121));
+        assert_eq!(n.active.len(), 1);
+        assert_eq!(n.active[0].achievement.name, "fresh");
+        assert_eq!(n.active[0].begin_paint_with_boot_at(t1, boot(121)), Some(TOAST_DURATION));
     }
 
     #[test]

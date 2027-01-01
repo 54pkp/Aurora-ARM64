@@ -9257,6 +9257,103 @@ mod uiw07_native_performance_tests {
     }
 
     #[test]
+    fn m45x_manual_frame_cap_is_owned_across_game_and_renderer_roundtrips() {
+        use FpsLimit::{Fps24, Fps60, Fps120, Off};
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Rejected, Restored, Unavailable};
+
+        let ui = egui::Context::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (a, sa) = w35_frame_limit_scope();
+        let b = NativePerfContext { app: a.app + 1, playing_revision: a.playing_revision + 1, ..a };
+        let sb = crate::overlay::ManagedRenderScope {
+            app_id: b.app, playing_revision: b.playing_revision, output_generation: sa.output_generation + 1,
+            peer_pid: sa.peer_pid + 1, ..sa
+        };
+        let a2 = NativePerfContext { playing_revision: b.playing_revision + 1, ..a };
+        let sa2 = crate::overlay::ManagedRenderScope {
+            playing_revision: a2.playing_revision, output_generation: sb.output_generation + 1,
+            peer_pid: sb.peer_pid + 1, peer_start_ticks: sb.peer_start_ticks + 1, ..sa
+        };
+
+        let mut store = ProfileStore::default();
+        assert!(store.update_active(None, |p| p.fps_limit = Fps60));
+        assert!(store.set_per_game_enabled(a.app, true));
+        assert!(store.set_per_game_enabled(b.app, true));
+        let limits = finite_fps_limits();
+        let selection = |store: &ProfileStore, app| FpsSelection::new(
+            store.active_profile(Some(app)).fps_limit, store.remembered_fps(Some(app)), &limits,
+        ).unwrap();
+        let edit = |store: &mut ProfileStore, app, rail, disabled, expected| {
+            let target = selection(store, app).edit(rail, disabled, &limits);
+            assert_eq!(target, Some(expected));
+            assert!(store.update_active(Some(app), |p| p.fps_limit = target.unwrap()));
+        };
+        edit(&mut store, a.app, Some(Fps24), None, Fps24);
+        edit(&mut store, b.app, Some(Fps120), None, Fps120);
+
+        let select = |store: &ProfileStore, context: NativePerfContext, visit| {
+            begin_native_perf_drawer(&ui, visit);
+            let saved = store.launch_profile(Some(context.app), None);
+            select_native_perf_scoped(&ui, Some(context), Some(77), Some(saved));
+            assert_eq!(native_perf_selection_for_login(&ui, context, Some(77), Some(visit)), Some(saved));
+            saved.fps_limit
+        };
+        let source = Some(NoKnownProcessRequest);
+        let publish = |scope, visit, feedback, observed, now| publish_native_frame_limit_with(
+            &ui, scope, 77, Some(visit), Some((feedback, at(observed))), at(now), || source,
+        );
+        let phase = |target, ms| native_perf_state(&ui).frame_limit_at(target, at(ms)).1;
+
+        assert_eq!(select(&store, a, 9), Fps24);
+        let a24 = NativePerfFeedback { ticket: w18_ticket(a, sa.output_generation, 1),
+            desired: Fps24, phase: Applied { sequence: 10 } };
+        publish(sa, 9, a24, 0, 0);
+        assert_eq!(phase(Fps24, 0), a24.phase);
+
+        assert_eq!(select(&store, b, 10), Fps120);
+        publish(sa, 9, a24, 0, 1);
+        publish(sb, 10, a24, 0, 1);
+        assert_eq!(phase(Fps120, 1), Unavailable);
+        let b120 = NativePerfFeedback { ticket: w18_ticket(b, sb.output_generation, 2),
+            desired: Fps120, phase: Applied { sequence: 11 } };
+        publish(sb, 10, b120, 2, 2);
+        assert_eq!(phase(Fps120, 2), b120.phase);
+        let rejected = NativePerfFeedback { phase: Rejected, ..b120 };
+        publish(sb, 10, rejected, 3, 3);
+        publish(sb, 10, b120, 2, 4);
+        assert_eq!(phase(Fps120, 4), Rejected);
+        assert_eq!(selection(&store, b.app).selected, Fps120);
+
+        edit(&mut store, b.app, None, Some(true), Off);
+        assert_eq!(selection(&store, b.app).resume, Fps120);
+        assert_eq!(select(&store, b, 11), Off);
+        publish(sb, 10, b120, 2, 5);
+        assert_eq!(phase(Off, 5), Unavailable);
+        let release = NativePerfFeedback { ticket: w18_ticket(b, sb.output_generation, 3),
+            desired: Off, phase: Restored };
+        publish(sb, 11, release, 6, 6);
+        assert_eq!(phase(Off, 6), Restored);
+
+        assert_eq!(select(&store, a2, 12), Fps24);
+        publish(sb, 11, release, 6, 7);
+        publish(sa2, 12, a24, 0, 7);
+        assert_eq!(phase(Fps24, 7), Unavailable);
+        let a24_new = NativePerfFeedback { ticket: w18_ticket(a2, sa2.output_generation, 4),
+            phase: Applied { sequence: 12 }, ..a24 };
+        publish(sa2, 12, a24_new, 8, 8);
+        assert_eq!(phase(Fps24, 8), a24_new.phase);
+        assert_eq!(phase(Fps24, 8 + NATIVE_RENDER_FRESH.as_millis() as u64), Unavailable);
+        assert_eq!(store.active_profile(None).fps_limit, Fps60);
+        assert_eq!(selection(&store, a.app).selected, Fps24);
+        assert_eq!(selection(&store, b.app).selected, Off);
+        edit(&mut store, b.app, None, Some(false), Fps120);
+        assert_eq!(selection(&store, a.app).selected, Fps24);
+        assert_eq!(store.active_profile(None).fps_limit, Fps60);
+    }
+
+    #[test]
     fn w35_static_cap_60_stays_at_spawn_for_24_120_and_off() {
         use LaunchFrameLimitSource::AuroraStaticRequest;
         use super::super::perf_status::frame_limit_caption;

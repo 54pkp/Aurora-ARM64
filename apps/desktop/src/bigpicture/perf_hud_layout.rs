@@ -4936,6 +4936,120 @@ mod tests {
     }
 
     #[test]
+    fn m45x_managed_hud_quick_switch_restart_withdraws_old_ink_and_passes_input() {
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, Off};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let a = (42, 7);
+        let restarted = (42, 8); // Same title, but a different game launch.
+        let previous = HudObservation {
+            launch: a, native_mfps: Some(173_000), output_mfps: Some(287_000),
+            generated: Some(937), direct: None, upscale: UpscaleReadout::default(),
+        };
+        let native_only = HudObservation { output_mfps: None, generated: None, ..previous };
+        let fresh = HudObservation {
+            launch: restarted, native_mfps: Some(61_000), output_mfps: None,
+            generated: None, ..previous
+        };
+        let mut old_snapshot = PerfHudSnapshot::default();
+        for ms in [9.0, 27.0, 92.0] { old_snapshot.push_frametime(ms); }
+        let no_samples = PerfHudSnapshot::default();
+        let wide = vec2(960.0, 540.0);
+        let narrow = vec2(335.0, 180.0);
+        let point = pos2(32.0, 24.0);
+        let input_rect = Rect::from_min_size(pos2(22.0, 18.0), vec2(110.0, 42.0));
+        let input_id = Id::unique("m45x-hud-underlying-input");
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let mut clicks = 0;
+        let mut full_width = None;
+
+        // 4 -> 1 -> Off -> 3 on the same running game, then a same-title
+        // process restart. The outgoing receipt is deliberately still offered
+        // on a fresh paint; paint code must not treat it as evidence for B.
+        for (i, (level, launch, staged, size, ppp, tiny, expected, pointer)) in [
+            (FullVertical, a, Some(previous), wide, 1.0, false, Some("173"), None),
+            (FpsOnly, a, Some(native_only), wide, 1.0, false, Some("173"), Some(true)),
+            (Off, a, Some(previous), wide, 1.0, false, None, None),
+            (DetailVertical, a, None, narrow, 1.42, false, Some("--"), Some(false)),
+            (DetailVertical, restarted, Some(previous), narrow, 1.42, false, Some("--"), None),
+            (DetailVertical, restarted, Some(fresh), narrow, 1.42, true, None, None),
+            (DetailVertical, restarted, Some(fresh), narrow, 1.42, false, Some("61"), None),
+            (DetailVertical, restarted, None, narrow, 1.42, false, Some("--"), None),
+        ].into_iter().enumerate() {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(i as f64 * 0.01), ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            raw.events.push(egui::Event::PointerMoved(point));
+            if let Some(pressed) = pointer {
+                raw.events.push(egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut layout = None;
+            let mut clicked = false;
+            let snapshot = if i < 3 { &old_snapshot } else { &no_samples };
+            let mut out = ctx.run_ui(raw, |ui| {
+                clicked = ui.interact(input_rect, input_id, egui::Sense::click()).clicked();
+                if tiny {
+                    ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, vec2(8.0, 8.0)));
+                }
+                super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), ppp.min(1.5));
+                stage_standalone_observation(ui.ctx(), staged);
+                layout = with_native_passive_hud_paint(ui, None, None, || {
+                    paint_with_staged_observation(ui.ctx(), || {
+                        paint_perf_hud_for_managed_game(ui.ctx(), level, snapshot, HudCorner::TopLeft, launch)
+                    })
+                });
+            });
+            clicks += usize::from(clicked);
+            textures.with_frame(&mut out, |_, out| {
+                let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect();
+                let text: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                }).collect();
+                let Some(expected) = expected else {
+                    assert!(layout.is_none() && plates.is_empty() && text.is_empty(), "frame {i}");
+                    return;
+                };
+                let view = layout.as_ref().expect("current nonempty HUD frame");
+                assert_eq!(view.level, level);
+                assert_eq!(plates, [(view.panel_rect, view.panel_rect)], "frame {i}");
+                assert!(screen.expand(0.01).contains_rect(view.panel_rect), "frame {i}");
+                assert!(text.iter().any(|(value, _, _)| *value == expected), "frame {i}: {text:?}");
+                assert!(text.iter().all(|(_, ink, clip)| clip.expand(0.15).contains_rect(*ink)
+                    && view.panel_rect.expand(0.15).contains_rect(*ink)), "frame {i}: {text:?}");
+                if i == 0 {
+                    full_width = Some(view.panel_rect.width());
+                    assert!(view.sparkline_rect.is_some());
+                    assert!(view.panel_rect.contains(point), "pointer under visible HUD");
+                    assert!(text.iter().any(|(value, _, _)| *value == "287 FPS"));
+                } else if i == 1 {
+                    assert!(view.panel_rect.width() < full_width.unwrap());
+                    assert!(view.panel_rect.contains(point), "press starts under the visible pill");
+                    assert!(!text.iter().any(|(value, _, _)| *value == "287 FPS"));
+                } else if i >= 3 {
+                    assert!(view.sparkline_rect.is_none(), "no outgoing launch's plot: frame {i}");
+                    assert!(!text.iter().any(|(value, _, _)| ["173", "287 FPS", "937", "92.0 ms"].contains(value)),
+                        "outgoing reading in frame {i}: {text:?}");
+                }
+                let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                assert!(meshes.iter().any(|p| p.clip_rect == view.panel_rect
+                    && matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                        if m.vertices.iter().any(|v| v.color == fill))), "frame {i} plate mesh");
+            });
+            assert_eq!(clicks, usize::from(i >= 3), "underlying click must deliver exactly once, frame {i}");
+        }
+    }
+
+    #[test]
     fn m42b_managed_hud_rolling_level_clip_off_and_foreign_reopen() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();

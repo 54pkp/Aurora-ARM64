@@ -580,10 +580,27 @@ fn preview_settings(
     visual
 }
 
+fn vibrance_caption(value: f32) -> String { format!("{value:.2}×") }
+
+fn temperature_caption(value: u32) -> String { format!("{value}K") }
+
+fn preview_captions(control: Control) -> &'static [String] {
+    use std::sync::LazyLock;
+    static VIBRANCE: LazyLock<[String; DISPLAY_VIBRANCY_STEPS.len()]> =
+        LazyLock::new(|| DISPLAY_VIBRANCY_STEPS.map(vibrance_caption));
+    static TEMPERATURE: LazyLock<[String; color_pass::DISPLAY_TEMP_STEPS_K.len()]> =
+        LazyLock::new(|| color_pass::DISPLAY_TEMP_STEPS_K.map(temperature_caption));
+    match control {
+        Control::Vibrance => &*VIBRANCE,
+        Control::Temperature => &*TEMPERATURE,
+        _ => &[],
+    }
+}
+
 fn caption(control: Control, colors: color_pass::DisplayColorSettings) -> (&'static str, String) {
     match control {
-        Control::Vibrance => (t!("Color vibrancy"), format!("{:.2}×", colors.vibrancy)),
-        Control::Temperature => (t!("Color temperature"), format!("{}K", colors.temperature_k)),
+        Control::Vibrance => (t!("Color vibrancy"), vibrance_caption(colors.vibrancy)),
+        Control::Temperature => (t!("Color temperature"), temperature_caption(colors.temperature_k)),
         Control::Preset => (t!("Color Gamut Preset"), format!("‹ {} ›", color_preset_label(colors.preset))),
         Control::Reset => (t!("Reset Display Colors to Default"), String::new()),
         Control::Back => (t!("Back"), String::new()),
@@ -598,14 +615,17 @@ struct CaptionLayout {
 }
 
 fn caption_layout(p: &egui::Painter, font: &egui::FontId, label: &str, value: &str,
-    width: f32, gap: f32) -> CaptionLayout
+    width: f32, gap: f32, preview_values: &[String]) -> CaptionLayout
 {
     let measure = |text: &str, w: f32| p.layout(text.into(), font.clone(), Color32::WHITE, w).size();
     let label_size = measure(label, width);
-    // Keep the existing value/arrows together whenever they fit on their own.
-    // The small spare point avoids wrapping on an exact fractional glyph edge.
+    // Reserve every reachable drag value before acquiring a contact: the
+    // confirmed caption may have narrower digits than a speculative value.
+    // The number and hit geometry must stay independent throughout a drag.
+    let values = || std::iter::once(value).chain(preview_values.iter().map(String::as_str));
     let value_w = if value.is_empty() { 0.0 } else {
-        p.layout_no_wrap(value.into(), font.clone(), Color32::WHITE).size().x + 1.0
+        values().map(|s| p.layout_no_wrap(s.into(), font.clone(), Color32::WHITE).size().x)
+            .fold(0.0_f32, f32::max) + 1.0
     };
     let inline = !value.is_empty() && value_w + gap + label_size.x <= width
         && label_size.y <= p.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().y;
@@ -614,7 +634,10 @@ fn caption_layout(p: &egui::Painter, font: &egui::FontId, label: &str, value: &s
     let value_rect = if value.is_empty() { Rect::NOTHING } else {
         let w = value_w.min(width).max(1.0);
         let y = if inline { 0.0 } else { label_size.y + gap };
-        Rect::from_min_size(pos2(width - w, y), vec2(w, measure(value, w).y))
+        let h = if w >= value_w { measure(value, w).y } else {
+            values().map(|s| measure(s, w).y).fold(0.0_f32, f32::max)
+        };
+        Rect::from_min_size(pos2(width - w, y), vec2(w, h))
     };
     CaptionLayout { label: label_rect, value: value_rect, height: label_rect.bottom().max(value_rect.bottom()) }
 }
@@ -626,7 +649,7 @@ struct Layout {
 }
 
 fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
-    captions: &[(&str, String); 5], reason: Option<&str>) -> Layout
+    captions: &[(&str, String); 5], reason: Option<&str>, reserve_preview: bool) -> Layout
 {
     let margin = (24.0 * unit).min(area.width() * 0.06);
     let width = (area.width() - 2.0 * margin).max(1.0);
@@ -635,7 +658,8 @@ fn layout(p: &egui::Painter, area: Rect, unit: f32, font: &egui::FontId,
     let pad = (12.0 * unit).min(width * 0.07);
     let measure_caption = |c: Control, w: f32| {
         let (title, value) = &captions[c.index()];
-        caption_layout(p, font, title, value, (w - 2.0 * pad).max(1.0), gap)
+        let preview = if reserve_preview { preview_captions(c) } else { &[] };
+        caption_layout(p, font, title, value, (w - 2.0 * pad).max(1.0), gap, preview)
     };
     let title_h = p.layout(t!("Display colors").into(), font.clone(), Color32::WHITE, width).size().y + gap;
     let title = Rect::from_min_size(pos2(left, area.top() + gap), vec2(width, title_h));
@@ -802,7 +826,8 @@ fn draw_with_observation(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     } else {
         readouts.push('\n'); readouts.push_str(t!("Not confirmed"));
     }
-    let unscrolled = layout(&painter, area, unit, &font, &captions, Some(&readouts));
+    let unscrolled = layout(&painter, area, unit, &font, &captions, Some(&readouts),
+        current_values && shown_witness.editable);
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
     let focused_control = Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id()));
@@ -3231,7 +3256,7 @@ mod tests {
                 for width in [320.0, 620.0, 1040.0, 1920.0] {
                     let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0));
                     let laid = layout(ui.painter(), area, unit, &w::font(25.0*unit), &labels,
-                        Some("Le réglage des couleurs est suspendu; la sortie réelle n'est pas confirmée."));
+                        Some("Le réglage des couleurs est suspendu; la sortie réelle n'est pas confirmée."), true);
                     for i in 0..5 {
                         assert!(laid.cards[i].is_positive() && laid.cards[i].contains_rect(laid.targets[i]));
                         assert!(laid.targets[i].is_positive() && laid.cards[i].contains_rect(laid.labels[i]));
@@ -3262,6 +3287,77 @@ mod tests {
     }
 
     #[test]
+    fn w53_color_editor_wide_drag_glyphs_stay_above_the_same_clickable_rails() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // The store accepts exact values between notches. The on-drag
+            // endpoint has substantially wider digits in the bundled face.
+            let titles = [t!("Color vibrancy"), t!("Color temperature"), t!("Color Gamut Preset"),
+                t!("Reset Display Colors to Default"), t!("Back")];
+            let captions = ["1.11×", "6500K", "‹ Custom ›", "", ""];
+            let captions = std::array::from_fn(|i| (titles[i], captions[i].to_owned()));
+            for (unit, text_scale) in [(1.0, 1.0), (1.0, 1.5), (1.42, 1.5)] {
+                let font = w::font(18.0 * unit * text_scale);
+                for width in [260.0, 320.0, 620.0, 1040.0] {
+                    let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 240.0));
+                    let laid = layout(ui.painter(), area, unit, &font, &captions, None, true);
+                    let ready = laid.targets;
+                    for control in [Control::Vibrance, Control::Temperature] {
+                        let i = control.index();
+                        let slot = laid.values[i];
+                        let (left, right, _) = rail_segment(ready[i], unit);
+                        assert!(left.x < right.x && ready[i].contains(left) && ready[i].contains(right));
+                        for value in preview_captions(control) {
+                            let galley = ui.painter().layout(value.clone(), font.clone(), Color32::WHITE, slot.width());
+                            let ink = Rect::from_min_size(slot.min, galley.size());
+                            assert!(slot.expand(0.01).contains_rect(ink),
+                                "narrow caption cannot wrap past the reserved height: {value}");
+                            assert!(ink.bottom() <= ready[i].top());
+                            assert_eq!(galley.text(), value);
+                            ui.painter().galley(slot.min, galley, Color32::WHITE);
+                        }
+                        // Reveal this card with the same translation that the
+                        // editor applies after scrolling, without clipping any
+                        // part of the registered hit rectangle.
+                        let shift = vec2(0.0, area.top() - laid.cards[i].top());
+                        let targets = ready.map(|r| r.translate(shift));
+                        let visible = laid.cards.map(|r| area.contains_rect(r.translate(shift)));
+                        if unit == 1.0 && text_scale == 1.5 {
+                            assert!(visible[i], "150% reference-scale narrow lane must be clickable");
+                        }
+                        let geometry = Geometry { area, pixels_per_point: 1.0, unit, text_scale,
+                            cards: laid.cards, targets: ready };
+                        let witness = sample_witness();
+                        let shown = |frame| Presentation { frame, geometry, witness,
+                            targets, visible, focus: Some(control), active: true };
+                        let (a, b, _) = rail_segment(targets[i], unit);
+                        let down = PointerInput { down: true, pressed: true, released: false,
+                            position: Some(a.lerp(b, 0.5)) };
+                        let up = PointerInput { down: false, pressed: false, released: true, position: Some(b) };
+                        for stale in [false, true] {
+                            let mut gate = InputGate::default();
+                            assert!(!gate.begin(shown(1), idle()));
+                            gate.finish(shown(1));
+                            assert!(gate.begin(shown(2), down));
+                            assert_eq!(gate.pointer(shown(2), true, down, Some(control)), None);
+                            gate.finish(shown(2));
+                            let next = if stale {
+                                Presentation { geometry: Geometry { text_scale: text_scale + 0.01,
+                                    ..geometry }, ..shown(3) }
+                            } else { shown(3) };
+                            let ok = gate.begin(next, up);
+                            assert_eq!(gate.pointer(next, ok, up, None),
+                                if stale || !visible[i] { None } else { Some((control, 1.0)) });
+                        }
+                    }
+                }
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+    }
+
+    #[test]
     fn w52_color_editor_short_view_reflow_reveals_same_back_without_eating_manual_scroll() {
         use crate::bigpicture::focus::Scroller;
         let ctx = egui::Context::default();
@@ -3275,7 +3371,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let geo = |area: Rect, ppp, unit, text_scale: f32| {
                 let font = w::font(18.0 * unit * text_scale);
-                let laid = layout(ui.painter(), area, unit, &font, &captions, Some(readout));
+                let laid = layout(ui.painter(), area, unit, &font, &captions, Some(readout), true);
                 (Geometry { area, pixels_per_point: ppp, unit, text_scale,
                     cards: laid.cards, targets: laid.targets }, laid)
             };

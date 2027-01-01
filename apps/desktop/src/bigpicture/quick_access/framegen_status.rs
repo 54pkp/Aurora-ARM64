@@ -2357,6 +2357,91 @@ mod tests {
 }
 
 #[cfg(test)]
+mod m45x_vrr_osd_tests {
+    use super::*;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    #[test]
+    fn m45x_qam_and_standalone_rates_stay_independent_through_reconnect_pause_and_scope_loss() {
+        let wall = UNIX_EPOCH + Duration::from_secs(600);
+        let mono = Instant::now();
+        let ms = Duration::from_millis(1);
+        let key = (42, 5);
+        let mut life = ReportLifetime::default();
+        let mut epoch = QamReportEpoch::default();
+        let mut counter = QamCounterWindow::default();
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(key), Some(7), StandaloneRead::ReportOnly, wall, mono);
+        let report = |stamp: u32, tick: u32, raw: &str| {
+            let when = wall + stamp * ms;
+            let raw = format!(r#"{{"app_id":"42","launch_revision":5,"fg_active":true,"multiplier":4,{raw}}}"#);
+            let parsed = parse_current_file(raw.as_bytes(), key, wall, when, wall + tick * ms)?;
+            Some((when, parsed.seal_sample(when, wall + tick * ms, mono + tick * ms)?))
+        };
+        let project = |life: &mut ReportLifetime, epoch: &mut QamReportEpoch,
+                       counter: &mut QamCounterWindow, hud: &mut StandaloneHudSampler,
+                       since: u32, tick: u32, sample, expected: [Option<u32>; 2],
+                       count: Option<u64>, labels: [&str; 3]| {
+            let now = mono + tick * ms;
+            let wall_now = wall + tick * ms;
+            let mut snap = FrameGenSnapshot { launch: Some(key), report: sample, ..Default::default() };
+            let sample_for_qam = snap.take_qam_readout_at(key, wall + since * ms, wall_now, now)
+                .filter(|&(stamp, r)| epoch.allows(stamp, r));
+            let qam = life.read_qam(sample_for_qam, key, now, wall_now);
+            let advancing = counter.observe(qam.map(|(stamp, r, _)| (stamp, r)));
+            assert!(epoch.confirm(qam.map(|(stamp, _, until)| (stamp, until)), now));
+            let qam = qam.map(|(_, mut r, _)| {
+                if !advancing && r.generated_count != Some(0) { r.generated_count = None; }
+                r
+            });
+            hud.observed = Some(Observed {
+                launch: key, output_generation: hud.output_generation, at: now, layer: sample, direct: None,
+            });
+            let (metrics, standalone, _) = hud.readout_at(key, now, wall_now);
+            let rates = |r: Option<LayerReport>| [r.and_then(|r| r.native_mfps), r.and_then(|r| r.output_mfps)];
+            assert_eq!(rates(qam), expected, "QAM tick {tick}");
+            assert_eq!(rates(standalone), expected, "HUD tick {tick}");
+            assert_eq!(metrics.output_fps, expected[1].map(|rate| rate as f32 / 1000.0));
+            assert_eq!(metrics.generated, count, "HUD counter at tick {tick}");
+            assert_eq!(qam.and_then(|r| r.generated_count), count, "QAM counter at tick {tick}");
+            assert_eq!(layer_readouts(qam), labels, "formatted QAM at tick {tick}");
+        };
+        let missing = t!("Not measured");
+        let first = report(1, 1, r#""native_fps":40.24,"output_fps":80.5,"actual_gen_frames":30"#);
+        let transient = report(2, 2, r#""native_fps":24.0,"output_fps":70.0,"actual_gen_frames":31"#);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 0, 1, first,
+            [Some(40_240), Some(80_500)], None, ["40.2", "80.5", missing]);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 0, 2, transient,
+            [Some(24_000), Some(70_000)], Some(31), ["24.0", "70.0", "31"]);
+        // Same output measurement is never refreshed by repaint or receipt retries.
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 0, 5002, transient,
+            [None, None], None, [missing; 3]);
+
+        hud.hide();
+        hud.select_scope(Some(key), Some(8), StandaloneRead::ReportOnly, wall + 5003 * ms, mono + 5003 * ms);
+        epoch.output_boundary(mono + 5003 * ms);
+        life = ReportLifetime::default();
+        counter = QamCounterWindow::default();
+        let boundary = report(5003, 5004, r#""native_fps":40,"output_fps":160,"actual_gen_frames":32"#);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 5003, 5004, boundary,
+            [None, None], None, [missing; 3]);
+        assert!(report(5006, 5005, r#""native_fps":0,"output_fps":0"#).is_none());
+        assert!(parse_layer_report(
+            br#"{"app_id":"42","launch_revision":4,"fg_active":true,"native_fps":60,"output_fps":240}"#,
+            key).is_none());
+        let pause = report(5006, 5006, r#""native_fps":0,"output_fps":-1,"actual_gen_frames":33"#);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 5003, 5006, pause,
+            [Some(0), None], None, ["0.0", missing, missing]);
+        let recovered = report(5007, 5007, r#""native_fps":59.0,"output_fps":107.0,"actual_gen_frames":34"#);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 5003, 5007, recovered,
+            [Some(59_000), Some(107_000)], None, ["59.0", "107.0", missing]);
+        let advanced = report(5008, 5008, r#""native_fps":59.0,"output_fps":109.0,"actual_gen_frames":35"#);
+        project(&mut life, &mut epoch, &mut counter, &mut hud, 5003, 5008, advanced,
+            [Some(59_000), Some(109_000)], Some(35), ["59.0", "109.0", "35"]);
+    }
+}
+
+#[cfg(test)]
 mod w21_launch_scope_tests {
     use super::*;
     #[test]

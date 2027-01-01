@@ -941,6 +941,71 @@ mod tests {
     }
 
     #[test]
+    fn w53_public_shot_late_first_completion_cannot_use_refocused_second_ticket() {
+        let t = Instant::now();
+        let transition = t + ROOT_TICK;
+        let id = public_identity();
+        // The renderer may look identical after focus comes back. The ROOT
+        // publication, not the equal-looking renderer proof, owns the request.
+        for next in [id, Identity {
+            app: id.app + 1,
+            revision: id.revision + 1,
+            game_instance: id.game_instance + 1,
+            ..id
+        }] {
+            let mut route = Route::default();
+            route.publish_witnessed(Some((id, t)), t);
+            assert!(route.request(t));
+            let a = route.pending(t).unwrap();
+            let old_scope = scope();
+            let old_proof = proof();
+            assert!(route.begin_public(a, old_scope.clone(), old_proof, t));
+            assert!(route.accept_public(a, &old_scope, old_proof, t));
+
+            // Losing ROOT authority hides/cancels A's session even if its
+            // worker already has a result. No late result is a save receipt.
+            route.publish_witnessed(None, transition);
+            assert!(!public_commit_proven(&route, a, old_proof, transition, true, false));
+            assert!(!route.consume_public_receipt(a, old_proof, transition));
+            assert!(!route.request(transition));
+
+            let next_launch = if next == id { t } else { transition };
+            route.publish_witnessed(Some((next, next_launch)), transition);
+            assert!(route.request(transition));
+            let b = route.pending(transition).unwrap();
+            assert_ne!(a.request_id(), b.request_id());
+            assert_eq!(b.launch, next_launch);
+            let next_scope = RecordingScope {
+                app_id: next.app,
+                session: next.revision,
+                ..scope()
+            };
+            let next_proof = PublicProof {
+                scope: ManagedRenderScope {
+                    app_id: next.app,
+                    playing_revision: next.revision,
+                    ..old_proof.scope
+                },
+                ..old_proof
+            };
+            assert!(route.begin_public(b, next_scope.clone(), next_proof, transition));
+            assert!(!route.consume_public_receipt(b, next_proof, transition)); // no accepted frame yet
+            assert!(route.accept_public(b, &next_scope, next_proof, transition));
+
+            // A's delayed first frame, success receipt, and retirement each
+            // fail without consuming or reassigning B (even with B's proof).
+            assert!(!route.accept_public(a, &next_scope, next_proof, transition));
+            assert!(!route.consume_public_receipt(a, next_proof, transition));
+            route.finish(a);
+            assert!(!public_commit_proven(&route, b, next_proof, transition, false, false));
+            assert!(!public_commit_proven(&route, b, next_proof, transition, true, true));
+            assert!(public_commit_proven(&route, b, next_proof, transition, true, false));
+            assert!(route.consume_public_receipt(b, next_proof, transition));
+            assert!(!route.consume_public_receipt(b, next_proof, transition));
+        }
+    }
+
+    #[test]
     fn w53_shot_commit_errors_use_localized_safe_messages_without_raw_paths() {
         let cases = [
             (CommitFailure::Revoked, "Game screenshot permission missing or expired."),

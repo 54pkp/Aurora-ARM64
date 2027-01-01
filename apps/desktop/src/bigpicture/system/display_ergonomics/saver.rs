@@ -145,16 +145,19 @@ struct Ticket {
     id: u64,
     saving: bool,
     requested: Instant,
+    wake: u64,
 }
 
 impl Ticket {
-    fn fresh(self, now: Instant) -> bool {
-        now.checked_duration_since(self.requested).is_some_and(|age| age < MAX_AGE)
+    fn fresh(self, now: Instant, wake: u64) -> bool {
+        self.wake == wake
+            && now.checked_duration_since(self.requested).is_some_and(|age| age < MAX_AGE)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Cache {
+    wake: u64,
     observed: Option<Policy>,
     sampled: Option<Instant>,
     last_attempt: Option<Instant>,
@@ -166,16 +169,36 @@ struct Cache {
     failed: bool,
 }
 
-fn new_ticket(saving: bool, requested: Instant) -> Ticket {
+fn new_ticket(saving: bool, requested: Instant, wake: u64) -> Ticket {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    Ticket { id: SEQ.fetch_add(1, Ordering::Relaxed), saving, requested }
+    Ticket { id: SEQ.fetch_add(1, Ordering::Relaxed), saving, requested, wake }
+}
+
+fn wake_epoch() -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { 0 }
 }
 
 impl Cache {
+    fn observe_wake(&mut self, wake: u64) -> bool {
+        if self.wake == wake { return false; }
+        self.wake = wake;
+        self.observed = None;
+        self.sampled = None;
+        self.last_attempt = None;
+        self.failed = false;
+        // Retain outstanding I/O slots, not their presentation authority.
+        // In particular an in-flight save must finish before a new read can
+        // establish what was actually persisted.
+        true
+    }
+
     fn snapshot(self, now: Instant) -> Snapshot {
         let fresh = self.sampled.is_some_and(|at| now.saturating_duration_since(at) < MAX_AGE);
-        let active = self.pending.filter(|ticket| ticket.fresh(now));
-        let overdue = self.pending.is_some() && active.is_none();
+        let active = self.pending.filter(|ticket| ticket.fresh(now, self.wake));
+        let overdue = self.pending.is_some_and(|ticket| ticket.wake == self.wake) && active.is_none();
         Snapshot {
             policy: self.observed.filter(|_| fresh),
             busy: active.is_some(),
@@ -185,15 +208,15 @@ impl Cache {
         }
     }
 
+    fn read_ready(self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|at| now.saturating_duration_since(at) >= POLL)
+            && self.pending.is_none_or(|p| !p.saving && !p.fresh(now, self.wake) && self.retired_read.is_none())
+    }
+
     fn begin_read(&mut self, now: Instant) -> Option<Ticket> {
-        if self.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < POLL) {
-            return None;
-        }
-        if let Some(pending) = self.pending {
-            if pending.saving || pending.fresh(now) || self.retired_read.is_some() { return None; }
-            self.retired_read = Some(pending);
-        }
-        let ticket = new_ticket(false, now);
+        if !self.read_ready(now) { return None; }
+        if let Some(pending) = self.pending { self.retired_read = Some(pending); }
+        let ticket = new_ticket(false, now, self.wake);
         self.pending = Some(ticket);
         self.last_attempt = Some(now);
         Some(ticket)
@@ -213,7 +236,7 @@ impl Cache {
         // The save worker compares against disk; the old read ticket cannot
         // publish after this explicit edit claims the slot.
         self.retired_read = self.pending.take().or(self.retired_read);
-        let ticket = new_ticket(true, now);
+        let ticket = new_ticket(true, now, self.wake);
         self.pending = Some(ticket);
         self.last_attempt = Some(now);
         Some((ticket, Work::Save { before, after }))
@@ -226,7 +249,8 @@ impl Cache {
         }
         if self.pending != Some(ticket) { return false; }
         self.pending = None;
-        if !ticket.fresh(now) {
+        if ticket.wake != self.wake { return true; } // Capacity only, not evidence.
+        if !ticket.fresh(now, self.wake) {
             // Especially for a timed-out save, completion says only that I/O
             // ended. A new passive read must establish any disk authority.
             self.observed = None;
@@ -247,6 +271,20 @@ impl Cache {
         }
         true
     }
+
+    // Persistence always retains accepted state even when repaint is not
+    // useful. In particular a passive read of the same confirmed policy is
+    // invisible: only an unknown value uses the loading indicator.
+    fn apply_worker_receipt(&mut self, ticket: Ticket, receipt: Receipt, now: Instant, wake: u64) -> (bool, bool) {
+        let wake_changed = self.observe_wake(wake);
+        let visible = |s: Snapshot| (s.policy, s.saving, s.failed, s.revision, s.busy && s.policy.is_none());
+        let before = visible(self.snapshot(now));
+        let read_was_ready = self.read_ready(now);
+        let accepted = self.finish(ticket, receipt, now);
+        let repaint = wake_changed || (accepted && (before != visible(self.snapshot(now))
+            || (!read_was_ready && self.read_ready(now))));
+        (wake_changed || accepted, repaint)
+    }
 }
 
 fn cache_id() -> egui::Id { egui::Id::unique("aurora-owned-game-saver-preference-1") }
@@ -255,9 +293,9 @@ fn complete(ctx: &egui::Context, ticket: Ticket, receipt: Receipt) {
     let now = Instant::now();
     let changed = ctx.data_mut(|d| {
         let Some(mut cache) = d.get_temp::<Cache>(cache_id()) else { return false; };
-        if !cache.finish(ticket, receipt, now) { return false; }
-        d.insert_temp(cache_id(), cache);
-        true
+        let (accepted, repaint) = cache.apply_worker_receipt(ticket, receipt, now, wake_epoch());
+        if accepted { d.insert_temp(cache_id(), cache); }
+        repaint
     });
     if changed { ctx.request_repaint(); }
 }
@@ -272,8 +310,11 @@ fn path() -> PathBuf {
 fn launch(ctx: &egui::Context, ticket: Ticket, work: Work) {
     let worker_ctx = ctx.clone();
     let spawn = std::thread::Builder::new().name("aurora-saver-preference".into()).spawn(move || {
-        let receipt = std::panic::catch_unwind(|| perform_at(&path(), work))
-            .unwrap_or_else(|_| Receipt::unknown());
+        let receipt = if ticket.wake == wake_epoch() {
+            std::panic::catch_unwind(|| perform_at(&path(), work)).unwrap_or_else(|_| Receipt::unknown())
+        } else {
+            Receipt::unknown() // A queued operation must not begin in a new wake.
+        };
         complete(&worker_ctx, ticket, receipt);
     });
     if spawn.is_err() { complete(ctx, ticket, Receipt::unknown()); }
@@ -290,8 +331,9 @@ fn poll(ctx: &egui::Context) {
     let now = Instant::now();
     let ticket = ctx.data_mut(|d| {
         let mut cache = d.get_temp::<Cache>(cache_id()).unwrap_or_default();
+        let changed = cache.observe_wake(wake_epoch());
         let ticket = cache.begin_read(now);
-        if ticket.is_some() { d.insert_temp(cache_id(), cache); }
+        if changed || ticket.is_some() { d.insert_temp(cache_id(), cache); }
         ticket
     });
     if let Some(ticket) = ticket { launch(ctx, ticket, Work::Read); }
@@ -299,7 +341,10 @@ fn poll(ctx: &egui::Context) {
 
 fn snapshot_now(ctx: &egui::Context) -> Snapshot {
     let now = Instant::now();
-    ctx.data(|d| d.get_temp::<Cache>(cache_id()).unwrap_or_default().snapshot(now))
+    ctx.data(|d| {
+        d.get_temp::<Cache>(cache_id()).filter(|cache| cache.wake == wake_epoch())
+            .unwrap_or_default().snapshot(now)
+    })
 }
 
 /// Runtime contract: read only a cached confirmed independent preference.
@@ -320,9 +365,10 @@ pub(crate) fn update(ctx: &egui::Context, expected: Snapshot, on_ac: bool, mins:
     let now = Instant::now();
     let operation = ctx.data_mut(|d| {
         let mut cache = d.get_temp::<Cache>(cache_id())?;
-        let operation = cache.begin_edit(expected, on_ac, mins, now)?;
-        d.insert_temp(cache_id(), cache);
-        Some(operation)
+        let changed = cache.observe_wake(wake_epoch());
+        let operation = cache.begin_edit(expected, on_ac, mins, now);
+        if changed || operation.is_some() { d.insert_temp(cache_id(), cache); }
+        operation
     });
     let Some((ticket, work)) = operation else { return false; };
     launch(ctx, ticket, work);
@@ -333,6 +379,100 @@ pub(crate) fn update(ctx: &egui::Context, expected: Snapshot, on_ac: bool, mins:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m45x_saver_wake_retires_confirmed_and_pending_read_without_growing_workers() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let before = Policy::default().edited(true, 5).unwrap();
+        let after = before.edited(true, 10).unwrap();
+        let receipt = |policy| Receipt { observed: Some(policy), failed: false };
+        let initial = cache.begin_read(at).unwrap();
+        assert!(cache.finish(initial, receipt(before), at));
+        let pre_wake = cache.snapshot(at);
+        let old_read = cache.begin_read(at + POLL).unwrap();
+        let wake_at = at + POLL + Duration::from_millis(1);
+        cache.observe_wake(1);
+        assert_eq!(cache.snapshot(wake_at).policy, None);
+        assert!(!cache.snapshot(wake_at).busy);
+        assert!(cache.begin_edit(pre_wake, false, 15, wake_at).is_none());
+        let fresh = cache.begin_read(wake_at).unwrap();
+        cache.observe_wake(2);
+        assert!(cache.begin_read(wake_at).is_none(), "two old I/Os remain bounded");
+        assert_eq!(cache.apply_worker_receipt(old_read, receipt(before), wake_at, 2), (true, true));
+        assert_eq!(cache.snapshot(wake_at).policy, None);
+        let newest = cache.begin_read(wake_at).unwrap();
+        assert!(cache.apply_worker_receipt(newest, receipt(after), wake_at, 2).1);
+        assert_eq!(cache.apply_worker_receipt(fresh, receipt(before), wake_at, 2), (true, false));
+        assert_eq!(cache.snapshot(wake_at).policy, Some(after));
+        assert!(cache.begin_edit(pre_wake, false, 15, wake_at).is_none());
+        assert!(cache.begin_edit(cache.snapshot(wake_at), false, 15, wake_at).is_some());
+    }
+
+    #[test]
+    fn m45x_saver_wake_while_saving_requires_fresh_readback_not_old_success() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let before = Policy::default();
+        let observed = |p| Receipt { observed: Some(p), failed: false };
+        let read = cache.begin_read(at).unwrap();
+        assert!(cache.finish(read, observed(before), at));
+        let old_review = cache.snapshot(at);
+        let (ticket, _) = cache.begin_edit(old_review, false, 15, at).unwrap();
+        let after = before.edited(false, 15).unwrap();
+        let resumed = at + Duration::from_secs(1);
+        cache.observe_wake(9);
+        let pending = cache.snapshot(resumed);
+        assert_eq!(pending.policy, None);
+        assert!(!pending.saving && !pending.busy);
+        assert!(cache.begin_read(resumed).is_none(), "do not race a disk save");
+        assert!(cache.begin_edit(old_review, true, 10, resumed).is_none());
+        assert_eq!(cache.apply_worker_receipt(ticket, observed(after), resumed, 9), (true, true));
+        assert_eq!(cache.snapshot(resumed).policy, None);
+        let recheck = cache.begin_read(resumed).unwrap();
+        assert!(cache.apply_worker_receipt(recheck, observed(after), resumed, 9).1);
+        assert_eq!(cache.snapshot(resumed).policy, Some(after));
+        assert!(cache.begin_edit(old_review, true, 10, resumed).is_none());
+    }
+
+    #[test]
+    fn m45x_saver_worker_first_after_wake_cannot_publish_and_releases_slot() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let read = cache.begin_read(at).unwrap();
+        let observed = Receipt { observed: Some(Policy::default()), failed: false };
+        let woke = at + Duration::from_millis(1);
+        assert_eq!(cache.apply_worker_receipt(read, observed, woke, 1), (true, true));
+        assert_eq!(cache.snapshot(woke).policy, None);
+        let current = cache.begin_read(woke).unwrap();
+        assert_eq!(cache.apply_worker_receipt(read, observed, woke, 1), (false, false));
+        assert!(cache.apply_worker_receipt(current, observed, woke, 1).1);
+        assert_eq!(cache.snapshot(woke).policy, observed.observed);
+    }
+
+    #[test]
+    fn m45x_saver_unchanged_worker_reply_refreshes_ttl_without_repaint() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let observed = Receipt { observed: Some(Policy::default()), failed: false };
+        let first = cache.begin_read(at).unwrap();
+        assert_eq!(cache.apply_worker_receipt(first, observed, at, 0), (true, true));
+        let first_review = cache.snapshot(at);
+        for i in 1..=4 {
+            let now = at + POLL * i;
+            let read = cache.begin_read(now).unwrap();
+            assert_eq!(cache.apply_worker_receipt(read, observed, now, 0), (true, false));
+            assert_eq!(cache.snapshot(now).revision, first_review.revision);
+        }
+        let now = at + POLL * 5;
+        let lost = cache.begin_read(now).unwrap();
+        assert!(cache.apply_worker_receipt(lost, Receipt::unknown(), now, 0).1);
+        assert_eq!(cache.snapshot(now).policy, None);
+        let recovered_at = now + POLL;
+        let recovered = cache.begin_read(recovered_at).unwrap();
+        assert!(cache.apply_worker_receipt(recovered, observed, recovered_at, 0).1);
+        assert_eq!(cache.snapshot(recovered_at).policy, observed.observed);
+    }
 
     #[test]
     fn w49_saver_defaults_off_and_exact_confirmed_cache_never_predicts_a_write() {

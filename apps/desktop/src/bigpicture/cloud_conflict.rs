@@ -3654,9 +3654,14 @@ pub(crate) fn show(
 
 
 fn reviewed_cloud_time(conflict: &model::CloudConflict, listed: &model::CloudFile) -> u64 {
-    // A nonzero timestamp on a different listed version is not an observed
-    // time for the copy under review. Both surfaces use the same proof.
-    if conflict.cloud_time == listed.time { listed.time } else { 0 }
+    // Timestamp granularity is one second: a different-sized object can
+    // carry the same time but cannot testify to the version under review.
+    // Keep timestamp and byte readback on the same version boundary.
+    if conflict.cloud_time == listed.time && conflict.cloud_size == listed.size {
+        listed.time
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -7376,13 +7381,45 @@ mod tests {
     }
 
     #[test]
+    fn m45x_cloud_conflict_does_not_paint_same_second_from_another_version() {
+        let report = sample_report(true);
+        let c = &report.conflicts[0];
+        let exact = &report.files[0];
+        let other = model::CloudFile { size: exact.size + 1, ..exact.clone() };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 410.0));
+        let unknown = format!("{} · {}", timestamp_label(0), review_size_label(None));
+        let known = timestamp_label(exact.time);
+        for (source, complete) in [(exact, true), (&other, false), (exact, true)] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_conflict_file(ui, c, Some(source), false, 1.0, Color32::WHITE, Color32::GRAY, Color32::BLUE);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut output);
+            let displayed = |needle: &str| output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                    !text.galley.elided
+                        && shape.clip_rect.contains_rect(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => false,
+            });
+            assert_eq!(displayed(&known), complete);
+            assert_eq!(displayed(&unknown), !complete);
+            assert!(displayed(t!("Local saves")) && displayed(t!("Cloud saves")));
+        }
+    }
+
+    #[test]
     fn w52_mixed_cloud_version_never_supplies_the_reviewed_time_or_size() {
         let mut report = sample_report(true);
-        let known = report.files[0].time;
+        let known_time = report.files[0].time;
+        let known_size = report.files[0].size;
         let exact = ConflictSummary::from_report(&report, DriveLocation::Internal);
         assert!(exact.cloud_latest_time > 0 && exact.can_use_cloud);
-        for unproven in [0, known - 1] {
-            report.conflicts[0].cloud_time = unproven;
+        for (time, size) in [(0, known_size), (known_time - 1, known_size),
+            (known_time, known_size + 1)]
+        {
+            report.conflicts[0].cloud_time = time;
+            report.conflicts[0].cloud_size = size;
             let summary = ConflictSummary::from_report(&report, DriveLocation::Internal);
             assert_eq!(summary.cloud_latest_time, 0);
             assert_eq!(summary.cloud_file_count, 2, "unverified is not absent");
@@ -7392,6 +7429,11 @@ mod tests {
                 review_cloud_file_label(&report.conflicts[0], report.files.first()),
                 format!("{} · {}", timestamp_label(0), review_size_label(None)),
             );
+            let (cloud, local) =
+                review_file_version_labels(&report.conflicts[0], report.files.first());
+            assert_eq!(cloud, format!("{} · {}", timestamp_label(0), review_size_label(None)));
+            assert_eq!(local, format!("{} · {}", timestamp_label(report.conflicts[0].local_time),
+                ui::bytes(report.conflicts[0].local_size)));
             assert_eq!(summary.local_latest_time, exact.local_latest_time);
             assert_eq!(summary.local_size_label(), exact.local_size_label());
         }

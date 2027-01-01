@@ -4756,7 +4756,12 @@ fn handle_steam_launch_input_with_skip(
 ) -> Option<ProgressAction> {
     let (escape, confirm) = if focused && pad.is_some() {
         ctx.input_mut(|i| {
-            let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            // A held Back can span Waiting and the next actionable presentation.
+            // Drain repeats without treating them as another decision.
+            let esc = i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                key: egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
+            } if modifiers.matches_logically(egui::Modifiers::NONE)));
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
@@ -7822,6 +7827,35 @@ mod tests {
                 assert_eq!(has(abort_label.as_str()),action==Some(ProgressAction::Cancel));
             }
         }
+    }
+
+    #[test]
+    fn w53_steam_abort_held_back_cannot_dismiss_later_close_or_replay() {
+        use SteamLaunchAbort::*;
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut step = |abort, pressed, repeat, pad_back, expected| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape, physical_key: Some(Key::Escape),
+                    pressed, repeat, modifiers: Modifiers::NONE,
+                }],
+                focused: true,
+                ..Default::default()
+            }, |_| {
+                assert_eq!(handle_steam_launch_input(&ctx, abort, true, Some((0,false,pad_back))), expected);
+                assert!(!ctx.input(|i| i.key_pressed(Key::Escape)), "the edge must not leak to the next UI");
+            });
+            textures.finish(&mut out);
+        };
+        step(Enabled, true, false, false, Some(ProgressAction::Cancel));
+        step(Waiting, true, true, true, None);
+        // In the next interactive state the old held Escape is still
+        // consumed but cannot stand in for a real new Back.
+        step(CloseOnly, true, true, false, None);
+        step(CloseOnly, false, false, false, None);
+        step(CloseOnly, true, false, false, Some(ProgressAction::Close));
     }
 
     #[test]

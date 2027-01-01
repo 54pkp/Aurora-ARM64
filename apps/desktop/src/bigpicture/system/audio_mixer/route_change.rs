@@ -186,4 +186,97 @@ mod tests {
 
         assert!(!lost_proven_track(&old, &[b, a]));
     }
+
+    #[test]
+    fn m45x_hot_switch_and_rebuild_only_retire_the_exact_game_track() {
+        use super::super::{parse_pulse_stream_sample, set_sink_mute, set_stream_mute};
+
+        // Actual native Pulse parser, synthetic independently proved births and sinks.
+        fn pulse_row(id: u32, pid: u32, serial: u64, sink: u32, pct: u32, muted: bool) -> String {
+            let native = (pct * 65_536 + 50) / 100;
+            let mute = if muted { "yes" } else { "no" };
+            format!(
+                "Sink Input #{id}\nSink: {sink}\nMute: {mute}\nChannel Map: mono\n\
+                 Volume: mono: {native} / {pct}% / 0.0 dB\nProperties:\n\
+                 \t\tapplication.name = \"Same title\"\n\
+                 \t\tapplication.process.binary = \"player\"\n\
+                 \t\tsteam.app_id = \"42\"\n\
+                 \t\tpipewire.sec.pid = \"{pid}\"\n\
+                 \t\tobject.serial = \"{serial}\"\n"
+            )
+        }
+        let unrelated_pid = pulse_row(40, 20, 72, 9, 25, true);
+        let sibling = pulse_row(42, 19, 74, 9, 35, false);
+        let target = pulse_row(41, 19, 73, 9, 40, false);
+        let inventory = |target: &str| {
+            let mut sample = parse_pulse_stream_sample(&format!("{unrelated_pid}{target}{sibling}"));
+            for row in &mut sample.streams {
+                let receipt = row.pulse_receipt.as_mut().expect("synthetic route proof");
+                receipt.track_owner = Some(PulseTrackOwner {
+                    daemon_cookie: 7,
+                    process_start: if receipt.process_pid == Some(19) { 99 } else { 101 },
+                    sink_serial: if receipt.sink == 9 { 501 } else { 502 },
+                });
+            }
+            sample
+        };
+        let before = inventory(&target);
+        let settled = inventory(&pulse_row(41, 19, 73, 9, 60, true));
+        let moved = inventory(&pulse_row(41, 19, 73, 11, 60, true));
+        let rebuilt = inventory(&pulse_row(41, 19, 95, 11, 60, true));
+        let reused_by_other_process = inventory(&pulse_row(41, 29, 96, 11, 25, true));
+        let displayed_level = |row: &AppAudioStream| {
+            (row.observed_pulse_volume(), row.observed_pulse_mute())
+        };
+
+        assert!(before.streams.iter().all(|row| row.app_name == "Same title" && row.app_id == Some(42)));
+        assert_eq!(before.streams[1].pulse_receipt.unwrap().secure_process(),
+                   before.streams[2].pulse_receipt.unwrap().secure_process());
+        assert_ne!(before.streams[0].pulse_receipt.unwrap().secure_process(),
+                   before.streams[1].pulse_receipt.unwrap().secure_process());
+        assert!(!lost_proven_tracks(&before.streams, &settled.streams).any());
+        assert_eq!(displayed_level(&settled.streams[1]), (Some(60), Some(true)));
+
+        for pair in [(&settled, &moved), (&moved, &rebuilt), (&rebuilt, &reused_by_other_process)] {
+            let lost = lost_proven_tracks(&pair.0.streams, &pair.1.streams);
+            assert_eq!(lost.lost_ids, BTreeSet::from([41]));
+            assert!(!lost.unparseable);
+            assert_eq!(displayed_level(&pair.1.streams[0]), (Some(25), Some(true)));
+            assert_eq!(displayed_level(&pair.1.streams[2]), (Some(35), Some(false)));
+        }
+        let old = before.streams[1].pulse_receipt.unwrap();
+        let moved_receipt = moved.streams[1].pulse_receipt.unwrap();
+        let rebuilt_receipt = rebuilt.streams[1].pulse_receipt.unwrap();
+        assert_eq!(old.focus_identity(), moved_receipt.focus_identity());
+        assert!(!old.same_track(moved_receipt), "same focus never carries write authority");
+        assert_ne!(moved_receipt.focus_identity(), rebuilt_receipt.focus_identity());
+
+        // A same-route fresh gesture addresses the exact input and only its own levels.
+        // The system sink mute retains a separate native verb and unchanged target.
+        let (argv, _) = rebuilt.gains["41"].command("41", 60, 100).unwrap();
+        assert_eq!(argv.args, ["set-sink-input-volume", "41", "39322"]);
+        assert_eq!(set_stream_mute("41", false).unwrap().args, ["set-sink-input-mute", "41", "0"]);
+        assert_eq!(set_sink_mute("11", false).unwrap().args, ["set-sink-mute", "11", "0"]);
+    }
+
+    #[test]
+    fn m45x_new_valid_readback_does_not_erase_an_intermediate_level_gap() {
+        let current = track("41", 73, 11, 502);
+        let same_process = track("42", 74, 11, 502);
+        let baseline = [current.clone(), same_process.clone()];
+        for (observed_gain, observed_mute) in [(false, Some(false)), (true, None)] {
+            let mut torn = current.clone();
+            let receipt = torn.pulse_receipt.as_mut().unwrap();
+            receipt.observed_gain = observed_gain;
+            receipt.observed_mute = observed_mute;
+            let gap = [torn, same_process.clone()];
+            let loss = lost_proven_tracks(&baseline, &gap);
+            assert_eq!(loss.lost_ids, BTreeSet::from([41]));
+            assert!(!loss.unparseable);
+            assert!(!lost_proven_tracks(&gap, &baseline).any(),
+                "renewed levels are a new read, not another loss or a reversal of the recorded cutover");
+            assert_eq!(baseline[1].observed_pulse_mute(), Some(false));
+            assert_eq!(baseline[1].observed_pulse_volume(), Some(38));
+        }
+    }
 }
