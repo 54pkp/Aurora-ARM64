@@ -2274,6 +2274,108 @@ mod tests {
     }
 
 
+    // Use the same sanitized serde representation as save_config/load_config,
+    // in memory: no user preference, device or live settings singleton.
+    fn m46l_range_readback(config: GyroConfig) -> GyroConfig {
+        let bytes = serde_json::to_vec_pretty(&config.clamped()).unwrap();
+        serde_json::from_slice::<GyroConfig>(&bytes).unwrap().clamped()
+    }
+
+    #[test]
+    fn m46l_gyro_legal_endpoints_preserve_independent_units_and_inversion() {
+        for sensitivity in [MIN_SENSITIVITY, MAX_SENSITIVITY] {
+            for deadzone_deg_s in [MIN_DEADZONE_DEG_S, MAX_DEADZONE_DEG_S] {
+                for inversion in [AxisInversion { invert_x: true, invert_y: false },
+                    AxisInversion { invert_x: false, invert_y: true }] {
+                    let requested = GyroConfig { behavior: GyroBehavior::AsRightStick,
+                        sensitivity, deadzone_deg_s, inversion, ..Default::default() };
+                    let read = m46l_range_readback(requested);
+                    assert_eq!(read, requested);
+                    assert_eq!(GyroProcessor::new(read, true).config(), requested);
+                    let encoded = serde_json::to_value(read).unwrap();
+                    assert!(approx_eq(encoded["sensitivity"].as_f64().unwrap() as f32, sensitivity, 1e-6));
+                    assert!(approx_eq(encoded["deadzone_deg_s"].as_f64().unwrap() as f32, deadzone_deg_s, 1e-6));
+                    assert_eq!(encoded["inversion"]["invert_x"].as_bool(), Some(inversion.invert_x));
+                    assert_eq!(encoded["inversion"]["invert_y"].as_bool(), Some(inversion.invert_y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m46l_gyro_invalid_numeric_readback_changes_only_its_own_field() {
+        let inv = AxisInversion { invert_x: true, invert_y: false };
+        let base = GyroConfig { behavior: GyroBehavior::AsMouse, sensitivity: MAX_SENSITIVITY,
+            deadzone_deg_s: MIN_DEADZONE_DEG_S, inversion: inv, ..Default::default() };
+        let mut processor = GyroProcessor::new(base, true);
+        for (bad, expected) in [(f32::NAN, DEFAULT_SENSITIVITY), (f32::INFINITY, DEFAULT_SENSITIVITY),
+            (f32::NEG_INFINITY, DEFAULT_SENSITIVITY), (-3.0, MIN_SENSITIVITY), (300.0, MAX_SENSITIVITY)] {
+            let current = m46l_range_readback(GyroConfig { sensitivity: bad, ..base });
+            assert_eq!(current, GyroConfig { sensitivity: expected, ..base });
+            processor.set_config(current);
+            assert_eq!(processor.config(), current);
+        }
+        for (bad, expected) in [(f32::NAN, DEFAULT_DEADZONE_DEG_S), (f32::INFINITY, DEFAULT_DEADZONE_DEG_S),
+            (f32::NEG_INFINITY, DEFAULT_DEADZONE_DEG_S), (-3.0, MIN_DEADZONE_DEG_S), (300.0, MAX_DEADZONE_DEG_S)] {
+            let current = m46l_range_readback(GyroConfig { deadzone_deg_s: bad, ..base });
+            assert_eq!(current, GyroConfig { deadzone_deg_s: expected, ..base });
+            processor.set_config(current);
+            assert_eq!(processor.config(), current);
+        }
+        let signed_zero = m46l_range_readback(GyroConfig { deadzone_deg_s: -0.0, ..base });
+        assert_eq!(signed_zero.deadzone_deg_s.to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn m46l_gyro_readback_drives_physical_deadzone_then_gain_and_axis_sign() {
+        let trigger = GyroTriggerState::default();
+        let high = m46l_range_readback(GyroConfig { behavior: GyroBehavior::AsRightStick,
+            sensitivity: MAX_SENSITIVITY, deadzone_deg_s: MAX_DEADZONE_DEG_S,
+            inversion: AxisInversion { invert_x: false, invert_y: true }, ..Default::default() });
+        let mut processor = GyroProcessor::new(high, true);
+        for exact in [0.0, 44.9, 45.0] {
+            assert_eq!(processor.step([0.0, -exact, 0.0], trigger, 0.1),
+                GyroOutput::RightStick { x:0.0,y:0.0 });
+        }
+        // 60 physical deg/s minus 45 deg/s, then 5x, normalized by 90 deg/s.
+        let GyroOutput::RightStick{x,y} = processor.step([0.0,-60.0,0.0],trigger,0.1)
+            else { panic!("right stick") };
+        assert!(approx_eq(x,75.0/90.0,1e-5) && y == 0.0);
+        let GyroOutput::RightStick{x,y} = processor.step([60.0,0.0,0.0],trigger,0.1)
+            else { panic!("right stick") };
+        assert!(x == 0.0 && approx_eq(y,-75.0/90.0,1e-5));
+        let low = m46l_range_readback(GyroConfig { behavior: GyroBehavior::AsMouse,
+            sensitivity: MIN_SENSITIVITY, deadzone_deg_s: MIN_DEADZONE_DEG_S,
+            inversion: AxisInversion { invert_x: true, invert_y: false }, ..Default::default() });
+        processor.set_config(low);
+        let GyroOutput::MouseDelta{dx,dy} = processor.step([10.0,-20.0,0.0],trigger,0.1)
+            else { panic!("mouse") };
+        assert!(approx_eq(dx,-0.2,1e-5) && approx_eq(dy,-0.1,1e-5));
+        assert_eq!(processor.config(),low);
+    }
+
+    #[test]
+    fn m46l_gyro_isolated_saved_file_readback_keeps_exact_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic_gyro.json");
+        let base = GyroConfig { behavior: GyroBehavior::AsRightStick,
+            inversion: AxisInversion { invert_x: true, invert_y: false }, ..Default::default() };
+        for config in [
+            GyroConfig { sensitivity: MIN_SENSITIVITY, deadzone_deg_s: MAX_DEADZONE_DEG_S, ..base },
+            GyroConfig { sensitivity: MAX_SENSITIVITY, deadzone_deg_s: MIN_DEADZONE_DEG_S,
+                inversion: AxisInversion { invert_x: false, invert_y: true }, ..base },
+            GyroConfig { sensitivity: f32::NAN, deadzone_deg_s: MAX_DEADZONE_DEG_S, ..base },
+            GyroConfig { sensitivity: MAX_SENSITIVITY, deadzone_deg_s: f32::NEG_INFINITY, ..base },
+        ] {
+            save_config(&path, config).unwrap();
+            let read = load_config(&path);
+            assert_eq!(read, config.clamped());
+            assert_eq!(GyroProcessor::new(read, true).config(), config.clamped());
+            let disk: GyroConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(disk, read);
+        }
+    }
+
     #[test]
     fn config_roundtrip_clamps_and_invalid_or_oversized_files_disable_output() {
         let dir = tempfile::tempdir().unwrap();
