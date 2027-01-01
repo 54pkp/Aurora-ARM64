@@ -7915,3 +7915,8 @@
 "Follows the schedule; does not start a download." = "按计划调度；选择此项不会开始下载。"
 "Prioritizes eligible updates; does not start a download." = "仅将已符合条件的更新排在前面；选择此项不会开始下载。"
 "An update is required before this game can launch. The launch method will be checked again after the update." = "需要先更新游戏才能启动。更新后将重新检查启动方式。"
+"Recording was not saved: captured video frames are missing." = "录制未保存：缺少已捕获的视频帧。"
+"Recording was not saved: the audio tracks do not match the approved recording." = "录制未保存：音轨与已批准的录制内容不一致。"
+"Replay was not saved: the MP4 duration does not match the decoded video." = "回放未保存：MP4 时长与解码后的视频时长不一致。"
+"Not enough storage for the Vulkan shader cache." = "Vulkan 着色器缓存的可用存储空间不足。"
+"Vulkan shader inputs or their verification record changed." = "Vulkan 着色器的输入或验证记录已发生变化。"
