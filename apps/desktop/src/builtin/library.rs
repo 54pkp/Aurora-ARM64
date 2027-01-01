@@ -12030,6 +12030,12 @@ impl Library {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let args = match volume {
+                    Some(volume) if ctx.state.account != "demo" => {
+                        let Some(mode) = self.selected_game_input(ctx.state, id) else {
+                            ctx.toast(t!("Game is unavailable")); return;
+                        };
+                        args.with_controller(mode).with_selected_copy(&g, volume)
+                    }
                     Some(volume) => args.with_selected_copy(&g, volume),
                     None => args,
                 };
@@ -12230,6 +12236,12 @@ impl Library {
         let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
             ctx.toast(t!("Game is unavailable")); return;
         };
+        // A stale Library mirror is not an owner-scoped launch receipt. Keep
+        // the original exact copy and every detail-entry argument intact.
+        let Some(mode) = self.selected_game_input(ctx.state, id) else {
+            ctx.toast(t!("Game is unavailable")); return;
+        };
+        let args = args.with_controller(mode);
         crate::launch_popup::note_library_copy(ticket.clone());
         ctx.send(Command::LaunchSelected { ticket, args });
         ctx.act(extensions::Action::LibraryLaunchSent(id));
@@ -12255,7 +12267,8 @@ impl Library {
         // A failed launch card is not a reservation. The same pure gate is
         // checked on each eligibility probe and on the actual Retry press.
         if family_launch_block(ctx.state, id).is_some() { return None; }
-        Some((game.clone(), volume, self.launch_args_for(id)))
+        let mode = self.selected_game_input(ctx.state, id)?;
+        Some((game.clone(), volume, self.launch_args_for(id).with_controller(mode)))
     }
 
     /// The game's main button, like Steam's: Play, Update, or what's running.
