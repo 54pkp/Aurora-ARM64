@@ -144,6 +144,59 @@ mod admitted_rank_tests {
         assert!(unique.into_iter().eq(0..rows.len()));
     }
 
+
+    #[test]
+    fn w53_mixed_han_latin_case_refresh_keeps_fuzzy_tier_and_distinct_ordinals() {
+        use crate::bigpicture::screens::library_search::Query;
+        let query = "ＲＡＩＬ２";
+        let compiled = CompiledQuery::new(query);
+        let admitted = Query::new(query);
+        let mut scratch = SearchScratch::default();
+        for form in ["星河rail2", "星河Rail2", "星河ＲＡＩＬ２"] {
+            // All were already admitted as the same literal suffix. Roman
+            // capitalization must not create/delete a script word boundary.
+            assert!(admitted.matches(form));
+            assert_eq!(cmp_normalized(form, "星河rail2"), Ordering::Equal);
+            assert_eq!(compiled.match_aliases(form, &[], &mut scratch), Some(MatchTier::Acronym));
+            assert_eq!(compiled.match_candidate(form, None, &mut scratch), Some(MatchTier::Acronym));
+
+            // Exact and prefix still outrank every fuzzy result. Repeated
+            // aliases boost only their own identity; equal captions retain
+            // distinct admitted ordinals and the provider fallback order.
+            let rows = [
+                ("Provider Z", vec![], false),
+                ("星河Rail2", vec![], false),
+                ("Rail2 Deluxe", vec![], true),
+                (form, vec![], true),
+                ("Rail2", vec![], false),
+                ("Provider A", vec![], false),
+                ("星河rail2", vec![], false),
+                ("Alias row", vec!["星河rail2", "星河Rail2", "星河rail2"], true),
+            ];
+            let order = ranked_admitted_indices(query, &rows);
+            assert_eq!(order, [4, 2, 7, 3, 1, 6, 0, 5]);
+            let mut unique = order;
+            unique.sort_unstable();
+            assert!(unique.into_iter().eq(0..rows.len()));
+        }
+    }
+
+    #[test]
+    fn w53_rank_han_transition_is_bidirectional_without_splitting_han_words() {
+        use crate::bigpicture::screens::library_search::Query;
+        let mut scratch = SearchScratch::default();
+        for title in ["Rail星2", "rail星２", "ＲＡＩＬ星2"] {
+            assert!(Query::new("星２").matches(title));
+            assert_eq!(CompiledQuery::new("星２").match_aliases(title, &[], &mut scratch),
+                Some(MatchTier::Acronym));
+        }
+        // A run of Han characters is still one word, not an arbitrary
+        // subsequence/initials match. Neither rank nor admission changes here.
+        assert!(!Query::new("星轨").matches("星海轨道"));
+        assert_eq!(CompiledQuery::new("星轨").match_aliases("星海轨道", &[], &mut scratch), None);
+        assert_eq!(scratch.words.ranges.len(), 1);
+    }
+
     #[test]
     fn admitted_alias_rank_reuses_pinyin_and_kana_without_filtering_provider_rows() {
         let rows = vec![
@@ -983,12 +1036,14 @@ fn compose_kana_mark(base: char, mark: char) -> Option<char> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharKind {
     Digit,
+    Han,
     Upper,
     LowerOrOther,
 }
 
 /// Split a raw title into lowercase alphanumeric words on punctuation,
-/// whitespace, CamelCase boundaries, and letter/digit transitions into `words`.
+/// whitespace, CamelCase boundaries, Han/script and letter/digit transitions
+/// into `words`.
 fn extract_words_into(raw: &str, words: &mut WordScratch) {
     words.chars.clear();
     words.ranges.clear();
@@ -1008,6 +1063,10 @@ fn extract_words_into(raw: &str, words: &mut WordScratch) {
 
         let kind = if ch.is_numeric() {
             CharKind::Digit
+        } else if matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}') {
+            // Han has no case. Do not let the case of an adjacent Latin
+            // word decide whether it has a ranker's word boundary.
+            CharKind::Han
         } else if ch.is_uppercase() {
             CharKind::Upper
         } else {
@@ -1017,6 +1076,10 @@ fn extract_words_into(raw: &str, words: &mut WordScratch) {
         let is_boundary = match prev_kind {
             Some(CharKind::LowerOrOther) if kind == CharKind::Upper => true,
             Some(prev) if (prev == CharKind::Digit) != (kind == CharKind::Digit) => true,
+            // Keep a contiguous Han run as one word; only the transition to
+            // or from another script adds an acronym boundary. Admission
+            // still belongs to the unchanged Query/Pinyin filter.
+            Some(prev) if (prev == CharKind::Han) != (kind == CharKind::Han) => true,
             _ => false,
         };
 

@@ -1763,19 +1763,17 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
     let m = doc.mappings();
     let ctrl_type = m.str("controller_type").unwrap_or_default().to_string();
 
-    let mut set_titles: HashMap<String, String> = HashMap::new();
-    let mut layer_names: Vec<(String, String)> = Vec::new();
+    let mut set_titles: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut layer_names: Vec<&str> = Vec::new();
     if let Some(actions) = m.obj("actions") {
         for (name, v) in actions.iter() {
-            let title = v.as_obj().and_then(|o| o.str("title")).unwrap_or(name).to_string();
-            set_titles.insert(name.to_string(), title);
+            set_titles.insert(name, v.as_obj().and_then(|o| o.str("title")));
         }
     }
     if let Some(layers) = m.obj("action_layers") {
         for (name, v) in layers.iter() {
-            let title = v.as_obj().and_then(|o| o.str("title")).unwrap_or(name).to_string();
-            set_titles.insert(name.to_string(), title.clone());
-            layer_names.push((name.to_string(), title));
+            set_titles.insert(name, v.as_obj().and_then(|o| o.str("title")));
+            layer_names.push(name);
         }
     }
 
@@ -1825,8 +1823,12 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
                     break;
                 }
                 let name = o.str("name").unwrap_or_default().to_string();
-                let is_layer = layer_names.iter().any(|(n, _)| n == &name);
-                let title = set_titles.get(&name).cloned().unwrap_or_else(|| name.clone());
+                let is_layer = layer_names.contains(&name.as_str());
+                // Resolve only displayed rows, and never treat the stable name
+                // itself as a localization token.
+                let title = set_titles.get(name.as_str()).copied().flatten()
+                    .and_then(|raw| doc.resolve_display_title(raw))
+                    .unwrap_or(name.as_str()).to_owned();
                 let mut bindings = Vec::new();
                 let mut seen_gids = std::collections::HashSet::new();
                 if let Some(gsb) = o.obj("group_source_bindings") {
@@ -2327,13 +2329,142 @@ mod native_commands;
 pub use native_commands::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 
+// serde_json::Value normally overwrites duplicate object keys before the
+// typed bank sees them. Preserve the exact duplicate boundary: only a corrupt
+// optional native bank is quarantined, not valid sibling/manual preferences.
+#[derive(Clone, Copy)]
+enum BindingJsonPath { Root, Games, App, Native, Other }
+
+struct BindingJsonNode { value: serde_json::Value, duplicate_native: bool }
+struct BindingJsonSeed(BindingJsonPath);
+
+impl<'de> serde::de::DeserializeSeed<'de> for BindingJsonSeed {
+    type Value = BindingJsonNode;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for BindingJsonSeed {
+    type Value = BindingJsonNode;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a bounded controller configuration JSON value")
+    }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: v.into(), duplicate_native: false })
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: v.into(), duplicate_native: false })
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: v.into(), duplicate_native: false })
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        let n = serde_json::Number::from_f64(v).ok_or_else(|| E::custom("invalid JSON number"))?;
+        Ok(BindingJsonNode { value: n.into(), duplicate_native: false })
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: v.into(), duplicate_native: false })
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: v.into(), duplicate_native: false })
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(BindingJsonNode { value: serde_json::Value::Null, duplicate_native: false })
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let path = if matches!(self.0, BindingJsonPath::Native) { BindingJsonPath::Native } else { BindingJsonPath::Other };
+        let mut rows = Vec::new();
+        let mut duplicate_native = false;
+        while let Some(node) = seq.next_element_seed(BindingJsonSeed(path))? {
+            duplicate_native |= node.duplicate_native;
+            rows.push(node.value);
+        }
+        Ok(BindingJsonNode { value: rows.into(), duplicate_native })
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        use BindingJsonPath::*;
+        let mut object = serde_json::Map::new();
+        let mut duplicate_native = false;
+        while let Some(key) = seq.next_key::<String>()? {
+            let child = match (self.0, key.as_str()) {
+                (Root, "games") => Games,
+                (Games, _) => App,
+                (App, "native_bindings") | (Native, _) => Native,
+                _ => Other,
+            };
+            let node = seq.next_value_seed(BindingJsonSeed(child))?;
+            let repeated = object.contains_key(&key);
+            if matches!(self.0, App) && key == "native_bindings" {
+                // A sentinel only in the read-only projection; from_entry
+                // rejects it even against an expected empty bank.
+                object.insert(key, if repeated || node.duplicate_native {
+                    serde_json::Value::Null
+                } else { node.value });
+            } else if matches!(self.0, Native) {
+                duplicate_native |= repeated || node.duplicate_native;
+                object.insert(key, node.value);
+            } else {
+                if repeated { return Err(A::Error::custom("ambiguous controller configuration key")); }
+                object.insert(key, node.value);
+            }
+        }
+        Ok(BindingJsonNode { value: object.into(), duplicate_native })
+    }
+}
+
+fn deserialize_native_scope<'de, D: serde::Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
+    use serde::de::{DeserializeSeed, Error};
+    let node = BindingJsonSeed(BindingJsonPath::Native).deserialize(d)?;
+    if node.duplicate_native { return Err(D::Error::custom("duplicate native scope key")); }
+    Ok(node.value)
+}
+
+// Direct typed consumers must reject repeated enum keys as well as the
+// raw projection; never silently replace a simple entry or menu.
+fn deserialize_native_map<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+where D: serde::Deserializer<'de>, K: Ord + serde::Deserialize<'de>, V: serde::Deserialize<'de> {
+    struct Unique<K,V>(std::marker::PhantomData<(K,V)>);
+    impl<'de, K: Ord + serde::Deserialize<'de>, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Unique<K,V> {
+        type Value = BTreeMap<K,V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("unique native map") }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value,A::Error> {
+            use serde::de::Error;
+            let mut result = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<K,V>()? {
+                if result.insert(key, value).is_some() { return Err(A::Error::custom("duplicate native map key")); }
+            }
+            Ok(result)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+fn controller_binding_document(raw: &str) -> Option<serde_json::Value> {
+    use serde::de::DeserializeSeed;
+    if raw.len() > MAX_GAME_CONTROLLER_CONFIG_BYTES { return None; }
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let document = BindingJsonSeed(BindingJsonPath::Root).deserialize(&mut de).ok()?.value;
+    de.end().ok()?;
+    if document.get("schema_version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)) { return None; }
+    let games = document.get("games")?.as_object()?;
+    if games.keys().any(|key| !key.parse::<AppId>().is_ok_and(|app| app.to_string() == key.as_str())) {
+        return None;
+    }
+    Some(document)
+}
+
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeBindingGroup {
+    #[serde(deserialize_with="deserialize_native_scope")]
     pub scope:serde_json::Value,
+    #[serde(deserialize_with="deserialize_native_map")]
     pub entries:BTreeMap<NativeSource,NativeTarget>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty", deserialize_with="native_commands::deserialize_bank")]
     pub commands: NativeCommandBank,
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty",deserialize_with="deserialize_native_map")]
     pub menus:NativeMenus,
 }
 impl NativeBindingGroup {
@@ -2423,13 +2554,14 @@ impl NativeBindingGroup {
         if !Self::validate(app,&next){return false;}
         *groups=next;true
     }
+    fn matches_readback(raw:&str,app:AppId,expected:&[Self])->bool {
+        let Some(doc)=controller_binding_document(raw) else{return false;};
+        let Some(entry)=doc.get("games").and_then(|g|g.get(app.to_string())) else{return false;};
+        Self::from_entry(app,entry).as_deref()==Some(expected)
+    }
     pub fn readback(path:&Path,app:AppId,expected:&[Self])->bool {
         let Ok(raw)=storage::read_file(path) else{return false;};
-        let Ok(doc)=serde_json::from_str::<serde_json::Value>(&raw) else{return false;};
-        if doc.get("schema_version").and_then(|v|v.as_u64())!=Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)){return false;}
-        let Some(entry)=doc.get("games").and_then(|g|g.get(app.to_string())) else{return false;};
-        let actual=Self::from_entry(app,entry);
-        let equal=actual.as_deref()==Some(expected);
+        let equal=Self::matches_readback(&raw,app,expected);
         if equal && let Some(cache)=GAME_CONTROLLER_CONFIG_CACHE.get() && let Ok(mut guard)=cache.lock() {
             // Same-size edits within a coarse filesystem clock tick are still new.
             guard.path=None;guard.last_checked=None;guard.readback_generation=guard.readback_generation.wrapping_add(1);
@@ -2437,6 +2569,7 @@ impl NativeBindingGroup {
         equal
     }
     fn from_entry(app:AppId,entry:&serde_json::Value)->Option<Vec<Self>>{
+        entry.as_object()?;
         let groups=match entry.get("native_bindings"){Some(v)=>serde_json::from_value(v.clone()).ok()?,None=>vec![]};
         Self::validate(app,&groups).then_some(groups)
     }
@@ -3069,17 +3202,7 @@ fn read_runtime_config_bytes(path: &Path) -> std::io::Result<String> {
 }
 
 fn parse_runtime_config(raw: &str) -> Option<(serde_json::Value, GameControllerRuntimeStore)> {
-    if raw.len() > MAX_GAME_CONTROLLER_CONFIG_BYTES { return None; }
-    let document: serde_json::Value = serde_json::from_str(raw).ok()?;
-    if document.get("schema_version").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))
-    { return None; }
-    let games = document.get("games")?.as_object()?;
-    // Typed and raw lookup use the same canonical AppID key; aliases cannot
-    // collapse distinct raw entries into one typed record.
-    if games.keys().any(|key| !key.parse::<AppId>()
-        .is_ok_and(|app| app.to_string() == key.as_str()))
-    { return None; }
+    let document = controller_binding_document(raw)?;
     let mut store: GameControllerRuntimeStore = serde_json::from_str(raw).ok()?;
     if store.schema_version != GAME_CONTROLLER_CONFIG_SCHEMA_VERSION { return None; }
     store.games.remove(&0);
@@ -5917,6 +6040,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const M49M_CAPTION_FIXTURE: &str = r##"
+"controller_mappings" {
+    "version" "3"
+    "controller_type" "controller_xboxone"
+    "localization" {
+        "english" { "known" " " "#layer_caption" " Zoom " }
+        "schinese" { "known" "探索模式" "layer_caption" "放大" "literal_key" "Not a title" }
+    }
+    "actions" {
+        "explore" { "title" "#known" "future" "保留" }
+        "missing" { "title" "#unknown_set" }
+        "menu" { "title" " 菜单 · 試験 " }
+        "#literal_key" { "vendor" "raw" }
+    }
+    "action_layers" {
+        "zoom" { "title" "#layer_caption" }
+        "no_translation" { "title" "#unknown_layer" }
+    }
+    "group" {
+        "id" "9"
+        "mode" "four_buttons"
+        "inputs" {
+            "button_a" { "activators" { "full_press" {
+                "bindings" { "binding" "key_press Z" "binding" "key_press A" }
+            } } }
+        }
+    }
+    "preset" { "id" "0" "name" "explore" "group_source_bindings" { "9" "button_diamond active" } }
+    "preset" { "id" "1" "name" "missing" }
+    "preset" { "id" "2" "name" "menu" }
+    "preset" { "id" "3" "name" "#literal_key" }
+    "preset" { "id" "4" "name" "zoom" }
+    "preset" { "id" "5" "name" "no_translation" }
+    "vendor" { "key" "甲" "key" "乙" }
+}
+"##;
+
+    #[test]
+    fn m49m_captions_resolve_localization_and_fall_back_without_replacing_keys() {
+        let (controller, sets) = parse_vdf_summary(M49M_CAPTION_FIXTURE);
+        assert_eq!(controller, "controller_xboxone");
+        let rows = sets.iter().map(|s| (s.name.as_str(), s.title.as_str(), s.is_layer))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [
+            ("explore", "探索模式", false),
+            ("missing", "missing", false),
+            ("menu", " 菜单 · 試験 ", false),
+            ("#literal_key", "#literal_key", false),
+            ("zoom", "Zoom", true),
+            ("no_translation", "no_translation", true),
+        ]);
+    }
+
+    #[test]
+    fn m49m_captions_leave_bytes_ordered_duplicate_bindings_and_startup_key_intact() {
+        let document = LayoutDocument::parse(M49M_CAPTION_FIXTURE).unwrap();
+        let bytes = document.write();
+        let before = document.effective_legacy_startup_key();
+        let input = document.mappings().path(&["group", "inputs", "button_a"]).unwrap();
+        assert_eq!(vdf::controller::commands(input).collect::<Vec<_>>(), ["key_press Z", "key_press A"]);
+
+        let (_, sets) = summarize_layout_document(&document);
+        assert_eq!(sets[0].name, "explore");
+        assert_eq!(sets[0].bindings[0].2, ["Key: Z", "Key: A"]);
+        assert_eq!(before, Some("explore"));
+        assert_eq!(document.effective_legacy_startup_key(), before);
+        assert_eq!(document.mappings().path(&["actions", "explore"]).unwrap().str("title"), Some("#known"));
+        assert_eq!(document.write(), bytes);
+        assert_eq!(LayoutDocument::parse(&bytes).unwrap().write(), bytes);
+    }
+
     #[test]
     fn w53_per_set_summary_collects_legacy_modes_and_preserves_gameactions() {
         let vdf = r##""controller_mappings"
@@ -6420,4 +6614,109 @@ fn m29ye_trigger_only_curve_produces_no_unrelated_stick_override(){
     let inherited=GameControllerRuntimeConfig{trigger_curve_override:Some(Inherit),..legacy};
     assert_eq!(inherited.effective_trigger_curve(false),None);
     assert_eq!(inherited.effective_stick_deadzone(false),Some(0.25));
+}
+
+
+#[cfg(test)]
+mod m48h_native_parse_tests {
+    use super::*;
+    use serde_json::json;
+    fn scoped(app: AppId) -> serde_json::Value {
+        json!({"scope_version":2,"owner":model::account_to_steam_id(7),"account":7,
+            "login_epoch":1,"game":app,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
+            "copy_sha256":"b".repeat(64),"device":{"id":"offline","backend":"SDL3","vendor":1,
+            "product":2,"generation":1,"epoch":"offline"},"future_scope":{"opaque":[1,true,null]}})
+    }
+    fn group(app: AppId) -> Vec<NativeBindingGroup> {
+        let mut groups=vec![];
+        assert!(NativeBindingGroup::set(app,&mut groups,&scoped(app),NativeSource::LtFull,Some(NativeTarget::B)));
+        let program=NativeCommandProgram {commands:vec![NativeCommand{id:1,target:NativeTarget::A,
+            activator:NativeActivator::Press,subcommands:vec![]}]};
+        assert!(NativeBindingGroup::set_commands(app,&mut groups,&scoped(app),NativeSource::RtFull,
+            NativeCommandEdit::Program(program)));
+        groups
+    }
+    fn doc(a:&str,b:&str)->String {
+        format!("{{\"schema_version\":1,\"future_top\":{{\"v\":true}},\"games\":{{\"42\":{{\"active_action_set\":3,\"manual_extension\":{{\"r\":7}},\"native_bindings\":{a}}},\"43\":{{\"native_bindings\":{b}}}}}}}")
+    }
+    #[test]
+    fn m48h_duplicate_native_sources_do_not_confirm_or_retire_manual_sibling() {
+        let a=group(42);let b=group(43);
+        let aw=serde_json::to_string(&a).unwrap();let bw=serde_json::to_string(&b).unwrap();
+        assert!(NativeBindingGroup::matches_readback(&doc(&aw,&bw),42,&a));
+        let program=serde_json::to_string(&a[0].commands[&NativeSource::RtFull]).unwrap();
+        let command_pair=format!("\"rt_full\":{program}");
+        assert!(aw.contains(&command_pair));
+        let dup=aw.replacen(&command_pair,&format!("{command_pair},\"rt\\u005ffull\":{program}"),1);
+        let entry_wire=serde_json::to_string(&a[0].entries).unwrap();
+        let inner=&entry_wire[1..entry_wire.len()-1];
+        let dup_entry=aw.replacen(&entry_wire,&format!("{{{inner},{inner}}}"),1);
+        let dup_scope=aw.replacen("\"game\":42","\"game\":42,\"gam\\u0065\":42",1);
+        for bad in [&dup,&dup_entry,&dup_scope] {
+            assert_ne!(bad,&aw);
+            assert!(serde_json::from_str::<Vec<NativeBindingGroup>>(bad).is_err());
+            let raw=doc(bad,&bw);
+            assert!(!NativeBindingGroup::matches_readback(&raw,42,&a));
+            assert!(!NativeBindingGroup::matches_readback(&raw,42,&[]));
+            assert!(NativeBindingGroup::matches_readback(&raw,43,&b));
+            let projected=controller_binding_document(&raw).unwrap();
+            assert_eq!(projected["games"]["42"]["native_bindings"],serde_json::Value::Null);
+            assert_eq!(projected["games"]["42"]["active_action_set"],3);
+            assert_eq!(projected["games"]["42"]["manual_extension"]["r"],7);
+            assert_eq!(projected["future_top"]["v"],true);
+        }
+
+        let mut menu = a.clone();
+        assert!(NativeBindingGroup::set_menu(42,&mut menu,&scoped(42),NativeMenuPage::Radial,
+            Some(NativeMenuBinding {source:None,targets:vec![NativeTarget::A,NativeTarget::B,NativeTarget::X,NativeTarget::Y]})));
+        let mw=serde_json::to_string(&menu).unwrap();
+        let map=serde_json::to_string(&menu[0].menus).unwrap();
+        let inner=&map[1..map.len()-1];
+        let duplicate_menu=mw.replacen(&map,&format!("{{{inner},{inner}}}"),1);
+        assert_ne!(duplicate_menu,mw);
+        assert!(serde_json::from_str::<Vec<NativeBindingGroup>>(&duplicate_menu).is_err());
+        assert!(!NativeBindingGroup::matches_readback(&doc(&duplicate_menu,&bw),42,&menu));
+        assert!(NativeBindingGroup::matches_readback(&doc(&duplicate_menu,&bw),43,&b));
+        let raw=doc(&aw,&bw).replacen(&format!("\"native_bindings\":{aw}"),
+            &format!("\"native_bindings\":{aw},\"native_bindings\":[]"),1);
+        assert!(!NativeBindingGroup::matches_readback(&raw,42,&[]));
+        assert!(NativeBindingGroup::matches_readback(&raw,43,&b));
+    }
+
+    #[test]
+    fn m48h_unknown_group_and_malformed_entry_are_not_empty_readback() {
+        let a=group(42);
+        let mut wire=serde_json::to_value(&a).unwrap();
+        // Open-ended scope metadata remains exactly preserved; an unknown
+        // group extension, unlike a scope value, would be lost on typed save.
+        assert_eq!(NativeBindingGroup::from_entry(42,&json!({"native_bindings":wire})),Some(a.clone()));
+        wire[0]["unknown_native_extension"]=json!({"opaque":17});
+        assert!(NativeBindingGroup::from_entry(42,&json!({"native_bindings":wire})).is_none());
+        assert!(NativeBindingGroup::from_entry(42,&json!([])).is_none());
+        assert!(NativeBindingGroup::from_entry(42,&json!(null)).is_none());
+        assert_eq!(NativeBindingGroup::from_entry(42,&json!({"manual_extension":true})),Some(vec![]));
+        assert!(!NativeBindingGroup::matches_readback(r#"{"schema_version":1,"games":{"42":null}}"#,42,&[]));
+        assert!(!NativeBindingGroup::matches_readback(r#"{"schema_version":1,"games":{"42":{"native_bindings":null}}}"#,42,&[]));
+        for bad in [
+            r#"{"schema_version":1,"schema_version":1,"games":{"42":{}}}"#,
+            r#"{"schema_version":1,"games":{"42":{},"42":{}}}"#,
+            r#"{"schema_version":1,"games":{"042":{},"42":{}}}"#,
+            r#"{"schema_version":1,"games":{"42":{"active_action_set":0,"active_action_set":1}}}"#,
+            r#"{"schema_version":1,"games":{"42":{}}} {}"#,
+        ] {
+            assert!(controller_binding_document(bad).is_none());
+            assert!(!NativeBindingGroup::matches_readback(bad,42,&[]));
+        }
+    }
+
+    #[test]
+    fn m48h_runtime_keeps_manual_config_when_native_bank_is_ambiguous() {
+        let a=group(42);let b=group(43);
+        let aw=serde_json::to_string(&a).unwrap();let bw=serde_json::to_string(&b).unwrap();
+        let duplicate=aw.replacen("\"game\":42","\"game\":42,\"game\":42",1);
+        let (projected,store)=parse_runtime_config(&doc(&duplicate,&bw)).unwrap();
+        assert_eq!(store.games[&42].active_action_set,3);
+        assert!(NativeBindingGroup::from_entry(42,&projected["games"]["42"]).is_none());
+        assert_eq!(NativeBindingGroup::from_entry(43,&projected["games"]["43"]),Some(b));
+    }
 }

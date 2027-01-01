@@ -81,6 +81,9 @@ pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&Ga
     if client::pads::gyro_source_review_pending(&cfg.native_axes,scope){return t!("Unavailable").into();}
     if !is_set(scope){return mode.label().into();}
     let Some(tuning)=NativeAxisGroup::desired(id,&cfg.native_axes,scope) else{return t!("Unavailable").into();};
+    // Keep the exact saved gate for editing, but an explicit local Off
+    // must not advertise that dormant gate as activation on the return card.
+    if mode == GyroBehaviorMode::Off { return mode.label().into(); }
     format!("{} · {}: {}",mode.label(),t!("Activation"),activation_label(tuning.gyro_gate))
 }
 // The quick row shows the saved output mode, and only a valid activation
@@ -1196,4 +1199,93 @@ mod tests {
         assert_eq!(overview_saved_label(GyroBehaviorMode::Off, &scope, &cfg, app), GyroBehaviorMode::Off.label());
     }
 
+
+    #[test]
+    fn m49r_local_off_return_hides_only_the_dormant_activation_for_that_set() {
+        // Reopened summaries look up the current exact persisted base, not
+        // the last painted row, a device default, or its neighbor's gate.
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "version" "3"
+            "controller_type" "controller_xboxone"
+            "actions" { "Foot" { "title" "Foot" } "Drive" { "title" "Drive" } }
+            "preset" { "id" "0" "name" "Foot" }
+            "preset" { "id" "1" "name" "Drive" }
+        }"#).unwrap();
+        let app = 42;
+        let base = serde_json::json!({
+            "scope_version":2, "game":app, "owner":76561197960265735_u64,
+            "account":7, "login_epoch":1, "choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64), "copy_sha256":"b".repeat(64),
+            "device":{"id":"pad-fixture","backend":"SDL3","vendor":1,"product":2,
+                "generation":7,"epoch":"fixture","gyro_source":"sdl3:7"}
+        });
+        let choose = |name: &str, index: u64| {
+            let mut identity = base.clone();
+            identity["device"].as_object_mut().unwrap().remove("gyro_source");
+            identity["set"] = name.into();
+            identity["index"] = index.into();
+            identity
+        };
+        let foot = choose("Foot", 0);
+        let drive = choose("Drive", 1);
+        let select = |cfg: &mut GameControllerConfig, selected: &serde_json::Value| {
+            cfg.action_set_history = vec![selected.clone()];
+            cfg.action_set_scope = Some(selected.clone());
+        };
+
+        let defaults = ScopedAxisTuning::default();
+        let foot_saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::Off,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::AlwaysOn, button_mask: 0 }),
+            ..defaults
+        };
+        let drive_saved = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsMouse,
+            gyro_gate: Some(ScopedGyroGate { activation: GyroActivation::LeftTriggerPull, button_mask: 0 }),
+            ..defaults
+        };
+        let mut cfg = GameControllerConfig { gyro_behavior: GyroBehaviorMode::AsRightStick, ..Default::default() };
+        for (name, selected, saved) in [("Foot", &foot, foot_saved), ("Drive", &drive, drive_saved)] {
+            select(&mut cfg, selected);
+            let exact = scope_for_document(base.clone(), &doc, &cfg).unwrap();
+            assert_eq!(exact["gyro_set_version"], 1);
+            assert_eq!(exact["set"], name);
+            assert!(NativeAxisGroup::set(app, &mut cfg.native_axes, &exact, defaults, saved));
+        }
+        let saved_groups = serde_json::to_vec(&cfg.native_axes).unwrap();
+        for (name, selected, tuning) in [
+            ("Drive", &drive, drive_saved), ("Foot", &foot, foot_saved),
+            ("Drive", &drive, drive_saved), ("Foot", &foot, foot_saved),
+        ] {
+            select(&mut cfg, selected);
+            let exact = scope_for_document(base.clone(), &doc, &cfg).unwrap();
+            assert_eq!(exact["set"], name);
+            let mode = scoped_gyro_saved(&cfg, app, Some(&exact)).unwrap();
+            assert_eq!(mode, GyroBehaviorMode::from_scoped(tuning.gyro_mode));
+            assert_eq!(NativeAxisGroup::desired(app, &cfg.native_axes, &exact), Some(tuning));
+            let card = saved_label(mode, &exact, &cfg, app);
+            let quick = overview_saved_label(mode, &exact, &cfg, app);
+            if mode == GyroBehaviorMode::Off {
+                assert_eq!(quick, GyroBehaviorMode::Off.label());
+                assert_eq!(card, quick, "the return card must not announce the dormant gate as activation while Off");
+                assert_eq!(saved_label(mode, &exact, &cfg, app + 1), t!("Unavailable"));
+            } else {
+                let activation = format!("{}: {}", t!("Activation"), activation_label(tuning.gyro_gate));
+                assert!(card.starts_with(mode.label()) && quick.starts_with(mode.label()));
+                assert!(card.ends_with(&activation) && quick.ends_with(&activation));
+            }
+        }
+        // An ambiguous selected set must not fall back to the device/global
+        // mode, and a new unconfirmed source must not show the old caption.
+        cfg.action_set_history.push(drive.clone());
+        assert!(scope_for_document(base.clone(), &doc, &cfg).is_none());
+        select(&mut cfg, &foot);
+        let mut changed = base.clone();
+        changed["device"]["gyro_source"] = "sdl3:8".into();
+        let exact = scope_for_document(changed, &doc, &cfg).unwrap();
+        assert_eq!(saved_label(GyroBehaviorMode::Off, &exact, &cfg, app), t!("Unavailable"));
+        assert_eq!(overview_saved_label(GyroBehaviorMode::Off, &exact, &cfg, app), t!("Unavailable"));
+        assert_eq!(serde_json::to_vec(&cfg.native_axes).unwrap(), saved_groups);
+        assert_eq!(cfg.gyro_behavior, GyroBehaviorMode::AsRightStick);
+    }
 }

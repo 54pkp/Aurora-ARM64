@@ -76,6 +76,7 @@ thread_local! {
     static PAINT: std::cell::RefCell<Vec<Wake>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[derive(Clone)]
 struct Source {
     identity: Registered,
     uri: String,
@@ -183,6 +184,12 @@ impl Registry {
         self.slots.get(&job.key).is_some_and(|s|
             s.revision == job.revision && s.request == Some(job.id) && s.mutation.is_none()
         )
+    }
+
+    // Only the admitted job may borrow its current slot's prior validated bytes.
+    // Clone the immutable Bytes handle and release the registry before disk I/O.
+    fn ready_for_probe(&self, job: &Probe) -> Option<Option<Source>> {
+        self.accepts_probe(job).then(|| self.slots[&job.key].ready.clone())
     }
 
     fn additional_room(&self, key: ArtKey, len: usize) -> usize {
@@ -597,6 +604,11 @@ fn complete_image_envelope(bytes: &[u8], format: image::ImageFormat) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ART_PIXEL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_validated_dimensions(bytes: &[u8], expected: image::ImageFormat) -> Option<(u32, u32)> {
     if !complete_image_envelope(bytes, expected) {
         return None;
@@ -618,6 +630,8 @@ fn decode_validated_dimensions(bytes: &[u8], expected: image::ImageFormat) -> Op
     if !bounded_dimensions(width, height) {
         return None;
     }
+    #[cfg(test)]
+    ART_PIXEL_DECODES.set(ART_PIXEL_DECODES.get() + 1);
     let decoded = reader()?.decode().ok()?;
     if (decoded.width(), decoded.height()) != (width, height) {
         return None;
@@ -628,7 +642,14 @@ fn decode_validated_dimensions(bytes: &[u8], expected: image::ImageFormat) -> Op
 // Disk, full bytes, envelope, and bounded pixel-decode validation belong to the
 // source worker (never the UI thread). Preserve all original local-only and
 // same-file checks on that exact handle.
+#[cfg(test)]
 fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: u64) -> Option<Source> {
+    read_source_with_prior(root, app, kind, ext, revision, None)
+}
+
+fn read_source_with_prior(
+    root: &Path, app: model::AppId, kind: &str, ext: &str, revision: u64, prior: Option<&Source>,
+) -> Option<Source> {
     let kind = approved_kind(kind)?;
     let ext = approved_ext(ext)?;
     let expected = expected_format(ext)?;
@@ -652,12 +673,18 @@ fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: 
     {
         return None;
     }
-    let dims = decode_validated_dimensions(&bytes, expected)?;
     let identity = Registered { path, app, kind, ext, stamp: before };
-    Some(Source {
-        uri: token(&identity, revision), identity, body: Bytes::from(bytes),
-        size: egui::vec2(dims.0 as f32, dims.1 as f32),
-    })
+    // The verified path, identity and complete bytes must all match.
+    // Metadata alone never lends a previous decode to a replacement.
+    let (body, size) = if let Some(prior) = prior
+        && prior.identity == identity && prior.body.as_ref() == bytes.as_slice()
+    {
+        (prior.body.clone(), prior.size)
+    } else {
+        let (w, h) = decode_validated_dimensions(&bytes, expected)?;
+        (Bytes::from(bytes), egui::vec2(w as f32, h as f32))
+    };
+    Some(Source { uri: token(&identity, revision), identity, body, size })
 }
 
 struct Probe { key: ArtKey, revision: u64, id: u64 }
@@ -904,9 +931,11 @@ struct Mutation {
     apply: Box<dyn FnOnce() -> Result<ChangeWrite, ChangeError> + Send>,
 }
 
-fn read_current_source(root: &Path, app: model::AppId, kind: &str, revision: u64) -> Option<Source> {
+fn read_current_source(
+    root: &Path, app: model::AppId, kind: &str, revision: u64, prior: Option<&Source>,
+) -> Option<Source> {
     ["png", "jpg", "jpeg", "webp"].iter()
-        .find_map(|ext| read_source(root, app, kind, ext, revision))
+        .find_map(|ext| read_source_with_prior(root, app, kind, ext, revision, prior))
 }
 
 static PROBES: LazyLock<SyncSender<Probe>> = LazyLock::new(|| {
@@ -917,12 +946,12 @@ static PROBES: LazyLock<SyncSender<Probe>> = LazyLock::new(|| {
         let _ = std::thread::Builder::new().name(format!("aurora-local-art-{i}")).spawn(move || {
             loop {
                 let Ok(job) = recv.lock().unwrap().recv() else { break };
-                if !KNOWN.lock().unwrap().accepts_probe(&job) {
+                let Some(prior) = KNOWN.lock().unwrap().ready_for_probe(&job) else {
                     continue;
-                }
+                };
                 let root = client::store::config_dir().join("custom-art");
                 let (app, kind) = job.key;
-                let found = read_current_source(&root, app, kind, job.revision);
+                let found = read_current_source(&root, app, kind, job.revision, prior.as_ref());
                 let wakes = KNOWN.lock().unwrap().publish(&job, &root, found, Instant::now());
                 for wake in wakes {
                     wake.repaint();
@@ -1003,7 +1032,7 @@ static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
             let root = client::store::config_dir().join("custom-art");
             let (app, kind) = work.key;
             let readback = mutation_readback(result, reconcile, ||
-                read_current_source(&root, app, kind, work.id));
+                read_current_source(&root, app, kind, work.id, None));
             let witness = readback.publication.as_ref().map(|source| PreviewWitness {
                 revision: work.id,
                 published_uri: source.as_ref().map(|source| source.uri.clone()),
@@ -2447,7 +2476,115 @@ mod tests {
         let fallback_dir = root.join(fallback_app.to_string());
         std::fs::create_dir_all(&fallback_dir).unwrap();
         std::fs::write(fallback_dir.join("hero.png"), &valid_png[..valid_png.len() - 4]).unwrap();
-        assert!(read_current_source(&root, fallback_app, "hero", 3).is_none());
+        assert!(read_current_source(&root, fallback_app, "hero", 3, None).is_none());
+    }
+
+
+    // A synchronous replay of the PROBES worker's read step, rooted only in
+    // the test fixture. Registry publication still belongs to the caller.
+    fn m49s_read_probe(reg: &Registry, root: &Path, job: &Probe) -> Option<Source> {
+        let prior = reg.ready_for_probe(job)?;
+        let (app, kind) = job.key;
+        read_current_source(root, app, kind, job.revision, prior.as_ref())
+    }
+
+    #[test]
+    fn m49s_rechecks_preloaded_hero_and_capsule_without_redecoding_unchanged_pixels() {
+        let app = 896_301;
+        let (_temp, root) = fixture(app);
+        let hero_file = root.join(app.to_string()).join("hero.png");
+        let hero_bytes = encoded(image::ImageFormat::Png);
+        std::fs::write(&hero_file, &hero_bytes).unwrap();
+        let mut reg = Registry::default();
+        let now = Instant::now();
+        let keys = [(app, "capsule"), (app, "hero")];
+        let contexts = [egui::Context::default(), egui::Context::default()];
+        ART_PIXEL_DECODES.set(0);
+
+        let mut first = Vec::new();
+        for (key, ctx) in keys.into_iter().zip(&contexts) {
+            let job = pending(&mut reg, key, now);
+            reg.slots.get_mut(&key).unwrap().wait_for(&Wake::from_context(ctx));
+            let found = m49s_read_probe(&reg, &root, &job).unwrap();
+            first.push(found.uri.clone());
+            assert_eq!(reg.publish(&job, &root, Some(found), now).len(), 1);
+        }
+        assert_ne!(first[0], first[1]);
+        assert_eq!(ART_PIXEL_DECODES.get(), 2, "cold files need real pixels");
+
+        let time = now + REVALIDATE;
+        let budget = reg.cached_bytes;
+        for (i, key) in keys.into_iter().enumerate().rev() {
+            let job = pending(&mut reg, key, time);
+            reg.slots.get_mut(&key).unwrap().wait_for(&Wake::from_context(&contexts[i]));
+            let found = m49s_read_probe(&reg, &root, &job).unwrap();
+            assert_eq!(found.uri, first[i], "the same generation stays paintable");
+            let (body, size) = if key.1 == "hero" {
+                (hero_bytes.clone(), egui::vec2(2.0, 3.0))
+            } else {
+                (png(), egui::vec2(2.0, 2.0))
+            };
+            assert_eq!(found.body.as_ref(), body.as_slice());
+            assert_eq!(found.size, size, "do not lend the other art kind's dimensions");
+            assert!(reg.publish(&job, &root, Some(found), time).is_empty());
+            assert_eq!(reg.cached_bytes, budget);
+        }
+        assert_eq!(ART_PIXEL_DECODES.get(), 2, "periodic checks of unchanged art must not re-decode pixels");
+    }
+
+    #[test]
+    fn m49s_cancel_corrupt_and_reselect_only_publish_the_current_hero() {
+        let app = 896_302;
+        let (_temp, root) = fixture(app);
+        let key = (app, "hero");
+        let sibling = (app, "capsule");
+        let hero_file = root.join(app.to_string()).join("hero.png");
+        let good = encoded(image::ImageFormat::Png);
+        std::fs::write(&hero_file, &good).unwrap();
+        let mut reg = Registry::default();
+        let now = Instant::now();
+        let mut uris = Vec::new();
+        for key in [key, sibling] {
+            let job = pending(&mut reg, key, now);
+            let found = m49s_read_probe(&reg, &root, &job).unwrap();
+            uris.push(found.uri.clone());
+            reg.publish(&job, &root, Some(found), now);
+        }
+        let time = now + REVALIDATE;
+        let old_job = pending(&mut reg, key, time);
+        // Model a read that completed just before cancellation but publishes late.
+        let completed_old = m49s_read_probe(&reg, &root, &old_job).unwrap();
+        let selection = ticket();
+        reg.apply_mutation(key, selection);
+        assert!(!reg.accepts_probe(&old_job));
+        assert!(m49s_read_probe(&reg, &root, &old_job).is_none());
+        assert!(reg.finish_mutation(key, selection, time).is_some());
+        let retry = pending(&mut reg, key, time);
+        let mut corrupt = good.clone();
+        let idat = corrupt.windows(4).position(|w| w == b"IDAT").unwrap();
+        corrupt[idat + 4..idat + 7].fill(0);
+        assert_eq!(good.len(), corrupt.len());
+        assert!(complete_image_envelope(&corrupt, image::ImageFormat::Png));
+        std::fs::write(&hero_file, corrupt).unwrap();
+        let failed = m49s_read_probe(&reg, &root, &retry);
+        assert!(failed.is_none(), "changed bytes must never borrow the previous decode");
+        reg.publish(&retry, &root, failed, time);
+        assert!(reg.source_for(&uris[0]).is_none());
+        assert_eq!(reg.source_for(&uris[1]).unwrap().body.as_ref(), png().as_slice());
+
+        let time = time + REVALIDATE;
+        let current = pending(&mut reg, key, time);
+        assert!(reg.publish(&old_job, &root, Some(completed_old), time).is_empty());
+        assert!(reg.source_for(&uris[0]).is_none());
+        assert!(reg.accepts_probe(&current), "late publication may not steal the pending slot");
+        std::fs::write(&hero_file, &good).unwrap();
+        let fresh = m49s_read_probe(&reg, &root, &current).unwrap();
+        let uri = fresh.uri.clone();
+        assert_ne!(uri, uris[0]);
+        assert_ne!(uri, uris[1]);
+        reg.publish(&current, &root, Some(fresh), time);
+        assert_eq!(reg.source_for(&uri).unwrap().body.as_ref(), good.as_slice());
+        assert_eq!(reg.cached_bytes, good.len() + png().len());
     }
 
     #[cfg(target_os = "linux")]

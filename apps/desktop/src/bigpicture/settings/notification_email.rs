@@ -1892,4 +1892,75 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn w53_email_covered_pending_write_does_not_reenter_with_a_buffered_result() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let stale = stamp();
+        let row = OPTIONS[OPTIONS.len() - 1];
+        let (tx, rx) = oneshot::channel();
+        let mut receiver = Some(rx);
+        let mut previous = None;
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let Some(receiver) = receiver.take() else { return; };
+            let ctx = ui.ctx();
+            register_retirement(ctx);
+            let s = Stamp {
+                scope: Scope { viewport: ctx.viewport_id(), ..stale.scope },
+                frame: ctx.cumulative_frame_nr(),
+                pass: ctx.cumulative_pass_nr(),
+            };
+            let handle = Arc::new(Mutex::new(Some(View {
+                seen: s, watch: None, review: None, discard: None,
+                pending: Some(Pending { row, target: true, receiver }),
+                notice: None, recovery_row: None, failed: None,
+                confirmed: None, last_confirmed: None,
+            })));
+            let plan = return_key(ctx);
+            let book = book_key(ctx);
+            let view = handle_key(ctx);
+            ctx.data_mut(|d| {
+                d.insert_temp(view, handle.clone());
+                d.insert_temp(plan, FocusReturn { scope: s.scope, row, after: ReturnAfter::Write });
+                d.insert_temp(book, PaintBook {
+                    prior: None, current: Some(Painted {
+                        stamp: s, visible: true, visible_keys: vec![OPEN], hits: vec![],
+                    }),
+                });
+            });
+            previous = Some(handle);
+        });
+        textures.finish(&mut output);
+        assert!(!tx.is_closed(), "the pending write remains owned by a visible visit");
+        assert!(tx.send(Err(Error::ReadbackMismatch)).is_ok());
+
+        // The covered pass cannot poll either old rows or the buffered receipt.
+        let mut output = ctx.run_ui(Default::default(), |ui| { ui.label("Other settings"); });
+        textures.finish(&mut output);
+        assert!(previous.unwrap().lock().unwrap().is_none());
+        assert!(current_handle(&ctx).is_none());
+        let hint = return_key(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<FocusReturn>(hint)).is_none());
+
+        let mut open_on_reentry = false;
+        let mut matrix_on_reentry = Some(false);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let s = Stamp {
+                scope: Scope { connection: stale.scope.connection + 1, viewport: ctx.viewport_id(), ..stale.scope },
+                frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+            };
+            let plan = plan_key(ctx);
+            ctx.data_mut(|d| d.insert_temp(plan, Plan {
+                stamp: s, rows: vec![(OPEN, Face::Open)], read: None, passive_failure: None,
+            }));
+            open_on_reentry = face(ctx, OPEN) == Some(Face::Open) && face(ctx, RETRY).is_none();
+            matrix_on_reentry = matrix_value(ctx, row.key);
+        });
+        textures.finish(&mut output);
+        assert!(open_on_reentry, "reentry offers a new explicit read, not an old Retry");
+        assert_eq!(matrix_on_reentry, None);
+    }
 }

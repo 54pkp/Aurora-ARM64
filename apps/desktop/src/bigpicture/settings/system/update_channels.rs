@@ -3280,6 +3280,144 @@ mod tests {
     }
 
     #[test]
+    fn m49l_channel_pick_projects_only_current_version_through_cancel_and_return() {
+        use managed::{Contact, ReadPort, Readback, Ticket};
+
+        #[derive(Default)]
+        struct Port {
+            issued: Option<Ticket>,
+            reply: Option<Readback>,
+        }
+        impl ReadPort for Port {
+            fn contact(&self, target: Target) -> Contact {
+                match target {
+                    Target::Os => Contact::Bound(managed::fake_peer(target, 1)),
+                    Target::Client => Contact::Unavailable(Lookup::ManualArchive),
+                }
+            }
+            fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
+                assert!(self.issued.replace(ticket).is_none());
+                Ok(())
+            }
+            fn take_readback(&mut self, target: Target) -> Option<Readback> {
+                if target == Target::Os { self.reply.take() } else { None }
+            }
+        }
+        let reply = |ticket: Ticket, now, revision, channel, version: &str| {
+            let mut receipt = status(Target::Os, now);
+            receipt.peer = ticket.peer.clone();
+            receipt.expires = ticket.issued + CACHE_MAX_AGE;
+            receipt.revision = revision;
+            receipt.current.value = Some(channel);
+            receipt.allowed.value = vec![Channel::Stable, Channel::Beta, Channel::Preview];
+            receipt.candidate.value = Some(version.to_owned());
+            Readback::Snapshot { ticket, status: receipt }
+        };
+        let value_present = |rows: &UpdateRows, expected: &str| {
+            rows.updates.iter().chain(&rows.beta).chain(&rows.maintenance).any(|row|
+                matches!(row, Row::Info { value, .. } if value == expected))
+        };
+        let no_confirm = |rows: &UpdateRows| {
+            assert!(!rows.updates.iter().chain(&rows.beta).chain(&rows.maintenance).any(|row|
+                matches!(row, Row::Button { key, .. } if key == "sys-update-preview-confirm")));
+        };
+        let no_submit = |_: &Preview| -> Resolution { panic!("an old review must never submit") };
+
+        for leave in [false, true] {
+            let shared = Shared::default();
+            let mut port = Port::default();
+            let now = Instant::now();
+            let visit = CacheVisit { page: 70, wake: 1 };
+            let frame = |port: &mut Port, now| {
+                let mut model = lock(&shared);
+                model.managed.drive_fixture(port, now);
+                model.sync_catalogs();
+                model.poll(now);
+            };
+            let rows = |now| {
+                let model = lock(&shared);
+                project_rows_with_writer(&shared, now, RowProjection {
+                    installed_os: None, steam_channel: None,
+                    os: model.status(Target::Os).cloned(), client: None,
+                    os_epoch: model.catalog_epoch(Target::Os), client_epoch: 0,
+                    os_lookup: model.lookup(Target::Os), client_lookup: Lookup::ManualArchive,
+                    retry_os: false, retry_client: false,
+                    cache: "unverified-other-version".into(), cache_control: CacheControl::Unavailable,
+                    preview: model.preview.clone(), resolution: model.resolution.clone(),
+                }, Some(no_submit))
+            };
+
+            lock(&shared).observe_rows_visit(Some(visit), 100);
+            frame(&mut port, now);
+            port.reply = Some(reply(port.issued.take().unwrap(), now, 1, Channel::Stable, "44.1-old"));
+            frame(&mut port, now);
+            let (first, first_epoch, old_request) = {
+                let mut model = lock(&shared);
+                let first = model.status(Target::Os).unwrap().clone();
+                model.preview(Target::Os, &first, Operation::Apply("44.1-old".into()), now);
+                (first, model.catalog_epoch(Target::Os), model.preview.as_ref().unwrap().request)
+            };
+            assert!(value_present(&rows(now), "44.1-old"));
+
+            let mid = now + Duration::from_secs(20);
+            frame(&mut port, mid);
+            let old_read = port.issued.take().unwrap();
+            let checking = rows(mid);
+            assert!(!value_present(&checking, "44.1-old"),
+                "periodic recheck may retain facts internally but must hide its old summary and proposal");
+            no_confirm(&checking);
+            if leave {
+                lock(&shared).observe_rows_visit(Some(CacheVisit { page: visit.page + 1, ..visit }), 101);
+            } else {
+                assert!(lock(&shared).cancel(old_request));
+                port.reply = Some(reply(old_read.clone(), mid, 2, Channel::Preview, "44.2-middle"));
+                frame(&mut port, mid);
+                assert!(value_present(&rows(mid), "44.2-middle"));
+            }
+
+            let current_time = if leave { mid + Duration::from_millis(1) } else { mid + Duration::from_secs(20) };
+            frame(&mut port, current_time);
+            let current_read = port.issued.take().unwrap();
+            assert_ne!(current_read, old_read);
+            port.reply = Some(reply(old_read.clone(), current_time, 99, Channel::Preview, "44.9-retired"));
+            frame(&mut port, current_time);
+            let awaiting = rows(current_time);
+            for retired in ["44.1-old", "44.2-middle", "44.9-retired"] {
+                assert!(!value_present(&awaiting, retired));
+            }
+            no_confirm(&awaiting);
+
+            // Same displayed channel as the original, but new catalog, version and visit/read.
+            port.reply = Some(reply(current_read, current_time, 3, Channel::Stable, "45.0-current"));
+            frame(&mut port, current_time);
+            let new_request = {
+                let mut model = lock(&shared);
+                let current = model.status(Target::Os).unwrap().clone();
+                assert_ne!(model.catalog_epoch(Target::Os), first_epoch);
+                model.preview(Target::Os, &first, Operation::Switch(Channel::Beta), current_time);
+                assert!(model.preview.is_none(), "same displayed channel does not restore retired review");
+                model.preview(Target::Os, &current, Operation::Switch(Channel::Beta), current_time);
+                let req = model.preview.as_ref().unwrap().request;
+                assert!(req > old_request);
+                assert!(!model.cancel(old_request));
+                model.confirm(old_request, current_time, no_submit);
+                req
+            };
+            port.reply = Some(Readback::Denied { ticket: old_read });
+            frame(&mut port, current_time);
+            let current = rows(current_time);
+            assert!(matches!(&current.beta[0], Row::Choice { key, value, step, .. }
+                if key == OS_ROW && value == channel_label(Channel::Stable)
+                    && step.menu.as_ref().and_then(|menu| menu.selected) == Some(0)));
+            assert_eq!(lock(&shared).preview.as_ref().unwrap().request, new_request);
+            assert!(matches!(&current.updates[1], Row::Info { value, .. } if value == "45.0-current"));
+            for retired in ["44.1-old", "44.2-middle", "44.9-retired"] {
+                assert!(!value_present(&current, retired));
+            }
+        }
+    }
+
+    #[test]
     fn w48_update_notice_is_target_channel_scoped_and_retires_on_leave() {
         let now = Instant::now();
         let status = status(Target::Os, now);

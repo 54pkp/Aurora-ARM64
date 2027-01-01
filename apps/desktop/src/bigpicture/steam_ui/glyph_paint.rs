@@ -1133,6 +1133,62 @@ mod m48j_controller_hint_tests {
         assert!(centers.iter().all(|(_, _, offset)| offset.length() <= 0.85), "physical ink offsets: {centers:?}");
     }
 
+
+    #[test]
+    fn m49u_footer_repaints_on_touch_focus_and_fresh_pad_family() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let finger = pos2(82.0, 72.0);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(4), id: TouchId(2), phase, pos: finger, force: None,
+        };
+        let pointer = |pressed| Event::PointerButton {
+            pos: finger, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let key = |repeat| Event::Key {
+            key: Key::Escape, physical_key: Some(Key::Escape), pressed: true,
+            repeat, modifiers: Modifiers::NONE,
+        };
+        let mut last = HintInputContext::Pad;
+        for (events, pad_edge, pads, live, swapped, action, label, expected_source, expected_ink) in [
+            (vec![key(false)], false, 1, GlyphFamily::Xbox, false, Press::B, "Back", HintInputContext::Keyboard, "Esc"),
+            (vec![touch(TouchPhase::Start), Event::PointerMoved(finger), pointer(true)], false, 1,
+                GlyphFamily::Xbox, false, Press::A, "Select", HintInputContext::Touch, "A"),
+            (vec![touch(TouchPhase::End), pointer(false), Event::PointerGone, key(true)], false, 1,
+                GlyphFamily::Xbox, false, Press::B, "Back", HintInputContext::Touch, "B"),
+            (vec![], true, 1, GlyphFamily::Nintendo, true, Press::B, "Back", HintInputContext::Pad, "B"),
+            (vec![touch(TouchPhase::Start), Event::PointerMoved(finger), pointer(true)], false, 0,
+                GlyphFamily::Nintendo, true, Press::B, "Close", HintInputContext::Touch, "Esc"),
+        ] {
+            let observed = HintInputContext::observe(&events, |k| k == Key::Escape);
+            // The native input owner supplies the positively observed pad edge.
+            if let Some(source) = observed.or(pad_edge.then_some(HintInputContext::Pad)) {
+                last = source;
+            }
+            let device = if pad_edge { Device::Pad } else { Device::Keyboard };
+            let pad_mode = effective_steam_pad_mode_for_input(ButtonHintMode::Auto, false, pads, device, false, last);
+            let presentation = PromptPresentation::capture(pad_mode, true, || (Some(live), swapped));
+            let mut occupied = Rect::NOTHING;
+            let mut measured = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let p = ui.painter();
+                let glyph = presentation.glyph(action);
+                measured = measure_prompt_item(p, glyph, label, presentation.family, 1.42);
+                occupied = paint_prompt_item(p, pos2(20.0, 50.0), glyph, label, presentation.family, GlyphStyle::FooterLight, 1.42);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(last, expected_source);
+            assert!((measured - occupied.width()).abs() < 0.01);
+            let ink: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if occupied.contains_rect(t.visual_bounding_rect()) =>
+                    Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(ink, [expected_ink, label.to_ascii_uppercase().as_str()]);
+        }
+    }
+
     #[test]
     fn live_family_switch_repaints_the_same_back_prompt_without_stale_keycap() {
         let ctx = egui::Context::default();

@@ -869,6 +869,54 @@ mod tests {
 
 
     #[test]
+    fn m49d_force_click_revalidates_after_wait_without_intermediate_poll() {
+        // Model a second-review click delivered before the next actor poll.
+        // Keep the original ordinary gate and PID/birth witness throughout.
+        for change in ["occupancy", "login", "new-helper", "natural-exit", "none"] {
+            let (base, forced, mut gate) = controlled(true, true);
+            let ordinary = controlled_request(&mut gate);
+            let identity = ordinary.scope.identity.clone();
+            let (sent, offer) = ordinary.send_reviewed().unwrap();
+            assert!(sent);
+            let offer = offer.expect("successful ordinary stop offers a separate review");
+            assert!(offer.ready());
+            assert_eq!(base.0.borrow().sent, [(31, 480)]);
+            assert!(forced.borrow().is_empty());
+
+            // Further ordinary button traffic is ignored while the scoped
+            // exit waits; it cannot redispatch or count as confirmation.
+            for _ in 0..2 {
+                assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+            }
+            assert!(gate.current(offer.serial));
+            let reviewed = identity.get().unwrap();
+            match change {
+                "occupancy" => identity.set(Some(ForceReviewIdentity {
+                    occupancy: reviewed.occupancy + 1, ..reviewed
+                })),
+                "login" => identity.set(Some(ForceReviewIdentity {
+                    login: reviewed.login + 1, ..reviewed
+                })),
+                "new-helper" => { base.0.borrow_mut().members.insert(42, 540); }
+                "natural-exit" => { base.0.borrow_mut().members.remove(&31); }
+                "none" => {}
+                _ => unreachable!(),
+            }
+            assert!(gate.current(offer.serial));
+            // No readiness refresh between the change and this decision.
+            let outcome = offer.send();
+            assert_eq!(base.0.borrow().sent, [(31, 480)]);
+            if change == "none" {
+                assert_eq!(outcome, Ok(true));
+                assert_eq!(*forced.borrow(), [(31, 480)]);
+            } else {
+                assert_eq!(outcome, Err(()), "{change}");
+                assert!(forced.borrow().is_empty(), "{change}");
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_exit_has_no_force_side_effect() {
         let (_, forced, mut gate) = controlled(true, true);
         assert_eq!(controlled_request(&mut gate).send(), Ok(true));

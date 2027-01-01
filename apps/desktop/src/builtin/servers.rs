@@ -1921,6 +1921,83 @@ mod tests {
     }
 
     #[test]
+    fn w53_server_tab_round_trip_keeps_filters_and_exact_port_after_refresh_error() {
+        let mut page = Servers::default();
+        page.set_game_filter(Some(42));
+        page.search = "target".into();
+        page.map_filter = "arena".into();
+        page.has_players = true;
+        page.vac_secure = true;
+        let selected = GameServerEntry {
+            name: "Target".into(), map: "arena".into(), secure: true,
+            ..row(42, 27016, 4)
+        };
+        let same_endpoint = GameServerEntry { game_port: 27017, players: 18, ..selected.clone() };
+        let exact_key = ServerRowKey::from(&selected);
+        let (initial, wire) = page.begin_internet_request();
+        assert_eq!(wire, "\\appid\\42\\map\\arena\\empty\\1\\secure\\1");
+        page.apply_internet_reply(initial, &Ok(vec![selected.clone(), same_endpoint.clone()]));
+        let rows = page.filter_rows(page.internet.clone(), false);
+        page.reconcile_rows(&rows);
+        assert_eq!(page.restore_parked_selection(false), None);
+        let original_visit = page.row_visits[&exact_key];
+        page.selected = Some((exact_key.clone(), original_visit));
+        page.last_primary_row = Some(original_visit);
+        page.begin_details(&selected.addr, Some(original_visit));
+        let (obsolete, _) = page.begin_internet_request();
+
+        page.set_tab(ServerTab::Favorites);
+        page.apply_internet_reply(obsolete, &Ok(vec![]));
+        let favorite = page.filter_rows(vec![selected.clone()], true);
+        page.reconcile_rows(&favorite);
+        assert_eq!(page.restore_parked_selection(false), None);
+        assert!(page.selected.is_none() && !page.row_visit_is_live(Some(original_visit)));
+        page.set_tab(ServerTab::History);
+        let history = page.filter_rows(vec![same_endpoint.clone()], true);
+        page.reconcile_rows(&history);
+        assert_eq!(page.restore_parked_selection(false), None, "same endpoint is not the Internet selection");
+        assert_eq!(page.search, "target");
+        assert_eq!(page.map_filter, "arena");
+        assert!(page.has_players && page.vac_secure);
+
+        page.set_tab(ServerTab::Internet);
+        let (retry, retry_wire) = page.begin_internet_request();
+        assert_eq!(retry_wire, wire);
+        page.apply_internet_reply(obsolete, &Err("obsolete timeout".into()));
+        assert!(page.internet_loading && page.internet_err.is_none());
+        assert!(!page.show_list_empty(true, false));
+        page.apply_internet_reply(retry, &Err("current refresh failed".into()));
+        let rows = page.filter_rows(page.internet.clone(), false);
+        assert_eq!(rows.len(), 2, "a failed current read must retain the usable snapshot");
+        page.reconcile_rows(&rows);
+        let restored = page.restore_parked_selection(true).expect("exact cached row on return");
+        assert_ne!(restored, original_visit);
+        assert_eq!(page.selected, Some((exact_key.clone(), restored)));
+        assert!(page.details.is_none() && page.last_primary_row.is_none());
+        assert!(!page.show_list_empty(false, true));
+
+        let (recovered, _) = page.begin_internet_request();
+        page.apply_internet_reply(retry, &Ok(vec![]));
+        assert!(page.internet_loading && page.internet_err.is_none());
+        let updated = GameServerEntry { players: 25, ..selected };
+        page.apply_internet_reply(recovered, &Ok(vec![same_endpoint, updated]));
+        let rows = page.filter_rows(page.internet.clone(), false);
+        assert_eq!(rows[0].0, exact_key, "sort order may change without changing selection");
+        assert!(page.reconcile_rows(&rows).is_empty());
+        assert_eq!(page.selected, Some((exact_key, restored)));
+
+        let (empty, _) = page.begin_internet_request();
+        page.apply_internet_reply(empty, &Ok(vec![]));
+        let rows = page.filter_rows(page.internet.clone(), false);
+        assert!(page.reconcile_rows(&rows).contains(&restored));
+        assert!(page.selected.is_none() && page.show_list_empty(false, false));
+        assert!(!page.row_visit_is_live(Some(restored)), "true empty must retire selection authorization");
+        assert_eq!(page.search, "target");
+        assert_eq!(page.map_filter, "arena");
+        assert!(page.has_players && page.vac_secure);
+    }
+
+    #[test]
     fn server_list_receipt_consumes_only_the_current_request_once() {
         let mut page = Servers {
             internet_req: Some((18, MasterFilter::default())),

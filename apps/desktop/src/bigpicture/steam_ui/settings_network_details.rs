@@ -4024,6 +4024,128 @@ mod tests {
     }
 
     #[test]
+    fn m49u_adapter_switch_keeps_details_from_only_the_current_receipt() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        use egui::{Pos2, Shape, vec2};
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let dns_a = vec!["192.0.2.53".to_owned()];
+            let dns_b = vec!["fe80::53".to_owned()];
+            let wired = EthernetReadback {
+                status: EthernetStatus::Connected,
+                routes: Some(EthernetRoutes {
+                    device: Some("wired-fixture".into()),
+                    ipv4: "198.51.100.20/24".into(),
+                    gateway4: "198.51.100.1".into(),
+                    dns: vec!["198.51.100.53".into()],
+                    reachability: EthernetReachability::Full,
+                    ..Default::default()
+                }),
+            };
+            let ssid = "same synthetic network";
+            let old_status = format!(
+                "{} \u{b7} {ssid} (74%) \u{b7} {} \u{b7} {}: {}",
+                t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Connected"),
+            );
+            let defaults = [
+                (Some("wired-fixture"), false),
+                (Some("wifi-b-fixture"), false),
+            ];
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 2600.0));
+            let pane = Rect::from_min_size(pos2(30.0, 10.0), vec2(420.0, 2400.0));
+
+            for (scale, pct) in [(1.0, 100), (1.42, 142), (1.5, 150)] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+
+                // A valid old group; withdrawn receipt during adapter switch;
+                // an explicit disconnection; IPv6-only B using the same SSID.
+                for step in 0..4 {
+                    let fresh_b = step == 3;
+                    let current = matches!(step, 0 | 3);
+                    let wifi = CachedNetwork {
+                        link: if step == 2 { Link::Disconnected } else { Link::Connected },
+                        status_label: (!fresh_b).then_some(old_status.as_str()),
+                        observed_ssid: Some(ssid),
+                        cache_active_ssid: Some(ssid),
+                        cache_unsettled: false,
+                        address_receipt_current: current,
+                        addresses: Some(CachedAddresses {
+                            ipv4: if fresh_b { "" } else { "192.0.2.27/24" },
+                            gateway: if fresh_b { "" } else { "192.0.2.1" },
+                            dns: if fresh_b { &dns_b } else { &dns_a },
+                        }),
+                        clock_status: None,
+                    };
+                    let ipv6 = CachedIpv6 {
+                        device: Some(if fresh_b { "wifi-b-fixture" } else { "wifi-a-fixture" }),
+                        address: Some((
+                            if fresh_b { "2001:db8:2::7" } else { "2001:db8:1::7" }
+                                .parse().unwrap(),
+                            64,
+                        )),
+                        gateway: Some("fe80::1".parse().unwrap()),
+                    };
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let layout = prepare_network_details(
+                            ui, pane, pane.x_range(), scale, &wifi, Some(ipv6), Some(&wired),
+                            None, Some(WifiLinkRates {
+                                tx_kbps: Some(if fresh_b { 420_000 } else { 866_700 }),
+                                rx_kbps: None,
+                            }),
+                            Some(defaults), false,
+                        );
+                        let row = |key| {
+                            layout.rows.iter().find(|(r, _, _)| r.key == key).unwrap()
+                        };
+                        assert_eq!(row("wired-ipv4").0.value, "198.51.100.20/24");
+                        assert_eq!(row("wired-gw4").0.value, "198.51.100.1");
+                        assert_eq!(row("wired-dns").0.value, "198.51.100.53");
+                        assert_eq!(row("gw").0.value, t!("Unknown"), "wired owns IPv4 default");
+                        assert_eq!(row("status").0.value, match step {
+                            0 => old_status.as_str(),
+                            1 => "Connected \u{b7} Wi-Fi \u{b7} Internet: Unknown",
+                            2 => "Disconnected",
+                            _ => t!("Connected"),
+                        });
+                        assert_eq!(row("ssid").0.value, if current { ssid } else { t!("Unknown") });
+                        for (key, a, b) in [
+                            ("ipv4", "192.0.2.27/24", "Unknown"),
+                            ("ipv6", "2001:db8:1::7/64", "2001:db8:2::7/64"),
+                            ("gw6", "Unknown", "fe80::1%wifi-b-fixture"),
+                            ("dns", "192.0.2.53", "fe80::53%wifi-b-fixture"),
+                            ("wifi-rate", "Transmit: 866.7 Mbit/s", "Transmit: 420 Mbit/s"),
+                        ] {
+                            assert_eq!(row(key).0.value, match step { 0 => a, 3 => b, _ => "Unknown" },
+                                "stage {step} {key} at scale {scale}");
+                        }
+                        let painter = ui.painter().with_clip_rect(pane);
+                        for (_, measured, rect) in &layout.rows {
+                            measured.paint(&painter, rect.translate(vec2(0.0, pane.top())));
+                        }
+                    });
+                    textures.with_frame(&mut out, |_, output| {
+                        let painted = |needle| output.shapes.iter().any(|item| {
+                            matches!(&item.shape, Shape::Text(text)
+                                if item.clip_rect == pane && text.galley.job.text == needle
+                                    && !text.galley.elided)
+                        });
+                        assert!(painted("198.51.100.53"));
+                        assert_eq!(painted("192.0.2.53"), step == 0);
+                        assert_eq!(painted("fe80::53%wifi-b-fixture"), fresh_b);
+                        assert_eq!(painted("Transmit: 866.7 Mbit/s"), step == 0);
+                        assert_eq!(painted("Transmit: 420 Mbit/s"), fresh_b);
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
     fn m48p_network_leaf_wired_to_addressless_wifi_to_ipv6_retires_old_paint() {
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         use egui::{Pos2, Shape, vec2};

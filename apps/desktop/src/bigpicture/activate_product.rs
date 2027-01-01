@@ -1891,4 +1891,80 @@ mod tests {
         modal.open(2, 10);
         assert!(modal.key_mut().unwrap().is_empty());
     }
+
+    #[test]
+    fn w53_activation_reject_edit_reconnect_keeps_draft_and_requires_fresh_confirm() {
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 40);
+        modal.defer_gap7_osk();
+        assert!(modal.open_deferred_osk(41));
+        *modal.key_mut().unwrap() = "SYNTHETIC-FIRST".into();
+        modal.on_osk_submit();
+        assert!(modal.submit_with(&client, true, false, 42));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { key })
+            if key == "SYNTHETIC-FIRST"));
+
+        let invalid = Err("That key isn't valid".into());
+        modal.on_key_activated(&invalid);
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 43), ModalOutcome::OpenOsk);
+        assert_eq!(modal.session.as_ref().unwrap().result.as_ref(), Some(&invalid));
+        assert_eq!(modal.key_mut().unwrap(), "SYNTHETIC-FIRST");
+
+        modal.on_disconnect_or_account_change(false);
+        modal.on_key_activated(&Ok(vec!["Old synthetic receipt".into()]));
+        assert_eq!(modal.session.as_ref().unwrap().result.as_ref(), Some(&invalid));
+        *modal.key_mut().unwrap() = "SYNTHETIC-SECOND".into();
+        modal.on_key_edited();
+        modal.on_osk_submit();
+
+        let stale_online = modal.session.as_mut().unwrap().connection.observe(true);
+        assert!(!stale_online, "disconnect must win over the stale online snapshot");
+        assert!(!modal.can_submit(true, false, 44));
+        assert!(!modal.session.as_mut().unwrap().connection.observe(false));
+        assert_eq!(modal.key_mut().unwrap(), "SYNTHETIC-SECOND");
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
+        assert!(modal.session.as_mut().unwrap().connection.observe(true));
+        assert!(commands.try_recv().is_err(), "editing, retry and reconnect must not dispatch");
+
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 45), ModalOutcome::Submit);
+        assert!(modal.submit_with(&client, true, false, 45));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { key })
+            if key == "SYNTHETIC-SECOND"));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_activation_closed_receipt_cannot_replace_fresh_visit_after_disconnect() {
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 50);
+        *modal.key_mut().unwrap() = "SYNTHETIC-PENDING".into();
+        assert!(modal.submit_with(&client, true, false, 51));
+        assert!(commands.try_recv().is_ok());
+
+        modal.on_disconnect_or_account_change(false);
+        assert!(modal.close_on_back(&[(Press::A, true), (Press::B, true)], true, 52));
+        modal.open(7, 53);
+        assert!(modal.is_busy() && modal.key_mut().is_none());
+        modal.on_disconnect_or_account_change(false);
+        modal.on_key_activated(&Ok(vec!["Old synthetic item".into()]));
+        assert!(!modal.is_busy() && modal.field_focused());
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert!(modal.key_mut().unwrap().is_empty());
+
+        *modal.key_mut().unwrap() = "SYNTHETIC-FRESH".into();
+        modal.on_key_activated(&Err("That key isn't valid".into()));
+        assert!(modal.session.as_ref().unwrap().result.is_none());
+        assert_eq!(modal.key_mut().unwrap(), "SYNTHETIC-FRESH");
+        assert!(!modal.session.as_mut().unwrap().connection.observe(false));
+        assert!(modal.session.as_mut().unwrap().connection.observe(true));
+        assert!(commands.try_recv().is_err(), "old receipts and reconnect must not dispatch");
+        modal.on_disconnect_or_account_change(true);
+        assert!(!modal.is_open() && !modal.is_busy());
+        modal.open(8, 60);
+        assert!(modal.field_focused());
+        assert!(modal.key_mut().unwrap().is_empty());
+    }
 }

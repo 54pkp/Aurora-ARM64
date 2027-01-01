@@ -1266,4 +1266,77 @@ mod layout_tests {
             "more than 256 entries must refuse a partial scan"
         );
     }
+
+    #[test]
+    fn w53_hotplug_reselection_requires_complete_unique_fresh_metadata() {
+        let sysfs = SyntheticSysfs::new();
+        let keys = bitmap_with_keys(&[BTN_X, BTN_SOUTH]);
+        let name = "Microsoft X-Box 360 pad";
+        let id = [3, 0x045e, 0x028e, 1];
+        let (preferred, input, event) =
+            sysfs.add_virtual_input(7, 7, id, name, "", &keys, "13:71");
+        let (fallback, _, _) = sysfs.add_uhid(
+            8, "0005:28DE:12F0.0007", 8, [3, 0x28de, 0x12f0, 1], "Steam Deck", "", &keys, "13:72",
+        );
+        let discover = |kinds: &[TargetKind]| {
+            let mut opened = Vec::new();
+            let chosen = discover_in(
+                kinds, &sysfs.root, |path| fs::read_to_string(path),
+                |candidate| {
+                    opened.push(candidate.class.clone());
+                    candidate.same_generation().then_some(candidate)
+                },
+            );
+            (chosen, opened)
+        };
+        let kinds = [TargetKind::Xb360, TargetKind::DeckUhid];
+        let (original, opened) = discover(&kinds);
+        let original = original.expect("unique preferred virtual target");
+        assert_eq!(opened, [preferred.clone()]);
+
+        // At the same class path and device number, the newly published
+        // directory is a separate binding even before its metadata is ready.
+        fs::rename(&event, event.with_file_name("event7.retired")).unwrap();
+        fs::create_dir(&event).unwrap();
+        fs::write(event.join("dev"), "13:71\n").unwrap();
+        let product = input.join("id/product");
+        fs::remove_file(&product).unwrap();
+        assert!(!original.same_generation());
+        let (partial, opened) = discover(&kinds);
+        assert_eq!(partial.unwrap().class, fallback);
+        assert_eq!(
+            opened,
+            [fallback.clone()],
+            "incomplete identity never reaches open"
+        );
+
+        fs::write(&product, "028e\n").unwrap();
+        let (duplicate, _, _) =
+            sysfs.add_virtual_input(9, 9, id, name, "", &keys, "13:73");
+        let (ambiguous, opened) = discover(&kinds);
+        assert_eq!(ambiguous.unwrap().class, fallback);
+        assert_eq!(
+            opened,
+            [fallback.clone()],
+            "duplicate identity never reaches open"
+        );
+        let (duplicate_listing, opened) =
+            discover(&[TargetKind::Xb360, TargetKind::Xb360, TargetKind::DeckUhid]);
+        assert_eq!(duplicate_listing.unwrap().class, fallback);
+        assert_eq!(opened, [fallback]);
+
+        fs::remove_file(&duplicate).unwrap();
+        let (fresh, opened) = discover(&kinds);
+        let fresh = fresh.expect("next scan can select the now unique replacement");
+        assert_eq!(opened, [preferred.clone()]);
+        assert_eq!(fresh.class, original.class);
+        assert_eq!(fresh.event, original.event);
+        assert_eq!(fresh.rdev, original.rdev);
+        assert_ne!(fresh.sysfs, original.sysfs);
+        assert!(fresh.same_generation());
+        assert!(
+            !original.same_generation(),
+            "fresh selection cannot revive the retired binding"
+        );
+    }
 }

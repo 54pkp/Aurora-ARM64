@@ -911,6 +911,97 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn m49b_os_retry_rejects_retired_and_late_receipts_until_current_channel_recovers() {
+        use super::super::managed::fake_ticket;
+
+        let now = Instant::now();
+        let target = Target::Os;
+        let os = target.index();
+        let mut port = NativePort::default();
+        let local = |release: &str, tag: &str, cached: Option<&str>| InstalledOs {
+            version: installed::version(&format!("VERSION_ID={release}\n")).unwrap(),
+            image: installed::image(&format!(
+                "[origin]\ncontainer-image-reference=ghcr.io/armada-os/armada:{tag}\n"
+            )),
+            cached_hint: cached.map(|version| NativeCachedHint { version: version.into() }),
+        };
+        let signed = |ticket: &Ticket, revision, current, candidate: &str| Verified {
+            peer: ticket.peer.clone(), revision, expires: ticket.issued + CACHE_MAX_AGE,
+            current, allowed: vec![Channel::Stable, Channel::Beta],
+            candidate: Some(candidate.into()), deployment: "fixture".into(), source: "fixture".into(),
+        };
+        let publish = |tx: std::sync::mpsc::Sender<Inspection>, ticket: &Ticket, revision,
+                       channel, candidate, local| {
+            tx.send(Inspection {
+                signed: Ok(signed(ticket, revision, channel, candidate)),
+                installed_os: Some(local), steam_channel: None,
+            }).ok().unwrap();
+        };
+
+        let initial_ticket = fake_ticket(target, 1, now);
+        let initial = begin_local_fixture(&mut port, now);
+        publish(initial, &initial_ticket, 1, Channel::Stable, "44.1", local("44", "image-v44", Some("44.1")));
+        port.refresh(now);
+        assert_eq!(port.installed_os(now).unwrap().version, "44");
+
+        // Retire an in-flight worker even though the retry was issued in the
+        // same tick. Its successful update/channel and local facts are inert.
+        let retry = now + Duration::from_millis(1);
+        let retired_ticket = fake_ticket(target, 2, retry);
+        let retired = begin_local_fixture(&mut port, retry);
+        port.reprobe(target, retry);
+        assert_eq!(port.pending_phase(target), Some(Lookup::WaitingForReader));
+        publish(retired, &retired_ticket, 2, Channel::Beta, "40.1", local("40", "image-v40", Some("40.1")));
+        port.refresh(retry);
+        assert_eq!(port.pending_phase(target), None);
+        assert_eq!(port.installed_os(retry).unwrap().version, "44");
+        assert!(port.sources[os].verified.is_none());
+        assert!(port.take_readback(target).is_none());
+
+        // Timeout loses the stale cache hint, not the current installed
+        // version. A success arriving after the timeout is still ineligible.
+        let attempt = retry + Duration::from_millis(1);
+        let attempted_ticket = fake_ticket(target, 3, attempt);
+        let late = begin_local_fixture(&mut port, attempt);
+        port.sources[os].request = Some(attempted_ticket.clone());
+        port.sources[os].scan_request = Some(attempted_ticket.clone());
+        let timeout = attempt + TIMEOUT;
+        port.refresh(timeout);
+        assert_eq!(port.sources[os].absent, Some(Lookup::TimedOut));
+        assert_eq!(port.installed_os(timeout).unwrap().version, "44");
+        assert!(port.installed_os(timeout).unwrap().cached_hint.is_none());
+        assert!(matches!(port.take_readback(target),
+            Some(Readback::Denied { ticket }) if ticket == attempted_ticket));
+        publish(late, &attempted_ticket, 3, Channel::Stable, "41.1", local("41", "image-v41", Some("41.1")));
+        let drained = timeout + Duration::from_millis(1);
+        port.refresh(drained);
+        assert_eq!(port.installed_os(drained).unwrap().version, "44");
+        assert!(port.installed_os(drained).unwrap().cached_hint.is_none());
+        assert!(port.sources[os].verified.is_none() && port.take_readback(target).is_none());
+
+        // A new bound request is the only positive control. The native
+        // image tag is passive and is not the selected managed channel.
+        let recover = drained + Duration::from_millis(1);
+        port.reprobe(target, recover);
+        let recovered_ticket = fake_ticket(target, 4, recover);
+        let fresh = begin_local_fixture(&mut port, recover);
+        port.sources[os].request = Some(recovered_ticket.clone());
+        port.sources[os].scan_request = Some(recovered_ticket.clone());
+        publish(fresh, &recovered_ticket, 4, Channel::Beta, "46.0", local("45", "image-v45", None));
+        port.refresh(recover);
+        let installed = port.installed_os(recover).unwrap();
+        assert_eq!(installed.version, "45");
+        assert_eq!(installed.image.as_ref().unwrap().tag, "image-v45");
+        assert!(installed.cached_hint.is_none());
+        assert!(matches!(port.take_readback(target),
+            Some(Readback::Snapshot { ticket, status }) if ticket == recovered_ticket
+                && status.revision == 4 && status.current(recover) == Some(Channel::Beta)
+                && status.candidate(recover) == Some("46.0") && port.still_observed(target, &status)));
+        assert!(port.take_readback(target).is_none());
+        assert!(port.take_readback(Target::Client).is_none());
+    }
+
+    #[test]
     fn installed_only_scan_never_binds_a_verified_contact() {
         let now = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();

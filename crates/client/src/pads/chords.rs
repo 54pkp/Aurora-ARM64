@@ -1623,4 +1623,37 @@ mod tests {
         // Next millisecond fires cleanly.
         assert_eq!(rec.tick(151), vec![GuideChordAction::VolumeUp]);
     }
+
+    #[test]
+    fn w53_m49s_replacement_on_repeat_deadline_has_only_new_action() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+
+        let mut rec = GuideChordRecognizer::new();
+        let held = Guide.bit();
+        assert_eq!(rec.update_xinput_mask(held | DpadRight.bit(), 10), vec![VolumeUp]);
+        assert!(rec.update_xinput_mask(held | DpadRight.bit(), 409).is_empty());
+        // Release Right and press Left in the snapshot for Right's first
+        // repeat. The old pulse must not escape before the replacement.
+        assert_eq!(rec.update_xinput_mask(held | DpadLeft.bit(), 410), vec![VolumeDown]);
+        assert!(rec.update_xinput_mask(held | DpadLeft.bit(), 410).is_empty());
+        assert!(rec.pressed_mask & DpadRight.bit() == 0);
+        assert!(rec.update_xinput_mask(held, 410).is_empty());
+        assert!(rec.last_event_swallowed());
+
+        // A real down/up pair with one timestamp cancels the long hold; a
+        // later tick must emit neither the old D-pad repeat nor ForceClose.
+        assert!(rec.update_xinput_mask(held | B.bit(), 410).is_empty());
+        assert!(rec.update_xinput_mask(held, 410).is_empty());
+        assert!(rec.last_event_swallowed());
+        assert!(rec.force_close_progress(410).is_none());
+        assert!(rec.update_xinput_mask(held, 1910).is_empty());
+        assert!(rec.update_xinput_mask(0, 1910).is_empty());
+        assert_eq!(rec.update_xinput_mask(held | X.bit(), 2000), vec![ToggleOnScreenKeyboard]);
+        assert!(rec.update_xinput_mask(X.bit(), 2000).is_empty());
+        assert!(rec.should_swallow_button(X));
+        assert!(rec.update_xinput_mask(0, 2000).is_empty());
+        assert!(rec.last_event_swallowed());
+        assert!(!rec.should_swallow_button(X));
+    }
 }

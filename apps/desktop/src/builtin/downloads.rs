@@ -1457,6 +1457,117 @@ fn w53_m47r_native_queue_pause_continue_cancel_keeps_only_current_worker_amounts
 }
 
 #[cfg(test)]
+#[test]
+fn m49r_queue_reorder_after_resume_keeps_hold_rate_and_worker_evidence_separate() {
+    use client::download::{TransferActivity, TransferPause};
+    use client::{DownloadFinishError, Event, Link};
+    use model::{DownloadPhase, DownloadStatus};
+    use std::time::{Duration, Instant};
+
+    let scope = (7, 3);
+    let previous = CapsuleWorker { owner: scope.0, app: 91, job: 5 };
+    let next = CapsuleWorker { owner: scope.0, app: 93, job: 6 };
+    let original_order = vec![92, next.app, 94];
+    let changed_order = vec![next.app, 92, 94];
+    let mut state = client::State::default();
+    state.apply(&Event::LoggedIn { steam_id: scope.0, account: "synthetic-resume-reorder".into() });
+    state.apply(&Event::LaunchEpoch { owner: scope.0, epoch: scope.1 });
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::DownloadQueue(original_order.clone()));
+    assert_eq!(native_queue_scope(&state), Some(scope));
+
+    let mut evidence = CapsuleEvidence::default();
+    evidence.set_scope(scope);
+    evidence.queue_scope = Some(scope);
+    evidence.announce(Some(previous));
+    let t0 = Instant::now();
+    let at = |tick: u64| t0 + Duration::from_millis(tick * 500);
+    let read = |e: &CapsuleEvidence, state: &client::State, worker, pause| {
+        e.queue_frame(state, scope, Some(worker), pause, true).unwrap()
+    };
+    let publish = |e: &mut CapsuleEvidence, state: &mut client::State, worker, event: Event, pause, tick| {
+        state.apply(&event);
+        e.observe_transfer_event(&event, state, scope, Some(worker), pause, at(tick));
+    };
+    let status = |app_id, downloaded, disk_done, speed, paused| {
+        Event::Download(DownloadStatus {
+            app_id, phase: DownloadPhase::Downloading, downloaded, download_total: 256,
+            disk_done, disk_total: 100, speed, disk_speed: 0, paused, ..Default::default()
+        })
+    };
+
+    publish(&mut evidence, &mut state, previous, status(previous.app, 64, 20, 32, false), None, 0);
+    assert_eq!(evidence.graph.view(at(0), false).rates, Some((32, 0)));
+    let pause = Some(TransferPause::Gameplay);
+    evidence.graph.pause_boundary(at(1), true);
+    let snapshot = read(&evidence, &state, previous, pause);
+    let paused = snapshot.current.unwrap();
+    assert_eq!(paused.metrics.phase, TransferActivity::Paused(TransferPause::Gameplay));
+    assert_eq!((paused.pausable, paused.resumable, paused.cancellable), (false, true, true));
+
+    publish(&mut evidence, &mut state, previous, status(previous.app, 64, 20, 32, true), pause, 2);
+    // The first resumed receipt retains the producer's old 32 B/s window.
+    // It certifies the current job and buttons, not new instantaneous rates.
+    publish(&mut evidence, &mut state, previous, status(previous.app, 64, 20, 32, false), None, 3);
+    let resumed = read(&evidence, &state, previous, None);
+    let job = resumed.current.unwrap();
+    assert_eq!((job.app, job.job, job.metrics.network.done, job.metrics.disk.done), (previous.app, previous.job, 64, 20));
+    assert_eq!((job.pausable, job.resumable, job.cancellable), (true, false, true));
+    assert_eq!(evidence.graph.view(at(3), false).rates, None, "old producer window");
+    assert_eq!(resumed.upcoming, original_order);
+
+    let movement = QueueMove::Front(1);
+    let mut pending = reorder_queue(&resumed.upcoming, movement);
+    let proposed = pending.as_ref().unwrap();
+    assert_eq!(*proposed, changed_order);
+    assert_eq!(checked_move_pair(&resumed.upcoming, proposed, movement), Some((next.app, 92)));
+    assert_eq!(reconcile_pending_order(&mut pending, resumed.upcoming), original_order, "before actor publication");
+    assert_eq!(pending.as_ref(), Some(&changed_order));
+    state.apply(&Event::DownloadQueue(changed_order.clone()));
+    let published = read(&evidence, &state, previous, None);
+    assert_eq!(reconcile_pending_order(&mut pending, published.upcoming), changed_order);
+    assert!(pending.is_none());
+    assert_eq!(published.current.unwrap().job, previous.job);
+
+    state.apply(&Event::Link(Link::Offline));
+    evidence.on_link(at(4), Link::Offline);
+    publish(&mut evidence, &mut state, previous, status(previous.app, 256, 100, 32, false), None, 5);
+    let offline = read(&evidence, &state, previous, None);
+    let job = offline.current.unwrap();
+    assert_eq!(job.metrics.phase, TransferActivity::Offline);
+    assert_eq!((job.metrics.network_bps, job.metrics.eta_seconds), (0, None));
+    assert!(offline.last_result.is_none(), "byte equality offline is not a terminal receipt");
+
+    publish(&mut evidence, &mut state, previous,
+        Event::DownloadFinished { app_id: previous.app, result: Err(DownloadFinishError::Cancelled) }, None, 6);
+    assert!(read(&evidence, &state, previous, None).last_result.is_none());
+    let cancelled = evidence.cancelled_history(scope, &state, Some(previous));
+    assert_eq!(cancelled.len(), 1);
+    let receipt = cancelled[0].receipt;
+    assert_eq!((receipt.app, receipt.job, receipt.outcome),
+        (previous.app, previous.job, NativeTransferOutcome::Cancelled));
+    state.apply(&Event::Link(Link::Online));
+    evidence.on_link(at(7), Link::Online);
+    state.apply(&Event::DownloadQueue(vec![92, 94]));
+    evidence.announce(Some(next));
+    // Even if an old app row is still observable, it belongs neither to the
+    // newly announced worker nor to the newly published order.
+    publish(&mut evidence, &mut state, next, status(previous.app, 256, 100, 32, false), None, 8);
+    let awaiting = read(&evidence, &state, next, None);
+    assert_eq!(awaiting.worker, Some((next.app, next.job)));
+    assert_eq!(awaiting.upcoming, [92, 94]);
+    assert!(awaiting.current.is_none());
+    assert!(awaiting.last_result.is_none());
+
+    publish(&mut evidence, &mut state, next, status(next.app, 5, 2, 0, false), None, 9);
+    let current = read(&evidence, &state, next, None).current.unwrap();
+    assert_eq!((current.app, current.job, current.metrics.network.done, current.metrics.disk.done),
+        (next.app, next.job, 5, 2));
+    assert_eq!(current.metrics.phase, TransferActivity::Waiting);
+    assert_eq!((current.pausable, current.resumable, current.cancellable), (true, false, true));
+}
+
+#[cfg(test)]
 pub(crate) fn cancelled_observation_readout_fixture()->(client::State,NativeQueueFrame,Vec<NativeCancelledObservation>) {
     let (state,e,frame,_)=cancelled_observation_replay();
     let worker=frame.worker.map(|(app,job)|CapsuleWorker {owner:state.steam_id,app,job});

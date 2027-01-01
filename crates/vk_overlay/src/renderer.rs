@@ -38,6 +38,7 @@ fn half_to_f32(h: u16) -> f32 {
     let frac = (h & 0x3FF) as f32;
     sign * match exp {
         0 => frac * 2f32.powi(-24),
+        31 if frac != 0.0 => f32::NAN,
         31 => f32::INFINITY,
         _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
     }
@@ -2484,6 +2485,58 @@ pub(crate) mod tests {
             assert_eq!(c.queue_waits.load(Ordering::Relaxed), 1);
             assert_eq!(c.freed_before_idle.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn vk_half_rgb_distinguishes_nan_infinity_and_ignores_alpha() {
+        // Both NaN signs (quiet and signaling) are invalid color, unlike positive infinity.
+        // Finite values cover the linear toe, gamma branch, and negative/HDR clipping.
+        let raw: Vec<u8> = [
+            [0x7e00_u16, 0x7c00, 0xfc00, 0x0000],
+            [0xfe00, 0x7c01, 0xfc01, 0x3c00],
+            [0x1800, 0x3400, 0x3800, 0x7e00],
+            [0x8000, 0xbc00, 0x4000, 0x0000],
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Half, &raw, 2, 2),
+            [0, 255, 0, 0, 0, 0, 6, 137, 188, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn vk_rgb_keeps_complete_pixels_in_a_partial_final_row() {
+        // A complete first row, one complete pixel on row two, and a partial pixel.
+        let rgba = [10, 20, 30, 0, 40, 50, 60, 255, 70, 80, 90, 0, 99, 88, 77];
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Rgba8, &rgba, 2, 2),
+            [10, 20, 30, 40, 50, 60, 70, 80, 90]
+        );
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Bgra8, &rgba, 2, 2),
+            [30, 20, 10, 60, 50, 40, 90, 80, 70]
+        );
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Rgba8, &rgba, 2, 1),
+            [10, 20, 30, 40, 50, 60]
+        );
+        let half: Vec<u8> = [
+            [0x3800_u16, 0x3400, 0x3c00, 0x0000],
+            [0x3c00, 0x3800, 0x3400, 0x3c00],
+            [0x3400, 0x3c00, 0x3800, 0x0000],
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u16::to_le_bytes)
+        .chain([255; 7])
+        .collect();
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Half, &half, 2, 2),
+            [188, 137, 255, 255, 188, 137, 137, 255, 188]
+        );
     }
 
     #[test]

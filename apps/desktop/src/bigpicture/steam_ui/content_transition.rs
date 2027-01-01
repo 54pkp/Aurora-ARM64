@@ -1503,6 +1503,99 @@ mod tests {
     }
 
     #[test]
+    fn w53_home_live_body_redirect_does_not_move_big_art_or_replay_its_title() {
+        use egui::{Align2, Color32, ColorImage, FontId, Pos2, TextureHandle, TextureOptions};
+        use super::super::home_scene_paint::{big_art_mesh, big_art_stage};
+
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let key = Id::new("home-layer-body");
+        let owner = Id::new("home-layer-visit");
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(740.5, 490.0));
+        let stage = big_art_stage(view, 0.0, view.height(), 1.0);
+        let body = view.with_min_y(230.0);
+        let position = egui::pos2(260.0, 278.0);
+        let mut hero: Option<TextureHandle> = None;
+        let mut original_hero = None;
+
+        // The Hero is the still-resident A supplied by the fixture. Readiness
+        // is not a BodyPaint responsibility. What must stay independent is
+        // paint ownership on the *same egui layer*, as in the Home caller.
+        for (now, tab, switch, moving, title) in [
+            (1.000, 0, Some((1, 1.0)), true,  "Alpha feed"),
+            (1.024, 1, None,           true,  "Beta feed"),
+            (1.048, 1, Some((0,-1.0)), true,  "Beta feed"),
+            (1.072, 0, None,           true,  "Alpha feed"),
+            (1.092, 0, None,           false, "Alpha feed"),
+            (6.020, 0, None,           true,  "Alpha feed"),
+        ] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(view), time: Some(now), ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                Some(1.42);
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(view);
+                let hero = hero.get_or_insert_with(|| ctx.load_texture(
+                    "held hero a", ColorImage::filled([16, 6], Color32::DARK_BLUE),
+                    TextureOptions::LINEAR,
+                ));
+                ui.painter().add(Shape::mesh(big_art_mesh(
+                    hero.id(), vec2(16.0, 6.0), stage, stage, view,
+                ).unwrap()));
+                ui.set_clip_rect(body);
+                let (motion, _) = BodyPaint::begin(
+                    ui, key, moving.then_some(owner), None, view, body, now, tab, switch, false,
+                );
+                ui.painter().text(position, Align2::LEFT_TOP, title,
+                    FontId::proportional(18.0), Color32::WHITE);
+                if let Some(mut motion) = motion {
+                    motion.forbid_retaining_snapshot();
+                    motion.finish(ui, false);
+                }
+            });
+            textures.with_frame(&mut output, |resident, frame| {
+                let id = hero.as_ref().unwrap().id();
+                assert_eq!(resident.image(id).unwrap().pixels[0], Color32::DARK_BLUE);
+                let mut backdrop = frame.shapes.iter().filter_map(|c| match &c.shape {
+                    Shape::Mesh(m) if m.texture_id == id => {
+                        assert_eq!(c.clip_rect, view);
+                        Some(m)
+                    }
+                    _ => None,
+                });
+                let actual = backdrop.next().expect("resident Hero remains painted");
+                assert!(backdrop.next().is_none(), "Hero cannot enter a body snapshot");
+                assert!(actual.vertices == *original_hero
+                    .get_or_insert_with(|| actual.vertices.clone()),
+                    "body transform cannot move or fade backdrop vertices");
+
+                let labels: Vec<_> = frame.shapes.iter().filter_map(|c| match &c.shape {
+                    Shape::Text(t) => Some((t.galley.job.text.as_str(), t.pos, c.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(labels.len(), 1, "only the current live caption may be painted");
+                assert_eq!(labels[0].0, title);
+                assert!(body.contains_rect(labels[0].2));
+                if now == 1.024 || now == 1.072 {
+                    assert_ne!(labels[0].1.x, position.x, "live motion must actually translate the title");
+                }
+                if now >= 1.092 {
+                    assert_eq!(labels[0].1, position, "snap must end the motion");
+                }
+            });
+            if !moving {
+                assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()),
+                    "reduced motion must retire the in-flight body lease");
+            }
+        }
+        let id = hero.take().unwrap().id();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut output);
+        assert!(textures.image(id).is_none());
+    }
+
+    #[test]
     fn mt14_modal_reduced_or_revoked_scope_discards_old_pointer_fence() {
         for new_scope in [None, Some(Id::new("new-account-or-visit"))] {
             let ctx = Context::default();

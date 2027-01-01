@@ -834,6 +834,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m49r_repage_shortened_pinyin_repaints_the_current_ordinal() {
+        use crate::bigpicture::pinyin::Pinyin;
+
+        for (width, dpr, text_factor) in [(620.0, 1.0, 1.0), (560.0, 1.42, 1.0), (540.0, 1.5, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let bar = Rect::from_min_size(pos2(15.25, 20.5), vec2(width, 32.0));
+            let screen = bar.expand(12.0);
+            let mut ime = Pinyin::default();
+            assert!(ime.push('h') && ime.push('e') && ime.next_page());
+            let paint = |ime: &Pinyin| {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                let mut measured = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let words = ime.candidates();
+                    let p = ui.painter().with_clip_rect(bar);
+                    let layout = layout_candidate_bar_measured(
+                        &p, bar, words, ime.page(), ime.page_count(), 1.0, text_factor,
+                    );
+                    let _ = paint_candidate_bar(
+                        &p, &layout, CandidateBarStatus::Editing { spelling: ime.preedit(), limit: None },
+                        words, 0, Some(CandidateBarFocus::Word(1)), ime.page(), ime.page_count(), 1.0,
+                    );
+                    measured = Some(layout);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                (measured.unwrap(), out.shapes)
+            };
+            let inside_ink = |shapes: &[egui::epaint::ClippedShape], label: &str, cell: Rect| {
+                shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided => {
+                        let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        ink.is_positive() && cell.contains_rect(ink) && shape.clip_rect.contains_rect(ink)
+                    }
+                    _ => false,
+                })
+            };
+            let (old, old_ink) = paint(&ime);
+            assert_eq!((ime.page(), ime.page_count(), ime.candidates()[1]), (2, 9, "\u{8377}"));
+            assert_eq!(old.candidate_rects.len(), 5);
+            assert!(inside_ink(&old_ink, "2/9", old.page_rect));
+            assert!(inside_ink(&old_ink, "\u{8377}", old.candidate_rects[1]));
+
+            let old_revision = ime.revision();
+            assert!(ime.backspace());
+            assert_ne!(ime.revision(), old_revision);
+            let (current, current_ink) = paint(&ime);
+            assert_eq!((ime.preedit(), ime.page(), ime.page_count()), ("h", 1, 2));
+            assert_eq!(ime.candidates()[1], "\u{8fd8}");
+            assert_eq!(current.candidate_rects.len(), 5);
+            assert!(current.candidate_rects.iter().all(|r| r.is_positive() && bar.contains_rect(*r)));
+            assert!(current.candidate_rects.windows(2).all(|r| r[0].right() < r[1].left()));
+            let second = current.candidate_rects[1];
+            assert!(inside_ink(&current_ink, "2", second));
+            assert!(inside_ink(&current_ink, "\u{8fd8}", second));
+            assert!(!inside_ink(&current_ink, "\u{8377}", second));
+            assert!(inside_ink(&current_ink, "1/2", current.page_rect));
+            assert!(!inside_ink(&current_ink, "2/9", current.page_rect));
+
+            ime.clear();
+            let (empty, empty_ink) = paint(&ime);
+            assert_eq!((ime.page(), ime.page_count()), (0, 0));
+            assert!(empty.candidate_rects.is_empty() && ime.commit(1).is_none());
+            assert!(!inside_ink(&empty_ink, "\u{8fd8}", bar));
+            assert!(!inside_ink(&empty_ink, "1/2", bar));
+        }
+    }
+
+    #[test]
     fn w53_emoji_joined_key_and_tint_have_distinguishable_ink() {
         use std::{collections::HashSet, sync::Arc};
 

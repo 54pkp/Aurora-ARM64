@@ -344,4 +344,88 @@ mod tests {
         drop(never_dispatched);
         assert!(matches!(orphan.readout(&state),WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent)));
     }
+
+    #[test]
+    fn membership_visit_keeps_failed_remove_unconfirmed_until_a_new_ready_proof() {
+        use crate::{Event, WishlistStatus};
+
+        fn watch(state: &State) -> (
+            WishlistCategoryWatch,
+            watch::Sender<WishlistCategoryReadout>,
+            WishlistCategorySnapshot,
+            Arc<()>,
+        ) {
+            let (request, view) = WishlistCategoryRequest::watch_membership(state).unwrap();
+            let Intent::Watch {
+                id, owner, epoch, lease, tx, membership: Some(source),
+            } = request.take().unwrap() else { panic!("expected a membership watch") };
+            let witness = Arc::new(());
+            let snapshot = WishlistCategorySnapshot {
+                scope: Scope::new(owner, epoch, 11, true).unwrap(),
+                view_id: id,
+                request_id: id,
+                view_lease: lease,
+                witness: Arc::downgrade(&witness),
+                rows: vec![
+                    WishlistCategory { id: 3, name: "Synthetic".into(), item_count: 1, notification_opt_in: false },
+                    WishlistCategory { id: 5, name: "Synthetic".into(), item_count: 0, notification_opt_in: false },
+                ].into(),
+                membership: Some(Membership {
+                    source,
+                    groups: Arc::new([(3, vec![7]), (5, vec![])].into()),
+                }),
+            };
+            (view, tx, snapshot, witness)
+        }
+
+        let mut state = state();
+        state.catalog_license_epoch = state.launch_epoch;
+        state.connection_attempt_floor = 11;
+        let confirmed = vec![(7, 17), (9, 19)];
+        state.apply(&Event::Wishlist(confirmed.clone()));
+        let old_ticket = Arc::new(());
+        state.apply(&Event::WishlistStatus(WishlistStatus::Ready(old_ticket.clone())));
+        let (old_view, old_tx, old_snapshot, _old_witness) = watch(&state);
+        old_tx.send_replace(WishlistCategoryReadout::Ready(old_snapshot.clone()));
+        assert!(matches!(old_view.readout(&state), WishlistCategoryReadout::Ready(ref snap)
+            if snap.member_app_ids(&state, 3) == Some(&[7][..])));
+        assert_eq!(old_snapshot.member_app_ids(&state, 5), Some(&[][..]));
+        assert_eq!(old_snapshot.member_app_ids(&state, 404), None);
+
+        // Failed remove keeps the last confirmed rows for display, not authority.
+        for status in [WishlistStatus::Saving, WishlistStatus::Unconfirmed(Arc::new(()))] {
+            state.apply(&Event::WishlistStatus(status));
+            assert_eq!(state.wishlist.as_ref(), Some(&confirmed));
+            assert!(WishlistCategoryRequest::watch_membership(&state).is_none());
+            assert!(matches!(old_view.readout(&state),
+                WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent)));
+            assert_eq!(old_snapshot.member_app_ids(&state, 3), None);
+        }
+
+        // Readback may restore identical IDs. Keep the old ticket and view
+        // alive: the new read proof, not drop order, must reject the old result.
+        state.apply(&Event::Wishlist(confirmed.clone()));
+        state.apply(&Event::WishlistStatus(WishlistStatus::Ready(Arc::new(()))));
+        assert!(old_snapshot.membership.as_ref().unwrap().source.live());
+        let (new_view, new_tx, new_snapshot, _new_witness) = watch(&state);
+        assert_ne!(old_view.view_id(), new_view.view_id());
+        old_tx.send_replace(WishlistCategoryReadout::Ready(old_snapshot.clone()));
+        assert!(matches!(new_view.readout(&state), WishlistCategoryReadout::Loading));
+        assert!(matches!(old_view.readout(&state),
+            WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent)));
+        assert_eq!(old_snapshot.member_app_ids(&state, 3), None);
+        new_tx.send_replace(WishlistCategoryReadout::Ready(new_snapshot.clone()));
+        assert!(matches!(new_view.readout(&state), WishlistCategoryReadout::Ready(ref snap)
+            if snap.member_app_ids(&state, 3) == Some(&[7][..])));
+
+        // An incomplete membership source must not be reinterpreted as a
+        // valid empty group even if the same live-ticket identity is retained.
+        for invalid in [Some(vec![(7, 17), (7, 19)]), Some(vec![(0, 17), (9, 19)]), None] {
+            state.wishlist = invalid;
+            assert!(WishlistCategoryRequest::watch_membership(&state).is_none());
+            assert!(matches!(new_view.readout(&state),
+                WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent)));
+            assert_eq!(new_snapshot.member_app_ids(&state, 5), None);
+        }
+    }
 }

@@ -531,6 +531,49 @@ mod tests {
     }
 
     #[test]
+    fn m49d_mixed_recommendation_outcomes_keep_each_surviving_source_rank() {
+        // Vary each provider independently. An empty confirmed shelf and an
+        // invalid-only response carry different admission evidence.
+        for requested_failure in 0..=STORE_RECS_ALL_FAILED {
+            let mut failed = 0;
+            let replies = [
+                if requested_failure & 1 != 0 { Err(net::Error::Timeout) }
+                else { normalize_recommended_apps(vec![71, 0, 42, 71, 36, 42]) },
+                if requested_failure & 2 != 0 { normalize_recommended_apps(vec![0, 0]) }
+                else { normalize_recommended_apps(vec![]) },
+                if requested_failure & 4 != 0 { Err(net::Error::Disconnected) }
+                else { normalize_recommended_apps(vec![42, 23, 42]) },
+                if requested_failure & 8 != 0 { Err(net::Error::Timeout) }
+                else { normalize_recommended_apps(vec![23, 71, 23]) },
+            ];
+            let queues: Vec<_> = QUEUES.into_iter().zip(replies).enumerate()
+                .map(|(i, ((_, name), result))| {
+                    (name, source_or_empty(&mut failed, 1 << i, result))
+                })
+                .collect();
+            let friends = source_or_empty(&mut failed, FRIENDS_FAILED,
+                if requested_failure & FRIENDS_FAILED != 0 { Err(net::Error::Timeout) }
+                else { normalize_recommended_friends(vec![(42, 2), (0, 8), (42, 9), (71, 0)]) });
+            let tags = source_or_empty(&mut failed, TAGS_FAILED, normalize_recommended_tags(
+                if requested_failure & TAGS_FAILED != 0 { vec![(4, "  ".into())] }
+                else { vec![(4, " ".into()), (13, "Adventure".into()),
+                            (4, "Action".into()), (13, "Later duplicate".into())] }));
+
+            assert_eq!(failed, requested_failure, "source mask {requested_failure:#08b}");
+            assert_eq!(queues, [
+                ("ml", if failed & 1 == 0 { vec![71, 42, 36] } else { vec![] }),
+                ("on_sale", vec![]),
+                ("free", if failed & 4 == 0 { vec![42, 23] } else { vec![] }),
+                ("coming_soon", if failed & 8 == 0 { vec![23, 71] } else { vec![] }),
+            ]);
+            assert_eq!(friends, if failed & FRIENDS_FAILED == 0 { vec![(42, 2), (71, 0)] } else { vec![] });
+            assert_eq!(tags, if failed & TAGS_FAILED == 0 {
+                vec![(13, String::from("Adventure")), (4, String::from("Action"))]
+            } else { vec![] });
+        }
+    }
+
+    #[test]
     fn ui_w14_play_next_uses_only_observed_novelty_and_install_evidence() {
         let ranked = build_play_next_candidates_scoped(&[
             (1, None, None), (2, Some(0), None), (3, None, Some(true)),

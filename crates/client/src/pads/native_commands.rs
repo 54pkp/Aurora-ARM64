@@ -345,4 +345,99 @@ mod tests {
         frame(690, true, false, None, None);
         assert_eq!(edges, [A, B, B, B, B]);
     }
+
+    #[test]
+    fn w53_m49s_repeat_phase_and_long_clock_do_not_cross_action_set() {
+        use super::super::{NativeCommandBank, NativeSource, NativeSourceGate};
+        use crate::vpad::VirtualPadState;
+        use NativeTarget::{A, B, X};
+
+        let source = NativeSource::LtSoft;
+        let physical = source.bit();
+        let entries = std::collections::BTreeMap::new();
+        let commands = NativeCommandBank::from([(
+            source,
+            NativeCommandProgram {
+                commands: vec![
+                    NativeCommand {
+                        id: 1,
+                        target: A,
+                        activator: NativeActivator::HoldRepeat { period_ms: 100 },
+                        subcommands: vec![NativeTarget::Lt],
+                    },
+                    NativeCommand {
+                        id: 2,
+                        target: B,
+                        activator: NativeActivator::LongPress { hold_ms: 150 },
+                        subcommands: vec![NativeTarget::Rt],
+                    },
+                ],
+            },
+        )]);
+        // Only the raw action-set identity changes; endpoint, generation and
+        // command programs are identical, including the repeat period.
+        let first = serde_json::json!({"fixture_action_set": "one"});
+        let second = serde_json::json!({"fixture_action_set": "two"});
+        let route = |other| {
+            let scope = if other { &second } else { &first };
+            Some(((1, 2, 3, 4), Some(7), Some((scope, None)), &entries, &commands))
+        };
+        let raw = VirtualPadState { buttons: X.mask(), ..Default::default() };
+        let start = Instant::now();
+        let mut gate = NativeSourceGate::default();
+        let mut frame = |ms, other, down, level, edge| {
+            let projection = gate.project_programs(
+                route(other),
+                if down { physical } else { 0 },
+                0,
+                start + Duration::from_millis(ms),
+            );
+            let mut written = raw;
+            projection.apply(&mut written);
+            let (mask, lt, rt) = match level {
+                Some(A) => (A.mask(), 255, 0),
+                Some(B) => (B.mask(), 0, 255),
+                None => (0, 0, 0),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                (written.buttons, written.lt, written.rt),
+                (X.mask() | mask, lt, rt),
+                "projection at {ms} ms, other={other}, down={down}",
+            );
+            let witnesses = gate.introduced_targets(raw, written);
+            assert_eq!(witnesses[source as usize], edge, "edge at {ms} ms");
+            assert_eq!(witnesses.iter().flatten().count(), usize::from(edge.is_some()));
+
+            // Advance previous state only as the successful write path does.
+            gate.previous = Some(written);
+        };
+
+        frame(0, false, false, None, None);
+        frame(10, false, true, Some(A), Some(A));
+        frame(59, false, true, Some(A), None);
+        frame(60, false, true, None, None);
+        frame(109, false, true, None, None);
+        // Exactly when the old schedule would pulse, the set changes.
+        frame(110, true, true, None, None);
+        frame(110, true, true, None, None);
+        frame(160, true, true, None, None);
+        frame(310, true, true, None, None);
+        frame(410, true, true, None, None);
+        // Release and fresh press can share a frame timestamp; the duplicate
+        // held sample is not a second action and the old hold age is gone.
+        frame(410, true, false, None, None);
+        frame(410, true, true, Some(A), Some(A));
+        frame(410, true, true, Some(A), None);
+        frame(459, true, true, Some(A), None);
+        frame(460, true, true, None, None);
+        frame(510, true, true, Some(A), Some(A));
+        frame(559, true, true, Some(A), None);
+        frame(560, true, true, Some(B), Some(B));
+        // One same-timestamp short press/release still cannot inherit the long.
+        frame(560, true, false, None, None);
+        frame(560, true, true, Some(A), Some(A));
+        frame(560, true, false, None, None);
+        frame(710, true, false, None, None);
+    }
 }

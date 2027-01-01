@@ -1283,6 +1283,43 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
 // origin in the 1920px reference; scale with the actual usable column.
 const VIEW_HANDHELD_LOWER_START_RATIO:f32=0.285;
 
+
+fn deck_side_rows(group: Option<&DocumentGroup>) -> [Vec<DeckLine>; 2] {
+    use Control::*;
+    use DeckKey as K;
+    let mut left = deck_control_rows(group, &[(LB,K::Cap("L1")),(LT,K::Cap("L2")),
+        (L4,K::Cap("L4")),(L5,K::Cap("L5")),(Back,K::Glyph(SteamGlyph::View))]);
+    left.extend(trackpad_rows(group, true));
+    let mut right = deck_control_rows(group, &[(RB,K::Cap("R1")),(RT,K::Cap("R2")),
+        (R4,K::Cap("R4")),(R5,K::Cap("R5")),(Start,K::Glyph(SteamGlyph::Menu))]);
+    right.extend(trackpad_rows(group, false));
+    [left, right]
+}
+
+/// The lower binding list does not own the Deck side callouts. Retire an
+/// input that was aimed at a side row whose current evidence disappeared.
+fn reconcile_deck_side_focus(ui: &Ui, focus: &mut Focus, scope: ReadOnlyVisit,
+    selection: ViewSelection, group: Option<&DocumentGroup>) -> bool {
+    if !ui.is_visible() || !ui.is_enabled() || ui.ctx().will_discard() { return false; }
+    let key = Id::new(("view-layout-deck-side-roster", ui.ctx().viewport_id()));
+    let visit = scope.back_id();
+    let side = group.map(|group| deck_side_rows(Some(group)));
+    let rows = side.iter().flatten().enumerate().flat_map(|(lane, lines)| {
+        lines.iter().enumerate().filter(|(_, line)| line.focusable)
+            .map(move |(index, line)| DiagramFocus::id(scope, selection, lane, index, &line.text))
+    }).collect::<Vec<_>>();
+    let previous = ui.ctx().data(|d| d.get_temp::<(Id, Vec<Id>)>(key));
+    let displaced = focus.current.is_some_and(|current| !rows.contains(&current)
+        && previous.as_ref().is_some_and(|(old_visit, old)| *old_visit == visit && old.contains(&current)));
+    if displaced {
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+        focus.redirect_direction(scope.surface_id(selection.surface));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(key, (visit, rows)));
+    displaced
+}
+
 fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGroup>) -> f32 {
     paint_handheld_diagram_focused(ui, rect, s, group, None)
 }
@@ -1293,12 +1330,7 @@ fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&Do
     use DeckKey as K;
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
         pos2(rect.left(), ui.clip_rect().top()), pos2(rect.right(), ui.clip_rect().bottom()))));
-    let mut left = deck_control_rows(group, &[(LB,K::Cap("L1")),(LT,K::Cap("L2")),
-        (L4,K::Cap("L4")),(L5,K::Cap("L5")),(Back,K::Glyph(SteamGlyph::View))]);
-    left.extend(trackpad_rows(group, true));
-    let mut right = deck_control_rows(group, &[(RB,K::Cap("R1")),(RT,K::Cap("R2")),
-        (R4,K::Cap("R4")),(R5,K::Cap("R5")),(Start,K::Glyph(SteamGlyph::Menu))]);
-    right.extend(trackpad_rows(group, false));
+    let [left, right] = deck_side_rows(group);
     let dpad = deck_control_rows(group,&[(Up,K::Direction(0,-1)),(Down,K::Direction(0,1)),
         (Left,K::Direction(-1,0)),(Right,K::Direction(1,0))]);
     let mut ls = Vec::new();
@@ -1838,10 +1870,13 @@ pub(super) fn draw_selected(
     let (lower_group, selected_rows) = lower_rows(snapshot, scope, selection, doc, group);
     let lower_changed = reconcile_lower_focus(ui, focus, scope, selection, lower_group,
         selected_rows.iter().filter_map(|(_, id)| *id).collect());
+    let show_diagram = snapshot.has_source_mapping(selection);
+    let deck_group = group.filter(|_| show_diagram && doc.and_then(|doc| doc.kind) == Some(AuthoredDevice::Deck));
+    let side_displaced = reconcile_deck_side_focus(ui, focus, scope, selection, deck_group);
 
     let column = Rect::from_min_max(pos2(left, clip.top()), pos2(right, clip.bottom()));
     let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
-    let armed = armed && !lower_changed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+    let armed = armed && !lower_changed && !side_displaced && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
     // A drag-only background can own the contact immediately, reporting a
     // drag stop even for a stationary tab tap. Give egui the same click/drag
@@ -1932,7 +1967,6 @@ pub(super) fn draw_selected(
     } else {
         format!("{} · {}",t!("Read-only"),snapshot.unresolved_caption(selection.surface))
     };
-    let show_diagram=snapshot.has_source_mapping(selection);
     let local = snapshot.local_buttons.as_ref().filter(|map|
         snapshot.may_show_local_buttons(selection) && map.physical_diagram().is_some() && map.buttons.buttons().is_some());
     if local.is_some() {
@@ -5104,5 +5138,81 @@ Details"}else{"Ready"};
         assert_eq!(origin.write(), origin_before);
         assert_eq!(replacement.write(), replacement_before);
     }
+
+
+    #[test]
+    fn m49r_removed_deck_side_focus_returns_only_to_current_view_tab() {
+        let scope = visit();
+        let selection = ViewSelection::default();
+        let tab = scope.surface_id(selection.surface);
+        let long = format!("{} END_MARKER", "Synthetic rear command ".repeat(8));
+        let bind = |control, label: &str| DocumentBinding {
+            source: "test".into(), input: String::new(), control: Some(control),
+            label: label.into(), pad_icon: None, focus_key: None,
+        };
+        let old = DocumentGroup {
+            title: "Action set".into(), is_layer: Some(false), mapping_uncertain: false,
+            bindings: vec![bind(Control::L4, &long), bind(Control::R4, "Right rear")],
+        };
+        let right_only = DocumentGroup { bindings: vec![bind(Control::R4, "Right rear")], ..old.clone() };
+        let empty = DocumentGroup { bindings: vec![], ..old.clone() };
+        let side = deck_side_rows(Some(&old));
+        let left = DiagramFocus::id(scope, selection, 0, 2, &side[0][2].text);
+        let right = DiagramFocus::id(scope, selection, 1, 2, &side[1][2].text);
+        assert_ne!(left, right);
+        assert!(side[0][2].text.ends_with("END_MARKER"));
+
+        for (width, scale) in [(780.0, 1.0), (360.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 800.0));
+            let mut tex = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let mut frame = |group: &DocumentGroup, seed: Option<Id>, press: bool, enabled: bool| {
+                if let Some(id) = seed { focus.current = Some(id); }
+                let mut seen = None;
+                let mut long_wrapped = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    ui.scope(|ui| {
+                        if !enabled { ui.disable(); }
+                        let retired = reconcile_deck_side_focus(ui, &mut focus, scope, selection, Some(group));
+                        let pending = focus.take_press();
+                        let _ = focus.item(ui, tab, Rect::from_min_size(pos2(12.0, 12.0), vec2(140.0, 44.0)),
+                            ui.clip_rect(), Place::Page);
+                        let sides = deck_side_rows(Some(group));
+                        let mut diagram = DiagramFocus { scope, selection, focus: &mut focus };
+                        for (lane, lines) in sides.iter().enumerate() {
+                            let r = Rect::from_min_size(pos2(12.0 + lane as f32 * (width * 0.5), 100.0),
+                                vec2(width * 0.5 - 24.0, 100.0));
+                            let line = &lines[2];
+                            let _ = diagram.line(ui, lane, 2, line, r, scale);
+                            let ink = Color32::WHITE;
+                            let galley = cfg_paint::summary_text(ui.painter(), &line.text, r.width(), 16.0 * scale, ink);
+                            if line.text.ends_with("END_MARKER") {
+                                long_wrapped = Some(!galley.elided && galley.rows.len() > 1);
+                            }
+                            ui.painter().galley(r.min, galley, ink);
+                        }
+                        seen = Some((retired, focus.current, pending, focus.exists(left), focus.exists(right)));
+                    });
+                });
+                tex.finish(&mut output);
+                assert_ne!(long_wrapped, Some(false));
+                assert!(output.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
+                seen.unwrap()
+            };
+            assert_eq!(frame(&old, Some(left), false, true), (false, Some(left), false, true, true));
+            assert!(!frame(&empty, None, false, false).0, "passive paint cannot change the roster");
+            assert_eq!(frame(&right_only, None, true, true), (true, Some(tab), false, false, true));
+            assert_eq!(frame(&old, None, false, true), (false, Some(tab), false, true, true));
+            assert_eq!(frame(&right_only, Some(right), false, true), (false, Some(right), false, false, true));
+            assert_eq!(frame(&empty, None, true, true), (true, Some(tab), false, false, false));
+            assert_eq!(frame(&empty, None, true, true), (false, Some(tab), true, false, false));
+        }
+    }
+
 
 }

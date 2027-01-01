@@ -2136,6 +2136,142 @@ mod tests {
     }
 
     #[test]
+    fn m49s_odin_mode_switch_respects_wire_deadzone_and_drops_mouse_fraction() {
+        use super::evidence::HostEvents;
+        use crate::pads::gyro::{
+            AimStream, GyroBehavior, GyroConfig, GyroOrientation, GyroOutput, MotionClock,
+            TimedRate,
+        };
+
+        // Exact wire units: 512 LSB * (2000/32768) = 31.25 deg/s.
+        // Changing wire yaw makes the source fresh without changing the
+        // landscape aim plane. Cross both signed first-LSB boundaries.
+        let mouse = GyroConfig {
+            sensitivity: 1.0,
+            mouse_counts_per_deg: 1.0,
+            deadzone_deg_s: 31.25,
+            orientation: GyroOrientation::HandheldLandscape,
+            ..held_mouse()
+        };
+        let stick = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            stick_full_scale_deg_s: 100.0,
+            ..mouse
+        };
+        for sign in [-1_i16, 1] {
+            let t0 = Instant::now();
+            let at = |ms| t0 + Duration::from_millis(ms);
+            let mut reports = Reports::default();
+            let mut events = HostEvents::default();
+            let mut aim = AimStream::default();
+            for seq in 0..=1 {
+                reports
+                    .drain(&mut Feed::one(frame(seq, [0, 1, -sign * 1024])), at(seq as u64))
+                    .unwrap();
+            }
+            let mut sequence = 1_u32;
+            let mut step = |cfg: GyroConfig, ms: u64, roll: i16, right, placeholder| {
+                sequence += 1;
+                let rate = if placeholder {
+                    [0; 3]
+                } else {
+                    [0, sequence as i16, -sign * roll]
+                };
+                let packet = same_report_packet(sequence, rate, right, true);
+                // The reader's selected physical gate belongs to the actual
+                // relative endpoint, not to a fabricated stick-mode reader.
+                let now = at(ms);
+                reports.drain_game(&mut Feed::one(packet), now, mouse).unwrap();
+                assert!(events.observe_game(
+                    &mut reports, 7, now, ms * 1_000_000, now, None,
+                ));
+                let motion = events.take(7, now);
+                let same_report = events.take_same_report(7, now);
+                assert!(events.take(7, now).is_none());
+                assert!(events.take_same_report(7, now).is_none());
+                let changed = aim.configure(42, Some(cfg), Default::default());
+                let trigger = reports.game_trigger.take();
+                if let (Some(motion), Some(packet)) = (motion, same_report) {
+                    assert_eq!(packet.fields.raw_degrees_per_second, motion.degrees_per_second);
+                    assert_eq!(packet.host_event_ns, motion.host_event_ns);
+                    assert_eq!(packet.fields.transport_sequence, sequence);
+                    assert!(packet.fields.motion_changed);
+                }
+                let mut dx = 0;
+                let mut axes = None;
+                if let Some(trigger) = trigger {
+                    if cfg.behavior == GyroBehavior::AsMouse {
+                        assert!(aim.gamepad(motion.map(|m| m.degrees_per_second), trigger).is_none());
+                        if aim.admit_scoped_live(true, !changed, motion.is_some(), trigger) {
+                            let delta = aim.relative_batch(motion.into_iter().map(|m| TimedRate {
+                                clock: MotionClock::OdinHost(m.generation),
+                                ns: m.host_event_ns,
+                                degrees_per_second: m.degrees_per_second,
+                            }), trigger);
+                            assert_eq!(delta.dy, 0);
+                            dx = delta.dx;
+                        }
+                    } else {
+                        // No native projection without the exact checked
+                        // current packet. The real consumer's additional
+                        // foreground/calibration/physical fences remain out of scope.
+                        let eligible = same_report.filter(|packet| packet.fields.motion_changed);
+                        if aim.admit_scoped_live(eligible.is_some(), !changed, eligible.is_some(), trigger) {
+                            let output = aim.gamepad(
+                                eligible.map(|packet| packet.fields.raw_degrees_per_second), trigger,
+                            );
+                            let Some(GyroOutput::RightStick { x, y }) = output else {
+                                panic!("fresh validated stick projection expected: {output:?}");
+                            };
+                            assert_eq!(y, 0.0);
+                            axes = Some(x);
+                        }
+                    }
+                } else {
+                    aim.retire_live();
+                }
+                (dx, axes, motion.is_some(), same_report.is_some())
+            };
+            let centered = [0; 2];
+            assert_eq!(step(mouse, 2, 1024, centered, false), (0, None, true, true)); // activation
+            assert_eq!(step(mouse, 3, 1024, centered, false), (0, None, true, true)); // time anchor
+            assert_eq!(step(mouse, 15, 1024, centered, false), (0, None, true, true)); // ±0.375
+            assert_eq!(step(stick, 16, 513, centered, false), (0, None, true, true)); // old scope may not emit
+            assert_eq!(step(stick, 17, 511, centered, false), (0, Some(0.0), true, true));
+            assert_eq!(step(stick, 18, 512, centered, false), (0, Some(0.0), true, true));
+            let first_lsb = f32::from(sign) * ((2000.0_f32 / 32768.0) / 100.0);
+            let (dx, x, changed, stamped) = step(stick, 19, 513, centered, false);
+            assert_eq!((dx, changed, stamped), (0, true, true));
+            assert!((x.unwrap() - first_lsb).abs() < 1e-9, "wrong signed one-LSB deflection: {x:?}");
+
+            // Invalid native right axes must not become a centered analog
+            // receipt, even though a valid independent IMU event exists.
+            assert_eq!(step(stick, 20, 513, [i16::MIN, 0], false), (0, None, true, false));
+            assert_eq!(step(stick, 21, 513, centered, false), (0, None, true, true));
+            let (_, recovered, _, _) = step(stick, 22, 513, centered, false);
+            assert!((recovered.unwrap() - first_lsb).abs() < 1e-9);
+
+            assert_eq!(step(mouse, 23, 1024, centered, false), (0, None, true, true));
+            assert_eq!(step(mouse, 24, 1024, centered, false), (0, None, true, true));
+            let first = step(mouse, 36, 1024, centered, false);
+            assert_eq!(first, (0, None, true, true), "route switch carried an old fraction: sign={sign}");
+            assert_eq!(step(mouse, 48, 1024, centered, false), (i32::from(sign), None, true, true));
+
+            // Accumulate a new fractional count, then the real all-zero
+            // placeholder invalidates both motion and the physical gate.
+            assert_eq!(step(mouse, 60, 1024, centered, false), (0, None, true, true));
+            assert_eq!(step(mouse, 68, 1024, centered, false), (0, None, true, true)); // +/−0.375
+            assert_eq!(step(mouse, 69, 0, centered, true), (0, None, false, false));
+            assert_eq!(step(mouse, 70, 1024, centered, false), (0, None, false, false));
+            assert_eq!(step(mouse, 71, 1024, centered, false), (0, None, true, true));
+            assert_eq!(step(mouse, 72, 1024, centered, false), (0, None, true, true));
+            assert_eq!(step(mouse, 84, 1024, centered, false), (0, None, true, true),
+                       "zero wire placeholder carried an old fraction: sign={sign}");
+            assert_eq!(step(mouse, 96, 1024, centered, false), (i32::from(sign), None, true, true));
+        }
+    }
+
+    #[test]
     fn w52_odin_same_report_exact_right_axes_prebias_gate_and_wrap() {
         use super::evidence::HostEvents;
         let start = Instant::now();

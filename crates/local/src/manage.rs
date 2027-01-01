@@ -4372,6 +4372,99 @@ fn restore_game_checked(
 mod tests {
     use super::*;
 
+    // Exercise the reader shared by Properties and DLC review. This is an
+    // index snapshot, not a launch or a download/cleanup authorization.
+    #[test]
+    fn m49l_depot_snapshot_stays_on_the_selected_library_and_committed_index() {
+        use std::hash::{BuildHasher, RandomState};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for copy in ["selected", "other-copy"] {
+                    let library = self.0.join(copy);
+                    let steamapps = library.join("steamapps");
+                    let _ = fs::remove_file(steamapps.join("appmanifest_4242.acf"));
+                    let _ = fs::remove_dir(steamapps);
+                    let _ = fs::remove_dir(library);
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "aurora-depot-snapshot-{:016x}",
+            RandomState::new().hash_one(std::process::id()),
+        ));
+        fs::create_dir(&path).unwrap();
+        let tmp = Fixture(path);
+        let game = |name: &str| {
+            let library = tmp.0.join(name);
+            InstalledGame {
+                app_id: 4242,
+                name: "Synthetic title".into(),
+                install_dir: library.join("steamapps/common/fixture"),
+                library,
+                size_on_disk: 0,
+                last_updated: Some(123),
+                last_update_bytes: None,
+                last_played: None,
+                playtime_minutes: None,
+                state: InstallState::Downloading,
+            }
+        };
+        let a = game("selected");
+        let b = game("other-copy");
+        let snapshot = |game: &InstalledGame| {
+            installed_depots(game)
+                .into_iter()
+                .map(|d| (d.depot, d.manifest, d.size, d.dlc_app))
+                .collect::<Vec<_>>()
+        };
+        let write = |game: &InstalledGame, state: &str| {
+            let path = manifest_file(game);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("\"AppState\" {{ \"appid\" \"4242\" {state} }}")).unwrap();
+        };
+        write(
+            &b,
+            r#""InstalledDepots" { "22" { "manifest" "90" "dlcappid" "5002" } }"#,
+        );
+        assert!(snapshot(&a).is_empty(), "an absent copy must not borrow another manifest");
+        assert_eq!(snapshot(&b), [(22, 90, 0, Some(5002))]);
+
+        let staged = r#""StagedDepots" { "22" { "manifest" "99" "dlcappid" "5002" } }"#;
+        write(&a, staged);
+        assert!(snapshot(&a).is_empty(), "uncommitted index data alone is not installed");
+
+        write(
+            &a,
+            &format!(r#"
+                {staged}
+                "InstalledDepots" {{
+                    "22" {{ "manifest" "18446744073709551615" "size" "11" "dlcappid" "5001" }}
+                    "30" {{ "dlcappid" "5003" }}
+                    "31" {{ "manifest" "not-a-gid" "dlcappid" "5004" }}
+                }}
+            "#),
+        );
+        assert_eq!(snapshot(&a), [(22, u64::MAX, 11, Some(5001))]);
+
+        write(
+            &a,
+            r#""InstalledDepots" { "22" { "manifest" "33" "size" "12" "dlcappid" "5002" }
+                                  "022" { "manifest" "34" "size" "13" "dlcappid" "5001" }
+                                  "23" { "manifest" "35" "size" "14" "dlcappid" "5001" } }"#,
+        );
+        // Both conflicting versions must survive in the raw view so the
+        // caller can reject ambiguity rather than authorize a guessed version.
+        assert_eq!(
+            snapshot(&a),
+            [(22, 33, 12, Some(5002)), (22, 34, 13, Some(5001)), (23, 35, 14, Some(5001))],
+        );
+        assert_eq!(installed_dlc(&a), [5001, 5002]);
+        assert_eq!(snapshot(&b), [(22, 90, 0, Some(5002))]);
+    }
+
     #[test]
     fn verification_requires_the_installed_depot_and_full_gid() {
         let mut data = PAYLOAD_MAGIC.to_le_bytes().to_vec();

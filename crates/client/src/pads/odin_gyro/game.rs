@@ -28,6 +28,82 @@ impl Selection {
     fn matches(self, generation: u64, key: Key) -> bool {
         self.generation == generation && self.key == key
     }
+
+    fn config_for(
+        self,
+        generation: u64,
+        key: Key,
+        available: impl FnOnce(u64, Key) -> bool,
+    ) -> Option<GyroConfig> {
+        (self.matches(generation, key) && supported(self.config) && available(generation, key))
+            .then_some(self.config)
+    }
+}
+
+#[cfg(test)]
+mod game_config_readback_tests {
+    use super::*;
+
+    const READER: u64 = 7;
+
+    fn mouse(sensitivity: f32, activation: GyroActivation) -> GyroConfig {
+        GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation,
+            sensitivity,
+            ..GyroConfig::default()
+        }
+    }
+
+    fn read(selection: Selection, reader: u64, key: Key, observed: Option<(u64, Key)>)
+        -> Option<GyroConfig>
+    {
+        selection.config_for(reader, key, |g, k| observed == Some((g, k)))
+    }
+
+    #[test]
+    fn m49s_gyro_play_relaunch_and_version_require_own_config() {
+        let first = (1, 2, 42, 100);
+        let restarted = (1, 2, 42, 101);
+        // The launch observer identifies a new incarnation, not a display
+        // title or a particular executable version string.
+        let new_version = (1, 2, 42, 102);
+        let game_b = (1, 2, 43, 103);
+        let a = mouse(1.25, GyroActivation::LeftTriggerPull);
+        let a_next = mouse(2.5, GyroActivation::RightTriggerPull);
+        let b = mouse(4.0, GyroActivation::AlwaysOn);
+        let original = Selection { key: first, generation: READER, config: a };
+        assert_eq!(read(original, READER, first, Some((READER, first))), Some(a));
+        for next in [restarted, new_version, game_b, (2, 2, 42, 100), (1, 3, 42, 100)] {
+            assert_eq!(read(original, READER, next, Some((READER, next))), None,
+                "a current observation is not authority to reuse another selection: {next:?}");
+        }
+        for (key, config) in [(restarted, a_next), (new_version, a_next), (game_b, b)] {
+            let freshly_armed = Selection { key, generation: READER, config };
+            assert_eq!(read(freshly_armed, READER, key, Some((READER, key))), Some(config));
+            assert_eq!(read(freshly_armed, READER, first, Some((READER, first))), None,
+                "a delayed observation from the departed launch cannot read the new configuration");
+        }
+    }
+
+    #[test]
+    fn m49s_gyro_play_foreground_return_and_reader_rotation_are_distinct() {
+        let active = (1, 2, 42, 100);
+        let config = mouse(3.0, GyroActivation::AlwaysOn);
+        let selection = Selection { key: active, generation: READER, config };
+        // The local selection and receipt authority are separate. The
+        // availability callback is a synthetic snapshot, not a focus grant.
+        assert_eq!(read(selection, READER, active, None), None);
+        assert_eq!(read(selection, READER, active, Some((READER, active))), Some(config));
+        assert_eq!(read(selection, READER + 1, active, Some((READER + 1, active))), None);
+        let retained = ("fixture-incarnation".to_owned(), 10, 11);
+        assert!(same_target(Some(&retained), ("fixture-incarnation", 10, 11)));
+        assert!(!same_target(Some(&retained), ("fixture-incarnation", 10, 12)));
+        assert_eq!(read(Selection { config: GyroConfig::default(), ..selection },
+            READER, active, Some((READER, active))), None);
+        assert_eq!(read(Selection { config: mouse(f32::NAN, GyroActivation::AlwaysOn), ..selection },
+            READER, active, Some((READER, active))), None);
+    }
 }
 
 struct Arm {
@@ -1132,8 +1208,7 @@ pub fn odin_gyro_game_enable(generation: u64, key: Key, config: GyroConfig) -> b
 pub fn odin_gyro_game_enabled(generation: u64, key: Key) -> Option<GyroConfig> {
     let arm = ARMED.lock().ok()?;
     let s = arm.as_ref()?.selection;
-    (s.key == key && s.generation == generation && supported(s.config)
-        && odin_gyro_game_available(generation, key)).then_some(s.config)
+    s.config_for(generation, key, odin_gyro_game_available)
 }
 
 /// Explicit session-only game bias, independent of the activity-test meter.

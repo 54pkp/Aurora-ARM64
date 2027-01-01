@@ -254,4 +254,89 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn m49s_covered_option_sheet_yields_entire_batch_and_reopens_at_exact_source() {
+        use super::super::{BigPicture, ChoiceOptions, StepAct, capture_settings_dropdown,
+            route_listed_setting_row};
+        use crate::bigpicture::{Press, quick_access::{QuickAccess, Section}, steam_skin_switch::ActiveSkin};
+        use egui::{Context, Pos2, RawInput, ViewportId, vec2};
+
+        for modal in [true, false] {
+            for (dpr, pct) in [(1.0, 100_u8), (1.42, 142), (1.5, 150)] {
+                let ctx = Context::default();
+                ::ui::install_fonts(&ctx);
+                ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(AUDIO, 0.0);
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                let owner = Id::unique(("bp-set-row", AUDIO, "audio-output-device"));
+                let other = Id::unique(("bp-set-row", AUDIO, "audio-input-source"));
+                let cover_focus = Id::new("fixture-top-cover");
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![other, owner];
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 640.0));
+                let mut now = 0.0;
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut drive = |bp: &mut BigPicture, keys: &[Press], activated| {
+                    now += 0.25;
+                    let mut raw = RawInput { screen_rect: Some(screen), time: Some(now), focused: true,
+                        ..Default::default() };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
+                    let mut presses: Vec<_> = keys.iter().copied().map(|p| (p, false)).collect();
+                    let mut input = None;
+                    let mut out = ctx.run_ui(raw, |_| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                        // The drawer is caller-owned; the launch cover also has
+                        // an independent guard inside Settings capture.
+                        let foreground = bp.quick_access.is_none();
+                        let frame = capture_settings_dropdown(bp, &ctx, &mut presses, foreground, true);
+                        input = Some((frame.blocks_background, frame.confirm));
+                        let step = StepAct {
+                            menu: Some(ChoiceOptions {
+                                entries: vec![("fixture-selected".into(), "Default".into()),
+                                    ("fixture-next".into(), "Second output".into())],
+                                denied: Some(vec![None, None]), selected: Some(0),
+                            }),
+                            run: Box::new(|_, _, _, _| panic!("fixture must not write preferences")),
+                        };
+                        route_listed_setting_row(bp, &ctx, owner, "Output", "Default", true, activated, step);
+                    });
+                    textures.finish(&mut out);
+                    (input.unwrap(), presses)
+                };
+                assert_eq!(drive(&mut bp, &[], true).0, (false, false));
+                assert_eq!(drive(&mut bp, &[], false).0, (true, false));
+                let old = bp.settings.listed_dropdown.opened.as_ref().unwrap().1;
+
+                bp.focus.current = Some(cover_focus);
+                if modal { bp.launch_dialog = true; }
+                else { bp.quick_access = Some(QuickAccess::new(1.0, Section::System)); }
+                for keys in [[Press::B, Press::A], [Press::A, Press::B]] {
+                    let (frame, presses) = drive(&mut bp, &keys, true);
+                    assert_eq!(presses, keys.map(|p| (p, false)), "full batch belongs to top owner");
+                    assert_eq!(frame, (false, false), "covered sheet cannot arm a choice");
+                    assert_eq!(bp.focus.current, Some(cover_focus), "covered sheet must not restore focus");
+                    assert!(!bp.settings.listed_dropdown.is_open(), "old sheet must be retired");
+                }
+                bp.launch_dialog = false;
+                bp.quick_access = None;
+                assert_eq!(drive(&mut bp, &[], false).0, (false, false));
+                assert!(!bp.settings.listed_dropdown.is_open(), "cover removal must not reopen the old sheet");
+
+                drive(&mut bp, &[], true);
+                let (origin, new) = bp.settings.listed_dropdown.opened.as_ref().expect("fresh reopen");
+                assert!(*new > old);
+                assert_eq!((origin.section, origin.row), (AUDIO, owner));
+                assert_eq!(origin.options.selected, Some(0));
+                assert_eq!(drive(&mut bp, &[Press::A], false), ((true, true), vec![]));
+
+                assert_eq!(drive(&mut bp, &[Press::B, Press::A], true), ((true, false), vec![]));
+                assert!(!bp.settings.listed_dropdown.is_open());
+                assert_eq!(bp.settings.last_focus, Some(owner));
+            }
+        }
+    }
+
+
 }
