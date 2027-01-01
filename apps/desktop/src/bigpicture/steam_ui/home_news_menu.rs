@@ -141,13 +141,20 @@ struct Witness {
     index: usize,
     rect: Rect,
 }
+#[derive(Clone, PartialEq)]
+struct MenuPaint {
+    panel: Rect,
+    rows: [Rect; 3],
+    view: Rect,
+    presentation: Id,
+}
 #[derive(Clone)]
 struct Menu {
     card: Witness,
     selection: usize,
     opened: u64,
     painted: u64,
-    painted_rect: Option<Rect>,
+    paint: Option<MenuPaint>,
     page_scroll: Scroller,
     rail_scroll: Scroller,
 }
@@ -199,6 +206,7 @@ struct State {
     observed_frame: u64,
     prior: Vec<Witness>,
     drawn: Vec<Witness>,
+    secondary: Option<Witness>,
     menu: Option<Menu>,
     back_restore: Option<(u64, Menu)>,
     back_fence: Option<u64>,
@@ -212,13 +220,16 @@ struct State {
 }
 impl State {
     fn new(scope: Scope, frame: u64, prefs: Preference) -> Self {
-        Self { scope, frame, observed_frame: frame, prior: Vec::new(), drawn: Vec::new(), menu: None, back_restore: None,
+        Self { scope, frame, observed_frame: frame, prior: Vec::new(), drawn: Vec::new(), secondary: None, menu: None, back_restore: None,
             back_fence: None, prefs, pending: None, restore: None, previous_restore: None,
             start: false, fresh: false, retired: false }
     }
     fn advance(&mut self, frame: u64, start: bool, fresh: bool) {
         if self.frame != frame {
             self.prior = std::mem::take(&mut self.drawn);
+            if self.secondary.as_ref().is_some_and(|down| !self.prior.contains(down)) {
+                self.secondary = None;
+            }
             self.previous_restore = self.restore.take().map(|(rect, _)| rect);
             self.frame = frame;
             self.pending = None;
@@ -739,7 +750,7 @@ mod article_return_tests {
 
 fn back_matches(state: &State, current: Option<&Scope>, frame: u64) -> bool {
     current == Some(&state.scope) && frame >= state.observed_frame && frame - state.observed_frame <= 1
-        && state.menu.as_ref().is_some_and(|m| m.painted <= state.frame && m.painted_rect.is_some())
+        && state.menu.as_ref().is_some_and(|m| m.painted <= state.frame && m.paint.is_some())
 }
 
 fn back_fence_blocks(state: &State, current: Option<&Scope>, frame: u64, repeat_escape: bool) -> bool {
@@ -847,6 +858,9 @@ fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&H
     state.prefs = prefs;
     let back_observed = observed.unwrap_or(state.observed_frame);
     state.advance(frame, start, bp.recording_fresh_a);
+    if secondary_down(ctx).is_some() {
+        state.secondary = None;
+    }
     let order = |witness: &Witness| {
         visible_menu_card(&model.news, state.prefs.value.as_deref(), live?, witness)
             .map(|(order, _)| order)
@@ -859,6 +873,7 @@ fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&H
             });
         close_menu(bp, &menu, current);
         state.retired = true;
+        state.secondary = None;
     }
     if let Some(mut menu) = state.menu.take() {
         let current_order = order(&menu.card);
@@ -897,6 +912,14 @@ pub(super) fn blocking(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<State>(id)).is_some_and(|s| s.menu.is_some() || s.retired)
 }
 
+fn secondary_down(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|input| input.raw.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary,
+            pressed: true, .. } => Some(*pos),
+        _ => None,
+    }))
+}
+
 // Independently witness a settled, fully visible card on consecutive passes.
 // The ordinary A witness treats Options as alternate input, so it must not
 // be used to authorize this different action.
@@ -912,6 +935,9 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
     let frame = ui.ctx().cumulative_frame_nr();
     let witness = Witness { key, id, order, index: card.post_index, rect };
     let secondary = hit.response.as_ref().is_some_and(|r| r.enabled() && r.secondary_clicked());
+    let pressed_here = secondary_down(ui.ctx()).is_some_and(|point| rect.contains(point))
+        && hit.response.as_ref().is_some_and(|r| r.enabled()
+            && (r.is_pointer_button_down_on() || r.secondary_clicked()));
     let scroll = *bp.scroller("page");
     let rail = *bp.scroller("steam-home-news");
     // viewport_id() itself reads egui's Context lock. Derive the menu key
@@ -923,10 +949,17 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
         if state.frame == frame && state.menu.is_none() && !state.retired {
             let previous = state.prior.contains(&witness);
             state.drawn.push(witness.clone());
+            if previous && pressed_here {
+                state.secondary = Some(witness.clone());
+            }
+            // Consecutive release frames are not a press witness: a held
+            // secondary button may span a reflow which has already settled.
+            let exact_secondary = secondary && state.secondary.as_ref() == Some(&witness);
             if previous && bp.focus.last_dir.is_none()
-                && ((state.start && hit.focused && !bp.focus.moved) || secondary) {
+                && ((state.start && hit.focused && !bp.focus.moved) || exact_secondary) {
+                state.secondary = None;
                 state.menu = Some(Menu { card: witness, selection: 0, opened: frame,
-                    painted: 0, painted_rect: None, page_scroll: scroll, rail_scroll: rail });
+                    painted: 0, paint: None, page_scroll: scroll, rail_scroll: rail });
                 opened = true;
             }
         }
@@ -1034,16 +1067,32 @@ fn news_menu_layout(painter: &egui::Painter, view: Rect, s: f32, title: &str, te
         SpPalette::HIGH_EMPHASIS, width - 2.0 * pad);
     title_job.wrap.break_anywhere = true;
     title_job.wrap.max_rows = 2;
-    let heading_height = (painter.layout_job(title_job).size().y + 12.0 * s)
-        .min(view.height() - controls);
-    let panel = Rect::from_center_size(view.center(), vec2(width, controls + heading_height));
-    let heading = Rect::from_min_size(panel.min, vec2(width, heading_height));
-    let mut y = heading.bottom();
-    let rows = heights.map(|height| {
-        let row = Rect::from_min_size(pos2(panel.left(), y), vec2(width, height));
-        y = row.bottom();
-        row
+    let heading_budget = view.height() - controls;
+    let heading_height = (painter.layout_job(title_job).size().y + 12.0 * s).min(heading_budget);
+    let fills_height = heading_height == heading_budget;
+    // Keep the measured view endpoints on saturated axes. Reconstructing
+    // min/max from a center can exceed the clip even for a full-width panel.
+    let left = view.left() + (view.width() - width) * 0.5;
+    let right = if width == view.width() { view.right() }
+        else { (left + width).min(view.right()) };
+    let top = if fills_height { view.top() }
+        else { view.top() + (heading_budget - heading_height) * 0.5 };
+    let bottom = if fills_height { view.bottom() }
+        else { (top + controls + heading_height).min(view.bottom()) };
+    // Work back from the actual lower edge so a fractional heading cannot
+    // accumulate a rounding shortfall in the last minimum-height action.
+    let mut y = bottom;
+    let mut rows = std::array::from_fn(|rev| {
+        let end = y;
+        y = (end - heights[2 - rev]).max(top);
+        Rect::from_min_max(pos2(left, y), pos2(right, end))
     });
+    rows.reverse();
+    if rows.iter().any(|row| row.height() < paint::MIN_HIT_TARGET_PX) {
+        return None;
+    }
+    let heading = Rect::from_min_max(pos2(left, top), pos2(right, y));
+    let panel = Rect::from_min_max(heading.min, pos2(right, bottom));
     Some(NewsMenuLayout { panel, heading, rows, labels, pad, icon })
 }
 
@@ -1082,6 +1131,61 @@ fn w52_m24s_home_news_layout_wraps_actions_and_reserves_icon_at_150_percent() {
         textures.finish(&mut out);
     }
     assert_eq!(exercised, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m42h_news_layout_preserves_fractional_clip_edges_at_all_scales() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_max(Pos2::ZERO, pos2(500.0, 650.0));
+    // A full-width panel centered with f32 arithmetic used to overshoot
+    // this measured right edge by one ULP before any nav or scroll input.
+    let full = Rect::from_min_max(pos2(104.958_14, 76.331), pos2(407.199_25, 463.599));
+    for (frame, (scale, text)) in [
+        (1.0, ["View game details", "Hide this news on this device", "Cancel"]),
+        (1.42, ["Afficher les détails de ce jeu dans la bibliothèque",
+            "Masquer cette actualité sur cet appareil", "Annuler"]),
+        (1.50, ["Spieldetails in der Bibliothek anzeigen",
+            "Diesen Beitrag auf diesem Gerät ausblenden", "Abbrechen"]),
+        (1.0, ["View game details", "Hide this news on this device", "Cancel"]),
+    ].into_iter().enumerate() {
+        let clip = if frame == 3 {
+            Rect::from_min_max(full.min, pos2(full.right(), full.top() + 157.083))
+        } else { full };
+        let mut measured = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+            time: Some(frame as f64 * 0.06), ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            ui.set_clip_rect(clip);
+            let Some(layout) = news_menu_layout(ui.painter(), ui.clip_rect(), scale,
+                "A long synthetic news title spans multiple measured rows", text, [true; 3])
+                else { return; };
+            measured = Some((layout.panel, layout.heading, layout.rows,
+                layout.labels.each_ref().map(|label| label.size().y)));
+            for row in layout.rows {
+                ui.painter().rect_filled(row, CornerRadius::ZERO, Color32::WHITE);
+            }
+        });
+        textures.finish(&mut out);
+        let (panel, heading, rows, label_heights) = measured.expect("real layout drawn");
+        assert_eq!(panel.left(), clip.left());
+        assert_eq!(panel.right(), clip.right());
+        assert!(clip.contains_rect(panel));
+        assert_eq!(panel.top(), heading.top());
+        assert_eq!(heading.bottom(), rows[0].top());
+        assert_eq!(panel.bottom(), rows[2].bottom());
+        if frame == 3 {
+            assert_eq!(panel.top(), clip.top(), "short viewport uses the measured top");
+            assert_eq!(panel.bottom(), clip.bottom(), "short viewport uses the measured bottom");
+        }
+        assert!(rows.windows(2).all(|pair| pair[0].bottom() == pair[1].top()));
+        for (row, label_height) in rows.into_iter().zip(label_heights) {
+            assert!(panel.contains_rect(row) && clip.contains_rect(row));
+            assert!(row.height() >= paint::MIN_HIT_TARGET_PX && row.height() > label_height);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1178,8 +1282,14 @@ fn draw_scoped_menu(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, current: Op
         return None;
     };
     let rect = layout.panel;
+    // Bind both controller and pointer activation to the exact previous
+    // drawing, including a reordered opener even when the sheet didn't move.
+    let edges = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    let presentation = crate::bigpicture::screens::private_ui_id(("home-news-context", menu.card.id, menu.opened,
+        menu.card.order, &card.title, labels, available, scale.to_bits(), edges(view), layout.rows.map(edges)));
+    let paint = MenuPaint { panel: rect, rows: layout.rows, view, presentation };
     let current = menu.opened != state.frame && menu.painted.saturating_add(1) == state.frame
-        && menu.painted_rect == Some(rect);
+        && menu.paint.as_ref() == Some(&paint);
     if current && let Some(dir) = bp.focus.last_dir {
         let step = match dir { Dir::Up => -1, Dir::Down => 1, _ => 0 };
         if step != 0 {
@@ -1204,10 +1314,8 @@ fn draw_scoped_menu(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, current: Op
             (header.width()-2.0*layout.pad).max(1.0), 2);
     }
     let mut chosen = None;
-    // Binding includes the opening visit and exact presented row. Resizing,
-    // a refreshed title/availability, or leaving the menu retires a contact.
-    let presentation = crate::bigpicture::screens::private_ui_id(("home-news-context", menu.card.id, menu.opened,
-        &card.title, labels, available));
+    // The gesture guard also checks the current row and bounds against the
+    // captured press; a new presentation never borrows the old down event.
     for (i, ((row, galley), text)) in layout.rows.into_iter().zip(layout.labels).zip(labels).enumerate() {
         let id = row_id(&menu, i);
         let controller = bp.focus.controller_press_on(id);
@@ -1246,7 +1354,7 @@ fn draw_scoped_menu(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, current: Op
         ctx.request_repaint();
     } else {
         menu.painted = state.frame;
-        menu.painted_rect = Some(rect);
+        menu.paint = Some(paint);
         *bp.scroller("page") = menu.page_scroll;
         *bp.scroller("steam-home-news") = menu.rail_scroll;
         state.menu = Some(menu);
@@ -1450,7 +1558,7 @@ mod tests {
             state.pending = Some(PendingEdit { scope: scope.clone(), edit: Edit::Hide(witness.key.clone()),
                 expected: expected.clone(), order: Some(0) });
             state.menu = Some(Menu { card: witness.clone(), selection: 0, opened: 11, painted: 12,
-                painted_rect: Some(rect), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
+                paint: Some(MenuPaint { panel: rect, rows: [rect; 3], view: rect, presentation: Id::NULL }), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
             state.retired = true;
             let prior_allocation = state.prior.as_ptr();
             d.insert_temp(id, state);
@@ -1659,6 +1767,73 @@ mod tests {
     }
 
     #[test]
+    fn w53_m42h_news_secondary_down_does_not_follow_a_settled_reorder() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, Sense};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 350.0));
+        let rect = Rect::from_min_size(pos2(52.0, 78.0), vec2(230.0, 145.0));
+        let point = rect.center();
+        let pointer = |pressed| Event::PointerButton { pos: point, button: PointerButton::Secondary,
+            pressed, modifiers: Modifiers::NONE };
+        let scope = Scope { owner: 42, login: 9, launch: 2, visit: 3,
+            country: "us".into(), language: "english" };
+        let mk = |app_id, gid: &str| HomeNewsCard { app_id, post_index: 1, gid: gid.into(),
+            title: format!("Synthetic article {gid}"), summary: String::new(), source_label: String::new(),
+            date_label: String::new(), image_urls: vec![] };
+        let a = mk(7, "same-card");
+        let preceding = mk(8, "new-card");
+        let live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: scope.owner, login_epoch: scope.login, country: scope.country.clone(),
+            language: scope.language, articles: vec![(7, 1, a.gid.clone()), (8, 1, preceding.gid.clone())],
+            missing_return_origin: None };
+        let id = news_card_id(Some(&live), &a);
+        let mut model = super::super::tests::sample_home_model(HomeTab::WhatsNew);
+        for (step, events) in [
+            vec![],
+            vec![Event::PointerMoved(point), pointer(true)],
+            vec![],
+            vec![pointer(false)],
+            vec![Event::PointerMoved(point), pointer(true)],
+            vec![pointer(false)],
+            vec![],
+        ].into_iter().enumerate() {
+            let order = usize::from(step >= 2);
+            model.news = if order == 0 { vec![a.clone()] } else { vec![preceding.clone(), a.clone()] };
+            let mut sampled = None;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(clip), events, focused: true,
+                time: Some(step as f64 * 0.06), ..Default::default() }, |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                ui.set_clip_rect(clip);
+                bp.focus.begin(ui, None, false);
+                let back = step == 6 && consume_scoped_back(&mut bp, ui.ctx(), Some(&scope));
+                begin_scoped(&mut bp, ui, &model, Some(&live), Some(scope.clone()),
+                    false, false, PathBuf::new());
+                let response = ui.interact(rect, id, Sense::click());
+                let released = response.secondary_clicked();
+                let hit = Hit { focused: false, activated: false, glow: 0.0, response: Some(response) };
+                let opened = offer(&mut bp, ui, Some(&live), &a, order, id, rect, clip, true, &hit);
+                ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+                if step == 5 { draw_scoped_menu(&mut bp, ui, &model, Some(&scope), clip, 1.0, |_| true); }
+                sampled = Some((released, opened, back, bp.focus.current));
+            });
+            textures.finish(&mut out);
+            let (released, opened, back, focused) = sampled.expect("real input pass");
+            if step == 3 || step == 5 {
+                assert!(released, "egui itself reports both exact-ID releases");
+            }
+            assert_eq!(opened, step == 5, "only a new down in the settled order may open, step {step}");
+            if step == 6 {
+                assert!(back);
+                assert_eq!(focused, Some(id), "B restores the exact original article, never its previous ordinal");
+            }
+        }
+    }
+
+    #[test]
     fn w52_news_menu_scope_and_geometry_are_not_replaceable() {
         let scope = Scope { owner: 42, login: 1, launch: 2, visit: 3, country: "us".into(), language: "english" };
         let mut other = scope.clone();
@@ -1681,7 +1856,7 @@ mod tests {
         assert!(!state.prior.contains(&witness));
         let current = state.scope.clone();
         state.menu = Some(Menu { card: witness, selection: 0, opened: 11, painted: 12,
-            painted_rect: Some(rect), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
+            paint: Some(MenuPaint { panel: rect, rows: [rect; 3], view: rect, presentation: Id::NULL }), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
         assert!(back_matches(&state, Some(&current), 13));
         assert!(!back_matches(&state, Some(&other), 13));
         assert!(!back_matches(&state, Some(&current), 14));
