@@ -4960,8 +4960,13 @@ impl OfflineUpdatesIdentity {
                     && app.name == "Synthetic update target"))
             || local.steam_root != std::path::Path::new(Library::OFFLINE_UPDATES_ROOT)
             || !local.accounts.is_empty() || !local.libraries.is_empty()
-            || !local.games.is_empty() || !local.installations.is_empty()
+            || !local.games.is_empty()
         {
+            return None;
+        }
+        // Only the ARM64 Linux storage inventory carries every installed copy.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !local.installations.is_empty() {
             return None;
         }
         Some(Self { owner: state.steam_id, app: APP, login, epoch: state.launch_epoch })
@@ -14369,6 +14374,38 @@ mod m39o_offline_updates_seed_tests {
         lib.set_game_auto_update(APP, 1);
         assert!(lib.bind_offline_updates(&state, &local, 1).is_none());
         assert_eq!(lib.account, None);
+    }
+
+    #[test]
+    fn m39y_offline_updates_rejects_installed_inventory_without_library_roots() {
+        let state = identity();
+        let mut local = blank_local();
+        let game = InstalledGame {
+            app_id: APP,
+            name: "Synthetic update target".into(),
+            library: "synthetic-library".into(),
+            install_dir: "synthetic-game".into(),
+            size_on_disk: 1,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let admitted = OfflineUpdatesIdentity::read(&state, &local, 1).unwrap();
+        assert_eq!(admitted.app, APP);
+        local.games.push(game);
+        assert!(OfflineUpdatesIdentity::read(&state, &local, 1).is_none());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // An empty deduplicated list cannot vouch for the per-copy list.
+            local.installations.push(local.games.pop().unwrap());
+            assert!(local.games.is_empty());
+            assert!(OfflineUpdatesIdentity::read(&state, &local, 1).is_none());
+            local.installations.clear();
+        }
+        local.games.clear();
+        assert_eq!(OfflineUpdatesIdentity::read(&state, &local, 1), Some(admitted));
     }
 
     #[test]
