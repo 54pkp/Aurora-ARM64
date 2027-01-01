@@ -2301,23 +2301,32 @@ fn system_identity_labels(lang: i18n::Lang) -> [&'static str; 3] {
     [t!("OS Version", @lang lang), t!("Kernel", @lang lang), t!("Mesa Driver", @lang lang)]
 }
 
+fn steam_system_booted_version_label(lang: i18n::Lang) -> &'static str {
+    steam_system_text_for(lang, "Booted OS version", "Version du système démarré",
+        "Versión del sistema iniciado", "Версия загруженной ОС", "已启动的系统版本")
+}
+
 fn steam_system_identity_rows(
     hw: Option<&HardwareProbeSnapshot>, installed: Option<&str>, lang: i18n::Lang,
-) -> [(&'static str, String); 3] {
+) -> Vec<(&'static str, String)> {
     let labels = system_identity_labels(lang);
     let unknown = t!("Unknown", @lang lang);
-    let name = hw.map_or("", |hw| hw.system.os_name.trim());
-    let snapshot_version = hw.map_or("", |hw| hw.system.os_version.trim());
-    let version = installed.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(snapshot_version);
-    let os = format!("{name} {version}");
+    let (os, separate_booted) = hw.map_or_else(
+        || (installed.map(str::trim).unwrap_or_default().to_owned(), None),
+        |hw| hw.system.os_identity_details(installed),
+    );
     let value_or_unknown = |value: &str| {
         if value.trim().is_empty() { unknown.to_owned() } else { value.to_owned() }
     };
-    [
-        (labels[0], value_or_unknown(os.trim())),
+    let mut rows = vec![
+        (labels[0], value_or_unknown(&os)),
         (labels[1], value_or_unknown(hw.map_or("", |hw| hw.system.kernel_release.as_str()))),
         (labels[2], value_or_unknown(hw.map_or("", |hw| hw.system.mesa_driver.as_str()))),
-    ]
+    ];
+    if let Some(version) = separate_booted {
+        rows.insert(1, (steam_system_booted_version_label(lang), version.to_owned()));
+    }
+    rows
 }
 
 // Show observed device facts. Package/build diagnostics remain available in the other skin.
@@ -2365,9 +2374,8 @@ fn steam_system_controls_readback(
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Device });
     rows.push(info(t!("Aurora version"), env!("CARGO_PKG_VERSION")));
-    // Keep the installed release/build in the existing device detail, not as
-    // a second primary update status. The passive version is independent of
-    // the managed channel and includes the booted build when it is known.
+    // Keep boot readback in Device information, never as primary update status.
+    // A complete or conflicting device label keeps its independent provenance.
     rows.extend(steam_system_identity_rows(hw, updates.installed_os_version.as_deref(), i18n::language())
         .into_iter()
         .map(|(label, value)| Row::Info { label: label.into(), value }));
@@ -11175,7 +11183,7 @@ fn w53_system_wake_retires_stale_workers_and_keeps_independent_build() {
             settings.hw_probe.as_ref().and_then(|(_, snap)| snap.system_snapshot_at(8)),
             installed,
             lang,
-        ).map(|(_, value)| value)
+        ).into_iter().map(|(_, value)| value).collect::<Vec<_>>()
     };
     let pending = queue(&mut settings);
     receive_hardware_probe(&mut settings, now, 8);
@@ -11209,7 +11217,8 @@ fn w53_system_mesa_driver_renders_only_current_driver_evidence() {
     snap.system.kernel_release = "6.12".into();
     let lang = i18n::Lang::English;
     let mesa = |snap: Option<&HardwareProbeSnapshot>, lang| {
-        let [_, _, (_, value)] = steam_system_identity_rows(snap, None, lang);
+        let [_, _, (_, value)]: [_; 3] = steam_system_identity_rows(snap, None, lang)
+            .try_into().expect("exactly three base device rows without boot readback");
         value
     };
     // Stock readback without a runtime witness never yields an invented
@@ -11290,13 +11299,7 @@ fn start_hardware_probe(
         #[cfg(target_os = "linux")]
         {
             if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
-                let (name, ver) = hardware_info::OdinSystemSummary::parse_os_release(&os_rel);
-                if let Some(n) = name {
-                    snap.system.os_name = n;
-                }
-                if let Some(v) = ver {
-                    snap.system.os_version = v;
-                }
+                snap.system.read_os_release_identity(&os_rel);
             }
             if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
                 snap.system.kernel_release = rel.trim().to_owned();
@@ -17311,13 +17314,23 @@ mod uiw06_system_controls {
     #[test]
     fn m28e_system_installed_build_reuses_the_device_version_detail() {
         let mut hw = HardwareProbeSnapshot::default();
-        hw.system.os_name = "Armada".into();
-        hw.system.os_version = "44".into();
-        for (installed, hw, expected) in [
-            (Some("44 · 20261211.61f7c3c"), Some(&hw), Some("Armada 44 · 20261211.61f7c3c")),
-            (Some("44 · 20261211.61f7c3c"), None, Some("44 · 20261211.61f7c3c")),
-            (None, Some(&hw), Some("Armada 44")),
-            (None, None, Some(t!("Unknown"))),
+        hw.system.read_os_release_identity("NAME=Armada\nVERSION_ID=44\n");
+        let mut complete = HardwareProbeSnapshot { wake: 7, ..Default::default() };
+        complete.system.read_os_release_identity("PRETTY_NAME=\"Armada 44 LTS\"\nVERSION_ID=44\n");
+        let fresh = complete.system_snapshot_at(7);
+        let stale = complete.system_snapshot_at(8);
+        for (installed, hw, expected, separate) in [
+            (Some("44 · 20261211.61f7c3c"), Some(&hw), Some("Armada 44 · 20261211.61f7c3c"), None),
+            (Some("45 · other"), Some(&hw), Some("Armada 44"), Some("45 · other")),
+            (Some("44 · 20261211.61f7c3c"), None, Some("44 · 20261211.61f7c3c"), None),
+            (None, Some(&hw), Some("Armada 44"), None),
+            (None, None, Some(t!("Unknown")), None),
+            (Some("44"), fresh, Some("Armada 44 LTS"), Some("44")),
+            (Some("45"), fresh, Some("Armada 44 LTS"), Some("45")),
+            (Some("44 · 20261211.61f7c3c"), fresh, Some("Armada 44 LTS"), Some("44 · 20261211.61f7c3c")),
+            (None, fresh, Some("Armada 44 LTS"), None),
+            (Some("45"), stale, Some("45"), None),
+            (None, stale, Some(t!("Unknown")), None),
         ] {
             let mut updates = update_channels::unavailable_fixture_rows();
             updates.installed_os_version = installed.map(str::to_owned);
@@ -17337,6 +17350,15 @@ mod uiw06_system_controls {
             if let Some(expected) = expected {
                 assert!(versions[0].0 > device);
                 assert_eq!(versions[0].1, expected);
+            }
+            let boot_label = steam_system_booted_version_label(i18n::language());
+            let boot_rows = rows.iter().enumerate().filter_map(|(index, row)| match row {
+                Row::Info { label, value } if label == boot_label => Some((index, value.as_str())),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(boot_rows.len(), separate.is_some() as usize);
+            if let Some(separate) = separate {
+                assert_eq!(boot_rows[0], (versions[0].0 + 1, separate));
             }
         }
     }
