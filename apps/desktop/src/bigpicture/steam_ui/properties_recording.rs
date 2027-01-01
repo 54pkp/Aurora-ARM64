@@ -10,7 +10,7 @@
                 recording_property_input_pass, recording_live_label, recording_save_status,
                 recording_storage_issue, recording_property_idle_backend,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
-                recording_property_replay_retention, RecordingPropertyPickerParent, RecordingPropertyPickerWitness,
+                try_recording_property_entry, RecordingPropertyPickerParent, RecordingPropertyPickerWitness,
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
@@ -47,7 +47,8 @@
             let (global_mode, buffer_minutes, ctl, readback) = snapshot
                 .unwrap_or_else(|| (RecordingMode::Off, 0, recording_property_unknown(), Default::default()));
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
-            let observed_policy = manager_available.then(|| try_recording_property_policy(owner,id)).flatten();
+            let observed_entry = manager_available.then(|| try_recording_property_entry(owner, id)).flatten();
+            let observed_policy = observed_entry.map(|row| row.map(super::super::GameRecordingEntry::mode));
             let policy_known = observed_policy.is_some_and(|result| result.is_ok());
             let policy = observed_policy.unwrap_or(Err("Capture settings unavailable"));
             let property_available=manager_available && policy_known;
@@ -1121,13 +1122,61 @@
                 }
             }
 
-            // Read the manager's saved preference for this game's effective
-            // background mode even when the global mode is Manual. This is
-            // informational and never seeds a gesture or extends a live grant.
-            if property_available && let Some(minutes) = recording_property_replay_retention(mode, buffer_minutes) {
-                y = paint_recording_info(ui, y,
-                    &t!("Background retention preference ({min} min)", min = minutes),
+            // A game preference is not permission. Keep the global slider in
+            // Settings separate, and bind press/release to exactly what was read.
+            let retention_id = |action:i8| Id::unique(("bp-game-recording-retention", id, action));
+            let mut offered_retention = [false;3];
+            if let (Some(account), Some(Ok(entry))) = (owner, observed_entry)
+                && let Some(minutes) = entry.effective_minutes(global_mode, buffer_minutes)
+            {
+                let source = if entry.minutes().is_some() { t!("Per-game override") } else { t!("Use global setting") };
+                let title = t!("Background retention preference ({min} min)", min = minutes);
+                y = paint_recording_info(ui, y, &format!("{title} · {source}"),
                     t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."));
+                let row_scope = preference_scope.filter(|_| view_clear && clean_input && capture_input_ready)
+                    .map(|w| w.with((mode_code(global_mode), policy_index, buffer_minutes, entry.minutes())));
+                for action in [-1i8, 1, 0] {
+                    let next = if action == 0 { None } else {
+                        Some(super::super::settings::step_recording_buffer_minutes(minutes, i32::from(action)))
+                    };
+                    if next == entry.minutes() || (action != 0 && next == Some(minutes)) { continue; }
+                    let row_id = retention_id(action);
+                    offered_retention[(action+1) as usize]=true;
+                    // Name the destination, not an ambiguous “−15 min” delta.
+                    // Focus/accessibility now distinguishes the two actions too.
+                    let (label,value) = match next {
+                        Some(n) => (format!("{}: {}", t!("Per-game override"), t!("{n} min", n=n)), t!("Apply").to_owned()),
+                        None => (t!("Use global setting").to_owned(), t!("{n} min", n=buffer_minutes)),
+                    };
+                    let layout=action_layout(ui,&label,Some(&value));
+                    let r=Rect::from_min_size(pos2(left,y),vec2(width,layout.height));
+                    y=r.bottom()+card_gap;
+                    if guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,row_scope,|ui,focus|
+                        paint_action(ui,focus,row_id,r,&label,Some(&value),&layout))
+                    {
+                        let owner_now=super::super::signed_recording_owner(f.app);
+                        let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                        let unchanged=owner_now==Some(account)
+                            && recording_property_presentation_is_current(preference_scope,scope_now,
+                                i18n::language().code(),&snap.language)
+                            && try_recording_property_snapshot(f.app).as_ref().is_some_and(|(m,n,_,_)|
+                                (*m,*n)==(global_mode,buffer_minutes))
+                            && try_recording_property_entry(owner_now,id)==Some(Ok(entry));
+                        let result=if unchanged { super::super::set_game_recording_retention(f.app,account,id,entry,
+                            (global_mode,buffer_minutes),next) } else { Err("Recording state changed") };
+                        if let Err(reason)=result {f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));}
+                        retire_recording_input(ui.ctx());
+                        clean_input=false;
+                        break;
+                    }
+                }
+            }
+            for action in [-1i8, 1, 0] {
+                let old=retention_id(action);
+                if !offered_retention[(action+1) as usize] {
+                    ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(old.with("complete-row-input")));
+                    if bp.focus.current==Some(old) { reset_recording_focus(&mut bp.focus,view_clear.then_some(fallback)); }
+                }
             }
             if !master_off && !super::super::property_recording_audio_available() {
                 if odin_body {

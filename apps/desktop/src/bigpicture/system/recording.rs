@@ -391,6 +391,24 @@ impl ManualKeyStopError {
 }
 
 #[derive(Clone)]
+struct ReviewedRetention {
+    scope: RecordingScope,
+    minutes: Option<u16>,
+    ceiling: u16,
+}
+impl ReviewedRetention {
+    fn new(scope: RecordingScope, minutes: Option<u16>, global: u16) -> Self {
+        Self { scope, minutes, ceiling: minutes.unwrap_or(global).clamp(MIN_BUFFER_MINUTES,MAX_BUFFER_MINUTES) }
+    }
+    fn tighten(&mut self, global: u16) {
+        self.ceiling = self.ceiling.min(self.minutes.unwrap_or(global).clamp(MIN_BUFFER_MINUTES,MAX_BUFFER_MINUTES));
+    }
+    fn set_title(&mut self, owner:u64, game:u32, minutes:Option<u16>, global:u16) {
+        if (self.scope.account,self.scope.app_id)==(owner,game) { self.minutes=minutes;self.tighten(global); }
+    }
+}
+
+#[derive(Clone)]
 struct CaptureGrant {
     scope: RecordingScope,
     /// None is irreversible revocation; a late heartbeat cannot resurrect it.
@@ -406,6 +424,9 @@ struct CaptureGrant {
     max_bytes:Arc<AtomicU64>,
     storage_ceiling:Arc<AtomicU64>,
     ring_limits:Arc<Mutex<(usize,u64)>>,
+    // Only meaningful for an individually authorized background grant.
+    // None means inherit the global preference, not unlimited retention.
+    retention_override: Option<u16>,
     mode: Option<RecordingMode>,
     #[cfg(target_os = "linux")]
     replay_source: Arc<Mutex<Option<std::sync::Weak<ReplayLedger>>>>,
@@ -415,7 +436,7 @@ struct CaptureGrant {
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),manual_pcm:Arc::new(super::recording_audio::ManualPcmFence::default()),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),manual_pcm:Arc::new(super::recording_audio::ManualPcmFence::default()),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),retention_override:None,mode:None,
         #[cfg(target_os = "linux")]
         replay_source: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "linux")]
@@ -570,6 +591,16 @@ impl CaptureGrant {
     fn limit_segments(&self,count:usize){
         let mut limit=self.ring_limits.lock().unwrap_or_else(|e|e.into_inner());
         limit.0=limit.0.min(count);
+    }
+    fn restrict_title_retention(&mut self, owner:u64, app_id:u32, master:RecordingMode, global_minutes:u16, minutes:Option<u16>) {
+        if self.scope.account != owner || self.scope.app_id != app_id || self.effective_mode(master) != RecordingMode::Background {
+            return;
+        }
+        self.retention_override=minutes;
+        self.limit_segments(self.retention_limit(global_minutes));
+    }
+    fn retention_limit(&self, global_minutes: u16) -> usize {
+        live_segment_limit_minutes(self.retention_override.unwrap_or(global_minutes))
     }
     fn budget(&self)->u64{self.max_bytes.load(Ordering::Acquire)}
     fn limit_storage_ceiling(&self, bytes:u64) { self.storage_ceiling.fetch_min(bytes, Ordering::AcqRel); }
@@ -1770,10 +1801,11 @@ impl Capture {
 // Native encoder emits a CSV row only after each segment has been closed.
 // Use monotonically increasing names; the ring's own pruner, never the
 // encoder's segment_wrap, retires old immutable fragments.
-#[cfg(any(target_os="linux",test))]
 const LIVE_SEGMENT_SECS:u32=2;
-#[cfg(target_os="linux")]
-fn live_segment_limit(cfg:&RecordingConfig)->usize{(u32::from(cfg.buffer_minutes)*60).div_ceil(LIVE_SEGMENT_SECS) as usize + 1}
+fn live_segment_limit_minutes(minutes:u16)->usize {
+    let minutes = minutes.clamp(MIN_BUFFER_MINUTES, MAX_BUFFER_MINUTES);
+    (u32::from(minutes)*60).div_ceil(LIVE_SEGMENT_SECS) as usize + 1
+}
 #[cfg(any(target_os="linux",test))]
 const TIMELINE_TOL_MS:u64=150;
 #[cfg(any(target_os="linux",test))]
@@ -4317,6 +4349,9 @@ pub(crate) struct RecordingManager {
     background_armed: bool,
     observed: Option<(RecordingScope, Instant)>,
     consent: Option<CaptureGrant>,
+    // Duration witness only; this cannot arm capture or replace the live
+    // lifecycle review, same-output return, deadline, or exclusive scope.
+    reviewed_retention: Option<ReviewedRetention>,
     capture_scope: Option<RecordingScope>,
     // Passive reporting survives a failed start or asynchronous stop only
     // while the same trusted running/covered scope still exists.
@@ -4474,6 +4509,7 @@ impl RecordingManager {
             background_armed: false,
             observed: None,
             consent: None,
+            reviewed_retention: None,
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
@@ -4539,6 +4575,7 @@ impl RecordingManager {
             background_armed: false,
             observed: None,
             consent: None,
+            reviewed_retention: None,
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
@@ -5181,9 +5218,16 @@ impl RecordingManager {
         self.start_background_capture_scoped_in_mode(scope,self.config.mode)
     }
     pub(crate) fn start_background_capture_scoped_in_mode(&mut self,scope:&RecordingScope,mode:RecordingMode)->Result<(),&'static str>{
+        self.start_background_capture_scoped_with_retention(scope, mode, None, self.config.buffer_minutes)
+    }
+    pub(crate) fn start_background_capture_scoped_with_retention(&mut self,scope:&RecordingScope,
+        mode:RecordingMode, minutes:Option<u16>, approved_ceiling:u16)->Result<(),&'static str>{
         self.sync_async_state();
         if mode!=RecordingMode::Background||self.config.mode==RecordingMode::Off{return Err("Enable background recording in Settings first");}
-        let mut grant=self.authorize_scope(scope)?;grant.mode=Some(mode);self.consent=Some(grant.clone());
+        let mut grant=self.authorize_scope(scope)?;grant.mode=Some(mode);
+        grant.retention_override=minutes;
+        grant.limit_segments(live_segment_limit_minutes(approved_ceiling));
+        self.consent=Some(grant.clone());
         let result=self.start_background_capture_inner(grant);
         if result.is_err(){self.revoke_capture();}
         result
@@ -5199,10 +5243,17 @@ impl RecordingManager {
     }
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     pub(crate) fn start_background_capture_scoped_with_game_audio(&mut self,scope:&RecordingScope,mode:RecordingMode)->Result<(),&'static str>{
+        self.start_background_capture_scoped_with_game_audio_retention(scope, mode, None, self.config.buffer_minutes)
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn start_background_capture_scoped_with_game_audio_retention(&mut self,scope:&RecordingScope,
+        mode:RecordingMode, minutes:Option<u16>, approved_ceiling:u16)->Result<(),&'static str>{
         self.sync_async_state();
         if mode!=RecordingMode::Background||self.config.mode==RecordingMode::Off{return Err("Enable background recording in Settings first");}
         let mut grant=self.authorize_scope(scope)?;grant.mode=Some(mode);
         if let Err(e)=grant.with_audio_intent(){self.revoke_capture();return Err(e);}
+        grant.retention_override=minutes;
+        grant.limit_segments(live_segment_limit_minutes(approved_ceiling));
         self.consent=Some(grant.clone());
         let result=self.start_background_capture_inner(grant);
         if result.is_err(){self.revoke_capture();}result
@@ -5210,7 +5261,23 @@ impl RecordingManager {
     fn effective_capture_mode(&self)->RecordingMode{
         self.consent.as_ref().map_or(self.config.mode,|g|g.effective_mode(self.config.mode))
     }
+    // The pending worker and active ring share this monotonically decreasing
+    // grant limit. Never restart, replenish the byte budget or touch another title.
+    pub(crate) fn remember_reviewed_retention(&mut self, scope:RecordingScope, minutes:Option<u16>) {
+        self.reviewed_retention=Some(ReviewedRetention::new(scope,minutes,self.config.buffer_minutes));
+    }
+    pub(crate) fn retire_reviewed_retention(&mut self) { self.reviewed_retention=None; }
+    pub(crate) fn take_reviewed_retention(&mut self,scope:&RecordingScope)->Option<u16> {
+        self.reviewed_retention.take().filter(|review| &review.scope==scope).map(|review| review.ceiling)
+    }
+    pub(crate) fn restrict_game_retention(&mut self, owner:u64, app_id:u32, minutes:Option<u16>) {
+        if let Some(review)=self.reviewed_retention.as_mut() {review.set_title(owner,app_id,minutes,self.config.buffer_minutes);}
+        if let Some(grant)=self.consent.as_mut() {
+            grant.restrict_title_retention(owner, app_id, self.config.mode, self.config.buffer_minutes, minutes);
+        }
+    }
     fn start_background_capture_inner(&mut self, grant: CaptureGrant) -> Result<(), &'static str> {
+        grant.limit_segments(grant.retention_limit(self.config.buffer_minutes));
         self.poll_ring_start();
         #[cfg(target_os="linux")]
         if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
@@ -5288,7 +5355,7 @@ impl RecordingManager {
                         .map_err(|e| recording_io_reason(e, "Unable to access the replay buffer directory"))?);
                     check_live()?;
                     let recorder = caps.recorder.as_ref().ok_or(caps.unavailable_reason_text())?;
-                    let max_segments = live_segment_limit(&cfg);
+                    let max_segments = grant.retention_limit(cfg.buffer_minutes);
                     let prefix = next_ring_segment_prefix(grant.scope.session);
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
@@ -5410,7 +5477,7 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
             let mut limit=ring.limits.lock().unwrap_or_else(|e|e.into_inner());
-            limit.0=limit.0.min(live_segment_limit(&self.config));
+            limit.0=limit.0.min(self.consent.as_ref().map_or(0, |g|g.retention_limit(self.config.buffer_minutes)));
             limit.1=limit.1.min(self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
     }
@@ -5733,8 +5800,9 @@ impl RecordingManager {
                     g.set_budget(left);
                 }
             }
-            if let Some(g)=&self.consent{g.limit_segments(live_segment_limit(&clamped));}
+            if let Some(g)=&self.consent{g.limit_segments(g.retention_limit(clamped.buffer_minutes));}
         }
+        if let Some(review)=self.reviewed_retention.as_mut() {review.tighten(clamped.buffer_minutes);}
         self.config = clamped;
         let mut teardown = RecordingTeardownOutcome::Clean;
         if self.config.mode == RecordingMode::Off {
@@ -5794,7 +5862,7 @@ impl RecordingManager {
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
             let mut limit=ring.limits.lock().unwrap_or_else(|e|e.into_inner());
-            limit.0=limit.0.min(live_segment_limit(&self.config));
+            limit.0=limit.0.min(self.consent.as_ref().map_or(0, |g|g.retention_limit(self.config.buffer_minutes)));
             limit.1=limit.1.min(self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
         if self.effective_capture_mode() != RecordingMode::Background {
@@ -15208,6 +15276,54 @@ mod ui_w10_rolling_replay_tests{
         );
         assert!(l.note_source_frame(now, 40_000_000_000).is_err());
         assert!(!l.healthy());
+    }
+    #[test]
+    fn m43c_confirmed_return_freezes_earlier_duration_and_scope() {
+        let target=scope(2,3,4,"DSI-1");
+        let mut review=ReviewedRetention::new(target.clone(),None,30);
+        review.set_title(2,9,Some(5),30);review.set_title(9,3,Some(5),30);
+        assert_eq!(review.ceiling,30);
+        review.set_title(2,3,Some(15),30);
+        review.set_title(2,3,Some(90),30);
+        assert_eq!(review.ceiling,15,"not even before the confirmed surface returns");
+        review.set_title(2,3,None,30);review.tighten(10);review.tighten(45);
+        assert_eq!(review.ceiling,10);
+        assert_eq!(review.scope,target);
+        assert_ne!(review.scope,scope(2,3,5,"DSI-1"));
+        assert_ne!(review.scope,scope(2,3,4,"DSI-2"));
+        assert_eq!(ReviewedRetention::new(target,Some(90),30).ceiling,90);
+    }
+    #[test]
+    fn m43c_live_game_retention_tightens_same_grant_and_cannot_renew_budget() {
+        let make=|minutes| {
+            let mut grant=CaptureGrant::new(scope(2,3,4,"DSI-1"),Instant::now());
+            grant.mode=Some(RecordingMode::Background);
+            grant.retention_override=minutes;
+            grant.limit_segments(grant.retention_limit(30));
+            grant.set_budget(800);
+            grant
+        };
+        let mut grant=make(None);
+        let worker=grant.clone();
+        let limits=|| *worker.ring_limits.lock().unwrap();
+        assert_eq!(limits(),(901,800));
+        for (owner,id,master) in [(8,3,RecordingMode::Background),(2,9,RecordingMode::Background),(2,3,RecordingMode::Off)] {
+            grant.restrict_title_retention(owner,id,master,30,Some(5));
+            assert_eq!(limits(),(901,800));
+        }
+        grant.restrict_title_retention(2,3,RecordingMode::Background,30,Some(15));
+        assert_eq!(limits(),(451,800));
+        worker.set_budget(710);
+        grant.restrict_title_retention(2,3,RecordingMode::Background,30,Some(90));
+        worker.limit_segments(2701); worker.set_budget(9000);
+        assert_eq!(limits(),(451,710), "late worker and lengthening cannot replenish this grant");
+        grant.restrict_title_retention(2,3,RecordingMode::Background,30,None);
+        assert_eq!(limits(),(451,710), "reset only raises the next scope's effective value");
+        assert_eq!(*make(Some(90)).ring_limits.lock().unwrap(),(2701,800));
+        assert_eq!(*make(None).ring_limits.lock().unwrap(),(901,800));
+        let mut manual=make(None); manual.mode=Some(RecordingMode::Manual);
+        manual.restrict_title_retention(2,3,RecordingMode::Background,30,Some(5));
+        assert_eq!(*manual.ring_limits.lock().unwrap(),(901,800));
     }
     #[test]
     fn ui_w15_grant_can_only_tighten_even_for_a_late_worker(){

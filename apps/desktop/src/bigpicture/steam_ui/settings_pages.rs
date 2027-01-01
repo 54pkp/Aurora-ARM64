@@ -2928,6 +2928,17 @@ mod tests {
         assert!(!link.current(&[Page::GameManage(43), Page::Settings], 4, owner));
         assert!(!link.current(&pages[..1], 4, owner));
         assert!(!link.current(&[Page::Game(42), Page::GameManage(42), Page::Settings], 4, owner));
+        use crate::bigpicture::GameRecordingEntry as Entry;
+        let inherited = Entry::new(Inherit, None);
+        let overridden = Entry::new(Inherit, Some(15));
+        // The key in Manage remains the global fallback, never an editor for
+        // game 42. A cleared override reads that same fallback again.
+        for (a, shown) in [(inherited, 30), (overridden, 15), (inherited, 30)] {
+            assert_eq!(a.effective_minutes(Background, 30), Some(shown));
+            assert_eq!(inherited.effective_minutes(Background, 30), Some(30));
+            assert_eq!(a.effective_minutes(Manual, 30), None);
+            assert_eq!(a.effective_minutes(Off, 30), None);
+        }
         for global in [Off, Manual, Background] {
             for policy in [Ok(Inherit), Ok(Disabled), Ok(RequestManual), Ok(RequestBackground), Err("unavailable")] {
                 let mode = recording_parameter_mode(global, policy);
@@ -11291,11 +11302,11 @@ mod categories {
             // status/action rows even when the global preference is Off.
             let parameter_mode = super::recording_parameters_for_visit(bp, f, ctx, mode);
             let (mut out, session_rows) = super::partition_steam_recording_rows(parameter_mode, base);
-            if parameter_mode != mode {
-                for row in &mut out {
-                    if let Row::Choice { key, note, .. } = row && key == "rec-buffer-min" {
-                        *note = format!("{} {}", t!("Shared by all games using background recording."), note);
-                    }
+            // This existing Settings slider always writes the global fallback. A
+            // property-page override or reset operates on its title only.
+            for row in &mut out {
+                if let Row::Choice { key, label, .. } = row && key == "rec-buffer-min" {
+                    *label = format!("{}: {}", t!("Global settings"), label);
                 }
             }
             if let Some(row) = mode_row { out.insert(0, row); }
