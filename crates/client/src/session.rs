@@ -5415,6 +5415,14 @@ fn reserve_move_holder(
     Some(ticket)
 }
 
+// Process-local readout order only. Workers retain all original locks and validation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn next_archive_serial() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)).map_or(0, |n| n + 1)
+}
+
 fn handle_storage_command(
     cmd: Command,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5599,6 +5607,14 @@ fn handle_storage_command(
             let progress = std::sync::Arc::new(local::manage::Progress::default());
             progress.total_bytes.store(game.size_on_disk.max(1), std::sync::atomic::Ordering::Relaxed);
             jobs.lock().unwrap().backing_up.insert(app_id, progress.clone());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let archive = std::sync::Arc::new(crate::ArchiveTicket::backup(
+                next_archive_serial(), owner.unwrap_or(0), login_epoch, &game, selection.0.clone()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            sink(Event::ArchiveReadback(archive.clone(), crate::ArchiveUpdate::Accepted(game.size_on_disk.max(1))));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let tick_archive = archive.clone();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             sink(Event::BackupProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
@@ -5611,6 +5627,9 @@ fn handle_storage_command(
                 let _order = tick_gate.lock().unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                s_tick(Event::ArchiveReadback(tick_archive.clone(), crate::ArchiveUpdate::Bytes(done_bytes, total_bytes)));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 s_tick(Event::BackupProgress { app_id, done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
@@ -5628,6 +5647,8 @@ fn handle_storage_command(
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 jobs2.lock().unwrap().backing_up.remove(&app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink2(Event::ArchiveReadback(archive, crate::ArchiveUpdate::Finished));
                 sink2(Event::BackupFinished { app_id, result });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 jobs2.lock().unwrap().backing_up.remove(&app_id);
@@ -5677,9 +5698,20 @@ fn handle_storage_command(
             progress.total_bytes.store(info.total_bytes.max(1), std::sync::atomic::Ordering::Relaxed);
             jobs.lock().unwrap().restoring = Some((app_id, progress.clone()));
             let name = info.name.clone();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let archive = std::sync::Arc::new(crate::ArchiveTicket::restore(
+                next_archive_serial(), owner.unwrap_or(0), login_epoch, app_id, name.clone(),
+                dest_library.clone(), &info.install_dir, target.clone()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            sink(Event::ArchiveReadback(archive.clone(), crate::ArchiveUpdate::Accepted(info.total_bytes.max(1))));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let tick_archive = archive.clone();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             sink(Event::RestoreProgress { app_id, name: name.clone(), done_bytes: 0, total_bytes: info.total_bytes.max(1) });
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (p_tick, d_tick, s_tick, n_tick) = (progress.clone(), done.clone(), sink.clone(), name);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let n_tick = name;
+            let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5689,6 +5721,9 @@ fn handle_storage_command(
                 let _order = tick_gate.lock().unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if tick_done.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                s_tick(Event::ArchiveReadback(tick_archive.clone(), crate::ArchiveUpdate::Bytes(done_bytes, total_bytes)));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 s_tick(Event::RestoreProgress { app_id, name: n_tick.clone(), done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
@@ -5706,6 +5741,8 @@ fn handle_storage_command(
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { jobs2.lock().unwrap().restoring = None; }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink2(Event::ArchiveReadback(archive, crate::ArchiveUpdate::Finished));
                 sink2(Event::RestoreFinished { result });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { jobs2.lock().unwrap().restoring = None; }

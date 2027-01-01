@@ -579,6 +579,7 @@ enum Summary {
     MoveAwaitingReceipt,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveTerminal(local::manage::MovePhase, Option<local::odin_storage::StorageError>),
+    ArchiveBusy,
     BackingUp((u64, u64)),
     Restoring((u64, u64)),
     Transfer(&'static str, (u64, u64)),
@@ -701,13 +702,27 @@ impl Summary {
         if matches!(self, Self::Moving(_)) && !verified { Self::MoveAwaitingStorage } else { self }
     }
 
+    fn for_archive_copy(self, verified: bool) -> Self {
+        if !verified && matches!(self, Self::BackingUp(_) | Self::Restoring(_)) { Self::ArchiveBusy } else { self }
+    }
+
     fn opens_downloads(self) -> bool {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if matches!(self, Self::MoveAwaitingStorage | Self::MoveAwaitingReceipt) { return false; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(self, Self::MoveTerminal(..)) { return false; }
-        !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
+        !matches!(self, Self::Moving(_) | Self::ArchiveBusy | Self::BackingUp(_) | Self::Restoring(_))
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn archive_projection(row: Summary, state: &client::State, id: model::AppId, selected: Option<&model::InstalledGame>,
+    installations: &[model::InstalledGame], live: bool, volume_current: impl FnOnce(&local::odin_storage::LibraryId) -> bool) -> Summary {
+    if !matches!(row, Summary::BackingUp(_) | Summary::Restoring(_)) { return row; }
+    let verified = live && state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+        && state.archive_ticket(id, matches!(row, Summary::Restoring(_))).is_some_and(|t|
+            t.proves_copy(state.steam_id, state.launch_epoch, selected, installations, volume_current));
+    row.for_archive_copy(verified)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1325,6 +1340,17 @@ pub(super) fn show(
             state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let storage = storage.map(|row| archive_projection(row, state, id, selected_copy, &f.app.local.installations,
+        !f.app.demo && !f.app.exiting, |volume| {
+            let local = &f.app.local;
+            let root = volume.root();
+            local.libraries.iter().any(|p| p == root)
+                && !local.incomplete_scans.iter().any(|p| p == root || p == volume.canonical_root())
+                && local.scanned_library(root).is_ok_and(|id| volume.check(root, &id).is_ok())
+        }));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let storage = storage.map(|row| row.for_archive_copy(false));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let move_mounts = scoped_move.map(|snapshot| {
         if snapshot.phase == local::manage::MovePhase::Completed {
             // As with the global notice, successful current installation
@@ -1429,6 +1455,7 @@ pub(super) fn show(
         { None }
     };
     let mut text = match summary {
+        Summary::ArchiveBusy => t!("Busy").to_owned(),
         Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3093,5 +3120,128 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
         });
         textures.finish(&mut out);
         assert!(activated, "a new confirmation can operate the accessible fallback");
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod m44z_archive_progress_tests {
+    use super::{archive_projection, Summary};
+    use client::{ArchiveTicket, ArchiveUpdate, Event, State};
+    use local::odin_storage::LibraryId;
+    use model::{InstalledGame, InstallState};
+    use std::{path::{Path, PathBuf}, sync::Arc};
+
+    fn volume(root: &Path, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root":root, "canonical":root, "boot":"fixture", "mount":mount, "unique_mount":mount,
+            "mount_point":root, "device":mount, "root_inode":10, "apps_inode":11, "apps_device":mount
+        })).unwrap()
+    }
+
+    fn game(root: &str) -> InstalledGame {
+        let library = PathBuf::from(root);
+        InstalledGame { app_id: 42, name: "Fixture".into(), install_dir: library.join("steamapps/common/Game"),
+            library, last_updated: Some(7), size_on_disk: 9, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: InstallState::Installed }
+    }
+
+    fn state() -> State {
+        let mut s = State::default();
+        s.phase = client::state::Phase::LoggedIn;
+        s.steam_id = 12;
+        s.launch_epoch = 13;
+        s
+    }
+
+    fn project(s: &State, selected: Option<&InstalledGame>, rows: &[InstalledGame], current: Option<&LibraryId>) -> Summary {
+        let row = Summary::storage(s, 42).expect("storage remains globally busy");
+        let visible = archive_projection(row, s, 42, selected, rows, true,
+            |v| current.is_some_and(|id| v.check(v.root(), id).is_ok()));
+        assert!(!visible.opens_downloads(), "neither a verified meter nor a busy hint owns a recovery action");
+        visible
+    }
+
+    #[test]
+    fn m44z_backup_bytes_require_accepted_source_unique_row_and_current_volume() {
+        let a = game("/fixture/A"); let b = game("/fixture/B");
+        let rows = [a.clone(), b.clone()]; let vol = volume(&a.library, 7);
+        let mut s = state();
+        s.apply(&Event::BackupProgress { app_id: 42, done_bytes: 90, total_bytes: 100 });
+        assert_eq!(project(&s, Some(&a), &rows, Some(&vol)), Summary::ArchiveBusy);
+        let job = Arc::new(ArchiveTicket::backup(3, 12, 13, &a, vol.clone()));
+        s.apply(&Event::ArchiveReadback(job.clone(), ArchiveUpdate::Accepted(6)));
+        s.apply(&Event::ArchiveReadback(job.clone(), ArchiveUpdate::Bytes(3, 6)));
+        s.apply(&Event::BackupProgress { app_id: 42, done_bytes: 90, total_bytes: 100 });
+        s.apply(&Event::BackupFinished { app_id: 42, result: Err("old".into()) });
+        assert_eq!(project(&s, Some(&a), &rows, Some(&vol)).bytes(), Some((3, 6)));
+        let changed = InstalledGame { last_updated: Some(8), ..a.clone() };
+        for (selected, published, current) in [
+            (Some(&b), &rows[..], Some(&vol)), (None, &rows, Some(&vol)), (Some(&a), &rows, None),
+            (Some(&a), &rows, Some(&volume(&a.library, 8))), (Some(&a), &[a.clone(), a.clone()], Some(&vol)),
+            (Some(&changed), &[changed.clone()], Some(&vol)),
+        ] {
+            let other = project(&s, selected, published, current);
+            assert_eq!(other, Summary::ArchiveBusy); assert_eq!(other.bytes(), None);
+        }
+        s.launch_epoch += 1;
+        assert_eq!(project(&s, Some(&a), &rows, Some(&vol)), Summary::ArchiveBusy);
+        s.launch_epoch -= 1;
+        assert_eq!(project(&s, Some(&a), &rows, Some(&vol)).bytes(), Some((3, 6)));
+        s.apply(&Event::ArchiveReadback(job, ArchiveUpdate::Finished));
+        assert!(!s.backing_up.contains_key(&42));
+    }
+
+    #[test]
+    fn m44z_restore_target_and_job_retirement_do_not_borrow_an_old_sample() {
+        let a = game("/fixture/A"); let b = game("/fixture/B"); let rows = [a.clone(), b.clone()];
+        let va = volume(&a.library, 7); let vb = volume(&b.library, 9);
+        let mut s = state();
+        let make = |serial, app: &InstalledGame, vol: LibraryId| Arc::new(ArchiveTicket::restore(
+            serial, 12, 13, 42, "Game".into(), app.library.clone(), "Game", vol));
+        let first = make(3,&a,va.clone()); let next = make(4,&b,vb.clone());
+        s.apply(&Event::ArchiveReadback(first.clone(), ArchiveUpdate::Accepted(7)));
+        s.apply(&Event::ArchiveReadback(first.clone(), ArchiveUpdate::Bytes(4,7)));
+        assert_eq!(project(&s,Some(&a),&rows,Some(&va)).bytes(),Some((4,7)));
+        assert_eq!(project(&s,Some(&b),&rows,Some(&vb)),Summary::ArchiveBusy);
+        s.apply(&Event::ArchiveReadback(first.clone(), ArchiveUpdate::Finished));
+        s.apply(&Event::ArchiveReadback(next.clone(), ArchiveUpdate::Accepted(12)));
+        s.apply(&Event::ArchiveReadback(next.clone(), ArchiveUpdate::Bytes(1,12)));
+        for old in [ArchiveUpdate::Bytes(7,7),ArchiveUpdate::Finished,ArchiveUpdate::Accepted(7)] {
+            s.apply(&Event::ArchiveReadback(first.clone(), old));
+        }
+        s.apply(&Event::RestoreProgress { app_id: 42, name: "old".into(), done_bytes: 7, total_bytes: 7 });
+        s.apply(&Event::RestoreFinished { result: Err("old".into()) });
+        assert_eq!(project(&s,Some(&a),&rows,Some(&va)),Summary::ArchiveBusy);
+        assert_eq!(project(&s,Some(&b),&rows,Some(&vb)).bytes(),Some((1,12)));
+        s.apply(&Event::ArchiveReadback(next.clone(), ArchiveUpdate::Finished));
+        s.apply(&Event::ArchiveReadback(next, ArchiveUpdate::Bytes(11,12)));
+        assert!(s.restoring.is_none());
+    }
+
+    #[test]
+    fn m44z_new_archive_kind_for_same_app_retires_old_readout_not_new_busy_lock() {
+        let a = game("/fixture/A"); let b = game("/fixture/B"); let rows = [a.clone(), b.clone()];
+        let va = volume(&a.library, 7); let vb = volume(&b.library, 9);
+        let old = Arc::new(ArchiveTicket::backup(4, 12, 13, &a, va.clone()));
+        let new = Arc::new(ArchiveTicket::restore(5, 12, 13, 42, "Game".into(), b.library.clone(), "Game", vb.clone()));
+        let last = Arc::new(ArchiveTicket::backup(6, 12, 13, &a, va.clone()));
+        let mut s = state();
+        s.apply(&Event::ArchiveReadback(old.clone(), ArchiveUpdate::Accepted(6)));
+        s.apply(&Event::ArchiveReadback(new.clone(), ArchiveUpdate::Accepted(7)));
+        s.apply(&Event::ArchiveReadback(new.clone(), ArchiveUpdate::Bytes(4, 7)));
+        s.apply(&Event::ArchiveReadback(old.clone(), ArchiveUpdate::Bytes(6, 6)));
+        assert!(!s.backing_up.contains_key(&42));
+        assert_eq!(project(&s, Some(&b), &rows, Some(&vb)).bytes(), Some((4, 7)));
+        s.apply(&Event::ArchiveReadback(old.clone(), ArchiveUpdate::Finished));
+        s.apply(&Event::ArchiveReadback(last.clone(), ArchiveUpdate::Accepted(15)));
+        s.apply(&Event::ArchiveReadback(last.clone(), ArchiveUpdate::Bytes(2, 15)));
+        for stale in [ArchiveUpdate::Accepted(7), ArchiveUpdate::Bytes(7, 7), ArchiveUpdate::Finished] {
+            s.apply(&Event::ArchiveReadback(new.clone(), stale));
+        }
+        assert!(s.restoring.is_none());
+        assert_eq!(project(&s, Some(&a), &rows, Some(&va)).bytes(), Some((2, 15)));
+        s.apply(&Event::ArchiveReadback(last, ArchiveUpdate::Finished));
+        s.apply(&Event::ArchiveReadback(old, ArchiveUpdate::Accepted(6)));
+        assert!(s.restoring.is_none() && !s.backing_up.contains_key(&42));
     }
 }

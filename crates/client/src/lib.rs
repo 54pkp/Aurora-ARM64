@@ -3459,6 +3459,54 @@ pub enum GroupHistoryOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupHistoryStatus { Loading, Failed, Ready }
 
+/// In-memory readout identity captured from the accepted worker, never a file-operation grant.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug)]
+pub struct ArchiveTicket {
+    pub(crate) serial: u64,
+    pub(crate) owner: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) app: AppId,
+    pub(crate) volume: local::odin_storage::LibraryId,
+    pub(crate) folder: PathBuf,
+    pub(crate) library: PathBuf,
+    // Restore targets are new folders; backup sources additionally need their manifest fingerprint.
+    pub(crate) source: Option<(u64, Option<u64>, model::InstallState)>,
+    pub(crate) name: String,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ArchiveTicket {
+    pub fn backup(serial: u64, owner: SteamId, epoch: u64, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId) -> Self {
+        Self { serial, owner, epoch, app: game.app_id, volume, library: game.library.clone(),
+            folder: game.install_dir.clone(), source: Some((game.size_on_disk, game.last_updated, game.state)), name: String::new() }
+    }
+
+    pub fn restore(serial: u64, owner: SteamId, epoch: u64, app: AppId, name: String,
+        library: PathBuf, install_dir: &str, volume: local::odin_storage::LibraryId) -> Self {
+        let folder = library.join("steamapps/common").join(install_dir);
+        Self { serial, owner, epoch, app, volume, library, folder, source: None, name }
+    }
+
+    /// Compare only against the unique published row and its paired volume, never probe a path.
+    pub fn proves_copy(&self, owner: SteamId, epoch: u64, selected: Option<&model::InstalledGame>,
+        rows: &[model::InstalledGame], volume_current: impl FnOnce(&local::odin_storage::LibraryId) -> bool) -> bool {
+        let Some(game) = selected else { return false; };
+        let matches = |g: &model::InstalledGame| self.app == g.app_id && self.folder == g.install_dir
+            && self.library == g.library && self.volume.root() == self.library.as_path()
+            && self.source.is_none_or(|stamp| stamp == (g.size_on_disk, g.last_updated, g.state));
+        let mut at_path = rows.iter().filter(|g| g.install_dir == self.folder);
+        self.owner != 0 && self.epoch != 0 && self.owner == owner && self.epoch == epoch
+            && matches(game) && at_path.next().is_some_and(matches) && at_path.next().is_none()
+            && volume_current(&self.volume)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+pub enum ArchiveUpdate { Accepted(u64), Bytes(u64, u64), Finished }
+
 #[derive(Debug, Clone)]
 pub enum Event {
     OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
@@ -3848,6 +3896,8 @@ pub enum Event {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveTerminal { snapshot: odin_storage::MoveSnapshot, result: Result<local::manage::MoveReport, String> },
     MoveFinished { app_id: AppId, result: Result<local::manage::MoveReport, String> },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ArchiveReadback(std::sync::Arc<ArchiveTicket>, ArchiveUpdate),
     BackupProgress { app_id: AppId, done_bytes: u64, total_bytes: u64 },
     BackupFinished { app_id: AppId, result: Result<local::manage::BackupReport, String> },
     RestoreProgress { app_id: AppId, name: String, done_bytes: u64, total_bytes: u64 },
