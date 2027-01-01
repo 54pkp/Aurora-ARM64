@@ -24,7 +24,11 @@ pub(super) struct Observation {
 
 impl Observation {
     pub(super) fn summary(&self) -> RestoreSpace {
-        self.totals.values().min_by_key(|&&(need, free)| i128::from(free) - i128::from(need))
+        // A volume with no payload bytes is not the capacity-limiting
+        // volume if another volume needs staging or rollback bytes. Retain
+        // its exact observation for identity, permissions and shared-volume
+        // minima; only deprioritize a *zero total* in the display summary.
+        self.totals.values().min_by_key(|&&(need, free)| (need == 0, i128::from(free) - i128::from(need)))
             .map_or(RestoreSpace::Unknown, |&(required, available)| RestoreSpace::Measured { required, available })
     }
 
@@ -683,6 +687,85 @@ mod tests {
         let (shown, actual) = batch.observe_selection(backups, Some(&selected), false, |_, _| Some((7, 44)));
         assert_eq!(shown.unwrap().summary(), RestoreSpace::Measured { required: 44, available: 44 });
         assert_eq!(actual, RestoreSpace::Measured { required: 12, available: 44 });
+    }
+
+
+    #[test]
+    fn m49w_zero_byte_only_volume_does_not_hide_the_actual_positive_requirement() {
+        let data = Path::new("fixture/data");
+        let empty = Path::new("fixture/empty");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        // Existing zero-byte save still needs a rollback entry and exact
+        // destination identity; its separate volume has no payload bytes.
+        batch.add(Some("empty"), &empty.join("slot"), Some(0), Some(0));
+        batch.add(None, &data.join("companion"), Some(7), None);
+        batch.add(Some("new"), &data.join("slot"), Some(5), None);
+        let selected = ["new".to_owned()];
+        let measure = |free, zero_free, target_id| {
+            batch.observe_selection(backups, Some(&selected), false, |p, must_exist| {
+                if p == empty { assert!(must_exist); Some((target_id, zero_free)) }
+                else if p == backups { assert!(!must_exist); Some((2,0)) }
+                else if p == data { assert!(!must_exist); Some((3, free)) }
+                else { panic!("unexpected parent") }
+            })
+        };
+        for free in [11,12,13,64] {
+            let (full, actual) = measure(free,0,1);
+            let full = full.unwrap();
+            assert_eq!(full.totals.get(&1),Some(&(0,0)));
+            assert_eq!(full.totals.get(&2),Some(&(0,0)));
+            let expected = RestoreSpace::Measured { required:12, available:free };
+            assert_eq!(full.summary(),expected,"zero-only volume must not conceal positive bytes");
+            assert_eq!(actual,expected);
+            assert_eq!(full.summary().insufficient(),free < 12);
+        }
+        let reviewed = measure(64,0,1).0.unwrap();
+        assert!(!reviewed.materially_differs(&measure(64,4096,1).0.unwrap()),
+            "only a zero-byte-volume's available bytes changed");
+        assert!(reviewed.materially_differs(&measure(64,0,4).0.unwrap()),
+            "zero payload does not erase required parent identity");
+        assert!(reviewed.materially_differs(&measure(11,0,1).0.unwrap()));
+    }
+
+    #[test]
+    fn m49w_empty_only_and_unknown_or_journal_blocking_semantics_are_unchanged() {
+        let target = Path::new("fixture/empty");
+        let backups = Path::new("fixture/rollback");
+        let mut batch = Batch::default();
+        batch.add(Some("empty"), &target.join("old"), Some(0), Some(0));
+        let mut calls = Vec::new();
+        let (full, actual) = batch.observe_selection(backups, None, false, |p, exists| {
+            calls.push((p.to_owned(), exists));
+            Some(if p == target { (1,0) } else { (2,7) })
+        });
+        assert_eq!(calls.len(),2);
+        assert!(calls.contains(&(target.to_owned(),true)));
+        assert!(calls.contains(&(backups.to_owned(),false)));
+        let expected = RestoreSpace::Measured{required:0,available:0};
+        assert_eq!(full.unwrap().summary(),expected);
+        assert_eq!(actual,expected);
+        assert!(!actual.insufficient());
+
+        let (full, actual) = batch.observe_selection(backups,None,false,|p,_| {
+            (p != target).then_some((2, 0))
+        });
+        assert!(full.is_none());
+        assert_eq!(actual,RestoreSpace::Unknown,"zero-byte replacement is not permission to bypass exact target observation");
+        let (full, actual) = batch.observe_selection(backups,None,true,|_,_| {
+            panic!("unknown journal must not attempt to price zero-sized replacement")
+        });
+        assert!(full.is_none());
+        assert_eq!(actual,RestoreSpace::Unknown);
+
+        // A zero-byte entry on the *same* volume still contributes its
+        // lower free-space reading to the actual staged positive bytes.
+        batch.add(None, Path::new("fixture/data/ordinary"), Some(9), None);
+        let (full, actual) = batch.observe_selection(backups,None,false,|p,_| {
+            Some((7,if p == target {8} else {9}))
+        });
+        assert_eq!(full.unwrap().summary(),RestoreSpace::Measured{required:9,available:8});
+        assert!(actual.insufficient());
     }
 
 }

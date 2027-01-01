@@ -349,6 +349,14 @@ impl CaptureControl {
     }
 }
 
+// A runner may still own a worker while an ingress Leave has already sealed
+// its registration. Check that exact worker, not just the call's generation.
+fn registered_audio_matches<T>(
+    slot: Option<&(VoiceCallScope, Weak<T>)>, call: VoiceCallScope, engine: &Arc<T>,
+) -> bool {
+    slot.is_some_and(|(owner, weak)| *owner == call && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(engine)))
+}
+
 fn stop_capture(engine: &Engine) {
     // V7 synchronously clears consent, join, capture, PCM and egress permits.
     engine.revoke_microphone();
@@ -2806,9 +2814,7 @@ impl Runner {
         self.stop_engine_with(|runner| {
             let (scope, engine) = runner.engine.take()?;
             let mut slot = runner.capture.current.lock().unwrap();
-            if slot.as_ref().is_some_and(|(registered, weak)|
-                *registered == scope && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&engine)))
-            {
+            if registered_audio_matches(slot.as_ref(), scope, &engine) {
                 *slot = None;
             }
             engine.retire_call();
@@ -3144,6 +3150,16 @@ impl Runner {
     fn owns_engine_event(&self, machine: &Machine, call: VoiceCallScope, setup: u64) -> bool {
         self.is_current(machine, call.session) && Self::engine_origin_matches(machine.call_scope(),
             self.engine.as_ref().map(|(owner, _)| (*owner, self.engine_setup)), call, setup)
+    }
+
+    fn owns_registered_engine_event(&self, machine: &Machine, call: VoiceCallScope, setup: u64) -> bool {
+        if !self.owns_engine_event(machine, call, setup) { return false; }
+        // Leave, access withdrawal and room moves can cut the ingress
+        // registration before their actor message is processed. A queued
+        // success or fault must not revive or finish the locally sealed call.
+        let slot = self.capture.current.lock().unwrap();
+        self.is_current(machine, call.session) && self.engine.as_ref().is_some_and(|(_, engine)|
+            registered_audio_matches(slot.as_ref(), call, engine))
     }
 
     // A room lease may disappear before its queued notice arrives. Read only
@@ -4526,12 +4542,12 @@ async fn run_actor(mut rx: mpsc::UnboundedReceiver<Msg>, mut machine: Machine, m
                 runner.end_unauthorized_room(&mut machine);
                 runner.settle_processing(&mut machine, stamp, proof);
             }
-            Msg::OutputRouteChanged(call, setup) if runner.owns_engine_event(&machine, call, setup) => {
+            Msg::OutputRouteChanged(call, setup) if runner.owns_registered_engine_event(&machine, call, setup) => {
                 // No request/revision or endpoint is accepted from the wake:
                 // publish below samples the actual current owner for this call.
                 runner.end_unauthorized_room(&mut machine);
             }
-            Msg::EngineEvent(call, setup, event) if runner.owns_engine_event(&machine, call, setup) =>
+            Msg::EngineEvent(call, setup, event) if runner.owns_registered_engine_event(&machine, call, setup) =>
             {
                 runner.end_unauthorized_room(&mut machine);
                 runner.deliver(&mut machine, call, Input::Engine(event));
@@ -6500,6 +6516,27 @@ mod tests {
         assert!(!Runner::engine_origin_matches(Some(a), Some((a, 3)), a, 2));
         assert!(!Runner::engine_origin_matches(None, Some((a, 2)), a, 2));
         assert!(!Runner::engine_origin_matches(Some(a), None, a, 2));
+    }
+
+    #[test]
+    fn m49w_audio_registration_cannot_rebind_queued_callbacks_to_a_replacement() {
+        for call in [friend_call(1, 10, 3), room_call(3)] {
+            let first = Arc::new(());
+            let replacement = Arc::new(());
+            let next = VoiceCallScope { generation: call.generation + 1, ..call };
+            let exact = (call, Arc::downgrade(&first));
+            assert!(registered_audio_matches(Some(&exact), call, &first));
+            assert!(!registered_audio_matches(None, call, &first));
+
+            // Even if the actor still sees the original call/setup, it must
+            // not retarget a replaced pointer or consume the next registration.
+            let same_identity_other_worker = (call, Arc::downgrade(&replacement));
+            let fresh = (next, Arc::downgrade(&replacement));
+            assert!(!registered_audio_matches(Some(&same_identity_other_worker), call, &first));
+            assert!(!registered_audio_matches(Some(&fresh), call, &replacement));
+            assert!(registered_audio_matches(Some(&fresh), next, &replacement));
+            assert!(!registered_audio_matches(None, next, &replacement));
+        }
     }
 
     #[test]

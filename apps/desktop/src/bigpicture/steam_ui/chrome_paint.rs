@@ -681,6 +681,7 @@ const RE5_RECORDING_LANE: usize = 7;
 const RE5_BLUETOOTH_LANE: usize = 9;
 const RE5_CLOCK_LANE: usize = 12;
 const RE5_AVATAR_LANE: usize = 13;
+const RE5_RECORDING_SAVE_LANE: usize = 15;
 const RE5_AVATAR_SIDE: f32 = 32.0;
 const RE5_AVATAR_LEADING_GAP: f32 = 4.0;
 
@@ -837,6 +838,14 @@ fn re5_header_layout_with_text(
     let bell_shortfall = (bell_need - bell_priority).max(0.0).min(clock_priority);
     bell_priority += bell_shortfall;
     clock_priority -= bell_shortfall;
+    // After the bell and account targets are protected, an extra-long
+    // clock can trade its surplus for the current recording-save glyph's
+    // nominal ink width. Do not take space from the clock reading floor,
+    // or alter ordinary clock, no-save, and extreme-width layouts.
+    let save_priority = if activity.recording_save && desired[RE5_CLOCK_LANE] > 128.0 * nominal {
+        (16.0 * nominal - floors[RE5_RECORDING_SAVE_LANE]).max(0.0).min(clock_priority)
+    } else { 0.0 };
+    clock_priority -= save_priority;
     let compression = if status_space >= status_ideal { 1.0 } else {
         ((surplus - trailing_budget) / (status_ideal - status_minimum - trailing_budget).max(0.001))
             .clamp(0.0, 1.0)
@@ -851,6 +860,7 @@ fn re5_header_layout_with_text(
             RE5_BELL_LANE => bell_priority,
             RE5_CLOCK_LANE => clock_priority,
             RE5_AVATAR_LANE => avatar_priority,
+            RE5_RECORDING_SAVE_LANE => save_priority,
             _ => 0.0,
         };
         (floors[i] + priority + (desired[i] - floors[i] - priority) * compression) * reduced
@@ -877,7 +887,7 @@ fn re5_header_layout_with_text(
     out.bt_rect = cell(RE5_BLUETOOTH_LANE);
     let party = cell(8);
     out.recording_rect = cell(RE5_RECORDING_LANE);
-    let recording_save = cell(15);
+    let recording_save = cell(RE5_RECORDING_SAVE_LANE);
     let chat = cell(6);
     out.bell_rect = cell(5).unwrap_or(Rect::NOTHING);
     let support = cell(4);
@@ -3357,6 +3367,133 @@ mod chrome_footer_material_tests {
                         assert!(first && second);
                         assert!(hits.iter().any(|(i, _)| *i == 3));
                         assert!(hits.iter().any(|(i, _)| *i == 4));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m49v_live_clock_formats_and_missing_reading_keep_bell_and_recording_ink() {
+        let flags = Re5Indicators {
+            controller: true, settings: true, support: true, bell: true, chat: true,
+            recording: true, party: true, bluetooth: true, battery: true, avatar: true,
+            ..Default::default()
+        };
+        for (width, dpr) in [(440.0, 1.0), (620.5, 1.42), (1353.5, 1.5)] {
+            let screen = Rect::from_min_size(pos2(13.25, 7.125), vec2(width, 360.0));
+            let scale = 1.42;
+            let ctx = egui::Context::default();
+            super::install_chrome_footer_test_fonts(&ctx);
+            ctx.set_pixels_per_point(dpr);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut previous_font = 0.0_f32;
+            for factor in [1.0, 1.5] {
+                for (label, pct) in [
+                    ("11:59 PM", 67),
+                    ("vendredi 1 janvier · 23:59", 100),
+                    ("--:--", 0),
+                    ("", 100),
+                    ("00:00", 67),
+                ] {
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let p = ui.painter();
+                        let height = header_height_with_text(screen, scale, factor);
+                        let nominal = re5_header_nominal_unit(scale, height);
+                        let unit = nominal * factor;
+                        let ink_width = |text: &str, size| {
+                            let g = p.layout_no_wrap(
+                                text.to_owned(), w::font_medium(size), SpPalette::HIGH_EMPHASIS,
+                            );
+                            primitives::chrome_galley_bounds(&g).width()
+                        };
+                        let layout = re5_header_layout_with_text(
+                            screen, scale, Re5Left::Icon, flags, true, None,
+                            Re5Activity {
+                                cloud_sync: false, recording_save: true,
+                                clock_ink_width: (!label.is_empty()).then(|| ink_width(label, 16.0 * unit)),
+                            },
+                            Re5TextSizing {
+                                factor, battery_ink_width: Some(ink_width("100%", 14.0 * unit)),
+                                download_ink_width: None,
+                            },
+                        );
+                        let state = TopBarState {
+                            bg_opacity: 0.0, opaque: false, page_title: None, search_focused: false,
+                            home_edge_search: false, search_placeholder: "", download_summary: None,
+                            download_focused: false, unread_notifications: 3, bell_focused: false,
+                            recording: HeaderRecording::Recording, bluetooth: HeaderBluetooth::Connected,
+                            wifi_strength: None, battery_percent: Some(pct), battery_charging: pct > 0,
+                            clock_text: label, avatar_initials: "", presence: UserPresence::Offline,
+                            avatar_focused: false, skip_avatar_fill: true,
+                        };
+                        let ink = paint_top_bar_with_radio_and_full(
+                            p, &layout, &state, Some(PageChrome::Home), None, HeaderWifi::Unknown, false,
+                        );
+                        let activity = paint_header_activity_badges(
+                            p, &layout, HeaderCloud::Hidden, true, 0.0, false, false,
+                        );
+                        painted = Some((layout, ink.clock, activity));
+                    });
+                    textures.finish(&mut out);
+                    let (layout, clock_ink, activity) = painted.unwrap();
+                    let live = layout.live.unwrap();
+                    let save = live.recording_save.unwrap();
+                    let recording = layout.recording_rect.unwrap();
+                    let battery = layout.battery_rect.unwrap();
+                    let cells = [layout.bell_rect, save, recording, battery, layout.clock_rect];
+                    assert!(cells.iter().all(|r| r.is_positive() && layout.bar_rect.contains_rect(*r)));
+                    assert!(cells.windows(2).all(|p| p[0].right() <= p[1].left()));
+                    let bell_floor = if width < 500.0 { 32.0 } else {
+                        RE5_BELL_ENTRY_MIN * live.nominal_unit
+                    };
+                    assert!(layout.bell_rect.width() + 0.05 >= bell_floor);
+                    assert_eq!(activity.recording_save, Some(save));
+                    assert!(activity.pending_visible && activity.cloud.is_none());
+                    let shapes_for = |cell: Rect| out.shapes.iter()
+                        .filter(move |s| cell.contains_rect(s.clip_rect));
+                    assert!(shapes_for(layout.bell_rect).any(|s| matches!(&s.shape,
+                        egui::Shape::Circle(c) if c.fill == SpPalette::BLUE_8)));
+                    assert!(shapes_for(recording).any(|s| matches!(&s.shape,
+                        egui::Shape::Circle(c) if c.fill == SpPalette::DESTRUCTIVE_RED)));
+                    let save_glyph = shapes_for(save).find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == icons::CLOCK => Some(t),
+                        _ => None,
+                    }).expect("a current recording-save status must paint its own glyph");
+                    if width >= 600.0 && label.starts_with("vendredi") {
+                        let font = save_glyph.galley.job.sections[0].format.font_id.size;
+                        assert!((font - 16.0 * live.nominal_unit).abs() < 0.01,
+                            "extended clock squeezed recording-save font to {font} at width {width}, text scale {factor}");
+                    }
+                    let battery_label = format!("{pct}%");
+                    assert!(shapes_for(battery).any(|s| matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.text() == battery_label)));
+                    let clock_labels: Vec<_> = shapes_for(layout.clock_rect).filter_map(|s| {
+                        match &s.shape {
+                            egui::Shape::Text(t) => Some((t, s.clip_rect)),
+                            _ => None,
+                        }
+                    }).collect();
+                    if label.is_empty() {
+                        assert!(clock_ink.is_none() && clock_labels.is_empty(),
+                            "an absent supplied label must have no stale or fabricated clock ink");
+                    } else {
+                        let clock_ink = clock_ink.expect("nonempty reading should fit completely");
+                        assert_eq!(clock_labels.len(), 1);
+                        let (t, clip) = clock_labels[0];
+                        assert_eq!(t.galley.text(), label, "only the current snapshot's label may paint");
+                        assert!(clip.expand(0.01).contains_rect(clock_ink));
+                        let mesh_ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        assert!(clip.expand(0.01).contains_rect(mesh_ink));
+                        if width > 1000.0 && label == "00:00" {
+                            let font = t.galley.job.sections[0].format.font_id.size;
+                            assert!((font - 16.0 * live.nominal_unit * factor).abs() < 0.01);
+                            assert!(font > previous_font);
+                            previous_font = font;
+                        }
                     }
                 }
             }

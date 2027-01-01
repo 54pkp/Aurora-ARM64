@@ -447,4 +447,70 @@ mod tests {
         }
         assert_eq!(sample(held, &normal_calibration, &normal_profile), nominal);
     }
+    #[test]
+    fn m49v_scoped_curve_preserves_raw_drift_outer_saturation_and_response_edit() {
+        use haptics::{StickCurveConfig, StickResponseCurve};
+        let cal = PadCalibration { left_deadzone: 0.15, right_deadzone: 0.25, ..Default::default() };
+        let mut ergo = haptics::ControllerErgonomicsProfile::default();
+        ergo.left_stick = StickCurveConfig { inner_deadzone: 0.12, outer_deadzone: 0.50,
+            anti_deadzone: 0.20, curve: StickResponseCurve::Linear };
+        ergo.right_stick = StickCurveConfig { inner_deadzone: 0.12, outer_deadzone: 0.75,
+            anti_deadzone: 0.10, curve: StickResponseCurve::Linear };
+        let mut tuning = ScopedAxisTuning::default();
+        tuning.left_stick.deadzone_pct = Some(15);
+        tuning.left_stick.curve = Some(StickResponseCurve::Aggressive);
+        let route = |generation| Some(((1, 2, 3, generation), tuning));
+        let mut gate = StickGate::default();
+        let mut poll = |profile: &haptics::ControllerErgonomicsProfile, generation, raw: [i16; 4]| {
+            let v = |n| (f32::from(n) / 32767.0).clamp(-1.0, 1.0);
+            let q = |n: f32| (n.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            // The existing calibrated pair is the actual downstream input. A
+            // scoped curve override must instead shape the raw vector once.
+            let (bx, by) = apply_stick_ergonomics(v(raw[0]), v(raw[1]), cal.left_deadzone,
+                profile.left_stick, Some(0.25));
+            let (rx, ry) = apply_stick_ergonomics(v(raw[2]), v(raw[3]), cal.right_deadzone,
+                profile.right_stick, Some(0.25));
+            let base = VirtualPadState { lx: q(bx), ly: q(by), rx: q(rx), ry: q(ry),
+                buttons: 8, lt: 37, rt: 61 };
+            let mut out = base;
+            gate.project(route(generation), raw, &cal, profile, Some(0.25), 0, &base, &mut out);
+            assert_eq!((out.buttons, out.lt, out.rt), (8, 37, 61));
+            [out.lx, out.ly, out.rx, out.ry]
+        };
+
+        for sign in [-1i16, 1] {
+            let pos = if sign < 0 { i16::MIN } else { i16::MAX };
+            let generation = if sign < 0 { 4 } else { 5 };
+            assert_eq!(poll(&ergo, generation, [0; 4]), [0; 4]);
+            // Closest representable raw samples on either side of 15%.
+            // In the base calibrated pair, both are still inside 25%.
+            assert_eq!(poll(&ergo, generation, [4915 * sign, 0, 0, 0]), [0; 4]);
+            let edge = poll(&ergo, generation, [4916 * sign, 0, 0, 0]);
+            assert_eq!(edge[0].signum(), sign);
+            assert!(edge[0].abs() >= 6553); // anti-deadzone floor, not a second deadzone
+            assert_eq!(edge[1..], [0; 3]);
+            let high = poll(&ergo, generation, [17000 * sign, 0, 25000 * sign, 0]);
+            assert_eq!(high, [32767 * sign, 0, 32767 * sign, 0]);
+            let saturated = poll(&ergo, generation, [pos, 0, pos, 0]);
+            assert_eq!(saturated, high);
+            let diag = poll(&ergo, generation, [24000 * sign, -24000 * sign, pos, 0]);
+            assert_eq!([diag[0].signum(), diag[1].signum()], [sign, -sign]);
+            assert!((f32::from(diag[0]).hypot(f32::from(diag[1])) - 32767.0).abs() <= 1.0);
+            assert_eq!(diag[2], 32767 * sign);
+
+            // Outer curve edit only, same inner deadzone and same route.
+            // Held left axis is retired until a real center within its
+            // existing raw limit; the right saturation remains untouched.
+            let mut edited = ergo.clone();
+            edited.left_stick.outer_deadzone = 0.75;
+            assert_eq!(poll(&edited, generation, [pos, 0, pos, 0]), [0, 0, 32767 * sign, 0]);
+            assert_eq!(poll(&edited, generation, [4916 * sign, 0, pos, 0]), [0, 0, 32767 * sign, 0]);
+            assert_eq!(poll(&edited, generation, [4915 * sign, 0, pos, 0]), [0, 0, 32767 * sign, 0]);
+            assert_eq!(poll(&edited, generation, [pos, 0, pos, 0]), saturated);
+            // New device generation takes a new release from both sources.
+            assert_eq!(poll(&edited, generation + 10, [pos, 0, pos, 0]), [0; 4]);
+            assert_eq!(poll(&edited, generation + 10, [0; 4]), [0; 4]);
+            assert_eq!(poll(&edited, generation + 10, [pos, 0, pos, 0]), saturated);
+        }
+    }
 }

@@ -1438,6 +1438,7 @@ async fn resolve_dependencies_bfs<T, F, Fut>(
     seeds: Vec<u64>,
     max_depth: usize,
     max_items: usize,
+    check_current: impl Fn() -> Result<(), String>,
     mut fetch_batch: F,
 ) -> Result<(Vec<(u64, T)>, HashSet<u64>, DependencyGaps), String>
 where
@@ -1458,7 +1459,11 @@ where
     while !frontier.is_empty() {
         let batch_ids: Vec<u64> = frontier.iter().map(|&(id, _)| id).collect();
         let depth_by_id: HashMap<u64, usize> = frontier.iter().copied().collect();
-        let fetched = fetch_batch(batch_ids.clone()).await?;
+        // A retired attempt must not request another frontier or admit a late reply.
+        check_current()?;
+        let fetched = fetch_batch(batch_ids.clone()).await;
+        check_current()?;
+        let fetched = fetched?;
         // An ambiguous detail must not choose a payload or introduce children.
         // Count only requested IDs: bookkeeping remains bounded by the frontier.
         let mut seen = HashSet::new();
@@ -1491,6 +1496,117 @@ where
         frontier = next_frontier;
     }
     Ok((resolved, visited, gaps))
+}
+
+
+#[test]
+fn w53_workshop_retired_details_do_not_admit_children_or_publish() {
+    use std::{
+        cell::{Cell, RefCell},
+        future::{Future, poll_fn},
+        task::{Context, Poll, Waker},
+    };
+
+    for reply in [
+        Ok(vec![(1, "parent", vec![2])]),
+        Ok(vec![(1, "parent", vec![])]),
+        Err("synthetic denied detail request".to_owned()),
+    ] {
+        let live = Cell::new(true);
+        let calls = RefCell::new(Vec::new());
+        let mut lookup = std::pin::pin!(resolve_dependencies_bfs(
+            vec![1],
+            4,
+            8,
+            || live.get().then_some(()).ok_or_else(|| SyncBlock::Unconfirmed.message().into()),
+            |batch| {
+                calls.borrow_mut().push(batch.clone());
+                assert_eq!(batch, [1], "a retired request must not start another detail batch");
+                let mut reply = Some(reply.clone());
+                let mut waiting = true;
+                poll_fn(move |cx| {
+                    if std::mem::take(&mut waiting) {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(reply.take().unwrap())
+                })
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(lookup.as_mut().poll(&mut cx).is_pending());
+        live.set(false);
+        let Poll::Ready(result) = lookup.as_mut().poll(&mut cx) else {
+            panic!("retired lookup did not stop after the outstanding reply");
+        };
+        assert_eq!(result.unwrap_err(), SyncBlock::Unconfirmed.message());
+        assert_eq!(*calls.borrow(), [vec![1]]);
+    }
+}
+
+#[test]
+fn w53_workshop_unconfirmed_lookup_stops_before_dispatch() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut lookup = std::pin::pin!(resolve_dependencies_bfs(
+        vec![1],
+        4,
+        8,
+        || Err(SyncBlock::Unconfirmed.message().into()),
+        |_| -> std::future::Ready<Result<Vec<(u64, (), Vec<u64>)>, String>> {
+            panic!("retired lookup must not dispatch")
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(result) = lookup.as_mut().poll(&mut cx) else {
+        panic!("retired lookup unexpectedly awaited the service");
+    };
+    assert_eq!(result.unwrap_err(), SyncBlock::Unconfirmed.message());
+}
+
+#[test]
+fn w53_workshop_dependency_denial_stays_an_error_and_fresh_retry_completes() {
+    use std::{
+        future::{Future, ready},
+        task::{Context, Poll, Waker},
+    };
+
+    for denied in [true, false] {
+        let mut calls = Vec::new();
+        {
+            let mut lookup = std::pin::pin!(resolve_dependencies_bfs(
+                vec![1],
+                4,
+                8,
+                || Ok(()),
+                |batch| {
+                    calls.push(batch.clone());
+                    ready(match batch.as_slice() {
+                        [1] => Ok(vec![(1, "parent", vec![2])]),
+                        [2] if denied => Err("synthetic dependency not authorized".to_owned()),
+                        [2] => Ok(vec![(2, "child", vec![])]),
+                        _ => panic!("unexpected dependency request: {batch:?}"),
+                    })
+                },
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(result) = lookup.as_mut().poll(&mut cx) else {
+                panic!("synthetic replies are immediate");
+            };
+            if denied {
+                assert_eq!(result.unwrap_err(), "synthetic dependency not authorized");
+            } else {
+                let (resolved, visited, gaps) = result.unwrap();
+                assert_eq!(resolved, [(1, "parent"), (2, "child")]);
+                assert_eq!(visited, HashSet::from([1, 2]));
+                assert!(gaps.missing.is_empty() && gaps.ambiguous.is_empty() && gaps.deferred.is_empty());
+            }
+        }
+        assert_eq!(calls, [vec![1], vec![2]]);
+    }
 }
 
 /// Download (or update) `items`, or every subscribed item when `items` is
@@ -2026,6 +2142,7 @@ where
         seed_ids,
         MAX_DEPENDENCY_DEPTH,
         MAX_DEPENDENCY_ITEMS,
+        || ensure_sync(gate),
         |batch| {
             let response = details(batch);
             async move {
@@ -4947,7 +5064,7 @@ mod tests {
     fn missing_dependency_is_reported_once_and_distinguished_from_an_unqueried_child() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let (_, visited, gaps) = resolve_dependencies_bfs(vec![1], 4, 3, |batch| async move {
+            let (_, visited, gaps) = resolve_dependencies_bfs(vec![1], 4, 3, || Ok(()), |batch| async move {
                 Ok(batch.into_iter().filter(|id| *id != 2).map(|id| (id, (),
                     if id == 1 { vec![2,2,3,4,1,0] } else { vec![2,4] })).collect())
             }).await.unwrap();
@@ -4962,7 +5079,7 @@ mod tests {
     fn ambiguous_dependency_details_cannot_expand_the_graph_or_select_a_payload() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let (resolved, visited, gaps) = resolve_dependencies_bfs(vec![1, 2], 4, 8, |batch| async move {
+            let (resolved, visited, gaps) = resolve_dependencies_bfs(vec![1, 2], 4, 8, || Ok(()), |batch| async move {
                 assert_eq!(batch, vec![1, 2]);
                 Ok(vec![(1, "first", vec![3]), (99, "foreign", vec![5]),
                         (2, "unique", vec![]), (1, "conflicting", vec![4])])
@@ -4991,6 +5108,7 @@ mod tests {
                 vec![1, 1, 0],
                 MAX_DEPENDENCY_DEPTH,
                 MAX_DEPENDENCY_ITEMS,
+                || Ok(()),
                 |batch| {
                     let g = graph.clone();
                     async move {
@@ -5019,6 +5137,7 @@ mod tests {
                 vec![1],
                 MAX_DEPENDENCY_DEPTH,
                 MAX_DEPENDENCY_ITEMS,
+                || Ok(()),
                 |batch| async move {
                     Ok(batch
                         .into_iter()
@@ -5039,6 +5158,7 @@ mod tests {
                 vec![1],
                 MAX_DEPENDENCY_DEPTH,
                 MAX_DEPENDENCY_ITEMS,
+                || Ok(()),
                 |batch| async move {
                     Ok(batch
                         .into_iter()

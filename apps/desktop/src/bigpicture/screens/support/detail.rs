@@ -702,6 +702,104 @@ mod tests {
     }
 
     #[test]
+    fn m49v_retry_new_turn_retires_details_but_keeps_only_same_visit_cancel_target() {
+        let open_at = 200;
+        let mut state = running_support_state();
+        state.playing = None;
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn: 20, phase: LaunchPhase::Prepare };
+        let fail = |state: &mut client::State, scope| {
+            state.apply(&client::Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+            state.apply(&client::Event::LaunchScoped { scope,
+                outcome: LaunchOutcome::Failed("The game folder is unavailable.".into()) });
+        };
+        let installed = Some(InstallState::Installed);
+        let folder_missing = InstallIssue::project(installed, Some(false));
+        let folder_checking = InstallIssue::project(installed, None);
+        fail(&mut state, scope);
+        let missing = Panel { scope: (7, Some(42)), epoch: 9, visit: 17,
+            install: folder_missing, failure: launch_failure(&state, 7, 42).map(|(id, _)| id) };
+        assert_eq!(missing.failure, Some(scope));
+        let next_scope = LaunchScope { turn: 21, ..scope };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 260.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut last_row = None;
+        let clip = Rect::from_min_size(pos2(0.0, 22.0), vec2(240.0, 105.0));
+        let mut paint_opener = |scale: f32, top: f32| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let detail = t!("Details");
+                let layout = super::super::layout_support_row(ui.painter(), 208.0, scale, clip.height(), detail, "");
+                let row = control_rect(16.0, top, 208.0, layout.height);
+                ui.painter().galley(row.left_top() + vec2(layout.label_x, 4.0),
+                    layout.label, Color32::WHITE);
+                last_row = Some(row);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            last_row.unwrap()
+        };
+        let original_row = paint_opener(1.0, 36.0);
+        let fraction = super::super::support_opener_fraction(original_row, clip)
+            .expect("the actual Details row is reachable before opening");
+        let shown = OpenPanel::open_nonempty(missing, Some(fraction), open_at).unwrap();
+        let retry = RetryAnchor::new(missing, open_at, Some(0.75), RetryPaint::Action);
+
+        state.apply(&client::Event::LaunchScoped { scope: next_scope, outcome: LaunchOutcome::Begun });
+        let checking = Panel { install: folder_checking,
+            failure: launch_failure(&state, 7, 42).map(|(id, _)| id), ..missing };
+        assert_eq!(checking.failure, None);
+        let mut checking_anchor = retry.observe(checking, true, open_at + 1).unwrap();
+        assert!(checking_anchor.relayout(RetryPaint::project(installed, None, true), None));
+        assert!(!can_recheck(installed, None, false));
+
+        // The next worker can fail with *identical* visible advice and geometry.
+        // The failure turn, rather than the displayed copy, owns presentation.
+        state.apply(&client::Event::LaunchScoped { scope: next_scope,
+            outcome: LaunchOutcome::Failed("The game folder is unavailable.".into()) });
+        state.apply(&client::Event::LaunchScoped { scope,
+            outcome: LaunchOutcome::Failed("Late first failure".into()) });
+        let (current_scope, message) = launch_failure(&state, 7, 42).unwrap();
+        assert_eq!(current_scope, next_scope);
+        assert_eq!(message, "The game folder is unavailable.");
+        let failed_again = Panel { failure: Some(current_scope), ..missing };
+        let (retired, closing) = shown.observe(failed_again, true, open_at + 1, Some(false)).unwrap();
+        assert!(!closing && !retired.current(failed_again, true, open_at + 1));
+        assert!(!retired.current(missing, true, open_at + 1));
+        let mut retry_again = checking_anchor.observe(failed_again, true, open_at + 2).unwrap();
+        let action = RetryPaint::project(installed, Some(false), true);
+        assert_eq!(action, RetryPaint::Action);
+        assert!(retry_again.relayout(action, Some(false)));
+
+        // The same visit can consume Close and reveal the original Details
+        // position using the newly painted row, not the retry row's position.
+        let (back, closing) = retired.observe(failed_again, true, open_at + 2, Some(true)).unwrap();
+        assert!(closing && back.returned);
+        assert_eq!(back.opener_fraction, Some(fraction));
+        assert_eq!(retry_again.fraction, Some(0.75));
+        let reflowed = paint_opener(1.5, 61.0);
+        let scroll = super::super::support_return_target(reflowed, clip, 80.0, fraction)
+            .expect("same valid visit can reveal resized opener");
+        let visible = reflowed.translate(vec2(0.0, 80.0 - scroll));
+        assert!(row_reachable(visible, clip, true, false, false));
+        let restored = super::super::support_opener_fraction(visible, clip).unwrap();
+        assert!((restored - fraction).abs() < 1e-4);
+        let current = OpenPanel::open_nonempty(failed_again, Some(restored), open_at + 3).unwrap();
+        assert!(current.current(failed_again, true, open_at + 3));
+
+        // Adjacent frames with matching geometry and a missing folder do
+        // not give the other game, login session, or page a Cancel receipt.
+        for other in [
+            Panel { scope: (7, Some(43)), ..failed_again },
+            Panel { scope: (8, Some(42)), ..failed_again },
+            Panel { epoch: 10, ..failed_again },
+            Panel { visit: 18, ..failed_again },
+        ] {
+            assert!(retired.observe(other, true, open_at + 2, Some(true)).is_none());
+            assert!(retry_again.observe(other, true, open_at + 3).is_none());
+            assert!(!current.current(other, true, open_at + 4));
+        }
+    }
+
+    #[test]
     fn local_support_return_does_not_inherit_old_input_or_scope() {
         let panel = Panel { scope: (7, Some(42)), epoch: 9, visit: 12, install: Some(InstallIssue::Incomplete), failure: None };
         assert!(expanded(Some(panel), panel, true));

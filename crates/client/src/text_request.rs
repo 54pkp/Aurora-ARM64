@@ -513,4 +513,77 @@ mod tests {
             assert!(floating_client_bounds(outside, [100, 100], 3).is_none());
         }
     }
+
+    #[test]
+    fn w53_parent_closed_field_cannot_publish_after_opposite_mode_opens() {
+        use crate::ingame::{TextInputRequest, TextInputSession};
+        use crate::ipc::protocol::GameEvent;
+
+        for abandoned_is_floating in [false, true] {
+            let old = key(42, "fixture", 10, 11);
+            let new = key(42, "fixture", 10, 12);
+            let seed = |field: &TextRequestKey, floating: bool, text: &str| {
+                TextInputSession::begin(TextInputRequest {
+                    app_id: field.app_id,
+                    floating,
+                    password: false,
+                    multiline: false,
+                    description: String::new(),
+                    max_chars: None,
+                    original_text: text.into(),
+                })
+            };
+            let mut replies = TextRequests::default();
+            assert!(replies.begin(old.clone(), abandoned_is_floating));
+
+            let mut abandoned = seed(&old, abandoned_is_floating, "第一栏");
+            *abandoned.draft_mut() = "尚未选定".into();
+            let cancel = abandoned.cancel();
+            assert_eq!(cancel.text, "第一栏");
+            assert!(replies.complete(
+                &old,
+                abandoned_is_floating,
+                cancel.into_ipc_event(old.request_id),
+            ));
+            // The old terminal event is buffered; opening the other mode does
+            // not by itself retire it. Parent-driven withdrawal must do so.
+            assert!(replies.begin(new.clone(), !abandoned_is_floating));
+            assert!(replies.dismiss(&old));
+            assert!(!replies.dismiss(&old));
+            assert!(!replies.complete(
+                &old,
+                abandoned_is_floating,
+                seed(&old, abandoned_is_floating, "陈旧候选")
+                    .submit()
+                    .into_ipc_event(old.request_id),
+            ));
+            assert!(replies.take_ready(42, "fixture", 10).is_empty());
+
+            let mut active = seed(&new, !abandoned_is_floating, "第二栏");
+            assert_eq!(active.draft(), "第二栏");
+            active.draft_mut().push('界');
+            assert!(replies.complete(
+                &new,
+                !abandoned_is_floating,
+                active.submit().into_ipc_event(new.request_id),
+            ));
+            let events = replies.take_ready(42, "fixture", 10);
+            assert!(match events.as_slice() {
+                [GameEvent::GamepadTextInputDismissed {
+                    request_id: 12, app_id: 42, submitted: true, text,
+                }] => abandoned_is_floating && text == "第二栏界",
+                [GameEvent::FloatingGamepadTextInputDismissed { request_id: 12 }] =>
+                    !abandoned_is_floating,
+                _ => false,
+            });
+            assert!(!replies.complete(
+                &new,
+                !abandoned_is_floating,
+                seed(&new, !abandoned_is_floating, "第二栏")
+                    .cancel()
+                    .into_ipc_event(new.request_id),
+            ));
+            assert!(replies.take_ready(42, "fixture", 10).is_empty());
+        }
+    }
 }

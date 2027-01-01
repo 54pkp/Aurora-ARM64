@@ -1107,4 +1107,84 @@ mod tests {
             assert_eq!(calls.get(), 2);
         }
     }
+
+    #[test]
+    fn m49v_recent_refresh_keeps_the_current_game_receipt_independent() {
+        use crate::{Event, RecentPlayersReadTicket};
+
+        let mut snapshot = State::default();
+        snapshot.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        snapshot.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        snapshot.apply(&Event::Link(crate::Link::Online));
+        snapshot.playing = Some(42);
+        snapshot.playing_revision = 3;
+        snapshot.game_lobby = Some(55);
+        snapshot.stop_review_binding = Some((ticket(), 3));
+        snapshot.friends.insert(8, model::Relationship::Friend);
+
+        let first = RecentPlayersReadTicket { owner: 7, epoch: 9, ordinal: 1 };
+        let overtaken = RecentPlayersReadTicket { ordinal: 2, ..first };
+        let latest = RecentPlayersReadTicket { ordinal: 3, ..first };
+        let result = |ticket, id, app| Event::RecentPlayers {
+            ticket,
+            result: Ok(vec![model::RecentPlayer {
+                steam_id: id, app_id: Some(app), ..Default::default()
+            }]),
+        };
+        snapshot.apply(&Event::RecentPlayersStarted { ticket: first });
+        snapshot.apply(&result(first, 8, 42));
+
+        let seat = LobbySeat::default();
+        let old_proof = proof(&seat);
+        let old_scope = Scope::from_state(&snapshot, 8).unwrap();
+        let (_old_review, old_offer) = ActorReview::new(old_scope, old_proof);
+        let lane = InviteLane::default();
+        let (request, mut old) = LobbyInviteRequest::new(
+            &lane, old_scope, Phase::Confirm(old_offer), || {},
+        ).unwrap();
+        let old_work = request.claim().unwrap();
+        snapshot.apply(&Event::RecentPlayersStarted { ticket: overtaken });
+        snapshot.apply(&Event::RecentPlayersStarted { ticket: latest });
+        snapshot.apply(&Event::RecentPlayers {
+            ticket: overtaken, result: Err("fixture superseded".into()),
+        });
+        assert!(matches!(&snapshot.recent_players, Some(Ok(rows)) if rows.len() == 1 && rows[0].steam_id == 8));
+        snapshot.apply(&result(latest, 9, 43));
+        assert!(matches!(&snapshot.recent_players, Some(Ok(rows)) if rows.len() == 1 && rows[0].steam_id == 9 && rows[0].app_id == Some(43)));
+        assert!(old.poll_current(&snapshot).is_none());
+        assert!(!old.is_finished(), "a list refresh does not change the current invite game or friend");
+
+        snapshot.playing = Some(43);
+        snapshot.playing_revision += 1;
+        snapshot.stop_review_binding = Some((StopReviewTicket {
+            app_id: 43, worker_nonce: 13, ..ticket()
+        }, snapshot.playing_revision));
+        let next_scope = Scope::from_state(&snapshot, 8).unwrap();
+        // A typed local refusal can arrive after the game changes, without a
+        // lobby send. It belongs to neither the new game nor the list refresh.
+        old_work.finish(LobbyInviteResult::Finished(LobbyInviteStatus::Denied));
+        assert!(old.poll_current(&snapshot).is_none());
+        assert!(old.is_finished());
+        snapshot.apply(&result(overtaken, 8, 42));
+        assert!(matches!(&snapshot.recent_players, Some(Ok(rows)) if rows.len() == 1 && rows[0].steam_id == 9));
+
+        let next_context = LobbyContext { app: 43, ..context() };
+        assert!(seat.begin(next_context).unwrap().confirm(55));
+        let next_proof = seat.witness(next_context, 55).unwrap();
+        let (_next_review, offer) = ActorReview::new(next_scope, next_proof);
+        assert_eq!((offer.recipient(), offer.app_id(), offer.lobby_id()), (8, 43, 55));
+        let (request, mut current) = LobbyInviteRequest::new(
+            &lane, next_scope, Phase::Confirm(offer), || {},
+        ).unwrap();
+        assert!(current.poll_current(&snapshot).is_none());
+        assert!(!current.is_finished());
+        // Simulate only an explicit failure result, not an actual send.
+        request.claim().unwrap().finish(LobbyInviteResult::Finished(LobbyInviteStatus::Expired));
+        assert!(matches!(
+            current.poll_current(&snapshot),
+            Some(LobbyInviteResult::Finished(LobbyInviteStatus::Expired))
+        ));
+        assert!(current.poll_current(&snapshot).is_none());
+        assert!(old.poll_current(&snapshot).is_none());
+    }
 }

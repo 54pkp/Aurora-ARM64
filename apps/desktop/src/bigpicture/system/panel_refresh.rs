@@ -2758,6 +2758,102 @@ mod tests {
     }
 
     #[test]
+    fn m49v_auto_failure_restores_only_original_enumeration_before_fresh_manual_choice() {
+        use std::cell::{Cell, RefCell};
+        use serde_json::json;
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        let mode = |refresh| json!({"width":1080, "height":1920, "refresh":refresh});
+        let original_live = json!([{
+            "name":"DSI-1","id":7,"active":true,"power":true,"transform":"90",
+            "current_mode":mode(59_940),
+            "modes":[mode(59_940), mode(119_880)]
+        }]);
+        let scope = PanelRefreshScope::PerGame(41);
+        let original = PanelRefreshConfig { baseline: Hz120, per_game: [(41, Hz60), (42, Hz60)].into() };
+        let path = Path::new("synthetic-never-opened");
+
+        // A failed save happens after an exact Auto readback but before any
+        // preference is published. A reordered copy of the same enumeration
+        // is safe; a replacement old timing in the same Hz family is not.
+        for (replace_roster, cancel) in [(false, false), (true, false), (false, true)] {
+            let live = RefCell::new(original_live.clone());
+            let authorized = Cell::new(true);
+            let changes = RefCell::new(Vec::new());
+            let saved = RefCell::new(original.clone());
+            let fence = SwayRefreshFence::default();
+            let observe = |fence: &SwayRefreshFence| {
+                fence.accept(SwayPanelReadback::from_outputs(&live.borrow()))
+            };
+            let apply = |fence: &SwayRefreshFence, rate| {
+                let target = observe(fence).and_then(|sample| sample.refresh_target(rate))
+                    .ok_or("synthetic enumeration unavailable")?;
+                changes.borrow_mut().push(target.mhz);
+                live.borrow_mut()[0]["current_mode"] = mode(target.mhz);
+                Ok(())
+            };
+            let failed = apply_and_persist_candidate_using(
+                path, &original, scope, PanelRefreshRequest::Auto, true,
+                |rate| apply(&fence, rate), || observe(&fence)?.transaction_rate(),
+                || authorized.get(),
+                |_, candidate| {
+                    assert_eq!(candidate.baseline, Hz120);
+                    assert_eq!(candidate.per_game, [(42, Hz60)].into());
+                    assert_eq!(observed_native_panel_mhz(&live.borrow()), Some(119_880));
+                    let mut rows = live.borrow_mut();
+                    rows[0]["modes"].as_array_mut().unwrap().reverse();
+                    if replace_roster { rows[0]["modes"][1] = mode(60_000); }
+                    if cancel { authorized.set(false); }
+                    Err(std::io::Error::other("synthetic save failed"))
+                },
+            ).unwrap_err();
+            assert_eq!(failed, PanelRefreshError::PersistFailed(
+                if replace_roster || cancel {
+                    "synthetic save failed; hardware rollback could not be confirmed"
+                } else {
+                    "synthetic save failed"
+                }.into()
+            ));
+            assert_eq!(*saved.borrow(), original);
+            if replace_roster || cancel {
+                assert_eq!(&*changes.borrow(), &[119_880]);
+                assert_eq!(observed_native_panel_mhz(&live.borrow()), Some(119_880));
+            } else {
+                assert_eq!(&*changes.borrow(), &[119_880, 59_940]);
+                assert_eq!(observed_native_panel_mhz(&live.borrow()), Some(59_940));
+            }
+
+            // A new explicit review is allowed to select the exact mode that
+            // *its own* live enumeration supplies. It must not assume either
+            // the failed Auto preference or prior physical timing survived.
+            let ticket = SettingsPanelTicket::fixture(&live.borrow(), 2, 3).unwrap();
+            let fresh = SwayRefreshFence { reviewed: Some(ticket), ..Default::default() };
+            let selected = if replace_roster || cancel { Hz60 } else { Hz120 };
+            let exact = if replace_roster { 60_000 } else if cancel { 59_940 } else { 119_880 };
+            let (candidate, verified) = apply_and_persist_candidate_using(
+                path, &original, scope, PanelRefreshRequest::Explicit(selected), true,
+                |rate| {
+                    // The callback stands in for the already-admitted setter;
+                    // an actual output command is never built or executed.
+                    let output = observe(&fresh).ok_or("synthetic review unavailable")?;
+                    let target = output.refresh_target(rate).ok_or("synthetic mode unavailable")?;
+                    fresh.issued.set(true);
+                    changes.borrow_mut().push(target.mhz);
+                    live.borrow_mut()[0]["current_mode"] = mode(target.mhz);
+                    Ok(())
+                },
+                || observe(&fresh)?.transaction_rate(), || true,
+                |_, proposed| { *saved.borrow_mut() = proposed.clone(); Ok(()) },
+            ).unwrap();
+            assert_eq!(observed_native_panel_mhz(&live.borrow()), Some(exact));
+            assert_eq!(changes.borrow().last(), Some(&exact));
+            assert_eq!(candidate.per_game, [(41, selected), (42, Hz60)].into());
+            assert_eq!(*saved.borrow(), candidate);
+            assert_eq!(verified, PanelRefreshReceipt { target: selected, observed_live: Some(selected), persisted: true });
+        }
+    }
+
+    #[test]
     fn w51_panel_readback_rejects_invalid_power_and_inactive_twins() {
         let panel = serde_json::json!({"name":"DSI-1","active":true,
             "current_mode":{"width":1080,"height":1920,"refresh":120088}});

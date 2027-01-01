@@ -184,6 +184,18 @@ pub(super) fn catalog(state:&client::State,app:AppId)->Option<Vec<(AppId,String)
     if parent.app_id!=app||parent.is_dlc(){return None;}
     if apps.iter().any(|(&id,row)|row.is_dlc()&&row.parent==Some(app)
         && (id==0||row.app_id!=id||!state.has_current_catalog_license(id))){return None;}
+    // A non-shared depot on this exact parent can point at an already
+    // licensed DLC whose parent metadata has not arrived yet. It is evidence
+    // of an incomplete presentation, not proof of a parent relationship,
+    // installability or entitlement. Do not call that corpus complete/empty.
+    if parent.depots.iter().filter(|depot| depot.id != 0 && !depot.shared_install)
+        .filter_map(|depot| depot.dlc_app).any(|child| {
+            child != app && state.has_current_catalog_license(child)
+                && apps.get(&child).is_some_and(|row| row.is_dlc() && row.parent.is_none())
+        })
+    {
+        return None;
+    }
     Some(manage::dlc_rows(apps.values(),app))
 }
 
@@ -1945,6 +1957,64 @@ mod tests{
         assert!(!blocked,"empty Clear must not trigger 1-frame input block");
         assert_eq!(bp.focus.current,Some(clear_id),"empty Clear must not steal focus");
         assert_eq!(handle(&ctx).lock().unwrap().cache.rebuilds(),1);
+    }
+
+    #[test]
+    fn w53_m49v_dlc_owned_reference_awaits_parent_without_granting_download() {
+        let base = model::OwnedApp {
+            app_id: 42, kind: "game".into(),
+            depots: vec![model::DepotInfo {
+                id: 801, dlc_app: Some(43), realm: "steamchina".into(),
+                ..Default::default()
+            }], ..Default::default()
+        };
+        let child = model::OwnedApp {
+            app_id: 43, kind: "dlc".into(), name: "Zulu".into(), ..Default::default()
+        };
+        let sibling = model::OwnedApp {
+            app_id: 44, kind: "dlc".into(), parent: Some(42), name: "Alpha".into(), ..Default::default()
+        };
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.link = client::Link::Online;
+        state.launch_epoch = 1;
+        state.catalog_license_epoch = 1;
+        state.current_catalog_license = Some(client::CurrentCatalogLicense {
+            owner: 7, epoch: 1, turn: 1, apps: Some(Arc::new([42,43,44].into_iter().collect())),
+        });
+        state.apps = Some([base.clone(),child.clone()].into_iter().map(|r|(r.app_id,r)).collect());
+        assert!(state.has_current_catalog_license(43));
+        assert!(catalog(&state,42).is_none(), "licensed referenced DLC with missing parent is not a verified empty");
+        state.apps.as_mut().unwrap().insert(44,sibling);
+        assert!(catalog(&state,42).is_none(), "do not present a partial corpus as a complete catalog");
+        // A later valid parent resolves the projection; even without a
+        // downloadable manifest, the recorded license and child remain visible.
+        state.apps.as_mut().unwrap().get_mut(&43).unwrap().parent = Some(42);
+        let rows = catalog(&state,42).unwrap();
+        assert_eq!(rows, vec![(44,"Alpha".into()),(43,"Zulu".into())]);
+        let mut projection = dlc_filter::ProjectionCache::default();
+        let first = projection.project(&rows, &[Some(12),None], "", Sort::NameDesc);
+        let second = projection.project(&rows, &[Some(12),None], "", Sort::DiskDesc);
+        assert_eq!(first.as_ref(), &[1,0]);
+        assert_eq!(second.as_ref(), &[0,1]);
+        assert_eq!(dlc_filter::restore_anchor(Some(43), &rows, &second),Some(43));
+        assert!(state.apps.as_ref().unwrap().get(&42).unwrap().depots[0].manifests.is_empty());
+        // An unrelated/other-parent row or shared reference cannot be used
+        // to invent a parent or deny a confirmed unrelated catalog.
+        state.apps.as_mut().unwrap().get_mut(&43).unwrap().parent = Some(99);
+        assert_eq!(catalog(&state,42),Some(vec![(44,"Alpha".into())]));
+        state.apps.as_mut().unwrap().get_mut(&43).unwrap().parent = None;
+        state.apps.as_mut().unwrap().get_mut(&42).unwrap().depots[0].shared_install = true;
+        assert_eq!(catalog(&state,42),Some(vec![(44,"Alpha".into())]));
+        state.apps.as_mut().unwrap().get_mut(&42).unwrap().depots[0].shared_install = false;
+        // No current license -> no inferred ownership from depot metadata.
+        state.current_catalog_license.as_mut().unwrap().apps = Some(Arc::new([42,44].into_iter().collect()));
+        assert!(!state.has_current_catalog_license(43));
+        assert_eq!(catalog(&state,42),Some(vec![(44,"Alpha".into())]));
+        state.link = client::Link::Offline;
+        assert!(catalog(&state,42).is_none());
     }
 
     #[test]

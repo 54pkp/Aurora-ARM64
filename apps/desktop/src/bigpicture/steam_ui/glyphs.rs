@@ -197,6 +197,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w53_m49w_localized_footer_keeps_live_face_ink_and_focus_at_fractional_scale() {
+        use egui::{Event, Key, Modifiers, TouchDeviceId, TouchId, TouchPhase};
+
+        for dpr in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(520.0, 140.0));
+            let bar = Rect::from_min_max(pos2(20.25, 68.5), pos2(501.5, 129.25));
+            let center = bar.center().y;
+            let touch = Event::Touch {
+                device_id: TouchDeviceId(3), id: TouchId(4),
+                phase: TouchPhase::Start, pos: pos2(80.0, 32.0), force: None,
+            };
+            let escape = Event::Key {
+                key: Key::Escape, physical_key: Some(Key::Escape),
+                pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            };
+            // A pad edge comes from the caller; the local part is real egui
+            // modality observation, per-frame presentation and paint.
+            let frames = [
+                (true, None, false, ["Select", "Back"], ["A", "B"], 0),
+                (false, Some(touch), true, ["Sélectionner", "Retour"], ["B", "A"], 1),
+                (false, Some(escape), true, ["Выбрать", "Назад"], ["Enter", "Esc"], 0),
+                (true, None, true, ["Seleccionar", "Atrás"], ["B", "A"], 1),
+                (true, None, false, ["选择", "返回"], ["A", "B"], 0),
+            ];
+            let mut last = HintInputContext::Unproved;
+            let mut widths = Vec::new();
+            for (frame, (pad, edge, swap, labels, inks, flash)) in frames.into_iter().enumerate() {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen), events: edge.into_iter().collect(), ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                    .native_pixels_per_point = Some(dpr);
+                let labels_upper = labels.map(str::to_uppercase);
+                let mut rows = [(Rect::NOTHING, 0.0); 2];
+                let mut out = ctx.run_ui(input, |ui| {
+                    if pad {
+                        last = HintInputContext::Pad;
+                    } else {
+                        last = ui.input(|i| HintInputContext::observe(&i.events, |k| k == Key::Escape)).unwrap_or(last);
+                    }
+                    let mode = effective_steam_pad_mode_for_input(
+                        ButtonHintMode::Auto, true, 1, Device::Pad, false, last,
+                    );
+                    let pres = PromptPresentation::capture(mode, true, || (Some(GlyphFamily::Xbox), swap));
+                    let p = ui.painter().with_clip_rect(bar);
+                    super::super::footer_wash::paint_home_footer_wash(&p, bar);
+                    let mut right = bar.right() - 3.0;
+                    for j in [1, 0] {
+                        let glyph = pres.glyph([Press::A, Press::B][j]);
+                        let width = measure_prompt_item(&p, glyph, labels[j], pres.family, 1.42);
+                        let style = if j == flash { GlyphStyle::PressedFlash } else { GlyphStyle::FooterLight };
+                        let row = paint_prompt_item(
+                            &p, pos2(right - width, center), glyph, labels[j], pres.family, style, 1.42,
+                        );
+                        rows[j] = (row, width);
+                        right = row.left() - 4.0;
+                    }
+                });
+                textures.finish(&mut out);
+                assert!((out.pixels_per_point - dpr).abs() < 0.01);
+                assert!(rows[0].0.right() < rows[1].0.left(), "frame {frame} order");
+                for (j, (row, width)) in rows.into_iter().enumerate() {
+                    assert!(bar.contains_rect(row), "frame {frame}: full action should fit");
+                    assert!((row.width() - width).abs() < 0.05, "frame {frame}: width drift");
+                    let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(t) if row.contains_rect(t.visual_bounding_rect()) =>
+                            Some((t.galley.job.text.as_str(), t.visual_bounding_rect(), shape.clip_rect,
+                                t.galley.rect.translate(t.pos.to_vec2()))),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(texts.iter().map(|x| x.0).collect::<Vec<_>>(),
+                        [inks[j], labels_upper[j].as_str()], "frame {frame}: action {j}");
+                    assert!(texts[0].1.right() < texts[1].1.left(), "frame {frame}: glyph/caption overlap");
+                    for (part, (_, ink, clip, line)) in texts.into_iter().enumerate() {
+                        assert!(ink.is_positive() && clip.contains_rect(ink), "frame {frame}: clipped ink");
+                        // Accent/descender ink need not be symmetric around a
+                        // typographic line. The badge checks physical ink;
+                        // the caption checks the union used to center it.
+                        let aligned = if part == 0 { ink } else { ink.union(line) };
+                        assert!((aligned.center().y - center).abs() * dpr <= 2.5,
+                            "frame {frame}: baseline {aligned:?}");
+                    }
+                }
+                let flashes = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15 => Some(r.rect),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(flashes, [rows[flash].0], "frame {frame}: stale/missing flash");
+                widths.push(rows[0].1);
+            }
+            assert!(widths[1] > widths[0] + 10.0 && widths[1] > widths[4] + 10.0,
+                "localized long captions must renegotiate width: {widths:?}");
+        }
+    }
+
+    #[test]
     fn w53_m29g_footer_observes_independent_mouse_edges_in_mixed_batches() {
         use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         use HintInputContext::{Keyboard, Mouse, Touch};

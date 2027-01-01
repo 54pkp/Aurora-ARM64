@@ -107,6 +107,8 @@ pub(super) struct Panel {
     #[cfg(any(target_os = "linux", test))]
     painted_choices: Vec<(InlineChoice, Id)>,
     #[cfg(any(target_os = "linux", test))]
+    choice_input_ready: bool,
+    #[cfg(any(target_os = "linux", test))]
     next_choice_generation: u64,
     #[cfg(target_os = "linux")]
     inline_scope: Option<(Id, Instant, Option<client::CloudReportSource>)>,
@@ -883,7 +885,11 @@ impl Panel {
     }
 
     fn paint_choice_ids(&mut self, app: AppId, snap: &GameRuntimeSnapshot, opts: &[ToolOption],
-        needs_arm64: bool, focused: Option<Id>) -> Option<Id> {
+        needs_arm64: bool, input_ready: bool, focused: Option<Id>) -> Option<Id> {
+        // A contact begun on a blocked list cannot become an admitted edit
+        // just because the same catalogue row is still visible when it ends.
+        let same_admission = self.choice_input_ready == input_ready;
+        self.choice_input_ready = input_ready;
         let same_app = self.known_choice_ids.as_ref().is_none_or(|(old, _)| *old == app);
         let old = std::mem::take(&mut self.painted_choices);
         let old_focus = old.iter().find(|(_, id)| same_app && Some(*id) == focused);
@@ -891,7 +897,7 @@ impl Panel {
             let row = InlineChoice::painted(opt, snap, needs_arm64);
             // Even a renamed or reordered row needs a new input edge. Opaque
             // registration equality includes the directory, command and arguments.
-            let id = old.get(index).filter(|(prev, _)| same_app && prev == &row).map(|(_, id)| *id)
+            let id = old.get(index).filter(|(prev, _)| same_app && same_admission && prev == &row).map(|(_, id)| *id)
                 .unwrap_or_else(|| {
                     self.next_choice_generation = self.next_choice_generation.wrapping_add(1);
                     Id::unique(("bp-manage-compat-choice", app, self.next_choice_generation))
@@ -1138,7 +1144,7 @@ fn show_tool_picker_for_arch(
                 + 10.0 * s;
         }
         let previous = bp.manage.runtime.painted_choices.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-        if let Some(anchor) = bp.manage.runtime.paint_choice_ids(id, snap, &choices, needs_arm64, bp.focus.current) {
+        if let Some(anchor) = bp.manage.runtime.paint_choice_ids(id, snap, &choices, needs_arm64, !busy, bp.focus.current) {
             bp.focus.take_press();
             bp.focus.redirect_direction(anchor);
             ui.ctx().request_repaint();
@@ -3430,4 +3436,140 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn m49x_picker_admission_edges_retire_old_ids_through_catalogue_loss_and_reentry() {
+        let mut panel = Panel::default();
+        let mut snap = snapshot_with(config_with_tool(Some("WC-Proton-10")), sample_tools(), None,
+            EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+        let app = 553420;
+        let mut paint = |panel: &mut Panel, app, snap: &GameRuntimeSnapshot, ready, focus| {
+            let opts = tool_choices_for_arch(snap.has_native_build, snap.has_windows_build,
+                snap.default_tool_display.as_deref(), &snap.tools, true);
+            let anchor = panel.paint_choice_ids(app, snap, &opts, true, ready, focus);
+            panel.known_choice_ids = Some((app, panel.painted_choices.iter().map(|(_, id)| *id).collect()));
+            anchor
+        };
+        panel.tools_open = true;
+        paint(&mut panel, app, &snap, true, None);
+        let active = panel.choice_id(None).unwrap();
+        let installed_pin = panel.choice_id(Some("WC-Proton-10")).unwrap();
+
+        // The async operation blocks a still-visible, otherwise eligible
+        // mode row. A previously held edge and an edge begun while blocked
+        // must both lose their owning GUI ID on the admission transitions.
+        let anchor = paint(&mut panel, app, &snap, false, Some(active));
+        let blocked = panel.choice_id(None).unwrap();
+        assert_ne!(blocked, active);
+        assert_eq!(anchor, Some(blocked));
+        paint(&mut panel, app, &snap, false, Some(blocked));
+        assert_eq!(panel.choice_id(None), Some(blocked), "stable blocked list must not churn IDs");
+        let anchor = paint(&mut panel, app, &snap, true, Some(blocked));
+        let fresh = panel.choice_id(None).unwrap();
+        assert_ne!(fresh, blocked);
+        assert_ne!(fresh, active);
+        assert_eq!(anchor, Some(fresh));
+
+        // A missing selected version remains a saved pin, not an Automatic
+        // write. A compatible version may reappear without selecting itself.
+        snap.tools.retain(|t| t.name != "WC-Proton-10");
+        snap.resolution.selected_tool_valid = false;
+        paint(&mut panel, app, &snap, true, None);
+        assert!(panel.choice_id(Some("WC-Proton-10")).is_none());
+        assert_eq!(snap.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+        snap.tools = sample_tools();
+        snap.resolution.selected_tool_valid = true;
+        paint(&mut panel, app, &snap, true, None);
+        assert_ne!(panel.choice_id(Some("WC-Proton-10")),Some(installed_pin));
+        assert_eq!(snap.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+        let previous = panel.choice_id(None).unwrap();
+
+        // Cancel (the actual Back path uses dismiss_tools) discards the old
+        // row and its input ownership. Another title must use its own IDs.
+        assert!(panel.dismiss_tools());
+        assert!(panel.known_choice_ids.is_none() && panel.painted_choices.is_empty());
+        panel.tools_open = true;
+        paint(&mut panel, app+1,&snap,true,None);
+        let other = panel.choice_id(None).unwrap();
+        assert_ne!(other,previous);
+        paint(&mut panel, app,&snap,true,Some(other));
+        assert_ne!(panel.choice_id(None),Some(other));
+        assert_eq!(snap.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+    }
+
+
+    #[test]
+    fn m49x_blocked_pointer_release_and_cancel_do_not_confirm_after_catalogue_refresh() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Modifiers, PointerButton};
+        const APP: AppId = 553420;
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut snap = snapshot_with(config_with_tool(Some("WC-Proton-10")), sample_tools(), None,
+            EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+        snap.resolution.selected_tool_valid = false;
+        snap.tools.retain(|t| t.name != "WC-Proton-10");
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(skin);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.focus.current = Some(tool_opener_id(APP));
+            let s = if skin == ActiveSkin::SteamGameMode { 1.42_f32 } else { 1.0_f32 };
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 900.0));
+            let mut frame = |bp: &mut BigPicture, snap: &GameRuntimeSnapshot, busy, press, events| {
+                let mut report = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                    ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, press);
+                    let mut y = 32.0;
+                    let h = paint::row_height(58.0, s);
+                    let steam = bp.is_steam_skin();
+                    report = Some(show_tool_picker_for_arch(bp, ui, APP, snap, "Tool", "",
+                        busy, steam, false, ui.visuals().weak_text_color(), true,
+                        &mut y, 24.0, 680.0, s, h, h+6.0,
+                        |bp, ui, id, rect, icon, label, status|
+                            headless_render_row(bp, ui, screen, s, id, rect, icon, label, status)));
+                    bp.focus.end(&[tool_opener_id(APP)], tool_opener_id(APP));
+                });
+                textures.finish(&mut out);
+                report.expect("actual full picker frame")
+            };
+            let opened = frame(&mut bp, &snap, true, true, vec![]);
+            assert!(bp.manage.runtime.tools_open && opened.confirmed_choice.is_none());
+            let auto = opened.choice_rects.iter().find(|(key, _)| key.is_none()).unwrap().1.center();
+            let blocked_id = bp.manage.runtime.choice_id(None).unwrap();
+            let down = frame(&mut bp, &snap, true, false, vec![Event::PointerMoved(auto),edge(auto,true)]);
+            assert!(down.confirmed_choice.is_none());
+            let up = frame(&mut bp, &snap, false, false, vec![edge(auto,false)]);
+            assert!(up.confirmed_choice.is_none(), "a release from the blocked list cannot reset a saved pin");
+            assert_ne!(bp.manage.runtime.choice_id(None),Some(blocked_id));
+            assert_eq!(snap.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+
+            let mut returned = snap.clone();
+            returned.tools = sample_tools();
+            returned.resolution.selected_tool_valid = true;
+            // Close via Back while the reappearing list is pending; opener is
+            // restored by the parent cancel route and old choices are retired.
+            assert!(bp.manage.runtime.dismiss_tools());
+            bp.focus.redirect_direction(tool_opener_id(APP));
+            let closed = frame(&mut bp, &returned, false, false, vec![]);
+            assert!(closed.confirmed_choice.is_none() && !bp.manage.runtime.tools_open);
+            let reopened = frame(&mut bp, &returned, false, true, vec![]);
+            assert!(reopened.confirmed_choice.is_none() && bp.manage.runtime.tools_open);
+            let auto = reopened.choice_rects.iter().find(|(key,_)| key.is_none()).unwrap().1.center();
+            let down = frame(&mut bp, &returned, false, false, vec![Event::PointerMoved(auto),edge(auto,true)]);
+            assert!(down.confirmed_choice.is_none());
+            let up = frame(&mut bp, &returned, false, false, vec![edge(auto,false)]);
+            let confirmation = up.confirmed_choice.expect("fresh Automatic action is still available");
+            assert!(confirmation.key.is_none());
+            let mut writes = 0;
+            confirmation.commit_if_current(&returned,true, |_| {writes+=1;Ok(())}).unwrap();
+            assert_eq!(writes,1);
+            assert_eq!(returned.config.compat_tool.as_deref(),Some("WC-Proton-10"));
+        }
+    }
+
 }

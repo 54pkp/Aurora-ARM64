@@ -1024,6 +1024,80 @@ mod tests {
         assert_balanced_braces(&steam_css);
     }
     #[test]
+    fn m49w_live_theme_reader_recovers_across_preview_cancel_and_cache_rebuild() {
+        let ctx = egui::Context::default();
+        let reader = ctx.clone();
+        let initial_style = ctx.global_style();
+        let cache_key = egui::Id::unique(VISUAL_PREF_CACHE_KEY);
+        let css_key = egui::Id::unique("aurora_decky_live_theme_css");
+        let contrast_key = egui::Id::unique("aurora_decky_live_high_contrast");
+        let scale_key = egui::Id::unique("aurora_decky_live_scale_pct");
+        let current = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, false, false, 125);
+        let current_css = current.render_css_variables();
+        let cached_current = format!("{current_css}/* committed, matching cache */");
+        let publish = |prefs, css| {
+            ctx.data_mut(|d| {
+                d.insert_temp(cache_key, prefs);
+                d.insert_temp(css_key, css);
+            });
+        };
+        let read = |instant_menus| {
+            let prefs = DeckyVisualPrefs::from_ctx(&reader, instant_menus, 100);
+            let css = prefs.css_for_ctx(&reader, css_key);
+            assert_eq!(prefs.skin, DeckySkinTheme::SteamGameMode);
+            assert_eq!(css.matches("--decky-active-skin: steam-game-mode;").count(), 1);
+            assert!(!css.contains("--decky-active-skin: aurora-default;"));
+            assert!(std::sync::Arc::ptr_eq(&initial_style, &reader.global_style()));
+            (prefs, css)
+        };
+
+        ctx.data_mut(|d| d.insert_temp(scale_key, 125_u8));
+        publish(current, cached_current.clone());
+        assert_eq!(read(false), (current, cached_current.clone()));
+
+        // A live high-contrast preview at the same effective scale/motion is
+        // a different stylesheet even before the drawer rebuilds its cache.
+        ctx.data_mut(|d| d.insert_temp(contrast_key, true));
+        let (preview, preview_css) = read(false);
+        assert_eq!(preview, DeckyVisualPrefs { high_contrast: true, ..current });
+        assert_eq!(preview_css, preview.render_css_variables());
+        assert!(preview_css.contains("--gpFocus-Outline-Width: 4px;"));
+        assert!(!preview_css.contains("committed, matching cache"));
+        publish(preview, preview_css);
+
+        // Model the retained native Context at a plug-in detach/reload
+        // boundary: Cancel restored the live tuple but CSS is gone and the
+        // separately stored old preview key is still present.
+        ctx.data_mut(|d| {
+            d.insert_temp(contrast_key, false);
+            let _ = d.remove_temp::<String>(css_key);
+        });
+        assert_eq!(ctx.data(|d| d.get_temp::<DeckyVisualPrefs>(cache_key)), Some(preview));
+        assert_eq!(read(false), (current, current_css.clone()));
+        // A stale stylesheet beside an apparently valid old key cannot take
+        // precedence over the restored tuple as another reader is created.
+        publish(preview, preview.render_css_variables());
+        assert_eq!(read(false), (current, current_css.clone()));
+        publish(current, cached_current.clone());
+        assert_eq!(read(false), (current, cached_current.clone()));
+
+        // Defensive clamping at the bridge is not a settings write: a
+        // malformed synthetic snapshot cannot re-enable the legacy skin or
+        // persist a different native style or preference tuple.
+        for (raw, expected) in [(0_u8, 100_u8), (u8::MAX, 150_u8)] {
+            ctx.data_mut(|d| d.insert_temp(scale_key, raw));
+            let (bounded, css) = read(false);
+            assert_eq!(bounded, DeckyVisualPrefs { ui_scale_pct: expected, ..current });
+            assert_eq!(css, bounded.render_css_variables());
+            assert_eq!(css.matches(&format!("font-size: {expected}%;")).count(), 1);
+            assert_eq!(ctx.data(|d| d.get_temp::<u8>(scale_key)), Some(raw));
+            assert_eq!(ctx.data(|d| d.get_temp::<String>(css_key)), Some(cached_current.clone()));
+        }
+        ctx.data_mut(|d| d.insert_temp(scale_key, 125_u8));
+        assert_eq!(read(false), (current, cached_current));
+    }
+
+    #[test]
     fn changed_visual_cache_during_plugin_return_never_leaks_into_native_style() {
         let ctx = egui::Context::default();
         let normal = DeckyVisualPrefs::default();

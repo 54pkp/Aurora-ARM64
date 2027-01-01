@@ -3599,6 +3599,127 @@ mod tests {
 
 
     #[test]
+    fn m49w_long_recent_after_empty_alias_search_inserts_only_current_canonical_token() {
+        use egui::{Event, TouchPhase};
+        // The two names share 63 ASCII characters; their exact case and
+        // suffix distinguish them even if compact fallback labels truncate.
+        let prefix = format!("Unknown_{}", "Ab".repeat(27) + "X");
+        let old_name = format!("{prefix}A");
+        let current_name = format!("{prefix}B");
+        assert_eq!(old_name.len(), 64);
+        let row = |alias: &str, name: &str| model::InventoryItem {
+            name: alias.to_owned(), kind: "Emoticon".into(),
+            market_hash_name: format!("{alias} - :{name}:"), ..Default::default()
+        };
+        let old_row = row("Unfamiliar Aurora Red", &old_name);
+        let current_row = row("Unfamiliar Aurora Blue", &current_name);
+        let inv = |items: Vec<model::InventoryItem>| model::Inventory {
+            total: items.len() as u32, items, ..Default::default()
+        };
+        let old_inv = inv(vec![old_row, current_row.clone()]);
+        let new_inv = inv(vec![current_row]);
+        let old = PickerItem::Emoticon { name: old_name.clone() };
+        let current = PickerItem::Emoticon { name: current_name.clone() };
+        let confirmed = vec![old_name];
+        assert_eq!(matching_items(Some(&old_inv), &confirmed, "aurora red"), vec![old.clone()]);
+        assert!(matching_items(Some(&new_inv), &confirmed, "aurora red").is_empty());
+        assert_eq!(matching_items(Some(&new_inv), &confirmed, "aurora blue"), vec![current.clone()]);
+
+        let scope = Id::unique("m49w-synthetic-held-recent");
+        let tab = TrayTab::Recent;
+        let mut history = TrayHistory::default();
+        history.bind(Some(Id::unique("m49w-synthetic-owner")));
+        history.remember(&current);
+        history.remember(&old);
+        let project = |inv, query: &str| {
+            let mut available = matching_items(Some(inv), &confirmed, query);
+            if normalize_query(query).is_empty() {
+                available.extend(history.inventory_extras(&available, Some(inv), &confirmed));
+            }
+            history.items(tab, &available)
+        };
+        let before = project(&old_inv, "");
+        let empty = project(&new_inv, "aurora red");
+        let after = project(&new_inv, "");
+        assert_eq!(before, vec![old.clone(), current.clone()]);
+        assert!(empty.is_empty());
+        assert_eq!(after, vec![current.clone()]);
+
+        for dpr in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut textures = FrameTextures::default();
+            let (layout, scale) = fixture_tray_layout();
+            let rect = Rect::from_min_size(pos2(42.0, 80.0), vec2(60.0, 52.0));
+            let id = |item| cell_id(scope, tab, item);
+            assert_ne!(id(&old), id(&current));
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(7), id: egui::TouchId(18),
+                phase, pos: rect.center(), force: None,
+            };
+            let draft_id = Id::unique("m49w-multiline-draft");
+            let make_stamp = |query, items: &[PickerItem]|
+                tray_projection_stamp(tray_input_stamp(draft_id, query, false, items, true, dpr), items);
+
+            let initial = "前行\nabc\n末行";
+            let mut draft = initial.to_owned();
+            let mut osk = OskState::default();
+            osk.caret = 6; // after the ASCII word, before the newline
+            let mut prior: Option<TrayCursor> = None;
+            let mut committed = None;
+            for (items, query, events, expected) in [
+                (&before, "", vec![], None),
+                (&before, "", vec![touch(TouchPhase::Start)], None),
+                (&empty, "aurora red", vec![], None),
+                (&after, "", vec![touch(TouchPhase::End)], None),
+                (&after, "", vec![touch(TouchPhase::Start)], None),
+                (&after, "", vec![touch(TouchPhase::End)], Some(id(&current))),
+                (&after, "", vec![touch(TouchPhase::End)], None),
+            ] {
+                let stamp = make_stamp(query, items);
+                let controls = items.iter().enumerate().map(|(n, item)|
+                    (id(item), rect.translate(vec2(n as f32 * 64.0, 0.0))))
+                    .collect::<Vec<_>>();
+                let mut release = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(layout.bounds), events, ..Default::default()
+                }, |ui| {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let stable = prior.as_ref().filter(|p| p.matches_paint(frame, stamp, (layout, scale), tab, &controls));
+                    let mut tap = stable.map_or_else(VisibleTap::default, |p| p.tap);
+                    let raw = if let Some(p) = stable { tap.cell_gesture(ui, &p.painted).0 } else { None };
+                    release = ui.input(|i| native_popup_release(raw, &i.raw.events))
+                        .filter(|&key| controls.iter().any(|&(candidate, r)| key == candidate
+                            && exact_cell(prior.as_ref(), frame, stamp, key, r)));
+                    let mut painted = controls.clone();
+                    finish_tray_input(&mut painted, &mut tap, release.is_some(), false);
+                    prior = Some(TrayCursor { scope, frame, layout: (layout, scale), tab,
+                        item: items.first().cloned(), selection: TrayAnchors::default(),
+                        focus: items.first().map(id).or(Some(tab_id(scope, tab))),
+                        painted, draft: stamp, tap, inventory_requested_at: None });
+                });
+                textures.finish(&mut output);
+                assert_eq!(release, expected);
+                if let Some(key) = release {
+                    assert!(committed.is_none());
+                    let token = items.iter().find(|item| id(item) == key).unwrap().token();
+                    assert!(insert_token(&mut osk, &mut draft, &token));
+                    committed = Some(token);
+                } else if committed.is_none() {
+                    assert_eq!((&*draft, osk.caret), (initial, 6));
+                }
+            }
+            assert_eq!(committed, Some(format!(":{current_name}:")));
+            assert_eq!(draft, format!("前行\nabc :{current_name}:\n末行"));
+            assert_eq!(osk.caret, 73);
+            let names = steam_text::parse(&draft, Mode::Chat).into_iter().filter_map(|piece|
+                match piece { Piece::Emoticon(name, _) => Some(name), _ => None })
+                .collect::<Vec<_>>();
+            assert_eq!(names, vec![current_name.clone()]);
+        }
+    }
+
+    #[test]
     fn w52_quick_emote_scale_owned_beyond_strip_and_explicit_removal() {
         let rows = (0..=MAX_OWNED_EMOTICONS).map(|i| model::InventoryItem {
             name: format!(":synthetic_inventory_{i}:"),
